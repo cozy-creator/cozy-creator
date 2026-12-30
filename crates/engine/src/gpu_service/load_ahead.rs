@@ -43,6 +43,7 @@ struct Item {
     need: u64,
     /// On a computer it shares: the swap that was free as this was listed.
     swap: Option<u64>,
+    swapped: std::sync::atomic::AtomicBool,
     state: Mutex<ItemState>,
 }
 
@@ -68,7 +69,12 @@ const SWAPPED: u64 = 64 << 20;
 
 impl Item {
     /// The computer has swapped other programs out since this was listed: nothing more is read for it.
-    fn swaps(&self) -> bool { self.swap.is_some_and(|free| host_memory::swap().1 + SWAPPED < free) }
+    fn swaps(&self) -> bool {
+        if self.swap.is_some_and(|free| host_memory::swap().1 + SWAPPED < free) {
+            self.swapped.store(true, Ordering::Relaxed);
+        }
+        self.swapped.load(Ordering::Relaxed)
+    }
 
     fn selected(&self) -> Vec<(String, Vec<String>)> {
         let predicted = &self.predicted;
@@ -133,6 +139,7 @@ impl Pool {
                 predicted,
                 need,
                 swap: (self.config.host.mode == HostMode::Shared).then(|| host_memory::swap().1),
+                swapped: false.into(),
                 state: Mutex::default(),
             }));
         }
@@ -356,12 +363,18 @@ impl Pool {
         self.stage_next(engine, &items) || changed
     }
 
-    fn loading_call(&self, engine: &Engine) -> bool {
+    pub(super) fn loading_call(&self, engine: &Engine) -> bool {
         gpu_request_queued(engine, None) || self.active_gpu_loading()
     }
 
+    /// Whether nothing is read ahead now. On a computer it shares, neither while a call runs: that may take its weights from the page cache again
+    /// and again, and what's read ahead would push them out.
+    pub(super) fn gives_way(&self, engine: &Engine) -> bool {
+        self.loading_call(engine) || (self.config.host.mode == HostMode::Shared && self.scheduler.gpu_occupancy().iter().any(|gpu| gpu.busy))
+    }
+
     fn stage_next(self: &Arc<Self>, engine: &Arc<Engine>, items: &[Arc<Item>]) -> bool {
-        if self.loading_call(engine) {
+        if self.gives_way(engine) {
             return false;
         }
         let mut before = 0u64;
@@ -397,7 +410,7 @@ impl Pool {
                 let calls = |pool: Arc<Pool>| {
                     wakes
                         .upgrade()
-                        .is_some_and(|engine| !pool.loading_call(&engine))
+                        .is_some_and(|engine| !pool.gives_way(&engine))
                 };
                 listed.upgrade().is_some_and(|item| !item.swaps()) && looks.upgrade().is_some_and(calls)
             };

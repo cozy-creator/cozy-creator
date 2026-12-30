@@ -81,10 +81,13 @@ impl Needs {
         Some(Self { tool, package, function, models })
     }
 
-    /// Whether all of its models are among `held`, whole.
+    /// Whether all of its models are among `held`, whole and in the release it names: another would have to be downloaded.
     fn held(&self, held: &[v1::Model]) -> bool {
         let whole = |held: &v1::Checkpoint| held.complete != Some(false) && held.held_bytes >= held.bytes;
-        self.models.iter().all(|(_, checkpoint)| held.iter().any(|held| held.model == checkpoint.split('@').next().unwrap_or_default() && held.checkpoints.iter().any(whole)))
+        self.models.iter().all(|(_, checkpoint)| {
+            let (model, release) = checkpoint.split_once('@').unwrap_or((checkpoint, ""));
+            held.iter().any(|held| held.model == model && held.checkpoints.iter().any(|held| whole(held) && (release.is_empty() || held.release == release)))
+        })
     }
 }
 

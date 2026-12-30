@@ -668,8 +668,9 @@ impl Lists {
                 .chain(qwen4_default);
             for (hub, item) in pinned.chain(asked) {
                 let made = identity(&item);
-                if !prepare.iter().any(|(held, ..)| *held == made) {
-                    prepare.push((made, hub, item));
+                match prepare.iter_mut().find(|(held, ..)| *held == made) {
+                    Some((.., held)) => held.soon |= item.soon,
+                    None => prepare.push((made, hub, item)),
                 }
             }
             if paused {

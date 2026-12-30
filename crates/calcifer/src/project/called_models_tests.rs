@@ -1690,17 +1690,20 @@ fn the_assistants_models_are_made_ready_while_its_chat_is_open() {
         let project = api.projects.open(&api, &dir).unwrap();
         rental(&api, "card", 1, Some(1 << 40));
         let (qwen4, release) = crate::vlm::default_qwen4_checkpoint().split_once('@').unwrap();
-        let holds = |held: u64| {
+        let holds_release = |release: &str, held: u64| {
             let checkpoint = v1::Checkpoint { release: release.into(), role: "model".into(), bytes: 20 * GB, held_bytes: held, complete: Some(held == 20 * GB), ..Default::default() };
             let mut frame = api.machines.live_frame("card").unwrap();
             frame.models = vec![v1::Model { model: qwen4.into(), checkpoints: vec![checkpoint], ..Default::default() }];
             api.machines.stream_test_frame("card", frame);
         };
+        let holds = |held: u64| holds_release(release, held);
         let ahead = || super::assistant::ahead(&api, &project).map(|(machine, function, item)| (machine, function, item.spec.entrypoint, item.spec.models[0].model.clone()));
         assert_eq!(ahead(), None, "it doesn't hold them");
         assert!(!super::assistant::answers_here(&api, &project), "this computer's machine isn't started beside a rented one that's up");
         holds(7);
         assert_eq!(ahead(), None, "only a part of them is there");
+        holds_release("0.0.1", 20 * GB);
+        assert_eq!(ahead(), None, "another release is there, and this one would be downloaded");
         holds(20 * GB);
         let (function, _) = super::assistant::answers_with(&api, &api.machines.assistant()).unwrap();
         assert_eq!(ahead(), Some(("card".into(), function.clone(), function.split('/').nth(1).unwrap().into(), qwen4.into())));

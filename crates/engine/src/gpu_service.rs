@@ -10388,6 +10388,13 @@ mod option_b_pool_tests {
         assert!(pool.level("c-cozy:prepare:chat").is_none() && lease_counts(&writer) == (0, 0), "nothing went to the GPU");
         crate::ahead::lists(actor, &[]);
         pool.unlist(actor);
+        // While a call runs there, nothing is read ahead: it may live off the page cache.
+        assert!(!pool.gives_way(&engine));
+        let runs = acquire_grant(Priority::Interactive, "c-runs");
+        assert!(!pool.loading_call(&engine) && pool.gives_way(&engine));
+        runs.finish(true, "");
+        wait_idle();
+        assert!(!pool.gives_way(&engine));
 
         // 1. Prewarm failure releases lease immediately -> 0 leases leaked.
         assert!(pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-prewarm-fail", &blob_a.sha256, 4096), acquire_grant(Priority::Batch, "c-prewarm-fail"), &[]).is_err());
