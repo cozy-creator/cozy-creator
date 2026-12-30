@@ -482,11 +482,12 @@ pub(super) fn takes(project: &Project, edit: &str, name: &str, arguments: &Value
             if has.zip(args.named("tool")).is_some_and(|(has, asked)| node::plain(has) != node::plain(asked)) && !held.fields.iter().all(|(field, _)| its(Some(field))) {
                 over.push("tool");
             }
-            if let Some((photos, instruction)) = held.get("character").filter(|_| !its(Some("character"))).map(character::told) {
+            if let Some(base) = history::owners_field(folder, edit, held, "character") {
+                let (photos, instruction) = character::told(&base);
                 if args.words("instruction").is_some_and(|given| !instruction.trim().is_empty() && given != instruction) {
                     over.push("instruction");
                 }
-                if args.photos().is_some_and(|given| photos.iter().any(|photo| !given.contains(photo))) {
+                if args.photos().is_some_and(|given| photos.iter().any(|photo| !given.iter().any(|other| name_key(other) == name_key(photo)))) {
                     over.push("photos");
                 }
             }
@@ -1470,6 +1471,19 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     if photos.is_some() || instruction.is_some() {
         if with.is_some() || has.is_some() || args.words(TEXT).is_some() {
             return Err(wrong("`photos` and `instruction` are a Character's, which has no `tool`, `fields` or `text`."));
+        }
+        if let Some(held) = held
+            && held.get("character").is_none_or(Value::is_null)
+        {
+            return Err(wrong(format!("{name} isn't a Character. Make a new box with `photos` instead.")));
+        }
+        if let Some(list) = &photos
+            && list.iter().any(|photo| photo.is_empty())
+        {
+            return Err(wrong("`photos` names boxes of the project; none may be empty."));
+        }
+        if held.is_none() && photos.as_ref().is_none_or(Vec::is_empty) {
+            return Err(wrong("A new Character needs `photos`."));
         }
         touched.extend([photos.is_some().then_some("photos"), instruction.is_some().then_some("instruction")].into_iter().flatten().map(str::to_owned));
         node.insert("character".into(), character::asked(held.and_then(|held| held.get("character")), photos, instruction));

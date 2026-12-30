@@ -311,18 +311,37 @@ fn a_chat_makes_a_character_and_leaves_what_a_person_asked_of_it() {
         assert_eq!((&held["raws"], &held["looks"][0]["prompt"]), (&json!(["<shot_1>", "<shot_2>"]), &json!("no beard")), "{held}");
         assert_eq!(chat.field("Mara", "asset_type"), "character");
 
+        let pin = format!("sha256:{}", "ab".repeat(32));
         let mut own = held.clone();
+        own["raws"] = json!(["<shot_1>"]);
+        own["rawPins"] = json!([{"sha256": pin}]);
         own["looks"][0]["prompt"] = json!("a red scarf");
         chat.edits("Mara", json!({"fields": {"character": own}})).await;
+        make(&chat.api, &chat.project, json!({"name": "portrait", "exact": true, "kind": "image", "fields": {}})).await;
         *chat.judge.says.lock().unwrap() = Some(json!([]));
-        let did = chat.does("Is she good?", &[
+        let did = chat.does("Add shot_2 to Mara", &[
             ("read_box", json!({"name": "Mara"})),
+            ("write_box", json!({"name": "Mara", "photos": ["shot_1", "shot_2"]})),
+            // An existing imported photo cannot be converted into a Character, and a new one needs non-empty photos.
+            ("read_box", json!({"name": "portrait"})),
+            ("write_box", json!({"name": "portrait", "instruction": "with glasses"})),
+            ("write_box", json!({"name": "Ghost", "instruction": "with glasses"})),
+            ("write_box", json!({"name": "Ghost", "photos": [""]})),
+        ]).await;
+        assert_eq!(did.iter().map(|did| did.failed).collect::<Vec<_>>(), [false, false, false, true, true, true], "{did:?}");
+        // A follow-up answer in the same message still cannot overwrite the person's instruction or drop shot_1.
+        let follow = chat.does("", &[
             ("write_box", json!({"name": "Mara", "instruction": "bald"})),
             ("write_box", json!({"name": "Mara", "photos": ["shot_2"]})),
         ]).await;
-        assert_eq!(did.iter().map(|did| did.failed).collect::<Vec<_>>(), [false, true, true], "{did:?}");
+        assert_eq!(follow.iter().map(|did| did.failed).collect::<Vec<_>>(), [true, true], "{follow:?}");
         let held = chat.field("Mara", "character");
-        assert_eq!((&held["raws"], &held["looks"][0]["prompt"]), (&json!(["<shot_1>", "<shot_2>"]), &json!("a red scarf")), "{held}");
+        assert_eq!(
+            (&held["raws"], &held["rawPins"], &held["looks"][0]["prompt"]),
+            (&json!(["<shot_1>", "<shot_2>"]), &json!([{"sha256": pin}, null]), &json!("a red scarf")),
+            "{held}"
+        );
+        assert!(chat.field("portrait", "character").is_null(), "portrait must not become a Character");
         chat.api.down().await.unwrap();
     });
 }
