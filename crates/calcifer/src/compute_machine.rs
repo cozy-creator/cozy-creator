@@ -65,7 +65,7 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     ) -> Arc<dyn ComputeMachine>;
 
     /// The machine for work of a project, with what it opens its files with there, if the machine keeps them.
-    fn with_store(&self, store: Option<crate::hosted::StoreRoot>) -> Arc<dyn ComputeMachine>;
+    fn with_store(&self, store: crate::hosted::Store) -> Arc<dyn ComputeMachine>;
 
     /// The machine as the rental that it is.
     fn rented(&self, rented: crate::hosted::Rented) -> Arc<dyn ComputeMachine>;
@@ -283,7 +283,7 @@ impl ComputeMachine for RemoteMachine {
         })
     }
 
-    fn with_store(&self, store: Option<crate::hosted::StoreRoot>) -> Arc<dyn ComputeMachine> {
+    fn with_store(&self, store: crate::hosted::Store) -> Arc<dyn ComputeMachine> {
         Arc::new(Self { machine: self.machine.with_store(store), lanes: Arc::new(Mutex::new(vec![None; LANES])) })
     }
 
@@ -673,7 +673,7 @@ impl ComputeMachine for InProcessMachine {
         Arc::new(self.clone())
     }
 
-    fn with_store(&self, _store: Option<crate::hosted::StoreRoot>) -> Arc<dyn ComputeMachine> {
+    fn with_store(&self, _store: crate::hosted::Store) -> Arc<dyn ComputeMachine> {
         Arc::new(self.clone())
     }
 
@@ -1005,7 +1005,7 @@ pub(crate) mod tests {
     fn damaged(digest: &Digest, path: &Path) -> bool { std::fs::read(path).is_ok_and(|bytes| Digest::of(&bytes) != *digest) }
 
     impl ComputeMachine for FakeMachine {
-        fn with_store(&self, _store: Option<crate::hosted::StoreRoot>) -> Arc<dyn ComputeMachine> {
+        fn with_store(&self, _store: crate::hosted::Store) -> Arc<dyn ComputeMachine> {
             Arc::new(Self { id: self.id.clone(), serves: self.serves, told: self.told.clone() })
         }
 

@@ -17,6 +17,9 @@ impl StoreRoot {
     }
 }
 
+/// It, or why a project has none: its secret can't be read or kept.
+pub(crate) type Store = Result<StoreRoot, String>;
+
 impl PartialEq for StoreRoot {
     fn eq(&self, other: &Self) -> bool {
         self.0.as_bytes() == other.0.as_bytes()
@@ -72,6 +75,12 @@ impl Rented {
             Ok(())
         })
     }
+}
+
+/// Said before anything of the project is sent.
+pub(crate) fn no_key(why: &str) -> Error {
+    Error::new(Kind::Conflict, "project_key_missing", format!("Cozy sent nothing of this project to that machine, as {why}."))
+        .remedy("Try again, or run it on another machine.")
 }
 
 pub(crate) fn another() -> Error {

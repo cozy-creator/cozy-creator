@@ -143,7 +143,7 @@ impl Link {
     }
 
     /// The link for work of a project, with what it opens its files with on a machine that keeps them.
-    pub(crate) fn with_store(&self, store: Option<crate::hosted::StoreRoot>) -> Self {
+    pub(crate) fn with_store(&self, store: crate::hosted::Store) -> Self {
         Self { machine: self.machine.with_store(store) }
     }
 

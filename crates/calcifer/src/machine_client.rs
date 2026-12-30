@@ -281,7 +281,7 @@ pub(crate) struct Machine {
     scratch_secret: Option<Arc<project_vault::wrap::ScratchVaultSecret>>,
     project_scope: Option<RemoteProjectScope>,
     /// For work of a project: what it opens its files with on a machine that keeps them.
-    store: Option<Option<crate::hosted::StoreRoot>>,
+    store: Option<crate::hosted::Store>,
     rented: Option<crate::hosted::Rented>,
     /// Whether it's a rental that stays the same machine, once that was asked.
     hosted: Arc<tokio::sync::OnceCell<bool>>,
@@ -379,7 +379,7 @@ impl Machine {
         Self { cut: CancellationToken::new(), ..self.clone() }
     }
 
-    pub(crate) fn with_store(&self, store: Option<crate::hosted::StoreRoot>) -> Self {
+    pub(crate) fn with_store(&self, store: crate::hosted::Store) -> Self {
         Self { store: Some(store), ..self.clone() }
     }
 
@@ -387,7 +387,7 @@ impl Machine {
     /// project has its own for every machine already (`ProjectWorkerScope`).
     fn kept(&self, spki: &[u8; 32]) -> Option<(String, project_vault::blob::BlobKey)> {
         match &self.store {
-            Some(store) => store.as_ref()?.0.derive_scope(spki).ok(),
+            Some(store) => store.as_ref().ok()?.0.derive_scope(spki).ok(),
             None => self.scratch_secret.as_ref()?.as_project().ok()?.derive_scope(spki).ok(),
         }
     }
@@ -413,6 +413,14 @@ impl Machine {
             Ok(true)
         });
         hosted.await.copied()
+    }
+
+    /// Before anything of a project is sent to a machine that keeps projects: there's what the project opens its files with there.
+    async fn has_key(&self) -> Result<(), Error> {
+        match &self.store {
+            Some(Err(why)) if self.is_hosted().await? => Err(Error::Refused { status: 409, error: Box::new(crate::hosted::no_key(why)) }),
+            _ => self.is_hosted().await.map(drop),
+        }
     }
 
     /// Whether it's the machine that this rental has always been, as far as that's known.
@@ -607,7 +615,7 @@ impl Machine {
         build: impl Fn() -> RequestBuilder,
     ) -> Result<Response, Error> {
         self.ensure_rental_audience().await;
-        self.is_hosted().await?;
+        self.has_key().await?;
         if need_spki && self.active_scope_needs_spki() && self.cached_spki_id().is_none() {
             self.ensure_spki_id().await?;
         }
@@ -1425,7 +1433,7 @@ impl Bulk {
         background: bool,
     ) -> Result<Vec<HeldObject>, Error> {
         self.machine.ensure_rental_audience().await;
-        self.machine.is_hosted().await?;
+        self.machine.has_key().await?;
         if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
             self.machine.ensure_spki_id().await?;
         }
@@ -1455,7 +1463,7 @@ impl Bulk {
         background: bool,
     ) -> Result<Ranges, Error> {
         self.machine.ensure_rental_audience().await;
-        self.machine.is_hosted().await?;
+        self.machine.has_key().await?;
         if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
             self.machine.ensure_spki_id().await?;
         }

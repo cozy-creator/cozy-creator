@@ -530,21 +530,22 @@ pub(crate) fn address(conn: &Connection) -> Option<(String, Option<String>)> {
 const STORE_SECRET: &str = "store_secret";
 
 /// The secret of the project `id` for what it has on rentals (`hosted`). It's kept with the id, so that a copy, which has another, has none.
-pub(crate) fn store_secret(conn: &Connection, id: &str) -> Option<Zeroizing<[u8; 32]>> {
-    let kept = Zeroizing::new(meta(conn, STORE_SECRET)?);
-    let raw = Zeroizing::new(hex::decode(kept.strip_prefix(id)?.strip_prefix(' ')?).ok()?);
-    raw.as_slice().try_into().ok().map(Zeroizing::new)
+/// One that can't be read is an error and never passes for none: what the project has there opens with nothing else.
+pub(crate) fn store_secret(conn: &Connection, id: &str) -> crate::store::Result<Option<Zeroizing<[u8; 32]>>> {
+    let kept = Zeroizing::new(try_meta(conn, STORE_SECRET)?.unwrap_or_default());
+    let Some(spelled) = kept.strip_prefix(id).and_then(|rest| rest.strip_prefix(' ')) else { return Ok(None) };
+    let raw = Zeroizing::new(hex::decode(spelled).unwrap_or_default());
+    raw.as_slice().try_into().map(|secret| Some(Zeroizing::new(secret))).map_err(|_| crate::store::StoreError::ProjectKey("the secret that opens its files there can't be read".into()))
 }
 
-/// [`store_secret`], made if there's none.
-pub(crate) fn make_store_secret(conn: &Connection, id: &str) -> rusqlite::Result<Option<Zeroizing<[u8; 32]>>> {
-    if store_secret(conn, id).is_none() {
-        let mut made = Zeroizing::new([0u8; 32]);
-        if getrandom::fill(&mut *made).is_err() { return Ok(None); }
-        let kept = Zeroizing::new(format!("{id} {}", *Zeroizing::new(hex::encode(&*made))));
-        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [STORE_SECRET, kept.as_str()])?;
-    }
-    Ok(store_secret(conn, id))
+/// [`store_secret`], made if there's none. In a write of its own, so of two that make it at once one does.
+pub(crate) fn make_store_secret(tx: &rusqlite::Transaction<'_>, id: &str) -> crate::store::Result<Zeroizing<[u8; 32]>> {
+    if let Some(kept) = store_secret(tx, id)? { return Ok(kept); }
+    let mut made = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *made).map_err(|error| crate::store::StoreError::ProjectKey(format!("the secret that opens its files there can't be made ({error})")))?;
+    let kept = Zeroizing::new(format!("{id} {}", *Zeroizing::new(hex::encode(&*made))));
+    tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [STORE_SECRET, kept.as_str()])?;
+    Ok(made)
 }
 
 /// Keeps the project's identity and optional public code in one transaction.
