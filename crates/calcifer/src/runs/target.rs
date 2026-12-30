@@ -77,9 +77,9 @@ fn moved_to_own(api: &Api, builtin: &api::builtins::BuiltinPackage, asked: Optio
         On::Machine(name) => api.machines.frame(name).map(|frame| frame.node.version),
         On::Any | On::New(_) => None,
     }
-    .or_else(|| on.is_local().then(|| api::RELEASE.to_owned()));
+    .or_else(|| on.is_local().then(|| api::release().to_owned()));
     let runs = version.as_deref().map(|version| version.split('+').next().unwrap_or(version));
-    if asked == runs.unwrap_or(api::RELEASE) {
+    if asked == runs.unwrap_or(api::release()) {
         return None;
     }
     let own = runs.map_or("its machine's cozy".to_owned(), |runs| format!("cozy {runs}"));
@@ -549,7 +549,7 @@ pub(crate) async fn fitting(api: &Arc<Api>, hub: &str, package: &str, candidates
         }
         let why = newest.and_then(|newest| {
             let cozy = api::interface::lacked_cozy(newest.interface_document())?;
-            Some(format!("{} needs {cozy}, and this is Cozy {}", newest.release, api::RELEASE))
+            Some(format!("{} needs {cozy}, and this is Cozy {}", newest.release, api::release()))
         });
         return Ok((card, why));
     }
@@ -561,7 +561,7 @@ pub(crate) async fn fitting(api: &Arc<Api>, hub: &str, package: &str, candidates
 /// What an install of `package` `on` its machine takes, as a run's release is chosen (`release_of`).
 pub(crate) async fn installed_release(api: &Arc<Api>, hub: &str, package: &str, release: Option<&str>, on: &On) -> Result<(String, Option<Note>), Error> {
     if let Some(builtin) = api::builtins::find(package) {
-        return Ok((api::RELEASE.to_owned(), moved_to_own(api, builtin, release, on)));
+        return Ok((api::release().to_owned(), moved_to_own(api, builtin, release, on)));
     }
     let held = Held { installs: true, ..Held::read(api, hub, on, true).await };
     let Found { card, moved, .. } = release_of(api, hub, package, release, Some(&held)).await?;
@@ -1011,7 +1011,7 @@ mod releases_tests {
         };
         let taken = async |name: &str, held: &str| release_of(&api, &hub, name, None, Some(&holds(held))).await.map(|found| (found.card.release, found.moved.map(|note| note.message)));
 
-        let said = format!("Using acme/tool 1.0.0: 1.2.0 needs Cozy 99.0.0 or newer, and this is Cozy {}.", api::RELEASE);
+        let said = format!("Using acme/tool 1.0.0: 1.2.0 needs Cozy 99.0.0 or newer, and this is Cozy {}.", api::release());
         for held in ["", "1.0.0"] { assert_eq!(taken("acme/tool", held).await.unwrap(), ("1.0.0".into(), Some(said.clone())), "held: {held}"); }
         // One that's here already runs, whatever it asks for.
         assert_eq!(taken("acme/tool", "1.2.0").await.unwrap(), ("1.2.0".into(), None));

@@ -405,7 +405,7 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 8px 16px;
   max-width: 100%;
   padding: 6px 10px;
   border: 1px solid var(--line2);
@@ -506,13 +506,6 @@
 .crop-lock-interior:has(input:focus-visible) {
   outline: 2px solid color-mix(in srgb, var(--ember) 72%, #fff);
   outline-offset: 1px;
-}
-
-.crop-sep {
-  width: 1px;
-  height: 20px;
-  background: var(--line);
-  flex: none;
 }
 
 .crop-pixels {

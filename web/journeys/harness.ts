@@ -182,6 +182,7 @@ export class PageHealthGuard {
   readonly pageErrors: string[] = []
   readonly http5xx: string[] = []
   private expected = new Set<string>()
+  private readonly answers: { method: string; path: RegExp; status: number }[] = []
 
   constructor(private readonly page: Page) {
     // Bridge DOM SecurityPolicyViolationEvents into console.error so CSP blocks (including
@@ -197,6 +198,7 @@ export class PageHealthGuard {
       if (msg.type() === "error") {
         // What Chromium says of a refused request doesn't name it.
         const { url } = msg.location()
+        if (this.answers.some((one) => msg.text().includes(`status of ${one.status}`) && one.path.test(URL.parse(url)?.pathname ?? ""))) return
         const text = msg.text().startsWith("Failed to load resource") ? `${msg.text()} ${url}` : msg.text()
         if (![...this.expected].some((expected) => text.includes(expected))) {
           this.consoleErrors.push(text)
@@ -213,6 +215,7 @@ export class PageHealthGuard {
       this.pageErrors.push(String(err))
     })
     page.on("response", (res) => {
+      if (this.answers.some((one) => res.status() === one.status && res.request().method() === one.method && one.path.test(new URL(res.url()).pathname))) return
       if (res.status() >= 500 && !(res.status() === 503 && this.expected.has(NO_ANSWER))) {
         this.http5xx.push(`${res.status()} ${res.request().method()} ${res.url()}`)
       }
@@ -230,6 +233,11 @@ export class PageHealthGuard {
   /** Temporarily permit requests that reach no Calcifer, or one on its way out (503), as it restarts. */
   expectNoAnswer<T>(fn: () => Promise<T>): Promise<T> {
     return this.expecting(NO_ANSWER, () => this.expecting("status of 503", fn))
+  }
+
+  /** Permit this answer to this request alone, whenever it comes and as often as the page asks again: the runner has no model to answer it. */
+  expectAnswer(method: string, path: RegExp, status: number): void {
+    this.answers.push({ method, path, status })
   }
 
   private async expecting<T>(text: string, fn: () => Promise<T>): Promise<T> {

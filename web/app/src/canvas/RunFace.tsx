@@ -356,7 +356,7 @@ export function RunDone({ view, number }: { view: NodeRecord; number: number }) 
       </p>
       <p className="face-state">
         <b>
-          <span className="face-words">{made ? `${sentence(view.asset?.noun ?? "take")} ${made.number} finished${ms ? ` in ${short(ms / 1000)}` : ""}` : ""}</span>
+          <span className="face-words">{made ? `v${made.number} finished${ms ? ` in ${short(ms / 1000)}` : ""}` : ""}</span>
         </b>
       </p>
     </div>

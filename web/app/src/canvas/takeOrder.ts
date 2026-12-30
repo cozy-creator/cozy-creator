@@ -39,7 +39,6 @@ export interface NodeTakesProjection<D extends TakeDraftLike = TakeDraftLike> {
 export function projectNodeTakes<D extends TakeDraftLike = TakeDraftLike>(
   view: NodeRecord,
   drafts: readonly D[] = [],
-  draftCount = drafts.length,
 ): NodeTakesProjection<D> {
   const asset = view.asset
   if (!asset) {
@@ -52,7 +51,8 @@ export function projectNodeTakes<D extends TakeDraftLike = TakeDraftLike>(
   // A box whose upscale alone is on its way has no take coming: the upscale is said on its take.
   const upscaling = view.asset?.prefixes?.some((take) => take.upscaling?.length)
   const waiting = !allPending.length && !making.length && (Boolean(view.ui.queued) && !upscaling || isRenderAsked(view))
-  const items = orderTakes({ waiting, pending, making, versions, lastNumber: asset.last_number, drafts: look ? [] : drafts })
+  // A box whose model was undone has nothing to draft.
+  const items = orderTakes({ waiting, pending, making, versions, lastNumber: asset.last_number, drafts: look || !canDraftNewTake(asset) ? [] : drafts })
   const highestNumber = Math.max(asset.last_number, ...items.map((item) => item.number))
   const hasTakes = Boolean(
     view.ui.here &&
@@ -63,7 +63,6 @@ export function projectNodeTakes<D extends TakeDraftLike = TakeDraftLike>(
           pending.length ||
           making.length ||
           waiting ||
-          draftCount > 0 ||
           canDraftNewTake(asset)),
   )
   return { pending, making, waiting, items, highestNumber, hasTakes }
@@ -77,8 +76,8 @@ export function projectNodeTakes<D extends TakeDraftLike = TakeDraftLike>(
  * - Hidden on plain tool-less text notes and tool-less empty media boxes so Focus reclaims
  *   the 280px rail width.
  */
-export function shouldShowTakesRail(view: NodeRecord, draftCount = 0): boolean {
-  return projectNodeTakes(view, [], draftCount).hasTakes
+export function shouldShowTakesRail(view: NodeRecord): boolean {
+  return projectNodeTakes(view).hasTakes
 }
 
 export interface TakeVersionLike {

@@ -250,7 +250,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   return {
     struck, literalWords,
     title: view.localName,
-    version: asset?.kind !== "text" && shown?.number !== undefined ? [`v${shown.number}`, pickedUpscale(versionIn(asset, shown.number))?.size].filter(Boolean).join(" · ") : undefined,
+    version: [asset?.starred && "★", ...(asset?.kind !== "text" && shown?.number !== undefined ? [`v${shown.number}`, pickedUpscale(versionIn(asset, shown.number))?.size] : [])].filter(Boolean).join(" · ") || undefined,
     state: view.entity ? view.ui.linked === "failed" ? "failed" : view.ui.linked === "making" ? "running" : null : viewState(view),
     unseen: asset?.unseen?.length ?? 0, kind, picture: output, references, words, note,
     unused,

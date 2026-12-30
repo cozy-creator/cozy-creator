@@ -8,7 +8,7 @@ import { diskBytes } from "../panels/format"
 import { Order } from "../panels/machines/Rent"
 import { order, place } from "../panels/machines/order"
 import { useRemovable } from "../panels/machines/removable"
-import { called, named, stableName } from "../panels/machines/words"
+import { named, stableName } from "../panels/machines/words"
 import type { Project } from "../types"
 import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
@@ -197,7 +197,7 @@ function RentFor({ name, again, onRented }: { name: string; again?: Card; onRent
       const { said } = only?.length ? await client.setMachines(id, [...only, rental]) : {}
       if (said?.length) here(said.join(" "), undefined, { box: name })
     } catch (error) {
-      here(`${called(machine)} is rented, but this project doesn't render on it yet`, error)
+      here("The new rental doesn't belong to this project's machines yet", error, { box: name })
     }
   }
   if (now.state !== "idle") return <Order onRented={(machine) => void rented(machine)} />

@@ -11,6 +11,7 @@
 static ALLOCATOR: platform::heap::Counted<mimalloc::MiMalloc> = platform::heap::Counted(mimalloc::MiMalloc);
 
 fn main() -> std::process::ExitCode {
+    build_stamp::hand_down();
     // Every role may hold a prompt, a passphrase or a project's data: none writes a core, nor what it starts (cl-1585).
     let _ = platform::private_exec::limit_own_cores();
     if let Some(code) = project_mount::run_supervisor() { std::process::exit(code); }
@@ -32,7 +33,7 @@ fn main() -> std::process::ExitCode {
         return cozy_runtime::run_wasm_gpu_worker_from_args(peek_args);
     }
     // Where this cozy started from, before an update can rename another build over it (cl-981); `machine serve` says a failure.
-    let _ = platform::exe::record(api::VERSION);
+    let _ = platform::exe::record(api::version());
     // This binary embeds `cozy-runtime` behind `__cozy_runtime`, so Engine may fall back to it when no standalone override exists (#4429).
     engine::enable_multi_call_runtime();
     // Built-in manifests and typed `Request::spawn` child calls share the one verified

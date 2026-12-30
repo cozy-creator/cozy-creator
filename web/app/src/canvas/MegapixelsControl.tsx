@@ -111,7 +111,7 @@ function ContinuousMegapixelsBar({ name, toolId, spec }: { name: string; toolId:
         title={field.label}
         onClick={() => (open ? closePopover() : setOpen(true))}
       >
-        <span>{pillLabel}</span>
+        <span>{pillLabel === "Auto" ? `Auto ${spec.unit}` : pillLabel}</span>
         <span className="mp-caret" aria-hidden="true">▾</span>
       </button>
       {open && (

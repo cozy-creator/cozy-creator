@@ -968,7 +968,7 @@ pub(crate) mod tests {
                 return v1::StatusFrame { node, ..Default::default() };
             }
             v1::StatusFrame {
-                node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::RELEASE.into(), capabilities: vec![v1::node_cap::OBJECTS_BATCH.into()], ..node },
+                node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::release().into(), capabilities: vec![v1::node_cap::OBJECTS_BATCH.into()], ..node },
                 gpus: vec![v1::Gpu { name: "NVIDIA H100".into(), memory_bytes: 80 << 30, ..Default::default() }],
                 serving_gpus: 1,
                 queue: Some(vec![]),

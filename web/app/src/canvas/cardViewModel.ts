@@ -28,7 +28,7 @@ import { isVideoTimelineNode } from "./timeline/opens"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
 
 /** An empty box for a picture, a video or a sound whose model was taken off: it asks for one. */
-const wantsModel = (asset: Asset) => ["image", "video", "audio"].includes(asset.kind) && !asset.fields?.character && !asset.sha256 && !asset.prefixes?.some((version) => !version.failure)
+export const wantsModel = (asset: Asset) => ["image", "video", "audio"].includes(asset.kind) && !asset.fields?.character && !asset.sha256 && !asset.prefixes?.some((version) => !version.failure)
 
 /** How wide a picture is asked for while the canvas is drawn in on it. */
 export const HERE_THUMB = 960
@@ -44,7 +44,7 @@ export interface EditTargetImage {
 }
 
 export interface SavedFramePill {
-  readonly label: "Outpaint · Interior locked" | "Edit frame" | "Crop frame"
+  readonly label: "Expanded · picture kept" | "Expanded" | "Cropped"
   readonly dimensions?: string
   readonly canAdjust: boolean
 }
@@ -118,7 +118,6 @@ export interface CardViewModelInput {
   readonly editTargetImg: EditTargetImage | null
   /** The picture that a tool without words asks for, while it's written (`pictureInFrame`). */
   readonly pictureInFrame?: { readonly width: number; readonly height: number } | null
-  readonly draftCount: number
   readonly hasRefs: boolean
 }
 
@@ -136,7 +135,6 @@ export interface CardViewModel {
   /** The picture shown is only on this page yet: it can be cropped once it's saved. */
   readonly saving: boolean
   readonly isCropping: boolean
-  readonly editMode: boolean
   readonly fitted: boolean
   readonly frameAspect: number
   readonly framePixels?: { readonly width: number; readonly height: number }
@@ -156,7 +154,6 @@ export interface CardViewModel {
   readonly showUnderBody: boolean
   readonly showBar: boolean
   readonly showAssetEdit: boolean
-  readonly showTakeName: boolean
   readonly showStatus: boolean
   readonly hasRefs: boolean
   readonly hasTakes: boolean
@@ -239,7 +236,7 @@ export function shapeFallback(field: ToolField): string {
  * and root CSS classes.
  */
 export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
-  const { view, tools, drawn, draftCount, hasRefs } = input
+  const { view, tools, drawn, hasRefs } = input
   const name = input.name ?? view.localName
   const asset = view.asset
   const here = Boolean(view.ui.here)
@@ -316,7 +313,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
       : (asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)) &&
     !looking
 
-  const hasTakes = projectNodeTakes(view, [], draftCount).hasTakes
+  const hasTakes = projectNodeTakes(view).hasTakes
   const showApproved = Boolean(
     here &&
       !isEditingWords &&
@@ -341,9 +338,9 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
       ? {
           label: isOutpaintRect(savedEditFrame)
             ? savedEditFrame.preserve_interior
-              ? "Outpaint · Interior locked"
-              : "Edit frame"
-            : "Crop frame",
+              ? "Expanded · picture kept"
+              : "Expanded"
+            : "Cropped",
           dimensions: savedFrameDims ? `${savedFrameDims.pxW}×${savedFrameDims.pxH}` : undefined,
           canAdjust: canCrop,
         }
@@ -443,7 +440,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     canCrop,
     saving,
     isCropping,
-    editMode: Boolean(editTargetImg),
     fitted: !failedTake && asset?.kind !== "text",
     frameAspect,
     framePixels,
@@ -469,7 +465,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
         asset?.tool &&
         (canDraftNewTake(asset) ? editing : asset.kind !== "image" || editing),
     ),
-    showTakeName: Boolean(asset && asset.kind !== "image" && !isEditingWords && !isTimeline),
     showStatus: !looking,
     hasRefs,
     hasTakes,

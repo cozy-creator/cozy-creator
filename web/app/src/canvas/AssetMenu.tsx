@@ -1,8 +1,9 @@
-import { useCallback } from "react"
+import { useCallback, useState } from "react"
 import type { MainFile } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { Menu } from "../ui/Menu"
 import { useSignal } from "../ui/signal"
+import { useBoard } from "./board/context"
 import { useCanvasStore, useElement } from "./context"
 import { actionsOn, upscales } from "./finished"
 import { downloadable } from "./Media"
@@ -52,7 +53,9 @@ export function AssetMenu() {
 function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; number?: number }) {
   const { client } = useConnection()
   const store = useCanvasStore()
+  const board = useBoard()
   const view = useElement(name)
+  const [selected] = useState(() => board.getNodes().filter((node) => node.selected).map((node) => node.data.name))
   const close = useCallback(() => store.menu.set(null), [store])
   const asset = view?.asset
   // The box saves as its name, `hei.png`; a take as its version's, `hei.2.png`.
@@ -74,6 +77,25 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
       <Menu x={x} y={y} label={`${name}.${number}'s menu`} close={close}>
         <TakeActions name={name} number={number} x={x} y={y} close={close} />
         {download}
+      </Menu>
+    )
+  }
+  // On one of several that are selected, it's for all of them.
+  if (selected.length > 1 && selected.includes(name)) {
+    const all = selected.flatMap((one) => store.get(one)?.asset ?? [])
+    const on = !all.every((one) => one.starred)
+    const rows: [string, () => void][] = [
+      [on ? "Star" : "Unstar", () => selected.forEach((one) => store.star(one, on))],
+      ["Duplicate", () => store.ports.duplicate(selected)],
+      ["Delete", () => store.remove(selected)],
+    ]
+    return (
+      <Menu x={x} y={y} label={`The menu of ${selected.length} boxes`} close={close}>
+        {rows.map(([label, run]) => (
+          <button key={label} type="button" role="menuitem" className={label === "Delete" ? "danger" : undefined} onClick={() => { run(); close() }}>
+            {label} {selected.length} boxes
+          </button>
+        ))}
       </Menu>
     )
   }
