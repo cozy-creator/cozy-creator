@@ -67,8 +67,8 @@ async fn a_canceled_update_changes_nothing_and_starts_when_asked_again() {
             }
         }).await.expect("no update to cancel")
     };
-    // One in development, as this is, or kept up by hand only says what's needed.
-    assert_eq!(cozy::update(&api, "acme/lantern", lacking(">=0.99.0"), lantern()).await.unwrap_err(), lacking(">=0.99.0"));
+    // One in development, as this is but for a release's own tests, or kept up by hand only says what's needed.
+    if cozy::by_hand(&api) { assert_eq!(cozy::update(&api, "acme/lantern", lacking(">=0.99.0"), lantern()).await.unwrap_err(), lacking(">=0.99.0")); }
     let mut before = None;
     for _ in 0..2 {
         let (to, run) = cozy::update_for(&api, "acme/lantern", lacking(">=0.99.0"), lantern()).await.unwrap();
@@ -94,11 +94,11 @@ async fn a_canceled_update_changes_nothing_and_starts_when_asked_again() {
     assert_eq!(major.code, "cozy_major_needed");
     close(&api);
     let temp = tempfile::tempdir().unwrap();
-    let api = build_test_api_updated_from(temp.path(), Some(releases("0.1.0")));
+    let api = build_test_api_updated_from(temp.path(), Some(releases("0.0.9")));
     let none = cozy::update_for(&api, "acme/lantern", lacking(">=0.99.0"), lantern()).await.unwrap_err();
     assert_eq!(none.message, format!("acme/lantern needs Cozy 0.99.0 or newer, and the newest there is is {}. It isn't installed.", ::api::RELEASE));
     // An older one would meet it, and this one never goes back.
-    let older = lacking("<0.2");
+    let older = lacking("<0.1");
     assert_eq!(cozy::update_for(&api, "acme/lantern", older.clone(), lantern()).await.unwrap_err(), older);
     assert!(api.calcifer.store().unsettled_here().unwrap().is_empty());
     close(&api);

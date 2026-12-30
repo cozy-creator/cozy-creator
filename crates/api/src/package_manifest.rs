@@ -632,7 +632,7 @@ pub struct PackageManifest {
     /// Canonical immutable SemVer version (`"0.14.0"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release: String,
-    /// Minimum compatible `cozy` SemVer requirement (e.g. `">=0.29.0"`).
+    /// Minimum compatible `cozy` SemVer requirement (e.g. `">=0.1.0"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cozy: Option<String>,
     /// First-party model family served by `cozy-runtime` (mutually exclusive with `module`).
@@ -1162,7 +1162,7 @@ pub fn extract_prompting(document: &Value) -> BTreeMap<String, PromptProfileSet>
 
 /// Verify that `current_version` (e.g. `env!("CARGO_PKG_VERSION")`, possibly carrying `-dev`
 /// or `-rc.N` prerelease metadata on RC branches) satisfies a manifest's `cozy` SemVer requirement
-/// (e.g. `">=0.29.0"`).
+/// (e.g. `">=0.1.0"`).
 pub fn check_cozy_compat(req_str: &str, current_version: &str) -> Result<(), String> {
     let trimmed = req_str.trim();
     if trimmed.is_empty() {
