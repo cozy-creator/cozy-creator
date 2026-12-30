@@ -702,6 +702,41 @@ mod tests {
         assert_eq!(refiner.video_sigmas[5], 0.0);
     }
 
+    /// Numbers from the original's `FlowUniPCMultistepScheduler` on the same made-up velocity.
+    #[test]
+    fn the_preview_solver_goes_where_the_originals_does() {
+        for (schedule, sigmas, times, end) in [
+            (
+                DualStreamSchedule::preview_114b(0).unwrap(),
+                [0.999857, 0.9984151, 0.8747811, 0.0659754],
+                [0.999, 0.998, 0.874, 0.065],
+                [-0.062_101_87, -0.757_102_7, 3.544_757_4],
+            ),
+            (
+                DualStreamSchedule::refiner_7b(0).unwrap(),
+                [0.9997998, 0.952154, 0.8820933, 0.5552468],
+                [0.999, 0.952, 0.882, 0.555],
+                [-0.281_249_6, -0.857_623_2, 3.789_597],
+            ),
+        ] {
+            let n = schedule.steps;
+            for (i, at) in [0, 1, n / 2, n - 1].into_iter().enumerate() {
+                assert!((schedule.video_sigmas[at] - sigmas[i]).abs() < 1e-6);
+                assert!((schedule.video_times[at] - times[i]).abs() < 1e-6);
+            }
+            let (mut solver, _) = schedule.solvers().unwrap();
+            let mut x = vec![0.5_f32, -1.25, 2.0];
+            for i in 0..n {
+                let k = schedule.video_times[i];
+                let v = [(3.0 * x[0]).sin() + k, x[1] * (1.0 - k), x[2].cos() - 2.0 * k * k];
+                solver.step(i, &mut x, &v).unwrap();
+            }
+            for (got, want) in x.iter().zip(end) {
+                assert!((got - want).abs() < 2e-4, "{n} steps: {x:?} against {end:?}");
+            }
+        }
+    }
+
     #[test]
     fn euler_step_i2v_hold_cfg_merge_and_clip_lengths() {
         // Exact Euler update + I2V first-frame clamp.

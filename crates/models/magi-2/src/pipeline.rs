@@ -381,7 +381,8 @@ fn read_noise(path: &Path, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
 }
 
 fn write_capture(path: &Path, tensors: &[(&str, &[usize], &[f32])]) -> Result<()> {
-    let bytes = strassen_model::adapters::encode_f32_safetensors(&Default::default(), tensors, usize::MAX)?;
+    let bytes = strassen_model::adapters::encode_f32_safetensors(&Default::default(), tensors, usize::MAX)
+        .map_err(|e| Magi2Error::Io(e.to_string()))?;
     Ok(std::fs::write(path, bytes)?)
 }
 
