@@ -9,7 +9,7 @@ import type { CanvasStore } from "../CanvasStore"
 import { room, seen } from "../room"
 import { focusedAssetPath } from "../focusedRename"
 import type { Box } from "../graph"
-import { aspectOf, bodyBox, HEAD, shownOf, takingOf } from "../shown"
+import { aspectOf, bodyBox, HEAD, onlyFailed, shownOf, takingOf, viewedTake } from "../shown"
 import { keys, stepZoom, ZOOMS, type ZoomItem } from "../ZoomControl"
 import {
   computeFocusViewport,
@@ -149,31 +149,40 @@ export function useFocusCameraController({
     fallbackRef.current = undefined
   }, [])
 
+  /** The take a person looked at stays the one that shows, as Focus opens and closes, unless a newer one was made meanwhile. */
+  const stays = useCallback((name: string) => {
+    const rec = store.get(name)
+    store.view(name, rec && !rec.ui.newer ? viewedTake(rec)?.number : undefined)
+  }, [store])
+
+  /** Focus is off box `name`: on the canvas again, or on another box. */
+  const closed = useCallback((name: string) => {
+    store.snapshotActiveDraft(name)
+    void store.save(name)
+    store.patchUi(name, {
+      here: undefined,
+      hereWords: undefined,
+      focusTab: undefined,
+      newTimeline: undefined,
+      tabBadge: undefined,
+      focusedShotId: undefined,
+      backTo: undefined,
+      characterLook: undefined,
+      characterDraft: undefined,
+      characterPreview: undefined,
+      characterSheet: undefined,
+    })
+    stays(name)
+  }, [store, stays])
+
   const releaseStoreFocus = useCallback(() => {
     travelRef.current = null
     const held = store.inPlace
     store.inPlace = null
-    if (held) {
-      store.snapshotActiveDraft(held.name)
-      void store.save(held.name)
-      store.patchUi(held.name, {
-        here: undefined,
-        hereWords: undefined,
-        focusTab: undefined,
-        newTimeline: undefined,
-        tabBadge: undefined,
-        focusedShotId: undefined,
-        backTo: undefined,
-        characterLook: undefined,
-        characterDraft: undefined,
-        characterPreview: undefined,
-        characterSheet: undefined,
-      })
-      store.view(held.name)
-    }
+    if (held) closed(held.name)
     store.focusEntering.set(false)
     store.focusedName.set(null)
-  }, [store])
+  }, [store, closed])
 
   const dispatchRef = useRef<(event: FocusCameraEvent) => void>(() => {})
 
@@ -185,23 +194,7 @@ export function useFocusCameraController({
           return
 
         case "commit_previous":
-          if (store.inPlace?.name === cmd.name) {
-            store.snapshotActiveDraft(cmd.name)
-            void store.save(cmd.name)
-            store.patchUi(cmd.name, {
-              here: undefined,
-              hereWords: undefined,
-              focusTab: undefined,
-              newTimeline: undefined,
-              tabBadge: undefined,
-              focusedShotId: undefined,
-              backTo: undefined,
-              characterLook: undefined,
-              characterDraft: undefined,
-              characterPreview: undefined,
-              characterSheet: undefined,
-            })
-          }
+          if (store.inPlace?.name === cmd.name) closed(cmd.name)
           return
 
         case "set_rest_zoom":
@@ -221,14 +214,14 @@ export function useFocusCameraController({
           if (!view?.asset) return
           const owner = { name: cmd.name }
           store.inPlace = owner
-          store.view(cmd.name)
+          stays(cmd.name)
           const activeTakes = takingOf(view)
           const inFlight = activeTakes.length > 0 || Boolean(view.asset.making?.length)
           const hasRendered = Boolean(view.asset.prefixes?.some((version) => !version.failure) || view.asset.sha256)
           const chat = Boolean(store.chatOf(cmd.name))
           const onChat = opensOnChat(view)
           const isTimeline = onChat || hasTimeline(view)
-          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character && !isTimeline
+          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character && !isTimeline && !onlyFailed(view)
           if (words) {
             store.focusing = cmd.name
             store.ensureDraftForLive(cmd.name)
@@ -326,7 +319,7 @@ export function useFocusCameraController({
           return
       }
     },
-    [store, flow, setShut, clearFallback, releaseStoreFocus, glide],
+    [store, flow, setShut, clearFallback, releaseStoreFocus, glide, stays, closed],
   )
 
   const dispatch = useCallback(

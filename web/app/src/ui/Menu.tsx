@@ -40,11 +40,15 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
       window.removeEventListener("keydown", key, true)
     }
   }, [close])
-  // At the pointer, and moved only as far as it needs to be whole.
+  // At the pointer, and moved only as far as it needs to be whole, also when a longer line comes into it later.
   const [{ left, top }, setAt] = useState({ left: x, top: y })
   useLayoutEffect(() => {
-    const { offsetWidth, offsetHeight } = shell.current!
-    setAt({ left: Math.max(8, Math.min(x, window.innerWidth - offsetWidth - 8)), top: Math.max(8, Math.min(y, window.innerHeight - offsetHeight - 8)) })
+    const held = shell.current!
+    const fit = () => setAt({ left: Math.max(8, Math.min(x, window.innerWidth - held.offsetWidth - 8)), top: Math.max(8, Math.min(y, window.innerHeight - held.offsetHeight - 8)) })
+    fit()
+    const grows = new ResizeObserver(fit)
+    grows.observe(held)
+    return () => grows.disconnect()
   }, [x, y])
   return createPortal(
     <m.div
@@ -52,6 +56,11 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
       className="asset-menu"
       role="menu"
       aria-label={label}
+      // Opened by a key that some systems answer as it's let go: its own menu is there by then.
+      onContextMenu={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+      }}
       initial={{ opacity: 0, y: -4, scale: 0.96 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={POPOVER_TRANSITION}

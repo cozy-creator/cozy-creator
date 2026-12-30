@@ -1,10 +1,11 @@
 import { UpscaleSign } from "./UpscaleSign"
-import { type CSSProperties, useState } from "react"
+import { type CSSProperties, type MouseEvent, useEffect, useRef, useState } from "react"
 import type { MainFile, Tool } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
 import { AUTO_TOOL_LABEL, isAutoTool } from "../autoRoute"
 import type { CarriedFile } from "../CanvasStore"
+import { isFramed } from "../cardViewModel"
 import { useCanvasStore, useDraftTakes } from "../context"
 import { fieldsOf, mainText } from "../controls"
 import { useDragScroll } from "../dragScroll"
@@ -17,7 +18,7 @@ import { activeTakeOf, makingShape, shownOf, takeScope, toolName, viewedFailedVe
 import type { NodeRecord } from "../state"
 import { projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
-import { rowsIn, took } from "../text"
+import { chipWords, rowsIn, took, withMentions } from "../text"
 
 type Version = NonNullable<NonNullable<NodeRecord["asset"]>["prefixes"]>[number]
 
@@ -99,7 +100,8 @@ function draftPromptSummary(
         })
         .find(Boolean) ?? ""
     : ""
-  return truncatePromptPreview(rawMainPrompt || fallbackBeatPrompt, 54)
+  const words = withMentions(rawMainPrompt || fallbackBeatPrompt).map((part) => (part.mention ? chipWords(part.text.slice(1, -1), fields) : part.text)).join("")
+  return truncatePromptPreview(words, 54)
 }
 
 /** Collapse the rail without unmounting its queue, changing the selected take or moving a viewer. */
@@ -135,8 +137,13 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
   const shown = look ? (view.ui.characterDraft ? null : shownOf(view)) : onWords || watch ? null : shownOf(view)
   const viewedFailed = onWords || watch ? null : viewedFailedVersion(view)
   const { drafts, activeDraftId } = useDraftTakes(name)
-  const { items, hasTakes } = projectNodeTakes(view, look ? [] : drafts, drafts.length)
+  const { items, hasTakes } = projectNodeTakes(view, look ? [] : drafts)
   const canDraft = newTake !== undefined || store.startsTakes(name)
+  // Opened on a take far down its row, that take is in sight.
+  const rail = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    rail.current?.querySelector(".take.on")?.scrollIntoView({ block: "nearest" })
+  }, [view.id, hasTakes])
   if (!hasTakes) return null
   const isImage = asset.kind === "image"
   const isVideo = asset.kind === "video"
@@ -167,6 +174,12 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
     store.pickTake(name, number)
     if (watch) store.clearWatch(name)
   }
+  const framed = isFramed(asset)
+  const menuOf = (event: MouseEvent, number: number) => {
+    event.preventDefault()
+    event.stopPropagation()
+    store.menu.set({ name, x: event.clientX, y: event.clientY, number })
+  }
   const selectDraft = (draftId: string) => {
     if (Boolean(onWords) && !watch && activeDraftId === draftId) {
       focusPromptEditor(name)
@@ -178,8 +191,9 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
   return (
     <>
     <RailToggle />
-    <div aria-label="Takes" ref={list} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
-      <div className="takes canvas-control">
+    {/* What's right-clicked here is a tile, never the take in view: one without a menu has none. */}
+    <div aria-label="Takes" ref={list} onContextMenu={framed ? (event) => { event.preventDefault(); event.stopPropagation() } : undefined} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
+      <div ref={rail} className="takes canvas-control">
         {canDraft && (
           <button
             type="button"
@@ -347,6 +361,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                   data-failed="true"
                   style={hasMediaRail ? (comingTile ?? tileOf(defaultMediaRatio)) : undefined}
                   onClick={() => pick(version.number)}
+                  onContextMenu={framed ? (event) => menuOf(event, version.number) : undefined}
                 >
                   <span className="take-failed-body">
                     <span className="take-failed-head">
@@ -382,10 +397,8 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                 onClick={() => pick(version.number)}
                 onDoubleClick={() => store.toggleApproved(name, version.number)}
                 onContextMenu={(event) => {
-                  if (!version.main || !downloadable(version.main)) return
-                  event.preventDefault()
-                  event.stopPropagation()
-                  store.menu.set({ name, x: event.clientX, y: event.clientY, number: version.number })
+                  if (!framed && (!version.main || !downloadable(version.main))) return
+                  menuOf(event, version.number)
                 }}
               >
                 {version.main && !version.main.absent ? (

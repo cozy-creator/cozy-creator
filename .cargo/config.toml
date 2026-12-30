@@ -1,0 +1,3 @@
+[env]
+# SQLite keeps its temporary data in memory, whatever a connection asks for (`platform::durable::sealed` checks it).
+LIBSQLITE3_FLAGS = { value = "-DSQLITE_TEMP_STORE=3", force = true }

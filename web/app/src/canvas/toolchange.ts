@@ -6,8 +6,8 @@ import { mentionsIn, rowsIn, textsIn } from "./text"
 import { isAutoTool } from "./autoRoute"
 import { FIELD, timelineTool } from "./timeline/opens"
 
-// What a tool going on, off or swapped does to a box, worked out here so the box shows it at once. Calcifer does the same to the file (`with_tool`). A tool coming
-// off takes its fields and what they held with it (Paul, 11-06), and Undo puts them back; its pictures, takes, approval and description stay. This holds no state.
+// What a tool going on or swapped does to a box, worked out here so the box shows it at once. Calcifer does the same to the file (`with_tool`). A swapped one
+// takes its own fields and what they held with it, and Undo puts them back; its pictures, takes, approval and description stay. This holds no state.
 
 type Fields = Record<string, unknown>
 
@@ -15,7 +15,7 @@ type Fields = Record<string, unknown>
 export interface ToolStep {
   /** What the box shows now. */
   row: Partial<Asset>
-  /** What's sent: `tool`, `""` taking it off, and the fields that go with it. */
+  /** What's sent: `tool`, and the fields that go with it. */
   tool: string
   fields: Fields
   /** The step that undoes this. */
@@ -318,48 +318,3 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   back.fields = Object.fromEntries(Object.keys(send).map((field) => [field, fields[field] ?? null]))
   return { row: { ...row, fields: shown }, tool: tool.id, fields: send, back, lost }
 }
-
-/** Its tool coming off leaves the box's kind and its words: where `from`, that tool, held them (folding any legacy fields into `prompt`), or on a box of words as its text. */
-export function comingOff(asset: Asset, fields: Fields, from: Tool | undefined): ToolStep {
-  const primary = mainText(from ? from.fields : fromFields(fields))?.field
-  const target =
-    asset.kind === "text"
-      ? "text"
-      : !primary || primary === "instructions" || LEGACY_H3_SET.has(primary)
-        ? "prompt"
-        : primary
-  const transferred = promptTransfer(fields, from, target)
-  const finalWords = target in transferred ? transferred[target] : fields[target]
-  const hasWords = hasPromptContent(finalWords)
-  // Named in what's sent, they stay as the rest of what the tool asked goes (folding legacy fields into `prompt`/`text`).
-  const kept: Fields =
-    asset.kind !== "text"
-      ? { ...transferred, ...(hasWords ? { [target]: finalWords } : {}) }
-      : { ...transferred, ...(hasWords && !(target in transferred) ? { text: finalWords } : {}) }
-  const shownKept: Fields = hasWords && asset.kind !== "text" ? { [target]: finalWords } : {}
-  const own = {
-    ...Object.fromEntries(Object.entries(fields).filter(([field]) => OWN.includes(field))),
-    ...shownKept,
-    node_kind: asset.kind,
-  }
-  const gone = Object.keys(fields).filter((field) => !OWN.includes(field))
-  const back: ToolStep["back"] = {
-    row: rowBack(asset),
-    tool: asset.tool ?? "",
-    fields: {
-      ...Object.fromEntries(Object.keys(kept).map((field) => [field, fields[field] ?? null])),
-      ...Object.fromEntries(gone.map((field) => [field, fields[field]])),
-      node_kind: fields.node_kind ?? null,
-    },
-  }
-  if (holdsPictures(asset)) return { row: { tool: undefined, standing: "current", fields: own, timeline: undefined }, tool: "", fields: { ...kept, node_kind: asset.kind }, back, lost: [] }
-  if (asset.kind !== "text") return { row: { tool: undefined, kind: asset.kind, noun: asset.noun, standing: "missing", fields: own, timeline: undefined }, tool: "", fields: { ...kept, node_kind: asset.kind }, back, lost: [] }
-  return {
-    row: { tool: undefined, kind: "text", noun: "version", standing: "current", fields: { ...own, text: hasWords ? finalWords : "" } },
-    tool: "",
-    fields: kept,
-    back: { ...back, fields: { ...back.fields, text: fields.text ?? null } },
-    lost: [],
-  }
-}
-

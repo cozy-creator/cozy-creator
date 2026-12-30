@@ -52,15 +52,6 @@ import { carriedFile } from "./carry"
 import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
 import { type Acting, type TakeAction, takeActions, takeIn } from "./finished"
 import { asKind, modelFor, paletteEntries, toolFitsNode } from "./palette"
-import {
-  DETACH_NUDGE_X,
-  canAttachNode,
-  canHostNode,
-  computeAttachedLayouts,
-  findAttachTarget,
-  shouldDetachOnDrag,
-  type HostCandidate,
-} from "./attach"
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
@@ -86,7 +77,6 @@ import {
   bodyBox,
   bodyWidth,
   canvasBox,
-  faceOf,
   heightFor,
   hexOf,
   latestSucceededVersion,
@@ -140,12 +130,11 @@ import {
 } from "./draftTakes"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
 import { indefiniteArticle, isEditPlate, mentionsIn, mentionsMoved, mentionsSaid, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
-import { clipOf, wire } from "./timeline/model"
+import { clipOf, cutFields, cutShape } from "./timeline/model"
 import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
   addOnsOn,
-  comingOff,
   goingOn,
   hiddenFieldsClearedOnSwitch,
   holdsPictures,
@@ -254,12 +243,6 @@ export {
 export type ElementNode = CanvasNode
 
 /** A box that takes elements dragged onto it, at a point: a text at its caret, a slot. */
-export interface DropTarget {
-  over(names: string[], x: number, y: number): void
-  drop(names: string[], x: number, y: number): void
-  whyNot?(names: string[]): string | null
-}
-
 /** A take or version carried out of its box. */
 export interface CarriedFile {
   sha256: string
@@ -498,14 +481,11 @@ export class CanvasStore {
   /** What's typed for a finished take's action, by box, take and tool, till Calcifer has it: here alone, as the project may be encrypted. */
   readonly asking = signal<ReadonlyMap<string, Saying>>(new Map())
   readonly focusedName = signal<string | null>(null)
-  readonly snapPreview = signal<{ note: string; host: string; slot: Box } | null>(null)
   readonly servedRevision = signal(0)
   readonly focusEntering = signal(false)
   readonly drawn = signal(false)
   readonly estimates = signal<ReadonlyMap<string, BoxEstimate>>(new Map())
   readonly machineSet = signal("")
-  readonly refusing = signal<{ el: Element; why: string } | null>(null)
-  readonly dropTargets = new Map<Element, DropTarget>()
 
   readonly outbox: OutboxPort
   readonly history: PageHistory<Snap[]>
@@ -549,7 +529,6 @@ export class CanvasStore {
   private initialSelection: Set<string>
   /** The takes that cards showed as the project was left. */
   private initialViewed: Set<string>
-  private hotId: NodeId | null = null
   private typing: { id: NodeId; fields: string; edit: string } | null = null
   private pulling: { id: NodeId; was?: Box; field?: Field; shown: Set<NodeId> } | null = null
 
@@ -596,7 +575,6 @@ export class CanvasStore {
   private movesOwed = false
   private seen = false
   private gone = false
-  private overPart: Element | null = null
   private readonly lifecycle = new AbortController()
   /** What each answer of its chats was thought from, by turn, as this page heard it: it's only ever live, so nothing else keeps it. */
   private thoughts = new Map<string, string>()
@@ -782,13 +760,13 @@ export class CanvasStore {
         this.history.rekeyScope(`node_name:${nameKey(prev.localName)}`, `node:${nextBoxId}`, record.id)
       }
     }
-    if (prev && (prev.ui.viewed !== record.ui.viewed || prev.asset !== record.asset) && viewedTake(prev) !== viewedTake(record)) this.keepViewed()
+    if (prev && (prev.ui.viewed !== record.ui.viewed || prev.asset !== record.asset) && viewedTake(prev)?.id !== viewedTake(record)?.id) this.keepViewed()
   }
 
   /** A reload finds each card as it was looked at last (cl-1711). */
   private keepViewed() {
     const project = this.projectId
-    const viewed = [...this.records.values()].flatMap((rec) => viewedTake(rec) ?? [])
+    const viewed = [...this.records.values()].flatMap((rec) => viewedTake(rec)?.id ?? [])
     if (!project || !saveViewed(project, viewed)) return
     this.outbox.add({ view: `${project} viewed`, send: (once, action) => this.client.patchProjectView(project, { viewed }, { once, action }) })
   }
@@ -921,8 +899,6 @@ export class CanvasStore {
     this.pulling = null
     for (const timer of this.gliding.values()) clearTimeout(timer)
     this.gliding.clear()
-    this.snapPreview.set(null)
-    this.setHot(null)
     this.menu.set(null)
     for (const told of [...this.hearing]) told()
   }
@@ -960,7 +936,6 @@ export class CanvasStore {
     this.typing = null
     this.gesture = null
     this.pulling = null
-    this.hotId = null
     this.history.retire()
     // Single canonical map teardown!
     this.records.clear()
@@ -974,7 +949,6 @@ export class CanvasStore {
     this.runs.clear()
     this.byRun.clear()
     this.early.clear()
-    this.dropTargets.clear()
     this.carets.clear()
     this.owners.clear()
     this.landings.clear()
@@ -1014,7 +988,6 @@ export class CanvasStore {
     this.files.clear()
     this.hearing.clear()
     this.menu.set(null)
-    this.snapPreview.set(null)
     this.inPlace = null
     this.restZoom = null
     this.focusEntering.set(false)
@@ -1148,12 +1121,17 @@ export class CanvasStore {
   /** The shape a render makes while none is set: the one the words ask for, else its own. */
   private autoOf(rec: NodeRecord): { ratio?: number; from?: string; unread?: boolean } {
     const usual = this.usualShapeOf(rec)
-    const control = rec.asset && fieldsOf(rec.asset, this.tools.get()).find((held) => held.type === "shape")
+    const fields = rec.asset ? fieldsOf(rec.asset, this.tools.get()) : []
+    const control = fields.find((held) => held.type === "shape")
     const mode = resolveEnhancerMode(valueIn(rec, "rewriter"), this.rewriter)
     if (!usual.ratio || !control?.inferable || mode === "off") return usual
     const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
     const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
-    if (!rewrite) return { ...usual, unread: true }
+    if (!rewrite) {
+      // While what's typed is unread, the frame stays as the words before it had it, and the prompt where it is.
+      const typing = !usual.from && rec.ui.autoFrom === "your words" && textsIn(valueIn(rec, mainText(fields)?.field ?? "")).some((text) => text.trim())
+      return typing && rec.ui.auto ? { ratio: heldTo(control, rec.ui.auto), from: rec.ui.autoFrom, unread: true } : { ...usual, unread: true }
+    }
     const read = ratioOf(rewrite.inferred_params?.[control.field])
     return read ? { ratio: heldTo(control, read), from: "your words" } : usual
   }
@@ -1164,6 +1142,7 @@ export class CanvasStore {
     const fields = asset && makes(rec) ? fieldsOf(asset, tools) : []
     const control = fields.find((held) => held.type === "shape")
     if (!asset || !control) return {}
+    if (isEdit(asset)) return { ratio: ratioOf(cutShape(asset.timeline?.tracks[0]?.clips ?? [])) }
     if (!control.auto) return { ratio: heldTo(control, ratioOf(control.default) ?? 1) }
     const kind = lookupTool(tools, asset.tool, asset.kind)?.makes ?? asset.kind
     const shapeOf = (mention: string, media: string[]) => {
@@ -1300,6 +1279,12 @@ export class CanvasStore {
     this.setDrafts(id, next, settled.sent)
     if (next.activeDraftId !== active || next.drafts.length + settled.sent.length < drafts.length) void this.keepDrafts(id)
     if (!deepEqualDraftValue(cur, next)) this.notify(rec.localName)
+  }
+
+  /** What take `take` of box `name` was asked with in `field`, as it was typed, while it's on its way. */
+  sentIn(name: string, take: string, field: string): unknown {
+    const id = this.idOf(name)
+    return id && this.sentDrafts.get(id)?.find((draft) => draft.id === take)?.fields?.[field]
   }
 
   private setDrafts(id: NodeId, state: NodeDraftState, sent: readonly DraftTake[]) {
@@ -1874,23 +1859,26 @@ export class CanvasStore {
     const asset = rec?.asset
     if (!rec || !asset?.tool) return
     const { field, slot } = this.selfOf(asset)
-    const said = this.valueOf(rec.localName, field)
-    const words = typeof said === "string" ? said : ""
+    const held = this.valueOf(rec.localName, field)
+    const words = typeof held === "string" ? held : ""
     let next: string
     if (slot) {
       next = `<${SELF}.${number}>`
     } else {
       const hasEditTarget = this.editTargetOf(rec.localName) != null
       const editMention = `<edit:${SELF}.${number}>`
+      // Typed by its own name it's the box itself too, whichever way that's spelled.
+      const own = mentionsIn(words).filter((mention) => [SELF, nameKey(rec.localName)].includes(nameKey(baseOf(mention).replace(/\.\d+$/, ""))))
+      const edits = own.find(isEditMention)
+      const plain = own.find((mention) => mentionRoleOf(mention).kind === "reference")
+      const said = (mention: string, now: string) => (words.trim() === `<${mention}>` ? `${now} ` : words.replace(`<${mention}>`, now))
       const freshSelf = hasEditTarget ? `<${SELF}.${number}>` : editMention
       if (!words.trim()) {
         next = `${freshSelf} `
-      } else if (/<edit:self\.\d+>/i.test(words)) {
-        const replaced = words.replace(/<edit:self\.\d+>/i, editMention)
-        next = /^\s*<edit:self\.\d+>\s*$/i.test(words) ? `${replaced.trim()} ` : replaced
-      } else if (/<self\.\d+>/i.test(words)) {
-        const replaced = words.replace(/<self\.\d+>/i, freshSelf)
-        next = /^\s*<self\.\d+>\s*$/i.test(words) ? `${replaced.trim()} ` : replaced
+      } else if (edits) {
+        next = said(edits, editMention)
+      } else if (plain) {
+        next = said(plain, freshSelf)
       } else {
         next = `${freshSelf} ${words}`
       }
@@ -2019,32 +2007,15 @@ export class CanvasStore {
 
   private withMeta(
     base: { x: number; y: number; w?: number | null },
-    meta?: Partial<Pick<Card, "attached_to" | "collapsed">> | null,
+    meta?: Partial<Pick<Card, "collapsed">> | null,
   ): Card {
-    const attached_to = meta?.attached_to?.trim() || undefined
     const collapsed = Boolean(meta?.collapsed)
     return {
       x: base.x,
       y: base.y,
       ...(base.w != null ? { w: base.w } : {}),
-      ...(attached_to ? { attached_to } : {}),
       ...(collapsed ? { collapsed: true } : {}),
     }
-  }
-
-  private remapIncomingRow(row: Card): Card {
-    const target = row.attached_to?.trim()
-    if (!target) return row
-    const targetKey = nameKey(target)
-    // If an active renaming node's old server name matches `target` and no fresh node owns `target`, remap to its localName.
-    if (!this.byLocalName.has(target)) {
-      for (const rec of this.activeRecords()) {
-        if (rec.overlay.kind === "renaming" && nameKey(rec.overlay.fromServerName) === targetKey) {
-          return { ...row, attached_to: rec.localName }
-        }
-      }
-    }
-    return row
   }
 
   private syncPoseCard(id: NodeId, row: Card, updateSyncedOnly = false): Card | null {
@@ -2052,14 +2023,11 @@ export class CanvasStore {
     if (!rec) return null
     const cur = cardOfPose(rec.pose)
     const w = row.w ?? cur.w ?? widthFor(rec)
-    const attached_to = row.attached_to?.trim() || undefined
     const collapsed = Boolean(row.collapsed && (!rec.asset || rec.asset.kind === "text"))
-    const hostId = attached_to ? this.findHostIdByName(attached_to) : undefined
     const canonical: Card = {
       x: row.x,
       y: row.y,
       w,
-      ...(attached_to ? { attached_to } : {}),
       ...(collapsed ? { collapsed: true } : {}),
     }
     const nextPose: PoseOverlay =
@@ -2071,30 +2039,17 @@ export class CanvasStore {
             ? { ...rec.pose, target: canonical }
             : { kind: "synced", card: canonical }
 
-    const uiChanged =
-      rec.ui.attachedTo !== attached_to ||
-      rec.ui.attachedHostId !== hostId ||
-      Boolean(rec.ui.collapsed) !== collapsed
+    const uiChanged = Boolean(rec.ui.collapsed) !== collapsed
     const nextRecord: NodeRecord = {
       ...rec,
       pose: nextPose,
       ui: uiChanged
-        ? { ...rec.ui, attachedTo: attached_to, attachedHostId: hostId, collapsed: collapsed || undefined }
+        ? { ...rec.ui, collapsed: collapsed || undefined }
         : rec.ui,
     }
     this.commitRecord(nextRecord)
     if (uiChanged) this.notify(nextRecord.localName)
     return canonical
-  }
-
-  private findHostIdByName(hostName: string): NodeId | undefined {
-    const exact = this.byLocalName.get(hostName)
-    if (exact) return exact
-    const key = nameKey(hostName)
-    for (const rec of this.activeRecords()) {
-      if (nameKey(rec.localName) === key) return rec.id
-    }
-    return undefined
   }
 
   poseOf(name: string): Box | null {
@@ -2149,7 +2104,7 @@ export class CanvasStore {
     if (cards === this.cardsRead) return
     this.cardsRead = cards
     const first = !this.serverRows
-    const rows = new Map(Object.entries(cards).map(([name, card]) => [name, this.remapIncomingRow(card)]))
+    const rows = new Map(Object.entries(cards).map(([name, card]) => [name, card]))
     this.serverRows = rows
     if (first) {
       if (this.state && this.viewport) this.reconcile()
@@ -2187,18 +2142,17 @@ export class CanvasStore {
     for (const [served, row] of Object.entries(cards)) {
       const target = this.recordForCanvasRowEvent(served)
       if (!target) {
-        if (row) this.serverRows.set(served, this.remapIncomingRow(row))
+        if (row) this.serverRows.set(served, row)
         else this.serverRows.delete(served)
         continue
       }
       if (row) {
-        const mapped = this.remapIncomingRow(row)
-        this.serverRows.set(target.localName, mapped)
-        const { pose, applyCard, masked } = reconcilePoseFromRow(target.pose, mapped, seq)
-        this.commitRecord({ ...target, serverCard: mapped, pose })
+        this.serverRows.set(target.localName, row)
+        const { pose, applyCard, masked } = reconcilePoseFromRow(target.pose, row, seq)
+        this.commitRecord({ ...target, serverCard: row, pose })
         if (applyCard) {
           this.applyRowById(target.id, applyCard)
-          if (!mapped.attached_to) this.unsettle(target.id, "placed")
+          this.unsettle(target.id, "placed")
         } else if (!masked && pose !== target.pose) {
           this.paintPose(target.id)
         }
@@ -2233,19 +2187,9 @@ export class CanvasStore {
     const rec = this.getById(id)
     if (!rec || isPoseDragging(rec.pose)) return
     const wasCollapsed = Boolean(rec.ui.collapsed)
-    const wasAttachedHost = rec.ui.attachedHostId
-    const wasAttachedName = rec.ui.attachedTo
     this.syncPoseCard(id, row)
     this.paintPose(id)
     if (row.w || wasCollapsed !== Boolean(row.collapsed)) this.reshape(rec.localName, true)
-    if (this.attachedTo(rec.localName).length) this.syncAttached(rec.localName, { auto: true })
-    if (row.attached_to) this.syncAttached(row.attached_to, { auto: true })
-    else if (wasAttachedHost) {
-      const host = this.getById(wasAttachedHost)
-      if (host) this.syncAttached(host.localName, { auto: true })
-    } else if (wasAttachedName) {
-      this.syncAttached(wasAttachedName, { auto: true })
-    }
   }
 
   fellBehind() {
@@ -2602,6 +2546,12 @@ export class CanvasStore {
         ? cur.asset
         : deriveEffectiveAsset(asset, nextOverlay, cur.localName)
     let nextViewed = renderRes.viewedChange ? renderRes.viewedChange.value : cur.ui.viewed
+    // A take made since it was looked at is the newer thing to see: at once on the canvas, and in Focus once it's left.
+    let nextNewer = nextViewed === cur.ui.viewed && cur.ui.newer
+    if (nextViewed !== undefined && nextViewed < (latest?.number ?? 0) && (prevLatest?.number ?? 0) < (latest?.number ?? 0)) {
+      if (cur.ui.here) nextNewer = true
+      else nextViewed = undefined
+    }
     if (
       nextViewed !== undefined &&
       ((!asset.fields?.character && nextViewed === asset.version) ||
@@ -2675,6 +2625,7 @@ export class CanvasStore {
       cur.ui.fetching !== nextFetching ||
       warningsChanged ||
       cur.ui.viewed !== nextViewed ||
+      Boolean(cur.ui.newer) !== Boolean(nextNewer) ||
       cur.ui.hereWords !== nextHereWords ||
       cur.ui.slid !== nextSlid ||
       cur.ui.tabBadge !== nextTabBadge
@@ -2698,6 +2649,7 @@ export class CanvasStore {
             fetching: nextFetching,
             ...(warningsChanged ? { warnings: nextWarnings } : {}),
             viewed: nextViewed,
+            newer: nextNewer || undefined,
             hereWords: nextHereWords,
             slid: nextSlid,
             tabBadge: nextTabBadge,
@@ -2904,7 +2856,6 @@ export class CanvasStore {
       }
       forgetTriggers(this, item.name)
 
-      const attachedTo = row.attached_to?.trim() || undefined
       const collapsed = Boolean(row.collapsed && item.asset?.kind === "text") || undefined
       const looked = item.asset?.prefixes?.find((take) => take.id && this.initialViewed.delete(take.id))?.number
       const render: RenderOverlay = making.length
@@ -2941,8 +2892,6 @@ export class CanvasStore {
           warnings: item.warnings,
           landing: this.landings.delete(item.name) || undefined,
           viewed: looked === item.asset?.version ? undefined : looked,
-          attachedTo,
-          attachedHostId: attachedTo ? this.findHostIdByName(attachedTo) : undefined,
           collapsed,
         },
       }
@@ -2958,30 +2907,8 @@ export class CanvasStore {
       addedIds.push(id)
     }
 
-    // Resolve any attachedHostId pointers now that all nodes in this batch exist.
-    for (const id of addedIds) {
-      const rec = this.getById(id)
-      if (rec?.ui.attachedTo && !rec.ui.attachedHostId) {
-        const hostId = this.findHostIdByName(rec.ui.attachedTo)
-        if (hostId) this.commitRecord({ ...rec, ui: { ...rec.ui, attachedHostId: hostId } })
-      }
-    }
-
     this.viewport?.upsertNodes(nodes)
     this.followAll()
-    const hostsById = new Set<NodeId>()
-    const hostsByKey = new Set<string>()
-    for (const rec of this.activeRecords()) {
-      if (rec.ui.attachedHostId) hostsById.add(rec.ui.attachedHostId)
-      else if (rec.ui.attachedTo) hostsByKey.add(nameKey(rec.ui.attachedTo))
-    }
-    const hostsToSync = new Set<string>()
-    for (const { item, row } of items) {
-      const id = this.byLocalName.get(item.name)
-      if ((id && hostsById.has(id)) || hostsByKey.has(nameKey(item.name))) hostsToSync.add(item.name)
-      if (row.attached_to && this.byLocalName.has(row.attached_to)) hostsToSync.add(row.attached_to)
-    }
-    for (const host of hostsToSync) this.syncAttached(host, { auto: true })
     this.notifyMany(items.map(({ item }) => item.name))
     this.names.set(this.names.get() + 1)
   }
@@ -3024,8 +2951,6 @@ export class CanvasStore {
     if (before === shape) return
     this.shapes.set(rec.id, shape)
     this.paintPose(rec.id)
-    if (this.attachedTo(rec.localName).length) this.syncAttached(rec.localName, { auto: true })
-    if (rec.ui.attachedTo) this.syncAttached(rec.ui.attachedTo, { auto: true })
     if (quiet) return
     const picture = rec.asset?.kind === "image" && !rec.ui.hereWords && shownOf(rec)
     const resized = before?.slice(before.indexOf(":")) !== shape.slice(shape.indexOf(":"))
@@ -3088,24 +3013,19 @@ export class CanvasStore {
         !isPoseDragging(rec.pose) &&
         rec.id !== this.pulling?.id &&
         name !== this.inPlace?.name &&
-        !isCreatingUnacked(rec) &&
-        !rec.ui.attachedTo
+        !isCreatingUnacked(rec)
       )
     }
   }
 
   private glide(
     name: string,
-    at: { x: number; y: number; w?: number | null; attached_to?: string | null; collapsed?: boolean },
+    at: { x: number; y: number; w?: number | null; collapsed?: boolean },
   ) {
     const rec = this.get(name)
     if (!rec) return
     const was = cardOfPose(rec.pose)
-    const meta = {
-      attached_to: "attached_to" in at ? at.attached_to : was.attached_to,
-      collapsed: "collapsed" in at ? at.collapsed : was.collapsed,
-    }
-    const next: Card = this.withMeta({ x: at.x, y: at.y, w: at.w ?? was.w }, meta)
+    const next: Card = this.withMeta({ x: at.x, y: at.y, w: at.w ?? was.w }, "collapsed" in at ? at : was)
     const nodePos = this.viewport?.getNode(rec.id)?.position
     if (sameCard(was, next) && (!nodePos || samePlace(nodePos, next))) return
     this.syncPoseCard(rec.id, next)
@@ -3129,7 +3049,6 @@ export class CanvasStore {
     this.glide(name, resized ? row : { x: row.x, y: row.y })
     if (resized) this.reshape(name, true)
     this.move(name, row, this.serverRows?.get(name) ?? null)
-    if (this.attachedTo(name).length) this.syncAttached(name, { auto: true })
   }
 
   private push(field: Field, pushed: Map<string, Box>, bare?: Field) {
@@ -3163,7 +3082,7 @@ export class CanvasStore {
     const batch = [...this.unsettled]
       .flatMap(([id, why]) => {
         const rec = this.getById(id)
-        if (!rec || isPoseDragging(rec.pose) || id === this.pulling?.id || rec.ui.attachedTo) return []
+        if (!rec || isPoseDragging(rec.pose) || id === this.pulling?.id) return []
         return [[rec.localName, why] as const]
       })
       .sort(([a, why], [b, other]) => (why === other ? (a < b ? -1 : 1) : why === "placed" ? -1 : 1))
@@ -3174,54 +3093,31 @@ export class CanvasStore {
     for (const name of batch) {
       const box = this.boxOf(name)
       if (!box) continue
-      const followers = this.attachedTo(name)
       field.remove(name)
       bare.remove(name)
-      for (const note of followers) {
-        field.remove(note)
-        bare.remove(note)
-      }
-      const placed = this.giveWay(name, field, box, { pushes: this.pushable(new Set([name, ...followers])) }, bare)
+      const placed = this.giveWay(name, field, box, { pushes: this.pushable(new Set([name])) }, bare)
       field.add(name, placed)
       const itself = this.boxOf(name, true)
       if (itself) bare.add(name, itself)
-      if (followers.length) {
-        this.syncAttached(name, { auto: true })
-        for (const note of followers) {
-          const noteBox = this.boxOf(note)
-          if (noteBox) field.add(note, noteBox)
-          const noteBare = this.boxOf(note, true)
-          if (noteBare) bare.add(note, noteBare)
-        }
-      }
     }
   }
 
   private separate() {
     const field = this.field(undefined, true)
-    const syncedHosts = new Set<string>()
     for (const name of [...this.byLocalName.keys()].sort()) {
       const rec = this.get(name)
       if (!rec) continue
-      if (rec.ui.attachedTo) {
-        syncedHosts.add(rec.ui.attachedTo)
-        continue
-      }
       const box = this.boxOf(name, true)
       if (!box) continue
       const pose = this.poseOf(name)
-      const followers = this.attachedTo(name)
       field.remove(name)
-      for (const note of followers) field.remove(note)
       const widerImage = Boolean(
         rec.asset?.kind === "image" && !rec.ui.hereWords && shownOf(rec) && pose && box.w > pose.w + 0.5,
       )
       const probe = widerImage && pose ? pose : box
       if ([...field.under(probe).keys()].some((other) => other < name)) field.add(name, this.giveWay(name, field, box, {}))
       else field.add(name, box)
-      if (followers.length) syncedHosts.add(name)
     }
-    for (const host of syncedHosts) this.syncAttached(host, { auto: true })
   }
 
   select(names: string[]) {
@@ -3242,7 +3138,7 @@ export class CanvasStore {
   }
 
   view(name: string, number?: number) {
-    this.patchUi(name, { viewed: number })
+    this.patchUi(name, { viewed: number, newer: undefined })
     this.reshape(name)
   }
 
@@ -4467,6 +4363,24 @@ export class CanvasStore {
     if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
   }
 
+  /** One more of take `number`: its own words, model and settings, whatever the box says by now, with a new seed. A file nobody rendered has
+   *  none, so its next take is written first. */
+  async again(name: string, number: number) {
+    const id = this.idOf(name)
+    if (!id) return
+    const inputs = (await this.fetchVersionInputs(id)).get(number)
+    const rec = this.getById(id)
+    if (!this.active || !rec?.asset || !canDraftNewTake(rec.asset)) return
+    if (!inputs?.fields) return void this.newDraftTake(rec.localName)
+    const { seed: _, ...fields } = inputs.fields
+    const source = resolveInheritedVersionState({ ...inputs, fields }, this.liveSeedFor(rec), this.tools.get())
+    const created = createDraftTake(this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS, source, undefined, undefined, this.highestTakeNumberOf(rec))
+    this.draftTakes.set(id, created.state)
+    this.switchTo(id, created.draft)
+    this.updateRecord(id, (cur) => ({ ...cur, render: clearWatchOverlay(cur.render), ui: { ...cur.ui, hereWords: true } }))
+    this.run(rec.localName)
+  }
+
   /** The words before a mention that box `name` can say: its model's, and what works on something finished, of any package, each once. */
   keywordsOf(name: string): NonNullable<Tool["workflows"]> {
     const asset = this.get(name)?.asset
@@ -4585,19 +4499,6 @@ export class CanvasStore {
     )
   }
 
-  takeToolOff(name: string) {
-    const rec = this.get(name)
-    if (!rec?.asset || isEdit(rec.asset)) return
-    const key = rec.localName
-    this.setDrafts(rec.id, EMPTY_NODE_DRAFTS, [])
-    void this.keepDrafts(rec.id)
-    void this.save(key)
-    const before = rec.asset.tool ?? ""
-    const known = lookupTool(this.tools.get(), before, rec.asset.kind)
-    const word = known ? toolName(known) : isAutoTool(before) ? "Auto" : "the tool"
-    this.retool(rec.id, key, comingOff(rec.asset, valuesOf(rec), known), `Took ${word} off ${name}`)
-  }
-
   private retool(id: NodeId, key: string, step: ToolStep, words: string): void {
     const edit = this.stepNode(key, words)
     const touched = new Set([...Object.keys(step.fields), ...Object.keys(step.row.fields ?? {})])
@@ -4615,7 +4516,6 @@ export class CanvasStore {
         },
       },
     )
-    if (!step.row.tool) this.patchUiById(id, { hereWords: undefined })
     this.reshape(key)
   }
 
@@ -4938,7 +4838,6 @@ export class CanvasStore {
     this.pulling?.shown.delete(id)
     if (this.pulling?.id === id) this.pulling = null
     if (this.typing?.id === id) this.typing = null
-    if (this.hotId === id) this.hotId = null
     clearTimeout(this.gliding.get(id))
     this.gliding.delete(id)
     clearTimeout(this.pauses.get(id))
@@ -5030,28 +4929,6 @@ export class CanvasStore {
       this.serverRows!.set(to, row)
     }
 
-    // Retarget attached child notes via stable `attachedHostId` (zero stale name leakage!)
-    const fromKey = nameKey(from)
-    for (const child of this.activeRecords()) {
-      if (child.ui.attachedHostId === id || (child.ui.attachedTo && nameKey(child.ui.attachedTo) === fromKey && !child.ui.attachedHostId)) {
-        const retargetCard = (c: Card): Card =>
-          c.attached_to && nameKey(c.attached_to) === fromKey ? { ...c, attached_to: to } : c
-        const nextPose: PoseOverlay =
-          child.pose.kind === "synced"
-            ? { kind: "synced", card: retargetCard(child.pose.card) }
-            : child.pose.kind === "dragging"
-              ? { kind: "dragging", origin: retargetCard(child.pose.origin), current: retargetCard(child.pose.current) }
-              : { ...child.pose, target: retargetCard(child.pose.target) }
-        this.commitRecord({
-          ...child,
-          pose: nextPose,
-          ui: { ...child.ui, attachedHostId: id, attachedTo: to },
-        })
-        const childRow = this.serverRows?.get(child.localName)
-        if (childRow) this.serverRows!.set(child.localName, retargetCard(childRow))
-        this.notify(child.localName)
-      }
-    }
 
     if (this.inPlace?.name === from) {
       this.inPlace.name = to
@@ -6075,76 +5952,9 @@ export class CanvasStore {
 
   // ─── Drag Drop Targets ────────────────────────────────────────────────────
 
-  dropTargetAt(x: number, y: number, dragged: Element[], names: string[]): DropTarget | null {
-    for (const el of document.elementsFromPoint(x, y)) {
-      if (dragged.some((held) => held.contains(el))) continue
-      const card = el.closest<HTMLElement>(".card[data-asset]")
-      if (!card) continue
-      const name = card.dataset.asset ?? ""
-      const rec = this.get(name)
-      const at = rec?.ui.here && el.closest("[data-drop-target]")
-      const part = at && this.dropTargets.get(at)
-      if (part) {
-        this.setHot(name)
-        this.overPart = at
-        return part
-      }
-      return this.targetFor(name, names)
-    }
-    const name = this.ports.canvasAt(x, y)
-    return name ? this.targetFor(name, names) : (this.setHot(null), null)
-  }
-
-  /** What box `name` does with `names` let go on it; null: nothing, and they're just moved there. */
-  private targetFor(name: string, names: string[]): DropTarget | null {
-    const rec = this.get(name)
-    if (rec?.asset?.kind === "image" && (rec.asset.tool || rec.asset.fields?.character)) {
-      this.setHot(name)
-      return { over: () => {}, drop: (names) => this.takeInto(name, names) }
-    }
-    if (rec?.asset && holdsPictures(rec.asset) && !rec.asset.timeline && !madeHere(rec.asset.tool) && (rec.asset.tool || names.some((one) => this.fileFor(name, one)))) {
-      this.setHot(name)
-      return { over: () => {}, drop: (names) => this.mergeBoxes(name, names) }
-    }
-    if (rec && makes(rec) && faceOf(rec) === "edit") {
-      this.setHot(name)
-      return { over: () => {}, drop: (names) => this.takeInto(name, names) }
-    }
-    this.setHot(null)
-    return null
-  }
-
-  offered(x: number, y: number, names: string[], dragged: Element[]): { target: DropTarget | null; why: string | null } {
-    this.overPart = null
-    const target = this.dropTargetAt(x, y, dragged, names)
-    const why = target?.whyNot?.(names) ?? null
-    const el = why ? this.overPart : null
-    const now = this.refusing.get()
-    if (now?.el !== el || now?.why !== why) this.refusing.set(el && why ? { el, why } : null)
-    if (why) this.setHot(null)
-    return { target, why }
-  }
-
-  /** The file of box `name` that `target` takes as a take of its own. */
-  private fileFor(target: string, name: string): MainFile | undefined {
-    const rec = this.get(name)
-    const file = rec?.asset && rec.asset.kind === this.get(target)?.asset?.kind && !rec.asset.timeline && !rec.asset.fields?.character ? shownOf(rec) : undefined
-    return file && !onlyHere(file.sha256) ? file : undefined
-  }
-
-  private mergeBoxes(target: string, names: string[]) {
-    const merging = names.filter((one) => one !== target)
-    const edit = this.step(`Merged ${merging.join(", ")} into ${target}`, [target, ...merging], undefined, SCOPE_CANVAS, undefined, true)
-    const merged: string[] = []
-    const rest: string[] = []
-    for (const name of merging) {
-      const file = this.fileFor(target, name)
-      if (file && this.joinVersion(target, file, file.sha256, name, edit)) merged.push(name)
-      else rest.push(name)
-    }
-    if (merged.length) this.remove(merged, { into: target, edit })
-    else this.history.forget(edit)
-    if (rest.length && this.get(target)?.asset?.tool) this.takeInto(target, rest)
+  /** The boxes that show a picture, by name. */
+  pictures(): string[] {
+    return [...this.activeRecords()].filter((rec) => rec.asset?.kind === "image" && !rec.asset.fields?.character && shownOf(rec)?.field === "image").map((rec) => rec.localName).sort()
   }
 
   takeInto(target: string, names: string[]) {
@@ -6161,7 +5971,7 @@ export class CanvasStore {
       const taken = given.flatMap((name) => clipOf(this, name, asset.timeline?.fps ?? 24) ?? [])
       if (taken.length < given.length) this.here("Only videos and images can go on a Timeline")
       if (!taken.length) return
-      void this.setFields(target, { timeline: wire([...clips, ...taken]) })
+      void this.setFields(target, cutFields(clips, [...clips, ...taken], this.valueOf(target, "aspect_ratio")))
       this.join(target)
       return
     }
@@ -6190,17 +6000,9 @@ export class CanvasStore {
     })
   }
 
-  setHot(name: string | null, refused?: string) {
-    const nextId = name ? (this.byLocalName.get(name) ?? null) : null
-    if (this.hotId === nextId && (nextId ? this.getById(nextId)?.ui.refused === refused : true)) return
-    if (this.hotId) this.patchUiById(this.hotId, { hot: undefined, refused: undefined })
-    if (nextId) this.patchUiById(nextId, { hot: true, refused })
-    this.hotId = nextId
-  }
-
   // ─── Deleting ─────────────────────────────────────────────────────────────
 
-  remove(names: string[], merged?: { into: string; edit: string }) {
+  remove(names: string[]) {
     const going = names
       .flatMap((name) => {
         const rec = this.get(name)
@@ -6210,47 +6012,8 @@ export class CanvasStore {
       })
     if (!going.length) return
     const goingNames = going.map((r) => r.localName)
-    const goingKeys = new Set(goingNames.map(nameKey))
-    const detachedByHost = new Map<NodeId, Array<{ noteId: NodeId; prevCard: Card }>>()
-    const detachedNoteNames: string[] = []
-    for (const host of going) {
-      const notes = this.attachedTo(host.localName).filter((note) => !goingKeys.has(nameKey(note)))
-      if (!notes.length) continue
-      const saved: Array<{ noteId: NodeId; prevCard: Card }> = []
-      for (const noteName of notes) {
-        const noteRec = this.get(noteName)
-        if (!noteRec) continue
-        saved.push({ noteId: noteRec.id, prevCard: { ...cardOfPose(noteRec.pose) } })
-        detachedNoteNames.push(noteName)
-      }
-      if (saved.length) detachedByHost.set(host.id, saved)
-    }
     const what = going.length === 1 ? goingNames[0] : `${going.length} boxes`
-    const edit = merged?.edit ?? this.step(`Deleted ${what}`, [...goingNames, ...detachedNoteNames])
-
-    // Detach notes attached to deleted hosts cleanly in place (never deleting the note).
-    for (const saved of detachedByHost.values()) {
-      for (const { noteId, prevCard } of saved) {
-        const noteRec = this.getById(noteId)
-        if (!noteRec) continue
-        const detached = this.withMeta(prevCard, { attached_to: null, collapsed: prevCard.collapsed })
-        this.serverRows?.set(noteRec.localName, detached)
-        this.commitRecord({
-          ...noteRec,
-          pose: {
-            kind: "moving",
-            target: detached,
-            from: undefined,
-            baseCanvasSeq: this.canvasSeq,
-            edits: EMPTY_SET,
-            stage: "acked",
-            ackAt: performance.now(),
-          },
-          ui: { ...noteRec.ui, attachedHostId: undefined, attachedTo: undefined },
-        })
-        this.notify(noteRec.localName)
-      }
-    }
+    const edit = this.step(`Deleted ${what}`, goingNames)
 
     for (const rec of going) {
       const id = rec.id
@@ -6260,7 +6023,6 @@ export class CanvasStore {
         localName: name,
         serverName,
         record: rec,
-        detachedNotes: detachedByHost.get(id) ?? [],
       }
       this.applyOverlayEvent(id, {
         type: "user_delete",
@@ -6306,7 +6068,7 @@ export class CanvasStore {
   }
 
   private restoreSnapshot(snapshot: GoneSnapshot, asCreating = false) {
-    const { record, localName, serverName, detachedNotes } = snapshot
+    const { record, localName, serverName } = snapshot
     const row = cardOfPose(record.pose)
     const collidingId = this.byLocalName.get(localName)
     if (collidingId && collidingId !== record.id) {
@@ -6332,21 +6094,6 @@ export class CanvasStore {
     this.commitRecord(restored)
     this.viewport?.upsertNodes(this.buildBoardNode(restored, row))
     this.notify(localName)
-    for (const { noteId, prevCard } of detachedNotes) {
-      const noteRec = this.getById(noteId)
-      if (!noteRec) continue
-      this.serverRows?.set(noteRec.localName, prevCard)
-      this.commitRecord({
-        ...noteRec,
-        pose: { kind: "synced", card: prevCard },
-        ui: {
-          ...noteRec.ui,
-          attachedTo: prevCard.attached_to ?? undefined,
-          attachedHostId: prevCard.attached_to ? this.findHostIdByName(prevCard.attached_to) : undefined,
-        },
-      })
-      this.notify(noteRec.localName)
-    }
   }
 
   // ─── Undo & Redo ──────────────────────────────────────────────────────────
@@ -6523,7 +6270,7 @@ export class CanvasStore {
         this.applyOverlayEvent(existing.id, {
           type: "user_delete",
           serverName,
-          snapshot: { localName: existing.localName, serverName, record: existing, detachedNotes: [] },
+          snapshot: { localName: existing.localName, serverName, record: existing },
           baseRev: existing.serverAsset?.etag ?? null,
         })
         this.serverRows?.delete(existing.localName)
@@ -6541,7 +6288,6 @@ export class CanvasStore {
             localName: snap.name,
             serverName: snap.name,
             record: { ...snap.record, id: restoreId, pose: { kind: "synced", card: restoreRow } },
-            detachedNotes: [],
           },
           true,
         )
@@ -6576,7 +6322,6 @@ export class CanvasStore {
       if (touchesCanvas && snap.row && !sameCard(snap.row, cardOfPose(cur.pose))) {
         this.serverRows?.set(cur.localName, snap.row)
         const latest = this.getById(cur.id)!
-        const attached_to = snap.row.attached_to?.trim() || undefined
         const collapsed = Boolean(snap.row.collapsed && (!latest.asset || latest.asset.kind === "text"))
         this.commitRecord({
           ...latest,
@@ -6591,8 +6336,6 @@ export class CanvasStore {
           },
           ui: {
             ...latest.ui,
-            attachedTo: attached_to,
-            attachedHostId: attached_to ? this.findHostIdByName(attached_to) : undefined,
             collapsed: collapsed || undefined,
           },
         })
@@ -6693,227 +6436,23 @@ export class CanvasStore {
     this.reshape(rec.localName)
   }
 
-  // ─── Attachments ──────────────────────────────────────────────────────────
-
-  attachedTo(hostName: string): string[] {
-    const hostId = this.byLocalName.get(hostName)
-    const hostKey = nameKey(hostName)
-    const found: { name: string; y: number }[] = []
-    for (const rec of this.activeRecords()) {
-      const matches =
-        (hostId && rec.ui.attachedHostId === hostId) ||
-        (!rec.ui.attachedHostId && rec.ui.attachedTo && nameKey(rec.ui.attachedTo) === hostKey)
-      if (!matches) continue
-      found.push({ name: rec.localName, y: cardOfPose(rec.pose).y })
-    }
-    found.sort((a, b) => a.y - b.y || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    return found.map((entry) => entry.name)
-  }
-
-  attachedNodesOf(picked: readonly ElementNode[]): ElementNode[] {
-    if (!this.viewport) return []
-    const pickedKeys = new Set(picked.map((node) => nameKey(node.data.name)))
-    const followers: ElementNode[] = []
-    const seen = new Set<string>()
-    for (const node of picked) {
-      for (const noteName of this.attachedTo(node.data.name)) {
-        const key = nameKey(noteName)
-        if (pickedKeys.has(key) || seen.has(key)) continue
-        seen.add(key)
-        const id = this.byLocalName.get(noteName)
-        const follower = id ? this.viewport.getNode(id) : undefined
-        if (follower) followers.push(follower)
-      }
-    }
-    return followers
-  }
-
-  attachedHostOf(noteName: string): string | null {
-    const rec = this.get(noteName)
-    if (!rec) return null
-    if (rec.ui.attachedHostId) return this.getById(rec.ui.attachedHostId)?.localName ?? null
-    if (!rec.ui.attachedTo) return null
-    return this.byLocalName.has(rec.ui.attachedTo) ? rec.ui.attachedTo : null
-  }
-
-  private hostCandidates(noteName: string, exclude = new Set<string>()): HostCandidate[] {
-    const candidates: HostCandidate[] = []
-    for (const hostRec of this.activeRecords()) {
-      const hostName = hostRec.localName
-      if (exclude.has(hostName)) continue
-      if (!canHostNode(hostName, noteName, { attachedTo: hostRec.ui.attachedTo })) {
-        continue
-      }
-      const hostBox = this.boxOf(hostName, true)
-      if (!hostBox) continue
-      const existing = this.attachedTo(hostName)
-        .filter((other) => nameKey(other) !== nameKey(noteName))
-        .flatMap((other) => {
-          const pose = this.poseOf(other)
-          return pose ? [{ name: other, w: pose.w, h: pose.h, y: pose.y }] : []
-        })
-      const slots = computeAttachedLayouts(hostBox, existing)
-      let stackBottom = hostBox.y + hostBox.h
-      let nextY = hostBox.y
-      for (const slot of slots.values()) {
-        stackBottom = Math.max(stackBottom, slot.y + slot.h)
-        nextY = Math.max(nextY, slot.y + slot.h + 12)
-      }
-      candidates.push({ name: hostName, box: hostBox, stackBottom, nextY })
-    }
-    return candidates
-  }
-
-  private latchedSlotOf(noteName: string, hostName: string) {
-    const hostBox = this.boxOf(hostName, true)
-    if (!hostBox) return undefined
-    const inputs = this.attachedTo(hostName).flatMap((other) => {
-      const otherRec = this.get(other)
-      const pose = this.poseOf(other)
-      const saved = this.serverRows?.get(other) ?? (otherRec ? cardOfPose(otherRec.pose) : undefined)
-      return otherRec && pose ? [{ name: other, w: pose.w, h: heightFor(otherRec, pose.w), y: saved?.y ?? pose.y }] : []
-    })
-    return computeAttachedLayouts(hostBox, inputs).get(noteName)
-  }
-
-  updateDragSnap(nodes: readonly ElementNode[], copying: boolean) {
-    if (copying || nodes.length !== 1) {
-      if (this.snapPreview.get()) this.snapPreview.set(null)
-      return
-    }
-    const node = nodes[0]
-    const name = node.data.name
-    const rec = this.get(name)
-    if (!rec || !canAttachNode({ kind: rec.asset?.kind, hasChildren: this.attachedTo(name).length > 0 })) {
-      if (this.snapPreview.get()) this.snapPreview.set(null)
-      return
-    }
-    const width = node.data.width || this.poseOf(name)?.w || CARD_WIDTH
-    const noteBox: Box = { x: node.position.x, y: node.position.y, w: width, h: heightFor(rec, width) }
-    const currentHost = this.attachedHostOf(name)
-    if (currentHost) {
-      const latched = this.latchedSlotOf(name, currentHost)
-      if (latched && !shouldDetachOnDrag(node.position, latched)) {
-        if (this.snapPreview.get()) this.snapPreview.set(null)
-        return
-      }
-    }
-    const target = findAttachTarget(name, noteBox, this.hostCandidates(name, new Set([name])))
-    const prev = this.snapPreview.get()
-    if (!target) {
-      if (prev) this.snapPreview.set(null)
-      return
-    }
-    if (!prev || prev.host !== target.host || prev.note !== name || !samePlace(prev.slot, target.slot)) {
-      this.snapPreview.set({ note: name, host: target.host, slot: target.slot })
-    }
-  }
-
-  private syncAttached(hostName: string, options: { liveOnly?: boolean; auto?: boolean; edit?: string | null } = {}) {
-    const hostBox = this.boxOf(hostName, true)
-    const attached = this.attachedTo(hostName)
-    if (!hostBox || !attached.length) return
-    const inputs = attached.flatMap((noteName) => {
-      const noteRec = this.get(noteName)
-      const pose = this.poseOf(noteName)
-      return noteRec && pose ? [{ name: noteName, w: pose.w, h: heightFor(noteRec, pose.w), y: pose.y }] : []
-    })
-    const slots = computeAttachedLayouts(hostBox, inputs)
-    for (const [noteName, slot] of slots) {
-      const noteRec = this.get(noteName)
-      if (!noteRec || isPoseDragging(noteRec.pose)) continue
-      const before = cardOfPose(noteRec.pose)
-      const committed = this.serverRows?.get(noteName)
-      const nextRow = this.withMeta({ x: slot.x, y: slot.y, w: slot.w }, { attached_to: hostName, collapsed: before.collapsed })
-      if (options.liveOnly) {
-        this.syncPoseCard(noteRec.id, nextRow)
-        this.paintPose(noteRec.id)
-        continue
-      }
-      if (sameCard(before, nextRow) && committed && sameCard(committed, nextRow)) continue
-      if (!sameCard(before, nextRow)) this.glide(noteName, nextRow)
-      if (options.auto) this.move(noteName, nextRow, committed ?? null, null)
-      else this.move(noteName, nextRow, undefined, options.edit ?? this.gesture)
-    }
-  }
-
-  attachNote(noteName: string, hostName: string, edit?: string) {
-    const noteRec = this.get(noteName)
-    const hostRec = this.get(hostName)
-    if (!noteRec || !hostRec) return
-    if (!canAttachNode({ kind: noteRec.asset?.kind, hasChildren: this.attachedTo(noteName).length > 0 })) {
-      return
-    }
-    if (!canHostNode(hostName, noteName, { attachedTo: hostRec.ui.attachedTo })) {
-      return
-    }
-    const oldHost = this.attachedHostOf(noteName)
-    const affected = [...new Set([noteName, ...this.attachedTo(hostName), ...(oldHost ? this.attachedTo(oldHost) : [])])]
-    const stepEdit = edit ?? this.step(`Attached ${noteName} to ${hostName}`, affected)
-    const hostBox = this.boxOf(hostName, true)
-    const before = cardOfPose(noteRec.pose)
-    const w = before.w ?? widthFor(noteRec)
-    const h = heightFor(noteRec, w)
-    const existing = this.attachedTo(hostName)
-      .filter((other) => other !== noteName)
-      .flatMap((other) => {
-        const r = this.get(other)
-        const p = this.poseOf(other)
-        return r && p ? [{ name: other, w: p.w, h: heightFor(r, p.w), y: p.y }] : []
-      })
-    const appendedY = existing.reduce((max, item) => Math.max(max, item.y + item.h + 12), hostBox ? hostBox.y : before.y)
-    const slot = hostBox
-      ? computeAttachedLayouts(hostBox, [...existing, { name: noteName, w, h, y: appendedY }]).get(noteName)
-      : undefined
-    const nextRow = this.withMeta(
-      { x: slot?.x ?? before.x, y: slot?.y ?? before.y, w },
-      { attached_to: hostName, collapsed: before.collapsed },
-    )
-    this.glide(noteName, nextRow)
-    this.move(noteName, nextRow, undefined, stepEdit)
-    if (hostBox) this.syncAttached(hostName, { edit: stepEdit })
-    if (oldHost && oldHost !== hostName) this.syncAttached(oldHost, { edit: stepEdit })
-  }
-
-  detachNote(noteName: string) {
-    const rec = this.get(noteName)
-    if (!rec?.ui.attachedTo) return
-    const oldHost = this.attachedHostOf(noteName)
-    const before = cardOfPose(rec.pose)
-    const affected = [...new Set([noteName, ...(oldHost ? this.attachedTo(oldHost) : [])])]
-    const edit = this.step(`Detached ${noteName}`, affected)
-    const bounded = clampCardBox(
-      { x: Math.round(before.x + DETACH_NUDGE_X), y: Math.round(before.y), w: before.w },
-      heightFor(rec, before.w ?? widthFor(rec)),
-    )
-    const nextRow = this.withMeta(bounded, { attached_to: null, collapsed: before.collapsed })
-    this.glide(noteName, nextRow)
-    this.move(noteName, nextRow, undefined, edit)
-    if (oldHost) this.syncAttached(oldHost, { edit })
-  }
-
   toggleCollapsed(noteName: string) {
     const rec = this.get(noteName)
     if (!rec || rec.asset?.kind !== "text") return
     const before = cardOfPose(rec.pose)
     const nextCollapsed = !rec.ui.collapsed
-    const host = this.attachedHostOf(noteName)
-    const affected = [...new Set([noteName, ...(host ? this.attachedTo(host) : [])])]
-    const edit = this.step(`${nextCollapsed ? "Collapsed" : "Expanded"} ${noteName}`, affected)
-    const nextRow = this.withMeta(before, { attached_to: before.attached_to, collapsed: nextCollapsed })
+    const edit = this.step(`${nextCollapsed ? "Collapsed" : "Expanded"} ${noteName}`, [noteName])
+    const nextRow = this.withMeta(before, { collapsed: nextCollapsed })
     this.syncPoseCard(rec.id, nextRow)
     this.paintPose(rec.id)
     this.move(noteName, nextRow, undefined, edit)
     this.reshape(noteName, true)
-    if (host) this.syncAttached(host, { edit })
   }
 
   // ─── Dragging & Resizing ──────────────────────────────────────────────────
 
   dragStarted(nodes: ElementNode[]) {
-    this.snapPreview.set(null)
-    const all = [...nodes, ...this.attachedNodesOf(nodes)]
-    for (const node of all) {
+    for (const node of nodes) {
       const rec = this.get(node.data.name)
       if (!rec) continue
       const cur = cardOfPose(rec.pose)
@@ -6928,94 +6467,27 @@ export class CanvasStore {
   }
 
   dragStopped(nodes: ElementNode[]) {
-    this.snapPreview.set(null)
     const ordered = [...nodes].sort((a, b) => (a.data.name < b.data.name ? -1 : 1))
     const names = ordered.map((node) => node.data.name)
-    const followers = this.attachedNodesOf(ordered)
-    const followerNames = followers.map((node) => node.data.name)
-    const held = new Set([...names, ...followerNames])
     const moved = new Map(ordered.map((node) => [node.data.name, this.draggedRow(node)]))
 
-    for (const name of [...names, ...followerNames]) {
+    for (const name of names) {
       const rec = this.get(name)
       if (rec?.pose.kind === "dragging") {
         this.commitRecord({ ...rec, pose: { kind: "synced", card: rec.pose.origin } })
       }
     }
 
-    // Single attachable Text node drag
-    if (ordered.length === 1) {
-      const name = ordered[0].data.name
-      const rec = this.get(name)
-      if (rec && canAttachNode({ kind: rec.asset?.kind, hasChildren: this.attachedTo(name).length > 0 })) {
-        const row = moved.get(name)!
-        const w = row.w ?? widthFor(rec)
-        const noteBox: Box = { x: row.x, y: row.y, w, h: heightFor(rec, w) }
-        const currentHost = this.attachedHostOf(name)
-        if (currentHost) {
-          const latched = this.latchedSlotOf(name, currentHost)
-          if (latched && !shouldDetachOnDrag(row, latched)) {
-            this.glide(name, this.withMeta({ x: latched.x, y: latched.y, w }, { attached_to: currentHost, collapsed: row.collapsed }))
-            return
-          }
-        }
-        const target = findAttachTarget(name, noteBox, this.hostCandidates(name, new Set([name])))
-        if (target) {
-          this.attachNote(name, target.host)
-          return
-        }
-        if (currentHost) {
-          const oldSiblings = this.attachedTo(currentHost)
-          const edit = this.step(`Detached ${name}`, [...new Set([name, ...oldSiblings])])
-          this.gesture = edit
-          const detached = this.withMeta({ x: row.x, y: row.y, w }, { attached_to: null, collapsed: row.collapsed })
-          const field = this.field(new Set([name]))
-          const box = this.laid(name, { x: detached.x, y: detached.y, w, h: heightFor(rec, w) })
-          this.syncPoseCard(rec.id, detached)
-          this.paintPose(rec.id)
-          this.move(name, detached)
-          field.add(name, this.giveWay(name, field, box, { tall: this.tallOf(name), pushes: this.pushable(new Set([name])) }))
-          this.syncAttached(currentHost, { edit })
-          this.gesture = null
-          return
-        }
-      }
-    }
-
-    // Multi-select drag of attached notes without their host
-    const snappedBack = new Set<string>()
-    const detachedHosts = new Set<string>()
-    if (ordered.length > 1) {
-      const draggedKeys = new Set(names.map(nameKey))
-      for (const name of names) {
-        const rec = this.get(name)
-        if (!rec) continue
-        const currentHost = this.attachedHostOf(name)
-        if (!currentHost || draggedKeys.has(nameKey(currentHost))) continue
-        const row = moved.get(name)!
-        const latched = this.latchedSlotOf(name, currentHost)
-        if (latched && !shouldDetachOnDrag(row, latched)) {
-          snappedBack.add(name)
-          this.glide(name, this.withMeta({ x: latched.x, y: latched.y, w: row.w }, { attached_to: currentHost, collapsed: row.collapsed }))
-        } else {
-          moved.set(name, this.withMeta({ x: row.x, y: row.y, w: row.w }, { attached_to: null, collapsed: row.collapsed }))
-          detachedHosts.add(currentHost)
-        }
-      }
-    }
-
-    const activeNames = names.filter((name) => !snappedBack.has(name))
-    const field = this.field(new Set([...activeNames, ...followerNames]))
-    const boxes = activeNames.filter((name) => {
+    const held = new Set(names)
+    const field = this.field(held)
+    const boxes = names.filter((name) => {
       const rec = this.get(name)
       const next = moved.get(name)!
       const prev = this.serverRows?.get(name)
       return Boolean(rec && (!prev || !sameCard(next, prev)))
     })
-    const detachedSiblings = [...detachedHosts].flatMap((host) => this.attachedTo(host))
-    const stepNames = boxes.length ? [...new Set([...boxes, ...followerNames, ...detachedSiblings])] : []
     this.gesture = boxes.length
-      ? this.step(`Moved ${boxes.length > 3 ? `${boxes.length} boxes` : boxes.join(", ")}`, stepNames)
+      ? this.step(`Moved ${boxes.length > 3 ? `${boxes.length} boxes` : boxes.join(", ")}`, boxes)
       : null
 
     if (ordered.length === 1) {
@@ -7028,18 +6500,17 @@ export class CanvasStore {
         this.paintPose(rec.id)
         this.move(name, row)
         field.add(name, this.giveWay(name, field, box, { tall: this.tallOf(name), pushes: this.pushable(held) }))
-        if (this.attachedTo(name).length) this.syncAttached(name, { edit: this.gesture })
       }
     } else if (ordered.length > 1) {
       const anchors = new Map<string, Box>()
-      for (const name of activeNames) {
+      for (const name of names) {
         const rec = this.get(name)
         if (!rec) continue
         const row = moved.get(name)!
         anchors.set(name, this.laid(name, { x: row.x, y: row.y, w: row.w ?? CARD_WIDTH, h: heightFor(rec, row.w ?? CARD_WIDTH) }))
       }
       if (anchors.size) {
-        const fitted = fitGroup(anchors, field, this.pushable(new Set([...activeNames, ...followerNames])))
+        const fitted = fitGroup(anchors, field, this.pushable(held))
         this.push(field, fitted.pushed)
         for (const [name, box] of fitted.anchors) {
           const rec = this.get(name)
@@ -7057,18 +6528,12 @@ export class CanvasStore {
           field.add(name, this.boxOf(name) ?? box)
         }
       }
-      for (const name of activeNames) {
-        if (this.attachedTo(name).length) this.syncAttached(name, { edit: this.gesture })
-      }
-      for (const host of detachedHosts) this.syncAttached(host, { edit: this.gesture })
     }
     this.gesture = null
   }
 
   dragDropped(nodes: ElementNode[]) {
-    this.snapPreview.set(null)
-    const all = [...nodes, ...this.attachedNodesOf(nodes)]
-    for (const node of all) {
+    for (const node of nodes) {
       const rec = this.get(node.data.name)
       if (!rec) continue
       const { pose, origin } = cancelDragPose(rec.pose)
@@ -7091,8 +6556,7 @@ export class CanvasStore {
     const row = this.withMeta({ x: Math.round(before.x), y: Math.round(before.y), w: Math.round(width) }, before)
     const latest = this.getById(id)!
     const box = this.laid(name, { x: row.x, y: row.y, w: row.w!, h: heightFor(latest, row.w!) })
-    const followers = this.attachedTo(name)
-    const beside = new Set([name, ...followers])
+    const beside = new Set([name])
     const may = this.pushable(beside)
     if (!keep) {
       pulling.field ??= this.field(beside)
@@ -7107,8 +6571,6 @@ export class CanvasStore {
         this.glide(other, { x: Math.round(canonical.x), y: Math.round(canonical.y) })
       }
       pulling.shown = nextShown
-      if (followers.length) this.syncAttached(name, { liveOnly: true })
-      if (latest.ui.attachedTo) this.syncAttached(latest.ui.attachedTo, { liveOnly: true })
       return
     }
     this.letBack(new Map())
@@ -7116,13 +6578,10 @@ export class CanvasStore {
     const fitted = fit(box, field, { pushes: may, was: pulling.was })
     this.letBack(fitted.pushed)
     this.pulling = null
-    this.gesture =
-      edit ?? this.step(`Resized ${name}`, [name, ...followers, ...(latest.ui.attachedTo ? this.attachedTo(latest.ui.attachedTo) : [])])
+    this.gesture = edit ?? this.step(`Resized ${name}`, [name])
     this.move(name, row)
     this.push(field, fitted.pushed)
     if (fitted.x !== box.x || fitted.y !== box.y || fitted.w !== box.w) this.slide(name, fitted)
-    if (followers.length) this.syncAttached(name, { edit: this.gesture })
-    if (latest.ui.attachedTo) this.syncAttached(latest.ui.attachedTo, { edit: this.gesture })
     this.gesture = null
     this.reshape(name, true)
   }
@@ -7136,9 +6595,6 @@ export class CanvasStore {
     this.paintPose(rec.id)
     this.letBack(new Map())
     if (this.pulling?.id === rec.id) this.pulling = null
-    if (this.attachedTo(name).length) this.syncAttached(name, { liveOnly: true })
-    const host = this.attachedHostOf(name)
-    if (host) this.syncAttached(host, { liveOnly: true })
     this.reshape(name)
   }
 
@@ -7159,6 +6615,11 @@ export class CanvasStore {
 
   setShape(name: string, control: BoxField, width: number | undefined, shape: string) {
     const held = this.valueOf(name, control.field)
+    if (held === shape && width === undefined) {
+      this.patchUi(name, { shape: undefined })
+      this.reshape(name)
+      return
+    }
     const edit = width !== undefined ? this.step(`Reshaped ${name}`, [name], undefined, SCOPE_CANVAS, undefined, true) : this.stepNode(name, `Reshaped ${name}`)
     if (held !== shape) void this.setField(name, control.field, shape, edit)
     this.patchUi(name, { shape: undefined })
@@ -7448,7 +6909,6 @@ export class CanvasStore {
           const cur = this.getById(id)
           this.sayOtherwise((mention, said) => (said?.id === id ? null : mention))
           if (!cur) continue
-          for (const note of this.attachedTo(cur.localName)) this.detachNote(note)
           this.serverRows?.delete(cur.localName)
           this.removeRecord(id, cur)
         }
@@ -7477,16 +6937,12 @@ export class CanvasStore {
       baseCanvasSeq: since ?? this.canvasSeq,
       edit,
     })
-    const attached_to = row.attached_to?.trim() || undefined
     const collapsed = Boolean(row.collapsed && (!rec.asset || rec.asset.kind === "text"))
-    const hostId = attached_to ? this.findHostIdByName(attached_to) : undefined
     this.commitRecord({
       ...rec,
       pose: nextPose,
       ui: {
         ...rec.ui,
-        attachedTo: attached_to,
-        attachedHostId: hostId,
         collapsed: collapsed || undefined,
       },
     })
@@ -7575,7 +7031,6 @@ export class CanvasStore {
     this.movesOwed = true
     const ready = (rec: NodeRecord) =>
       !isCreatingUnacked(rec) &&
-      !(rec.ui.attachedHostId && isCreatingUnacked(this.getById(rec.ui.attachedHostId))) &&
       // What a box pushed aside as it came goes with it. Moved by its person since, it goes now.
       !(rec.pose.kind === "moving" && rec.pose.from !== undefined && [...rec.pose.edits].some((edit) => this.coming(edit)))
     let sent = new Map<NodeId, { target: Card; edits: ReadonlySet<string> }>()

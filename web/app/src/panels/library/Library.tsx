@@ -5,11 +5,9 @@ import { useTo } from "../../app/Shell"
 import { useSignedIn } from "../common"
 import { DrawerFrame } from "../Drawer"
 
-/** The wide drawer's frame, Installations (Paul, 11-16): Packages, Models, and Datasets, and what signing in would add here. */
+/** The wide drawer's frame, Installations (Paul, 11-16): Packages, Models, and Datasets. */
 export function LibraryFrame({ on, title, back, children }: { on: "packages" | "models" | "datasets"; title?: string; back?: string; children: ReactNode }) {
-  const { client } = useConnection()
   const to = useTo()
-  const signedIn = useSignedIn()
   return (
     <DrawerFrame title={title ?? "Installations"} back={back}>
       <div className="row tabs">
@@ -23,16 +21,23 @@ export function LibraryFrame({ on, title, back, children }: { on: "packages" | "
           Datasets
         </Link>
       </div>
-      {!signedIn && !client.transport.channel && (
-        <p className="muted">
-          You're seeing public items only.{" "}
-          <Link className="more" to={to("account")}>
-            Sign in
-          </Link>{" "}
-          to see your private ones too, and to publish, yank or delete.
-        </p>
-      )}
       {children}
     </DrawerFrame>
+  )
+}
+
+/** Over a list from the Hub, while nobody is signed in: what it leaves out. */
+export function SeesPublic() {
+  const { client } = useConnection()
+  const to = useTo()
+  const signedIn = useSignedIn()
+  if (signedIn || client.transport.channel) return null
+  return (
+    <p className="muted">
+      <Link className="more" to={to("account")}>
+        Sign in
+      </Link>{" "}
+      to see your private ones too.
+    </p>
   )
 }

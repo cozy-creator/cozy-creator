@@ -1853,7 +1853,7 @@ impl Machines {
                 if !noted && at.elapsed() >= END_UNCONFIRMED {
                     noted = true;
                     let minutes = END_UNCONFIRMED.as_secs() / 60;
-                    let said = format!("The Hub accepted the end {minutes}m ago but hasn't confirmed the rental is gone, so it may still be billing. Cozy keeps checking.");
+                    let said = format!("The Hub took the request to end it {minutes}m ago, so it costs nothing more, but hasn't said yet that it's gone. Cozy keeps checking.");
                     match self.store().note_ask(&ask.key, &said) {
                         Ok(()) => self.calcifer.machine_changed(),
                         Err(e) => warn!(ask = ask.key, "{e}"),
@@ -1990,8 +1990,8 @@ fn quote_of(quote: &types::RentalQuote) -> Quote {
 /// A Hub's failure as the API answers it, naming the Hub.
 pub(crate) fn hub_refusal(origin: &str, e: ::api::hub::Error) -> Error {
     let mut error = e.refusal(|| login(origin));
-    // What it says to the person renting, as it says it.
-    if !matches!(error.code.as_str(), "rental.paused" | "rental.sku_paused") {
+    // What it says to the person renting, as it says it; an answer that never came names its Hub.
+    if matches!(error.kind, Kind::Unavailable | Kind::Internal) && !matches!(error.code.as_str(), "rental.paused" | "rental.sku_paused") {
         error.message = format!("{origin}: {}", error.message);
     }
     error
@@ -2214,6 +2214,7 @@ fn boot_phase(rental: &types::Rental) -> Option<String> {
             Some(pull) => ("its provider is loading Cozy:", Some(pull)),
             None => ("its provider is starting it", None),
         },
+        (None, "ready") => ("connecting to it", None),
         (None, state) => (state, None),
     };
     // A boot that stands still is shown standing, by the Hub's clock: its renter decides.
@@ -2523,6 +2524,16 @@ pub(crate) mod tests {
     use ::api::machine as v1;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[test]
+    fn what_a_hub_refuses_is_said_without_its_address() {
+        let said = |status: u16, code: &str| {
+            let refused = ::api::hub::Error::Hub { status, code: code.into(), message: "No RTX 5090 is free right now.".into(), remedy: String::new(), retry_after_s: None, metadata: None };
+            hub_refusal("https://hub.example", refused).message.clone()
+        };
+        assert_eq!(said(409, "rental.offer_unavailable"), "No RTX 5090 is free right now.");
+        assert!(said(503, "hub_restarting").starts_with("https://hub.example: "));
+    }
+
     /// The Hub's phases of a boot in plain words, and its own words beside them for whoever looks closer (cl-1799).
     #[test]
     fn how_far_a_rental_is_is_said_in_words() {
@@ -2533,6 +2544,7 @@ pub(crate) mod tests {
             (boot_phase(&rental).unwrap(), attempt(&rental).unwrap().phase.unwrap())
         };
         assert_eq!(said("booting", "container", None, false), ("its provider is starting it".into(), "container".into()));
+        assert_eq!(said("ready", "runtime", None, false).0, "connecting to it");
         assert_eq!(said("booting", "container", None, true).0, "its provider is loading Cozy: 1GB of 3GB, 2 of 9 layers");
         assert_eq!(said("booting", "host", None, true), ("Cozy is starting on it".into(), "host".into()));
         assert_eq!(said("booting", "runtime", Some("machine: rc-autoupdate"), false), ("Cozy is starting on it".into(), "runtime: machine: rc-autoupdate".into()));

@@ -578,9 +578,12 @@ const H3_QUALITY_JSON: &str = "{\"description\":\"`fast` is the quickest, but pe
 /// Sampling quality preset for MiniMax-H3 entrypoints (`fast`, `standard`, `full`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
 pub enum H3Quality {
+    #[cozy(label = "Fast")]
     Fast,
     #[default]
+    #[cozy(label = "Standard")]
     Standard,
+    #[cozy(label = "Full")]
     Full,
 }
 

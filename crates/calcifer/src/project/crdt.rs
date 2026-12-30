@@ -1215,8 +1215,6 @@ fn settled(merged: &Projection, sides: &[Side], names: &Names) -> Projection {
                     }
                 }
                 "canvas" => {
-                    let host = ["record", "card", "attached_to"];
-                    bare(row.pointer_mut("/record/card/attached_to"), &|side| side.at("canvas", id, &host).and_then(Value::as_str).map(str::to_owned).into_iter().collect());
                     if let Some(name) = names.get(id).filter(|name| text(&row, "key") != name_key(name)) {
                         row["key"] = name_key(name).into();
                         row["record"]["name"] = name.clone().into();

@@ -14,6 +14,8 @@ export interface FocusResizeStage {
   centerY: number
   maxWidth: number
   maxHeight: number
+  /** The frame hangs from here instead of standing around `centerY`. */
+  top?: number
   frameRect: FocusResizeRect
   wasZoomed?: boolean
 }
@@ -81,7 +83,7 @@ export function fitRatioToRoom(ratio: number, maxWidth: number, maxHeight: numbe
  *    and ratio-clamped drags stay full-sized with zero shrink-and-pop on release.
  */
 export function computeCenterFitResize(
-  stage: Pick<FocusResizeStage, "centerX" | "centerY" | "maxWidth" | "maxHeight">,
+  stage: Pick<FocusResizeStage, "centerX" | "centerY" | "top" | "maxWidth" | "maxHeight">,
   pointer: { clientX: number; clientY: number },
   grabOffset: { x: number; y: number },
   bounds: FocusResizeBounds,
@@ -95,7 +97,7 @@ export function computeCenterFitResize(
   const cornerY = pointer.clientY + grabOffset.y
 
   const rawW = Math.max(minExtent, 2 * (cornerX - stage.centerX))
-  const rawH = Math.max(minExtent, 2 * (cornerY - stage.centerY))
+  const rawH = Math.max(minExtent, stage.top === undefined ? 2 * (cornerY - stage.centerY) : cornerY - stage.top)
 
   const rawRatio = rawW / rawH
   const ratio = Number.isNaN(rawRatio)
