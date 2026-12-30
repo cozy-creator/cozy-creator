@@ -591,7 +591,7 @@ impl Service {
             }
             let errors = crate::private_journal::for_all(|| self.dispatch());
             self.engine.look_for_folders();
-            let says = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+            let says = errors.iter().map(crate::private_io::kind).collect::<Vec<_>>().join("; ");
             if says != said && !says.is_empty() {
                 tracing::warn!("dispatch: {says}");
             }
@@ -968,7 +968,7 @@ impl Service {
             waits.push((*pid, headers));
         }
         if !names.is_empty() {
-            tracing::warn!("the disk is short of {}: executors let go of {}", crate::reclaim::size(need), names.join(", "));
+            tracing::warn!("the disk is short of {}: executors let go of {} models", crate::reclaim::size(need), names.len());
         } else {
             let loaded: Vec<String> = loaded.iter().map(|(pid, models)| format!("{pid}: {} idle", models.idle.len())).collect();
             tracing::info!("the disk is short of {}: no executor let go of a model ({} free without one; executors {})",
@@ -1000,7 +1000,7 @@ impl Service {
         for (pid, models) in pool.executor_models() {
             let which: Vec<String> = models.idle.iter().filter(|(_, held)| held.iter().any(|header| headers.contains(header))).map(|(c, _)| c.clone()).collect();
             if !which.is_empty() && !pool.release_constructions(pid, &which, "its model is removed") {
-                tracing::warn!("process {pid} still holds {name}, which is removed: its room on the disk is free once it lets go of it");
+                tracing::warn!("process {pid} still holds a model that is removed: its room on the disk is free once it lets go of it");
             }
         }
     }
