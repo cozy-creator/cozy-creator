@@ -1266,6 +1266,9 @@ pub(super) fn resolve_dirs_for_version(
     home: &Home,
     version: &str,
 ) -> io::Result<SidecarDirs> {
+    if paths.is_fixed() {
+        return installed_dirs(paths, home);
+    }
     let pkg_version = ::api::sidecars::sidecar_dir_version(version);
     let sidecars_dir = home.sidecars_versioned(&pkg_version);
     let legacy_user_bin = home.root().join("bin");
@@ -1332,6 +1335,31 @@ pub(super) fn resolve_dirs_for_version(
         extra_lib_dirs,
         cuda_runtimes: cuda_runtimes(home),
     })
+}
+
+/// The folders beside the program and the image's, none in the home: what a machine that runs as it was started uses (`--fixed-build`).
+fn installed_dirs(paths: &Paths, home: &Home) -> io::Result<SidecarDirs> {
+    let nowhere = || io::Error::new(io::ErrorKind::NotFound, "this program doesn't know where it's installed");
+    Ok(SidecarDirs {
+        bin_dir: paths.strassen_bin_dir().ok_or_else(nowhere)?,
+        lib_dir: paths.strassen_lib_dir().ok_or_else(nowhere)?,
+        extra_bin_dirs: vec![],
+        extra_lib_dirs: vec![],
+        cuda_runtimes: cuda_runtimes(home).into_iter().filter(|place| *place != home.cuda_runtimes()).collect(),
+    })
+}
+
+/// What the card needs, all of it installed with the program. Nothing is downloaded, and what lacks is named.
+fn installed_env(dirs: &SidecarDirs, backend: &GpuBackend) -> Result<Option<ProvisionedEnv>, String> {
+    let found = check_completeness_for_host(dirs, release::TARGET, backend, false);
+    if !found.is_complete() || dirs.cuda_runtimes.is_empty() {
+        let lacks: Vec<String> = found.missing_sm_arches.iter().map(|sm| format!("kernels for {sm}")).chain(found.missing_runtime_items).collect();
+        return Err(format!("this machine was started with --fixed-build, and what it was started from lacks {}", lacks.join(", ")));
+    }
+    let pins = current_pins_report();
+    verify_pinned_kernels_on_disk_with(dirs, release::TARGET, backend, &pins, false, super::binary::check_strassen_sidecar_abi, check_kernel_file_header)
+        .map_err(|why| format!("the kernels this machine was started with don't fit it: {why}"))?;
+    Ok(Some(ProvisionedEnv::of(dirs, backend, &pins)))
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
@@ -1430,6 +1458,10 @@ pub(crate) fn ensure_on_boot(
         }
     };
 
+    if paths.is_fixed() {
+        set_allow_unpinned_kernels_for_executors(false);
+        return installed_env(&dirs, &backend);
+    }
     let manual_override = updates.has_manual_strassen_override() || allow_unpinned_kernels;
     set_allow_unpinned_kernels_for_executors(manual_override);
     let pins = current_pins_report();
@@ -2814,6 +2846,75 @@ mod tests {
         // Its next attempt decides anew. The card's kernels are missing here still.
         assert!(!healer.heal_after_error("libstrassen_kernels_sm89: missing"));
         assert_eq!(healer.ensure_ready(), Ok(None));
+    }
+
+    /// Whatever lies in its home, a fixed machine loads what it was started with, or says what lacks.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_fixed_machine_loads_nothing_from_its_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (engine_dir, installed) = (tmp.path().join("engine"), tmp.path().join("installed"));
+        for dir in [&engine_dir.join("update"), &installed] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let home = Home::at(tmp.path().join("home"));
+        let engine = crate::execution::Engine::open(&engine_dir, crate::storage::open(&tmp.path().join("store")).unwrap()).unwrap();
+        let own = Paths::new(&engine_dir, tmp.path()).with_strassen_dirs(installed.clone(), installed.clone());
+        let fixed = own.clone().fixed(true);
+        let before = resolve_dirs(&own, &home).unwrap();
+        assert!(before.all_lib_dirs().iter().chain([&before.cuda_runtimes[0].as_path()]).any(|dir| dir.starts_with(home.root())));
+
+        let kernels = home.sidecars_versioned(&::api::sidecars::sidecar_dir_version(env!("CARGO_PKG_VERSION")));
+        let libraries = home.cuda_runtimes().join("a".repeat(64));
+        for dir in [&kernels, &libraries] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(kernels.join("libstrassen_kernels_sm89.so"), "theirs").unwrap();
+        for name in CUDA_FILES {
+            fs::write(libraries.join(name), "theirs").unwrap();
+        }
+        let dirs = resolve_dirs(&fixed, &home).unwrap();
+        assert_eq!(dirs.all_lib_dirs(), [installed.as_path()]);
+        assert!(dirs.cuda_runtimes.iter().all(|place| !place.starts_with(home.root())));
+
+        let updates = Updates::open(fixed.clone(), engine, None, None).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let lacks = ensure_on_boot(&fixed, &home, &updates, &[fake_gpu("8.9")], runtime.handle(), true, false, true, &(Arc::new(|_| {}) as Downloads)).unwrap_err();
+        assert!(lacks.contains("--fixed-build") && lacks.contains("sm89"), "{lacks}");
+
+        // Beside the program too, only the kernels this build was made for count, whatever an earlier update left written down.
+        fs::write(fixed.update("strassen-sha256"), "a".repeat(64)).unwrap();
+        fs::write(installed.join("libstrassen_kernels_sm89.so"), "others").unwrap();
+        // Every other check accepts them, so that it's their digest that's refused, and the mark that doesn't count.
+        // The kernels are pinned as in a release.
+        let schema_hash = 0x1122_3344_5566_7788;
+        let pins = KernelPinsReport {
+            strict: true,
+            schema_hash: format!("0x{schema_hash:016x}"),
+            pins: vec![OwnedKernelPin {
+                target: release::TARGET.into(),
+                os: "linux".into(),
+                arch: std::env::consts::ARCH.into(),
+                sm: "sm89".into(),
+                local_name: "libstrassen_kernels_sm89.so".into(),
+                asset_name: String::new(),
+                sha256: sha256_bytes(b"ours"),
+                schema_hash,
+                kernel_input_hash: String::new(),
+                url: String::new(),
+            }],
+            ..current_pins_report()
+        };
+        let lacks = |marked| {
+            let cards = GpuBackend::Cuda(vec!["sm89".into()]);
+            check_completeness_with_pins(&dirs, release::TARGET, &cards, &pins, marked, |_, _| Ok(()), |_| Ok(())).missing_sm_arches
+        };
+        assert_eq!(lacks(true), Vec::<String>::new());
+        assert_eq!(lacks(updates.has_manual_strassen_override()), ["sm89"]);
+        fs::write(installed.join("libstrassen_kernels_sm89.so"), "ours").unwrap();
+        assert_eq!(lacks(updates.has_manual_strassen_override()), Vec::<String>::new());
+        fs::write(installed.join("libstrassen_kernels_sm89.so"), "others").unwrap();
+        assert!(ensure_on_boot(&fixed, &home, &updates, &[fake_gpu("8.9")], runtime.handle(), true, false, true, &(Arc::new(|_| {}) as Downloads)).is_err());
     }
 
     #[test]
