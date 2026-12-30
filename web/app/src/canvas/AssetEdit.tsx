@@ -11,7 +11,7 @@ import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { isFramed } from "./cardViewModel"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
-import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
+import { asksNothing, atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { EnhancedPromptDrawer } from "./EnhancedPromptDrawer"
 import { collectHiddenInferableOverrides } from "./inferredParams"
 import { type AnchoredMenuPlacement, computeAnchoredMenuPlacement, mediaRefKey, projectMediaCandidates } from "./mediaPicker"
@@ -120,7 +120,11 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       view.asset.kind !== "text" &&
       !tool?.no_enhance,
   )
-  const submit = bound.submit ?? (field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined)
+  const render = () => {
+    const now = store.get(name)
+    if (now && !asksNothing(now, tools)) store.run(name)
+  }
+  const submit = bound.submit ?? (field.type === "prompt" || isPrimaryPrompt ? render : undefined)
   const text = (
     <>
       <MentionText
@@ -819,6 +823,7 @@ export function TextAsset({ name, view }: { name: string; view: NodeRecord }) {
 /** Render. Shown only inside an unrendered draft take slot (Owner decision 2026-12-18). */
 export function RenderButton({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
+  const tools = useSignal(store.tools)
   const { drafts } = useDraftTakes(name)
   // A take on its way that's looked at is stopped where it was started.
   const target = isFramed(view.asset) && watched(view) ? activeTakeOf(view) : undefined
@@ -834,6 +839,7 @@ export function RenderButton({ name, view }: { name: string; view: NodeRecord })
   // On a finished take it makes one more. A draft that waits is looked at first: nothing is rendered unseen.
   const again = isFramed(view.asset) && Boolean(view.asset?.tool) && !view.ui.hereWords
   if (!again && !shouldShowRenderButton(view)) return null
+  const empty = !again && asksNothing(view, tools)
   const looked = again ? shownOf(view)?.number : undefined
   const waiting = again ? [...drafts].sort((a, b) => b.number - a.number)[0] : undefined
   return (
@@ -843,7 +849,8 @@ export function RenderButton({ name, view }: { name: string; view: NodeRecord })
         type="button"
         className="run canvas-control"
         aria-label="Render"
-        title={waiting ? "Opens the draft that waits to be rendered" : again ? `Render another ${view.asset!.noun}` : view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
+        disabled={empty}
+        title={empty ? "Write what to make first" : waiting ? "Opens the draft that waits to be rendered" : again ? `Render another ${view.asset!.noun}` : view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
         onClick={(event) => {
           // Stop and Render change over in one place: the rest of a double click is for neither.
           if (event.detail > 1) return

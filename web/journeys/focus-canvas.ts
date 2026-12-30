@@ -157,8 +157,13 @@ test("a box is never an empty page in Focus: its model picked, undone and back, 
     await shots.snap(page, "asks_for_a_model")
     await redo(page).click()
     await expect(prompt).toBeVisible()
-    await expect(focus.getByRole("button", { name: "Render", exact: true })).toBeVisible()
+    // Nothing is made of nothing: Render waits for a word.
+    const render = focus.getByRole("button", { name: "Render", exact: true })
+    await expect(render).toBeDisabled()
     await shots.snap(page, "its_words")
+    await prompt.click()
+    await page.keyboard.type("A red lighthouse")
+    await expect(render).toBeEnabled()
     health.assertClean("at the end")
   } finally {
     await page.close()
