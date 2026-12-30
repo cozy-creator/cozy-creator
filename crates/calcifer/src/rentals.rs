@@ -2524,6 +2524,16 @@ pub(crate) mod tests {
     use ::api::machine as v1;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[test]
+    fn what_a_hub_refuses_is_said_without_its_address() {
+        let said = |status: u16, code: &str| {
+            let refused = ::api::hub::Error::Hub { status, code: code.into(), message: "No RTX 5090 is free right now.".into(), remedy: String::new(), retry_after_s: None, metadata: None };
+            hub_refusal("https://hub.example", refused).message.clone()
+        };
+        assert_eq!(said(409, "rental.offer_unavailable"), "No RTX 5090 is free right now.");
+        assert!(said(503, "hub_restarting").starts_with("https://hub.example: "));
+    }
+
     /// The Hub's phases of a boot in plain words, and its own words beside them for whoever looks closer (cl-1799).
     #[test]
     fn how_far_a_rental_is_is_said_in_words() {
