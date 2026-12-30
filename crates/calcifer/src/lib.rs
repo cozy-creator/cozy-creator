@@ -3803,19 +3803,16 @@ impl Calcifer {
                         self.left_unsent(&run, &format!("{name} is asleep"), machines::UNREACHABLE);
                         continue;
                     }
+                    // Its engine may still have a cancelled one in its line: it hears of that as it next answers, and isn't woken for it.
                     if run.cancel_requested && run.state != State::Queued {
-                        let why = format!("{name} is asleep, so nothing runs there");
-                        match self.with_run_store(id.as_str(), |store| store.cancel_unanswered(id.as_str(), &name, machines::UNREACHABLE, &why, &|id| self.unkept(id))) {
-                            Ok(events) => self.publish(id, events),
-                            Err(e) => warn!(run = %id, "{e}"),
-                        }
-                        continue;
+                        self.waiting(id, format!("canceled: it ends once {name} is awake"));
+                    } else {
+                        machines.wake(&name);
+                        self.waiting(id, match machines.not_woken(&name) {
+                            Some(why) => format!("waiting for {name}, which can't be woken: {why}"),
+                            None => format!("waiting for {name} to wake up"),
+                        });
                     }
-                    machines.wake(&name);
-                    self.waiting(id, match machines.not_woken(&name) {
-                        Some(why) => format!("waiting for {name}, which can't be woken: {why}"),
-                        None => format!("waiting for {name} to wake up"),
-                    });
                     tokio::select! {
                         () = tokio::time::sleep(machines::WAKE_EVERY) => {}
                         _ = changed.changed() => {}
