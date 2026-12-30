@@ -908,9 +908,12 @@ pub(super) fn materialize_shot_audio_slice(
     let end_ms = (src_end_s * 1000.0).round() as u64;
     let lead_ms = (lead_silence_s * 1000.0).round() as u64;
     let cached = cache_dir.join(format!("{sha_hex}-{start_ms}-{end_ms}-lead{lead_ms}.wav"));
-    if !cached.is_file() {
-        materialize_audio_slice(&file, src_start_s, src_end_s, lead_silence_s, &cached)
-            .map_err(bad)?;
+    // Another shot may have cut the same meanwhile.
+    if !cached.is_file()
+        && let Err(error) = materialize_audio_slice(&file, src_start_s, src_end_s, lead_silence_s, &cached)
+        && !cached.is_file()
+    {
+        return Err(bad(error));
     }
     let digest = folder::hash(&cached)?;
     Ok((

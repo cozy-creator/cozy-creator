@@ -54,12 +54,10 @@ pub(crate) fn cache(scope: Option<&Scope>, ordinary: PathBuf, name: &str) -> Res
 /// replaced can seem to be missing to whoever opens it just then (cl-1939).
 pub(crate) fn put_once(part: tempfile::TempPath, at: &Path) -> std::io::Result<()> {
     match part.persist_noclobber(at) {
-        Err(there) if there.error.kind() == std::io::ErrorKind::AlreadyExists => match fs::metadata(at)?.len() {
-            // What a power loss left of one.
-            0 => there.path.persist(at).map_err(|why| why.error),
-            _ => Ok(()),
-        },
-        put => put.map_err(|why| why.error),
+        Err(_) if fs::metadata(at).is_ok_and(|there| there.len() > 0) => Ok(()),
+        // An empty one is what a power loss left. And without replacing there, an encrypted project needs hard links, which not every disk has.
+        Err(not) => not.path.persist(at).map_err(|why| why.error),
+        Ok(()) => Ok(()),
     }
 }
 
