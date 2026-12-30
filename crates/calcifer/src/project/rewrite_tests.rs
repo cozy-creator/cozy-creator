@@ -1453,7 +1453,7 @@ fn a_draft_goes_with_the_take_made_of_it() {
         let write = |words: &str| {
             let fields = Map::from_iter([("prompt".to_owned(), json!(words)), ("rewriter".to_owned(), json!("off"))]);
             let draft = draft_takes::DraftWrite { name: "shot".into(), tool: Some(TOOL.into()), fields, ..Default::default() };
-            draft_takes::write(&project, &[draft]).unwrap().remove(0).0
+            draft_takes::write(&api, &project, &[draft]).unwrap().remove(0).0
         };
         let drafts = || project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().map(|draft| (draft.id, draft.active)).collect::<BTreeMap<_, _>>()).unwrap();
         let said = || project.folder.reading_boxes(|written| written.get("shot").unwrap().get("prompt").cloned()).unwrap();
@@ -1486,7 +1486,7 @@ fn a_draft_goes_with_the_take_made_of_it() {
         let take = ask(&noon, &[5]).await.remove(0);
         sent(&project, &take).await;
         let more = draft_takes::DraftWrite { name: "shot".into(), id: Some(noon.clone()), tool: Some(TOOL.into()), fields: Map::from_iter([("prompt".to_owned(), json!("At noon, in the rain."))]), ..Default::default() };
-        draft_takes::write(&project, &[more]).unwrap();
+        draft_takes::write(&api, &project, &[more]).unwrap();
         lands(&api, &project, &take).await;
         assert!(drafts().contains_key(&noon), "written on since");
 
@@ -1497,6 +1497,52 @@ fn a_draft_goes_with_the_take_made_of_it() {
         for wrong in [json!({"draft": "none"}), json!({"draft": mine, "names": ["shot", "Performer"]})] {
             assert!(asked(&api, &project, wrong).await.is_err());
         }
+        api.down().await.unwrap();
+    });
+}
+
+/// A draft's prompt is rewritten as soon as it's written, each from its own words alone, and kept with it: its render sends that and asks for no other.
+/// Changed since, it's rewritten anew.
+#[test]
+fn a_draft_is_rewritten_ahead_and_keeps_it() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+        super::plain_tests::has_qwen4(&api);
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}})).await;
+        let write = |id: Option<&str>, words: &str| {
+            let fields = Map::from_iter([("prompt".to_owned(), json!(words))]);
+            let draft = draft_takes::DraftWrite { name: "shot".into(), id: id.map(str::to_owned), tool: Some(TOOL.into()), fields, ..Default::default() };
+            draft_takes::write(&api, &project, &[draft]).unwrap().remove(0).0
+        };
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let rewrites = || store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+        let asked_for = |run: &RunRow| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"].as_str().unwrap().to_owned();
+        let of = |words: &str| rewrites().into_iter().find(|run| asked_for(run) == words);
+        let kept = |id: &str| {
+            let draft = project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().find(|draft| draft.id == id)).unwrap().unwrap();
+            draft.fields.get("enhanced").and_then(|kept| kept.as_object()?.values().next()?.get("prompt")?.as_str().map(str::to_owned))
+        };
+
+        let night = write(None, "The same platform at night.");
+        let noon = write(None, "The same platform at noon.");
+        until("both asked for", || of("The same platform at night.").is_some() && of("The same platform at noon.").is_some()).await;
+        assert_eq!(rewrites().len(), 2, "none for the box's own words");
+        rewrite_ends(&api, &store, &of("The same platform at night.").unwrap(), Ok(json!({"prompt": REWRITTEN})));
+        until("kept", || kept(&night).is_some()).await;
+        assert_eq!((kept(&night).as_deref(), kept(&noon)), (Some(REWRITTEN), None));
+        assert!(project.folder.reading_boxes(|written| written.get("shot").unwrap().get("enhanced").is_none()).unwrap());
+
+        let take = asked(&api, &project, json!({"draft": night, "join": false})).await.unwrap().takes.remove(0);
+        let run = store.run_by_number(sent(&project, &take).await.run).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"]["text"], REWRITTEN);
+        assert_eq!(rewrites().len(), 2, "its render asks for no other");
+
+        write(Some(&noon), "The same platform at noon, in the rain.");
+        until("asked for anew", || of("The same platform at noon, in the rain.").is_some()).await;
+        assert_eq!(kept(&noon), None);
         api.down().await.unwrap();
     });
 }
