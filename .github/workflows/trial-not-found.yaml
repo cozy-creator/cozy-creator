@@ -1,20 +1,20 @@
 name: trial-not-found
 on:
   push:
-    branches: ['claude/trial-not-found-new']
+    branches: ['claude/trial-not-found']
 permissions:
   contents: read
 jobs:
-  new:
+  listed:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - run: cp -r trial /tmp/trial; git fetch -q --depth 1 origin 9726cafd9d9646cfec9c6153174f87cb1fa01023; git checkout -q FETCH_HEAD; sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends strace sqlite3 fuse3 > /dev/null
+      - run: cp -r trial /tmp/trial; git fetch -q --depth 1 origin 53c37a3479fbc461fcd5de29497dc96ba90a7f8e; git checkout -q FETCH_HEAD; sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends strace sqlite3 fuse3 > /dev/null
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
       - run: |
-          set +e; cargo test --locked -p platform --lib durable 2>&1 | tail -30
-          cargo test --locked -p calcifer --lib migrate 2>&1 | tail -30
-          cargo test --locked -p calcifer --lib vault_ 2>&1 | tail -30
-      - run: mkdir -p web/app/dist; cargo build --locked --bin cozy 2>&1 | tail -3; ONLY=2 timeout 1200 bash /tmp/trial/prove.sh "$PWD/target/debug/cozy"
+          set +e; mkdir -p web/app/dist; cargo test --locked --no-fail-fast -p calcifer --lib > calcifer.txt 2>&1; grep -E "^error|^  *--> |^test result|FAILED|panicked" -A6 calcifer.txt | head -150
+          cargo test --locked --no-fail-fast -p engine --lib -- execution in_process > engine.txt 2>&1; grep -E "^error|^  *--> |^test result|FAILED|panicked" -A6 engine.txt | head -80
+          bash scripts/web-types.sh 2>&1 | tail -20
+      - run: cargo build --locked --bin cozy 2>&1 | tail -3; timeout 1500 bash /tmp/trial/prove.sh "$PWD/target/debug/cozy"

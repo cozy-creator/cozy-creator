@@ -11,7 +11,7 @@ id_in() { sqlite3 "file:$1/project.db?mode=ro" "SELECT value FROM meta WHERE key
 code_in() { sqlite3 "file:$1/project.db?mode=ro" "SELECT value FROM meta WHERE key='code'" 2>&1; }
 keys_in() { sqlite3 "file:$1/project.db?mode=ro" "SELECT group_concat(key) FROM (SELECT key FROM project_keys ORDER BY ord)" 2>&1; }
 says() { jq -c '{id:(.id // null | if . then .[-8:] else null end),error:(.error.code // null),said:(.said // null)}|with_entries(select(.value!=null and .value!=[]))' 2> /dev/null || echo '-'; }
-listed() { $C project ls --json 2>&1 | jq -c '[(.projects // .)[]? | {name, id:(.id[-8:]), path, state:(.state // .reachable // null)}]' 2>&1 | head -c 700; echo; }
+listed() { api GET '' | jq -c '[.projects[] | {name, id:(.id[-8:]), away:(.away // false)}]' 2>&1 | head -c 700; echo; }
 drive() { [ -f "$TOP/$1.img" ] || { truncate -s 200M "$TOP/$1.img"; mkfs.ext4 -q "$TOP/$1.img"; }; sudo mkdir -p "$TOP/$1"; sudo mount -o loop "$TOP/$1.img" "$TOP/$1"; sudo chown "$(id -u)" "$TOP/$1"; }
 
 echo "== 2a: the look at project.db fails once, then works"
