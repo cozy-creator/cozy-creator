@@ -309,7 +309,8 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
       if (mounted.current) setOperation(null)
     }
   })
-  const timeout = () => ({ idle_timeout_s: idle, max_duration_s: maximum })
+  // Open already, it keeps the times it was opened with.
+  const timeout = () => (once ? {} : { idle_timeout_s: idle, max_duration_s: maximum })
   const submit = (event: FormEvent, action: string) => {
     event.preventDefault()
     const fields = action === "unlock"
@@ -333,7 +334,7 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
       {!byRecovery
         ? <label>Passphrase<input className="field" type="password" autoFocus={autoFocus} maxLength={4096} autoComplete="current-password" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} /></label>
         : <label>Recovery secret<input className="field" type="password" autoFocus maxLength={4096} autoComplete="off" spellCheck={false} value={recovery} onChange={(event) => setRecovery(event.target.value)} /></label>}
-      {timeoutControls}
+      {!once && timeoutControls}
       <div className="row center">
         <button className="tb primary" type="submit" disabled={ask.busy || !(byRecovery ? recovery : passphrase)}>{once ? "Continue" : "Unlock project"}</button>
         <button className="more" type="button" disabled={ask.busy} onClick={() => { setCredential(byRecovery ? "passphrase" : "recovery"); setPassphrase(""); setRecovery("") }}>{byRecovery ? "Use the passphrase" : "Lost the passphrase?"}</button>

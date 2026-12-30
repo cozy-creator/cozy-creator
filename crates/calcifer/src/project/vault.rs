@@ -4157,6 +4157,8 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                         let canonical_view = platform::durable::canonical(session.mount.view()).map_err(provider)?;
                         persist_remote_scope_full(&canonical_view, &keybag, scope, sync_keys.as_ref(), &session.unlocked_remote_scopes)?;
                     }
+                    // Open, and asked for no times: it goes on with its own, and its maximum still counts from when it was opened.
+                    let goes_on = ask.idle_timeout_s.is_none() && ask.max_duration_s.is_none() && !session.closing && session.timer.activity();
                     session.secret = Some(secret);
                     session.worker_scope = worker_scope;
                     session.sync_keys = sync_keys;
@@ -4165,13 +4167,20 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     session.let_go.clear();
                     revoke(&session.readable);
                     session.readable = Arc::new(AtomicBool::new(true));
-                    session.began_ms = super::now_ms(); session.active_ms = session.began_ms;
-                    session.idle = ask.idle_timeout_s.unwrap_or(DEFAULT_IDLE); session.maximum = ask.max_duration_s.unwrap_or(0);
-                    session.timer = timer(session.idle, session.maximum);
-                    let (idle_dl, hard_dl) = session_deadlines(&session);
-                    let _ = session.mount.reauth(session.idle, idle_dl, hard_dl);
-                    session.last_touch = Some((Instant::now(), 0, idle_dl, hard_dl));
-                    let _ = persist_mount_record(root, &session, false);
+                    session.active_ms = super::now_ms();
+                    if goes_on {
+                        // Never `reauth`, which says that nothing works: work may hold it past its maximum.
+                        sync_supervisor(root, &mut session, true);
+                    } else {
+                        session.began_ms = session.active_ms;
+                        // A time that isn't named stays as it was too, also as it's opened out of a lock.
+                        session.idle = ask.idle_timeout_s.unwrap_or(session.idle); session.maximum = ask.max_duration_s.unwrap_or(session.maximum);
+                        session.timer = timer(session.idle, session.maximum);
+                        let (idle_dl, hard_dl) = session_deadlines(&session);
+                        let _ = session.mount.reauth(session.idle, idle_dl, hard_dl);
+                        session.last_touch = Some((Instant::now(), 0, idle_dl, hard_dl));
+                        let _ = persist_mount_record(root, &session, false);
+                    }
                     drop(session);
                     LOCK_NEXT.lock().expect("lock next").remove(root);
                     HOLDING.lock().expect("vault holders").remove(root);

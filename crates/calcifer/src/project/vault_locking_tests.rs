@@ -2164,6 +2164,49 @@ async fn mount_record_has_zero_keys_and_adopted_session_requires_reauth_for_key_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlocking_an_open_project_again_keeps_the_times_it_was_opened_with() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "keeps-its-times", "a passphrase of some length");
+    clocks_off(&vault.root);
+    let unlock = |idle, maximum| {
+        let mut ask = VaultAsk { action: "unlock".into(), passphrase: Some(vault.passphrase.clone()), recovery_secret: None, idle_timeout_s: idle, max_duration_s: maximum };
+        tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).unwrap();
+    };
+    let times = || { let session = held(&vault.root).unwrap(); let session = session.lock().unwrap(); (session.idle, session.maximum, session.began_ms) };
+    unlock(Some(300), Some(3600));
+
+    // Opened 50 minutes ago and in use since, and Calcifer restarted: it no longer has the secret, and work waits for a machine.
+    let opened = super::super::now_ms() - 50 * 60_000;
+    let ends = {
+        let session = held(&vault.root).unwrap();
+        let mut session = session.lock().unwrap();
+        session.began_ms = opened;
+        session.timer = SessionTimer::restore(SessionPolicy { idle_seconds: Some(300), maximum_seconds: Some(3600) }, ms_to_system_time(opened), SystemTime::now());
+        session.timer.hold(Hold::Waiting);
+        session.secret = None;
+        session.timer.deadline().unwrap()
+    };
+    unlock(None, None);
+    assert_eq!(times(), (300, 3600, opened));
+    {
+        let session = held(&vault.root).unwrap();
+        let session = session.lock().unwrap();
+        assert!(session.secret.is_some() && session.timer.held() == Hold::Waiting);
+        assert!(session.timer.deadline().unwrap() < ends + Duration::from_secs(5), "its hour began anew");
+    }
+
+    // Out of a lock it's opened anew, and its limits stay. Times that are named count from then on.
+    held(&vault.root).unwrap().lock().unwrap().closing = true;
+    unlock(None, None);
+    let (idle, maximum, began) = times();
+    assert!((idle, maximum) == (300, 3600) && began > opened);
+    unlock(Some(900), Some(0));
+    assert_eq!((times().0, times().1), (900, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retire_orphaned_views_skips_live_supervisor_lock_and_retires_dead_ones() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
