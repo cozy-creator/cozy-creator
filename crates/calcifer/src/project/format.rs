@@ -1801,6 +1801,14 @@ impl Doc {
                 None => return None,
             }
         }
+        // A timeline shows a take as its person picked it: larger. All else reads the take itself.
+        if self.tool(i) == Some(Tool::Cut) {
+            for read in &mut reads {
+                let number = read.number.or_else(|| done[read.asset].version());
+                let picked = number.and_then(|number| { let held = self.held(read.asset, lock)?; held.picked(held.version(number)?) });
+                if let Some(upscale) = picked { read.files.clone_from(&upscale.files); }
+            }
+        }
         (!tool || !reads.is_empty()).then_some(reads)
     }
 

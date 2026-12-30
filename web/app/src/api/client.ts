@@ -157,6 +157,8 @@ export interface EnhanceAssetResponse {
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
 export interface CropAssetRequest {
   version?: number
+  /** The upscale of that version that's cut, by its id; none: the version's own picture. */
+  upscale?: string
   x: number
   y: number
   w: number
@@ -728,8 +730,19 @@ export class Client {
     return this.write("POST", `${project(id)}/runs/${run}/retry`, {}, key)
   }
 
+  /** Which of take `number`'s upscales stands for it; null: its own file. */
+  pickUpscale(id: string, name: string, number: number, upscale: string | null): Promise<unknown> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}/upscale`, { id: upscale })
+  }
+
+  /** An upscale discarded, or with `back` beside its take again. */
+  moveUpscale(id: string, name: string, upscale: string, back = false): Promise<unknown> {
+    if (back) return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, {})
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, undefined)
+  }
+
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "with" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
   }
 

@@ -91,7 +91,13 @@ fn there(folder: &Folder, written: &Written, lock: &Lock) -> Vec<There> {
                         return None;
                     }
                     let name = written.get(&held.name).map(|held| held.name.clone())?;
-                    DeletedItem { id: shown_id(&of, 1), name, take: Some(shown(take.number)), noun: Some(noun.clone()), at_ms: of.at_ms, gone_ms: None, file: take.main().cloned(), takes: 1, words: None }
+                    // An upscale is beside its take: while that's deleted, it comes back, or goes for good, with it.
+                    let (number, noun) = match &take.upscale_of {
+                        Some(of) if !held.versions.iter().any(|take| take.id == of.take) => return None,
+                        Some(of) => (of.nth, format!("{} upscale", of.size)),
+                        None => (shown(take.number), noun.clone()),
+                    };
+                    DeletedItem { id: shown_id(&of, 1), name, take: Some(number), noun: Some(noun), at_ms: of.at_ms, gone_ms: None, file: take.main().cloned(), takes: 1, words: None }
                 }
             };
             Some(There { of, item })

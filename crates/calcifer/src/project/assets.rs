@@ -280,7 +280,9 @@ pub(super) async fn copy(
                 // Versions of its own, a chat's still going on from each other.
                 let mut versions = held.versions;
                 let mut ids = BTreeMap::new();
+                // An upscale of a take that isn't copied, a deleted one, isn't either.
                 let mut films = held.films;
+                films.retain(|film| film.upscale_of.as_ref().is_none_or(|of| versions.iter().any(|take| take.id == of.take)));
                 for version in versions.iter_mut().chain(&mut films) {
                     let id = super::new_key();
                     let old = std::mem::replace(&mut version.id, id.clone());
@@ -288,6 +290,7 @@ pub(super) async fn copy(
                         ids.insert(old, id);
                     }
                 }
+                for version in versions.iter_mut().chain(&mut films) { version.beside_as(&ids); }
                 for turn in versions.iter_mut().filter_map(|version| version.turn.as_mut()) {
                     for named in turn.after.iter_mut().chain(turn.summed.iter_mut().chain(&mut turn.ahead).filter_map(|summed| summed.from.as_mut())) {
                         if let Some(id) = ids.get(named) {
@@ -296,7 +299,7 @@ pub(super) async fn copy(
                     }
                 }
                 take_ids.insert(key.clone(), ids);
-                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, films, discarded: vec![], unread: vec![], tried: None, failed: None, ..held });
+                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, films, discarded: vec![], unread: vec![], tried: None, failed: None, upscales_failed: Default::default(), ..held });
             }
         })?;
         // Remap timeline source pins to a copied source only when that old take ID maps uniquely in this batch.
