@@ -139,7 +139,7 @@ export function ProjectCreate({ onCreated, onCancel, onHolding, autoFocus = fals
           onChange={(event) => { setTyped(event.target.value); setNamed(null); if (ofFolder) setError(undefined) }} />
         {ofFolder && <span className="beside" role="alert">{said(error)}{code && A_PROJECT.has(code) && <> <button type="button" className="more" disabled={busy} onClick={() => void open()}>Open it</button></>}</span>}
       </label>
-      <label><input type="checkbox" checked={unencrypted} disabled={busy} onChange={(event) => { setUnencrypted(event.target.checked); setPassphrase(""); setConfirmation("") }} /> Create without encryption</label>
+      <label><input type="checkbox" checked={!unencrypted} disabled={busy} onChange={(event) => { setUnencrypted(!event.target.checked); setPassphrase(""); setConfirmation("") }} /> Encrypt this project</label>
       {!unencrypted && <NewPassphrase passphrase={passphrase} confirmation={confirmation} onPassphrase={setPassphrase} onConfirmation={setConfirmation} disabled={busy} />}
       {!ofFolder && <Failure error={error} plain />}
       <div className="row">
