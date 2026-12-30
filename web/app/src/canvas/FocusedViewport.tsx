@@ -34,7 +34,7 @@ import "./FocusedViewport.css"
 import "./FocusLayout.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
-const OWN = ".character-main, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .plan-status-area, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .shot-inspector, .dep-arc-lane, .director-chat, .timeline-quick-prompt, .pin-frame-popover, .video-focus-tabs, .video-minimal-controls, button, input, textarea, select, [contenteditable]"
+const OWN = ".character-main, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .plan-status-area, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .focus-below, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .shot-inspector, .dep-arc-lane, .director-chat, .timeline-quick-prompt, .pin-frame-popover, .video-focus-tabs, .video-minimal-controls, button, input, textarea, select, [contenteditable]"
 const own = (element: Element) => Boolean(element.closest(OWN))
 
 type Dropping = Pick<HTMLAttributes<HTMLElement>, "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop">
@@ -118,7 +118,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     if (!held) return
     const drop = (event: Event) => {
       const { load, x, y } = (event as LetGo).detail
-      const onAsset = (event.target as Element).closest(".media, .here-under, .image-controls, .character-main, .character-focus > .focus-references")
+      const onAsset = (event.target as Element).closest(".media, .here-under, .focus-below, .framed .focus-references, .image-controls, .character-main, .character-focus > .focus-references")
       const target = store.get(name)?.asset
       const acceptsDrop = Boolean(target?.kind === "image" && (target.tool || target.fields?.character))
       if (onAsset && acceptsDrop && load.name) { event.stopPropagation(); store.takeInto(name, [load.name]) }

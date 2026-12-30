@@ -135,7 +135,6 @@ export function FocusSettings({ name, view, vm, onToggleCrop }: { name: string; 
         </div>
         <ModelConfig name={name} />
         {vm.showAssetEdit && <RunsLine name={name} view={view} />}
-        {vm.refusedMessage && <div className="refused-line">{vm.refusedMessage}</div>}
       </section>
       {status}
     </>
