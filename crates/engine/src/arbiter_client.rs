@@ -58,6 +58,11 @@ impl From<Priority> for LeasePriority {
     }
 }
 
+/// The reason of the engine's own idle exit, and of a [`ServerMsg::ParkNow`] that it may decline.
+pub const LEAVE_IF_UNUSED: &str = "idle_exit_timeout";
+/// How long nobody has used the machine before it leaves for a host that asks.
+const UNUSED_BEFORE_LEAVING: Duration = Duration::from_secs(15);
+
 /// Engine -> Arbiter wire message (`cozy-arbiter/1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -66,6 +71,8 @@ pub enum ClientMsg {
         protocol_version: u32,
         engine_version: String,
         pid: u32,
+        /// It answers a [`ServerMsg::ParkNow`] with the reason [`LEAVE_IF_UNUSED`] by leaving only if nobody uses it, however often it's asked.
+        leaves_unused: bool,
     },
     AcquireLease {
         request_id: String,
@@ -508,6 +515,7 @@ mod imp {
             protocol_version: PROTOCOL_VERSION,
             engine_version: config.engine_version.clone(),
             pid: std::process::id(),
+            leaves_unused: true,
         };
         write_frame(&mut stream, &hello)?;
 
@@ -575,6 +583,8 @@ mod imp {
         /// `run_reader_loop` waits for `disconnected_drained_gen >= cur_gen` before reconnecting.
         disconnected_drained_gen: u64,
         idle_wake_seq: u64,
+        /// The host has asked the engine to leave if nobody uses it, and the heartbeat thread hasn't looked yet.
+        asked_to_leave: bool,
     }
 
     enum OpsMsg {
@@ -903,6 +913,7 @@ mod imp {
                     connection_gen: 1,
                     disconnected_drained_gen: 0,
                     idle_wake_seq: 0,
+                    asked_to_leave: false,
                 }),
                 state_cv: Arc::new(Condvar::new()),
             });
@@ -1368,7 +1379,16 @@ mod imp {
                                     reason = %reason,
                                     "external GPU arbiter sent ParkNow"
                                 );
-                                if shared.mark_parked(reason.clone()) {
+                                if reason == LEAVE_IF_UNUSED {
+                                    // Declining leaves everything as it is, so it goes the way of the engine's own idle exit and not
+                                    // through `arbiter-ops`, which ends with a `ParkNow`.
+                                    {
+                                        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.asked_to_leave = true;
+                                        st.idle_wake_seq = st.idle_wake_seq.saturating_add(1);
+                                    }
+                                    shared.state_cv.notify_all();
+                                } else if shared.mark_parked(reason.clone()) {
                                     let _ = ops_tx.send(OpsMsg::ParkNow { reason });
                                 }
                             }
@@ -1647,7 +1667,7 @@ mod imp {
             let hb_interval = current_hb_interval(&shared);
             // Capture wake_seq BEFORE sampling runtime_status so any `notify_idle_changed()`
             // firing concurrently during status inspection skips `wait_timeout` cleanly (`P2-14`).
-            let (wake_seq, idle_exit_pending, deferred_until, disconnected, conn_gen) = {
+            let (wake_seq, idle_exit_pending, deferred_until, disconnected, conn_gen, asked) = {
                 let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.stopped {
                     break;
@@ -1659,6 +1679,7 @@ mod imp {
                         None,
                         st.disconnected.is_some(),
                         st.connection_gen,
+                        false,
                     ),
                     Some(_) => break,
                     None => (
@@ -1667,6 +1688,7 @@ mod imp {
                         st.idle_exit_deferred_until.take(),
                         st.disconnected.is_some(),
                         st.connection_gen,
+                        std::mem::take(&mut st.asked_to_leave),
                     ),
                 }
             };
@@ -1733,6 +1755,13 @@ mod imp {
                             }
                         }
                     }
+                }
+                if asked
+                    && shared.hooks.unused_for().is_some_and(|unused| unused >= UNUSED_BEFORE_LEAVING)
+                    && shared.mark_parked(LEAVE_IF_UNUSED.into())
+                {
+                    shared.perform_park_drain_and_notify(LEAVE_IF_UNUSED);
+                    continue;
                 }
                 if let Some(exit_after) = shared.config.idle_exit {
                     let retry_ready = next_idle_exit_retry.is_none_or(|at| now >= at);
@@ -1901,6 +1930,7 @@ mod tests {
             protocol_version: 1,
             engine_version: "0.30.0-dev".into(),
             pid: 4242,
+            leaves_unused: true,
         };
         assert_eq!(
             serde_json::to_value(&hello).unwrap(),
@@ -1908,7 +1938,8 @@ mod tests {
                 "type": "hello",
                 "protocol_version": 1,
                 "engine_version": "0.30.0-dev",
-                "pid": 4242
+                "pid": 4242,
+                "leaves_unused": true
             })
         );
 
@@ -2047,6 +2078,7 @@ mod tests {
             protocol_version: 1,
             engine_version: "x".repeat(MAX_FRAME_BYTES),
             pid: 1,
+            leaves_unused: true,
         };
         let err = encode_frame(&huge).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -2733,6 +2765,119 @@ mod tests {
 
             client.stop();
             srv.join().unwrap();
+        }
+
+        #[test]
+        fn an_engine_that_declines_to_leave_goes_on_and_can_be_asked_again() {
+            struct Hooks {
+                lease: Mutex<Option<String>>,
+                unused: Mutex<Option<Duration>>,
+                leaves: std::sync::atomic::AtomicBool,
+                looked: mpsc::Sender<()>,
+                asked: mpsc::Sender<String>,
+            }
+            impl ArbiterHooks for Hooks {
+                fn runtime_status(&self) -> ArbiterRuntimeStatus {
+                    let active_lease_id = self.lease.lock().unwrap().clone();
+                    ArbiterRuntimeStatus { has_active_or_waiting_work: active_lease_id.is_some(), active_lease_id, ..Default::default() }
+                }
+                fn on_lease_granted(&self, grant: &LeaseGrant) {
+                    *self.lease.lock().unwrap() = Some(grant.lease_id.clone());
+                }
+                fn on_yield(&self, lease_id: &str, _: u64, _: &str) -> YieldReleaseOutcome {
+                    let active_matched = self.lease.lock().unwrap().take_if(|held| held == lease_id).is_some();
+                    YieldReleaseOutcome { active_matched, resumable: true, vram_bytes_remaining: 0 }
+                }
+                fn on_idle_vram_release(&self) -> Option<(Option<String>, u64)> {
+                    None
+                }
+                fn unused_for(&self) -> Option<Duration> {
+                    let _ = self.looked.send(());
+                    *self.unused.lock().unwrap()
+                }
+                fn on_park_now(&self, reason: &str) -> bool {
+                    let _ = self.asked.send(reason.to_owned());
+                    self.leaves.load(Ordering::Acquire)
+                }
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("arbiter-leave.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let (looked, looks) = mpsc::channel();
+            let (asked, asks) = mpsc::channel();
+            let hooks = Arc::new(Hooks {
+                lease: Mutex::new(None),
+                unused: Mutex::new(None),
+                leaves: false.into(),
+                looked,
+                asked,
+            });
+            let connecting = {
+                let (sock, hooks) = (sock.clone(), hooks.clone());
+                std::thread::spawn(move || ArbiterClient::connect(ArbiterClientConfig::new(&sock), hooks).unwrap())
+            };
+            let (mut host, _) = listener.accept().unwrap();
+            host.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let hello: ClientMsg = read_frame(&mut host).unwrap().unwrap();
+            assert!(matches!(hello, ClientMsg::Hello { leaves_unused: true, .. }));
+            let welcome = ServerMsg::Welcome { protocol_version: 1, server_version: "mock/1".into(), heartbeat_interval_ms: 60_000 };
+            write_frame(&mut host, &welcome).unwrap();
+            let client = connecting.join().unwrap();
+            let ask = ServerMsg::ParkNow { reason: LEAVE_IF_UNUSED.into() };
+            let soon = Duration::from_secs(5);
+
+            // An upload is going, then it has only just ended: nothing is stopped for either.
+            for unused in [None, Some(Duration::from_secs(1))] {
+                *hooks.unused.lock().unwrap() = unused;
+                write_frame(&mut host, &ask).unwrap();
+                looks.recv_timeout(soon).unwrap();
+                assert!(asks.recv_timeout(Duration::from_millis(200)).is_err());
+            }
+            // Nobody has used it for long enough, but work comes in while it stops: it declines, twice.
+            *hooks.unused.lock().unwrap() = Some(UNUSED_BEFORE_LEAVING);
+            for _ in 0..2 {
+                write_frame(&mut host, &ask).unwrap();
+                assert_eq!(asks.recv_timeout(soon).unwrap(), LEAVE_IF_UNUSED);
+                let until = Instant::now() + soon;
+                while client.is_parked() {
+                    assert!(Instant::now() < until, "it declined, but its fence stays up");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            // That work gets its lease, and gives it back when the host wants it.
+            let client = Arc::new(client);
+            let run = {
+                let client = Arc::clone(&client);
+                std::thread::spawn(move || {
+                    let request = LeaseRequest { min_vram_bytes: 1, ideal_vram_bytes: 1, gpu_count: 1, priority: LeasePriority::Regular };
+                    client.acquire_lease(request, &CancelHandle::new())
+                })
+            };
+            let request_id = loop {
+                match read_frame::<_, ClientMsg>(&mut host).unwrap().unwrap() {
+                    ClientMsg::AcquireLease { request_id, .. } => break request_id,
+                    ClientMsg::Heartbeat { .. } => {}
+                    other => panic!("{other:?}"),
+                }
+            };
+            let grant = ServerMsg::Grant { request_id, lease_id: "l1".into(), gpu_indices: vec![0], vram_cap_bytes: 1, time_slice_ms: 1000 };
+            write_frame(&mut host, &grant).unwrap();
+            assert_eq!(run.join().unwrap().unwrap().lease_id, "l1");
+            write_frame(&mut host, &ServerMsg::Yield { lease_id: "l1".into(), deadline_ms: 1000, reason: "test".into() }).unwrap();
+            loop {
+                match read_frame::<_, ClientMsg>(&mut host).unwrap().unwrap() {
+                    ClientMsg::Released { lease_id, .. } => break assert_eq!(lease_id, "l1"),
+                    ClientMsg::Heartbeat { .. } => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+            // The third time nothing speaks against it.
+            hooks.leaves.store(true, Ordering::Release);
+            write_frame(&mut host, &ask).unwrap();
+            assert_eq!(asks.recv_timeout(soon).unwrap(), LEAVE_IF_UNUSED);
+            assert!(client.is_parked());
+            client.stop();
         }
 
         #[test]
