@@ -252,6 +252,25 @@ pub(super) fn unpaired(mut character: Value) -> Value {
     character
 }
 
+/// What a chat reads of a Character: the boxes with its photos, and what somebody asked for.
+pub(super) fn told(character: &Value) -> (Vec<&str>, &str) {
+    let photos = character["raws"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|raw| raw.trim_matches(['<', '>'])).collect();
+    (photos, character["looks"][0]["prompt"].as_str().unwrap_or_default())
+}
+
+/// `held`, or a new Character, with these photos and what's asked for of the Default Look.
+pub(super) fn asked(held: Option<&Value>, photos: Option<Vec<&str>>, instruction: Option<&str>) -> Value {
+    let mut character = held.cloned().unwrap_or_else(|| json!({"raws": [], "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]}));
+    if let Some(photos) = photos.filter(|photos| *photos != told(&character).0) {
+        character["raws"] = photos.iter().map(|photo| format!("<{photo}>")).collect();
+        character["rawPins"] = Value::Null;
+    }
+    if let Some(instruction) = instruction {
+        character["looks"][0]["prompt"] = json!(instruction);
+    }
+    character
+}
+
 /// Generated takes belong to the project. A client can select a known take, never substitute
 /// a different face or body under an existing id. A write from an older tab may omit later takes.
 fn preserve_takes(old: Option<&Value>, value: &mut Value) -> Result<(), Error> {

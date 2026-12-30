@@ -29,7 +29,9 @@ async fn character_take_survives_source_edit_and_stale_patch() {
     let mut asked = draft(&raw);
     asked["looks"][0]["prompt"] = json!(" keep the glasses ");
     folder.edit(|w| w.set("Actor", json!({"character":asked}).as_object().unwrap()).map(drop)).unwrap();
-    let plan = planned(&api, &project.id, render("default"), &Terms::default()).await.map_err(|r| r.0).unwrap();
+    // A render that names the box alone, as a chat's does, is of the Default Look.
+    let plan = planned(&api, &project.id, Runs { character_look: None, ..render("default") }, &Terms::default()).await.map_err(|r| r.0).unwrap();
+    assert_eq!(plan.ask.takes[0].character_look.as_deref(), Some("default"));
     let fields = plan.doc.inputs_of(plan.doc.find("Actor").unwrap());
     assert_eq!(fields["instruction"], json!("keep the glasses"));
     let request = plan.ask.takes[0].clone();

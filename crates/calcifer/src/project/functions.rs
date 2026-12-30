@@ -36,6 +36,7 @@ use super::{
     apply::{self, Worked},
     assets,
     chat::{Did, Looked, Saw},
+    character,
     folder::{self, Ask, NodeSnapshot},
     format::{self, TEXT},
     graph::{self, name_key},
@@ -142,13 +143,15 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "write_box",
-            description: "Changes a box you have read, or makes a new one if no box has that name. Only what you give changes. When the person wants a box with a tool different, change its prompt or settings: its takes stay. A picture or clip without a tool was brought in: to change what it shows, its clothes, shape, size or background, make a new box, and mention the old one as <its_name>, in the prompt or in the tool's field for it. A tool sees only what is mentioned: if you describe it in words instead, somebody else comes out. Give only the fields the person's words ask for: length, shape, size, sound and seed are worked out when you leave them out. In a prompt, <name> stands for the picture, video or words of the box of that name; nothing else goes in < >. It renders nothing.",
+            description: "Changes a box you have read, or makes a new one if no box has that name. Only what you give changes. When the person wants a box with a tool different, change its prompt or settings: its takes stay. A picture or clip without a tool was brought in: to change what it shows, its clothes, shape, size or background, make a new box, and mention the old one as <its_name>, in the prompt or in the tool's field for it. A tool sees only what is mentioned: if you describe it in words instead, somebody else comes out. Give only the fields the person's words ask for: length, shape, size, sound and seed are worked out when you leave them out. In a prompt, <name> stands for the picture, video or words of the box of that name; nothing else goes in < >. For somebody who is to stay the same in several pictures, make a box of them with `photos`, and mention that one. It renders nothing.",
             parameters: takes(
                 json!({
                     "name": {"type": "string", "description": "The box's name: letters, digits, _ and -"},
                     "tool": {"type": "string", "description": "What makes it, by its id. If the person names none, cozy/auto picks the best one for what the prompt says, for a picture or a video, made anew or changed from the one the prompt mentions. list_tools has the rest, such as for cutting out or enlarging. A box of words needs none"},
                     "fields": {"type": "object", "description": "The tool's fields to set, by name, such as {\"prompt\": \"…\"}"},
                     "text": {"type": "string", "description": "A box of words' own words, given without `tool` or `fields`"},
+                    "photos": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Makes it a Character: the names of the boxes with photos of that one person. It has no `tool` or `fields`"},
+                    "instruction": {"type": "string", "description": "A Character's: how they should look or be made from the photos, if the person says so. Left out, what they wear on the head and face is decided from the photos"},
                     "description": {"type": "string", "description": "What it shows, for the boxes that mention it"},
                     "kind": kinds,
                     "approved": {"type": "integer", "minimum": 0, "description": "The take it stands on. 0: none"},
@@ -478,6 +481,14 @@ pub(super) fn takes(project: &Project, edit: &str, name: &str, arguments: &Value
             let has = held.get("tool").and_then(Value::as_str).filter(|has| !has.trim().is_empty());
             if has.zip(args.named("tool")).is_some_and(|(has, asked)| node::plain(has) != node::plain(asked)) && !held.fields.iter().all(|(field, _)| its(Some(field))) {
                 over.push("tool");
+            }
+            if let Some((photos, instruction)) = held.get("character").filter(|_| !its(Some("character"))).map(character::told) {
+                if args.words("instruction").is_some_and(|given| !instruction.trim().is_empty() && given != instruction) {
+                    over.push("instruction");
+                }
+                if args.photos().is_some_and(|given| photos.iter().any(|photo| !given.contains(photo))) {
+                    over.push("photos");
+                }
             }
             if over.is_empty() {
                 return Ok(None);
@@ -1040,6 +1051,11 @@ impl<'a> Args<'a> {
         self.named(key).ok_or_else(|| wrong(format!("{}: say `{key}`.", self.of)))
     }
 
+    /// The boxes with a Character's photos.
+    fn photos(&self) -> Option<Vec<&str>> {
+        Some(self.given.get("photos")?.as_array()?.iter().filter_map(Value::as_str).map(plainly).collect())
+    }
+
     fn count(&self, key: &str) -> Option<u32> {
         self.given.get(key).and_then(whole).and_then(|count| u32::try_from(count).ok())
     }
@@ -1198,6 +1214,9 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let mut said = Map::from_iter([("name".to_owned(), json!(name)), ("kind".to_owned(), held.get("kind").cloned().unwrap_or_default())]);
     if let Some(tool) = tool {
         said.insert("tool".into(), tool.into());
+    }
+    if let Some((photos, instruction)) = held.get("character").map(character::told) {
+        said.extend([("photos".to_owned(), json!(photos)), ("instruction".to_owned(), json!(instruction))]);
     }
     if let Some(approved) = held.get("approved").filter(|approved| !approved.is_null()) {
         said.insert("approved".into(), approved.clone());
@@ -1447,6 +1466,14 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
             touched.push(about.to_owned());
         }
     }
+    let (photos, instruction) = (args.photos(), args.words("instruction"));
+    if photos.is_some() || instruction.is_some() {
+        if with.is_some() || has.is_some() || args.words(TEXT).is_some() {
+            return Err(wrong("`photos` and `instruction` are a Character's, which has no `tool`, `fields` or `text`."));
+        }
+        touched.extend([photos.is_some().then_some("photos"), instruction.is_some().then_some("instruction")].into_iter().flatten().map(str::to_owned));
+        node.insert("character".into(), character::asked(held.and_then(|held| held.get("character")), photos, instruction));
+    }
     if let Some(kind) = args.named("kind") {
         node.insert("kind".into(), kind.into());
     }
@@ -1454,7 +1481,7 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
         node.insert("approved".into(), if approved == 0 { Value::Null } else { approved.into() });
     }
     if node.is_empty() && held.is_some() {
-        return Err(wrong("Say what to change: `fields`, `text`, `description`, `tool` or `approved`."));
+        return Err(wrong("Say what to change: `fields`, `text`, `photos`, `instruction`, `description`, `tool` or `approved`."));
     }
     // What a chat knows of the box is what it edits: its own last edit, or its last read, which a person's edit since merges with or refuses.
     let mut knew = None;
