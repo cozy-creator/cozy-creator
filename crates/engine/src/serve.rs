@@ -113,6 +113,11 @@ fn run(flags: &Flags) -> io::Result<()> {
     let paths = update::Paths::new_in_home(&grant.layout.engine(), &grant.home).fixed(config.fixed_build);
     // An engine before this one that can't exit (cl-977) holds nothing this one waits on.
     identity::hold(&grant.layout, &crate::machine::stuck::current(&paths))?;
+    // Told who it is, it starts anew each time, on this computer or another one: neither the cards it had nor its idle clock are of this
+    // start. Here and not in the service, whose restart after a crash is the same start going on.
+    if config.identity.is_some() {
+        crate::machine::receipt::forget(&grant.layout.bootstrap.join("readiness.json"))?;
+    }
     if let Some(key) = grant.developer_key.as_deref().filter(|_| !config.fixed_build) {
         if let Err(error) = ssh::start(key) {
             tracing::warn!("{error}");
@@ -251,12 +256,7 @@ fn run_machine(
     let lifetime = identity::open_as(&layout, told.as_ref())?;
     let hosted = told.is_some();
     let rental = grant.lifetime == Lifetime::Rental;
-    let facts = layout.bootstrap.join("readiness.json");
-    // Told who it is, it starts anew each time, on this host or another one: neither the cards it had nor its idle clock are of this start.
-    if hosted {
-        receipt::forget(&facts)?;
-    }
-    let readiness = receipt::Readiness::open(Some(facts), rental)?;
+    let readiness = receipt::Readiness::open(Some(layout.bootstrap.join("readiness.json")), rental)?;
     if let Some(facts) = readiness.facts() {
         if receipt::boot_id(&facts).as_deref() != Some(lifetime.boot_id.as_str()) {
             return Err(io::Error::other("the retained readiness facts name another boot than this machine root"));
