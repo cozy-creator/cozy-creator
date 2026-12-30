@@ -51,6 +51,10 @@ jobs:
         with: {name: page, path: b4t, retention-days: 2, if-no-files-found: ignore}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: {node-version: 24}
+      - name: What a running Cozy keeps
+        if: ${{ !cancelled() && contains(inputs.rows, 'keeps') }}
+        run: |
+          for a in was now; do timeout 1500 bash trial/locks/keeps.sh "$PWD/p/$([ $a = was ] && echo was || echo new)/cozy-linux-x86_64" $a & done; wait
       - name: Forty locks of an earlier project
         if: ${{ !cancelled() && contains(inputs.rows, 'forty') }}
         run: |
