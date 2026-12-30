@@ -502,6 +502,9 @@ impl Machines {
     pub(crate) async fn follow_rc(self: &Arc<Self>, name: &str) -> Option<Run> {
         let row = self.follows(name)?;
         let frame = self.frame(name).filter(|frame| frame.node.phase == v1::NodePhase::Ready && frame.update.is_none())?;
+        if frame.node.has_capability(v1::node_cap::FIXED_BUILD) {
+            return None;
+        }
         if !on_rc(&frame.node.version) {
             return self.bootstrap_rc(name, &frame).await.update();
         }

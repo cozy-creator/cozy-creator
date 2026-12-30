@@ -2223,8 +2223,8 @@ mod tests {
         assert!(ready(&machine), "this computer's machine has no Hub to accept it");
     }
 
-    /// A machine started with `--fixed-build` runs no other program: not one its owner sends, which is asked its version before it's
-    /// installed, and none that its folders name from before.
+    /// A machine started with `--fixed-build` runs as it was started: it runs no program its owner sends, which would be asked its version
+    /// before it's installed, and follows nothing that its folders name from before.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fixed_build_runs_no_other_program() {
@@ -2251,6 +2251,9 @@ mod tests {
         let status = serde_json::json!({"operation": "before", "state": "starting"});
         let pending = serde_json::json!({"status": status, "binary": program});
         std::fs::write(paths.update("pending.json"), pending.to_string()).unwrap();
+        for mark in ["strassen-sha256", "manual-engine-override"] {
+            std::fs::write(paths.update(mark), "a".repeat(64)).unwrap();
+        }
         let queued = serde_json::json!([{
             "request": {"operation": "waiting", "binary": {"version": "9.9.9"}},
             "status": {"operation": "waiting", "state": "queued"},
@@ -2259,9 +2262,11 @@ mod tests {
         assert!(matches!(update::recover_activation(&paths).unwrap(), update::Recovered::Nothing));
         let updates = update::Updates::open(paths.clone(), runs.service.engine.clone(), Some(machine.lifecycle.clone()), None).unwrap();
         assert!(updates.update("waiting").is_none() && !updates.dev());
+        assert!(!updates.has_manual_engine_override() && !updates.has_manual_strassen_override());
         updates.commit_and_ready(|| {}, |_| panic!("it restarts")).unwrap();
         machine.updates = updates;
-        assert!(!crate::api::machine_status::identity_frame(&machine).node.has_capability(v1::node_cap::RC_BUILDS_V1));
+        let node = crate::api::machine_status::identity_frame(&machine).node;
+        assert!(node.has_capability(v1::node_cap::FIXED_BUILD) && !node.has_capability(v1::node_cap::RC_BUILDS_V1));
 
         let mut app = router(Arc::new(machine), runs);
         let auth = machine_cap(&owner, worker);
@@ -2284,6 +2289,7 @@ mod tests {
             ("source", serde_json::json!({"source": "both"}), Some("source")),
             ("release", serde_json::json!({"engine": "9.9.9"}), None),
             ("installed", serde_json::json!({"cozy": "9.9.9"}), None),
+            ("setting", serde_json::json!({"gpu_memory_limit": 0}), None),
             ("smuggled", serde_json::json!({"mode": "dedicated"}), Some("engine")),
         ] {
             let (status, body) = ask(id, payload, field).await;
@@ -2291,9 +2297,6 @@ mod tests {
         }
         assert!(std::fs::read_dir(paths.update("staged")).unwrap().next().is_none(), "nothing is staged");
         assert!(!ran.exists());
-        // Its settings are still its owner's.
-        let (status, body) = ask("setting", serde_json::json!({"gpu_memory_limit": 0}), None).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
     }
 
     fn machine_cap(key: &api::machine::capability::MlDsa65Keypair, worker_id: &str) -> String {

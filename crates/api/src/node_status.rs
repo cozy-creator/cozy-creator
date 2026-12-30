@@ -33,6 +33,8 @@ pub mod node_cap {
     pub const PACKAGE_V1: &str = "package_v1";
     /// Fetches and checks a build of the open RC itself, asked for by its version (`engine` of an update).
     pub const RC_BUILDS_V1: &str = "rc_builds_v1";
+    /// Runs as it was started (`cozy machine serve --fixed-build`): it takes no update.
+    pub const FIXED_BUILD: &str = "fixed_build";
     /// Knows `Priority`, `batch` too, and takes a word it doesn't know for `normal`.
     pub const PRIORITIES_V1: &str = "priorities_v1";
 }

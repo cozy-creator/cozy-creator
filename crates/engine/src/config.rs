@@ -39,7 +39,8 @@ pub struct Flags {
     /// Drain/flush engine state and exit cleanly (exit code 0) after N idle seconds.
     #[arg(long = "idle-exit-secs", value_name = "SECS")]
     pub idle_exit_secs: Option<u64>,
-    /// Run only the program this machine was started as: it takes no other build of Cozy from anyone, fetches none, and serves no SSH.
+    /// Run as started, for a machine that is updated by starting it from another image: it takes no update from anyone, fetches no
+    /// build, and serves no SSH.
     #[arg(long = "fixed-build")]
     pub fixed_build: bool,
 }

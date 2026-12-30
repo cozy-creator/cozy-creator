@@ -198,14 +198,12 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    /// Whether it brings the machine a program.
-    fn build(&self) -> bool {
-        self.cozy.is_some() || self.binary.is_some() || self.source.is_some() || self.strassen.is_some()
-    }
-
     /// Whether it changes the machine's software or settings.
     fn software(&self) -> bool {
-        self.build()
+        self.cozy.is_some()
+            || self.binary.is_some()
+            || self.source.is_some()
+            || self.strassen.is_some()
             || self.gpu_memory_limit.is_some()
             || self.mode.is_some()
     }
@@ -629,7 +627,7 @@ impl Updates {
             write_json(&paths.update("status.json"), stopped)?;
         }
         let mut queued: Vec<Queued> = read_json(&paths.update("queued.json")).unwrap_or_default();
-        queued.retain(|q| !(paths.fixed && q.request.build()));
+        queued.retain(|_| !paths.fixed);
         let mut ended: Vec<Status> = read_json(&paths.update("ended.json")).unwrap_or_default();
         // Migrate any stale terminal entries (e.g. canceled under an older binary) out of
         // `queued.json` into `ended.json` so they remain queryable without blocking future updates.
@@ -783,13 +781,13 @@ impl Updates {
     /// Whether a manual `--strassen` hot-swap marker is persisted (protects developer hot-swaps
     /// from being clobbered by RC-dev boot auto-updates).
     pub(crate) fn has_manual_strassen_override(&self) -> bool {
-        self.paths.update(STRASSEN_SHA256).is_file()
+        !self.paths.fixed && self.paths.update(STRASSEN_SHA256).is_file()
     }
 
     /// Whether a manual staged `--engine` hot-swap marker is persisted (protects developer
     /// hot-swaps from being downgraded by RC-dev boot auto-updates on restart).
     pub(crate) fn has_manual_engine_override(&self) -> bool {
-        self.paths.update(MANUAL_ENGINE_OVERRIDE).is_file()
+        !self.paths.fixed && self.paths.update(MANUAL_ENGINE_OVERRIDE).is_file()
     }
 
     /// Clears the in-memory cached Strassen digest so the next status frame re-hashes disk.
@@ -1166,7 +1164,7 @@ impl Updates {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
             && request.software();
-        if self.paths.fixed && request.build() {
+        if self.paths.fixed {
             return Err(fixed_build());
         }
         if !valid {
@@ -2112,9 +2110,9 @@ struct PreparedStrassen {
     staging_dir: PathBuf,
 }
 
-pub(crate) const FIXED_BUILD: &str = "this machine runs only the Cozy it was started with";
+pub(crate) const FIXED_BUILD: &str = "this machine runs as it was started, and takes no update";
 
-/// The refusal of a machine that runs only the program it was started as.
+/// The refusal of a machine that runs as it was started.
 fn fixed_build() -> (u16, String) {
     (403, FIXED_BUILD.into())
 }
