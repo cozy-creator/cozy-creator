@@ -4,7 +4,7 @@ import path from "node:path"
 import { expect, type Page, test } from "@playwright/test"
 import { createScratchProject, filed, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots } from "../harness"
 
-const words = { Shot_1: "The ferry makes fast at the pier.", Shot_2: "The old man folds his net and looks up.", Shot_3: "They sit side by side on the harbour wall." }
+const words = { Shot_1: "The ferry makes fast at the pier.", Shot_2: "The old man folds his net and looks up.", Shot_3: "They sit side by side on the harbour wall, behind them <boat> and <net>." }
 const shot = (name: keyof typeof words) => `${name}:\n  kind: video\n  minimax-h3:\n    prompt: ${JSON.stringify(words[name])}\n    duration_s: 5\n`
 const cut = (name: string, clips: string[]) => `${name}:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips: ${JSON.stringify(clips.map((clip) => ({ clip: `<${clip}>` })))}\n`
 const node = (scratch: ScratchProjectHandle, name: string) => JSON.parse(runCozy(["get", name, "--json"], scratch.projectDir)).nodes[name]
@@ -41,6 +41,15 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         await expect(page.locator(".tl-film-actions .render-time")).toHaveText(/^3 shots/)
         await expect(page.locator(".tl-clip.planned").first()).toContainText(words.Shot_1)
         await shots.snap(page, "missing")
+
+        // The clips a shot's words mention stand together under them, clear of the shape.
+        await page.locator('.tl-clip[data-name="Shot_3"]').click()
+        const strips = page.getByRole("region", { name: "Shot_3 isn't made yet" }).locator(".clip-range")
+        await expect(strips).toHaveCount(2)
+        const [above, below, shape] = await Promise.all([strips.first(), strips.last(), page.locator(".tl-shape")].map(async (one) => (await one.boundingBox())!))
+        expect(below.y - above.y - above.height, "one right under the other").toBeLessThan(20)
+        expect(below.y + below.height).toBeLessThan(shape.y)
+        await shots.snap(page, "mentions")
 
         // One of them, from where the film would show it. Its words are written there and are its box's own.
         await page.locator('.tl-clip[data-name="Shot_2"]').click()
