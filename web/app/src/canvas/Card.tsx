@@ -414,12 +414,13 @@ const CardBody = memo(function CardBody({
 
   return (
     <div
-      className={`${vm.cardClassName}${vm.framed && beside ? " has-refs has-chat" : ""}`}
+      className={`${vm.cardClassName}${!beside ? "" : vm.framed ? " has-refs has-chat" : vm.edits ? " has-chat" : ""}`}
       data-asset={view.localName}
       data-kind={vm.kind}
       style={style}
       onClick={buttonsOnly}
     >
+      {vm.edits && beside && <FocusColumn />}
       {vm.framed && (beside || focusRefs.length > 0) ? <FocusColumn><FocusReferences refs={focusRefs} signs /></FocusColumn> : <FocusReferences refs={focusRefs} signs={vm.framed} />}
       {!timeline && !isDirectorChat && vm.showFocusActions && (
         <FocusActions

@@ -1,5 +1,5 @@
-/* The chat with the assistant (cl-1926): a card at the top left, opening downwards over the canvas. In a picture's Focus it lies over the room its
-   column keeps for it (`FocusColumn`); in one without that column, what stands under the title row makes room for it. */
+/* The chat with the assistant (cl-1926): a card at the top left, opening downwards over the canvas. In a picture's Focus and a film's it lies over the room
+   its column keeps for it (`FocusColumn`); in one without that column, what stands under the title row makes room for it. */
 .shell {
   --chat-w: 372px;
 }
@@ -42,7 +42,7 @@
 }
 @media (min-width: 760px) {
   .shell:has(> div:not([hidden]) > .assistant[data-open]) {
-    .focus-viewport.framed > :not(.focus-heading, .focus-body, .dropveil) {
+    .focus-viewport.framed > :not(.focus-heading, .dropveil, :has(.focus-column)) {
       margin-left: calc(var(--chat-w) + 16px);
     }
     /* What isn't framed keeps 42px more to its left by itself. */
