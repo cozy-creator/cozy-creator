@@ -287,23 +287,22 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         let again = now.done.iter().any(|(name, was, output)| *name == call.name && *output == did.output && *was == given(call));
         Did { again, ..did }
     };
-    let failed = async |error: &Error| {
+    let failed = |error: &Error| {
         let said = format!("Couldn't {}", functions::meant(&call.name, &arguments));
-        let failed = functions::refused(&at, error, Did::failed(functions::failed(&call.name, error), said)).await;
-        keep(project, answer, &call.id, did(failed)).map(|_| true)
+        keep(project, answer, &call.id, did(Did::failed(functions::failed(&call.name, error), said))).map(|_| true)
     };
     let doing = match functions::doing(&at, &call.name, &arguments).await {
         Err(error) if passes(&error) => return Err(error),
         // Not the call's fault: the project was locked under it.
         Err(_) if vault::closes(project).await => return Ok(false),
-        Err(error) => return failed(&error).await,
+        Err(error) => return failed(&error),
         Ok(doing) => doing,
     };
     if let Some(shows) = doing.shows()
         && !sees(api, project, name, shows).await?
     {
         let said = format!("{} is {} {}, which your model can't take.", shows.name, if matches!(&*shows.kind, "image" | "audio") { "an" } else { "a" }, shows.kind);
-        return failed(&Error::new(Kind::Validation, "function_call", said)).await;
+        return failed(&Error::new(Kind::Validation, "function_call", said));
     }
     if functions::asks(&call.name) {
         let wants = doing.asks.clone().unwrap_or_else(|| Wants { what: functions::meant(&call.name, &arguments), ..Wants::default() });
@@ -320,7 +319,7 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
                 Err(error) if matches!(&*error.code, functions::CHANGED | super::PLAN_CHANGED) => Err(Error::new(Kind::Conflict, RACED, error.message.clone())),
                 Err(error) if error.code == GONE => Ok(true),
                 Err(error) if passes(&error) => Err(error),
-                Err(error) => failed(&error).await,
+                Err(error) => failed(&error),
                 Ok(()) => Ok(true),
             };
         }
@@ -330,22 +329,8 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         })?;
         return Ok(true);
     }
-    let edit = edit_of(project, name, answer)?;
-    let takes = functions::takes(api, project, name, &edit, &call.name, &arguments)?;
-    // Which one of theirs to delete or to change is never guessed. Once they were asked, their model says whether they answered it.
-    if let Some(what) = takes.as_ref().filter(|what| what.open()) {
-        return keep(project, answer, &call.id, did(Asked::No.not_done(what, &[]))).map(|_| true);
-    }
-    let mut without = vec![];
-    // Said once: called so again after its model has read it, it's done. What asks its person waits for their next message.
-    if let Some(first) = functions::told_first(api, project, name, edit.trim_start_matches("chat:"), &call.name, &arguments)? {
-        // Its first line says of which box and what, whatever words the call gives.
-        let same = |output: &str| output.lines().next() == first.output.lines().next();
-        if !first.asks.is_empty() || now.turn.did.values().any(|did| same(&did.output)) || !now.done.iter().any(|(.., output)| same(output)) {
-            return keep(project, answer, &call.id, did(first)).map(|_| true);
-        }
-        without = first.without;
-    }
+    // What the assistant does, its person sees and can take back, so nothing of it is judged first.
+    let takes = if assistant::is(&project.folder, name)? { None } else { functions::takes(project, &edit_of(project, name, answer)?, &call.name, &arguments)? };
     if let Some(what) = takes {
         match now.work.asked.get(&call.id) {
             Some(Asked::Yes) => {}
@@ -358,18 +343,10 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
             None => return judged(api, project, answer, now).await,
         }
     }
-    let did = |did_it: Did| {
-        let mut done = did(did_it);
-        if !without.is_empty() && !done.failed {
-            done.output += &format!("\nIt doesn't show {}, whom the person named, as nothing in it mentions them. Say that in your answer.", history::listing(&without.iter().map(String::as_str).collect::<Vec<_>>()));
-            done.without.clone_from(&without);
-        }
-        done
-    };
     match done(api, project, name, answer, call, doing, None, &did).await {
         Err(error) if error.code == GONE => {}
         Err(error) if passes(&error) => return Err(error),
-        Err(error) => return failed(&error).await,
+        Err(error) => return failed(&error),
         Ok(()) => {}
     }
     Ok(true)
@@ -380,11 +357,8 @@ async fn judged(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now)
     let name = &now.work.name;
     let (edit, mut takes) = (edit_of(project, name, answer)?, vec![]);
     for call in now.turn.own().filter(|call| !now.turn.did.contains_key(&call.id)) {
-        if let Some(what) = functions::takes(api, project, name, &edit, &call.name, &Value::String(call.arguments.clone()))? {
-            // One that they're asked about first isn't the model's to judge.
-            if !what.open() {
-                takes.push((call.id.clone(), what));
-            }
+        if let Some(what) = functions::takes(project, &edit, &call.name, &Value::String(call.arguments.clone()))? {
+            takes.push((call.id.clone(), what));
         }
     }
     if takes.is_empty() {
@@ -443,29 +417,15 @@ fn waiting(folder: &Folder, answer: &str, waits: Option<Waits>) -> Result<(), Er
     })
 }
 
-/// What the calls since a person last spoke, in the answers `answer` goes on from, left its model knowing, and what they said no to: each
+/// What names the edits done for the messages before the one answer `answer` belongs to, and what its person has said no to since they wrote: each
 /// function, with a box by its key.
 fn learned(project: &Project, name: &str, answer: &str) -> Result<(Known, BTreeSet<(String, String)>), Error> {
     project.folder.reading_lock(|lock| {
-        let (mut known, mut refused) = (Known::default(), BTreeSet::new());
-        let Some((held, last)) = lock.asset(name).and_then(|held| Some((held, held.by_id(answer)?))) else { return (known, refused) };
-        let line = chat::line(held, last).0;
-        known.1 = line.iter().filter(|(_, turn)| turn.asks()).skip(1).map(|(version, _)| format!("chat:{}", version.id)).collect();
-        // It has read a box as long as it's still sent that.
-        let summed = line.len() - chat::sent(&line, None).0.len();
-        for (at, (version, turn)) in line.iter().rev().enumerate() {
-            if turn.asks() {
-                refused.clear();
-            }
-            for (call, did) in turn.own().filter_map(|call| Some((call, turn.did.get(&call.id)?))) {
-                // What comes with a refusal it reads only once the answer's calls are all done.
-                if at >= summed && !(did.failed && version.id == answer) {
-                    known.learns(did);
-                }
-                refused.extend(did.refused.iter().map(|name| (call.name.clone(), name_key(name))));
-            }
-        }
-        (known, refused)
+        let line = lock.asset(name).and_then(|held| Some(chat::line(held, held.by_id(answer)?).0)).unwrap_or_default();
+        let known = Known(line.iter().filter(|(_, turn)| turn.asks()).skip(1).map(|(version, _)| format!("chat:{}", version.id)).collect());
+        let since = line.iter().position(|(_, turn)| turn.asks()).map_or(line.len(), |at| at + 1);
+        let refused = line[..since].iter().flat_map(|(_, turn)| turn.own().filter_map(|call| Some((call, turn.did.get(&call.id)?))));
+        (known, refused.flat_map(|(call, did)| did.refused.iter().map(|name| (call.name.clone(), name_key(name)))).collect())
     })
 }
 

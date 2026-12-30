@@ -65,14 +65,13 @@ fn at() -> LookedAt {
 fn turn() -> chat::Turn {
     let did = chat::Did {
         output: "Read it.".into(), said: "Read pier".into(), failed: true, file: Some(chat::Looked { name: "pier".into(), kind: "image".into(), sha256: sha('2') }),
-        saw: Some(chat::Saw { name: "pier".into(), id: "box-2".into(), etag: "\"e\"".into(), rev: Some("4".into()), only: Some("text".into()), left: vec!["prompt".into()] }),
-        also: vec![chat::Saw { name: "quay".into(), id: "box-3".into(), etag: "\"q\"".into(), rev: Some("4".into()), only: Some("prompt".into()), left: vec!["seed".into()] }],
-        again: true, refused: vec!["pier".into()], asks: vec!["quay".into()], without: vec!["Mara".into()], made: vec![Made { box_id: "box-2".into(), name: "pier".into(), takes: vec!["take-1".into()] }],
+        saw: Some(chat::Saw { name: "pier".into(), id: "box-2".into(), etag: "\"e\"".into(), rev: Some("4".into()) }),
+        again: true, refused: vec!["pier".into()], made: vec![Made { box_id: "box-2".into(), name: "pier".into(), takes: vec!["take-1".into()] }],
     };
     chat::Turn {
         after: Some("take-0".into()), prompt: json!({"text": "A lamp in the fog", "references": [{"key": "pier", "file": sha('2')}]}), field: "words".into(), pasted: vec![(0, 2)],
         told: "The project has two boxes.".into(), returned: vec![Returned { call: "call-0".into(), output: "done".into() }], at: Some(at()),
-        calls: vec![Called { id: "call-1".into(), name: "read_box".into(), arguments: "{}".into(), own: true, did: "Read pier".into(), failed: true, asks: false, made: vec![] }],
+        calls: vec![Called { id: "call-1".into(), name: "read_box".into(), arguments: "{}".into(), own: true, did: "Read pier".into(), failed: true, made: vec![] }],
         thinking: "Look first.".into(), functions: BTreeSet::from(["read_box".into()]), did: BTreeMap::from([("call-1".into(), did)]), again: true, ended: "It stopped.".into(),
         room: Some(compaction::Room { tokens: 10, fits: 100, target: 50, short_of_ram: true }), summed: Some(summed()), ahead: Some(summed()),
         unsummed: Some(chat_fit::Unsummed { why: "Too short.".into(), tokens: 10, stopped: true }),

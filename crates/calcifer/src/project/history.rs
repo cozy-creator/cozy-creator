@@ -494,17 +494,6 @@ pub(super) fn is_chats(folder: &Folder, edit: &str, held: &Boxed, field: Option<
     })
 }
 
-/// What a chat left in `field` of `held` when one last wrote it, as far back as the history goes.
-pub(super) fn left_by_chats(folder: &Folder, held: &Boxed, field: &str) -> Option<Value> {
-    let entries = book(folder).entries();
-    let changes = entries.iter().rev().filter(|entry| entry.is_chats() && entry.undone.is_none()).flat_map(|entry| entry.changes.iter().rev());
-    changes.filter(|change| name_key(change.name()) == name_key(&held.name)).find_map(|change| match change {
-        Change::Asset { after: Some(left), .. } => left.get(field).cloned(),
-        Change::Fields { fields, .. } => fields.get(field).map(|(_, left)| left.clone()),
-        _ => None,
-    })
-}
-
 /// The keys of the names that chats gave boxes they made, the oldest first, as far back as the history goes.
 pub(super) fn named_by_chats(folder: &Folder) -> Vec<String> {
     let mut named = vec![];
