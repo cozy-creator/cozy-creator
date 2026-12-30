@@ -11572,12 +11572,14 @@ pub(crate) fn pinned_machines(api: &Arc<Api>, named: &str) -> Result<Vec<String>
 
 /// A project's machines (cl-873), each by its name now, without those that ended or are no machines here (cl-920): a rental chosen
 /// under its order's handle is chosen under its Hub's name for the host (cl-1106), as its runs follow it (cl-1089), and a machine that
-/// ends leaves every project's list, kept so at its next read.
+/// ends leaves every project's list, kept so at its next read. So does this computer where it renders nothing itself, as in a project
+/// copied from one that does.
 pub(crate) fn chosen(api: &Api, folder: &Folder) -> Result<Vec<String>, Error> {
     let kept = folder.machines()?;
     let mut live: Vec<String> = vec![];
     for name in kept.iter().map(|name| api.calcifer.machine_name_now(name)) {
-        if !api.machines.ended_here(&name) && !live.contains(&name) {
+        let here = name != "local" || platform::Os::CURRENT.local_inference();
+        if here && !api.machines.ended_here(&name) && !live.contains(&name) {
             live.push(name);
         }
     }

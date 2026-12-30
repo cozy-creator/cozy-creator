@@ -2,13 +2,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { AS_WRITTEN } from "../ui/errorCopy"
 import { useCallback, useState } from "react"
 import type { Asks, Budget, MissedRental, NoRoom, Rented } from "../api/calcifer"
-import { projectQuery } from "../api/queries"
+import { machinesQuery, projectQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { diskBytes } from "../panels/format"
 import { Order } from "../panels/machines/Rent"
 import { order, place } from "../panels/machines/order"
 import { useRemovable } from "../panels/machines/removable"
-import { called, cards, stableName } from "../panels/machines/words"
+import { called, cards, named, stableName } from "../panels/machines/words"
 import type { Project } from "../types"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
@@ -134,10 +134,11 @@ export function AsksNotice({ name, asks, chat = false }: { name: string; asks: A
 /** A render none of its machines can run (cl-1279, cl-1585): why, and a machine rented for it. */
 export function NoMachineNotice({ name, line }: { name: string; line: string }) {
   const [renting, setRenting] = useState(false)
+  const [rented, setRented] = useState<string>()
+  const coming = useComing(rented)
   // Until Calcifer counts the new one in, which takes this notice away.
-  const [rented, setRented] = useState(false)
-  if (rented) return <div className="status mak">It renders on the new rental once that's up.</div>
-  if (renting) return <RentInstead name={name} why={line} onDone={() => setRenting(false)} onRented={() => setRented(true)} />
+  if (coming) return <div className="status mak">It renders on the new rental once that's up.</div>
+  if (renting) return <RentInstead name={name} why={line} onDone={() => setRenting(false)} onRented={(rental) => { setRented(rental); setRenting(false) }} />
   return (
     <div className="status no-room canvas-control" role="group" aria-label="Waiting for a machine">
       <div>
@@ -152,8 +153,17 @@ export function NoMachineNotice({ name, line }: { name: string; line: string }) 
   )
 }
 
+/** Whether `rental` is there, not on its way out, and one this project renders on. */
+function useComing(rental: string | undefined): boolean {
+  const { client, stream } = useConnection()
+  const id = useCanvasStore().projectId ?? ""
+  const { data: only } = useQuery({ ...projectQuery(client, stream, id), enabled: Boolean(id), select: pinned })
+  const { data: machine } = useQuery({ ...machinesQuery(client), select: (list) => list.machines.find((one) => rental && named(one, rental)) ?? null })
+  return Boolean(machine && machine.state !== "ending" && machine.state !== "ended" && only && (!only.length || only.includes(machine.name)))
+}
+
 /** The other way for a render that waits: a machine rented for it. */
-function RentInstead({ name, missed, why, onDone, onRented = onDone }: { name: string; missed?: MissedRental | null; why: string; onDone: () => void; onRented?: () => void }) {
+function RentInstead({ name, missed, why, onDone, onRented = onDone }: { name: string; missed?: MissedRental | null; why: string; onDone: () => void; onRented?: (rental: string) => void }) {
   return (
     <div className="status no-room canvas-control" role="group" aria-label="Render on a new rental">
       <div>
@@ -170,7 +180,7 @@ function RentInstead({ name, missed, why, onDone, onRented = onDone }: { name: s
 
 /** A machine rented for render `name`, which waits and goes there once it's up: the card picked, its price for this render, and one click.
  *  `again`: the card of the one that never came, whose price is here at once. */
-function RentFor({ name, again, onRented }: { name: string; again?: Card; onRented: () => void }) {
+function RentFor({ name, again, onRented }: { name: string; again?: Card; onRented: (rental: string) => void }) {
   const { client, stream } = useConnection()
   const store = useCanvasStore()
   const queries = useQueryClient()
@@ -182,7 +192,7 @@ function RentFor({ name, again, onRented }: { name: string; again?: Card; onRent
     const rental = stableName(machine)
     const card = sku ? `the new ${cards(sku)}` : "the new rental"
     void queries.invalidateQueries({ queryKey: ["machines"] })
-    onRented()
+    onRented(rental)
     try {
       // A project that renders on chosen machines alone renders on this one too.
       if (only?.length) await client.setMachines(id, [...only, rental])
