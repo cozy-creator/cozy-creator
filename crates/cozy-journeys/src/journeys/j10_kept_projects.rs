@@ -512,6 +512,30 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     }
     clean("after a new start")?;
 
+    // Nobody uses it for long, and no Hub answers: it leaves by itself, and what the projects have there stays.
+    way.becomes(Is::Cut);
+    rental.kill();
+    let settings = std::fs::read_to_string(at.join(".cozy/config.toml"))?;
+    std::fs::write(at.join(".cozy/config.toml"), format!("dev = true\n{settings}idle_seconds = 20\n"))?;
+    rental.start()?;
+    let leaves_after = within(Duration::from_secs(180), "the end of a rental that nobody uses", || Ok(match &mut rental.engine {
+        Some(engine) => engine.try_wait()?.is_some(),
+        None => true,
+    }))?;
+    std::fs::write(at.join(".cozy/config.toml"), settings)?;
+    rental.kill();
+    rental.start()?;
+    within(Duration::from_secs(120), "the rental after it left", || Ok(closed()? == all))?;
+    way.becomes(Is::Open);
+    for user in &users {
+        turn(config)?;
+        let (file, before) = (user.folder.join(format!("{}.png", user.marker)), way.sent());
+        user.makes(&file, "white", &["-o", &out(user, "left").to_string_lossy()])?;
+        let (size, sent) = (std::fs::metadata(&file)?.len(), way.sent() - before);
+        if sent > size / 4 { return Err(failed(format!("{sent} B went to the rental for a file of {size} B it had before it left"))); }
+    }
+    clean("after it left by itself")?;
+
     // An ordinary project's own packages are among the rental's, as every machine keeps them.
     let packages = scan_dir_for_plaintext(&at, users[0].package.as_bytes())?.len();
 
@@ -535,7 +559,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     plain.mark_succeeded();
     Ok(json!({
         "card": its_card, "volume_runs_programs": runs_programs, "searched": searched, "first": began, "after_a_new_start": again, "projects": all, "line": line.len(), "uses_until_open": uses, "unfinished_at_the_cut": before,
-        "began_while_cut_off": meanwhile, "began_afterwards": afterwards, "closed_after_a_cut_s": closes_after_a_cut, "closed_after_silence_s": closes_after_silence,
+        "began_while_cut_off": meanwhile, "began_afterwards": afterwards, "closed_after_a_cut_s": closes_after_a_cut, "closed_after_silence_s": closes_after_silence, "left_unused_after_s": leaves_after,
         "sent_to_another_machine": way.sent() - sent, "files_with_the_ordinary_projects_package": packages,
     }))
 }
