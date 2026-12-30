@@ -1443,7 +1443,7 @@ fn a_rename_leaves_a_rewrite_its_pictures() {
 }
 
 /// A draft is rendered as it is, open or not, and the box goes on saying what it did. It stays while a take of it is on its way, and after one that
-/// failed or was canceled; once one is there it's gone, unless its person wrote on in it.
+/// failed or was canceled; once one is there it's gone, unless its person wrote on in it. The open one goes when it's left.
 #[test]
 fn a_draft_goes_with_the_take_made_of_it() {
     deep(async {
@@ -1478,7 +1478,17 @@ fn a_draft_goes_with_the_take_made_of_it() {
         assert_eq!(drafts(), BTreeMap::from([(mine.clone(), true)]), "gone with what's left of it");
 
         let noon = write("The same platform at noon.");
-        fails(&api, &project, &ask(&noon, &[3]).await[0]).await;
+        let failed = fails(&api, &project, &ask(&noon, &[3]).await[0]).await;
+        // Again from its run: this draft's, though the box says another.
+        let path = Path((project.id.clone(), failed.to_string()));
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        let answer = super::retry(State(api.clone()), path, crate::api::IdempotencyKey("again".into())).await.map_err(|refusal| refusal.0).unwrap();
+        let again: Value = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let again = again["takes"][0].as_str().unwrap().to_owned();
+        let run = store.run_by_number(sent(&project, &again).await.run).unwrap().unwrap();
+        let payload: Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+        assert_eq!((&payload["prompt"]["text"], &payload["seed"]), (&json!("The same platform at noon."), &json!(3)));
+        fails(&api, &project, &again).await;
         let canceled = ask(&noon, &[4]).await.remove(0);
         sent(&project, &canceled).await;
         super::cancelled(&api, &project, &[], &[canceled], &|_| "canceled".into()).map_err(|refused| refused.0).unwrap();
@@ -1493,8 +1503,40 @@ fn a_draft_goes_with_the_take_made_of_it() {
         let take = ask(&mine, &[6]).await.remove(0);
         sent(&project, &take).await;
         lands(&api, &project, &take).await;
-        assert_eq!((drafts(), said()), (BTreeMap::from([(noon, false)]), Some(json!(WORDS))), "none is open");
-        for wrong in [json!({"draft": "none"}), json!({"draft": mine, "names": ["shot", "Performer"]})] {
+        assert_eq!((drafts(), said()), (BTreeMap::from([(noon.clone(), false), (mine.clone(), true)]), Some(json!(WORDS))), "open as long as it isn't left");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}/v1/projects/{}/assets/shot", listener.local_addr().unwrap(), project.id);
+        let routes = super::routes(&api).with_state(api.clone());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let http = reqwest::Client::new();
+        let page = async |path: &str, body: Value| {
+            let answer = http.patch(format!("{at}{path}")).json(&body).send().await.unwrap();
+            assert!(answer.status().is_success(), "{path}: {}", answer.text().await.unwrap());
+        };
+        // A setting changed since is its own: it stays with it. As it was made, it goes once it's left.
+        page("", json!({"fields": {"duration_s": 7}})).await;
+        page(&format!("/drafts/{noon}"), json!({"active": true})).await;
+        assert_eq!(drafts(), BTreeMap::from([(noon.clone(), true), (mine.clone(), false)]));
+        let kept = project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().find(|draft| draft.id == mine).unwrap().fields).unwrap();
+        assert_eq!((&kept["prompt"], &kept["duration_s"]), (&json!(WORDS), &json!(7)));
+        page(&format!("/drafts/{mine}"), json!({"active": true, "fields": {"duration_s": null}})).await;
+        page(&format!("/drafts/{noon}"), json!({"active": true})).await;
+        assert_eq!(drafts(), BTreeMap::from([(noon.clone(), true)]), "a take says the same");
+        // What no machine makes, and a video put together from its shots, say it in their ask alone.
+        let walk = super::Walk::new(&api, &project);
+        for (key, together) in [("cut-1", false), ("film-1", true)] {
+            let draft = write(key);
+            let drafted = project.folder.written().map(|mut written| draft_takes::ask(&mut written, &["shot".to_owned()], &draft).unwrap()).unwrap();
+            let take = folder::Take { key: key.into(), asset: "shot".into(), draft: Some(drafted), ..Default::default() };
+            project.folder.update_walk(|walk| walk.walk.asks.push(folder::Ask { id: key.into(), takes: vec![take].into(), ..Default::default() })).unwrap();
+            let version = folder::Version { id: key.into(), files: folder::Files::from([("video".to_owned(), "sha256:00".into())]), ..Default::default() };
+            match together {
+                true => drop(walk.record(None, "shot", "video", version, "take", false, |lock, _, _| lock.leaves(key, super::owed::Left::Made)).unwrap()),
+                false => drop(walk.record_free("shot", "video", version, "version", false).unwrap()),
+            }
+            assert!(!drafts().contains_key(&draft), "{key}");
+        }
+        for wrong in [json!({"draft": "none"}), json!({"draft": noon, "names": ["shot", "Performer"]})] {
             assert!(asked(&api, &project, wrong).await.is_err());
         }
         api.down().await.unwrap();

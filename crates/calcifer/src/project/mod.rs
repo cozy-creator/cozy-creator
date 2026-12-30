@@ -4862,9 +4862,17 @@ async fn retry(
     }
     // Another tool's take of a box: with that tool again, whatever the box is made with. One canceled left no version to read it from.
     let seed = crate::runs::asked(&row, &prompt).and_then(|sent| sent.input.get("seed")?.as_u64());
-    if let Some(asked) = prompt.asked.with {
+    let named = |box_id: &str| {
         let gone = || Refusal(Error::new(Kind::NotFound, "asset_unknown", format!("The box {name} was for isn't in this project any more.")));
-        let named = project.folder.written().map_err(Refusal)?.boxes.into_iter().find(|held| held.id == asked.box_id).ok_or_else(gone)?.name;
+        Ok::<_, Refusal>(project.folder.written().map_err(Refusal)?.boxes.into_iter().find(|held| held.id == box_id).ok_or_else(gone)?.name)
+    };
+    // Its own draft's again, whatever the box says.
+    if let Some(asked) = prompt.asked.draft {
+        let again = Runs { seeds: seed.into_iter().collect(), rewriter: prompt.asked.rewriter, draft: Some(asked.draft), ..chat_work::runs(vec![named(&asked.box_id)?], 1, vec![]) };
+        return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, again).await?)).into_response());
+    }
+    if let Some(asked) = prompt.asked.with {
+        let named = named(&asked.box_id)?;
         let again = Runs { seeds: seed.into_iter().collect(), rewriter: prompt.asked.rewriter, with: Some(asked.with), ..chat_work::runs(vec![named], 1, vec![]) };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, again).await?)).into_response());
     }
@@ -9025,6 +9033,7 @@ impl Walk {
                 omitted_references: omitted_references.clone(),
                 shot: None,
                 with: take_with::kept(doc, i, next.take.as_ref(), &model_key, active_enhanced.as_ref()),
+                draft: draft_takes::asked_of(&doc.assets[i].id, next.take.as_ref()),
             };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
@@ -11242,6 +11251,9 @@ impl Walk {
             if approve && let Some(sha256) = version.main() {
                 self.folder().edit(|written| written.selected_version(&name, number, (!version.id.is_empty()).then_some(version.id.as_str()), sha256))?;
             }
+            if let Some(drafted) = draft_takes::of_take(self.folder(), &version.id)? {
+                draft_takes::landed(self.folder(), &name, &version.id, &drafted)?;
+            }
             Ok((name, number))
         })?;
         version.number = number;
@@ -11289,10 +11301,11 @@ impl Walk {
             {
                 return Err(Error::new(Kind::Validation, CANCELED, "The interval render was canceled during assembly."));
             }
-            let (mut character_look, mut drafted) = (None, None);
+            // One that no machine makes is in its ask alone, and leaves it here.
+            let (mut character_look, mut drafted) = (None, draft_takes::of_take(self.folder(), &version.id)?);
             self.folder().update_lock(|lock| {
                 let sent = key.and_then(|key| lock.lands(key));
-                drafted = sent.as_ref().and_then(|p| p.take.as_ref()?.draft.clone());
+                drafted = sent.as_ref().and_then(|p| p.take.as_ref()?.draft.clone()).or(drafted.take());
                 character_look = sent.as_ref().and_then(|p| p.take.as_ref()?.character_look.clone());
                 let given = lock.number_for(name, kind, &version);
                 let mut listed = version.clone();
@@ -11312,7 +11325,7 @@ impl Walk {
                 self.folder().edit(|written| written.selected_version(name, number.get(), version_id.borrow().as_deref(), sha256))?;
             }
             if let Some(drafted) = drafted {
-                draft_takes::landed(self.folder(), name, &drafted)?;
+                draft_takes::landed(self.folder(), name, &version.id, &drafted)?;
             }
             Ok(true)
         })?;

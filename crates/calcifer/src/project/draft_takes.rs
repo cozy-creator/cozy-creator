@@ -9,7 +9,7 @@ use std::{
 };
 
 use api::{
-    calcifer::project::{AssetPatch, Draft, DraftPatch, DraftPatched, Drafts, Typed},
+    calcifer::{AskedDraft, project::{AssetPatch, Draft, DraftPatch, DraftPatched, Drafts, Typed}},
     error::{Error, Kind},
 };
 use axum::{
@@ -128,6 +128,11 @@ pub(crate) struct Drafted {
     pub(crate) said: String,
 }
 
+/// `take`'s draft as its run keeps it, to be asked again of the same.
+pub(super) fn asked_of(box_id: &str, take: Option<&super::folder::Take>) -> Option<AskedDraft> {
+    Some(AskedDraft { box_id: box_id.to_owned(), draft: take?.draft.as_ref()?.id.clone() })
+}
+
 /// The one box in `names`, in `written`, a render's or an estimate's own copy of the project, says what its draft `id` does.
 pub(super) fn ask(written: &mut Written, names: &[String], id: &str) -> Result<Drafted, Error> {
     let [name] = names else { return Err(Error::new(Kind::Usage, "draft_alone", "A draft is of one box, so name one.")) };
@@ -141,8 +146,13 @@ pub(super) fn ask(written: &mut Written, names: &[String], id: &str) -> Result<D
     Ok(Drafted { id: id.to_owned(), said: says(draft.tool.as_deref(), &draft.fields) })
 }
 
-/// A take of box `name` made of `drafted` is there. In the act that lists it.
-pub(super) fn landed(folder: &Folder, name: &str, drafted: &Drafted) -> Result<(), Error> {
+/// What take `take` is made of a draft of, as its ask says while it's there.
+pub(super) fn of_take(folder: &Folder, take: &str) -> Result<Option<Drafted>, Error> {
+    Ok(folder.walk_now()?.walk.asks.iter().flat_map(|ask| &ask.takes).find(|asked| asked.key == take).and_then(|asked| asked.draft.clone()))
+}
+
+/// Take `take` of box `name` is there, made of `drafted`. In the act that lists it.
+pub(super) fn landed(folder: &Folder, name: &str, take: &str, drafted: &Drafted) -> Result<(), Error> {
     folder.edit(|written| {
         if let Ok(held) = written.get_mut(name) {
             changed(held, |_, drafts| if let Some(Value::Object(draft)) = drafts.get_mut(&drafted.id) {
@@ -151,18 +161,22 @@ pub(super) fn landed(folder: &Folder, name: &str, drafted: &Drafted) -> Result<(
         }
         Ok(())
     })?;
-    settle(folder)
+    settled(folder, Some(take))
 }
 
-/// Each draft that a take was made of goes once none of its takes is on its way, unless it says something else by now.
+/// Each draft that a take was made of goes once it isn't open and none of its takes is on its way, unless it says something else by now. The open one
+/// stays until it's left: what's changed or typed in the box goes on being its.
 pub(super) fn settle(folder: &Folder) -> Result<(), Error> {
+    settled(folder, None)
+}
+
+/// [`settle`], where take `there` is there, though it's still in its ask.
+fn settled(folder: &Folder, there: Option<&str>) -> Result<(), Error> {
     let done = |held: &Boxed, going: &BTreeSet<String>| -> Vec<String> {
-        let now = said(held);
         let made = |(id, draft): (&String, &Value)| {
             let made = draft.get(MADE)?.as_str()?;
             let draft: Draft = serde_json::from_value(draft.clone()).ok()?;
-            let (tool, fields) = if is_open(held, id) { now.clone() } else { (draft.tool, draft.fields) };
-            (!going.contains(id) && says(tool.as_deref(), &fields) == made).then(|| id.clone())
+            (!is_open(held, id) && !going.contains(id) && says(draft.tool.as_deref(), &draft.fields) == made).then(|| id.clone())
         };
         kept(held).into_iter().flatten().filter_map(made).collect()
     };
@@ -171,7 +185,7 @@ pub(super) fn settle(folder: &Folder) -> Result<(), Error> {
     }
     let walk = folder.walk_now()?;
     let takes = walk.walk.asks.iter().flat_map(|ask| &ask.takes).chain(walk.pending.values().filter_map(|pending| pending.take.as_deref()));
-    let going: BTreeSet<String> = takes.filter_map(|take| Some(take.draft.as_ref()?.id.clone())).collect();
+    let going: BTreeSet<String> = takes.filter(|take| Some(take.key.as_str()) != there).filter_map(|take| Some(take.draft.as_ref()?.id.clone())).collect();
     folder.edit(|written| {
         for held in &mut written.boxes {
             let done = done(held, &going);
@@ -258,17 +272,22 @@ fn said(held: &Boxed) -> (Option<String>, Map<String, Value>) {
     (tool, fields)
 }
 
-/// What the box says goes into its open draft. With none open, words that no take was made of become one.
+/// What the box says goes into its open draft. With none open, it becomes one, if it has words and no take was made of just that.
 fn leave(held: &mut Boxed, lock: &Lock) {
     let (tool, fields) = said(held);
     let open = list(held).into_iter().find(|draft| draft.active);
     let draft = match open {
         Some(open) => Draft { tool, fields, ..open },
         None => {
-            let words = |fields: &Map<String, Value>| fields.get(PROMPT).and_then(Value::as_str).map(|words| words.trim().to_owned()).filter(|words| !words.is_empty());
-            let Some(mine) = words(&fields) else { return };
-            let made = lock.asset(&held.name).is_some_and(|asset| asset.versions.iter().any(|take| take.fields.as_ref().and_then(words).as_ref() == Some(&mine)));
-            if made {
+            if fields.get(PROMPT).and_then(Value::as_str).is_none_or(|words| words.trim().is_empty()) {
+                return;
+            }
+            // A take says its function whole, `org/package/function@release`.
+            let of = tool.as_deref().unwrap_or_default();
+            let with = |by: &str| api::calcifer::tool::is_auto(of) || by.split('@').next().is_some_and(|by| by == of || by.strip_suffix(of).is_some_and(|org| org.ends_with('/')));
+            let mine = says(None, &fields);
+            let same = |take: &super::folder::Version| take.tool.as_deref().is_none_or(with) && take.fields.as_ref().is_some_and(|fields| says(None, fields) == mine);
+            if lock.asset(&held.name).is_some_and(|asset| asset.versions.iter().any(same)) {
                 return;
             }
             Draft { id: new_id(), number: next_number(held, lock), at_ms: super::now_ms(), tool, fields, ..Draft::default() }
@@ -318,6 +337,7 @@ fn act<R>(project: &Project, name: &str, change: impl FnOnce(&mut Written, &Lock
             let done = change(written, &lock)?;
             Ok((done, id_of(written.get_mut(name)?)))
         })?;
+        settle(folder)?;
         // Numbered once it's committed: a read meanwhile, or a refused act, has the drafts as they were.
         let revs = project.draft_revs.clone();
         folder.then(move |_| drop(revs.lock().expect("drafts lock").insert(id, rev())));
