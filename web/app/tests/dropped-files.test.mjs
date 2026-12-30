@@ -914,3 +914,19 @@ describe("The assets beside a Timeline", () => {
     assert.deepEqual(await names("", { unused: true }), ["Pier 10", "Pier 9"])
   })
 })
+
+describe("The film of a Timeline", () => {
+  const of = (...clips) => ({ tracks: [{ clips: clips.map((clip) => (clip.startsWith("!") ? { clip: "<x>", missing: clip.slice(1) } : { clip: "<x>", sha256: clip })) }] })
+  const asset = (now, made, more) => ({ standing: "current", timeline: of(...now), prefixes: made ? [{ number: 1, main: {}, timeline: of("old") }, { number: 2, main: {}, timeline: of(...made) }, { number: 3, timeline: of("failed") }] : [], ...more })
+  const owed = async (...args) => (await vite.ssrLoadModule("/src/canvas/timeline/model.ts")).filmOwed(asset(...args))
+  it("is owed once a clip has a file its newest film is without", async () => {
+    assert.equal(await owed(["a", "!no version yet"], ["a", "!no version yet"]), "")
+    assert.equal(await owed(["a", "b"], ["a", "!no version yet"]), "a b")
+    assert.equal(await owed(["a"], undefined), "a")
+    assert.equal(await owed(["!no version yet"], undefined), "")
+  })
+  it("isn't owed while it's made, nor for a file that couldn't be read", async () => {
+    assert.equal(await owed(["a", "b"], ["a", "!no version yet"], { standing: "making" }), "")
+    assert.equal(await owed(["a", "b"], ["a", "!damaged"]), "")
+  })
+})
