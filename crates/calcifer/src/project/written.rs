@@ -403,11 +403,43 @@ pub(crate) enum Start {
     Prompt(String),
 }
 
-/// Renames affect authored references only. A label like `<image1>` inside Enhanced
-/// identifies a position in the model's inputs, independent of the asset's name.
+/// The boxes that a rewrite chose or left out, by the names it goes by, in `value` and in its words. A label like `<image1>` of a rewriter that
+/// chooses none is a place in the model's inputs, whatever a box is called.
+fn rewrites_renamed(value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
+    // `Mia.winter.face` is of box `Mia`, and `walk:48-120` of `walk`.
+    let of = |id: &str| id.find(['.', ':']).unwrap_or(id.len());
+    let moved = |id: &str| renamed(&id[..of(id)]).map(|is| format!("{is}{}", &id[of(id)..]));
+    for rewrite in value.as_object_mut().into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut) {
+        let mut chosen = std::collections::BTreeSet::new();
+        for list in ["selected_references", "omitted_references", "pinned_references"] {
+            for id in rewrite.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
+                let Some(said) = id.as_str() else { continue };
+                chosen.insert(name_key(&said[..of(said)]));
+                if let Some(is) = moved(said) { *id = Value::String(is); }
+            }
+        }
+        for field in ["prompt", "negative_prompt"] {
+            let Some(Value::String(words)) = rewrite.get_mut(field) else { continue };
+            let mut parts = words.split('<');
+            let mut is = parts.next().unwrap_or_default().to_owned();
+            for part in parts {
+                let named = part.split_once('>').and_then(|(inner, after)| {
+                    let role = inner.find(':').filter(|&at| ["edit", "face", "ref"].iter().any(|role| inner[..at].trim().eq_ignore_ascii_case(role)));
+                    let (prefix, id) = inner.split_at(role.map_or(0, |at| at + 1));
+                    let its = chosen.contains(&name_key(&id[..of(id)]));
+                    Some(format!("{prefix}{}>{after}", moved(id).filter(|_| its)?))
+                });
+                is.push('<');
+                is.push_str(named.as_deref().unwrap_or(part));
+            }
+            *words = is;
+        }
+    }
+}
+
 pub(super) fn rename_field_mentions(key: &str, value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
     match key {
-        ENHANCED => {}
+        ENHANCED => rewrites_renamed(value, renamed),
         VIDEO_TIMELINE => {
             // Collect local v2 shot IDs: inside a timeline, shot IDs shadow canvas node names (`cl-1845` §2.3).
             let shot_ids: std::collections::BTreeSet<String> = value

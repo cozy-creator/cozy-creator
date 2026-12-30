@@ -1332,6 +1332,28 @@ fn auto_node_enhances_after_routing_and_official_falls_back_to_qwen4() {
         );
         let model_payload: Value = serde_json::from_str(model_run.spec.payload.as_ref().unwrap().get()).unwrap();
         assert_eq!(model_payload["prompt"]["text"], json!(enhanced_text));
+
+        // What was kept uses a name that nothing goes by any more: that isn't sent here either, and nothing is refused.
+        project.folder.edit(|written| {
+            let held = written.get_mut("shot")?;
+            let mut kept = held.get("enhanced").unwrap().clone();
+            for rewrite in kept.as_object_mut().unwrap().values_mut() {
+                rewrite["prompt"] = json!("Portrait of <Nobody> in the rain.");
+                rewrite["selected_references"] = json!(["Nobody"]);
+            }
+            held.set("enhanced", kept);
+            Ok(())
+        }).unwrap();
+        let _ = asked(&api, &project, json!({"join": false})).await.unwrap();
+        let next = |seen| tokio::time::timeout(Duration::from_secs(60), wait_for_run(api.clone(), project.clone(), seen));
+        let mut run = next(3).await.expect("the second render asks for something");
+        if run.target.contains("qwen4/ask") {
+            settle(&api, &store, &run, json!({"texts": [r#"{"tool":"qwen-image-2/image","params":{"aspect_ratio":"1:1"},"rationale":"Best image edit model."}"#], "finish_reason": "stop"}));
+            run = next(4).await.expect("it goes on");
+        }
+        // The rewriter's answer for these words is still held, so nobody is asked again.
+        let sends: Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+        assert_eq!((run.target.contains("qwen-image-2/image"), &sends["prompt"]["text"]), (true, &json!(enhanced_text)));
         api.down().await.unwrap();
 
         // 2. `official` mode on a pipeline without a declared native rewriter (`minimax-h3/generate`)
@@ -1350,5 +1372,72 @@ fn auto_node_enhances_after_routing_and_official_falls_back_to_qwen4() {
         assert_eq!(payload2["mode"], json!("qwen4"));
         assert_eq!(payload2["target_model"], json!(TOOL));
         api2.down().await.unwrap();
+    });
+}
+
+/// Two boxes that mention each other: only one of them can read the other, but both send it, so a rewrite of either holds and is made once.
+#[test]
+fn a_rewrite_holds_where_boxes_mention_each_other() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        let body = json!({"tool": "qwen-image-2/image", "fields": {"prompt": "The singer of <shot>."}});
+        let _ = assets::patch(State(api.clone()), Path((project.id.clone(), "Performer".into())), Ok(Bytes::from(body.to_string()))).await.unwrap();
+        let doc = Doc::load(&project.folder).unwrap();
+        let chosen = |name: &str, chose: &str| doc.mentions_chosen(doc.find(name).unwrap(), &format::EnhancedPrompt { selected_references: vec![chose.into()], ..Default::default() });
+        assert_eq!([chosen("shot", "Performer"), chosen("Performer", "shot"), chosen("shot", "Slogan")], [true, true, false]);
+        let reads = |name: &str| doc.assets[doc.find(name).unwrap()].reads.len();
+        assert_eq!(reads("shot") + reads("Performer"), 1, "one of the two closes the cycle");
+
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let rewrites = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+        let first = asked(&api, &project, json!({"seeds": [1], "join": false})).await.unwrap().takes.remove(0);
+        until("asked for", || !rewrites().is_empty()).await;
+        rewrite_ends(&api, &store, &rewrites()[0], Ok(json!({"prompt": "Slow push in on <Performer> under the station roof.", "references": ["Performer"], "params": {}})));
+        sent(&project, &first).await;
+        let second = asked(&api, &project, json!({"seeds": [2], "join": false})).await.unwrap().takes.remove(0);
+        sent(&project, &second).await;
+        assert_eq!(rewrites().len(), 1);
+        api.down().await.unwrap();
+    });
+}
+
+/// A box that a rewrite mentions is called something else: the next render still sends its picture, by the name that its words have for it.
+#[test]
+fn a_rename_leaves_a_rewrite_its_pictures() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, face) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let rewrites = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+        let asks = async |seed: u64| asked(&api, &project, json!({"seeds": [seed], "join": false})).await.unwrap().takes.remove(0);
+        let prompt = async |take: &str| {
+            let run = store.run_by_number(sent(&project, take).await.run).unwrap().unwrap();
+            serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"].clone()
+        };
+        let first = asks(1).await;
+        until("asked for", || !rewrites().is_empty()).await;
+        rewrite_ends(&api, &store, &rewrites()[0], Ok(json!({"prompt": "Slow push in on <Performer> under the station roof.", "references": ["Performer"], "params": {}})));
+        let before = prompt(&first).await;
+        let _ = super::rename(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"from": "Performer", "to": "Singer"}).to_string()))).await.map_err(|refused| refused.0).unwrap();
+        let after = prompt(&asks(2).await).await;
+        assert_eq!(rewrites().len(), 1, "the same rewrite");
+        for (prompt, name) in [(before, "Performer"), (after, "Singer")] {
+            assert_eq!(prompt["text"], format!("Slow push in on <{name}> under the station roof."));
+            let [picture] = &prompt["references"].as_array().unwrap()[..] else { panic!("{name}: {prompt}") };
+            assert_eq!((&picture["file"], &picture["key"]), (&json!(face), &json!(name)));
+        }
+        // One kept with a name from before, as an earlier Cozy left it, isn't sent: it's asked for anew.
+        project.folder.edit(|written| {
+            let held = written.get_mut("shot")?;
+            let old = held.get("enhanced").unwrap().to_string().replace("Singer", "Performer");
+            held.set("enhanced", serde_json::from_str(&old).unwrap());
+            Ok(())
+        }).unwrap();
+        asks(3).await;
+        until("asked for anew", || rewrites().len() == 2).await;
+        api.down().await.unwrap();
     });
 }
