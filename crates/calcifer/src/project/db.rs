@@ -263,7 +263,8 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
     if read_only && path.with_extension("db-journal").exists() {
         connect(path, false)?.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).map_err(|error| sql(path, error))?;
     }
-    platform::durable::sealed::open(path, flags, WAIT).map_err(|error| match error.sqlite_error_code() {
+    let agrees = |left: &Connection, pages: &[u32]| stands(left, pages, path).unwrap_or(false);
+    platform::durable::sealed::open_if(path, flags, WAIT, Some(&agrees)).map_err(|error| match error.sqlite_error_code() {
         Some(rusqlite::ErrorCode::SystemIoFailure) => shut(&error),
         _ => sql(path, error),
     })
@@ -1076,6 +1077,21 @@ pub(crate) fn integrity(conn: &Connection, at: &Path) -> Result<Vec<String>, Err
     Ok(found)
 }
 
+/// Whether the project.db `left` without a lost save is as a whole save left it, though it has these `pages` as the lost one wrote them too
+/// (`torn::Agrees`). Each edit is in the rows, the document and `meta`, so a part of one shows. Of a page of any other table nothing would.
+fn stands(left: &Connection, pages: &[u32], at: &Path) -> Result<bool, Error> {
+    const SHOWS: [&str; 8] = ["sqlite_schema", "meta", HEAD, BOXES, FIELDS, CANVAS, "crdt_document", "crdt_tail"];
+    let e = |error| sql(at, error);
+    let whole: String = left.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0)).map_err(e)?;
+    let mut table = left.prepare("SELECT coalesce(tbl_name, dbstat.name) FROM dbstat LEFT JOIN sqlite_schema ON sqlite_schema.name = dbstat.name WHERE pageno = ?1").map_err(e)?;
+    let mut shows = whole == "ok";
+    for page in pages {
+        // One that is in no table holds nothing.
+        shows &= table.query_row([page], |row| row.get::<_, String>(0)).optional().map_err(e)?.is_none_or(|table| SHOWS.contains(&table.as_str()));
+    }
+    Ok(shows && integrity(left, at)?.is_empty())
+}
+
 /// Where `rows` (as a read takes them) and `document` (as it projects, in stored order) say otherwise: boxes, head, canvas, alternatives.
 fn rows_differ(rows: &Stored, document: &Stored) -> Vec<String> {
     let mut found = Vec::new();
@@ -1525,20 +1541,16 @@ fn written_rows(tx: &Transaction, before: &Written, after: &Written, digest: &mu
     }
     for (key, (old, new)) in &rows {
         let Some((ord, held)) = new else { continue };
-        match old {
-            Some((was_ord, was_held)) if was_held == held && was_held.id == held.id => {
-                if was_ord != ord {
-                    gone(tx, digest, BOXES, BOX_OUT, params![key])?;
-                    put(tx, digest, BOXES, BOX_IN, &boxed(key, held, *ord))?;
-                }
-            }
-            _ => {
-                gone(tx, digest, BOXES, BOX_OUT, params![key])?;
-                put(tx, digest, BOXES, BOX_IN, &boxed(key, held, *ord))?;
-                gone(tx, digest, FIELDS, FIELDS_OUT, params![key])?;
-                for (n, (field, value)) in held.fields.iter().enumerate() {
-                    put(tx, digest, FIELDS, "INSERT INTO fields (box, ord, field, value) VALUES (?1, ?2, ?3, ?4)", &[Sql::Text(key.clone()), Sql::Integer(n as i64), Sql::Text(field.clone()), Sql::Text(json(value))])?;
-                }
+        // Only a row that changed: one written as it was looks like a copied one after a power loss (`torn::Agrees`).
+        let row = boxed(key, held, *ord);
+        if old.is_none_or(|(ord, was)| boxed(key, was, ord) != row) {
+            gone(tx, digest, BOXES, BOX_OUT, params![key])?;
+            put(tx, digest, BOXES, BOX_IN, &row)?;
+        }
+        if old.is_none_or(|(_, was)| was != *held || was.id != held.id) {
+            gone(tx, digest, FIELDS, FIELDS_OUT, params![key])?;
+            for (n, (field, value)) in held.fields.iter().enumerate() {
+                put(tx, digest, FIELDS, "INSERT INTO fields (box, ord, field, value) VALUES (?1, ?2, ?3, ?4)", &[Sql::Text(key.clone()), Sql::Integer(n as i64), Sql::Text(field.clone()), Sql::Text(json(value))])?;
             }
         }
     }

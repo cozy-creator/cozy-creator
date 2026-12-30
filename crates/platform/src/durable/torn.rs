@@ -3,8 +3,9 @@
 //! before that block takes its place, in one step, once the database and its log are kept beside them as they were.
 //!
 //! That is done only where it is shown that nothing else is wrong: the disk has every byte of the encrypted log, every save before the
-//! first torn block is whole by its checksums, and the database has no part of a lost one. In every other case nothing is changed, and the
-//! error says what is wrong with which file. Several saves go to the disk together, so whole ones can be behind that block. That none of
+//! first torn block is whole by its checksums, and the database has no part of a lost one. A lost save may also have written a page in which
+//! nothing changed: whether that is all, the database's owner can say (`Agrees`). In every other case nothing is changed, and the error says
+//! what is wrong with which file. Several saves go to the disk together, so whole ones can be behind that block. That none of
 //! them was reported as saved, nor copied into the database, holds only for a log whose saves all end three times (`Log::is_ours`): a build
 //! from before cl-1631 took the flush after a failed one for all. In a log that it had a part in, nothing may be behind the last save but
 //! that one's own pages. These cases are left out, and open as a mix that no save left (`Log::cut`):
@@ -48,6 +49,10 @@ pub struct Kept {
     pub saves: Option<u32>,
 }
 
+/// Whether a database is one that a whole save left, by what its owner knows of it. It's given one in memory without the lost saves, and the
+/// pages that are as a lost save wrote them too: either that save changed nothing in them, or a part of it was copied.
+pub type Agrees<'a> = &'a dyn Fn(&rusqlite::Connection, &[u32]) -> bool;
+
 const KEPT: &str = ".damaged-";
 const HAS: &str = "the database already has a part of what was being saved";
 
@@ -76,8 +81,9 @@ pub fn kept(database: &Path) -> Vec<Kept> {
     kept
 }
 
-/// Puts right what keeps a database from being read, if that is its log's index or a torn save at its log's end.
-pub(super) fn mend(database: &Alone, path: &Path) -> rusqlite::Result<()> {
+/// Puts right what keeps a database from being read, if that is its log's index or a torn save at its log's end. Where the database may have
+/// a part of a lost save, only if its owner `agrees`.
+pub(super) fn mend(database: &Alone, path: &Path, agrees: Option<Agrees>) -> rusqlite::Result<()> {
     // It only says where the log's pages are, and nobody uses it: SQLite makes it anew.
     let index = beside(path, "-shm");
     match fs::remove_file(&index) {
@@ -94,7 +100,7 @@ pub(super) fn mend(database: &Alone, path: &Path) -> rusqlite::Result<()> {
         });
     };
     let was = log.bytes.clone();
-    let Some((ends, saves)) = log.cut(database, path, &at)? else {
+    let Some((ends, saves)) = log.cut(database, path, &at, agrees)? else {
         return Ok(());
     };
     keep_both(database, path, &was, saves)?;
@@ -266,6 +272,16 @@ fn failed(path: &Path, why: impl std::fmt::Display) -> rusqlite::Error {
     error(ffi::SQLITE_IOERR, what)
 }
 
+/// What is missing behind the last whole save.
+struct Lost {
+    /// At most so many saves. None if that can't be told.
+    saves: Option<u32>,
+    /// Whether the database may have a part of one.
+    doubt: bool,
+    /// The pages that it has as one of them wrote them.
+    has: Vec<u32>,
+}
+
 struct Log {
     bytes: Vec<u8>,
     /// Where the blocks begin that aren't as they were written. They are zeros in `bytes`.
@@ -327,6 +343,7 @@ impl Log {
         database: &Alone,
         path: &Path,
         own: &Path,
+        agrees: Option<Agrees>,
     ) -> rusqlite::Result<Option<(usize, Option<u32>)>> {
         let refused = |at: usize, why: &str| {
             let what =
@@ -424,10 +441,12 @@ impl Log {
                 }),
                 None => u64::from(number) * page as u64 > size,
             };
-            return match self.lost(ends, first.start, step, &has, &saved, &differs) {
-                Some(saves) => Ok(Some((ends, saves))),
-                None => refused(torn, HAS),
-            };
+            let lost = self.lost(ends, first.start, step, &has, &saved, &differs);
+            let agree = || agrees.is_some_and(|agrees| self.without(database, ends, step, &saved).is_some_and(|left| agrees(&left, &lost.has)));
+            if lost.doubt && !agree() {
+                return refused(torn, HAS);
+            }
+            return Ok(Some((ends, lost.saves)));
         }
 
         // What follows is lost. Of a page whose header is torn, a save may have ended with it, and nothing says which page of the database
@@ -649,8 +668,28 @@ impl Log {
             ) == self.words(at + 16)
     }
 
-    /// How many saves may be missing behind the last whole one, which ends at `ends`, in a log that `is_ours` (`saves`). None if the database
-    /// has a part of them all the same, so a block went bad after it was flushed. That it `has` a page says so only if the last whole save
+    /// The database in memory as the last whole save left it, which ends at `ends`: its pages, and those that the log has `saved`. None if one
+    /// of them can't be read.
+    fn without(&self, database: &Alone, ends: usize, step: usize, saved: &BTreeMap<u32, usize>) -> Option<rusqlite::Connection> {
+        let page = step - PAGE_HEADER;
+        let size = database.size().ok()? as usize;
+        let pages = if ends > 0 { self.word(ends - step + 4) as usize } else { size / page };
+        let mut all = vec![0; pages * page];
+        for (at, to) in (0..).step_by(page).zip(all.chunks_exact_mut(page)) {
+            match saved.get(&(at / page as u64 + 1).try_into().ok()?) {
+                Some(from) => to.copy_from_slice(&self.bytes[*from..from + page]),
+                None => database.read(to, at).ok()?,
+            }
+        }
+        // In memory it has no log.
+        all.get_mut(18..20)?.fill(1);
+        let mut left = rusqlite::Connection::open_in_memory().ok()?;
+        left.deserialize_read_exact(rusqlite::MAIN_DB, &all[..], all.len(), true).ok()?;
+        Some(left)
+    }
+
+    /// How many saves may be missing behind the last whole one, which ends at `ends`, in a log that `is_ours` (`saves`). It's in doubt if the
+    /// database has a part of them all the same, so a block went bad after it was flushed. That it `has` a page says so only if the last whole save
     /// had it otherwise (`saved`), or if no lower one is lost, as a checkpoint copies in their order: a save also writes pages in which
     /// nothing changed. Nor does it if a lower page shows that no checkpoint copied this one (`uncopied`): the save then took it back to
     /// what the database has. Of the `first` page that isn't whole it says nothing: with what the database has for its gap, its checksum
@@ -663,8 +702,12 @@ impl Log {
         has: &impl Fn(u32, usize) -> bool,
         saved: &BTreeMap<u32, usize>,
         differs: &impl Fn(u32, &[usize]) -> bool,
-    ) -> Option<Option<u32>> {
-        let (mark, begin) = (self.mark(step)?, ends.max(HEADER));
+    ) -> Lost {
+        let mut lost = Lost { saves: None, doubt: false, has: vec![] };
+        let Some(mark) = self.mark(step) else {
+            return Lost { doubt: true, ..lost };
+        };
+        let begin = ends.max(HEADER);
         let begins = !self.is_torn(&(0..HEADER));
         let uncopied = LazyCell::new(|| self.uncopied(begin, step, mark, saved, differs));
         // Whether a lower page shows that no checkpoint copied this one as it is at `at`, nor from a place before where it may be the same.
@@ -688,8 +731,9 @@ impl Log {
             let number = if there { self.word(at) } else { 0 };
             let has = there && !(begins && at == first) && has(number, at + PAGE_HEADER);
             let copied = has && begins && (number <= lowest || saved.contains_key(&number));
-            if copied && !chance(number, at) {
-                return None;
+            lost.doubt |= copied && !chance(number, at);
+            if has {
+                lost.has.push(number);
             }
             lowest = lowest.min(number);
             if self.is_torn(&(at..end)) || there && !has {
@@ -713,8 +757,8 @@ impl Log {
         if let Some((number, (at, true))) = newest.first_key_value() {
             if newest.values().all(|(_, has)| *has) {
                 till = if begins { till } else { till.min(from) };
-            } else if !chance(*number, *at) {
-                return None;
+            } else {
+                lost.doubt |= !chance(*number, *at);
             }
         }
         let missing = if ends > 0 {
@@ -722,7 +766,8 @@ impl Log {
         } else {
             0
         };
-        Some(self.saves(begin + missing * step..till, step, mark))
+        lost.saves = self.saves(begin + missing * step..till, step, mark);
+        lost
     }
 
     /// Whether the page at `at` is there, and of the log with this `mark`, by a header that can be read.
