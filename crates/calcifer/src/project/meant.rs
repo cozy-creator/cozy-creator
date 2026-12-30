@@ -23,6 +23,32 @@ fn telling(text: &str) -> BTreeSet<String> {
     words.map(|word| word.strip_suffix('s').filter(|word| word.len() > 2).map_or(word.clone(), str::to_owned)).collect()
 }
 
+/// `text` by its sentences, each with what ends it.
+pub(super) fn sentences(text: &str) -> Vec<&str> {
+    let ends = |(at, c): (usize, char)| {
+        let next = at + c.len_utf8();
+        (c == '\n' || ".!?".contains(c) && text[next..].starts_with(|c: char| c.is_whitespace())).then_some(next)
+    };
+    let mut from = 0;
+    let mut found: Vec<&str> = text.char_indices().filter_map(ends).map(|to| &text[std::mem::replace(&mut from, to)..to]).collect();
+    found.push(&text[from..]);
+    found.into_iter().map(str::trim).filter(|sentence| !sentence.is_empty()).collect()
+}
+
+/// The sentences a person put to `left`, what a chat had written, as `now` has them, that `new` leaves out. None if there was nothing or they changed
+/// it: then `now` is theirs as a whole.
+pub(super) fn dropped(left: &str, now: &str, new: &str) -> Vec<String> {
+    let (was, is) = (sentences(left), sentences(now));
+    let added: Vec<&str> = match now.strip_prefix(left.trim_end()).filter(|more| more.starts_with(char::is_whitespace)) {
+        _ if was.is_empty() => return vec![],
+        Some(more) => sentences(more),
+        None if was.iter().all(|sentence| is.contains(sentence)) => is.into_iter().filter(|sentence| !was.contains(sentence)).collect(),
+        None => return vec![],
+    };
+    let has = telling(new);
+    added.into_iter().filter(|sentence| !new.contains(sentence) && (telling(sentence).is_empty() || !telling(sentence).is_subset(&has))).map(str::to_owned).collect()
+}
+
 /// `text` without what stands in `< >`.
 fn unbracketed(text: &str) -> String {
     graph::bracketed(text).into_iter().fold(text.to_owned(), |text, inner| text.replace(&format!("<{inner}>"), " "))
@@ -125,13 +151,32 @@ fn shown(read: &NodeSnapshot, held: &Boxed) -> Option<u32> {
     matches!(read.lock.files.get(take.main()?)?.field(), "image" | "video").then_some(take.number)
 }
 
+fn is_character(held: &Boxed) -> bool {
+    held.get("character").is_some_and(|character| !character.is_null()) || held.get(format::ASSET_TYPE).and_then(|kind| kind.as_str()) == Some("character")
+}
+
+/// The characters that `own`, what the person wrote, names, and that no text in `words` mentions. Not one they want it `without`, nor one whose own box,
+/// one of `written`, the words are for.
+pub(super) fn left_out(read: &NodeSnapshot, own: &str, words: &[&str], written: &[&str]) -> Vec<String> {
+    let mentions: BTreeSet<String> = words.iter().flat_map(|words| graph::bracketed(words)).filter_map(graph::mention).map(|read| name_key(read.name)).collect();
+    let spoken: Vec<&str> = own.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let wanted = |name: &BTreeSet<String>| spoken.iter().enumerate().any(|(at, word)| {
+        let without = spoken[at.saturating_sub(2)..at].iter().any(|word| ["without", "except", "ohne", "außer"].contains(&&*word.to_lowercase()));
+        !without && telling(word).iter().any(|word| name.contains(word))
+    });
+    let named = |held: &&Boxed| {
+        let name = telling(&held.name.replace('_', " "));
+        !name.is_empty() && name.is_subset(&telling(own)) && wanted(&name)
+    };
+    read.written.boxes.iter().filter(|held| is_character(held) && !mentions.contains(&name_key(&held.name)) && !written.iter().any(|name| name_key(name) == name_key(&held.name))).filter(named).map(|held| held.name.clone()).collect()
+}
+
 /// The boxes whose names `words`, for another box, say without mentioning them: the project's characters, and its other pictures and videos.
 pub(super) fn unmentioned(read: &NodeSnapshot, words: &str, but: &str) -> (Vec<String>, Vec<String>) {
     let mentions: BTreeSet<String> = graph::bracketed(words).into_iter().filter_map(graph::mention).map(|read| name_key(read.name)).collect();
     let plain = unbracketed(words);
     let named = read.written.boxes.iter().filter(|held| name_key(&held.name) != name_key(but) && !mentions.contains(&name_key(&held.name)) && says(&plain, &held.name));
-    let shows = |held: &&Boxed| held.get("character").is_some_and(|character| !character.is_null()) || held.get(format::ASSET_TYPE).and_then(|kind| kind.as_str()) == Some("character");
-    let (characters, others): (Vec<&Boxed>, Vec<&Boxed>) = named.partition(shows);
+    let (characters, others): (Vec<&Boxed>, Vec<&Boxed>) = named.partition(|held| is_character(held));
     let seen = |held: &&Boxed| shown(read, held).is_some();
     let names = |of: Vec<&Boxed>| of.into_iter().map(|held| held.name.clone()).collect();
     (names(characters), names(others.into_iter().filter(seen).collect()))
@@ -148,7 +193,7 @@ pub(super) fn mention(characters: &[String]) -> String {
 
 /// What it's told of a new box whose words are nearly those of box `name`.
 pub(super) fn repeated(name: &str, take: u32) -> String {
-    format!("These are nearly the words of {name}, so it comes out as another picture, with somebody else in it. If it's to go on from what {name} shows, mention <{name}.{take}> and say only what's different.")
+    format!("These are nearly the words of {name}, so a render of them shows somebody else, somewhere else. If it's to go on from what {name} shows, mention <{name}.{take}> and say only what's different.")
 }
 
 /// The same of `pictures`, which a word can be the name of by chance.
@@ -160,6 +205,18 @@ pub(super) fn may_mean(pictures: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_person_typed_is_missed() {
+        let left = "<Ines.1> waits. It rains.";
+        assert_eq!(dropped(left, "<Ines.1> waits. It rains. Bells ring.", "<Ines.1> waits at night."), ["Bells ring."]);
+        assert_eq!(dropped(left, "<Ines.1> waits. A dog barks. It rains.", "It rains on <Ines.1>."), ["A dog barks."]);
+        assert_eq!(dropped("No full stop", "No full stop Bells ring.", "Night"), ["Bells ring."]);
+        assert!(dropped(left, "<Ines.1> waits. It rains. Bells ring.", "The bells ring at night.").is_empty(), "said otherwise, it's there");
+        assert!(dropped(left, "<Ines.1> runs. It rains. Bells ring.", "Night.").is_empty(), "they rewrote it themselves");
+        assert!(dropped("", "Bells ring.", "Night.").is_empty(), "no chat had written anything");
+        assert_eq!(dropped("A fox in a wood.", "A fox in a wood. The fox wears a small silver bell.", "A fox runs through a wood."), ["The fox wears a small silver bell."]);
+    }
 
     #[test]
     fn a_name_is_said_only_as_a_word_of_its_own_in_its_case() {

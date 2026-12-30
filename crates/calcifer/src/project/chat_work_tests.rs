@@ -151,7 +151,8 @@ impl Chat {
     /// The next answer lands, going on from the last by itself, and calls nothing.
     fn says_words(&mut self, words: &str) -> String {
         self.n += 1;
-        let version = turn(self.n, u32::from(self.n), Some(self.n - 1), "");
+        let mut version = turn(self.n, u32::from(self.n), Some(self.n - 1), "");
+        version.turn.as_mut().unwrap().functions = all().into_iter().map(str::to_owned).collect();
         self.project.folder.act(|| Walk::new(&self.api, &self.project).land(&sent(&self.project, version, false), &ended(RunStatus::Completed, Some(words))).map(drop)).unwrap();
         id_of(self.n)
     }
@@ -518,6 +519,87 @@ fn a_character_is_mentioned_and_not_only_named() {
         let did = chat.does("Mara on a pier", &[write("Mara and Leila wait on a pier."), write("<Mara> and <Leila> wait on a pier. Mara looks up.")]).await;
         assert!(did[0].failed && did[0].output.contains("Mara and Leila are characters of this project, so write <Mara> and <Leila> for them"), "{}", did[0].output);
         assert_eq!(did[1].said, format!("Made pier: {IMAGE}, prompt"), "{did:?}");
+        assert!(did[1].output.ends_with("It isn't rendered yet."), "{}", did[1].output);
+
+        // One the person names is mentioned too, unless the model says once more that they aren't in it.
+        let write = |prompt: &str| [("write_box", json!({"name": "jetty", "tool": IMAGE, "fields": {"prompt": prompt}}))];
+        let did = chat.does("Mara on a jetty, a photo", &write("A woman of about 60 sits on a jetty.")).await;
+        assert!(did[0].failed && did[0].output.contains("The person names Mara, and nothing you gave mentions <Mara>"), "{}", did[0].output);
+        let did = chat.does("", &write("A woman of about 60 sits on a jetty.")).await;
+        assert_eq!((&*did[0].said, &did[0].without[..]), (&*format!("Made jetty: {IMAGE}, prompt"), &["Mara".to_owned()][..]));
+        assert!(did[0].output.ends_with("It doesn't show Mara, whom the person named, as nothing in it mentions them. Say that in your answer."), "{}", did[0].output);
+        let did = chat.does("Give Mara red hair", &[("write_box", json!({"name": "Mara", "tool": IMAGE, "fields": {"prompt": "A woman with red hair."}}))]).await;
+        assert!(!did[0].output.contains("names Mara"), "her own words don't mention her: {}", did[0].output);
+        let did = chat.does("The jetty without Mara", &write("An empty jetty.")).await;
+        assert!(!did[0].output.contains("names Mara"), "{}", did[0].output);
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// What a person types in a box after a chat wrote it stays as the chat writes it anew, unless they ask for it to go.
+#[test]
+fn what_a_person_typed_in_between_stays() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let write = |prompt: &str| [("read_box", json!({"name": "shot_2"})), ("write_box", json!({"name": "shot_2", "fields": {"prompt": prompt}}))];
+        chat.does("Darker", &write("A dark fox.")).await;
+        chat.edits("shot_2", json!({"fields": {"prompt": "A dark fox. Bells ring."}})).await;
+        let did = chat.does("At night", &write("A fox at night.")).await;
+        assert!(did[1].failed && did[1].output.contains("The person has typed \"Bells ring.\" in prompt of shot_2") && did[1].output.ends_with("A fox at night. Bells ring."), "{}", did[1].output);
+        // Called so again, their model is asked, and it knows what would go.
+        *chat.judge.says.lock().unwrap() = Some(json!([]));
+        let did = chat.does("", &write("A fox at night.")).await;
+        assert!(did[1].failed && did[1].output.contains("Call it again with that in it"), "{}", did[1].output);
+        assert!(chat.judge.heard.lock().unwrap().last().unwrap().to_string().contains("It takes out what they typed there themselves"));
+        assert_eq!(chat.field("shot_2", "prompt"), "A dark fox. Bells ring.");
+        *chat.judge.says.lock().unwrap() = None;
+        let did = chat.does("", &write("A fox at night, and bells that ring.")).await;
+        assert_eq!((&*did[1].said, chat.field("shot_2", "prompt")), ("Changed shot_2: prompt", json!("A fox at night, and bells that ring.")));
+
+        // They ask for it to go.
+        chat.edits("shot_2", json!({"fields": {"prompt": "A fox at night, and bells that ring. Snow falls."}})).await;
+        chat.does("No snow after all", &write("A fox at night, and bells that ring.")).await;
+        let did = chat.does("", &write("A fox at night, and bells that ring.")).await;
+        assert_eq!((&*did[1].said, chat.field("shot_2", "prompt")), ("Changed shot_2: prompt", json!("A fox at night, and bells that ring.")));
+        chat.edits("shot_2", json!({"fields": {"prompt": "A fox at night, and bells that ring. Snow falls."}})).await;
+        assert!(chat.does("Write it all anew: just an empty wood", &write("An empty wood.")).await[1].failed);
+        // In other words it's the same call.
+        let did = chat.does("", &write("A wood, empty.")).await;
+        assert_eq!((&*did[1].said, chat.field("shot_2", "prompt")), ("Changed shot_2: prompt", json!("A wood, empty.")));
+
+        // What they typed can speak of the very thing they ask about: it stays all the same. Only what they want otherwise goes, on a second call.
+        for (typed, asks, first, then) in [
+            ("The fox wears a small silver bell.", "Make the fox run", "A fox runs through a wood.", "A fox runs through a wood. The fox wears a small silver bell."),
+            ("The fox is red.", "Make the fox green", "A green fox in a wood.", "A green fox in a wood."),
+        ] {
+            chat.does("A fox in a wood", &write("A fox in a wood.")).await;
+            chat.does("", &write("A fox in a wood.")).await;
+            chat.edits("shot_2", json!({"fields": {"prompt": format!("A fox in a wood. {typed}")}})).await;
+            let did = chat.does(asks, &write(first)).await;
+            assert!(did[1].failed && did[1].output.contains(typed), "{asks}: {}", did[1].output);
+            let did = chat.does("", &write(then)).await;
+            assert_eq!((&*did[1].said, chat.field("shot_2", "prompt")), ("Changed shot_2: prompt", json!(then)), "{asks}");
+        }
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// An answer that says something was done that wasn't gets a line of Cozy's below it.
+#[test]
+fn what_an_answer_says_wrongly_is_put_right() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let words = |chat: &Chat, answer: &str| {
+            let lock = chat.project.folder.lock().unwrap();
+            let sha256 = &lock.asset("chat").unwrap().by_id(answer).unwrap().files["text"];
+            super::folder::words(&chat.project.folder.dir, &lock.files[sha256]).unwrap()
+        };
+        chat.does("A jetty", &[("write_box", json!({"name": "jetty", "tool": IMAGE, "fields": {"prompt": "A jetty."}}))]).await;
+        let answer = chat.says_words("Made <jetty>. It rendered in a warm light.");
+        assert_eq!(words(&chat, &answer), "Made <jetty>. It rendered in a warm light.\n\n(Cozy: nothing was rendered for this message.)");
+        chat.does("Delete it", &[("read_box", json!({"name": "jetty"})), ("delete_box", json!({"name": "jetty"}))]).await;
+        let answer = chat.says_words("Deleted <jetty>. Undo brings it back.");
+        assert_eq!(words(&chat, &answer), "Deleted <jetty>. Undo brings it back.");
         chat.api.down().await.unwrap();
     });
 }
@@ -711,7 +793,7 @@ fn undo_after_any_short_sequence_loses_no_words_of_a_person() {
         let mut messages: Vec<Vec<(bool, String)>> = vec![vec![]];
         let mut calls = 0;
         for case in all {
-            let more = 2 * case.1.chars().filter(|does| does.is_lowercase()).count();
+            let more = 2 * case.1.chars().filter(|does| does.is_lowercase()).count() + case.1.matches('A').count();
             if calls + more > 48 {
                 messages.push(vec![]);
                 calls = 0;
@@ -769,7 +851,14 @@ async fn one_message(cases: Vec<(bool, String)>, wrong: &mut Vec<String>) {
         if !calls.is_empty() {
             let did = chat.does(if question.is_none() { "All of these" } else { "" }, &calls).await;
             question.get_or_insert(chat.n);
-            assert!(did.iter().all(|did| !did.failed), "{did:?}");
+            // What would lose words that the person added is told so first, and done when it's called once more.
+            let told: Vec<_> = calls.iter().zip(&did).filter(|(_, did)| did.failed).collect();
+            assert!(told.iter().all(|(_, did)| did.output.contains("The person has typed")), "{did:?}");
+            if !told.is_empty() {
+                let again: Vec<_> = told.into_iter().map(|(call, _)| call.clone()).collect();
+                let did = chat.does("", &again).await;
+                assert!(did.iter().all(|did| !did.failed), "{did:?}");
+            }
         }
         for case in &mut cases {
             let Some(does) = case.does.chars().nth(step).filter(|does| does.is_uppercase()) else { continue };

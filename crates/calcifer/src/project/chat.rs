@@ -119,6 +119,9 @@ pub(crate) struct Did {
     /// The boxes its person is asked to choose from, as what they wrote fits each of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<String>,
+    /// The characters its person named that what it wrote doesn't mention, so that they aren't seen in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<String>,
     /// The boxes it made, changed or rendered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub made: Vec<Made>,

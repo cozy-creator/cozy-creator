@@ -66,7 +66,7 @@ fn turn() -> chat::Turn {
     let did = chat::Did {
         output: "Read it.".into(), said: "Read pier".into(), failed: true, file: Some(chat::Looked { name: "pier".into(), kind: "image".into(), sha256: sha('2') }),
         saw: Some(chat::Saw { name: "pier".into(), id: "box-2".into(), etag: "\"e\"".into(), rev: Some("4".into()), only: Some("text".into()), left: vec!["prompt".into()] }),
-        again: true, refused: vec!["pier".into()], asks: vec!["quay".into()], made: vec![Made { box_id: "box-2".into(), name: "pier".into(), takes: vec!["take-1".into()] }],
+        again: true, refused: vec!["pier".into()], asks: vec!["quay".into()], without: vec!["Mara".into()], made: vec![Made { box_id: "box-2".into(), name: "pier".into(), takes: vec!["take-1".into()] }],
     };
     chat::Turn {
         after: Some("take-0".into()), prompt: json!({"text": "A lamp in the fog", "references": [{"key": "pier", "file": sha('2')}]}), field: "words".into(), pasted: vec![(0, 2)],

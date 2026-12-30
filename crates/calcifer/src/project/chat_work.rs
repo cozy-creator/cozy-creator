@@ -330,11 +330,23 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         })?;
         return Ok(true);
     }
-    if let Some(what) = functions::takes(project, name, &edit_of(project, name, answer)?, &call.name, &arguments)? {
-        // Which one of theirs to delete or to change is never guessed. Once they were asked, their model says whether they answered it.
-        if what.open() {
-            return keep(project, answer, &call.id, did(Asked::No.not_done(&what, &[]))).map(|_| true);
+    let edit = edit_of(project, name, answer)?;
+    let takes = functions::takes(project, name, &edit, &call.name, &arguments)?;
+    // Which one of theirs to delete or to change is never guessed. Once they were asked, their model says whether they answered it.
+    if let Some(what) = takes.as_ref().filter(|what| what.open()) {
+        return keep(project, answer, &call.id, did(Asked::No.not_done(what, &[]))).map(|_| true);
+    }
+    let mut without = vec![];
+    // Said once: called so again after its model has read it, it's done.
+    if let Some(first) = functions::told_first(project, name, edit.trim_start_matches("chat:"), &call.name, &arguments)? {
+        // Its first line says of which box and what, whatever words the call gives.
+        let same = |output: &str| output.lines().next() == first.output.lines().next();
+        if now.turn.did.values().any(|did| same(&did.output)) || !now.done.iter().any(|(.., output)| same(output)) {
+            return keep(project, answer, &call.id, did(first)).map(|_| true);
         }
+        without = first.without;
+    }
+    if let Some(what) = takes {
         match now.work.asked.get(&call.id) {
             Some(Asked::Yes) => {}
             Some(asked) => {
@@ -346,6 +358,14 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
             None => return judged(api, project, answer, now).await,
         }
     }
+    let did = |did_it: Did| {
+        let mut done = did(did_it);
+        if !without.is_empty() && !done.failed {
+            done.output += &format!("\nIt doesn't show {}, whom the person named, as nothing in it mentions them. Say that in your answer.", history::listing(&without.iter().map(String::as_str).collect::<Vec<_>>()));
+            done.without.clone_from(&without);
+        }
+        done
+    };
     match done(api, project, name, answer, call, doing, None, &did).await {
         Err(error) if error.code == GONE => {}
         Err(error) if passes(&error) => return Err(error),

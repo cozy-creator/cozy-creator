@@ -20,6 +20,7 @@ pub(crate) use check_files::put_right;
 mod chat_line;
 mod meant;
 mod chat_work;
+mod claims;
 pub(crate) mod code;
 mod db;
 mod deleted;
@@ -10774,6 +10775,10 @@ impl Walk {
         }
         // A box of words keeps what its tool answered as its version's file, as a picture is kept (xs-204).
         let words = pending.words.as_deref().zip(run.result.as_ref()).and_then(|(field, result)| api::calcifer::tool::text_in(result, field));
+        let words = match &version.turn {
+            Some(turn) if !calls && !stopped && !turn.functions.is_empty() => words.map(|words| folder.reading_lock(|lock| claims::right(lock, &name, turn, words))).transpose()?,
+            _ => words,
+        };
         // An answer that only calls functions says nothing, and is one all the same.
         if let Some(words) = words.or_else(|| calls.then(String::new)) {
             saved.insert(format::TEXT.to_owned(), folder.keep_words(&words)?);

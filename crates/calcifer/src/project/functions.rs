@@ -442,6 +442,8 @@ pub(super) struct Takes {
     pub by: Vec<String>,
     /// What else tells that it's this one.
     pub tells: Tells,
+    /// What the person typed there since a chat last wrote it, and this leaves out.
+    pub drops: Vec<String>,
 }
 
 impl Takes {
@@ -499,6 +501,7 @@ pub(super) fn takes(project: &Project, chat: &str, edit: &str, name: &str, argum
     let (folder, read) = (&project.folder, project.folder.node_snapshot()?);
     let Some(held) = args.named("name").and_then(|named| read.written.get(named)) else { return Ok(None) };
     let its = |field| history::is_chats(folder, edit, held, field);
+    let mut drops = vec![];
     let does = match name {
         "delete_box" if !its(None) || read.lock.asset(&held.name).is_some_and(|made| !made.versions.is_empty()) => "delete".to_owned(),
         "write_box" => {
@@ -514,12 +517,62 @@ pub(super) fn takes(project: &Project, chat: &str, edit: &str, name: &str, argum
             if over.is_empty() {
                 return Ok(None);
             }
+            drops.extend(over.iter().filter_map(|field| Some(dropped(folder, held, field, args.given.get("fields")?.get(*field)?.as_str()?))).flatten());
             format!("write over the {} of", history::listing(&over))
         }
         _ => return Ok(None),
     };
     let meant::Rivals { like, by, tells } = meant::rivals(&read, chat, edit.trim_start_matches("chat:"), held);
-    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string(), like, by, tells }))
+    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string(), like, by, tells, drops }))
+}
+
+/// What the person of chat `chat` wrote in message `question`.
+fn own_words(read: &NodeSnapshot, chat: &str, question: &str) -> String {
+    read.lock.asset(chat).and_then(|held| super::chat::own_words(held.by_id(question)?)).unwrap_or_default()
+}
+
+/// The sentences the person typed in `field` of `held` since a chat last wrote it that `new` leaves out.
+fn dropped(folder: &folder::Folder, held: &Boxed, field: &str, new: &str) -> Vec<String> {
+    let (left, now) = (history::left_by_chats(folder, held, field), held.get(field).and_then(Value::as_str));
+    left.as_ref().and_then(Value::as_str).zip(now).map(|(left, now)| meant::dropped(left, now, new)).unwrap_or_default()
+}
+
+/// What a chat's model is told in place of a call of `name`, which is done if it's called so once more: the person's own words it would lose, or a
+/// character they named that it doesn't mention. `question`: their message, in the chat's box `chat`.
+pub(super) fn told_first(project: &Project, chat: &str, question: &str, name: &str, arguments: &Value) -> Result<Option<Did>, Error> {
+    let Ok(args) = function(name).and_then(|function| Args::of(function, arguments)) else { return Ok(None) };
+    let (folder, read) = (&project.folder, project.folder.node_snapshot()?);
+    let own = own_words(&read, chat, question);
+    if name != "write_box" {
+        return Ok(None);
+    }
+    let held = args.named("name").and_then(|named| read.written.get(named));
+    let tool = args.named("tool").map(Value::from).or_else(|| held?.get("tool").cloned());
+    let prose = folder.prose(tool.as_ref());
+    let fields = args.given.get("fields").and_then(Value::as_object).into_iter().flatten().filter(|(field, _)| prose.has(field));
+    let words: Vec<(&str, &str)> = fields.filter_map(|(field, words)| Some((field.as_str(), words.as_str()?))).collect();
+    let kind = held.map(|held| nodes::view(held, &read.lock, folder).kind.to_string()).or_else(|| args.named("kind").map(str::to_owned));
+    Ok(told_of(folder, &words.iter().filter_map(|(field, words)| Some((held?, *field, *words))).collect::<Vec<_>>())
+        .or_else(|| if matches!(kind.as_deref(), Some("text" | "audio")) { None } else { told_who(&read, &own, &words.iter().map(|(_, words)| *words).collect::<Vec<_>>(), args.named("name").as_slice()) }))
+}
+
+/// `writes`: boxes, each with a field and its new words.
+fn told_of(folder: &folder::Folder, writes: &[(&Boxed, &str, &str)]) -> Option<Did> {
+    writes.iter().find_map(|(held, field, new)| {
+        let gone = dropped(folder, held, field, new);
+        let quoted = gone.iter().map(|sentence| format!("\"{sentence}\"")).collect::<Vec<_>>().join(" and ");
+        let output = format!("Not done: this call changed nothing. The person has typed {quoted} in {field} of {} since you last wrote it, and what you gave leaves that out. If what they ask for changes that, or they want all of it written anew, call it again just as it is. Else it stays, and {field} is:\n{} {}", held.name, new.trim_end(), gone.join(" "));
+        (!gone.is_empty()).then(|| Did::failed(output, format!("Didn't change {}: it would have lost what you typed there", held.name)))
+    })
+}
+
+/// `words`: all prompts a call gives, for the boxes `written`.
+fn told_who(read: &NodeSnapshot, own: &str, words: &[&str], written: &[&str]) -> Option<Did> {
+    let left_out = if words.is_empty() { vec![] } else { meant::left_out(read, own, words, written) };
+    let each = left_out.iter().map(|name| format!("<{name}>")).collect::<Vec<_>>().join(" and ");
+    let names = history::listing(&left_out.iter().map(String::as_str).collect::<Vec<_>>());
+    let output = format!("Not done: this call changed nothing. The person names {names}, and nothing you gave mentions {each}: described in words, somebody else comes out. Write {each} where they're to be seen, and leave out what they look like. If they aren't to be seen at all, call it again just as it is.");
+    (!left_out.is_empty()).then(|| Did { without: left_out.clone(), ..Did::failed(output, format!("First it has to mention {names}")) })
 }
 
 /// What a call of `edit_video_timeline` on `box_name` would take from a person: deleting existing
@@ -1611,6 +1664,9 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     }
     if let Some((name, take)) = repeats {
         notes += &format!("\n{}", meant::repeated(&name, take));
+    }
+    if made && with.is_some() && at.chat().is_some() {
+        notes += "\nIt isn't rendered yet.";
     }
     // Words a model copies can be cut short on the way here: it's told how far they came.
     for about in ABOUT {
