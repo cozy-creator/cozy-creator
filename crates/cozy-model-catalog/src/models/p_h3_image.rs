@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/p-h3-image`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptForm, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptForm, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, WorkflowSpec, entrypoint_spec};
 
 use crate::shared::{
     EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON,
@@ -100,6 +100,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_step_yieldable(true)
         .with_tool("Upscale", "image")
+        .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Upscale", "image", &["image"], "Makes this picture larger and sharper") }])
         .with_role(ToolRole::Upscale)
         .with_result_json(IMAGE_RESULT_JSON),
 ];

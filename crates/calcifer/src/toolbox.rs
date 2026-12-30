@@ -267,7 +267,8 @@ pub(crate) fn build_tool_catalog(
     let filtered_tools: Vec<&Tool> = tools
         .iter()
         .filter(|tool| {
-            !tool::is_auto(&tool.id)
+            // Auto routes to one function of a model.
+            !tool::is_auto(&tool.id) && !tool.function.is_empty()
                 && kind.is_none_or(|wanted| {
                     api::calcifer::node::kind_of(&tool.makes, Some(&tool.id))
                         .eq_ignore_ascii_case(wanted)
@@ -552,6 +553,7 @@ pub(crate) async fn install(api: &Arc<Api>, asked: InstallPackageRequest) -> Res
         .await
         .map_err(|e| Error::internal("package_install_task", e.to_string()))??;
     installed.note = note;
+    crate::project::package_came(api);
     Ok(installed)
 }
 
@@ -990,27 +992,8 @@ pub(crate) async fn tool_of(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<To
             format!("{tool}: {why}"),
         )
     })?;
-    let Some(function) = found
-        .function
-        .as_deref()
-        .or(target::only_function(&interface))
-        .map(str::to_owned)
-    else {
-        let functions = interface
-            .public()
-            .iter()
-            .map(|name| format!("{}/{name}", shown(&found.package)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(Error::new(
-            Kind::Usage,
-            "tool_names_no_function",
-            format!("{tool} is a package, not a tool. Pick one of its functions: {functions}."),
-        ));
-    };
-    tool::tools_of(&found.package, &found.release, &interface, &found.summary)
-        .into_iter()
-        .find(|held| held.function == function)
+    let tools = tool::tools_of(&found.package, &found.release, &interface, &found.summary);
+    tool::named_in(tools, found.function.as_deref())
         .ok_or_else(|| {
             Error::new(
                 Kind::Usage,
@@ -1054,32 +1037,36 @@ pub(crate) async fn validate_models(
     let Some((interface, function)) = resolved else {
         return Ok(());
     };
-    let Some(function) = function.as_deref().or(target::only_function(&interface)) else {
-        return Ok(());
-    };
-    let Some(callable) = interface.callables.iter().find(|c| c.name == function) else {
-        return Ok(());
-    };
-    let mut document: Map<String, Value> = ["models", "lora"]
-        .into_iter()
-        .filter_map(|field| {
-            fields
-                .get(field)
-                .filter(|value| !value.is_null())
-                .map(|value| (field.to_owned(), value.clone()))
-        })
-        .collect();
-    let mut choices = Choices::new(target, function, &callable.models, interface.call_slots(callable));
-    choices.take(&mut document)?;
-    let choices = choices.into_choices();
-    choices::wire(&choices)?;
-    crate::hub::checkpoints::check_choices(
-        api,
-        &hub,
-        &crate::hub::checkpoints::slots_of(&interface, callable),
-        &choices,
-    )
-    .await
+    // A model's choices are for whichever of its functions a box's words lead to: each takes its own.
+    let flows = ::api::workflow::Workflows::of(&interface);
+    let named = function.as_deref().or(target::only_function(&interface));
+    let callables = interface.callables.iter().filter(|callable| named.map_or_else(|| flows.leads(&callable.name), |named| callable.name == named));
+    for callable in callables {
+        let mut document: Map<String, Value> = ["models", "lora"]
+            .into_iter()
+            .filter_map(|field| {
+                fields
+                    .get(field)
+                    .filter(|value| !value.is_null())
+                    .map(|value| (field.to_owned(), value.clone()))
+            })
+            .collect();
+        if named.is_none() && let Some(models) = document.get_mut("models").and_then(Value::as_object_mut) {
+            models.retain(|slot, _| !flows.waits(&callable.name, slot));
+        }
+        let mut choices = Choices::new(target, &callable.name, &callable.models, interface.call_slots(callable));
+        choices.take(&mut document)?;
+        let choices = choices.into_choices();
+        choices::wire(&choices)?;
+        crate::hub::checkpoints::check_choices(
+            api,
+            &hub,
+            &crate::hub::checkpoints::slots_of(&interface, callable),
+            &choices,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// What `tool` makes (`image`, `video`, `audio` or `text`) and what a new box of it is called.
@@ -1103,6 +1090,11 @@ pub(crate) async fn read(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<(Stri
         )
     })?;
     let package = shown(&found.package);
+    if found.function.is_none()
+        && let Some(model) = tool::named_in(tool::tools_of(&found.package, &found.release, &interface, &found.summary), None)
+    {
+        return Ok((model.makes, model.name));
+    }
     let name = found
         .function
         .as_deref()
@@ -1248,7 +1240,7 @@ pub(crate) mod tests {
         };
         assert_eq!(installed.package, "acme/filter");
         assert_eq!(installed.source, tool::PackageSource::Wasm);
-        assert_eq!(installed.tools, vec!["acme/filter/apply"]);
+        assert_eq!(installed.tools, vec!["acme/filter/apply", "acme/filter"]);
         let sha = installed.sha256.clone().expect("wasm sha256");
 
         // Appears in GET /v1/packages/installed and GET /v1/tools.

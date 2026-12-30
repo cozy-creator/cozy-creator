@@ -62,7 +62,7 @@ pub(crate) const MODELS: &str = "/v1/projects/{id}/openai/models";
 pub(crate) async fn models(State(api): State<Arc<Api>>, Path(project): Path<String>) -> Result<Response, Refusal> {
     crate::project::named(&api, &project).map_err(Refusal)?;
     let tools = crate::toolbox::listed(&api).await?;
-    let data: Vec<Value> = (tools.iter().filter(|tool| tool.makes == "text"))
+    let data: Vec<Value> = (tools.iter().filter(|tool| tool.makes == "text" && !tool.function.is_empty()))
         .map(|tool| {
             let owner = tool.package.split_once('/').map_or("cozy", |(org, _)| org);
             json!({"id": tool.id, "object": "model", "created": 0, "owned_by": owner})

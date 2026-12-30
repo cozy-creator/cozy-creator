@@ -146,7 +146,7 @@ pub(super) async fn of(api: &Arc<Api>, project: &Arc<Project>) -> Result<Arc<Mod
         // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
         let _here = _reading.share();
         read.require_view()?;
-        read_model(&reading_api, &read, rev, heard, prev.as_deref())
+        read_model(&reading_api, &read, rev, heard, prev.as_deref(), true)
     }).await;
     let model = Arc::new(answer.map_err(|why| Error::new(Kind::Internal, "project_read", why.to_string()))??);
     let read_ms = began.elapsed().as_secs_f64() * 1000.0;
@@ -167,7 +167,8 @@ pub(super) async fn of(api: &Arc<Api>, project: &Arc<Project>) -> Result<Arc<Mod
     Ok(model)
 }
 
-fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: Option<&Model>) -> Result<Model, Error> {
+/// `learns`: whether what its installed packages declare is looked up first, and the project read once more if there's anything new.
+fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: Option<&Model>, learns: bool) -> Result<Model, Error> {
     let folder = &project.folder;
     // All of one revision: a take that lands meanwhile is in none of it.
     let super::folder::NodeSnapshot { written, heads, seq, lock, walk, .. } = folder.node_snapshot()?;
@@ -176,6 +177,9 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let box_ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.id.clone())).collect();
     let ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), unseen::id_of(held))).collect();
     let doc = Doc::of(folder, &written, &lock)?;
+    if learns && super::workflows::learns(api, folder, &doc) {
+        return read_model(api, project, rev, heard, prev, false);
+    }
     let heads = (*heads).clone();
     let stand = doc.stand(&lock);
     let mut warnings = Vec::from_iter(folder.unread_said(&lock)?);
@@ -199,6 +203,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
             && prev.doc.assets.len() == doc.assets.len()
             && prev.lock.reserved == lock.reserved
             && prev.lock.makes == lock.makes
+            && prev.lock.workflows == lock.workflows
             && prev.doc.assets.iter().zip(doc.assets.iter()).all(|(a, b)| a.name == b.name)
     });
     let changed_assets: Vec<bool> = match reuse {
@@ -234,8 +239,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
                             .iter()
                             .any(|read| read.files.values().any(|sha| changed_files.contains(sha.as_str())));
                     let versions_hit = lock.asset(&doc.assets[i].name).is_some_and(|held| {
-                        held.versions
-                            .iter()
+                        held.on_record()
                             .any(|v| v.files.values().any(|sha| changed_files.contains(sha.as_str())))
                     });
                     stand_hit || versions_hit
@@ -304,7 +308,11 @@ fn overlaid(row: &mut Row, key: &str, going: &Going, ids: &HashMap<String, Strin
     }
     // Sent and its run not numbered yet, as while it binds, installs or fetches weights, it's being made all the same (cl-945).
     if let Some(takes) = going.takes.get(&name_key(&row.name)) {
-        row.takes.clone_from(takes);
+        let (upscales, takes): (Vec<TakeNow>, Vec<TakeNow>) = takes.iter().cloned().partition(|take| take.upscale_of.is_some());
+        for take in &mut row.prefixes {
+            take.upscaling = upscales.iter().filter(|upscale| upscale.upscale_of.as_ref() == Some(&take.id)).cloned().collect();
+        }
+        row.takes.clone_from(&takes);
         if takes.iter().any(|take| !take.queued) {
             row.standing = RowStanding::Making;
         }

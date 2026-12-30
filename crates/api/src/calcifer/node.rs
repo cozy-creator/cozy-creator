@@ -21,9 +21,9 @@ pub const LORAS: &str = "loras";
 /// What a take can be.
 pub const STATES: [&str; 3] = ["done", "queued", "running"];
 
-/// A node key that names a tool: `pkg/fn`, `org/pkg/fn@release`, or local code's `./dir/fn`.
+/// A node key that names what makes it: a model, `minimax-h3`, or `pkg/fn`, `org/pkg/fn@release`, or local code's `./dir/fn`.
 pub fn is_tool(key: &str) -> bool {
-    key.contains('/')
+    key.contains('/') || crate::builtins::find(plain(key)).is_some()
 }
 
 /// A tool id without its `@release`.

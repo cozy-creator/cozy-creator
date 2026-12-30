@@ -1002,6 +1002,11 @@ impl PackageManifest {
             }
             Err(e) => errors.push(e),
         }
+        if let Ok(interface) = crate::interface::Interface::parse(doc)
+            && let Some(fault) = crate::workflow::fault(&interface)
+        {
+            errors.push(format!("workflows: {fault}"));
+        }
         if errors.is_empty() {
             Ok(())
         } else {
