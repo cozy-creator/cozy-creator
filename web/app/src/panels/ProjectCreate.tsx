@@ -7,7 +7,7 @@ import { useConnection } from "../app/Connection"
 import { type Come, newFolder } from "../app/making"
 import { useReloadHold } from "../app/reload"
 import { Failure } from "./common"
-import { NewPassphrase, Recovery, vaultKey } from "./ProjectVault"
+import { NewPassphrase, PrivateWindow, Recovery, vaultKey } from "./ProjectVault"
 
 /** There's a project in the folder already. */
 const A_PROJECT = new Set(["project_exists", "project_locked"])
@@ -141,6 +141,7 @@ export function ProjectCreate({ onCreated, onCancel, onHolding, autoFocus = fals
       </label>
       <label><input type="checkbox" checked={!unencrypted} disabled={busy} onChange={(event) => { setUnencrypted(!event.target.checked); setPassphrase(""); setConfirmation("") }} /> Encrypt this project</label>
       {!unencrypted && <NewPassphrase passphrase={passphrase} confirmation={confirmation} onPassphrase={setPassphrase} onConfirmation={setConfirmation} disabled={busy} />}
+      {!unencrypted && <PrivateWindow />}
       {!ofFolder && <Failure error={error} plain />}
       <div className="row">
         <button type="submit" className="tb primary" disabled={busy || !folder.trim() || !name.trim() || invalidName || (!unencrypted && (!passphrase || passphrase !== confirmation))}>{busy ? "Creating…" : "Create project"}</button>
