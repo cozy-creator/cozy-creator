@@ -124,14 +124,17 @@ impl Going {
 
 /// Each asset of which something is asked or made now, by name key.
 pub(super) fn making(project: &Project, walk: &WalkFile) -> std::collections::BTreeSet<String> {
-    making_now(walk).into_keys().chain(takes_now(project, walk).into_keys()).collect()
+    making_now(walk).into_keys().chain(takes_now(project, walk).into_iter().filter(|(_, takes)| any_take(takes)).map(|(name, _)| name)).collect()
 }
+
+/// Whether one of `takes` gives its asset a take. An upscale belongs to a take that's there, and gives nobody one to wait for.
+fn any_take(takes: &[TakeNow]) -> bool { takes.iter().any(|take| take.upscale_of.is_none()) }
 
 /// What `broken` a render of its box would be refused for this moment.
 fn refused_now(broken: &[Broken], going: &Going) -> Option<String> {
     let made = |of: &String| {
         let key = name_key(of);
-        going.making.contains_key(&key) || going.takes.contains_key(&key)
+        going.making.contains_key(&key) || going.takes.get(&key).is_some_and(|takes| any_take(takes))
     };
     let now: Vec<Broken> = broken.iter().filter(|one| !one.empty.as_ref().is_some_and(made)).cloned().collect();
     (!now.is_empty()).then(|| Broken::said(&now))
