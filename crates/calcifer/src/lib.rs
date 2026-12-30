@@ -2577,11 +2577,12 @@ impl Calcifer {
         }
     }
 
-    /// Whether unsent `run` stays with its machine, which can't be reached (`error`, `Machines::reach`'s): it was asked on that rental (`--on`),
-    /// and the Hub doesn't say that it ended.
+    /// Whether unsent `run` stays with its machine, which can't be reached (`error`, `Machines::reach`'s): it's a call asked on that rental
+    /// (`--on`), and the Hub doesn't say that it ended. Not one that Cozy asked for itself and waits for (`awaited`): that goes on without it.
     fn stays_there(&self, run: &RunRow, error: &::api::error::Error) -> bool {
         let rental = |name: &str| self.store.machine(name).ok().flatten().is_some_and(|row| row.kind == ::api::calcifer::MachineKind::Rental);
-        run.pinned && error.code == machines::UNREACHABLE && run.machine.as_deref().is_some_and(rental)
+        let asked = run.pinned && run.kind == ::api::calcifer::Kind::Call && !lock(&self.awaited).contains_key(&run.id);
+        asked && error.code == machines::UNREACHABLE && run.machine.as_deref().is_some_and(rental)
     }
 
     /// An unsent run whose machine can't take it now (`why`): a call returns to Calcifer's queue (cl-1132); a machine's own job fails
@@ -3551,6 +3552,8 @@ impl Calcifer {
     }
 
     async fn follow_to_end(self: &Arc<Self>, id: &RunId, wake: &Notify) {
+        // Whether the Hub was asked about its rental since that stopped answering.
+        let mut looked = false;
         let mut pause = Pause::default();
         // When its machine began failing it, and how often it has been asked since; an attach that answers doesn't reset it.
         let mut broken: Option<(Instant, u32)> = None;
@@ -3775,15 +3778,20 @@ impl Calcifer {
                 self.left_unsent(&run, &format!("{name} isn't working ({})", broken.message), "machine_broken");
                 continue;
             }
-            // Asked on a rental that doesn't answer, it waits: that may be starting again (cl-1921).
-            if run.state == State::Queued
-                && let Some(machines) = self.machines().filter(|machines| run.pinned && machines.no_answer(&name))
-                && let Err(e) = Box::pin(machines.reach(&name)).await
-                && self.stays_there(&run, &e)
-            {
-                self.waiting(id, format!("waiting for {name}, which doesn't answer. It may be starting again"));
-                pause.wait(wake, Some(&mut changed)).await;
-                continue;
+            // Asked on a rental that doesn't answer, it waits: that may be starting again (cl-1921). The Hub is asked once here; the rental's
+            // own follower goes on asking, and says when it answers or has ended.
+            let silent = self.machines().filter(|machines| run.state == State::Queued && run.pinned && machines.no_answer(&name));
+            looked &= silent.is_some();
+            if let Some(machines) = silent {
+                looked = looked || Box::pin(machines.reach(&name)).await.is_err_and(|e| self.stays_there(&run, &e));
+                if looked {
+                    self.waiting(id, format!("waiting for {name}, which doesn't answer. It may be starting again"));
+                    tokio::select! {
+                        _ = changed.changed() => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
             }
             let Some(link) = link else {
                 self.waiting(id, format!("waiting for {name} to start up"));
