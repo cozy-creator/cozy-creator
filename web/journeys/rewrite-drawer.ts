@@ -371,7 +371,7 @@ test("a new H3 box opens on its words, and on a timeline only if somebody asks f
     await film.locator(".director-composer [contenteditable]").click()
     await page.keyboard.type(plan)
     // No Qwen4 here to answer it, which is said before the page is opened anew, or after, or to nobody.
-    health.expectOnce("POST", /^\/v1\/projects\/[^/]+\/assets\/film\/director$/, 503)
+    health.expectAnswer("POST", /^\/v1\/projects\/[^/]+\/assets\/film\/director$/, 503)
     await page.keyboard.press("Enter")
     const log = film.getByRole("log", { name: "Director conversation" })
     await expect(log).toContainText(plan)
