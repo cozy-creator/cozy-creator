@@ -750,3 +750,24 @@ fn a_large_box_is_sorted_in_memory() {
     std::fs::write(dir.join("temporary").join("seen"), "").unwrap();
     assert!(written());
 }
+
+#[test]
+fn of_two_that_make_a_projects_secret_at_once_one_does() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(DB);
+    drop(current(&path));
+    let (path, start) = (&path, &std::sync::Barrier::new(8));
+    let made: std::collections::BTreeSet<[u8; 32]> = std::thread::scope(|scope| {
+        let each: Vec<_> = (0..8).map(|_| scope.spawn(move || {
+            let mut conn = open(path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+            start.wait();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            let secret = make_store_secret(&tx, "project-current").unwrap();
+            tx.commit().unwrap();
+            *secret
+        })).collect();
+        each.into_iter().map(|one| one.join().unwrap()).collect()
+    });
+    assert_eq!(made.len(), 1);
+}

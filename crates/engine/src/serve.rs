@@ -83,6 +83,7 @@ fn run(flags: &Flags) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "--fixed-build takes no unpinned kernels"));
     }
     config.fixed_build = flags.fixed_build;
+    config.identity = flags.identity.clone();
     config.allow_unpinned_kernels = allow_unpinned_kernels;
     config.gpu_arbiter_socket = gpu_arbiter_socket;
     config.idle_vram_release_secs = idle_vram_release_secs;
@@ -229,6 +230,7 @@ fn run_machine(
         idle_vram_release_secs,
         idle_exit_secs,
         fixed_build,
+        identity: told,
         ..
     } = config;
     if allow_unpinned_kernels {
@@ -245,7 +247,9 @@ fn run_machine(
     let runtime = machine_runtime()?;
     use crate::machine::{identity, receipt};
     let layout = grant.layout.clone();
-    let lifetime = identity::open(&layout)?;
+    let told = told.map(|file| crate::machine::own::Own::read(&file)).transpose()?;
+    let lifetime = identity::open_as(&layout, told.as_ref())?;
+    let hosted = told.is_some();
     let rental = grant.lifetime == Lifetime::Rental;
     let readiness = receipt::Readiness::open(Some(layout.bootstrap.join("readiness.json")), rental)?;
     if let Some(facts) = readiness.facts() {
@@ -275,7 +279,7 @@ fn run_machine(
     };
     let boot = crate::api::Boot::new();
     api.set_nonblocking(true)?;
-    let booting = runtime.spawn(crate::api::booting(api.try_clone()?, &identity, boot.clone())?);
+    let booting = runtime.spawn(crate::api::booting(api.try_clone()?, &identity, boot.clone(), hosted)?);
     boot.at("store");
     let lifecycle = crate::machine::lifecycle::Lifecycle::open(
         layout.state.join("idle.json"),
@@ -320,6 +324,10 @@ fn run_machine(
         crate::sealed_vault::swap,
     )?;
     service.configure_store_writer(store_writer.clone());
+    if hosted {
+        let needs = || io::Error::new(io::ErrorKind::InvalidInput, "--identity needs encrypted projects (machine.encrypt_objects)");
+        service.engine.sealed_vault().ok_or_else(needs)?.keep();
+    }
     let sealed_boot = service.engine.sealed_vault().is_some();
     if !sealed_boot {
         crate::objects::restore(&service.engine)?;
@@ -451,7 +459,9 @@ fn run_machine(
         };
         std::fs::create_dir_all(&home)?;
         crate::private_io::keep_births_in(engine.join("private-executors"))?;
-        let mut executor_env = crate::launch_identity::default_executor_environment(&home, &grant.home.tools());
+        // Of a machine that runs as it was started, an ffmpeg in the home isn't: it's the system's, or one that came with Cozy.
+        let tools = if fixed_build { "/usr/local/lib/cozy/tools".into() } else { grant.home.tools() };
+        let mut executor_env = crate::launch_identity::default_executor_environment(&home, &tools);
         if let Some(ref provisioned) = sidecar_env {
             crate::machine::local_sidecars::apply_executor_env(&mut executor_env, provisioned);
         }

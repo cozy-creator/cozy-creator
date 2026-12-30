@@ -328,6 +328,7 @@ pub(crate) fn booting(
     listener: std::net::TcpListener,
     identity: &Leaf,
     boot: Arc<Boot>,
+    keeps_projects: bool,
 ) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + Send + 'static> {
     use axum::{
         http::{header, HeaderMap, StatusCode},
@@ -345,6 +346,7 @@ pub(crate) fn booting(
             commit: api::commit().into(),
             phase: super::v1::NodePhase::Booting,
             capabilities: vec![super::v1::node_cap::FINGERPRINT_AUTH_V1.into()],
+            keeps_projects,
             ..Default::default()
         },
         boot_id: identity.authority.boot_id.clone(),

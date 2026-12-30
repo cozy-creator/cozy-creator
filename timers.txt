@@ -22,6 +22,7 @@ crates/calcifer/src/local.rs | Local::serving | tokio::timeout | SERVING_CHECK |
 crates/calcifer/src/local.rs | stuck_now | recv_timeout | LOOK | a | bounded filesystem probe to avoid blocking on hung mount
 crates/calcifer/src/machine_client.rs | builder | http2_keep_alive_timeout | dyn | c | HTTP/2 PING keepalive timeout (PROBE * PROBES)
 crates/calcifer/src/machine_client.rs | Machine::ensure_rental_audience | timeout | STATUS_WAIT | a | single-call machine status/audience HTTP bound
+crates/calcifer/src/machine_client.rs | Machine::is_hosted | timeout | STATUS_WAIT | a | single-call machine status bound before the first request to a rental
 crates/calcifer/src/machine_client.rs | Machine::pair_leave | timeout | 5s | e | best-effort unpair notification on leave
 crates/calcifer/src/machine_client.rs | probe_pinned_connect | tokio::timeout | timeout | a | single-call TCP/TLS connect probe bound
 crates/calcifer/src/machine_client.rs | Machine::status | timeout | STATUS_WAIT | a | single-call machine status probe bound

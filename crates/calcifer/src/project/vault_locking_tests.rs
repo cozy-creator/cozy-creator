@@ -2720,6 +2720,236 @@ impl Desk {
     }
 }
 
+/// A rental that stays the same machine is known from its first answer on. In its place another one gets nothing, whatever it says. One that
+/// doesn't stay the same is followed as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rental_that_is_another_machine_gets_nothing() {
+    use engine::in_process::SealedVaultWorkerServer as Server;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let mine = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5e; 32]).unwrap();
+    let key_path = temp.path().join("rented-key.pem");
+    crate::machines::write_key(&key_path, &mine).unwrap();
+    let folders: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let is_now = |name: &str, server: &Server| {
+        api.calcifer.store().put_machine(&rental(name, server.address(), server, key_path.clone())).unwrap();
+        api.calcifer.link(name).unwrap().unwrap()
+    };
+    let refused = |answer: Result<(), crate::link::LinkError>| matches!(answer, Err(crate::link::LinkError::Refused { code, .. }) if code == "another_machine");
+    let asks = async |link: crate::link::Link| link.status().await.map(drop);
+
+    let first = Server::start_hosted(folders[0].path(), [1; 32], vec![mine.verifying_key()]).await.unwrap();
+    asks(is_now("rented", &first)).await.unwrap();
+    // On another host, with another certificate of the same key.
+    let moved = Server::start_hosted(folders[1].path(), [1; 32], vec![mine.verifying_key()]).await.unwrap();
+    assert_ne!(moved.cert_pin(), first.cert_pin());
+    asks(is_now("rented", &moved)).await.unwrap();
+
+    // Another machine, one of our own kind and one that says nothing of itself.
+    let false_one = Server::start_hosted(folders[2].path(), [2; 32], vec![mine.verifying_key()]).await.unwrap();
+    assert!(refused(asks(is_now("rented", &false_one)).await));
+    let silent = Server::start(folders[3].path(), vec![mine.verifying_key()]).await.unwrap();
+    assert!(refused(asks(is_now("rented", &silent)).await));
+    asks(is_now("rented", &moved)).await.unwrap();
+
+    // A rental that never said that it stays the same, started anew.
+    asks(is_now("elsewhere", &silent)).await.unwrap();
+    let again = tempfile::tempdir().unwrap();
+    let again = Server::start(again.path(), vec![mine.verifying_key()]).await.unwrap();
+    asks(is_now("elsewhere", &again)).await.unwrap();
+
+    // One that is met while it starts is known all the same.
+    let starting = Server::start_hosted(folders[4].path(), [4; 32], vec![mine.verifying_key()]).await.unwrap();
+    let (address, booting) = Server::booting(folders[4].path(), [4; 32]).unwrap();
+    api.calcifer.store().put_machine(&rental("starting", &address, &starting, key_path.clone())).unwrap();
+    let link = api.calcifer.link("starting").unwrap().unwrap();
+    assert!(link.status().await.unwrap().booting.is_some());
+    let rented = crate::hosted::Rented { id: "r-starting".into(), home: api.machines.hubs.home().clone() };
+    assert_eq!(rented.known().unwrap(), Some(hex::encode(starting.spki_id())));
+    booting.abort();
+    api.machines.close();
+}
+
+/// What each project opens its files on rentals with. One from before gets its secret as it's opened, and keeps it. The same folder on another
+/// computer is the same project with the same secret; a copy beside it is another one, with its own. An encrypted project has none here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_has_one_secret_of_its_own() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let (id, root) = (project.id.clone(), project.root.clone());
+    let kept = |root: &FsPath, id: &str| db::store_secret(&db::connect(&root.join(db::DB), true).unwrap(), id).unwrap().map(|secret| hex::encode(*secret));
+    project.folder.journal_write(|tx| Ok(tx.execute("DELETE FROM meta WHERE key = 'store_secret'", [])?)).unwrap();
+    super::super::stop(&api, &project).unwrap();
+    drop(project);
+    assert_eq!(kept(&root, &id), None);
+
+    let opened = api.projects.open(&api, &root).unwrap();
+    let has = opened.located().store.unwrap().unwrap();
+    let given = kept(&root, &id);
+    assert!(given.is_some());
+    super::super::stop(&api, &opened).unwrap();
+    drop(opened);
+    let [elsewhere, beside] = ["elsewhere", "beside"].map(|name| temp.path().join(name).join("project"));
+    for copy in [&elsewhere, &beside] {
+        fs::create_dir_all(copy).unwrap();
+        db::connect(&root.join(db::DB), true).unwrap().execute("VACUUM INTO ?1", [copy.join(db::DB).to_str().unwrap()]).unwrap();
+    }
+    let again = api.projects.open(&api, &root).unwrap();
+    assert_eq!((kept(&root, &id), again.located().store.unwrap().unwrap()), (given.clone(), has.clone()));
+
+    let other = make_api(&temp.path().join("another-computer"));
+    let there = other.projects.open(&other, &elsewhere).unwrap();
+    assert_eq!((&there.id, there.located().store.unwrap().unwrap()), (&id, has.clone()));
+    let copied = api.projects.open(&api, &beside).unwrap();
+    assert_ne!(copied.id, id);
+    assert_ne!(copied.located().store.unwrap().unwrap(), has);
+    assert!(kept(&beside, &copied.id).is_some_and(|own| Some(own) != given));
+
+    let vault = open_test_vault(&api, temp.path(), "encrypted", "pass-of-its-own");
+    let encrypted = api.projects.open(&api, &vault.root).unwrap();
+    assert!(encrypted.located().store.is_none());
+    assert!(encrypted.folder.journal_read(|conn| db::store_secret(conn, &encrypted.id)).unwrap().is_none());
+}
+
+/// A secret that can't be read is never made anew. The project opens and works; to a machine that keeps projects nothing of it is sent, and it
+/// says why, until the secret can be read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_without_its_key_sends_nothing_to_a_machine_that_keeps_projects() {
+    use engine::in_process::SealedVaultWorkerServer as Server;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let (id, root) = (project.id.clone(), project.root.clone());
+    let spelled = || -> String { db::connect(&root.join(db::DB), true).unwrap().query_row("SELECT value FROM meta WHERE key = 'store_secret'", [], |row| row.get(0)).unwrap() };
+    let whole = spelled();
+    let becomes = |project: &super::super::Project, value: &str| project.folder.journal_write(|tx| Ok(tx.execute("UPDATE meta SET value = ?1 WHERE key = 'store_secret'", [value])?)).unwrap();
+    let damaged = format!("{id} not hex");
+    becomes(&project, &damaged);
+    super::super::stop(&api, &project).unwrap();
+    drop(project);
+
+    let project = api.projects.open(&api, &root).unwrap();
+    assert!(project.located().store.unwrap().unwrap_err().contains("secret"));
+    assert_eq!(spelled(), damaged, "it isn't made anew");
+
+    let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5e; 32]).unwrap();
+    let key_path = temp.path().join("rented-key.pem");
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let (keeps, ordinary) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let server = Server::start_hosted(keeps.path(), [1; 32], vec![key.verifying_key()]).await.unwrap();
+    let plain = Server::start(ordinary.path(), vec![key.verifying_key()]).await.unwrap();
+    for (name, server) in [("keeps", &server), ("plain", &plain)] {
+        api.calcifer.store().put_machine(&rental(name, server.address(), server, key_path.clone())).unwrap();
+        follow(&api, name).await;
+    }
+    let asks = async |name: &str| {
+        let link = api.calcifer.link(name).unwrap().unwrap();
+        let link = crate::private_io::existing_run_link(&project.located(), name, &link).await.unwrap();
+        link.cancel(&crate::store::Sent::for_test("a-run-it-never-had")).await.map(drop)
+    };
+    let refused = asks("keeps").await;
+    assert!(matches!(&refused, Err(crate::link::LinkError::Refused { code, message, .. }) if code == "project_key_missing" && message.contains("secret")), "{refused:?}");
+    assert_eq!(server.open_scopes(), Vec::<String>::new());
+    // One that keeps none is asked as ever.
+    let ordinary = asks("plain").await;
+    assert!(!matches!(&ordinary, Err(crate::link::LinkError::Refused { code, .. }) if code == "project_key_missing"), "{ordinary:?}");
+
+    becomes(&project, &whole);
+    let answered = asks("keeps").await;
+    assert!(!matches!(&answered, Err(crate::link::LinkError::Refused { code, .. }) if code == "project_key_missing"), "{answered:?}");
+    assert_eq!(server.open_scopes().len(), 1);
+    api.machines.close();
+}
+
+/// What a project has on a rental that keeps projects opens again wherever that runs, and only by the project: its secret isn't on the
+/// machine, nor what was made there in the clear, and a copy of the project has another one. It closes as this computer goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rental_keeps_a_project_that_only_the_project_opens() {
+    use engine::in_process::SealedVaultWorkerServer as Server;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5e; 32]).unwrap();
+    let key_path = temp.path().join("rented-key.pem");
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let there = tempfile::tempdir().unwrap();
+    // Followed as Cozy does it: without that nobody is there, and what was opened closes again.
+    let is_now = async |server: &Server, name: &str| {
+        api.calcifer.store().put_machine(&rental(name, server.address(), server, key_path.clone())).unwrap();
+        follow(&api, name).await;
+        api.calcifer.link(name).unwrap().unwrap()
+    };
+    let opens = async |link: &crate::link::Link, project: &Arc<super::super::Project>| {
+        let link = crate::private_io::existing_run_link(&project.located(), "rented", link).await.unwrap();
+        link.cancel(&crate::store::Sent::for_test("a-run-it-never-had")).await.map(drop)
+    };
+    let holds = |what: &[u8]| {
+        let (mut folders, mut found) = (vec![there.path().to_owned()], vec![]);
+        while let Some(folder) = folders.pop() {
+            for path in fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()) {
+                match path.is_dir() {
+                    true => folders.push(path),
+                    false if fs::read(&path).is_ok_and(|bytes| bytes.windows(what.len()).any(|part| part == what)) => found.push(path),
+                    false => {}
+                }
+            }
+        }
+        found
+    };
+
+    let server = Server::start_hosted(there.path(), [1; 32], vec![key.verifying_key()]).await.unwrap();
+    let link = is_now(&server, "rented").await;
+    opens(&link, &project).await.unwrap();
+    let [scope] = &server.open_scopes()[..] else { panic!("{:?}", server.open_scopes()) };
+    assert!(scope.starts_with("project:"));
+    let made = &b"what was made for the project"[..];
+    server.over_in(scope, &key.verifying_key(), "a-run", Some(("latents", made))).unwrap();
+
+    // Its secret and its key are nowhere on the machine, and neither is what was made.
+    let db = project.root.join(db::DB);
+    let secret = db::store_secret(&db::connect(&db, true).unwrap(), &project.id).unwrap().unwrap();
+    let root = project.located().store.unwrap().unwrap();
+    let (_, opens_with) = root.0.derive_scope(&server.spki_id()).unwrap();
+    for hidden in [&secret[..], hex::encode(*secret).as_bytes(), root.0.as_bytes(), opens_with.as_bytes(), hex::encode(opens_with.as_bytes()).as_bytes(), made] {
+        assert_eq!(holds(hidden), Vec::<PathBuf>::new());
+    }
+    assert!(!format!("{:?}", project.located()).contains(&hex::encode(*secret)[..16]));
+
+    // A copy has its own, and gets nothing of this one's.
+    let copy = temp.path().join("copy");
+    fs::create_dir(&copy).unwrap();
+    db::connect(&db, true).unwrap().execute("VACUUM INTO ?1", [copy.join(db::DB).to_str().unwrap()]).unwrap();
+    // It's in one row, and in nothing that a sync sends.
+    let rest = temp.path().join("without.db");
+    fs::copy(copy.join(db::DB), &rest).unwrap();
+    rusqlite::Connection::open(&rest).unwrap().execute_batch("DELETE FROM meta WHERE key = 'store_secret'; VACUUM;").unwrap();
+    let hidden = hex::encode(*secret);
+    let has = |path: &FsPath| fs::read(path).unwrap().windows(hidden.len()).any(|part| part == hidden.as_bytes());
+    assert!(has(&copy.join(db::DB)) && !has(&rest));
+    let copied = api.projects.open(&api, &copy).unwrap();
+    assert_ne!(copied.id, project.id);
+    assert_ne!(*db::store_secret(&db::connect(&copy.join(db::DB), true).unwrap(), &copied.id).unwrap().unwrap(), *secret);
+    opens(&link, &copied).await.unwrap();
+    assert_eq!(server.open_scopes().len(), 2);
+    assert_ne!(copied.located().store.unwrap().unwrap().0.scope_id(&server.spki_id()).unwrap(), *scope);
+
+    // The machine starts on another host with the same folders: closed, until the project opens it.
+    let scope = scope.clone();
+    api.machines.ended("rented", "it moved");
+    drop(server);
+    let server = Server::start_hosted(there.path(), [1; 32], vec![key.verifying_key()]).await.unwrap();
+    assert_eq!(server.open_scopes(), Vec::<String>::new());
+    let link = is_now(&server, "moved").await;
+    opens(&link, &project).await.unwrap();
+    assert_eq!(server.open_scopes(), [scope]);
+    // What was made is there still.
+    let link = crate::private_io::existing_run_link(&project.located(), "moved", &link).await.unwrap();
+    assert_eq!(link.held(&api::ids::Digest::of(made), made.len() as u64).await.unwrap(), made.len() as u64);
+    api.machines.close();
+}
+
 /// Before an ordinary project is deleted, its settings can name the joined computers that have runs of it, left ones too: those stay there.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -686,6 +686,11 @@ impl UnlockedScope {
     /// under `flush_lock`, optionally answers false if non-terminal runs exist, marks the scope closed
     /// so in-flight holders fail with `VaultLockedError`, and flushes any dirty journal state.
     fn close_and_flush(&self, check_nonterminal: bool) -> Result<bool, LockError> {
+        self.close_where(check_nonterminal, |journal| journal.has_nonterminal_runs())
+    }
+
+    /// Closes the scope unless `check_nonterminal` and something `goes` on in it. What is in line stays there, for the next opening.
+    fn close_where(&self, check_nonterminal: bool, goes: impl FnOnce(&Journal) -> io::Result<bool>) -> Result<bool, LockError> {
         let _flush = self
             .flush_lock
             .lock()
@@ -698,12 +703,7 @@ impl UnlockedScope {
             if state.closed {
                 return Ok(true);
             }
-            if check_nonterminal
-                && state
-                    .journal
-                    .has_nonterminal_runs()
-                    .map_err(LockError::Io)?
-            {
+            if check_nonterminal && goes(&state.journal).map_err(LockError::Io)? {
                 return Ok(false);
             }
             self.closing.store(true, Ordering::Release);
@@ -1472,6 +1472,8 @@ pub(crate) struct SealedVaultManager {
     run_scopes: RwLock<HashMap<String, Vec<(String, String)>>>,
     flush_wake: Arc<FlushWake>,
     register_global: bool,
+    /// See [`Self::keep`].
+    kept: AtomicBool,
     lock_hooks: OnceLock<VaultLockHooks>,
     /// The Status streams of each key, and the connections it opened something over.
     streams: Mutex<HashMap<String, usize>>,
@@ -1563,6 +1565,7 @@ impl SealedVaultManager {
             run_scopes: RwLock::new(HashMap::new()),
             flush_wake: Arc::clone(&flush_wake),
             register_global,
+            kept: AtomicBool::new(false),
             lock_hooks: OnceLock::new(),
             streams: Mutex::default(),
             unused: Arc::default(),
@@ -1942,7 +1945,12 @@ impl SealedVaultManager {
             return None;
         }
         state.requests += 1;
+        let returns = state.unused && state.requests == 1 && self.keeps();
         drop(state);
+        // What's in line may go again (`left_alone`).
+        if let Some(hooks) = self.lock_hooks.get().filter(|_| returns) {
+            (hooks.after_unlock)();
+        }
         Some(ScopeUse { vault: Arc::clone(self), entry })
     }
 
@@ -2108,7 +2116,11 @@ impl SealedVaultManager {
             state.unused = false;
         }
         if let Some(unlocked) = state.unlocked.as_ref() {
-            if !state.unused || state.requests > 0 || self.going(scope_id) || !unlocked.close_and_flush(true)? {
+            let closed = |unlocked: &UnlockedScope| match self.keeps() {
+                true => unlocked.close_where(true, |journal| journal.has_started_runs()),
+                false => unlocked.close_and_flush(true),
+            };
+            if !state.unused || state.requests > 0 || self.going(scope_id) || !closed(unlocked)? {
                 return Ok(false);
             }
             state.unlocked = None;
@@ -2169,6 +2181,24 @@ impl SealedVaultManager {
                 *active = None;
             }
         }
+    }
+
+    /// What's here outlives this machine's runs, so a project closes once its person has left and the run that goes is finished.
+    pub(crate) fn keep(&self) {
+        self.kept.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn keeps(&self) -> bool {
+        self.kept.load(Ordering::Acquire)
+    }
+
+    /// Nobody has `scope` open any more, on a machine that keeps what's here: nothing in line begins until it's opened again.
+    pub(crate) fn left_alone(&self, scope: &str) -> bool {
+        self.keeps()
+            && self.scopes.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(scope).is_some_and(|entry| {
+                let state = entry.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.unused && state.requests == 0 && !self.connected(&state)
+            })
     }
 
     /// True rental teardown: immediately drops and zeroizes every key in RAM, THEN deletes
