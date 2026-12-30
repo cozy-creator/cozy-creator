@@ -2257,6 +2257,7 @@ async fn decode_and_mux_h3_video_audio(
                 key: "audio_vae".into(),
             });
         }
+        let started = std::time::Instant::now();
         let (audio_left, audio_right) = decode_audio_stereo_on_request(
             req,
             &meta.audio_cfg,
@@ -2265,6 +2266,7 @@ async fn decode_and_mux_h3_video_audio(
             denoise_out.target_audio_cols,
         )
         .await?;
+        tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "MiniMax-H3 sound decoded");
 
         if req.tap_enabled() {
             let n = audio_left.len().min(audio_right.len()).min(4096);
