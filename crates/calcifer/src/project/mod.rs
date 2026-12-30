@@ -3540,7 +3540,7 @@ fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
                             let why = || version.without.iter().find(|left| name_key(&left.piece) == name_key(name)).map_or_else(|| "no longer in the project".to_owned(), |left| left.why.clone());
                             cut.and_then(|clip| Some(Files::from([("file".to_owned(), clip.sha256.clone()?)]))).ok_or_else(why)
                         };
-                        tools::timeline_now(version.clips.clone(), version.fps, files, lock)
+                        tools::timeline_now(version.clips.clone(), version.fps, version.fields.as_ref().unwrap_or(&Map::new()), files, lock)
                     }),
                     failure: version.failure.clone(),
                 })
@@ -3600,7 +3600,7 @@ fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
                 let why = || if doc.find(name).is_some() { "no version yet" } else { "no longer in the project" }.to_owned();
                 read.map(|read| read.files.clone()).ok_or_else(why)
             };
-            tools::timeline_now(tools::clips(&asset.inputs, &standing.reads), Canvas::of(&asset.inputs, &mut vec![]).fps, files, lock)
+            tools::timeline_now(tools::clips(&asset.inputs, &standing.reads), Canvas::of(&asset.inputs, &mut vec![]).fps, &asset.inputs, files, lock)
         }),
         rendering: None,
         unseen: vec![],
@@ -5774,7 +5774,9 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         true => files_bytes(&package, &renderer.function, &Value::Null, []),
         false => 0,
     };
-    let refused = request.as_ref().and_then(|request| placement::request_refused(&package.name, &renderer.function, "", request, &[]));
+    // A chat's request isn't whole here: what was said before is added as it's sent.
+    let talks = package.callable(&renderer.function).is_some_and(|callable| chat::prompt_of(&callable.request).is_some());
+    let refused = request.as_ref().filter(|_| !talks).and_then(|request| placement::request_refused(&package.name, &renderer.function, "", request, &[]));
     let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, named: false, scope, source: None, cost, preferred_machines: vec![], refused, rewrite: None, divider, here: vec![] };
     Ok((job, package))
 }
@@ -8448,14 +8450,14 @@ impl Walk {
         }
         tools::past_end(&mut pieces, canvas.fps);
         let project = self.project.clone();
-        let (cut, fps) = (name.to_owned(), canvas.fps);
+        let cut = name.to_owned();
         let written = async {
             let (_, ffprobe) = self.host.ffmpeg().await?;
             let access = vault::admit_work(&project).await?;
             tokio::task::spawn_blocking(move || {
                 // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
                 let _access = access.here();
-                tools::timeline(&ffprobe, &project.folder, &pieces, fps, &cut)
+                tools::timeline(&ffprobe, &project.folder, &pieces, &canvas, &cut)
             }).await.map_err(|e| unfinished(&e, "edit_cut"))?
         }.await;
         if let Err(error) = written {
@@ -8717,7 +8719,9 @@ impl Walk {
                 name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved,
                 doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: None,
             };
-            if let Some(why) = self.refused_as_bound(&as_typed, &package, &maker.function, lock) {
+            // Not a chat that goes on from an answer: its question may be empty, and what it goes on from isn't there yet.
+            let goes_on = next.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|chat| chat.after.is_some());
+            if !goes_on && let Some(why) = self.refused_as_bound(&as_typed, &package, &maker.function, lock) {
                 return Err(Error::new(Kind::Validation, "invalid_request", why.message));
             }
             // A checkpoint that was chosen is never left for another one: what it can't make with it is said, and nothing is sent.
@@ -11620,12 +11624,14 @@ pub(crate) fn pinned_machines(api: &Arc<Api>, named: &str) -> Result<Vec<String>
 
 /// A project's machines (cl-873), each by its name now, without those that ended or are no machines here (cl-920): a rental chosen
 /// under its order's handle is chosen under its Hub's name for the host (cl-1106), as its runs follow it (cl-1089), and a machine that
-/// ends leaves every project's list, kept so at its next read.
+/// ends leaves every project's list, kept so at its next read. So does this computer where it renders nothing itself, as in a project
+/// copied from one that does.
 pub(crate) fn chosen(api: &Api, folder: &Folder) -> Result<Vec<String>, Error> {
     let kept = folder.machines()?;
     let mut live: Vec<String> = vec![];
     for name in kept.iter().map(|name| api.calcifer.machine_name_now(name)) {
-        if !api.machines.ended_here(&name) && !live.contains(&name) {
+        let here = name != "local" || platform::Os::CURRENT.local_inference();
+        if here && !api.machines.ended_here(&name) && !live.contains(&name) {
             live.push(name);
         }
     }

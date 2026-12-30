@@ -23,13 +23,13 @@ const EXAMPLES: &str = "Examples
   cozy place mio=0,0 vega=420,0 rhea=840,0    place several nodes in one edit
   cozy place --grid shot_01 shot_02 shot_03   arrange named nodes in a grid
   cozy place --grid --cols 5 --origin 0,600 shot_01 shot_02 ...
-  cozy place --grid                           arrange all unattached nodes in a grid";
+  cozy place --grid                           arrange all nodes in a grid";
 
 /// Read or arrange node positions on the canvas.
 #[derive(clap::Args, Debug)]
 #[command(after_help = EXAMPLES)]
 pub(crate) struct Args {
-    /// Arrange nodes in a grid (one atomic edit). With no names, arranges all unattached nodes.
+    /// Arrange nodes in a grid (one atomic edit). With no names, arranges all nodes.
     #[arg(long)]
     grid: bool,
     /// Number of columns for `--grid` (default 4, or computed from `--rows`).
@@ -184,7 +184,6 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             x: *x,
             y: *y,
             w: args.width.or_else(|| existing.and_then(|c| c.w)),
-            attached_to: existing.and_then(|c| c.attached_to.clone()),
             collapsed: existing.is_some_and(|c| c.collapsed),
         };
         placed_cards.insert(name.clone(), card.clone());
@@ -240,12 +239,6 @@ fn build_grid(
     let names: Vec<String> = if args.args.is_empty() {
         let mut all: Vec<String> = assets
             .iter()
-            .filter(|asset| {
-                !current
-                    .cards
-                    .iter()
-                    .any(|(k, c)| canonical_key(k) == canonical_key(&asset.name) && c.attached_to.is_some())
-            })
             .map(|asset| asset.name.clone())
             .collect();
         all.sort_by(|a, b| {
@@ -334,7 +327,7 @@ fn print_positions(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let mut table = output::Table::new(ctx, ["NAME", "X", "Y", "WIDTH", "ATTACHED"]);
+    let mut table = output::Table::new(ctx, ["NAME", "X", "Y", "WIDTH"]);
     for name in &names {
         let card = current
             .cards
@@ -348,11 +341,10 @@ fn print_positions(
                     fmt_num(c.x),
                     fmt_num(c.y),
                     c.w.map(fmt_num).unwrap_or_default(),
-                    c.attached_to.clone().unwrap_or_default(),
                 ]);
             }
             None => {
-                table = table.row([name.clone(), "—".to_owned(), "—".to_owned(), String::new(), String::new()]);
+                table = table.row([name.clone(), "—".to_owned(), "—".to_owned(), String::new()]);
             }
         }
     }

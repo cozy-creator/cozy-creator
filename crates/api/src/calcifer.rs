@@ -1671,8 +1671,8 @@ pub struct Machine {
     /// and a rental may still bill. Ending it again asks again; Calcifer also asks again, paced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_failed: Option<String>,
-    /// An ending rental its Hub took the release of minutes ago and has not said is gone: it may still
-    /// bill, and Calcifer keeps asking (cl-977).
+    /// An ending rental its Hub took the release of minutes ago, which ends its charge, and has not said is
+    /// gone: Calcifer keeps asking (cl-977).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_unconfirmed: Option<String>,
     /// In a dev home (`dev = true`), a rental this computer ordered and the open RC's builds (cl-922).
@@ -2633,6 +2633,10 @@ pub struct Quote {
 pub struct Agreed {
     pub usd_micros_per_hour: i64,
 }
+
+/// What a rental costs from the moment its end is asked: its Hub charges until it has the request, not until the pod is gone.
+/// The page has it as `calcifer.ts` `ENDING_COSTS`, written from this.
+pub const ENDING_COSTS: &str = "It costs nothing more once TensorHub has the request to end it.";
 
 /// An hourly price as it's told: `$1.44`, or `$1.441` where the Hub's has a tenth of a cent. Never less than it is: nobody
 /// pays more than they were shown.

@@ -34,12 +34,12 @@ struct Unlock {
     /// Use a saved recovery secret from this file. Use - for stdin.
     #[arg(long, value_name = "FILE")]
     recovery_file: Option<PathBuf>,
-    /// Lock after this many seconds without activity. 0 disables idle expiry.
-    #[arg(long, default_value_t = api::calcifer::project::DEFAULT_VAULT_IDLE_SECONDS)]
-    idle: u64,
-    /// Maximum unlock duration in seconds, even while active. 0 disables the maximum.
-    #[arg(long, default_value_t = 0)]
-    max_duration: u64,
+    /// Lock after this many seconds without activity, 1800 if not given. 0 disables idle expiry. An open project keeps its own if not given.
+    #[arg(long)]
+    idle: Option<u64>,
+    /// Maximum unlock duration in seconds, even while active; none if not given, or 0. An open project keeps its own if not given.
+    #[arg(long)]
+    max_duration: Option<u64>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -548,8 +548,8 @@ async fn unlock(ctx: &Context, path: &str, args: Unlock) -> Result<ExitCode, Err
     let mut request = ask("unlock");
     if let Some(path) = &args.recovery_file { request.recovery_secret = Some(credential(Some(path), "Recovery secret: ", false)?); }
     else if let Some(path) = &args.passphrase_file { request.passphrase = Some(credential(Some(path), "Project passphrase: ", false)?); }
-    request.idle_timeout_s = Some(args.idle);
-    request.max_duration_s = Some(args.max_duration);
+    request.idle_timeout_s = args.idle;
+    request.max_duration_s = args.max_duration;
     change(ctx, path, request, None).await
 }
 
@@ -1004,11 +1004,7 @@ mod tests {
         assert_eq!(args.directory, None);
         assert_eq!(args.unlock.passphrase_file, None);
         assert_eq!(args.unlock.recovery_file, None);
-        assert_eq!(
-            args.unlock.idle,
-            api::calcifer::project::DEFAULT_VAULT_IDLE_SECONDS
-        );
-        assert_eq!(args.unlock.max_duration, 0);
+        assert_eq!((args.unlock.idle, args.unlock.max_duration), (None, None));
 
         let cli = Cli::try_parse_from([
             "cozy",
@@ -1036,8 +1032,7 @@ mod tests {
             Some(std::path::PathBuf::from("./pass.txt"))
         );
         assert_eq!(args.unlock.recovery_file, None);
-        assert_eq!(args.unlock.idle, 0);
-        assert_eq!(args.unlock.max_duration, 3600);
+        assert_eq!((args.unlock.idle, args.unlock.max_duration), (Some(0), Some(3600)));
 
         let cli = Cli::try_parse_from(["cozy", "unlock", "--recovery-file", "-"]).unwrap();
         let Some(RootCommand::Unlock(args)) = cli.command else {

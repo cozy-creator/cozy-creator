@@ -616,8 +616,8 @@ pub struct ToolField {
 
 /// An Edit's frame rate when its box sets none: what its points count in.
 pub const EDIT_FPS: u64 = 24;
-/// What an Edit's film may be: its rate, its shape (clean whole-number standard ratios) and its short edge. Unset, its shape and size
-/// are its first clip's.
+/// What an Edit's film may be: its rate, its shape (clean whole-number standard ratios) and its short edge. Unset, its short edge is its
+/// first clip's.
 const EDIT_RATES: [u64; 6] = [EDIT_FPS, 25, 30, 48, 50, 60];
 /// NTSC's rates, each kept exactly (24000/1001, 30000/1001, 60000/1001), and said as people say them.
 const NTSC_RATES: [(f64, &str); 3] = [(24000.0 / 1001.0, "23.976"), (30000.0 / 1001.0, "29.97"), (60000.0 / 1001.0, "59.94")];
@@ -631,6 +631,35 @@ const FIRST_CLIP: &str = "Same as the first clip";
 fn edit_choice(field: &str, label: &str, options: Vec<Value>, default: Option<Value>) -> ToolField {
     let unset = default.is_none();
     ToolField { field: field.to_owned(), ty: FieldType::Choice, label: label.to_owned(), default, auto: unset, presets: true, placeholder: unset.then(|| FIRST_CLIP.to_owned()), options: Some(options), ..ToolField::default() }
+}
+
+/// The Edit's frame, which its clips lie in. Unset, one by hand or from before it had any: the ratio nearest its first clip's.
+fn edit_shape() -> ToolField {
+    ToolField {
+        field: "aspect_ratio".to_owned(),
+        ty: FieldType::Shape,
+        label: "Aspect ratio".to_owned(),
+        description: Some("The frame its clips lie in. Unset: the one nearest its first clip's own.".to_owned()),
+        ratios: Some(STANDARD_RATIOS.map(Value::from).to_vec()),
+        presets: true,
+        role: Some(FieldRole::Shape),
+        ..ToolField::default()
+    }
+}
+
+/// How the clips of another shape lie in that frame (`project::Framing`). The page has it on the film, by the shape.
+fn edit_framing() -> ToolField {
+    ToolField {
+        field: "framing".to_owned(),
+        ty: FieldType::Choice,
+        label: "Clips".to_owned(),
+        description: Some("Clips of another shape: fill crops them at the middle, fit shows them whole with black beside them. A clip can have its own.".to_owned()),
+        default: Some(Value::from("fill")),
+        options: Some(vec![Value::from("fill"), Value::from("fit")]),
+        words: Some(BTreeMap::from([("fill", "Fill"), ("fit", "Fit")].map(|(value, said)| (value.to_owned(), said.to_owned())))),
+        hidden: true,
+        ..ToolField::default()
+    }
 }
 
 /// The Edit's frame rates, slowest first, NTSC's among them.
@@ -675,7 +704,8 @@ pub fn edit() -> Tool {
         fields: vec![
             ToolField { field: "timeline".to_owned(), ty: FieldType::Timeline, label: "Timeline".to_owned(), ..ToolField::default() },
             edit_rates(),
-            edit_choice("aspect_ratio", "Aspect ratio", STANDARD_RATIOS.map(Value::from).to_vec(), None),
+            edit_shape(),
+            edit_framing(),
             edit_choice("resolution", "Resolution", EDIT_SIZES.map(Value::from).to_vec(), None),
         ],
     }

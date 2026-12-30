@@ -136,6 +136,86 @@ test("Undo in Focus takes back the box's own edits, its model too, and on the ca
   }
 })
 
+test("a box is never an empty page in Focus: its model picked, undone and back, it asks for one or shows its words", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("never-empty", info)
+  const scratch = createScratchProject("never_empty")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, "shore:\n  kind: image\n")
+    await page.goto(scratch.url)
+    await waitForCanvasReady(page)
+    const { focus, prompt, model, leave } = await opened(page, "shore")
+    await expect(model).toHaveAccessibleName("Model: Choose a model")
+    await model.click()
+    await focus.locator(`[data-tool-option="${OTHER_IMAGE_MODEL}"]`).click()
+    await expect(prompt).toBeVisible()
+    await expect(focus.locator("[data-take-draft]")).toHaveCount(1)
+    await leave()
+    await undo(page).click()
+    await expect(model).toHaveAccessibleName("Model: Choose a model")
+    await expect(focus.locator("[data-take-draft]")).toHaveCount(0)
+    await shots.snap(page, "asks_for_a_model")
+    await redo(page).click()
+    await expect(prompt).toBeVisible()
+    await expect(focus.getByRole("button", { name: "Render", exact: true })).toBeVisible()
+    await shots.snap(page, "its_words")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("the bell stands in the header, and its list covers neither the list of boxes nor Render", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("bell", info)
+  const scratch = createScratchProject("bell")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, box("shore"))
+    const bell = page.locator("header.top .notes-bell")
+    const list = page.getByRole("dialog", { name: "Notifications" })
+    await page.setViewportSize({ width: 1280, height: 720 })
+    for (const [at, besides] of [["", ".tools"], ["/nodes/shore", ".focus-heading-actions .run"]] as const) {
+      await page.goto(`${scratch.url}${at}`)
+      const [other, own, menu] = [page.locator(besides).first(), bell, page.getByRole("button", { name: "Menu", exact: true })]
+      await expect(other).toBeVisible()
+      const [bellAt, menuAt] = [(await own.boundingBox())!, (await menu.boundingBox())!]
+      expect(bellAt.x + bellAt.width).toBeLessThanOrEqual(menuAt.x)
+      expect([bellAt.y, bellAt.height]).toEqual([menuAt.y, menuAt.height])
+      await bell.click()
+      await expect(list).toBeVisible()
+      const [listAt, otherAt] = [(await list.boundingBox())!, (await other.boundingBox())!]
+      expect(listAt.y).toBeGreaterThan(bellAt.y + bellAt.height)
+      expect(listAt.x + listAt.width).toBeLessThanOrEqual(otherAt.x)
+      await shots.snap(page, at ? "focus" : "canvas")
+      await page.keyboard.press("Escape")
+      await expect(list).toHaveCount(0)
+      await bell.click()
+      await page.mouse.click(300, 690)
+      await expect(list).toHaveCount(0)
+    }
+    // Beside a drawer, where downloads and rentals are started.
+    for (const at of ["/models", "/machines"]) {
+      await page.goto(`${scratch.url}${at}`)
+      const drawer = page.locator("aside.drawer, .drawer").first()
+      await expect(drawer).toBeVisible()
+      await page.waitForTimeout(500)
+      await bell.click()
+      await expect(list).toBeVisible()
+      const [listAt, drawerAt] = [(await list.boundingBox())!, (await drawer.boundingBox())!]
+      expect(listAt.x).toBeGreaterThanOrEqual(0)
+      expect(listAt.x + listAt.width).toBeLessThanOrEqual(drawerAt.x)
+      await shots.snap(page, at.slice(1))
+      await page.keyboard.press("Escape")
+      await expect(list).toHaveCount(0)
+    }
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 test("each draft keeps its own words, after a reload too", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("drafts", info)
@@ -357,6 +437,40 @@ test("a Timeline opens its shots' boxes and leads back, and a shot that isn't ma
     await page.goto(`${scratch.url}/nodes/Pier`)
     await expect(focus("Pier").getByRole("button", { name: "Back to canvas" })).toBeVisible()
     await expect(focus("Pier").getByRole("button", { name: "film", exact: true })).toHaveCount(0)
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("a clip's frames, zoomed in and straight out again, are never drawn from an address that's given up", async ({ page }) => {
+  test.setTimeout(180_000)
+  const health = new PageHealthGuard(page)
+  const scratch = createScratchProject("timeline_zoomed")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Harbor", "video", "testsrc2=size=832x480:rate=24")}film:\n  kind: edit\n  cozy/edit:\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<Harbor>"\n`)
+    await page.goto(`${scratch.url}/nodes/film`)
+    const frames = page.locator(".tl-frames img")
+    const drawn = () => frames.evaluateAll((all) => all.map((one) => (one as HTMLImageElement).naturalWidth > 0))
+    // Calcifer makes them first, and on a busy computer that takes a while.
+    await expect.poll(drawn, { timeout: 90_000 }).toEqual([true])
+    const zoom = (value: number) =>
+      page.getByLabel("Timeline zoom").evaluate((slider: HTMLInputElement, value) => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider, String(value))
+        slider.dispatchEvent(new Event("input", { bubbles: true }))
+      }, value)
+    // The other frames are asked for, and on their way for longer than they're wanted.
+    await page.route(/strip=/, async (route) => {
+      await new Promise((done) => setTimeout(done, 2000))
+      await route.continue().catch(() => {})
+    })
+    const others = page.waitForRequest(/strip=/)
+    await zoom(2.2)
+    await others
+    await zoom(0)
+    await page.waitForTimeout(3000)
+    await expect.poll(drawn).toEqual([true])
     health.assertClean("at the end")
   } finally {
     await page.close()
@@ -622,3 +736,140 @@ test("a thousand assets scroll beside a Timeline, and only those in view are dra
     scratch.cleanup()
   }
 })
+
+test("a picture's Focus: nothing lies over anything, a take has its signs, and a draft that waits is opened before it's rendered", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("picture-frame", info)
+  const scratch = createScratchProject("picture_frame")
+  try {
+    const [red, teal] = ["red", "teal"].map((color) => filed(scratch, color, "image", `color=c=${color}:size=1280x720`).split("takes:\n")[1])
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Dusk", "image", "color=c=orange:size=640x360")}shore:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: "<edit:shore.1> It's evening now, in the light of <Dusk>."\n  takes:\n${red}${teal}`)
+    await page.goto(`${scratch.url}/nodes/shore`)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="shore"]')
+    const words = focus.locator(".in-frame .mention-text")
+    const render = focus.getByRole("button", { name: "Render", exact: true })
+    const signs = focus.getByRole("toolbar", { name: "What to do with take 1" })
+    const apart = async (size: { width: number; height: number }) => {
+      await page.setViewportSize(size)
+      await page.waitForTimeout(400)
+      const over = await focus.evaluate((held) => {
+        const rects = [".focus-heading", ".focus-references", ".focus-frame", ".focus-below", ".here-side"].flatMap((name) => {
+          const rect = held.querySelector(name)?.getBoundingClientRect()
+          return rect?.width && rect.height ? [{ name, rect }] : []
+        })
+        const out = rects.filter(({ rect }) => rect.right > innerWidth || rect.bottom > innerHeight).map(({ name }) => `${name} leaves the window`)
+        return [...out, ...rects.flatMap((a, i) => rects.slice(i + 1).filter((b) => Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left) > 6 && Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top) > 1).map((b) => `${a.name} over ${b.name}`))]
+      })
+      expect(over, `${size.width} x ${size.height}`).toEqual([])
+    }
+    await focus.locator('.take[data-take="1"]').click()
+    await page.mouse.move(5, 400)
+    await expect(signs).toHaveCSS("opacity", "0")
+    await focus.locator(".focus-frame").hover()
+    await expect(signs).toHaveCSS("opacity", "1")
+    await shots.snap(page, "take")
+    await page.mouse.move(5, 400)
+    await signs.getByRole("button", { name: "Go on" }).focus()
+    await expect(signs).toHaveCSS("opacity", "1")
+
+    // Going on, what's edited is said once, though its words name the box itself.
+    await page.keyboard.press("Enter")
+    await expect(words).toBeVisible()
+    expect(((await words.textContent()) ?? "").match(/Edit|Self|shore/g)).toEqual(["Edit"])
+    await expect(focus.locator(".focus-below .enhanced-drawer")).toBeVisible()
+    // What the words mention is in the list, what's edited first and with its sign.
+    await expect(focus.locator(".focus-ref-name")).toHaveText(["shore.1", "Dusk"])
+    await expect(focus.locator(".focus-ref-row").first().locator(".focus-ref-sign")).toBeVisible()
+    await expect(focus.locator(".focus-ref-row").last().locator(".focus-ref-sign")).toHaveCount(0)
+    for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
+      await apart(size)
+      await shots.snap(page, `draft_${size.width}`)
+    }
+    await focus.locator(".enhanced-drawer-toggle").click()
+    await apart({ width: 1280, height: 720 })
+    await focus.getByRole("button", { name: /^Model:/ }).click()
+    await expect(focus.locator(".tool-switcher-menu")).toBeInViewport({ ratio: 1 })
+    await focus.getByRole("button", { name: /Checkpoint and LoRAs/ }).click()
+    await expect(focus.locator(".model-picker")).toBeInViewport({ ratio: 1 })
+    await page.keyboard.press("Escape")
+    await focus.locator(".enhanced-drawer-toggle").click()
+    await focus.getByLabel("Shape").selectOption("9:16")
+    await apart({ width: 1280, height: 720 })
+    await shots.snap(page, "tall")
+
+    // On a take beside it, Render leads to the draft and renders nothing unseen.
+    await focus.locator('.take[data-take="2"]').click()
+    await expect(words).toHaveCount(0)
+    await render.click()
+    await expect(words).toBeVisible()
+    await expect(focus.locator(".take.making")).toHaveCount(0)
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("one more of an older take is asked for with its own words, a double click asks once, and each tile has its own menu", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("picture-again", info)
+  const scratch = createScratchProject("picture_again")
+  try {
+    const [red, teal] = ["red", "teal"].map((color) => filed(scratch, color, "image", `color=c=${color}:size=1280x720`).split("takes:\n")[1])
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `boat:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: "A green boat."\n  takes:\n${red}${teal}`)
+    // Nothing is rendered here, so what its takes were made with, and that a third one failed, is put on what Calcifer answers.
+    await page.addInitScript(() => {
+      const own = window.fetch
+      const marked = (value: unknown): unknown => {
+        if (Array.isArray(value)) return value.map(marked)
+        if (!value || typeof value !== "object") return value
+        const held = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, marked(inner)])) as Record<string, unknown>
+        if (Array.isArray(held.versions)) held.versions = held.versions.map((take: { number: number; fields?: object }) => ({ ...take, fields: { ...take.fields, seed: 7, prompt: take.number === 1 ? "A red boat." : "A green boat." } }))
+        if (held.name === "boat" && Array.isArray(held.prefixes) && !held.prefixes.some((take: { number: number }) => take.number === 3))
+          held.prefixes = [...held.prefixes, { number: 3, id: "project-0123456789abcdef0123456789abcdef", prefix: "", run: 7, failure: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory." } }]
+        return held
+      }
+      window.fetch = async (...asked) => {
+        const answer = await own(...asked)
+        if (!answer.ok || !answer.url.includes("/v1/projects/") || !answer.headers.get("Content-Type")?.includes("application/json")) return answer
+        const body = await answer.text()
+        return new Response(body ? JSON.stringify(marked(JSON.parse(body))) : null, answer)
+      }
+    })
+    const runs: string[] = []
+    page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/runs")) runs.push(request.postData() ?? "") })
+    await page.goto(`${scratch.url}/nodes/boat`)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="boat"]')
+    const tile = (number: number) => focus.locator(`.take[data-take="${number}"]`)
+    const render = focus.getByRole("button", { name: "Render", exact: true })
+    const stop = focus.getByRole("button", { name: "Stop", exact: true })
+    for (const off of await focus.locator(".take-draft-close").all()) await off.click({ force: true })
+
+    // The menu is of the tile that's pressed, not of the take in view. A tile without a take has none.
+    await tile(1).click()
+    await tile(3).click({ button: "right" })
+    const menu = page.getByRole("menu", { name: "boat.3's menu" })
+    await expect(menu.getByRole("menuitem")).toHaveText(["Delete this take"])
+    await page.keyboard.press("Escape")
+    await focus.locator(".takes").click({ button: "right", position: { x: 4, y: 2 } })
+    await expect(page.getByRole("menu")).toHaveCount(0)
+
+    await expect(tile(1)).toHaveAttribute("aria-pressed", "true")
+    await render.dblclick()
+    await expect(stop).toBeVisible()
+    await expect(focus.locator(".making-words")).toHaveText("A red boat.")
+    await expect.poll(() => runs.length).toBe(1)
+    await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/A red boat\./)
+    expect(runCozy(["get", "boat"], scratch.projectDir)).not.toMatch(/seed: 7/)
+    await shots.snap(page, "asked")
+    await stop.dblclick()
+    await expect(stop).toHaveCount(0)
+    await page.waitForTimeout(1500)
+    expect(runs, "the second click on Stop asks for nothing").toHaveLength(1)
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+

@@ -1,7 +1,6 @@
 import { playsOf } from "./versions"
 import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix, With } from "../api/calcifer"
 import { characterOf } from "./character/model"
-import { COLLAPSED_BODY_HEIGHT } from "./attach"
 import { isAutoTool, namesItsPackage, toolName } from "./autoRoute"
 import type { Box } from "./graph"
 import {
@@ -57,10 +56,21 @@ export const latestSucceededVersion = (asset?: Pick<Asset, "prefixes"> | null): 
 export const isDraftMode = (node: NodeRecord | undefined): boolean =>
   Boolean(node?.ui.hereWords || node?.ui.characterDraft)
 
-/** The failed version currently being inspected in Focus, or null unless explicitly selected via `ui.viewed`. */
+/** The last failed take of a box that has nothing else to show, nor anything on its way: Focus opens on it, as it says why, with the ways out. None once the
+ *  box says a newer reason, such as a retry that no machine took, which is no take. A timeline shows itself. */
+export function onlyFailed(node: NodeRecord): (VersionPrefix & { failure: ErrorBody }) | null {
+  const { asset } = node
+  if (!asset || asset.timeline || asset.fields?.character || valueIn(node, "video_timeline") != null) return null
+  if (asset.standing === "making" || node.ui.queued || isRenderAsked(node) || shownOf(node)) return null
+  const last = asset.prefixes?.at(-1)
+  if (asset.failure && asset.failure.message !== last?.failure?.message) return null
+  return last?.failure ? (last as VersionPrefix & { failure: ErrorBody }) : null
+}
+
+/** The failed version inspected in Focus: the one chosen in its row, else the last where nothing else is there to show. */
 export function viewedFailedVersion(node: NodeRecord): (VersionPrefix & { failure: ErrorBody }) | null {
   if (isDraftMode(node) || watched(node)) return null
-  if (node.ui.viewed === undefined) return null
+  if (node.ui.viewed === undefined) return node.ui.here ? onlyFailed(node) : null
   const found = takeScope(node).versions.find((held) => held.number === node.ui.viewed)
   return found?.failure ? (found as VersionPrefix & { failure: ErrorBody }) : null
 }
@@ -177,13 +187,13 @@ const NAME_MOST = 36.8
 export const nameZoomOf = (zoom: number) =>
   Math.min(2 ** Math.max(0, Math.ceil(-Math.log2(zoom || 1) * 4) / 4), NAME_MOST / BODY)
 
-export const UNDER = { gap: 6, line: SMALL * 1.35 + 2, machine: SMALL * 1.35 + 4, cancel: 28 }
+/** Compact body height of a collapsed text on the canvas. */
+export const COLLAPSED_BODY_HEIGHT = 36
+/** Under a box while it renders: where, how long, and Cancel. */
+export const UNDER = { gap: 6, machine: SMALL * 1.35 + 4, cancel: 28 }
 
 function hangOf(node: NodeRecord): number {
-  if (makes(node)) return UNDER.gap + UNDER.line + UNDER.machine + UNDER.cancel
-  if (node.asset?.tool) return UNDER.gap + SMALL * 1.35
-  const kind = node.asset?.kind
-  return kind && kind !== "text" ? UNDER.gap + SMALL * 1.35 : 0
+  return makes(node) ? UNDER.gap + UNDER.machine + UNDER.cancel : 0
 }
 
 export const GAP = 16
@@ -270,10 +280,10 @@ export function valueIn(node: NodeRecord | undefined, field: string): unknown {
 
 /** The take a card shows because a person looked at it, not because it stands. A Character's card shows its Look's own, and an Edit at an
  *  earlier version is one to go back to: the next change would go onto that one. */
-export function viewedTake(node: NodeRecord): string | undefined {
+export function viewedTake(node: NodeRecord): VersionPrefix | undefined {
   if (node.ui.viewed === undefined || node.asset?.timeline || node.asset?.fields?.character) return undefined
   const take = node.asset?.prefixes?.find((held) => held.number === node.ui.viewed)
-  return take?.failure ? undefined : (take?.id ?? undefined)
+  return take?.failure ? undefined : take
 }
 
 export function watched(node: NodeRecord): { id: string; run?: number; number?: number } | undefined {

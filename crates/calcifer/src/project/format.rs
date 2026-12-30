@@ -502,7 +502,7 @@ const FRAME: &str = "cozy/frame";
 /// A box's primary prompt field for its tool.
 pub(super) const PROMPT: &str = "prompt";
 /// What `cozy` reads of an edit or a frame.
-const TOOL_INPUTS: [&str; 6] = ["tracks", "fps", "aspect_ratio", "resolution", "video", "at"];
+const TOOL_INPUTS: [&str; 7] = ["tracks", "fps", "aspect_ratio", "framing", "resolution", "video", "at"];
 
 /// Whether `tool` names what Calcifer makes itself: a function of the package `cozy`
 /// (excluding `cozy/auto`, which routes to a concrete generative tool at render time).

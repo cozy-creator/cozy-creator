@@ -75,6 +75,57 @@ describe("A file dropped in New run", () => {
   })
 })
 
+describe("A Timeline's shape", () => {
+  const clip = (width, height, more) => ({ clip: `<c${width}>`, name: `c${width}`, field: "video", width, height, holds: 48, ...more })
+  it("comes from its first clip once, and no clip changes it after that", async () => {
+    const { cutFields, cutShape } = await load("canvas/timeline/model")
+    const [tall, wide, odd] = [clip(720, 1280), clip(1344, 768), clip(1000, 700)]
+    const shape = (before, after, own) => cutFields(before, after, own).aspect_ratio
+    assert.equal(cutShape([]), "16:9")
+    assert.deepEqual([tall, wide, odd].map((one) => cutShape([one])), ["9:16", "16:9", "3:2"])
+    assert.equal(shape([], [tall, wide], undefined), "9:16")
+    assert.equal(shape([], [wide], "1:1"), undefined, "the person moved it first")
+    assert.equal(shape([tall], [wide, tall], undefined), "9:16", "one without a shape keeps what it showed")
+    assert.equal(shape([], [{ clip: "<new>" }], undefined), undefined, "a file that isn't measured yet says nothing")
+  })
+  it("is its film's own where the first clip only rounds its size, and such a clip fills it either way", async () => {
+    const { cutShape, filmAspect, liesIn } = await load("canvas/timeline/model")
+    const wide = clip(1344, 768), tall = clip(720, 1280)
+    const rotated = clip(1920, 1080, { display_aspect: 9 / 16 })
+    const anamorphic = clip(1440, 1080, { display_aspect: 16 / 9 })
+    assert.equal(filmAspect("16:9", [wide, tall]), 1344 / 768)
+    assert.equal(filmAspect("16:9", [wide], "1080p"), 16 / 9)
+    assert.equal(filmAspect("16:9", [tall, wide]), 16 / 9)
+    assert.equal(cutShape([rotated]), "9:16")
+    assert.equal(cutShape([anamorphic]), "16:9")
+    assert.equal(filmAspect("9:16", [rotated]), 9 / 16)
+    assert.equal(filmAspect("16:9", [anamorphic]), 16 / 9)
+    assert.deepEqual(
+      [
+        liesIn(wide, "fit", 16 / 9),
+        liesIn(tall, "fit", 16 / 9),
+        liesIn(rotated, "fit", 16 / 9),
+        liesIn(anamorphic, "fit", 16 / 9),
+        liesIn({ ...tall, framing: "fill" }, "fit", 16 / 9),
+        liesIn({ ...tall, framing: "fit" }, "fill", 16 / 9),
+      ],
+      ["fill", "fit", "fit", "fill", "fill", "fit"],
+    )
+  })
+  it("comes back with the version an edit carries on from, with all that version was cut with", async () => {
+    const { broughtBack } = await load("canvas/timeline/model")
+    const first = { fps: 24, aspect_ratio: "9:16", tracks: [] }
+    assert.deepEqual(broughtBack(first, { aspect_ratio: "16:9", framing: "fit", resolution: "720p" }), { aspect_ratio: "9:16", resolution: null, framing: null })
+    assert.deepEqual(broughtBack(first, { fps: 24, aspect_ratio: "9:16", framing: "fill" }), {}, "nothing's said that's so already")
+    assert.deepEqual(broughtBack({ fps: 30, tracks: [] }, {}), { fps: 30 })
+  })
+  it("keeps a clip's own way as the clip is cut in two and written", async () => {
+    const { split, wire } = await load("canvas/timeline/model")
+    const cut = split([clip(720, 1280, { framing: "fit" }), clip(1344, 768)], 24, 20)
+    assert.deepEqual(wire(cut.clips).tracks[0].clips, [{ clip: "<c720>", out: 20, framing: "fit" }, { clip: "<c720>", in: 20, framing: "fit" }, { clip: "<c1344>" }])
+  })
+})
+
 describe("While a dropped file is on its way to Calcifer", () => {
   let id, sent, drafts, uploads, refusal, called, machines, answered, worked, asked, away, outbox, store, placer, assets, client
   const gone = () => { if (away) throw new ApiError(0, { kind: "unavailable", code: "unreachable", message: "Cozy isn't answering" }) }
@@ -876,6 +927,23 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.equal(pos()?.x, 0, "Canvas Undo reverts card move back to x=0")
     assert.equal(prompt(), "a wolf", "Canvas Undo must never clobber node-local prompt optimistically")
     await settled()
+  })
+
+  it("dragging a corner back to the same aspect ratio leaves no empty undo step", async () => {
+    open({ ...card("film"), kind: "video", tool: "cozy/edit", fields: { node_kind: "video", aspect_ratio: "16:9" } })
+    const control = { field: "aspect_ratio", type: "enum" }
+    store.focusedName.set("film")
+    const scope = store.activeHistoryScope()
+    store.setShape("film", control, undefined, "16:9")
+    await settled()
+    assert.equal(store.history.nextUndo(scope), undefined, "no-op corner drag creates no undo step")
+    store.setShape("film", control, undefined, "9:16")
+    await settled()
+    assert.equal(store.valueOf("film", "aspect_ratio"), "9:16")
+    assert.equal(store.history.nextUndo(scope)?.words, "Reshaped film")
+    store.undo()
+    await settled()
+    assert.equal(store.valueOf("film", "aspect_ratio"), "16:9")
   })
 })
 

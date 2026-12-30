@@ -289,9 +289,6 @@
   background: color-mix(in srgb, var(--panel) 88%, transparent);
   z-index: 10;
 }
-.focus-frame:has(.image-edit-action) > .focus-image-zoom {
-  bottom: 60px;
-}
 /* While a picture, a video or an orbit is looked at: never over words being written, a take being made or a sound. */
 .focus-frame:is(:has(.in-frame), :has(.making), :has(audio)) > .focus-image-zoom {
   display: none;
@@ -488,6 +485,9 @@ body:has(.focus-viewport:not([data-entering])) .canvas-root {
 }
 .focus-card.has-refs > .here-under {
   grid-column: 2;
+}
+.focus-card > .here-under:has(> .here-all:empty) {
+  display: none;
 }
 /* Dedicated Left Reference Assets Column in Focus mode (non-edit references only). Opaque/tinted surface so nothing blurs over playing video (B6). */
 .focus-references {
@@ -881,32 +881,6 @@ button.focus-ref-card:focus-visible {
 .focus-actions .slow-here .icon {
   width: 16px;
   height: 16px;
-}
-.focus-actions .focus-attach-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 40px;
-  padding: 0 10px 0 12px;
-  border: 1px solid var(--note-edge);
-  border-radius: var(--round);
-  background: var(--note-bg);
-  color: var(--ink);
-  font: 500 var(--body) / 1 var(--sans);
-  white-space: nowrap;
-}
-.focus-actions .focus-attach-pill .focus-detach {
-  min-height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--line2);
-  border-radius: 5px;
-  background: var(--float);
-  color: var(--ink);
-  font: 600 var(--small) / 1 var(--sans);
-  cursor: pointer;
-}
-.focus-actions .focus-attach-pill .focus-detach:hover {
-  border-color: var(--ember);
 }
 @media (max-width: 760px) {
   .focus-actions { gap: 6px; }

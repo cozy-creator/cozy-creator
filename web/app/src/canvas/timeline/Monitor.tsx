@@ -3,8 +3,10 @@ import { useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 import { Thumb } from "../Media"
 import { onlyHere } from "../pageFiles"
-import { isStill, type Layout, named, plannedOf, type Placed } from "./model"
-import type { Preview } from "./Preview"
+import { displayAspect } from "../shown"
+import type { ClipNow, Framing } from "../../api/calcifer"
+import { isStill, type Layout, liesIn, named, plannedOf, type Placed } from "./model"
+import { fileOf, type Preview } from "./Preview"
 
 const PICTURE_HEIGHT = 66
 const STRIP_FRAMES = [1, 2, 4, 8, 16, 32]
@@ -15,7 +17,7 @@ export function Strip({ place, scale }: { place: Placed; scale: number }) {
   const { clip } = place
   const sha256 = clip.sha256
   if (!sha256) return null
-  const tile = PICTURE_HEIGHT * (clip.width && clip.height ? clip.width / clip.height : 16 / 9)
+  const tile = PICTURE_HEIGHT * (displayAspect(clip) ?? 16 / 9)
   // A video dropped here has the one picture until its frames are made.
   const tiles = (isStill(clip) || files.drawn(sha256)) && (
     <div className="tl-tiles">
@@ -39,9 +41,9 @@ export function Strip({ place, scale }: { place: Placed; scale: number }) {
   )
 }
 
-/** What's at the playhead, filling the frame center-cropped as the film is, exact once it's been sought. A click plays or pauses it. Until a
+/** What's at the playhead, lying in the frame as in the film (`framing`: cropped at the middle, or whole with black beside it), exact once it's been sought. A click plays or pauses it. Until a
  *  video clip's own frame is decoded, its poster stands in at no more than its own size (cl-1080). */
-export function Monitor({ preview, layout, empty }: { preview: Preview; layout: Layout; empty: boolean }) {
+export function Monitor({ preview, layout, empty, framing = "fill", aspect }: { preview: Preview; layout: Layout; empty: boolean; framing?: Framing; aspect?: number }) {
   const store = useCanvasStore()
   const holder = useRef<HTMLDivElement>(null)
   const still = useRef<HTMLCanvasElement>(null)
@@ -58,6 +60,9 @@ export function Monitor({ preview, layout, empty }: { preview: Preview; layout: 
   const clip = place?.clip
   const moving = clip && !isStill(clip) && clip.path
   const unmade = Boolean(clip && plannedOf(clip))
+  const lies = (held?: ClipNow) => (aspect ? liesIn(held, framing, aspect) : "fill")
+  // The frame kept can be of the clip before.
+  const keptOf = clip && fileOf(clip) === kept?.path ? clip : layout.placed.find((held) => fileOf(held.clip) === kept?.path)?.clip
   const drawn = Boolean(kept && (!live || !ready)) && !unmade
   const videoReady = moving && live && ready
   const pictureReady = () => {
@@ -65,11 +70,11 @@ export function Monitor({ preview, layout, empty }: { preview: Preview; layout: 
     if (place && clip?.sha256 && image) preview.picture(place.index, clip.sha256, image)
   }
   return (
-    <div className="tl-monitor" data-clip={clip ? (clip.name ?? named(clip)) : undefined} data-live={live ? "" : undefined} onClick={() => !empty && preview.toggle()}>
+    <div className="tl-monitor" data-framing={lies(clip)} data-clip={clip ? (clip.name ?? named(clip)) : undefined} data-live={live ? "" : undefined} onClick={() => !empty && preview.toggle()}>
       {clip?.sha256 && !clip.missing && (isStill(clip) || !(videoReady || drawn)) && store.projectId && (
         <Thumb sha256={clip.sha256} cardWidth={1024} className={moving ? "tl-stand-in" : undefined} onSize={pictureReady} />
       )}
-      <canvas ref={still} className={drawn ? "" : "off"} />
+      <canvas ref={still} className={drawn ? "" : "off"} data-framing={lies(keptOf)} />
       {/* One for the box, there only while it holds its slot: what plays is whatever it holds now. */}
       <div ref={holder} className={`tl-video ${videoReady ? "" : "off"}`} />
       {empty && <p className="tl-empty">Drag a video or picture onto the timeline, or click one</p>}

@@ -53,7 +53,10 @@ export function useAskedImage(project: string | null | undefined, sha256: string
     asked.start()
     return () => {
       unwatch(); unsign(); stop()
-      if (url) URL.revokeObjectURL(url)
+      if (!url) return
+      URL.revokeObjectURL(url)
+      // Asked for again before anything else came, it isn't what's shown: its address leads nowhere now.
+      setHeld((now) => (now?.src === url ? undefined : now))
     }
   }, [client, bridge, privateViewEpoch, signedOut, project, sha256, path])
   const shown = held?.path === path && failed !== path ? held : undefined

@@ -94,12 +94,11 @@ export interface PendingWriteState {
   readonly acked?: MutationSeq
 }
 
-/** Snapshot captured on delete so refusal or Undo restores the exact record and detached notes. */
+/** Snapshot captured on delete so refusal or Undo restores the exact record. */
 export interface GoneSnapshot {
   readonly localName: string
   readonly serverName: string
   readonly record: NodeRecord
-  readonly detachedNotes: ReadonlyArray<{ readonly noteId: NodeId; readonly prevCard: Card }>
 }
 
 /**
@@ -208,6 +207,8 @@ export interface NodeUiState {
   readonly fetching?: string
   readonly warnings?: string[]
   readonly viewed?: number
+  /** A take was made while that one was looked at in Focus: the card shows the newer one afterwards. */
+  readonly newer?: boolean
   readonly characterLook?: string
   readonly characterDraft?: boolean
   readonly characterPreview?: string
@@ -253,11 +254,8 @@ export interface NodeUiState {
   readonly autoUnread?: boolean
   readonly warned?: boolean
   readonly hot?: boolean
-  readonly refused?: string
   readonly landing?: boolean
   readonly slid?: number
-  readonly attachedHostId?: NodeId
-  readonly attachedTo?: string
   readonly collapsed?: boolean
 }
 

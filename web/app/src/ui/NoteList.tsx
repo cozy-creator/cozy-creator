@@ -33,7 +33,7 @@ function Line({ note, isNew, off, offLabel }: { note: Note; isNew?: boolean; off
   )
 }
 
-/** The notices against the window's bottom left (Paul, 11-16), over the bell, which lists them all. */
+/** The bell in the header, beside the menu: it lists the notices. A new one, and the list, open below the header, where nothing is worked with. */
 export function Notes() {
   const project = useSignal(noteProject)
   const mine = (note: Note) => !note.project || note.project === project
@@ -72,9 +72,15 @@ export function Notes() {
   })
   return (
     <div className="notes" ref={root}>
+      <button type="button" className="tb notes-bell" aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={listed} onClick={() => (listed ? shut() : listing.set(true))}>
+        <svg className="icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+          <path d={BELL} />
+        </svg>
+        {count > 0 && <span className="notes-count">{count > 99 ? "99+" : count}</span>}
+      </button>
       {listed ? (
         <m.div ref={list} className="notes-log" role="dialog" aria-label="Notifications" tabIndex={-1} onKeyDown={(event) => event.stopPropagation()}
-          initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={POPOVER_TRANSITION}>
+          initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} transition={POPOVER_TRANSITION}>
           {said.length ? (
             <>
               <div className="notes-log-head">
@@ -93,19 +99,13 @@ export function Notes() {
         <div className="note-stack" role="status" onPointerEnter={() => hold(true)} onPointerLeave={() => hold(false)}>
           <AnimatePresence initial={false}>
             {up.map((note) => (
-              <m.div key={note.id} layout initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0, overflow: "visible" }} exit={{ opacity: 0, x: -16, height: 0, overflow: "hidden" }} transition={ITEM_TRANSITION}>
+              <m.div key={note.id} layout initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0, overflow: "visible" }} exit={{ opacity: 0, y: -10, height: 0, overflow: "hidden" }} transition={ITEM_TRANSITION}>
                 <Line note={note} off={() => dismiss(note.id)} offLabel="Dismiss" />
               </m.div>
             ))}
           </AnimatePresence>
         </div>
       )}
-      <button type="button" className="notes-bell" aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={listed} onClick={() => (listed ? shut() : listing.set(true))}>
-        <svg className="icon" viewBox="0 0 20 20" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-          <path d={BELL} />
-        </svg>
-        {count > 0 && <span className="notes-count">{count > 99 ? "99+" : count}</span>}
-      </button>
     </div>
   )
 }

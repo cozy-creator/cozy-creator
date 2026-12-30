@@ -240,6 +240,54 @@
   height: 100%;
   object-fit: cover;
 }
+/* Whole, with black beside it, as its film has it. */
+.tl-monitor[data-framing="fit"] {
+  background: #000;
+}
+.tl-monitor[data-framing="fit"] :is(img, video),
+.tl-monitor canvas[data-framing="fit"] {
+  object-fit: contain;
+  background: #000;
+}
+/* Its shape, and how clips of another one lie in it, in the frame's corner beside the handle that changes it. */
+.tl-shape {
+  position: absolute;
+  right: 28px;
+  bottom: 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tl-shape > .corner {
+  right: -28px;
+  bottom: -10px;
+}
+.focus-viewer .tl-player .tl-shape > :is(.segments, .ratio-rest) {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  color: var(--ink);
+  font-size: var(--small);
+}
+.focus-viewer .tl-player .tl-shape > .ratio-rest {
+  padding: 6px 10px;
+}
+.tl-shape .seg {
+  padding: 3px 10px;
+  font-size: var(--small);
+}
+.tl-shape > .ratio-rest {
+  position: static;
+}
+.focus-viewer[data-resizing] .tl-player .tl-shape > .ratio-rest {
+  border-color: var(--ember);
+  background: color-mix(in srgb, var(--ember) 22%, #000b);
+  color: #fff;
+}
+.focus-viewer[data-full] .tl-shape {
+  display: none;
+}
 .tl-monitor .off {
   visibility: hidden;
 }

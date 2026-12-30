@@ -114,7 +114,6 @@ export interface MediaViewModel {
   readonly showFullShimmer: boolean
   readonly showLatentPreview: boolean
   readonly renderProgress?: number
-  readonly showImageEditAction: boolean
   readonly showOrbitBadge: boolean
   readonly hasImageReference: boolean
   readonly slid: boolean
@@ -246,7 +245,6 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
     !glimpse &&
     field !== "text"
   const renderProgress = busy && asset?.rendering != null ? asset.rendering : undefined
-  const showImageEditAction = Boolean(isFocused && isImage && asset?.tool && !isEditingWords && !pendingImage && shown)
   const showOrbitBadge = Boolean(orbit && here && !open && !busy)
   const hasImageReference = Boolean(isImage && shown && !isEditingWords)
 
@@ -338,7 +336,6 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
     showFullShimmer,
     showLatentPreview,
     renderProgress,
-    showImageEditAction,
     showOrbitBadge,
     hasImageReference,
     slid,

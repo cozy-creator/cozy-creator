@@ -142,8 +142,6 @@ pub struct Card {
     pub y: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub w: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attached_to: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collapsed: bool,
 }
@@ -996,6 +994,16 @@ pub struct Track {
     pub clips: Vec<Clip>,
 }
 
+/// How a clip of another shape lies in its Edit's frame: over all of it, cropped at the middle, or whole, with black beside it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "lowercase")]
+pub enum Framing {
+    #[default]
+    Fill,
+    Fit,
+}
+
 /// A clip: an asset, and the part of it. Its place in the list is its place on the track, with no gaps. Points are frames at the Edit's rate.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1011,6 +1019,9 @@ pub struct Clip {
     /// A still's duration. None: 3 s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames: Option<u64>,
+    /// None: as its Edit's `framing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<Framing>,
     /// On a version's clip: the file it cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
@@ -1021,6 +1032,13 @@ pub struct Clip {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TimelineNow {
     pub fps: f64,
+    /// Its frame as its fields said it: its shape, its short edge and how clips of another shape lie in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<Framing>,
     pub tracks: Vec<TrackNow>,
 }
 
@@ -1050,6 +1068,9 @@ pub struct ClipNow {
     pub width: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u64>,
+    /// A video's displayed width divided by its height, including pixel aspect and rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_aspect: Option<f64>,
     /// Why a render goes on without it: it has no file to read here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<String>,

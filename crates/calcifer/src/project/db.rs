@@ -68,7 +68,7 @@ const SCHEMA: &str = "
         value TEXT NOT NULL,
         PRIMARY KEY (box, field)
     ) STRICT, WITHOUT ROWID;
-    CREATE TABLE canvas (key TEXT PRIMARY KEY, name TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL, seq INTEGER NOT NULL, by TEXT NOT NULL, attached_to TEXT, collapsed INTEGER NOT NULL DEFAULT 0) STRICT;
+    CREATE TABLE canvas (key TEXT PRIMARY KEY, name TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL, seq INTEGER NOT NULL, by TEXT NOT NULL, collapsed INTEGER NOT NULL DEFAULT 0) STRICT;
     CREATE TABLE lock_assets (key TEXT PRIMARY KEY, record TEXT NOT NULL) STRICT;
     CREATE TABLE versions (
         key TEXT NOT NULL,
@@ -263,7 +263,8 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
     if read_only && path.with_extension("db-journal").exists() {
         connect(path, false)?.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).map_err(|error| sql(path, error))?;
     }
-    platform::durable::sealed::open(path, flags, WAIT).map_err(|error| match error.sqlite_error_code() {
+    let agrees = |left: &Connection, pages: &[u32]| stands(left, pages, path).unwrap_or(false);
+    platform::durable::sealed::open_if(path, flags, WAIT, Some(&agrees)).map_err(|error| match error.sqlite_error_code() {
         Some(rusqlite::ErrorCode::SystemIoFailure) => shut(&error),
         _ => sql(path, error),
     })
@@ -281,7 +282,6 @@ fn current_reader(path: &Path, read_only: bool) -> Result<Connection, Error> {
     // Only a current one: a project.db not yet migrated is opened as the project's reader opens it, which migrates it.
     require_current(&conn, path)?;
     conn.pragma_update(None, "query_only", "ON").map_err(|error| sql(path, error))?;
-    conn.pragma_update(None, "temp_store", "MEMORY").map_err(|error| sql(path, error))?;
     crate::store::register_owner(&conn, path.parent().map(Path::to_owned)).map_err(|error| sql(path, error))?;
     Ok(conn)
 }
@@ -460,7 +460,6 @@ fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
     }
     if valid_schema {
         valid_schema = has_column(conn, "boxes", "id").map_err(|error| sql(path, error))?
-            && has_column(conn, "canvas", "attached_to").map_err(|error| sql(path, error))?
             && has_column(conn, "canvas", "collapsed").map_err(|error| sql(path, error))?
             && has_column(conn, "crdt_document", "format").map_err(|error| sql(path, error))?;
     }
@@ -500,7 +499,6 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(e)?;
     conn.execute_batch(DIRECTOR_LOOP_SCHEMA).map_err(e)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
-    conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
     // What's deleted is overwritten, not left in a free page.
     conn.pragma_update(None, "secure_delete", "ON").map_err(e)?;
     crate::store::register_owner(conn, path.parent().map(Path::to_owned)).map_err(e)?;
@@ -762,7 +760,6 @@ struct Digest([u8; 32]);
 
 impl Digest {
     fn flip(&mut self, table: &str, row: &[Sql]) {
-        let row = digest_slice(table, row);
         let mut hash = Sha256::new();
         hash.update(table.as_bytes());
         for value in row {
@@ -793,15 +790,6 @@ impl Digest {
 
     fn hex(&self) -> String {
         hex::encode(self.0)
-    }
-}
-
-/// Canvas rows with default attachment/collapse hash identically to 7-column legacy rows so existing schema-7 digests stay valid.
-fn digest_slice<'a>(table: &str, row: &'a [Sql]) -> &'a [Sql] {
-    if table == CANVAS && row.len() == 9 && matches!((&row[7], &row[8]), (Sql::Null, Sql::Integer(0))) {
-        &row[..7]
-    } else {
-        row
     }
 }
 
@@ -912,9 +900,9 @@ fn all_rows(tx: &Transaction, at: &Path, stored: &Stored) -> Result<Digest, Erro
     Ok(digest)
 }
 
-const CANVAS_IN: &str = "INSERT INTO canvas (key, name, x, y, w, seq, by, attached_to, collapsed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+const CANVAS_IN: &str = "INSERT INTO canvas (key, name, x, y, w, seq, by, collapsed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 
-fn canvas_row(key: &str, row: &CardRow) -> [Sql; 9] {
+fn canvas_row(key: &str, row: &CardRow) -> [Sql; 8] {
     [
         Sql::Text(key.to_owned()),
         Sql::Text(row.name.clone()),
@@ -923,7 +911,6 @@ fn canvas_row(key: &str, row: &CardRow) -> [Sql; 9] {
         row.card.w.map_or(Sql::Null, Sql::Real),
         Sql::Integer(row.seq as i64),
         Sql::Text(row.by.clone()),
-        row.card.attached_to.clone().map_or(Sql::Null, Sql::Text),
         Sql::Integer(i64::from(row.card.collapsed)),
     ]
 }
@@ -982,15 +969,11 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
         Sql::Real(x) => Ok(*x),
         other => Err(err(at, format!("a canvas row has {other:?} where a number belongs"))),
     };
-    for row in read(CANVAS, "SELECT key, name, x, y, w, seq, by, attached_to, collapsed FROM canvas")? {
+    for row in read(CANVAS, "SELECT key, name, x, y, w, seq, by, collapsed FROM canvas")? {
         let w = match &row[4] { Sql::Null => None, w => Some(number(w)?) };
         let seq = match row[5] { Sql::Integer(seq) => seq as u64, _ => 0 };
-        let attached_to = match row.get(7) {
-            None | Some(Sql::Null) => None,
-            Some(value) => Some(text(value)?),
-        };
-        let collapsed = matches!(row.get(8), Some(Sql::Integer(flag)) if *flag != 0);
-        let card = api::calcifer::project::Card { x: number(&row[2])?, y: number(&row[3])?, w, attached_to, collapsed };
+        let collapsed = matches!(row.get(7), Some(Sql::Integer(flag)) if *flag != 0);
+        let card = api::calcifer::project::Card { x: number(&row[2])?, y: number(&row[3])?, w, collapsed };
         canvas.insert(text(&row[0])?, CardRow { name: text(&row[1])?, card, seq, by: text(&row[6])? });
     }
     let kept = meta(conn, CONFLICTS);
@@ -1058,10 +1041,10 @@ pub(crate) fn integrity(conn: &Connection, at: &Path) -> Result<Vec<String>, Err
             // A read takes the document: the rows aren't read.
             return Ok(found);
         }
+        // A read takes the document: another Cozy's rows aren't read, and may hold other columns.
+        Some(kept) if !kept.is_ours() => return Ok(found),
         // A read takes the document, and the rows are said as they differ.
         Some(kept) if kept.digest != read => found.push(format!("rows changed past Calcifer: their digest is {}, their last commit's {}", read.hex(), kept.digest.hex())),
-        // Nor does a read take another Cozy's.
-        Some(kept) if !kept.is_ours() => return Ok(found),
         Some(_) => {}
     }
     found.extend(rows_differ(&rows, &projected));
@@ -1074,6 +1057,27 @@ pub(crate) fn integrity(conn: &Connection, at: &Path) -> Result<Vec<String>, Err
         found.push(format!("heads: rows {:?} | document {:?}", rows.heads, heads));
     }
     Ok(found)
+}
+
+/// Whether the project.db `left` without a lost save is as a whole save left it, though it has these `pages` as the lost one wrote them too
+/// (`torn::Agrees`). A part of a change to the tables that the rows' digest covers shows. Of a page of any other nothing would.
+fn stands(left: &Connection, pages: &[u32], at: &Path) -> Result<bool, Error> {
+    let e = |error| sql(at, error);
+    let mut table = left.prepare("SELECT coalesce(tbl_name, dbstat.name) FROM dbstat LEFT JOIN sqlite_schema ON sqlite_schema.name = dbstat.name WHERE pageno = ?1").map_err(e)?;
+    for page in pages {
+        // One that is in no table holds nothing.
+        let table: Option<String> = table.query_row([page], |row| row.get(0)).optional().map_err(e)?;
+        if table.is_some_and(|table| ![HEAD, BOXES, FIELDS, CANVAS].contains(&table.as_str())) {
+            return Ok(false);
+        }
+    }
+    agrees(left, at)
+}
+
+/// Whether SQLite finds it whole, and its rows, its document and what `meta` says of both agree.
+fn agrees(conn: &Connection, at: &Path) -> Result<bool, Error> {
+    let whole: String = conn.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0)).map_err(|error| sql(at, error))?;
+    Ok(whole == "ok" && integrity(conn, at)?.is_empty())
 }
 
 /// Where `rows` (as a read takes them) and `document` (as it projects, in stored order) say otherwise: boxes, head, canvas, alternatives.
@@ -1412,7 +1416,7 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
         written_rows(tx, &before.written, &after.written, digest)?;
     }
     if !Arc::ptr_eq(&before.canvas, &after.canvas) {
-        const OUT: &str = "DELETE FROM canvas WHERE key = ?1 RETURNING key, name, x, y, w, seq, by, attached_to, collapsed";
+        const OUT: &str = "DELETE FROM canvas WHERE key = ?1 RETURNING key, name, x, y, w, seq, by, collapsed";
         for key in before.canvas.keys().filter(|key| !after.canvas.contains_key(*key)) {
             gone(tx, digest, CANVAS, OUT, params![key])?;
         }
@@ -1525,20 +1529,16 @@ fn written_rows(tx: &Transaction, before: &Written, after: &Written, digest: &mu
     }
     for (key, (old, new)) in &rows {
         let Some((ord, held)) = new else { continue };
-        match old {
-            Some((was_ord, was_held)) if was_held == held && was_held.id == held.id => {
-                if was_ord != ord {
-                    gone(tx, digest, BOXES, BOX_OUT, params![key])?;
-                    put(tx, digest, BOXES, BOX_IN, &boxed(key, held, *ord))?;
-                }
-            }
-            _ => {
-                gone(tx, digest, BOXES, BOX_OUT, params![key])?;
-                put(tx, digest, BOXES, BOX_IN, &boxed(key, held, *ord))?;
-                gone(tx, digest, FIELDS, FIELDS_OUT, params![key])?;
-                for (n, (field, value)) in held.fields.iter().enumerate() {
-                    put(tx, digest, FIELDS, "INSERT INTO fields (box, ord, field, value) VALUES (?1, ?2, ?3, ?4)", &[Sql::Text(key.clone()), Sql::Integer(n as i64), Sql::Text(field.clone()), Sql::Text(json(value))])?;
-                }
+        // Only a row that changed: one written as it was looks like a copied one after a power loss (`torn::Agrees`).
+        let row = boxed(key, held, *ord);
+        if old.is_none_or(|(ord, was)| boxed(key, was, ord) != row) {
+            gone(tx, digest, BOXES, BOX_OUT, params![key])?;
+            put(tx, digest, BOXES, BOX_IN, &row)?;
+        }
+        if old.is_none_or(|(_, was)| was != *held || was.id != held.id) {
+            gone(tx, digest, FIELDS, FIELDS_OUT, params![key])?;
+            for (n, (field, value)) in held.fields.iter().enumerate() {
+                put(tx, digest, FIELDS, "INSERT INTO fields (box, ord, field, value) VALUES (?1, ?2, ?3, ?4)", &[Sql::Text(key.clone()), Sql::Integer(n as i64), Sql::Text(field.clone()), Sql::Text(json(value))])?;
             }
         }
     }

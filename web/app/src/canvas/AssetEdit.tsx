@@ -9,7 +9,8 @@ import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { isAutoTool, lookupTool } from "./autoRoute"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
-import { useCanvasStore, useElement } from "./context"
+import { isFramed } from "./cardViewModel"
+import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { EnhancedPromptDrawer } from "./EnhancedPromptDrawer"
 import { collectHiddenInferableOverrides } from "./inferredParams"
@@ -21,7 +22,7 @@ import { MentionText } from "./MentionText"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
 import { useClosesInPlace } from "./RenderOnNew"
 import { RenderTime } from "./RenderTime"
-import { makes, makingRun, valuesOf, watched } from "./shown"
+import { activeTakeOf, makes, makingRun, shownOf, valuesOf, watched } from "./shown"
 import { shouldShowRenderButton } from "./takeOrder"
 import { isEditPlate, mentionsIn, type Row, rowsIn } from "./text"
 import { UNSUPPORTED, UnsupportedNote } from "./Unsupported"
@@ -132,6 +133,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
         label={label}
         missing={missing}
         focus={focus}
+        placeholder={isPrimaryPrompt && isFramed(view.asset) ? "What's in the picture?" : undefined}
         thumbs={!inFrame}
         onDraft={bound.draft}
         onSave={bound.save}
@@ -291,8 +293,10 @@ function ChoiceField(props: Drawn) {
   const options = withHeld(listed, held)
   const at = options.findIndex((option) => JSON.stringify(option) === JSON.stringify(held))
   const unset = field.placeholder ?? "Auto"
-  const unsetChoice = field.auto && automatic === undefined
-  if (options.length + Number(unsetChoice) <= 4) {
+  // One that needn't be chosen says Auto, not nothing.
+  const unsetChoice = automatic === undefined && (field.auto || (!field.required && field.default == null))
+  // Side by side only where the tool says whether it has Auto: a panel's narrow, and a menu fits everywhere.
+  if (field.auto !== undefined && options.length + Number(unsetChoice) <= 4) {
     return (
       <div className="slide" role="radiogroup" aria-label={label}>
         <span className="ctl-name">{field.label}</span>
@@ -429,13 +433,6 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
       window.removeEventListener("scroll", update, true)
     }
   }, [pickerOpen, held.length])
-  useEffect(() => {
-    const el = slot.current
-    if (!el) return
-    store.dropTargets.set(el, { over: () => {}, whyNot: (names) => names.map(refusal).find(Boolean) ?? null, drop: take })
-    return () => void store.dropTargets.delete(el)
-  })
-  const refusing = useSignal(store.refusing)
   const [carried, setCarried] = useState(false)
   // A take carried over it says whether it takes it, and let go on it, it's that take.
   useEffect(
@@ -461,7 +458,7 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
     return () => el.removeEventListener(LET_GO, heard)
   })
   const version = carried ? store.carriedVersion(name) : null
-  const why = (refusing && refusing.el === slot.current ? refusing.why : null) ?? (version ? refusal(version) : null)
+  const why = version ? refusal(version) : null
   const candidates = projectMediaCandidates({
     names: store.namesLike("", name),
     kindOf: (mention) => {
@@ -491,7 +488,6 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
     <div
       className={`slot-control ${held.length ? "filled" : ""} ${why ? "refuses" : ""}`}
       ref={slot}
-      data-drop-target=""
       data-field={place}
       data-accept={field.accept}
       role="group"
@@ -823,16 +819,38 @@ export function TextAsset({ name, view }: { name: string; view: NodeRecord }) {
 /** Render. Shown only inside an unrendered draft take slot (Owner decision 2026-12-18). */
 export function RenderButton({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
-  if (!shouldShowRenderButton(view)) return null
+  const { drafts } = useDraftTakes(name)
+  // A take on its way that's looked at is stopped where it was started.
+  const target = isFramed(view.asset) && watched(view) ? activeTakeOf(view) : undefined
+  if (target)
+    return (
+      <span className="render-at">
+        <button type="button" className="run stops canvas-control" aria-label="Stop" title="Stop this take" onClick={(event) => event.detail < 2 && store.cancelTake(name, target)}>
+          <Icon name="stop" />
+          Stop
+        </button>
+      </span>
+    )
+  // On a finished take it makes one more. A draft that waits is looked at first: nothing is rendered unseen.
+  const again = isFramed(view.asset) && Boolean(view.asset?.tool) && !view.ui.hereWords
+  if (!again && !shouldShowRenderButton(view)) return null
+  const looked = again ? shownOf(view)?.number : undefined
+  const waiting = again ? [...drafts].sort((a, b) => b.number - a.number)[0] : undefined
   return (
     <span className="render-at">
-      <RenderTime name={name} view={view} />
+      {!again && <RenderTime name={name} view={view} />}
       <button
         type="button"
         className="run canvas-control"
         aria-label="Render"
-        title={view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
-        onClick={() => store.run(name)}
+        title={waiting ? "Opens the draft that waits to be rendered" : again ? `Render another ${view.asset!.noun}` : view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
+        onClick={(event) => {
+          // Stop and Render change over in one place: the rest of a double click is for neither.
+          if (event.detail > 1) return
+          if (waiting) store.selectDraftTake(name, waiting.id)
+          else if (again && looked !== undefined) void store.again(name, looked)
+          else store.run(name)
+        }}
       >
         <Icon name="play" />
         Render

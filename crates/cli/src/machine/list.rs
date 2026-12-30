@@ -854,13 +854,12 @@ fn end_failed(m: &Machine) -> Option<String> {
     Some(format!("{} was not shut down{billing}: {why}. `cozy machine end {}` asks again.", m.called(), m.handle()))
 }
 
-/// A rental whose end is asked and that its Hub hasn't confirmed gone (cl-1889): it still bills.
+/// A rental whose end is asked and that its Hub hasn't confirmed gone (cl-1889), and what it costs until then.
 pub(crate) fn unconfirmed(m: &Machine) -> Option<String> {
     if m.kind != MachineKind::Rental || m.state != MachineState::Ending {
         return None;
     }
-    let why = m.end_unconfirmed.as_deref().map(|why| format!(" {why}")).unwrap_or_default();
-    Some(format!("Shutting down {}. It bills until {} confirms that it's gone.{why}", m.called(), m.hub))
+    Some(format!("Shutting down {}. {}", m.called(), m.end_unconfirmed.as_deref().unwrap_or(api::calcifer::ENDING_COSTS)))
 }
 
 /// Why nothing runs on it, and what becomes of it (cl-977).
@@ -955,11 +954,11 @@ mod tests {
         }
     }
 
-    /// Who asked for a rental's end reads that it still bills until the Hub confirms it, in the list and on the machine (cl-1889).
+    /// Who asked for a rental's end reads what it costs until it's gone, in the list and on the machine (cl-1889).
     #[test]
-    fn an_ending_rental_says_that_it_still_bills() {
+    fn an_ending_rental_says_what_it_costs() {
         let (ctx, mut list) = (test_ctx(), listing());
-        let said = "Shutting down test-machine. It bills until https://tensorhub.com confirms that it's gone.";
+        let said = "Shutting down test-machine. It costs nothing more once TensorHub has the request to end it.";
         let printed = |list: &MachineList| {
             let mut bytes = Vec::new();
             print(&ctx, list, &mut bytes).unwrap();
@@ -969,6 +968,8 @@ mod tests {
         list.machines[0].state = MachineState::Ending;
         assert!(printed(&list).contains(said), "{}", printed(&list));
         assert_eq!(unconfirmed(&list.machines[0]).as_deref(), Some(said));
+        list.machines[0].end_unconfirmed = Some("The Hub took the request.".into());
+        assert_eq!(unconfirmed(&list.machines[0]).as_deref(), Some("Shutting down test-machine. The Hub took the request."));
         list.machines[0].kind = MachineKind::Local;
         assert_eq!(unconfirmed(&list.machines[0]), None);
     }

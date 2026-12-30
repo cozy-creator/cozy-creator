@@ -1802,8 +1802,8 @@ async fn boxes_two_computers_added_under_one_name_both_stay() {
             let mut conn = db::open(&at).unwrap();
             let before = db::load(&conn, &at).unwrap();
             let mut after = before.clone();
-            let card = |x, attached_to: Option<&str>| api::calcifer::project::Card { x, y: 0.0, w: None, attached_to: attached_to.map(str::to_owned), collapsed: false };
-            for (name, card) in [("hero", card(x, None)), ("shot", card(x, Some("hero")))] {
+            let card = |x| api::calcifer::project::Card { x, y: 0.0, w: None, collapsed: false };
+            for (name, card) in [("hero", card(x)), ("shot", card(x))] {
                 Arc::make_mut(&mut after.canvas).insert(name.into(), db::CardRow { name: name.into(), card, seq: 1, by: by.into() });
             }
             db::commit(&mut conn, &at, &before, &mut after, &db::Extra::default(), vec![], || (), || ()).unwrap();
@@ -1858,7 +1858,6 @@ async fn boxes_two_computers_added_under_one_name_both_stay() {
                 assert_eq!(*shot.1, format!("{by} <{hero}> and <one>"));
                 let (hero, shot) = (&stored.canvas[&crate::project::graph::name_key(hero)], &stored.canvas[&crate::project::graph::name_key(shot.0)]);
                 assert_eq!((hero.card.x, shot.card.x), (shot.card.x, if by == "A" { 10.0 } else { 20.0 }));
-                assert_eq!(shot.card.attached_to.as_deref(), Some(hero.name.as_str()));
             }
         }
         for dir in [&f.a, &f.b] {

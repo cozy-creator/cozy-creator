@@ -761,7 +761,7 @@ kept?: { [key in string]: Card | null }, };
 /**
  * Where a card sits on a project's canvas: one row of its canvas.
  */
-export type Card = { x: number, y: number, w?: number | null, attached_to?: string | null, collapsed?: boolean, };
+export type Card = { x: number, y: number, w?: number | null, collapsed?: boolean, };
 
 /**
  * One checkpoint of a held model: its release, lane, precision and header.
@@ -857,6 +857,10 @@ out?: number | null,
  */
 frames?: number | null,
 /**
+ * None: as its Edit's `framing`.
+ */
+framing?: Framing | null,
+/**
  * On a version's clip: the file it cut.
  */
 sha256?: string | null, };
@@ -873,6 +877,10 @@ field?: string | null, path?: string | null,
  * How many frames a video holds at the Edit's rate.
  */
 holds?: number | null, width?: number | null, height?: number | null,
+/**
+ * A video's displayed width divided by its height, including pixel aspect and rotation.
+ */
+display_aspect?: number | null,
 /**
  * Why a render goes on without it: it has no file to read here.
  */
@@ -893,6 +901,10 @@ out?: number | null,
  * A still's duration. None: 3 s.
  */
 frames?: number | null,
+/**
+ * None: as its Edit's `framing`.
+ */
+framing?: Framing | null,
 /**
  * On a version's clip: the file it cut.
  */
@@ -1376,6 +1388,11 @@ export type FoundPackage = { package: string, latest_release: string | null, cre
  * Authoritative update time when the Hub provides it.
  */
 updated_at?: string | null, };
+
+/**
+ * How a clip of another shape lies in its Edit's frame: over all of it, cropped at the middle, or whole, with black beside it.
+ */
+export type Framing = "fill" | "fit";
 
 /**
  * `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). The model of every chat box
@@ -2022,8 +2039,8 @@ ending?: string | null,
  */
 end_failed?: string | null,
 /**
- * An ending rental its Hub took the release of minutes ago and has not said is gone: it may still
- * bill, and Calcifer keeps asking (cl-977).
+ * An ending rental its Hub took the release of minutes ago, which ends its charge, and has not said is
+ * gone: Calcifer keeps asking (cl-977).
  */
 end_unconfirmed?: string | null,
 /**
@@ -4503,7 +4520,11 @@ export type TargetFunction = { function: string, description?: string, };
 /**
  * An Edit's clips as they read now, or as they read when a version of it was rendered.
  */
-export type TimelineNow = { fps: number, tracks: Array<TrackNow>, };
+export type TimelineNow = { fps: number,
+/**
+ * Its frame as its fields said it: its shape, its short edge and how clips of another shape lie in it.
+ */
+aspect_ratio?: string | null, resolution?: string | null, framing?: Framing | null, tracks: Array<TrackNow>, };
 
 export type TimelineSyncCursor = { last_seen_op_id: number, last_seen_undone_uids?: { [key in string]: number }, last_seen_timeline?: JsonValue | null, last_seen_etag: string, };
 
@@ -5361,3 +5382,6 @@ export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:
 
 /** What every run takes without its function declaring it (`tool::RUNTIME_ENVELOPE_FIELDS`). */
 export const RUNTIME_ENVELOPE_FIELDS: readonly string[] = ["profile","attention_backend","attention_kernel","lora_mode","edit_frame"]
+
+/** What a rental costs from the moment its end is asked (`calcifer::ENDING_COSTS`). */
+export const ENDING_COSTS = "It costs nothing more once TensorHub has the request to end it."

@@ -16,10 +16,10 @@ import { warningsOf } from "../canvas/graph"
 import { noHash } from "../canvas/text"
 import { MachineTabs } from "../panels/machines/MachineTabs"
 import { RunsLink } from "../panels/runs/RunsLink"
-import type { KnownProject, Opened, ProjectWarning } from "../api/calcifer"
+import type { KnownProject, ProjectWarning } from "../api/calcifer"
 import type { Project } from "../types"
-import { ProjectCreate } from "../panels/ProjectCreate"
-import { asked, giveUp, newFolder } from "./making"
+import { baseName, ProjectCreate } from "../panels/ProjectCreate"
+import { asked, askNew, type Come, giveUp, newFolder } from "./making"
 import { Icon } from "../ui/Icon"
 import logo from "../ui/logo.png"
 import { DRAWER_TRANSITION, POPOVER_TRANSITION } from "../ui/motion"
@@ -180,9 +180,9 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
   const tabs = tabsOf(order, id, count)
   const hidden = order.filter((row) => !tabs.includes(row))
   const saidOfFile = data?.ofProject ?? []
-  const name = (data?.path ?? folder)?.split(/[/\\]/).filter(Boolean).pop()
-  // The open project before the list has it; at `/`, the one being made, its folder's name as it's typed, at once; else none.
-  const lone = order.some((row) => row.id === id) ? null : id ? (name ?? "…") : making ? (naming || "untitled") : null
+  const name = baseName(data?.path ?? folder ?? "") || undefined
+  // The open project before the list has it; at `/`, the one being made, its folder's name as it's typed, at once, until the list has it; else none.
+  const lone = order.some((row) => (id ? row.id === id : row.path === naming)) ? null : id ? (name ?? "…") : making ? (baseName(naming) || "untitled") : null
   const named = `${id} ${lone} ${order.map((row) => `${row.id}:${row.name}`).join(" ")}`
   const fit = useRef(() => count)
 
@@ -260,7 +260,7 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
           {/* The projects' own +, the strip's end (Paul, 11-16: "connected to the project list"). */}
           <button type="button" className="ptab add" aria-label="New project" title="New project"
             onClick={() => {
-              if (asked.get()?.by !== "drop") asked.set({ by: "plus" })
+              askNew()
               if (id || location.pathname !== "/") navigate("/")
             }}>
             +
@@ -338,7 +338,7 @@ function NewProject() {
       window.removeEventListener("keydown", key, true)
     }
   }, [isPresent])
-  const created = (project: Opened) => {
+  const created = (project: Come) => {
     const ask = asked.get()
     asked.set(null)
     rememberProject(queries, project)
@@ -358,7 +358,6 @@ function NewProject() {
         transition={POPOVER_TRANSITION}
         style={{ pointerEvents: isPresent ? undefined : "none" }}
       >
-        <h2>New project</h2>
         <ProjectCreate autoFocus onCreated={created} onCancel={giveUp} onHolding={hold} />
       </m.section>
     </div>
@@ -452,7 +451,7 @@ function MainMenu({ id, readable, canLock, locking, onLock }: { id: string | nul
       <AnimatePresence>
         {open && (
           <MainMenuNav key="main-menu-nav">
-            <RunsLink to={to("runs")} counted={readable} role="menuitem" onClick={shut} />
+            {id && <RunsLink to={to("runs")} counted={readable} role="menuitem" onClick={shut} />}
             <Link className="tb" role="menuitem" to={to("machines")} onClick={shut}>
               Machines
             </Link>
@@ -773,6 +772,7 @@ export function Shell() {
           <Connectivity />
         </ProjectTabs>
         <MachineTabs to={to} projectId={id} readable={readable} locked={revoked} />
+        {readable && <Notes />}
         <MainMenu id={id} readable={readable} canLock={canLock} locking={locking} onLock={() => void lockProject()} />
       </header>
       {host && (
@@ -805,7 +805,6 @@ export function Shell() {
         )}
       </AnimatePresence>
       {!handle?.drawer && readable && outlet}
-      {readable && <Notes />}
       {readable && <Here project={id} />}
     </div>
     </ProjectReadableProvider>

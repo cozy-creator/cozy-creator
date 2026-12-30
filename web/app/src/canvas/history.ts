@@ -413,11 +413,11 @@ export class PageHistory<S> {
 
   /** What this page asked was refused: the history is as it says. It stays its box's own to undo, and no longer stands in the canvas's way. */
   unmark(target: Target) {
-    const step = this.stepOf(target)
-    if (step) step.onCanvas = false
     const key = keyOf(target)
     this.asked.delete(key)
     const scope = this.stackOf(target)
+    const step = this.stepOf(target)
+    if (step) step.onCanvas = false
     const stack = (this.redos.get(scope) ?? []).filter((held) => keyOf(held) !== key)
     if (stack.length) this.redos.set(scope, stack)
     else this.redos.delete(scope)

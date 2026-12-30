@@ -268,14 +268,7 @@ impl Change {
                     rename_field_mentions(key, after, &mention);
                 }
             }
-            Change::Card { before, after, .. } => {
-                for host in [before, after].into_iter().flatten().filter_map(|card| card.attached_to.as_mut()) {
-                    if let Some(is) = now(host) {
-                        *host = is;
-                    }
-                }
-            }
-            Change::Take { .. } | Change::Metadata { .. } | Change::Renamed { .. } => {}
+            Change::Card { .. } | Change::Take { .. } | Change::Metadata { .. } | Change::Renamed { .. } => {}
         }
         if added {
             called.remove(&was);
@@ -1595,12 +1588,6 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
         _ => None,
     }).collect();
     if let [(name, Some(before), Some(after))] = cards.as_slice() {
-        if before.attached_to != after.attached_to {
-            return match &after.attached_to {
-                Some(host) => format!("Attached {name} to {host}"),
-                None => format!("Detached {name}"),
-            };
-        }
         if before.collapsed != after.collapsed {
             return if after.collapsed { format!("Collapsed {name}") } else { format!("Expanded {name}") };
         }
