@@ -1952,20 +1952,24 @@ impl Calcifer {
                 return Ok(None);
             }
         }
-        let past = lock(&self.past_cancel);
-        if past.contains(id) {
+        // Only a run of Calcifer's own is ever in it. A project's save can take long, and its stop holds up nobody else's.
+        let own = matches!(self.run_store(id.as_str())?, store::RunStore::Maintenance(_));
+        let past = own.then(|| lock(&self.past_cancel));
+        if past.as_ref().is_some_and(|past| past.contains(id)) {
             return Err(Error::Refused(::api::error::Error::conflict("operation_goes_on", "This can't be stopped once it began.")));
         }
+        // Its machine hears it before it's written down: that write may wait for a disk that this very run keeps busy (cl-1906), or for another
+        // program that has the project's file.
+        let there = |row: &Option<RunRow>| row.as_ref().filter(|row| should_stop_at_machine(row.state)).map(|row| row.attempt);
+        let told = there(&self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?);
+        if told.is_some() { self.stop_at_machine(id); }
         let events = self.with_run_store(id.as_str(), |store| store.request_cancel(id.as_str()))?;
         drop(past);
         self.publish(id, events);
         self.wake(id);
         let row = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
-        // Tell the machine immediately in parallel with waking the driver, so a run whose driver is
-        // blocked on attach/send/retry (or a repeated cancel request) still delivers cancel promptly.
-        if row.as_ref().is_some_and(|row| should_stop_at_machine(row.state)) {
-            self.stop_at_machine(id);
-        }
+        // One that was sent meanwhile: its driver may be blocked on attach/send/retry.
+        if there(&row).is_some_and(|attempt| told != Some(attempt)) { self.stop_at_machine(id); }
         Ok(match row {
             Some(row) => Some(self.record(&row)?),
             None => None,
