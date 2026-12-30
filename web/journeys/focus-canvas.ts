@@ -247,6 +247,16 @@ test("a take is looked at, approved and discarded, and Undo in Focus brings it b
     await expect(take(gone)).toBeVisible()
     await expect(take(gone).locator("img, canvas, video")).not.toHaveCount(0)
     await shots.snap(page, "back")
+
+    // Delete takes out the take that's looked at, and the box stays.
+    await take(gone).click()
+    await expect(take(gone)).toHaveAttribute("aria-pressed", "true")
+    await page.keyboard.press("Delete")
+    await expect(take(gone)).toHaveCount(0)
+    await expect(focus).toBeVisible()
+    await expect(take(other)).toBeVisible()
+    await page.keyboard.press("ControlOrMeta+z")
+    await expect(take(gone)).toBeVisible()
     health.assertClean("at the end")
   } finally {
     await page.close()
