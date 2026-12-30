@@ -51,7 +51,8 @@ impl Rented {
         if !known.contains_key(self.home.root()) {
             let read = match std::fs::read(self.file()) {
                 Ok(raw) => serde_json::from_slice(&raw).map_err(|_| unread(format!("{} can't be read", self.file().display())))?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+                // Not remembered: the home may not be there yet, and its list is read once it is.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return f(&mut BTreeMap::new()),
                 Err(error) => return Err(unread(error)),
             };
             known.insert(self.home.root().to_owned(), read);
@@ -85,4 +86,25 @@ pub(crate) fn no_key(why: &str) -> Error {
 
 pub(crate) fn another() -> Error {
     Error::new(Kind::Conflict, "another_machine", "This isn't the machine you rented, so Cozy sent it nothing.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A home that isn't there yet has no list, and that isn't remembered: once it's there, what it says counts, and nothing new is written over it.
+    #[test]
+    fn rentals_are_known_once_the_list_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let [one, other] = ["one", "other"].map(|id| Rented { id: id.into(), home: home.clone() });
+        assert_eq!(one.known().unwrap(), None);
+        std::fs::create_dir_all(home.keys()).unwrap();
+        std::fs::write(one.file(), serde_json::json!({ "one": hex::encode([1; 32]) }).to_string()).unwrap();
+        other.remember(&[2; 32]).unwrap();
+        one.remember(&[3; 32]).unwrap();
+        assert_eq!(one.known().unwrap(), Some(hex::encode([1; 32])));
+        let kept: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(one.file()).unwrap()).unwrap();
+        assert_eq!(kept, BTreeMap::from([("one".to_owned(), hex::encode([1; 32])), ("other".to_owned(), hex::encode([2; 32]))]));
+    }
 }

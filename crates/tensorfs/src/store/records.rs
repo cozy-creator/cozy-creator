@@ -151,7 +151,7 @@ impl Store {
         let mut repos = Vec::new();
         for org in fs::read_dir(&dir).map_err(fail("list", &dir))? {
             let org = org.map_err(fail("list", &dir))?.path();
-            if !org.is_dir() {
+            if !fs::metadata(&org).map_err(fail("stat", &org))?.is_dir() {
                 continue;
             }
             for entry in fs::read_dir(&org).map_err(fail("list", &org))? {

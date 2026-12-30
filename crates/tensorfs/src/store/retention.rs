@@ -678,6 +678,46 @@ mod tests {
         }
     }
 
+    /// A model that's only here is kept by its name and its list. One of them that can't be read says nothing of its weights: nothing is
+    /// deleted then.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_models_weights_stay_when_its_name_or_its_list_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        let weights = store.put_bytes(b"weights").unwrap();
+        let header = crate::format::Header::new(vec![weights.clone()], None, vec![], Default::default()).unwrap();
+        let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let tree = store.put_tree(&crate::format::Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
+        store.update_ref("local/mine", |_| {
+            let mut model = Model::new("local/mine");
+            model.set_lane("1.0.0", "bf16", tree.clone());
+            Some(model)
+        }).unwrap();
+        let clean = || store.collect_garbage(u64::MAX, Duration::ZERO);
+        clean().unwrap();
+        assert!(store.holds(&weights));
+
+        let (names, aside) = (store.root().join("refs").join("local"), dir.path().join("aside"));
+        fs::rename(&names, &aside).unwrap();
+        std::os::unix::fs::symlink(&names, &names).unwrap();
+        assert!(clean().is_err());
+        assert!(store.holds(&weights), "its name can't be read");
+        fs::rename(&names, dir.path().join("loop")).unwrap();
+        fs::rename(&aside, &names).unwrap();
+
+        // A folder opens like a file and fails at its first byte.
+        let list = store.path(&tree).unwrap();
+        fs::rename(&list, &aside).unwrap();
+        fs::create_dir(&list).unwrap();
+        assert!(clean().is_err());
+        assert!(store.holds(&weights), "its list can't be read");
+        fs::remove_dir(&list).unwrap();
+        fs::rename(&aside, &list).unwrap();
+        clean().unwrap();
+        assert!(store.holds(&weights));
+    }
+
     #[test]
     fn a_record_of_use_that_cannot_be_read_stops_nothing() {
         let dir = tempfile::tempdir().unwrap();
