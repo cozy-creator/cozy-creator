@@ -1,6 +1,6 @@
 import { createContext, type Dispatch, type DragEvent, type PointerEvent, type ReactNode, type SetStateAction, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import type { ToolField } from "../api/calcifer"
+import type { Tool, ToolField } from "../api/calcifer"
 import type { Media } from "../types"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
@@ -36,6 +36,9 @@ export interface Bound {
   write(next: unknown): void
   unset(): void
   save(): void
+  /** Another tool's than the box's: what Ctrl+Enter in its words asks for. */
+  tool?: Tool
+  submit?(): void
 }
 
 /** A field of the box itself. */
@@ -116,7 +119,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       view.asset.kind !== "text" &&
       !tool?.no_enhance,
   )
-  const submit = field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined
+  const submit = bound.submit ?? (field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined)
   const text = (
     <>
       <MentionText
@@ -124,6 +127,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
         asset={name}
         place={place}
         field={field}
+        tool={bound.tool}
         value={value}
         label={label}
         missing={missing}
@@ -579,7 +583,7 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
         </>
       )}
       {view.asset?.missing?.some((gone) => held.includes(gone)) && <span className="muted">No longer in this project</span>}
-      <UnsupportedNote unused={(view.asset?.unused ?? []).filter((one) => one.at === place && held.includes(one.mention))} />
+      {!view.asset?.runs?.refused && <UnsupportedNote unused={(view.asset?.unused ?? []).filter((one) => one.at === place && held.includes(one.mention))} />}
     </div>
   )
 }

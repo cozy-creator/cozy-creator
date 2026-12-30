@@ -4,11 +4,45 @@ import { useConnection } from "../app/Connection"
 import { Menu } from "../ui/Menu"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useElement } from "./context"
+import { actionsOn, upscales } from "./finished"
 import { downloadable } from "./Media"
 import { shownOf } from "./shown"
-import { versionIn } from "./versions"
+import { playsOf, versionIn } from "./versions"
 
-/** A right click on a box: Download, its star, a copy of it, its name, and gone. On a take, Download alone. */
+/** What can be done with a finished take, at the top of its menu: what changes it asks for the rest first, what makes something else is a box beside it. */
+function TakeActions({ name, number, x, y, close }: { name: string; number?: number; x: number; y: number; close(): void }) {
+  const store = useCanvasStore()
+  const view = useElement(name)
+  const tools = useSignal(store.tools)
+  const take = number ?? (view && shownOf(view)?.number)
+  const id = take === undefined ? undefined : versionIn(view?.asset, take)?.id
+  const actions = view ? actionsOn(view, tools, number).filter((action) => id || !upscales(action.tool)) : []
+  if (!actions.length) return null
+  return (
+    <>
+      {actions.map((action) => (
+        <button
+          key={action.tool.id}
+          type="button"
+          role="menuitem"
+          title={action.does}
+          data-take-action={action.tool.id}
+          onClick={() => {
+            close()
+            if (action.same && take !== undefined) store.acting.set({ name, number: take, action, x, y })
+            else store.makeFromTake(name, take, action)
+          }}
+        >
+          {action.label}
+        </button>
+      ))}
+      <hr className="asset-menu-sep" role="separator" />
+    </>
+  )
+}
+
+/** A right click on a box, or its "More" button: what can be done with the take it shows, Download, its star, a copy of it, its name, and gone. On a take,
+ *  the first two. */
 export function AssetMenu() {
   const store = useCanvasStore()
   const menu = useSignal(store.menu)
@@ -22,7 +56,7 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
   const close = useCallback(() => store.menu.set(null), [store])
   const asset = view?.asset
   // The box saves as its name, `hei.png`; a take as its version's, `hei.2.png`.
-  const file: MainFile | null | undefined = number === undefined ? view && shownOf(view) : versionIn(asset, number)?.main
+  const file: MainFile | null | undefined = number === undefined ? view && shownOf(view) : playsOf(versionIn(asset, number))
   const download = file && downloadable(file) && store.projectId && (
     <button
       type="button"
@@ -38,12 +72,14 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
   if (number !== undefined) {
     return (
       <Menu x={x} y={y} label={`${name}.${number}'s menu`} close={close}>
+        <TakeActions name={name} number={number} x={x} y={y} close={close} />
         {download}
       </Menu>
     )
   }
   return (
     <Menu x={x} y={y} label={`${name}'s menu`} close={close}>
+      <TakeActions name={name} x={x} y={y} close={close} />
       {download}
       {asset && asset.kind === "text" && (
         <>

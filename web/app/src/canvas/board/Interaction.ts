@@ -7,7 +7,7 @@ import type { CanvasStore, ElementNode } from "../CanvasStore"
 import type { Box } from "../graph"
 import { aspectOf, bodyBox, bodyWidth, NARROWEST, watched, WIDEST } from "../shown"
 import type { Board } from "./Board"
-import type { Camera } from "./Camera"
+import type { Camera, Point } from "./Camera"
 import type { Hit, Part } from "./CardView"
 import {
   activePointerId, INITIAL_GESTURE_STATE, isCameraHeld, PART_TAP_HANDLERS, readingOrder, stepGesture,
@@ -93,13 +93,14 @@ export function createInteraction(o: InteractionOptions): Interaction {
     if (owner) owner.pulled = false
   }
 
-  const tapContextFor = (name: string, modified: boolean): TapContext => ({
+  const tapContextFor = (name: string, modified: boolean, at: Point): TapContext => ({
     name,
     modified,
     remove: (names) => store.remove(names),
     takeToolOff: (id) => store.takeToolOff(id),
     toggleCollapsed: (id) => store.toggleCollapsed(id),
     detachNote: (id) => store.detachNote(id),
+    openMenu: (id) => store.menu.set({ name: id, ...at }),
     showWaited: (id) => { const leads = scene.leadsOf(id); if (leads) store.ports.showWaited(leads.machine, leads.on) },
     cancelNode: (id) => {
       const view = store.get(id), take = view && watched(view)
@@ -168,7 +169,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
       if (!node || !io.federated) return
       const event = native(io.federated), props = o.props()
       props.onNodeClick(event, node)
-      const consumed = PART_TAP_HANDLERS[cmd.part](tapContextFor(cmd.name, cmd.modified))
+      const consumed = PART_TAP_HANDLERS[cmd.part](tapContextFor(cmd.name, cmd.modified, client(event)))
       if (!consumed && cmd.doubleTap) props.onNodeDoubleClick(event, node)
     },
     pane_click: () => o.props().onPaneClick(),

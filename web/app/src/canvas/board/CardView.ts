@@ -10,7 +10,7 @@ import { pictureBox, type Presentation, type SceneNode, type ScenePicture } from
 import type { LatentHandle, Media, MediaHandle, MediaSource, VideoHandle } from "./Media"
 import { ellipsis, Label, type LabelStyle, width, wrap } from "./text"
 
-export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "untool" | "dot" | "waits" | "collapse" | "detach"
+export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "untool" | "dot" | "waits" | "collapse" | "detach" | "more"
 export interface Hit { name: string; part: Part }
 
 /** Every colour comes from the page's tokens (tokens.css), read once per theme. */
@@ -81,7 +81,7 @@ export class CardView {
     this.ground.eventMode = this.ink.eventMode = "none"
     this.pixels.eventMode = this.labels.eventMode = "none"
     this.root.addChild(this.pulseLayer, this.ground, this.pixels, this.ink, this.meterLayer, this.labels)
-    for (const part of ["body", "title", "delete", "cancel", "corner", "untool", "dot", "waits", "collapse", "detach"] as Part[]) {
+    for (const part of ["body", "title", "delete", "cancel", "corner", "untool", "dot", "waits", "collapse", "detach", "more"] as Part[]) {
       const area = new Container({ eventMode: "static" })
       area.hitArea = new Rectangle(0, 0, 0, 0)
       area.cursor = part === "corner" ? "nwse-resize" : part === "body" || part === "dot" ? "default" : "pointer"
@@ -268,7 +268,9 @@ export class CardView {
     const hasControl = !far && !naming && Boolean(node.view.asset)
     const hasCollapse = hasControl && node.view.asset?.kind === "text"
     const hasDetach = hasCollapse && Boolean(show.attachedTo) && (Boolean(state.hover) || node.selected)
-    const controlsWidth = (hasControl ? 30 : 0) + (hasCollapse ? 30 : 0) + (hasDetach ? 30 : 0)
+    // Only on something finished, and only where someone looks: selected by a tap, or under the pointer.
+    const hasMore = hasControl && show.more && (Boolean(state.hover) || node.selected)
+    const controlsWidth = (hasControl ? 30 : 0) + (hasMore ? 30 : 0) + (hasCollapse ? 30 : 0) + (hasDetach ? 30 : 0)
     const hasVersion = !far && !naming && show.version ? width(show.version, SMALL) + 10 : 0
     const room = w - left - controlsWidth - hasVersion
     // A cut name under the pointer is read whole, over its own version and trash.
@@ -294,6 +296,12 @@ export class CardView {
     this.ink.moveTo(x + 6, top + 9).lineTo(x + 20, top + 9).moveTo(x + 10, top + 6).lineTo(x + 16, top + 6)
       .moveTo(x + 8, top + 11).lineTo(x + 9, top + 22).lineTo(x + 17, top + 22).lineTo(x + 18, top + 11).stroke({ width: 1.7, color })
     this.area("delete", { x: x - 2, y: top, w: 28, h: 28 })
+    if (hasMore) {
+      const mx = x - 30, hotMore = state.hover === "more"
+      if (hotMore) this.ink.roundRect(mx - 2, top, 28, 28, 6).fill({ color: colors.ink, alpha: 0.08 })
+      for (const dot of [5, 12, 19]) this.ink.circle(mx + dot, top + 14, 1.9).fill(hotMore ? colors.ink : colors.mute)
+      this.area("more", { x: mx - 2, y: top, w: 28, h: 28 })
+    }
     if (hasCollapse) {
       const cx = x - 30
       const hotCollapse = state.hover === "collapse"

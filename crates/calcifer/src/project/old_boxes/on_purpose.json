@@ -196,5 +196,25 @@
   "fields": {
    "/none/0/refused": "Timeline has no shot `on`."
   }
+ },
+ "swap_plain, in words": {
+  "why": "The same files under the same names: the clip is listed after the picture, as the words name it.",
+  "fields": {
+   "/edit/0/spec/inputs/0/digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+   "/edit/0/spec/inputs/0/field": "prompt.references.0.file",
+   "/edit/0/spec/inputs/0/length": 198,
+   "/edit/0/spec/inputs/0/media_type": "image/png",
+   "/edit/0/spec/inputs/1/digest": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+   "/edit/0/spec/inputs/1/field": "plate",
+   "/edit/0/spec/inputs/1/length": 50938,
+   "/edit/0/spec/inputs/1/media_type": "video/mp4"
+  }
+ },
+ "reads_it": {
+  "why": "A box that has nothing yet and isn't being made is refused before anything is queued (Paul, cl-1919). Before, the render was queued and failed there.",
+  "fields": {
+   "/none/0/ended": null,
+   "/none/0/refused": "reads_it: unmade has no video yet. Render it first, or take it out of the prompt."
+  }
  }
 }

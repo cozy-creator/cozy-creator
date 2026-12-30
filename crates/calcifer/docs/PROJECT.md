@@ -30,15 +30,15 @@ A box is a name and its fields, as `POST /v1/projects/{id}/assets` writes them a
 |---|---|
 | `style`, a text asset: its words go wherever it's mentioned | `{"text": "High-quality Unreal Engine graphics, realistic and detailed."}` |
 | `kyogre_art`, a dropped file: a hidden hash, and words for what mentions it | `{"approved": "65b436d4f9a3", "description": "The original art of Kyogre."}` |
-| `kyogre`, made and approved: it holds that file | `{"tool": "qwen-image-2/image", "prompt": "<style> <kyogre_art> as a realistic creature, front and back on one sheet.", "aspect_ratio": "3:2", "approved": "2aee8c40753d"}` |
-| `clash`, a shot | `{"tool": "minimax-h3/generate", "lora": [{"ref": "hf://someone/wushu", "strength": 0.8}], "prompt": "<style>\n[summary]\n<kyogre> and <groudon> fight on <coast>.\n\n[detailed_description]\n<groudon> slams the ground as in <stomp:48-120>.", "duration_s": 14, "first_frame": "<coast.2>"}` |
+| `kyogre`, made and approved: it holds that file | `{"tool": "qwen-image-2", "prompt": "<style> <kyogre_art> as a realistic creature, front and back on one sheet.", "aspect_ratio": "3:2", "approved": "2aee8c40753d"}` |
+| `clash`, a shot | `{"tool": "minimax-h3", "lora": [{"ref": "hf://someone/wushu", "strength": 0.8}], "prompt": "<style>\n[summary]\n<kyogre> and <groudon> fight on <coast>.\n\n[detailed_description]\n<groudon> slams the ground as in <stomp:48-120>.", "duration_s": 14, "first_frame": "<coast.2>"}` |
 | `edit`, free, with no machine | `{"tool": "cozy/edit", "fps": 24, "timeline": {"tracks": [{"clips": [{"clip": "<awaken>"}, {"clip": "<erupt>", "in": 12, "out": 132}, {"clip": "<title_card>", "frames": 48}]}]}}` |
 
 ## What the platform reads
 
 | Key | Is |
 |---|---|
-| `tool` | A function, in full, in `cozy run`'s grammar: `org/package/function[@release]`, `package/function`, or local code by its path, `./dir/function`, keyed by its directory's name, so moving to the published package re-renders nothing. No `@release` uses what its machine has installed. With none, it's a dropped file, and what it is comes from the file |
+| `tool` | A model, `minimax-h3`, whose words say which function runs (see Keywords), or one function, in full, in `cozy run`'s grammar: `org/package/function[@release]`, `package/function`, or local code by its path, `./dir/function`, keyed by its directory's name, so moving to the published package re-renders nothing. No `@release` uses what its machine has installed. With none, it's a dropped file, and what it is comes from the file |
 | `approved` | The file it holds, by a prefix of its hash. A choice: an upstream change never edits the box. A number-shaped hash is its text |
 | `description` | What it is. It reaches whatever mentions it, and never its own tool. A `<name>` in it stays text, with a warning |
 | `starred` | `true`: a person starred it, and the page's Files lists it first. No input, and no approval |
@@ -66,15 +66,28 @@ A project's `defaults` section (nothing writes it now; a project that had one ke
 
 **A shot's `prompt`** accepts plain prose or MiniMax H3's official template sections (`[summary]`, `[detailed_description]`, `[overall_soundscape]`, `[non_diegetic_music]`). When `[non_diegetic_music]` is omitted, H3 emits `non_diegetic_music: N/A` so it never hallucinates unwanted music. A single shot is at most 15 s (`duration_s`). A package chooses its own internals, such as how many context frames H3 keeps.
 
+## Keywords
+
+A word before a mention asks a model for more than a new picture or video. A package declares its own; `GET /v1/tools` lists them (`workflows`), and the page offers them while `<` is typed.
+
+| In a box of `minimax-h3` | Is |
+|---|---|
+| `<Edit:Clip>` | The clip itself, changed as the words say |
+| `<Motion:Clip> <Mia>` | Mia makes the clip's movements |
+| `<Style:Clip>` | The whole clip in another look, told in words or shown by a picture |
+| `<Swap:Clip> <Mia>` | Mia in the place of the person in the clip |
+
+In any model's box: `<Upscale:Clip>`, `<Cutout:Photo>` (no background), `<Orbit:Mia>` (once round), `<Caption:Photo>`. The model's own function does it, else the best ranked built-in package that can, else an installed one that declares the word, which the project then keeps on that computer. A word that nothing knows is refused. `<Clip>` alone is a reference for something new. The range and the version stay: `<Edit:Clip.3:0-240>`. Two different keywords in one prompt are refused, and so is one without what it needs beside it. A project's state says what each box runs (`runs`).
+
 ## Mentions
 
 `<name>` in any input makes that asset an input.
 
-**By version.** `<name>` is what it stands on, approved else newest, and moves with it. `<name.2>` is version 2, whatever else happens to it. `<self.2>` is a version of the asset whose text it is, which is how a box edits its own picture. A version number is never reused, so one stays what it says when others go. Neither is a dependency: nothing waits for it and it closes no cycle. `<self>` alone is refused (`input_missing`): it would change its own input with every render. A version deleted or never made warns and is omitted so inference still runs; `reclaim` keeps every file a `<name.N>` names. Names match in any case, and a name can't end in `.` and digits or be `self`: one already in a project goes on working, and `<foo.2>` reads the asset called that.
+**By version.** `<name>` is what it stands on, approved else newest, and moves with it. `<name.2>` is version 2, whatever else happens to it. `<self.2>` is a version of the asset whose text it is, which is how a box edits its own picture. A version number is never reused, so one stays what it says when others go. Neither is a dependency: nothing waits for it and it closes no cycle. `<self>` alone is refused (`input_missing`): it would change its own input with every render. A version deleted or never made is refused like any name that names nothing; `reclaim` keeps every file a `<name.N>` names. Names match in any case, and a name can't end in `.` and digits or be `self`: one already in a project goes on working, and `<foo.2>` reads the asset called that.
 
 - **A package's own tags:** its tool declares them (`with_tool_reserved`). In the text of an asset that function makes, each stays text in any case, and reaches it unchanged. A project naming something the same is warned at the name, and `<d>` is the tag.
 - **What can't be a name** is text, with no warning, as `<Picture 1>` and `</d>` are.
-- **A name that names nothing** emits a warning and is omitted from the bound prompt (or leaves a slot empty) so inference still runs: `<Image-1> is no longer in the project, so Cozy continued without it.`, with `did you mean <kyogre>?` when it's close (or `<Image-1> was deleted, so Cozy continued without it.`). `status` and project warnings surface it ahead of a render. Until a function is read, at its first render, its assets' are held back, because they may be its tags. An approved asset runs nothing unless you name it. An edit leaves out a clip it can't read. Only bare `<self>` (without a fixed version) is refused with `input_missing`.
+- **A name that doesn't work** is refused before anything is queued (`reference_broken`), and its box says so at rest (`runs.refused`), with what helps: a name that names nothing (`Image-1 was deleted. Take it out of the prompt, or bring it back with Undo.`, `There's no kyogr in this project. Did you mean kyogre?`), a file of a kind that isn't taken there, a box that has nothing yet and isn't being made, a part that a video doesn't have, and more files than the model takes. What a rewriter chooses to leave out isn't. A chat, and a model that takes only words, is sent a word in angle brackets that never was a name (`<div>`) as it stands. A shot of a timeline is checked as it's made. An approved asset runs nothing unless you name it. An edit leaves out a clip it can't read. Bare `<self>` (without a fixed version) is refused with `input_missing`.
 - **A cycle:** a mention that closes one stays plain text, with a warning, and both still render.
 
 **What a reader gets of what it mentions:** in a prompt, its file and `description`, under the key the mention spells (`Amy`, `Amy.2`, `page.cleaned`, `walk:48-120`), in the prompt's own `references`; in a slot, its file, with its `description` and its version's extras (`latents`) when the slot takes them and the same package made it. Whatever tool made it, a reader sees only that. What made it, its `prompt`, is for its maker alone, and never crosses a mention.

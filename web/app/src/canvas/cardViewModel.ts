@@ -7,6 +7,7 @@ import {
   isOutpaintRect,
   parseEditFrame,
 } from "./cropMath"
+import { isEdit } from "./controls"
 import { stripRolePrefix } from "./ranges"
 import { ratioWords } from "./ratios"
 import {
@@ -25,6 +26,9 @@ import { onlyHere, type PageFiles } from "./pageFiles"
 import type { NodeRecord } from "./state"
 import { isVideoTimelineNode } from "./timeline/opens"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
+
+/** An empty box for a picture, a video or a sound whose model was taken off: it asks for one. */
+const wantsModel = (asset: Asset) => ["image", "video", "audio"].includes(asset.kind) && !asset.fields?.character && !asset.sha256 && !asset.prefixes?.some((version) => !version.failure)
 
 /** How wide a picture is asked for while the canvas is drawn in on it. */
 export const HERE_THUMB = 960
@@ -239,7 +243,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
   const name = input.name ?? view.localName
   const asset = view.asset
   const here = Boolean(view.ui.here)
-  const cut = Boolean(asset?.timeline)
+  const cut = isEdit(asset)
   const isEditingWords = Boolean(view.ui.hereWords)
   const isWatching = Boolean(watched(view))
   const shown = shownOf(view)
@@ -448,7 +452,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     inFrameMode,
     showCorner,
     showFocusActions: !cut && !isTimeline,
-    showToolLine: Boolean(here && !isCropping && !isTimeline && asset?.tool && (isEditingWords || cut)),
+    showToolLine: Boolean(here && !isCropping && !isTimeline && asset && !cut && (asset.tool ? isEditingWords : wantsModel(asset))),
     showTakeDetails,
     inspectedVersion: showTakeDetails ? (failedTake?.number ?? shown?.number) : undefined,
     showShapeLine: Boolean(here && !isCropping && !isTimeline && asset && asset.kind !== "image" && !isEditingWords && !looking),

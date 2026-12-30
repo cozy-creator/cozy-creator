@@ -2,15 +2,16 @@
 import type { Asset } from "../../api/calcifer"
 import { canonicalToolId } from "../autoRoute"
 import { onlyHere } from "../pageFiles"
-import { orbitOf, shownOf, valueIn, valuesOf, viewedFailedVersion } from "../shown"
+import { orbitOf, selectedOf, shownOf, valueIn, valuesOf, viewedFailedVersion } from "../shown"
 import type { NodeRecord } from "../state"
 import { addShotAndClip, initialPlanV2, MAX_SHOT_FRAMES, maxKeyframeSeconds, rateOf, type ShotKeyframe, type VideoPlanV2 } from "./videoPlan"
 
 export const FIELD = "video_timeline"
-const TOOL = "minimax-h3/generate"
+/** The model, and its function where a box names that: from a file or `cozy apply`. */
+const TOOLS = ["minimax-h3", "minimax-h3/generate"]
 
 /** Whether `tool` makes shots of a timeline out of words. */
-export const timelineTool = (tool: string | null | undefined): boolean => typeof tool === "string" && canonicalToolId(tool) === TOOL
+export const timelineTool = (tool: string | null | undefined): boolean => typeof tool === "string" && TOOLS.includes(canonicalToolId(tool))
 export const makesShots = (asset: Asset | null | undefined): boolean => asset?.kind === "video" && !asset.timeline && timelineTool(asset.tool)
 
 /** What the timeline's page shows of the box itself, and what kind of box it is: set, nothing is lost there. */
@@ -77,3 +78,6 @@ function planFromWords(view: NodeRecord, chosen: Readonly<Record<string, unknown
     clips: made.clips.map((clip) => ({ ...clip, out: frames })),
   }
 }
+
+/** The file that a box let go on a timeline puts into its plan: the take itself, as its mention reads it. A picked upscale is only what it plays. */
+export const droppedFile = (dropped: NodeRecord) => selectedOf(dropped)

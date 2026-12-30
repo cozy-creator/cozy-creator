@@ -315,7 +315,7 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vm.plays, false)
     assert.equal(vm.footerRoom, 0)
     assert.equal(vm.showFocusActions, false)
-    assert.equal(vm.showToolLine, true)
+    assert.equal(vm.showToolLine, false)
     assert.equal(vm.showTakeDetails, false)
     assert.equal(vm.showUnder, false)
     assert.ok(classesOf(vm).has("edits"))
@@ -601,7 +601,7 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
   it("9b. a video box with a timeline shows it, or its chat; an ordinary one keeps its page", () => {
     const plan = { version: 2, fps: { num: 24, den: 1 }, frames: 0, shots: [], clips: [] }
     const box = (ui, fields = {}) => makeNode({ asset: makeAsset({ kind: "video", tool: VIDEO_TOOL.id, fields }), ui: { here: true, ...ui } })
-    for (const node of [box({}, { video_timeline: plan }), box({ hereWords: true }, { video_timeline: plan }), { ...box({ newTimeline: true }), asset: makeAsset({ kind: "video", tool: "_/minimax-h3/generate" }) }]) {
+    for (const node of [box({}, { video_timeline: plan }), box({ hereWords: true }, { video_timeline: plan }), { ...box({ newTimeline: true }), asset: makeAsset({ kind: "video", tool: "_/minimax-h3" }) }]) {
       const vm = derive(node)
       assert.deepEqual(vm.surface, { kind: "video_timeline", isWatching: false })
       assert.deepEqual([vm.editing, vm.showCorner, vm.showToolLine, vm.showAssetEdit, vm.showUnder, vm.footerRoom], [false, false, false, false, false, 0])

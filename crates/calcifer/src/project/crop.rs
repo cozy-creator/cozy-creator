@@ -42,6 +42,9 @@ struct CropAssetRequest {
     /// Optional explicit version number to crop; defaults to the asset's standing version.
     #[serde(default)]
     version: Option<u32>,
+    /// An upscale's id, where that's what is shown: it's cut in place of its take's own file.
+    #[serde(default)]
+    upscale: Option<String>,
     /// Normalized `[0, 1)` left edge in source image coordinates.
     x: f64,
     /// Normalized `[0, 1)` top edge in source image coordinates.
@@ -143,9 +146,13 @@ fn resolve_source_image(
     stand: &[format::Standing],
     i: usize,
     version: Option<u32>,
+    upscale: Option<&str>,
 ) -> Result<(String, PathBuf), Error> {
     let asset = &doc.assets[i];
     let files = match version {
+        _ if let Some(id) = upscale => {
+            lock.asset(&asset.name).and_then(|held| held.upscale(id)).ok_or_else(|| super::upscales::unknown(&asset.name))?.files.clone()
+        }
         Some(number) => doc.version_files(i, number, lock).ok_or_else(|| {
             Error::new(
                 Kind::NotFound,
@@ -242,7 +249,7 @@ pub(super) async fn crop_asset(
     let i = super::find(&doc, &name).map_err(Refusal)?;
     let canonical_name = doc.assets[i].name.clone();
     let (_, source_path) =
-        resolve_source_image(&project.folder, &doc, &lock, &stand, i, asked.version)
+        resolve_source_image(&project.folder, &doc, &lock, &stand, i, asked.version, asked.upscale.as_deref())
             .map_err(Refusal)?;
 
     let files_dir = project.folder.dir.join(folder::FILES);
@@ -914,7 +921,7 @@ mod tests {
         let stand = doc.stand(&lock);
         let idx = doc.find("hero").unwrap();
         let (resolved_sha, resolved_path) =
-            resolve_source_image(&folder, &doc, &lock, &stand, idx, None).unwrap();
+            resolve_source_image(&folder, &doc, &lock, &stand, idx, None, None).unwrap();
         assert_eq!(resolved_sha, v1_kept.file.sha256);
 
         let v2_staged = crop_image_to_temp(
@@ -970,6 +977,7 @@ mod tests {
             &stand_after,
             doc_after.find("hero").unwrap(),
             Some(1),
+            None,
         )
         .unwrap();
         assert_eq!(v1_again_sha, v1_kept.file.sha256);
@@ -993,5 +1001,25 @@ mod tests {
         let held_after_v3 = lock_after_v3.asset("hero").unwrap();
         assert_eq!(held_after_v3.versions.len(), 3);
         assert!(!held_after_v3.versions[2].imported);
+
+        // An upscale of v1 is cut from its own file, by its id.
+        let take = held_after_v3.versions[0].id.clone();
+        let large = encode_webp_rgba(&make_pattern_rgba(64, 48, true), 64, 48).unwrap();
+        let staged = stage_webp_bytes(&files_dir, &large, 64, 48, 0.0).unwrap();
+        let kept = folder.take_staged(staged.temp, staged.sha256).unwrap();
+        folder.update_lock(|lock| {
+            let row = lock.files.entry(kept.file.sha256.clone()).or_default();
+            (row.sha256, row.path, row.here) = (kept.file.sha256.clone(), kept.file.path.clone(), true);
+            let upscale_of = Some(folder::UpscaleOf { take, ..Default::default() });
+            let mut version = folder::Version { id: "larger".into(), files: folder::Files::from([("image".to_owned(), kept.file.sha256.clone())]), upscale_of, ..Default::default() };
+            version.number = lock.number_for("hero", "image", &version);
+            lock.asset_mut("hero", "image").list(version);
+        }).unwrap();
+        let (doc, lock) = (Doc::load(&folder).unwrap(), folder.lock().unwrap());
+        let stand = doc.stand(&lock);
+        let source = |upscale| resolve_source_image(&folder, &doc, &lock, &stand, doc.find("hero").unwrap(), Some(1), upscale);
+        assert_eq!(source(Some("larger")).unwrap().0, kept.file.sha256);
+        assert_eq!(source(None).unwrap().0, v1_kept.file.sha256);
+        assert_eq!(source(Some("gone")).unwrap_err().code, "upscale_unknown");
     }
 }

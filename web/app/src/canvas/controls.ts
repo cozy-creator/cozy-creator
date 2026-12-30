@@ -11,6 +11,8 @@ export const TEXT_TOOL: Tool = { id: "text", package: "cozy", package_title: "Co
 export const CHARACTER_TOOL: Tool = { ...TEXT_TOOL, id: "character", name: "Character", label: "Character", makes: "image" }
 /** The Video Timeline, Calcifer's own tool: its list says what it asks for (`tool::edit`). */
 export const EDIT = "cozy/edit"
+/** A Timeline has no model, and nothing on it makes it another box. */
+export const isEdit = (asset: Asset | undefined) => Boolean(asset?.timeline) || asset?.tool === EDIT
 
 /** A row's members, from what rows hold: what says the most, and each number, the first adding up. What else a row holds stays, unseen. */
 function membersOf(rows: Row[]): ToolField[] {
@@ -68,7 +70,19 @@ export function fieldsOf(asset: Asset, tools: Map<string, Tool>): ToolField[] {
     const fixed = value != null && !(typeof value === "string" && value.toLowerCase() === "auto")
     return { ...field, default: value, auto: Boolean(field.auto && !fixed), ...(field.members ? { members: visible(field.members) } : {}) }
   })
-  return visible(tool ? tool.fields : fromFields(asset.fields ?? {}))
+  return visible(tool ? asked(tool, asset, tools) : fromFields(asset.fields ?? {}))
+}
+
+/** Of a model, what the function takes that its box's words ask for now (`asset.runs`), its words always; the file they mention for it is in them. */
+function asked(model: Tool, asset: Asset, tools: Map<string, Tool>): ToolField[] {
+  const runs = !model.function && asset.runs?.tool ? tools.get(asset.runs.tool) : undefined
+  if (!runs) return model.fields
+  const from = new Set(runs.workflows?.map((flow) => flow.field))
+  // What comes with the word stands for what the function would do by itself.
+  const sets = runs.workflows?.find((flow) => flow.keyword === asset.runs?.keyword)?.sets ?? {}
+  const fields = runs.fields.filter((field) => field.type === "prompt" || !from.has(field.field)).map((field) => (field.field in sets ? { ...field, default: sets[field.field] as ToolField["default"] } : field))
+  const words = mainText(model.fields)
+  return words && !fields.some((field) => field.field === words.field) ? [words, ...fields] : fields
 }
 
 export const empty = (value: unknown) => value === undefined || value === null || value === "" || (Array.isArray(value) && !value.length)

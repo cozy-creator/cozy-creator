@@ -670,11 +670,7 @@ pub fn tool_of(tool_id: &str) -> Option<Tool> {
     let parsed = Published::parse(plain).ok()?;
     let builtin = find(&parsed.package)?;
     let tools = builtin.tools();
-    match parsed.function.as_deref() {
-        Some(function) => tools.into_iter().find(|tool| tool.function == function),
-        None if tools.len() == 1 => tools.into_iter().next(),
-        None => None,
-    }
+    tool::named_in(tools, parsed.function.as_deref())
 }
 
 /// Whether this build can run the built-in callable `tool_id` (`flux.3-klein/image`,

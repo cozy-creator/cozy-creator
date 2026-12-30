@@ -10,6 +10,7 @@ use crate::{
     choices,
     interface::{Callable, Constraints, Field, Interface, Snap, Struct, Type, When, Wire},
     names::shown,
+    workflow::{Flow, Workflows},
 };
 pub use crate::interface::ToolRole;
 
@@ -343,9 +344,10 @@ pub struct UninstalledPackage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Tool {
-    /// What a box names as its `tool`: `qwen-image-2/image`, `acme/sketchlab/draw`.
+    /// What a box names as its `tool`: a model, `minimax-h3`, or one function of it, `minimax-h3/edit`.
     pub id: String,
     pub package: String,
+    /// Empty: a model. Its boxes' words say which of its functions runs (`workflows`), and `fields` are what any of those takes.
     pub function: String,
     /// The release this box was read from: the one its machine holds, else the Hub's newest.
     pub release: String,
@@ -415,6 +417,9 @@ pub struct Tool {
     /// allowing `GET /v1/tools` to emit a single unique `cozy/auto` descriptor without colliding IDs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub kind_fields: BTreeMap<String, Vec<ToolField>>,
+    /// The words before a mention that ask for a function: a model's own, or this function's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<Flow>,
 }
 
 impl Tool {
@@ -666,6 +671,7 @@ pub fn edit() -> Tool {
         supports_edit: None,
         router_priority: 0,
         kind_fields: BTreeMap::new(),
+        workflows: vec![],
         fields: vec![
             ToolField { field: "timeline".to_owned(), ty: FieldType::Timeline, label: "Video Timeline".to_owned(), ..ToolField::default() },
             edit_rates(),
@@ -798,6 +804,7 @@ pub fn auto_tool(kind: &str) -> Tool {
         supports_edit: Some(true),
         router_priority: 0,
         kind_fields: BTreeMap::new(),
+        workflows: vec![],
         fields,
     }
 }
@@ -1146,7 +1153,59 @@ pub fn is_single_image_result_json(entry: &Value) -> bool {
 /// pyproject's description, which spells its name (`title`).
 pub fn tools_of(package: &str, release: &str, interface: &Interface, summary: &str) -> Vec<Tool> {
     let callables = interface.public().into_iter().filter_map(|name| interface.callables.iter().find(|c| c.name == name));
-    callables.filter_map(|callable| tool_of(package, release, interface, callable, summary)).collect()
+    let mut tools: Vec<Tool> = callables.filter_map(|callable| tool_of(package, release, interface, callable, summary)).collect();
+    let flows = Workflows::of(interface);
+    for tool in &mut tools {
+        tool.workflows = flows.flows.iter().filter(|flow| flow.function == tool.function).cloned().collect();
+    }
+    let model = model_of(&tools, &flows);
+    for tool in &mut tools {
+        // Its model's boxes lead to it, or something finished offers it.
+        tool.hidden_in_palette |= model.is_some() && flows.leads(&tool.function) || tool.workflows.iter().any(|flow| flow.workflow.on_take);
+    }
+    tools.extend(model);
+    tools
+}
+
+/// The model that `tools`, one package's, belong to: what a new box holds. None: they only work on something finished, or none is offered.
+fn model_of(tools: &[Tool], flows: &Workflows) -> Option<Tool> {
+    let ordinary = |tool: &Tool| flows.ordinary.get(&tool.makes) == Some(&tool.function) && flows.leads(&tool.function);
+    let first = tools.iter().filter(|tool| ordinary(tool) && !tool.hidden_in_palette).max_by_key(|tool| (tool.router_priority, tool.makes == "video"))?.clone();
+    // What each kind's boxes can hold: the ordinary function's fields, then what only the others have. A file of theirs comes from the words.
+    let mut kinds: BTreeMap<String, Vec<ToolField>> = BTreeMap::new();
+    let mut models = first.models.clone();
+    let (mains, others): (Vec<&Tool>, Vec<&Tool>) = tools.iter().filter(|tool| flows.leads(&tool.function)).partition(|tool| ordinary(tool));
+    for tool in mains.into_iter().chain(others) {
+        let fields = kinds.entry(tool.makes.clone()).or_default();
+        // The file that a word is for comes from the words.
+        for field in tool.fields.iter().filter(|field| field.ty == FieldType::Prompt || !tool.workflows.iter().any(|flow| flow.workflow.field == field.field)) {
+            if !fields.iter().any(|held| held.field == field.field) {
+                fields.push(ToolField { required: field.required && ordinary(tool), ..field.clone() });
+            }
+        }
+        for slot in &tool.models {
+            if !models.iter().any(|held| held.slot == slot.slot) {
+                models.push(slot.clone());
+            }
+        }
+    }
+    let fields = kinds.get(&first.makes).cloned().unwrap_or_default();
+    Some(Tool {
+        id: first.package.clone(),
+        function: String::new(),
+        label: first.package_title.clone(),
+        fields,
+        models,
+        kind_fields: if kinds.len() > 1 { kinds } else { BTreeMap::new() },
+        workflows: flows.flows.clone(),
+        ..first
+    })
+}
+
+/// `tools`, one package's, by the function named; none: the model, or the only one.
+pub fn named_in(tools: Vec<Tool>, function: Option<&str>) -> Option<Tool> {
+    let alone = tools.len() == 1;
+    tools.into_iter().find(|tool| tool.function == function.unwrap_or_default() || alone && function.is_none())
 }
 
 fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Callable, summary: &str) -> Option<Tool> {
@@ -1247,6 +1306,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         supports_edit,
         router_priority,
         kind_fields: BTreeMap::new(),
+        workflows: vec![],
     })
 }
 
@@ -1810,7 +1870,7 @@ mod tests {
         });
         let iface = Interface::parse(&doc).expect("valid interface");
         let tools = tools_of("_/qwen-image-2", "0.17.0", &iface, "Qwen-Image 2.1");
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(), ["qwen-image-2/image", "qwen-image-2"], "its function and its model");
         assert!(
             tools[0].fields.iter().all(|f| f.field != "keep_unchanged"),
             "older Hub manifest must not expose retired keep_unchanged toggle: {:?}",
@@ -1989,10 +2049,18 @@ mod tests {
             let caption = iface.callables.iter().find(|c| c.name == "caption").expect("caption");
             assert!(!caption.ephemeral, "{pkg}/caption must not be ephemeral");
         }
-        // A box that is a caption keeps its tool; the page offers none (cl-1742).
+        // A model is offered, and none of the functions its boxes' words lead to. A box that is a caption keeps its tool (cl-1742).
         let offered = |id: &str| crate::builtins::tool_of(id).is_some_and(|tool| !tool.hidden_in_palette);
         assert!(crate::builtins::tool_of("qwen3/caption").is_some());
-        assert_eq!(["qwen3/caption", "qwen3.5/caption", "qwen4/caption", "qwen3/write", "qwen4/write"].map(offered), [false, false, false, true, true]);
+        assert_eq!(["qwen3/caption", "qwen4/caption", "qwen3/write", "qwen4/write", "qwen3", "qwen4"].map(offered), [false, false, false, false, true, true]);
+        assert_eq!(["minimax-h3", "ltx-2.5", "minimax-h3/generate", "minimax-h3/edit", "minimax-h3/upscale", "seedvr2/upscale", "birefnet/remove_background"].map(offered), [true, true, false, false, false, false, false]);
+        assert!(crate::builtins::tool_of("seedvr2").is_none(), "it only works on something finished");
+        let h3 = crate::builtins::tool_of("minimax-h3").unwrap();
+        let has = |field: &str| h3.fields.iter().any(|held| held.field == field);
+        assert_eq!((h3.function.as_str(), h3.makes.as_str(), h3.name.as_str()), ("", "video", "shot_1"));
+        assert!(has("first_frame") && has("edit") && !has("plate") && !has("video"), "what a new video or an edit asks for, but no file that a word is for");
+        let slot = |name: &str| h3.models.iter().filter(|held| crate::model_ref::slot_leaf(&held.slot) == name).map(|held| held.default.clone()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!((slot("base_model").len(), slot("motion_transfer").len()), (1, 1), "one base model for all of them, and an edit's own LoRA beside it");
         assert!(
             crate::builtins::find("qwen4")
                 .unwrap()
@@ -2023,7 +2091,7 @@ mod tests {
         });
         let iface = Interface::parse(&doc).expect("valid interface");
         let tools = tools_of("acme/order-test", "1.0.0", &iface, "Order Test");
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(), ["acme/order-test/render", "acme/order-test"]);
         assert_eq!(tools[0].router_priority, 0);
         let te = tools[0].models.iter().find(|m| m.slot == "text_encoder").unwrap();
         let dit = tools[0].models.iter().find(|m| m.slot == "model").unwrap();

@@ -508,6 +508,8 @@ fn a_render_planned_before_a_merge_is_asked_again() {
                 put_box(&f.b, id_of(B, n), name, prompt);
             }
             edit(&f.b, |_, written| written.boxes.iter_mut().for_each(|held| held.set("tool", json!("flux.3-klein/image"))));
+            import_on(&f.b, "hero", b"B take 1");
+            import_on(&f.b, "old_v1", b"An old one");
             let (api, project, b) = open(&f, &f.b);
             rental(&api, f.home.path());
             let asks = |name: &str| {

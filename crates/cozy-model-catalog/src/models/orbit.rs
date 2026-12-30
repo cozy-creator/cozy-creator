@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{
     AspectRatio, CallSpec, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput,
-    PromptingSpec, RuntimeKind, SlotKind, SlotSpec, ToolRole, entrypoint_spec,
+    PromptingSpec, RuntimeKind, SlotKind, SlotSpec, ToolRole, WorkflowSpec, entrypoint_spec,
 };
 
 use crate::models::minimax_h3::H3Quality;
@@ -47,6 +47,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[entrypoint_spec::<OrbitInput>(OutputKin
     .with_accelerator(false)
     .with_step_yieldable(true)
     .with_tool("Orbit", "video")
+    .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Orbit", "prompt", &["image", "character"], "The camera goes once all the way round it") }])
     .with_role(ToolRole::Orbit)
     .with_result_json(VIDEO_WARNINGS_OPT_RESULT_JSON)
     .with_calls(ORBIT_CALLS)];

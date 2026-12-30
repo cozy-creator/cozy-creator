@@ -235,7 +235,7 @@ fn context(
 ) -> Result<Value, Error> {
     let asset = &doc.assets[asset_idx];
     let fields = schema.map(|tool| tool.fields.as_slice());
-    let written = asset.written.as_ref().unwrap_or(&asset.inputs);
+    let written = asset.typed();
     let (original, primary) = saved_field(written, fields, &asked.field)?;
     let stand = doc.stand(lock);
     let enhanced_in_force = primary
@@ -253,7 +253,7 @@ fn context(
     let manual_neg = primary
         .then(|| written.get("negative_prompt").and_then(Value::as_str))
         .flatten();
-    let tool_id = asset.tool.clone().unwrap_or_default();
+    let tool_id = asset.holds().unwrap_or_default().to_owned();
     let is_auto = tool::is_auto(&tool_id);
     let raw_model = infer_asset_model(asset);
     let private_model = raw_model

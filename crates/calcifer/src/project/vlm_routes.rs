@@ -582,6 +582,8 @@ pub(super) fn resolve_tool_interface(
     };
     let ep_name = parsed
         .function
+        // A model: what makes a new one of the kind it's for.
+        .or_else(|| ::api::workflow::Workflows::of(&iface).main().map(str::to_owned))
         .or_else(|| iface.callables.first().map(|c| c.name.clone()))?;
     if !iface.callables.iter().any(|c| c.name == ep_name) {
         return None;
@@ -719,6 +721,9 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
         {
             return Ok(json!({ "status": "off" }));
         }
+        if let Some(refused) = asset.refusal() {
+            return Ok(json!({ "status": "skipped", "note": refused.into_message() }));
+        }
         let Some((package, title, entrypoint, iface)) =
             resolve_tool_interface(&api, tool_id)
         else {
@@ -806,10 +811,12 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
             inline: &[],
             enhanced: None,
         };
-        let Some((bundle, canonical)) =
-            compile_project_bundle(&call, &effective_pinned).map_err(Refusal)?
-        else {
-            return Ok(json!({ "status": "skipped", "note": "Write a prompt first." }));
+        let (bundle, canonical) = match compile_project_bundle(&call, &effective_pinned) {
+            Ok(Some(compiled)) => compiled,
+            Ok(None) => return Ok(json!({ "status": "skipped", "note": "Write a prompt first." })),
+            // Its box says that already.
+            Err(refused) if refused.code == binder::BROKEN => return Ok(json!({ "status": "skipped", "note": refused.into_message() })),
+            Err(refused) => return Err(Refusal(refused)),
         };
 
         let made = asset.made.clone();

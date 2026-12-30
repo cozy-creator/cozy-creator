@@ -524,6 +524,9 @@ pub struct InvocationPlan {
     /// - `None` (legacy external `.wasm` / official upsampler) defaults to all `mentioned` assets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<Vec<SelectedRef>>,
+    /// What the words ask for where they don't say it by a keyword (`cl-1912`). None: a new video or picture, or nothing was left to choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<crate::workflow::WorkflowChoice>,
     /// Inferred parameter overrides for user-unset `inferable_params`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Value>,

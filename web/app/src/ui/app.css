@@ -1866,24 +1866,31 @@ video.preview.on {
   line-height: 1.45;
 }
 .status.new-notice {
+  max-width: 860px;
   border-color: var(--line2);
 }
-.status.slow-notice p {
+.status.new-notice > p {
+  padding-right: 34px;
+}
+.status.slow-notice p,
+.status.new-notice p {
   margin: 0;
 }
-/* What changes a clip that this box only makes a new video from: quiet, on one line where there's room. */
-.status.clip-line {
+/* What a box's words are taken for: quiet, on one line where there's room. */
+.status.runs-line {
   position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
   margin: 6px 0;
-  padding-right: 40px;
   color: var(--mute);
 }
-.status.clip-line p {
+.status.runs-line p {
   margin: 0;
+}
+.status.runs-line p[role="alert"] {
+  color: var(--bad);
 }
 .status.slow-notice > p:first-child {
   padding-right: 34px;

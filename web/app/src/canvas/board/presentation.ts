@@ -10,8 +10,9 @@ import {
   type NodeRecord,
 } from "../CanvasStore"
 import { compactAutoWords, shapeFallback } from "../cardViewModel"
+import { actionsOn } from "../finished"
 import type { Box } from "../graph"
-import { fieldsOf } from "../controls"
+import { fieldsOf, isEdit } from "../controls"
 import { onlyHere } from "../pageFiles"
 import { lookupTool } from "../autoRoute"
 import { ratioWords } from "../ratios"
@@ -24,6 +25,7 @@ import { type NodeState, viewState } from "../StateDot"
 import { aspectOf, displayAspect, HEAD, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf, whyFailed } from "../shown"
 import { streamedWords } from "../streamed"
 import { clock, lineAt, mentionsIn } from "../text"
+import { pickedUpscale, versionIn } from "../versions"
 
 export interface RunContext {
   run?: Run
@@ -101,6 +103,8 @@ export interface Presentation {
   duration: string
   /** Its file says it turns, not plays (xs-180): marked at rest, as before the board (cl-1131). */
   orbit: boolean
+  /** What it shows is finished, and something can be done with it. */
+  more: boolean
   /** Plain un-tooled Text note: receives subtle note styling on canvas. */
   plainNote: boolean
   /** Host node name when attached to another node's right edge. */
@@ -240,22 +244,23 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   else if (!output && asset?.fields?.character) {
     const count = characterOf(valueIn(view, "character"))?.raws.length
     note = count ? `${count} photo${count === 1 ? "" : "s"}` : "Drop photos here"
-  } else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : store.chatOf(name) ? "Double-click to chat" : "" : ""
+  } else if (!output && !words) note = isEdit(asset) ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : store.chatOf(name) ? "Double-click to chat" : "" : ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)
   const struck = literalWords ? [] : mentionsIn(words).filter((mention) => asset?.missing?.includes(mention) || unused.includes(mention) || store.mentionOf(mention, name)?.gone)
   return {
     struck, literalWords,
     title: view.localName,
-    version: asset?.kind !== "text" && shown?.number !== undefined ? `v${shown.number}` : undefined,
+    version: asset?.kind !== "text" && shown?.number !== undefined ? [`v${shown.number}`, pickedUpscale(versionIn(asset, shown.number))?.size].filter(Boolean).join(" · ") : undefined,
     state: view.entity ? view.ui.linked === "failed" ? "failed" : view.ui.linked === "making" ? "running" : null : viewState(view),
     unseen: asset?.unseen?.length ?? 0, kind, picture: output, references, words, note,
     unused,
     error: view.ui.refused,
-    tool: asset?.tool ? tool ? toolName(tool) : asset.tool : "",
+    tool: asset?.tool && !isEdit(asset) ? tool ? toolName(tool) : asset.tool : "",
     toolFields: tool?.fields,
-    shape: shapeOf(view, tools), from, progress,
+    shape: shapeOf(view, tools), from: isEdit(asset) ? "Timeline" : from, progress,
     duration: shown?.duration_ms ? clock(shown.duration_ms) : "",
     orbit: shown?.field === "video" && !shown.absent && orbitOf(shown) !== null,
+    more: !onItsWay && actionsOn(view, tools).length > 0,
     plainNote: isPlainTextNode(asset),
     attachedTo: view.ui.attachedTo,
     collapsed: Boolean(view.ui.collapsed && asset?.kind === "text"),

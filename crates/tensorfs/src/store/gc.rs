@@ -586,7 +586,7 @@ impl Store {
             let name = lane.name(&names);
             let idle = lane.used.elapsed().unwrap_or_default();
             let why = if need == u64::MAX { "explicit collection".into() } else { format!("the disk {} short", size(need)) };
-            tracing::info!("tensorfs: evicted {name}: {}, idle {} min, {why}", size(*bytes), idle.as_secs() / 60);
+            tracing::info!("tensorfs: evicted a model: {}, idle {} min, {why}", size(*bytes), idle.as_secs() / 60);
             dropped_lanes.push(Evicted { name, bytes: *bytes, idle });
         }
         let dropped: BTreeSet<String> = plan.iter().flat_map(|(lane, _)| lane.uses.iter().map(|u| u.name.clone())).collect();

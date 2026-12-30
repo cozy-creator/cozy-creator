@@ -1,89 +1,37 @@
 import { useQuery } from "@tanstack/react-query"
-import { AnimatePresence, m } from "framer-motion"
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo } from "react"
 import { Link } from "react-router-dom"
 import { toolsQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { useTo } from "../app/Shell"
 import type { Tool } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
-import { ACCORDION_TRANSITION, EASE } from "../ui/motion"
-import type { Load } from "./carry"
 import { useCanvasStore } from "./context"
-import { modelLabel, paletteEntries, withBuiltIns, type Operation, type PaletteEntry } from "./palette"
+import { asKind, modelFor, paletteEntries, withBuiltIns, type PaletteEntry } from "./palette"
 import { useDragScroll } from "./dragScroll"
-import { toolName } from "./shown"
-import { indefiniteArticle } from "./text"
-import { carryingTool } from "./toolchange"
 import "./ToolPanel.css"
 
-export { indefiniteArticle }
-
-/** A tool dragged out or clicked/activated to place on the canvas. */
-const toolLoad = (tool: Tool): Load => ({ tool, box: carryingTool(tool) })
-
-/** A tool to drag out or click/activate to place, called `label`; its package, what it does and where it's from on hover. */
-function ToolRow({ entry, tool, label, top, onPlace }: { entry: PaletteEntry; tool: Tool; label: string; top?: boolean; onPlace?: (tool: Tool) => void }) {
-  const said = tool.package === "cozy" ? [entry.label] : [toolName(tool), tool.description]
+/** A kind of box to drag out, or to click or press to place, holding the model the project's last such box has. */
+function KindRow({ entry, place }: { entry: PaletteEntry; place(): void }) {
+  const none = !entry.models.length
+  const title = none ? `Nothing here makes ${entry.makes === "text" ? "text" : `${entry.makes}s`} yet: see More models` : `A new ${entry.label} box`
   return (
     <li
-      className="tool tool-implementation"
-      data-entry={top ? entry.key : undefined}
-      data-implementation=""
-      data-tool={tool.id}
-      data-tool-operation={entry.key}
-      data-kind={tool.makes}
+      className="tool"
+      data-entry={entry.key}
+      data-kind={entry.makes}
       role="button"
-      tabIndex={0}
-      title={[...said, tool.source && `From source: ${tool.source}`].filter(Boolean).join("\n")}
-      onClick={() => onPlace?.(tool)}
+      tabIndex={none ? -1 : 0}
+      aria-disabled={none || undefined}
+      title={title}
+      onClick={none ? undefined : place}
       onKeyDown={(event) => {
-        if (event.key !== "Enter" && event.key !== " ") return
+        if (none || (event.key !== "Enter" && event.key !== " ")) return
         event.preventDefault()
-        onPlace?.(tool)
+        place()
       }}
     >
-      <b>{label}</b>
-    </li>
-  )
-}
-
-/** An operation of several tools opens to them; one of a single tool is that tool, called what the operation is, with nothing to open (Paul, 11-16:
- *  "why do I have a video timeline tool, section, for just one node"); one of none says there's none. */
-function ToolGroup({ entry, open, toggle, onPlace }: { entry: PaletteEntry; open: boolean; toggle(): void; onPlace?: (tool: Tool) => void }) {
-  const makes = entry.label.replace(/ Tools$/, "")
-  if (entry.variants.length === 1) return <ToolRow entry={entry} tool={entry.variants[0]} label={entry.label} top onPlace={onPlace} />
-  return (
-    <li className="tool-group" data-entry={entry.key} data-kind={entry.makes}>
-      <button type="button" className="tool tool-category" data-operation={entry.key} data-kind={entry.makes} aria-expanded={open} aria-disabled={!entry.variants.length} disabled={!entry.variants.length} title={entry.variants.length ? `Choose ${indefiniteArticle(makes)} ${makes} tool` : `No ${makes} tool available`} onClick={toggle}>
-        <b>{entry.label}</b>
-        <m.span className="tool-chevron" aria-hidden="true" animate={{ rotate: open ? 90 : 0 }} transition={{ duration: 0.2, ease: EASE }}>
-          <Icon name="forward" />
-        </m.span>
-      </button>
-      <AnimatePresence initial={false}>
-        {open && (
-          <m.div
-            key="implementations"
-            className="tool-implementations-wrap"
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: "auto", opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={ACCORDION_TRANSITION}
-            style={{ overflow: "hidden" }}
-          >
-            <m.ul
-              className="tool-implementations"
-              initial={{ y: -4 }}
-              animate={{ y: 0 }}
-              exit={{ y: -4 }}
-              transition={{ duration: 0.18, ease: EASE }}
-            >
-              {entry.variants.map((tool) => <ToolRow key={tool.id} entry={entry} tool={tool} label={entry.labels.get(tool.id) ?? modelLabel(tool)} onPlace={onPlace} />)}
-            </m.ul>
-          </m.div>
-        )}
-      </AnimatePresence>
+      <b>{entry.label}</b>
     </li>
   )
 }
@@ -91,12 +39,11 @@ function ToolGroup({ entry, open, toggle, onPlace }: { entry: PaletteEntry; open
 /** Shared (non-project-local) tools from the last completed fetch, kept across project switches so the panel never flashes disabled. */
 let lastSharedTools: Tool[] | undefined
 
-/** Drag a tool onto the canvas or a box, or click / press Enter or Space to place it at canvas center. */
+/** The kinds of boxes: dragged onto the canvas, or placed at its middle by a click, Enter or Space. */
 export function ToolPanel({ project, shut, setShut, onPlace }: { project: string | null; shut: boolean; setShut: (shut: boolean) => void; onPlace?: (tool: Tool) => void }) {
   const { client } = useConnection()
   const to = useTo()
   const store = useCanvasStore()
-  const [open, setOpen] = useState<Operation | null>(null)
   const { data, error, isPlaceholderData } = useQuery(toolsQuery(client, "", project))
   useEffect(() => {
     if (data && !isPlaceholderData) lastSharedTools = data.tools.filter((tool) => !tool.local)
@@ -104,12 +51,16 @@ export function ToolPanel({ project, shut, setShut, onPlace }: { project: string
   }, [store, data, isPlaceholderData])
   const tools = data?.tools ?? (error ? undefined : lastSharedTools)
   const entries = useMemo(() => paletteEntries(tools ?? []), [tools])
+  const toolOf = (entry: PaletteEntry) => {
+    const tool = modelFor(entry, store.boxes())
+    return tool && asKind(tool, entry.makes)
+  }
   const list = useDragScroll({
     lift(pressed) {
-      const from = pressed.closest<HTMLElement>("li[data-implementation]")
-      const entry = entries.find((entry) => entry.key === from?.dataset.toolOperation)
-      const tool = entry?.variants.find((tool) => tool.id === from?.dataset.tool)
-      return from && tool ? { load: toolLoad(tool), from } : null
+      const from = pressed.closest<HTMLElement>("li[data-entry]")
+      const entry = entries.find((entry) => entry.key === from?.dataset.entry)
+      const tool = entry && toolOf(entry)
+      return from && tool ? { load: { tool }, from } : null
     },
   })
   if (shut) {
@@ -132,12 +83,12 @@ export function ToolPanel({ project, shut, setShut, onPlace }: { project: string
         <div ref={list} className={`tool-groups ${isPlaceholderData ? "stale" : ""}`}>
           <section data-palette="tools">
             {error ? <p className="warn">{error instanceof Error ? error.message : String(error)}</p> : null}
-            <ul>{entries.map((entry) => <ToolGroup key={entry.key} entry={entry} open={open === entry.key} toggle={() => setOpen(open === entry.key ? null : entry.key)} onPlace={onPlace} />)}</ul>
+            <ul>{entries.map((entry) => <KindRow key={entry.key} entry={entry} place={() => { const tool = toolOf(entry); if (tool) onPlace?.(tool) }} />)}</ul>
           </section>
         </div>
         <div className="tool-panel-footer">
           <Link className="tool-install-link" to={`${to("packages")}?tab=browse`}>
-            More tools
+            More models
           </Link>
         </div>
       </div>

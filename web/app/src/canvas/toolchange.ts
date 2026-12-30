@@ -1,10 +1,8 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
-import { addOnsOf, type Carried, modelsOf, takenOff, wordOf } from "./checkpoints"
-import { CHARACTER_TOOL, fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
-import { angleOf, baseOf, framePointOf, isEditMention, mentionRoleOf, stripRolePrefix } from "./ranges"
-import { madeHere, toolName } from "./shown"
-import { indefiniteArticle, isEditPlate, mentionsIn, mentionsSaid, rowsIn, textsIn } from "./text"
-import { toolFitsNode } from "./palette"
+import { addOnsOf, modelsOf, takenOff, wordOf } from "./checkpoints"
+import { fromFields, mainText, OWN, startingFields } from "./controls"
+import { angleOf, baseOf, framePointOf, isEditMention, mentionRoleOf } from "./ranges"
+import { mentionsIn, rowsIn, textsIn } from "./text"
 import { isAutoTool } from "./autoRoute"
 import { FIELD, timelineTool } from "./timeline/opens"
 
@@ -213,60 +211,6 @@ export function hiddenFieldsClearedOnSwitch(
   if (to && leavesTimeline(fields, to.id)) cleared[FIELD] = null
   return cleared
 }
-/** Whether the words of `field` may mention a clip. */
-const takesClips = (field: ToolField) => field.type === "prompt" && (!field.takes || field.takes.includes("video"))
-
-/** What changes a clip in the package of `tool`, which itself makes a new video from what its words mention: MiniMax H3 Edit for MiniMax H3. */
-export function clipEditor(tools: Iterable<Tool>, tool: Tool | undefined): Tool | undefined {
-  if (!tool || tool.makes !== "video" || !tool.fields.some(takesClips) || tool.fields.some((field) => field.type === "slot" && field.required && field.accept === "video")) return undefined
-  return [...tools].find((other) => other.id !== tool.id && other.package === tool.package && other.makes === "video" && !other.hidden_in_palette && other.fields.some(isEditPlate))
-}
-
-/** What a change of the tool asks of the clips in a box's words. */
-export interface Clips {
-  isVideo: (mention: string) => boolean
-  /** What changes clips beside the new tool, which doesn't (`clipEditor`). */
-  editor?: Tool
-}
-
-/** The clips that `words` mention, each as it's written, in role `role`. One frame of a clip is a picture. */
-export const clipsIn = (words: unknown, role: "edit" | "reference", isVideo: Clips["isVideo"]): string[] =>
-  [...new Set(textsIn(words).flatMap(mentionsIn))].filter((mention) => mentionRoleOf(mention).kind === role && !framePointOf(mention) && isVideo(mention))
-
-/** `words` with each clip that's marked to be changed as a plain mention. */
-function unmarked(words: unknown, isVideo: Clips["isVideo"]): unknown {
-  const marked = clipsIn(words, "edit", isVideo)
-  return marked.length ? mentionsSaid(words, (mention) => (marked.includes(mention) ? stripRolePrefix(mention) : mention)) : words
-}
-
-/** The words where `to` reads them, and the clip in them as what it is to `to`: the fields that change. The one clip they mention is the one to change,
- *  trim and all (`<Edit:Clip>`), where `to` changes clips; beside one that does, `to` only makes new videos, and a clip marked so would come back as it is:
- *  a plain mention. Of several clips none is guessed. */
-export function wordsMoved(fields: Fields, from: Tool | undefined, to: Tool, { isVideo, editor }: Clips): Fields {
-  const moved = wordsTo(fields, from, to)
-  const reads = mainText(to.fields)
-  if (!reads || to.makes !== "video") return moved
-  const words = reads.field in moved ? moved[reads.field] : fields[reads.field]
-  const plate = to.fields.find(isEditPlate)
-  if (plate) {
-    const plain = clipsIn(words, "reference", isVideo)
-    if (fields[plate.field] != null || clipsIn(words, "edit", isVideo).length || new Set(plain.map(baseOf)).size !== 1) return moved
-    return { ...moved, [reads.field]: mentionsSaid(words, (mention) => (mention === plain[0] ? `Edit:${mention}` : mention)) }
-  }
-  const was = from?.fields.find(isEditPlate)?.field
-  const held = was === undefined || !takesClips(reads) ? undefined : textsIn(fields[was]).flatMap(mentionsIn)[0]
-  let said = editor ? unmarked(words, isVideo) : words
-  if (held && !textsIn(said).flatMap(mentionsIn).some((mention) => baseOf(mention) === baseOf(held))) said = withLead(`<${held}>`, said)
-  return { ...moved, ...(said !== words ? { [reads.field]: said } : {}), ...(was !== undefined && fields[was] != null ? { [was]: null } : {}) }
-}
-
-/** `lead` before a prompt's words, whichever way it holds them. */
-function withLead(lead: string, words: unknown): unknown {
-  const text = promptTextOf(words)
-  const said = text ? `${lead} ${text}` : lead
-  return promptRefsOf(words).length ? { ...asObj(words), text: said } : said
-}
-
 const nounOf = (kind: string) => (kind === "video" ? "take" : "version")
 
 /** Whether the container already holds a file or a version. A box of words is its words, whatever versions a tool wrote on it (xs-204). */
@@ -293,17 +237,16 @@ export function addOnsOn(fields: Fields, from: Tool | undefined, next: Tool): { 
   return { kept: { lora: lora ?? null, models: models ?? null }, lost }
 }
 
-/** Where a box of `tool` reads a box of `kind`, as Calcifer's `reads_kind`: its first required slot of that kind, else its first prompt. `able`:
- *  only a prompt that takes that kind, and any prompt takes words. */
-export function readsFrom(tool: Tool, kind: string, able = false): ToolField | undefined {
+/** Where a box of `tool` reads a box of `kind`, as Calcifer's `reads_kind`: its first required slot of that kind, else its first prompt. */
+export function readsFrom(tool: Tool, kind: string): ToolField | undefined {
   const slot = tool.fields.find((field) => field.required && field.type === "slot" && field.accept === kind)
-  return slot ?? tool.fields.find((field) => field.type === "prompt" && (!able || kind === "text" || !field.takes || field.takes.includes(kind)))
+  return slot ?? tool.fields.find((field) => field.type === "prompt")
 }
 
 /** Where a tool going on a picture or a video reads it, as Calcifer writes it (`with_tool`): its first required slot of that kind, else the start of its first
- *  prompt. `able`: a new box made from it, which reads it only where it can (`readsBox`). */
-export function startsFrom(tool: Tool, kind: string, fields: Fields, own: string, able = false): Fields {
-  const field = readsFrom(tool, kind, able)
+ *  prompt. */
+export function startsFrom(tool: Tool, kind: string, fields: Fields, own: string): Fields {
+  const field = readsFrom(tool, kind)
   if (field?.type === "slot") return fields[field.field] === undefined ? { [field.field]: own } : {}
   if (!field) return {}
   const existing = fields[field.field]
@@ -316,13 +259,8 @@ export function startsFrom(tool: Tool, kind: string, fields: Fields, own: string
   return { [field.field]: refs.length > 0 ? { text: nextText, references: refs } : nextText }
 }
 
-/** Whether `tool`, let go on a box of another kind, makes a new box of its own kind beside it that reads it (Calcifer's `reads`, xs-204): an LLM on a
- *  picture, an image-to-video tool on an image. Words another tool wrote aren't words a mention reads yet. */
-export const readsBox = (tool: Tool, asset: Asset): boolean =>
-  tool.id !== TEXT_TOOL.id && !madeHere(tool.id) && tool.makes !== asset.kind && !(asset.kind === "text" && asset.tool) && Boolean(readsFrom(tool, asset.kind, true))
-
 /** `tool` going on `asset`, whatever it holds now. `fields` is what it says, what's typed included, and `looked` the version being looked at. */
-export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, tool: Tool, looked?: number, clips: Clips = { isVideo: () => false }): ToolStep {
+export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, tool: Tool, looked?: number): ToolStep {
   const initial = Object.fromEntries(Object.entries(startingFields(tool)).filter(([field]) => fields[field] == null))
   const back = { row: rowBack(asset), tool: asset.tool ?? "", fields: { ...Object.fromEntries(Object.keys(initial).map((field) => [field, fields[field] ?? null])), node_kind: fields.node_kind ?? null } as Fields }
   const row: Partial<Asset> = { tool: tool.id, kind: holdsPictures(asset) ? asset.kind : tool.makes, noun: holdsPictures(asset) ? asset.noun : nounOf(tool.makes), timeline: tool.id === "cozy/edit" ? { fps: 24, tracks: [{ clips: [] }] } : undefined }
@@ -331,7 +269,7 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   if (FIELD in leaves) back.fields = { ...back.fields, [FIELD]: fields[FIELD] }
   if (!asset.tool && !holdsPictures(asset)) {
     // Its words are the prompt.
-    const words = wordsMoved(fields, undefined, tool, clips)
+    const words = migratePromptField(fields, undefined, tool)
     const sentFields = { ...initial, ...words, ...leaves, node_kind: tool.makes }
     back.fields = { ...back.fields, ...Object.fromEntries(Object.keys(words).map((field) => [field, fields[field] ?? null])) }
     const shown = Object.fromEntries(Object.entries({ ...fields, ...sentFields }).filter(([, value]) => value !== null))
@@ -346,17 +284,15 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
     const numbered: Partial<Asset> = main ? { prefixes: [{ number: 1, prefix: main.sha256.slice(0, 12), main }], versions: 1, version: 1, ...(asset.pinned ? { approved: 1 } : {}) } : {}
     const target = readsFrom(tool, asset.kind)
     const hasEdit = textsIn(fields).flatMap(mentionsIn).some(isEditMention)
-    // Marked to change, a clip comes back as it is from a tool that only makes new ones. Calcifer would mark it, so the words are sent.
-    const plain = clips.editor !== undefined && asset.kind === "video"
-    const own = target?.type === "slot" || hasEdit || plain ? `<self.${number}>` : `<edit:self.${number}>`
+    // Marked, it's what the tool changes, as the words of a new clip begin (`Workflow.bare`).
+    const own = target?.type === "slot" || hasEdit ? `<self.${number}>` : `<edit:self.${number}>`
     const migrated = wordsTo(fields, undefined, tool, "prompt")
     const hasMigrated = Object.keys(migrated).length > 0
     const held = hasMigrated ? { ...fields, ...migrated } : fields
-    let words = startsFrom(tool, asset.kind, held, own)
-    if (plain && target?.type === "prompt") words = { [target.field]: unmarked(words[target.field] ?? held[target.field], clips.isVideo) }
+    const words = startsFrom(tool, asset.kind, held, own)
     const sentFields: Fields = hasMigrated
       ? { ...initial, ...migrated, ...words, ...leaves, node_kind: tool.makes }
-      : { ...initial, ...(plain ? words : {}), ...leaves, node_kind: tool.makes }
+      : { ...initial, ...leaves, node_kind: tool.makes }
     const shown = Object.fromEntries(
       Object.entries({ ...fields, ...initial, ...migrated, ...words, ...leaves, node_kind: tool.makes }).filter(([, value]) => value !== null),
     )
@@ -375,7 +311,7 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   for (const field of Object.keys(fields)) {
     if (!asks.has(field) && !OWN.includes(field) && field !== "prompt") send[field] = null
   }
-  Object.assign(send, wordsMoved(fields, from, tool, clips))
+  Object.assign(send, migratePromptField(fields, from, tool))
   if (JSON.stringify(addOns.lora ?? undefined) !== JSON.stringify(fields.lora)) send.lora = addOns.lora
   if (JSON.stringify(addOns.models ?? undefined) !== JSON.stringify(fields.models)) send.models = addOns.models
   const shown = Object.fromEntries(Object.entries({ ...fields, ...send }).filter(([, value]) => value !== null))
@@ -427,30 +363,3 @@ export function comingOff(asset: Asset, fields: Fields, from: Tool | undefined):
   }
 }
 
-/** What a tool can't use, in words. */
-const KIND_WORDS: Record<string, string> = { image: "images", video: "videos", audio: "audio", text: "text" }
-
-/** Why `tool` can't go on `asset`, or null when it can: a tool goes on any box of the kind it makes (tools §9). One that can't read the picture
- *  goes on all the same, and what it can't use is struck through, saying why (Paul, 11-16: "you can attach an image tool to any image"). On a box
- *  of another kind it reads, it makes a new box from it (`readsBox`); only where it can't read it at all does nothing change. */
-export function wontGoOn(tool: Tool, asset: Asset, name: string): string | null {
-  if (tool.id === CHARACTER_TOOL.id) return "Place a Character on open canvas"
-  if (asset.fields?.character) return "Open the Character to add references or create a Look"
-  if (tool.id === TEXT_TOOL.id) return "Text is a box of its own: let it go on open canvas"
-  if (toolFitsNode(tool, asset) || readsBox(tool, asset)) return null
-  if (tool.makes === asset.kind) return `${toolName(tool)} can't go on ${name}`
-  if (madeHere(tool.id)) return `${toolName(tool)} makes ${KIND_WORDS[tool.makes] ?? tool.makes}. Drop it on ${indefiniteArticle(tool.makes)} ${tool.makes} box or on open canvas`
-  if (asset.kind === "text" && asset.tool && readsFrom(tool, "text", true)) return `${toolName(tool)} can't read what ${name}'s tool writes yet`
-  return `${toolName(tool)} can't use ${KIND_WORDS[asset.kind] ?? asset.kind}, so it can't go on ${name}`
-}
-
-/** A tool carried: dropped on a box it goes on, or takes the place of the one there, and the box opens (`putTool`); on a box of another kind it reads,
- *  a new box beside it reads it. On open canvas it's a new box. Anywhere else nothing changes, and a note says why. */
-export const carryingTool = (tool: Tool): Carried => ({
-  canvas: true,
-  whyNot(name, view) {
-    if (!view?.asset) return `${toolName(tool)} can't go on ${name}`
-    return wontGoOn(tool, view.asset, name)
-  },
-  put: (store, name) => store.putTool(name, tool),
-})
