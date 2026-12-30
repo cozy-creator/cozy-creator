@@ -1,3 +1,5 @@
+import type { Box } from "./graph"
+
 /** Never less than this is taken for what can be seen, however wide a drawer lies over it. */
 const LEAST = 320
 
@@ -19,4 +21,20 @@ export const seen = () => {
   const own = room()
   const drawer = boxOf(".drawer")
   return drawer ? { ...own, right: Math.max(own.left + LEAST, Math.min(own.right, boxOf(".tools")?.left ?? drawer.left, drawer.left)) } : own
+}
+
+const GAP = 24
+
+/** How far to the right the boxes `on` the screen go so that none is under `card`: as little as does. Where a crowd reaches past it to the left,
+ *  so that nothing does, as far as the card is wide: what was seen there stands beside it then. */
+export function asideOf(on: readonly Box[], card: Box): number {
+  const level = on.filter((box) => box.y < card.y + card.h + GAP && box.y + box.h > card.y)
+  const most = card.x + card.w + GAP
+  const under = (by: number) => level.filter((box) => box.x + by < most && box.x + box.w + by > card.x)
+  let by = 0
+  for (let held = under(by); held.length; held = under(by)) {
+    by = most - Math.min(...held.map((box) => box.x))
+    if (by > most) return most
+  }
+  return by
 }

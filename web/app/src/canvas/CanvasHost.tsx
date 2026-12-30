@@ -26,6 +26,7 @@ import { CanvasStoreProvider, useCanvasStore, useElement } from "./context"
 import { TEXT_TOOL } from "./controls"
 import { focusedAssetPath } from "./focusedRename"
 import { HistoryControls } from "./HistoryControls"
+import { useBoardAside } from "./hooks/useBoardAside"
 import { useCanvasShortcuts } from "./hooks/useCanvasShortcuts"
 import { fitOver, useFocusCameraController } from "./hooks/useFocusCameraController"
 import { useFocusPrefetcher } from "./hooks/useFocusPrefetcher"
@@ -371,6 +372,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, assistant, onA
   useMachines(store, read?.machines ?? [])
   const unread = gone ? { gone } : error && !isProjectRetired(error) && !(read && lost(error)) ? { error } : null
   const readable = unread ? null : projectId
+  useBoardAside(store, flow, camera.homing, persistence.settled && Boolean(readable))
   const comparing = Boolean(active && readable && read && wantsCompare)
   const { data: listed } = useQuery(toolsQuery(client, "", readable))
 

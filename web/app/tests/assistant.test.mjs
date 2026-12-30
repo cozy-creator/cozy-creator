@@ -19,6 +19,7 @@ after(() => vite.close())
 
 // Every call has the same id, as a model gives them in each of its answers.
 const call = (name, ...made) => ({ id: "call_1", name, arguments: "", own: true, made: made.map(([box, ...takes]) => ({ box, name: box, takes })) })
+const card = { x: 16, y: 112, w: 372, h: 520 }
 const cards = (calls) => calls.map((call) => shownFor(calls).get(call).map(({ box, take }) => (take ? `${box} ${take}` : box)))
 
 it("shows a box that was written and then rendered once, as its take", () => {
@@ -60,6 +61,37 @@ it("knows the takes the assistant made and is making from a person's own", () =>
   assert.equal(its("b2", "Nets", "t3"), true)
   assert.equal(assistant.madeByAssistant({ ...row, work: [] }, "b2", "Nets", "t3"), false)
   assert.equal(assistant.madeByAssistant(undefined, "b1", "Ferry", "t1"), false)
+})
+
+it("moves the board only as far as no box is under the chat", async () => {
+  const { asideOf } = await vite.ssrLoadModule("/src/canvas/room.ts")
+  const box = (x, y = 300, w = 200, h = 200) => ({ x, y, w, h })
+  assert.equal(asideOf([box(412), box(700)], card), 0)
+  assert.equal(asideOf([box(100), box(700)], card), 312)
+  // Below the card nothing is under it.
+  assert.equal(asideOf([box(100, 700)], card), 0)
+  // One further left would come under it as the first moves: both go.
+  assert.equal(asideOf([box(300), box(-190)], card), 412)
+  assert.equal(asideOf([box(300), box(-400)], card), 112)
+  assert.equal(asideOf([], card), 0)
+})
+
+it("moves the board back also while it's still on its way", async () => {
+  const { Aside } = await vite.ssrLoadModule("/src/canvas/hooks/useBoardAside.ts")
+  const start = { x: 40, y: 0, zoom: 0.5 }
+  let going = start
+  const board = { getNodes: () => [{ bounds: { x: 0, y: 200, w: 200, h: 200 } }], getRect: () => ({ left: 0, top: 0 }), getDestination: () => going, setViewport: (to) => { going = to } }
+  const aside = new Aside(board)
+  aside.out(card)
+  assert.equal(going.x, card.x + card.w + 24)
+  aside.back()
+  assert.deepEqual(going, start)
+  // Moved by hand meanwhile, it stays.
+  aside.out(card)
+  going = { ...going, y: 5 }
+  aside.back()
+  assert.equal(going.y, 5)
+  assert.notEqual(going.x, start.x)
 })
 
 it("is no box: it moves none out of its way", async () => {

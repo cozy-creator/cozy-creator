@@ -472,7 +472,7 @@ export class Camera {
   private enabled = true
   private held = false
   private coast = true
-  private animation: { resolve(landed: boolean): void } | null = null
+  private animation: { to: Viewport; resolve(landed: boolean): void } | null = null
   private moves = new Set<(view: Viewport) => void>()
   private ends = new Set<(view: Viewport) => void>()
   private draws = new Set<() => void>()
@@ -488,6 +488,8 @@ export class Camera {
   }
 
   getViewport = (): Viewport => this.view
+  /** Where it's going, else where it is. */
+  getDestination = (): Viewport => this.animation?.to ?? this.view
   getRect = (): DOMRect | null => this.rect
   get hasDrawn() { return this.drawn }
   get isMoving() { return this.moving || Boolean(this.animation) }
@@ -576,7 +578,7 @@ export class Camera {
     viewport.plugins.pause("clamp-zoom")
     viewport.plugins.pause("clamp")
     return new Promise((resolve) => {
-      this.animation = { resolve }
+      this.animation = { to: destination, resolve }
       viewport.animate({
         position: { x: (viewport.screenWidth / 2 - destination.x) / destination.zoom, y: (viewport.screenHeight / 2 - destination.y) / destination.zoom },
         scale: destination.zoom, time: duration, ease: (time: number, from: number, by: number, total: number) => from + by * glide(time / total), removeOnInterrupt: true,
