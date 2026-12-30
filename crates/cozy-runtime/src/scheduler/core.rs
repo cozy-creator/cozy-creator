@@ -435,23 +435,13 @@ impl Core {
             .map(|r| if r.total_vram > 0 { r.total_vram } else { u64::MAX })
             .max()
             .unwrap_or(u64::MAX);
-        let with_worker = |needs: u64| {
-            if needs == 0 {
-                0
-            } else {
-                needs.saturating_add(LEAST_VRAM_BYTES).min(largest.max(needs))
-            }
-        };
+        let with_worker = |needs: u64| needs.saturating_add(LEAST_VRAM_BYTES).min(largest.max(needs));
         let min_req = with_worker(min_vram);
-        let ideal_req = if base_ideal == 0 {
-            0
-        } else {
-            let mut ideal = base_ideal.saturating_add(LEAST_VRAM_BYTES).min(largest);
-            if let Some(share) = vram_share_bytes.filter(|&s| s > 0) {
-                ideal = ideal.min(share);
-            }
-            ideal.max(min_req)
-        };
+        let mut ideal_req = base_ideal.saturating_add(LEAST_VRAM_BYTES).min(largest);
+        if let Some(share) = vram_share_bytes.filter(|&s| s > 0) {
+            ideal_req = ideal_req.min(share);
+        }
+        let ideal_req = ideal_req.max(min_req);
         Some((best.id, min_req, ideal_req, gpu_count, best.priority))
     }
 
@@ -4953,14 +4943,44 @@ mod tests {
         let _ = small.apply(Tick(2), Event::SubmitJob(multi));
         assert_eq!(small.external_lease_request_spec(None).unwrap().2, 24 * GIB);
 
-        // Weightless (0 VRAM) jobs stay at 0 rather than fabricating overhead.
+        // A model-less GPU job (0 bound model bytes) still requests baseline worker overhead
+        // (`LEAST_VRAM_BYTES`) so `min_vram_bytes` is non-zero and never rejected as invalid.
         let mut zero = Core::new();
         let _ = zero.apply(Tick(0), Event::ExternalArbiterConfigured { required: true });
         let mut z = job(13, Priority::Normal, "weightless", vec![1]);
         z.per_rank_vram_bytes = 0;
         z.concurrent_vram_bytes = 0;
+        z.bound_slots_vram_bytes = 0;
         let _ = zero.apply(Tick(1), Event::SubmitJob(z));
         let (_, z_min, z_ideal, _, _) = zero.external_lease_request_spec(Some(24 * GIB)).unwrap();
-        assert_eq!((z_min, z_ideal), (0, 0));
+        assert_eq!((z_min, z_ideal), (CUDA, CUDA));
+    }
+
+    #[test]
+    fn model_less_gpu_job_requests_worker_overhead_and_dispatches() {
+        let mut c = leased(1, 0, 0);
+        let _ = c.apply(Tick(4), Event::ExternalLeaseReleased { lease_id: "lease-a".into() });
+        let mut z = job(1, Priority::Normal, "weightless-gpu", vec![1]);
+        z.per_rank_vram_bytes = 0;
+        z.concurrent_vram_bytes = 0;
+        z.bound_slots_vram_bytes = 0;
+        z.needs_vram_bytes = None;
+        assert!(dispatched(&c.apply(Tick(5), Event::SubmitJob(z))).is_empty());
+
+        let (jid, min_req, ideal_req, gpus, _) =
+            c.external_lease_request_spec(Some(24 * GIB)).expect("lease spec");
+        assert_eq!((jid, min_req, ideal_req, gpus), (JobId(1), LEAST_VRAM_BYTES, LEAST_VRAM_BYTES, 1));
+        assert!(min_req > 0, "model-less GPU job must request non-zero min_vram_bytes");
+
+        let cmds = c.apply(
+            Tick(6),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-zero".into(),
+                gpu_indices: vec![0],
+                vram_cap_bytes: min_req,
+                time_slice_ms: 0,
+            }),
+        );
+        assert_eq!(dispatched(&cmds), [JobId(1)]);
     }
 }
