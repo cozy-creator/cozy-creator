@@ -2579,7 +2579,7 @@ impl Calcifer {
 
     /// Whether unsent `run` stays with its machine, which can't be reached (`error`, `Machines::reach`'s): it was asked on that rental (`--on`),
     /// and the Hub doesn't say that it ended.
-    fn stays_there(&self, run: &RunRow, error: &Error) -> bool {
+    fn stays_there(&self, run: &RunRow, error: &::api::error::Error) -> bool {
         let rental = |name: &str| self.store.machine(name).ok().flatten().is_some_and(|row| row.kind == ::api::calcifer::MachineKind::Rental);
         run.pinned && error.code == machines::UNREACHABLE && run.machine.as_deref().is_some_and(rental)
     }
