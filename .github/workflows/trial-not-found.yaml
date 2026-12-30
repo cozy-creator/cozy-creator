@@ -1,0 +1,18 @@
+name: trial-not-found
+on:
+  push:
+    branches: ['claude/trial-not-found']
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env: {GH_TOKEN: "${{ github.token }}"}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends strace sqlite3 fuse3 > /dev/null
+          n=$(gh release view rc-0.30.0 --json assets -q '[.assets[].name|select(test("^cozy-0.30.0-rc.*-linux-x86_64$"))]|last'); echo "$n"
+          gh release download rc-0.30.0 -p "$n" -O cozy; chmod +x cozy
+          timeout 1500 bash trial/prove.sh "$PWD/cozy"
