@@ -110,6 +110,7 @@ jobs:
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
           RELEASE=${RELEASE/#rc\//rc-}
+          [[ $RELEASE =~ ^((rc-|v)[0-9]+\.[0-9]+\.[0-9]+.*)?$ ]] || { echo "::error::'$RELEASE' is no RC's or version's release"; exit 1; }
 
           case "$PLATFORM_SET" in
             linux-x86_64 | all) ;;

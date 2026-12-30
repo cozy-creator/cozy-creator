@@ -239,11 +239,11 @@ jobs:
         with:
           package-json-file: web/app/package.json
           install: false
-      - run: |
-          cargo fetch --locked &
-          web/build.sh
-          wait $!
-          scripts/notices.sh
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: target/notices
+          key: notices-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'scripts/notices.sh', 'scripts/notices/**') }}
+      - run: web/build.sh && scripts/notices.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: page
