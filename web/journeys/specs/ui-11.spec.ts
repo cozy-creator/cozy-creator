@@ -2,24 +2,12 @@ import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import { expect, type Locator, test } from "@playwright/test"
-import { createScratchProject, filed, PageHealthGuard, runCozy, StepScreenshots } from "../harness"
+import { createScratchProject, filed, PageHealthGuard, runCozy, StepScreenshots, still } from "../harness"
 
 const [ACROSS, DOWN] = [16, 9]
 /** A picture as 16 × 9 greys, however large it is. */
 const greys = (args: string[]) =>
   [...execFileSync("ffmpeg", ["-v", "error", ...args, "-vf", `scale=${ACROSS}:${DOWN}:flags=area,format=gray`, "-frames:v", "1", "-f", "rawvideo", "-"])]
-
-/** Where `on` is once it has stood still for three looks: a clip that lands rescales the strip, and the first one shapes the player. */
-async function still(on: Locator) {
-  let was = "", looks = 0
-  await expect.poll(async () => {
-    const now = JSON.stringify(await on.boundingBox())
-    looks = now !== "null" && now === was ? looks + 1 : 1
-    was = now
-    return looks
-  }, { intervals: [150] }).toBeGreaterThanOrEqual(3)
-  return JSON.parse(was) as { x: number; y: number; width: number; height: number }
-}
 
 test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill it or fit in it as in its film", async ({ page }, info) => {
   const health = new PageHealthGuard(page)

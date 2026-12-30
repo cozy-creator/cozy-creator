@@ -1,4 +1,4 @@
-//! Registry and dispatcher for all 9 real end-to-end Cozy CLI journeys (J1–J9).
+//! Registry and dispatcher for all real end-to-end Cozy CLI journeys (J1–J11).
 pub mod j1_vault;
 pub mod j2_authoring;
 pub mod j3_image_chain;
@@ -8,6 +8,8 @@ pub mod j6_gpu_stress;
 pub mod j7_machine_vault_peer;
 pub mod j8_rental_disk;
 pub mod j9_rental_restarts;
+pub mod j10_kept_projects;
+pub mod j11_as_before;
 
 use std::{
     path::{Path, PathBuf},
@@ -39,6 +41,8 @@ pub enum JourneyId {
     J7b,
     J8,
     J9,
+    J10,
+    J11,
 }
 
 impl JourneyId {
@@ -55,6 +59,8 @@ impl JourneyId {
             Self::J7b => "J7b",
             Self::J8 => "J8",
             Self::J9 => "J9",
+            Self::J10 => "J10",
+            Self::J11 => "J11",
         }
     }
 
@@ -71,12 +77,14 @@ impl JourneyId {
             Self::J7b => "Machine Hot-Swap & Post-Swap Real GPU Verification",
             Self::J8 => "A Rental's Disk Holds Nothing of an Encrypted Project",
             Self::J9 => "A Run Waits for Its Rental",
+            Self::J10 => "A Rental Keeps Projects That Only They Open",
+            Self::J11 => "An Ordinary Project on One's Own Computer Is as Before",
         }
     }
 
     pub fn tier(self) -> &'static str {
         match self {
-            Self::J1 | Self::J2 | Self::J7a | Self::J8 | Self::J9 => "cpu",
+            Self::J1 | Self::J2 | Self::J7a | Self::J8 | Self::J9 | Self::J10 | Self::J11 => "cpu",
             Self::J3 | Self::J4 | Self::J5 | Self::J6a | Self::J6b | Self::J7b => "gpu",
         }
     }
@@ -124,9 +132,11 @@ pub fn parse_journey_list(tokens: &[String]) -> Result<Vec<JourneyId>, String> {
             "J7B" => &[JourneyId::J7b],
             "J8" => &[JourneyId::J8],
             "J9" => &[JourneyId::J9],
+            "J10" => &[JourneyId::J10],
+            "J11" => &[JourneyId::J11],
             _ => {
                 return Err(format!(
-                    "unknown journey {raw:?}; expected one of J1, J2, J3, J4, J5, J6, J6a, J6b, J7, J7a, J7b, J8, J9"
+                    "unknown journey {raw:?}; expected one of J1, J2, J3, J4, J5, J6, J6a, J6b, J7, J7a, J7b, J8, J9, J10, J11"
                 ));
             }
         };
@@ -306,6 +316,8 @@ async fn dispatch_journey(
         JourneyId::J7b => j7_machine_vault_peer::run_j7b(config, runner).await,
         JourneyId::J8 => j8_rental_disk::run(config, runner).await,
         JourneyId::J9 => j9_rental_restarts::run(config, runner).await,
+        JourneyId::J10 => j10_kept_projects::run(config, runner).await,
+        JourneyId::J11 => j11_as_before::run(config, runner).await,
     }
 }
 

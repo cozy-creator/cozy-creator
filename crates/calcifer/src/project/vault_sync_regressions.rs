@@ -2074,6 +2074,9 @@ mod words;
 #[path = "vault_sync_texts_tests.rs"]
 mod texts;
 
+#[path = "vault_sync_drafts_tests.rs"]
+mod drafts;
+
 #[path = "vault_sync_tools_tests.rs"]
 mod tools;
 

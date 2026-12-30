@@ -55,7 +55,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let at = home.path().join("rental");
     std::fs::create_dir(&at)?;
     Rental::prepare(&at, &key)?;
-    let mut rental = Rental { cozy: &config.cozy_bin, at: &at, driver, port: free_loopback_port()?.to_string(), engine: None };
+    let mut rental = Rental { cozy: &config.cozy_bin, at: &at, driver, port: free_loopback_port()?.to_string(), flags: vec![], engine: None };
     rental.start()?;
     let (address, certificate) = (format!("127.0.0.1:{}", rental.port), rental.certificate()?);
     let is = |state: &str| {
@@ -68,7 +68,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let mut project = ScratchProject::allocate("j9", home.env(), config.keep_on_failure)?;
     let made = runner.run_json("new", &["new", &project.path.to_string_lossy(), "--unencrypted", "--no-open", "--json"], home.path())?;
     let marker = format!("m{}", random_hex(12));
-    let user = User { runner: &runner, id: made["id"].as_str().unwrap_or_default().to_owned(), folder: project.path.clone(), files: marker.clone(), package: format!("p{}", random_hex(4)), marker };
+    let user = User { runner: &runner, id: made["id"].as_str().unwrap_or_default().to_owned(), folder: project.path.clone(), files: marker.clone(), package: format!("p{}", random_hex(4)), marker, on: RENTAL };
     user.packages()?;
     let (echo, spin, given) = (format!("./echo-{}/echo", user.package), format!("./echo-{}/spin", user.package), format!("input={}", user.marker));
     until("the rental", || {
