@@ -525,6 +525,9 @@ test("UI-5: A picture let go on a card is a box of its own; one let go in Focus 
         await files.send("Input.dispatchDragEvent", { type, x: at.x, y: at.y, data: { items: [], files: [file], dragOperationsMask: 1 } })
     }
     await drop(pictures[1].file, (await readInspection(page, (insp) => insp.pointFor("shot", "body")))!)
+    // Its name is open to be typed, and it goes into the project with that.
+    await expect(page.getByRole("textbox", { name: "Name", exact: true })).toBeFocused()
+    await page.keyboard.press("Enter")
     await expect.poll(() => (JSON.parse(runCozy(["get", "--json"], proj.projectDir)).nodes as unknown[]).length).toBe(2)
     expect(box()?.latest).toMatch(/^1 /)
     await expect.poll(shows).toBe(pictures[0].width)
