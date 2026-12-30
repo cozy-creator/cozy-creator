@@ -1793,6 +1793,7 @@ impl LoopExecutor for CalciferLoopExecutor {
                 downloads: false,
                 unattended: false,
                 with: None,
+                draft: None,
             };
             let asked_reply = match super::render(api, &project.id, asked).await {
                 Ok(reply) => reply,

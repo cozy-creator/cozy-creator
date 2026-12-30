@@ -197,6 +197,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             downloads: true,
             unattended: !output::can_ask(ctx),
             with: None,
+            draft: None,
         };
         return action::submit(ctx, &project, &args, runs).await;
     }
@@ -224,6 +225,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         downloads: true,
         unattended: !output::can_ask(ctx),
         with: None,
+        draft: None,
     };
     // One rental for all it sends, quoted and agreed first as `cozy run --on new:<card>` is (cl-1066). None: it sends nothing to a machine.
     if matches!(runs.on.as_slice(), [On::New(_)]) {

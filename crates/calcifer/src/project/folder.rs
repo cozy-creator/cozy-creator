@@ -1360,6 +1360,9 @@ pub(crate) struct Take {
     /// Another tool than its box's own makes it (`Runs::with`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with: Option<api::calcifer::project::With>,
+    /// The draft it's made of (`Runs::draft`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<super::draft_takes::Drafted>,
     /// One shot of its box's timeline alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_shot: Option<String>,

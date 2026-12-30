@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Project, apply, assets, db, folder, format::{self, Doc}, host::{Host, Member}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
+    Project, apply, assets, db, draft_takes, folder, format::{self, Doc}, host::{Host, Member}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
     vault::{locking_tests::{VAULT_TEST_SERIAL, open_test_vault}, start_tests::until}, vlm_routes,
 };
 use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, RunRow, Task}};
@@ -1438,6 +1438,65 @@ fn a_rename_leaves_a_rewrite_its_pictures() {
         }).unwrap();
         asks(3).await;
         until("asked for anew", || rewrites().len() == 2).await;
+        api.down().await.unwrap();
+    });
+}
+
+/// A draft is rendered as it is, open or not, and the box goes on saying what it did. It stays while a take of it is on its way, and after one that
+/// failed or was canceled; once one is there it's gone, unless its person wrote on in it.
+#[test]
+fn a_draft_goes_with_the_take_made_of_it() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let write = |words: &str| {
+            let fields = Map::from_iter([("prompt".to_owned(), json!(words)), ("rewriter".to_owned(), json!("off"))]);
+            let draft = draft_takes::DraftWrite { name: "shot".into(), tool: Some(TOOL.into()), fields, ..Default::default() };
+            draft_takes::write(&project, &[draft]).unwrap().remove(0).0
+        };
+        let drafts = || project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().map(|draft| (draft.id, draft.active)).collect::<BTreeMap<_, _>>()).unwrap();
+        let said = || project.folder.reading_boxes(|written| written.get("shot").unwrap().get("prompt").cloned()).unwrap();
+        let ask = async |draft: &str, seeds: &[u64]| asked(&api, &project, json!({"draft": draft, "join": false, "seeds": seeds})).await.unwrap().takes;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+
+        let night = write("The same platform at night.");
+        let mine = drafts().into_iter().find(|(_, open)| *open).unwrap().0;
+        let takes = ask(&night, &[1, 2]).await;
+        for take in &takes {
+            let run = store.run_by_number(sent(&project, take).await.run).unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"]["text"], "The same platform at night.");
+        }
+        let read = super::state(State(api.clone()), Path(project.id.clone()), Query(super::Read { assets: true })).await.unwrap().0;
+        let row = read.assets.into_iter().find(|row| row.name == "shot").unwrap();
+        assert!(row.takes.len() == 2 && row.takes.iter().all(|take| take.draft.as_ref() == Some(&night)), "{:?}", row.takes);
+        assert_eq!(said(), Some(json!(WORDS)));
+
+        lands(&api, &project, &takes[0]).await;
+        assert!(drafts().contains_key(&night), "the other is on its way");
+        fails(&api, &project, &takes[1]).await;
+        assert_eq!(drafts(), BTreeMap::from([(mine.clone(), true)]), "gone with what's left of it");
+
+        let noon = write("The same platform at noon.");
+        fails(&api, &project, &ask(&noon, &[3]).await[0]).await;
+        let canceled = ask(&noon, &[4]).await.remove(0);
+        sent(&project, &canceled).await;
+        super::cancelled(&api, &project, &[], &[canceled], &|_| "canceled".into()).map_err(|refused| refused.0).unwrap();
+        assert!(drafts().contains_key(&noon), "none of it is there");
+        let take = ask(&noon, &[5]).await.remove(0);
+        sent(&project, &take).await;
+        let more = draft_takes::DraftWrite { name: "shot".into(), id: Some(noon.clone()), tool: Some(TOOL.into()), fields: Map::from_iter([("prompt".to_owned(), json!("At noon, in the rain."))]), ..Default::default() };
+        draft_takes::write(&project, &[more]).unwrap();
+        lands(&api, &project, &take).await;
+        assert!(drafts().contains_key(&noon), "written on since");
+
+        let take = ask(&mine, &[6]).await.remove(0);
+        sent(&project, &take).await;
+        lands(&api, &project, &take).await;
+        assert_eq!((drafts(), said()), (BTreeMap::from([(noon, false)]), Some(json!(WORDS))), "none is open");
+        for wrong in [json!({"draft": "none"}), json!({"draft": mine, "names": ["shot", "Performer"]})] {
+            assert!(asked(&api, &project, wrong).await.is_err());
+        }
         api.down().await.unwrap();
     });
 }
