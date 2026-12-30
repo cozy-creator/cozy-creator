@@ -278,7 +278,7 @@ paths:
           description: '`model_remove_failed`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '503':
-          description: '`machine_updating` or `machine_released`'
+          description: '`machine_updating`, `machine_released` or `machine_sleeps`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/pair/offer:
     post:
@@ -396,7 +396,7 @@ paths:
           description: '`run_id_conflict`, or a refusal of the run'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '503':
-          description: '`machine_updating` or `machine_released`'
+          description: '`machine_updating`, `machine_released` or `machine_sleeps`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
     get:
       summary: >-
@@ -428,7 +428,7 @@ paths:
           description: An invalid run id
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '503':
-          description: '`machine_updating` or `machine_released`'
+          description: '`machine_updating`, `machine_released` or `machine_sleeps`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/upcoming:
     put:

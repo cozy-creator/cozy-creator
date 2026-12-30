@@ -531,7 +531,7 @@ fn picture(
         base.node.capabilities.push(v1::node_cap::WEBRTC_PLAYER.into());
     }
     base.node.ssh_sessions = crate::machine::ssh::sessions();
-    base.node.phase = match (lifecycle.released(), identity.readiness.proved()) {
+    base.node.phase = match (lifecycle.gives_up_its_rental(), identity.readiness.proved()) {
         (true, _) => v1::NodePhase::Releasing,
         (false, false) => v1::NodePhase::Booting,
         (false, true) => v1::NodePhase::Ready,
