@@ -3093,3 +3093,22 @@ async fn a_decryption_stopped_at_any_step_finishes_after_its_files_are_used() {
     assert!(why.message.contains(record.saved.to_str().unwrap()), "{}", why.message);
     assert!(record.saved.join(KEYBAG_FILE).is_file() && record.saved.join(BACKING).is_dir());
 }
+
+/// The record of the copies beside a project, unreadable for a moment, isn't written anew with only what's added.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_of_copies_that_cannot_be_read_stays() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::set_aside(false);
+    let (record, another) = (project.root.join(KEPT_COPIES), project.root.join("another"));
+    let was = fs::read(&record).unwrap();
+    let allow = |mode| fs::set_permissions(&record, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    fs::create_dir(&another).unwrap();
+    allow(0);
+    assert!(set_aside(&project.root, &another, KeptCopy::opened).is_err());
+    allow(0o600);
+    assert_eq!(fs::read(&record).unwrap(), was);
+    assert!(another.is_dir(), "nothing was moved that isn't recorded");
+    set_aside(&project.root, &another, KeptCopy::opened).unwrap();
+    assert_eq!(kept(&project.root).len(), 2);
+}
