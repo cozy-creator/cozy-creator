@@ -3132,16 +3132,14 @@ impl Pool {
             .collect()
     }
 
-    /// Scan startup GPU memory usage: always sweeps any stale `earlier_executor` PIDs belonging
-    /// to this machine, and quarantines GPUs held by foreign processes unless an external GPU
-    /// arbiter (`--gpu-arbiter-socket`) owns cross-container VRAM isolation.
+    /// Scan startup GPU memory usage for standalone (non-arbiter) pools: sweeps any stale
+    /// `earlier_executor` PIDs belonging to this machine and, on dedicated hosts, quarantines GPUs
+    /// held by foreign processes.
     fn record_foreign_at_start(
         &self,
         read_device: impl Fn(&str) -> Option<platform::gpu::Reading>,
     ) -> Option<Vec<(usize, Exact)>> {
-        let arbiter_managed = self.has_arbiter();
-        let dedicated = matches!(self.config.host.mode, HostMode::Dedicated) && !arbiter_managed;
-        let mut saw_arbiter_foreign = false;
+        let dedicated = matches!(self.config.host.mode, HostMode::Dedicated);
         let mut found = BTreeMap::new();
         // The executors it ended, by GPU: their exits are what it waits for.
         let mut holders: Vec<(usize, Exact)> = vec![];
@@ -3172,18 +3170,9 @@ impl Pool {
                 }
             }
             if ended.is_empty() && !dedicated {
-                if arbiter_managed {
-                    saw_arbiter_foreign = true;
-                }
                 continue;
             }
             found.insert(d, Foreign { at: std::time::Instant::now(), bytes: used, pids, ended });
-        }
-        if saw_arbiter_foreign && found.is_empty() {
-            tracing::info!(
-                target: crate::config::MACHINE,
-                "shared arbiter-managed GPU: skipping startup foreign-VRAM quarantine (VRAM isolation owned by external GPU arbiter)"
-            );
         }
         if found.is_empty() {
             return None;
@@ -3197,31 +3186,16 @@ impl Pool {
         Some(holders)
     }
 
-    /// Reconcile quarantined GPUs in `self.foreign` against current device memory readings and
-    /// still-living killed-executor `active_holder_gpus`. Returns `(returned_to_service,
-    /// any_newly_stalled, remaining_quarantined)`.
-    ///
-    /// When `--gpu-arbiter-socket` is active, any GPU whose killed earlier executors have all
-    /// exited (`!active_holder_gpus.contains(&d)`) returns to service immediately even if sibling
-    /// processes still hold `> IDLE_USE` on the shared physical GPU, while any unexited executor
-    /// (including one stuck in kernel D-state) stays in `active_holder_gpus` and keeps the GPU
-    /// quarantined.
+    /// Reconcile quarantined GPUs in `self.foreign` against current device memory readings.
+    /// Returns `(returned_to_service, any_newly_stalled, remaining_quarantined)`.
     fn reconcile_foreign_gpus(
         &self,
-        active_holder_gpus: &std::collections::BTreeSet<usize>,
         readings: &[(usize, Option<u64>)],
         told: &mut std::collections::BTreeSet<usize>,
     ) -> (Vec<usize>, bool, usize) {
-        let arbiter_managed = self.has_arbiter();
         let mut back = Vec::new();
         let mut foreign = self.foreign.lock().unwrap();
         for &(d, used) in readings {
-            if arbiter_managed && !active_holder_gpus.contains(&d) {
-                if foreign.remove(&d).is_some() {
-                    back.push(d);
-                }
-                continue;
-            }
             match used {
                 Some(u) if u <= IDLE_USE => {
                     if foreign.remove(&d).is_some() {
@@ -3299,33 +3273,27 @@ impl Pool {
             // Its ended executors' exits wake it, and a hold's stall once. It samples each 2 s only
             // a GPU it holds none of: memory others hold (a container's pids aren't its own) or not back yet.
             holders.retain(|(_, exact)| !exact.ended());
-            let (sample, stall, arbiter_cleared) = {
+            let (sample, stall) = {
                 let Some(pool) = pool.upgrade() else { return };
                 let foreign = pool.foreign.lock().unwrap();
-                let arbiter_cleared = pool.has_arbiter()
-                    && foreign.keys().any(|d| !holders.iter().any(|(held, _)| held == d));
                 let sample = foreign.iter().any(|(d, f)| f.pids.len() > f.ended.len() || !holders.iter().any(|(held, _)| held == d));
                 let stall = foreign.iter().filter(|(d, _)| !told.contains(*d))
                     .map(|(_, f)| (f.at + platform::contain::STALL).saturating_duration_since(std::time::Instant::now())).min();
-                (sample, stall, arbiter_cleared)
+                (sample, stall)
             };
-            if !arbiter_cleared {
-                let timeout = [sample.then_some(std::time::Duration::from_secs(2)), stall].into_iter().flatten().min();
-                let waitables: Vec<_> = std::iter::once(woken.waitable())
-                    .chain(holders.iter().map(|(_, exact)| exit_waitable(exact)))
-                    .collect();
-                let ready = match platform::signal::wait_any_for(&waitables, timeout) {
-                    Ok(ready) => ready,
-                    Err(error) => return tracing::warn!("GPUs held at start: {error}"),
-                };
-                if stopped.load(Ordering::Acquire) || ready.iter().any(|ready| ready.index == 0) {
-                    return;
-                }
-                holders.retain(|(_, exact)| !exact.ended());
+            let timeout = [sample.then_some(std::time::Duration::from_secs(2)), stall].into_iter().flatten().min();
+            let waitables: Vec<_> = std::iter::once(woken.waitable())
+                .chain(holders.iter().map(|(_, exact)| exit_waitable(exact)))
+                .collect();
+            let ready = match platform::signal::wait_any_for(&waitables, timeout) {
+                Ok(ready) => ready,
+                Err(error) => return tracing::warn!("GPUs held at start: {error}"),
+            };
+            if stopped.load(Ordering::Acquire) || ready.iter().any(|ready| ready.index == 0) {
+                return;
             }
+            holders.retain(|(_, exact)| !exact.ended());
             let Some(pool) = pool.upgrade() else { return };
-            let active_holder_gpus: std::collections::BTreeSet<usize> =
-                holders.iter().map(|(d, _)| *d).collect();
             let held: Vec<usize> = pool.foreign.lock().unwrap().keys().copied().collect();
             // Read off the lock: a wedged driver blocks a read.
             let readings: Vec<(usize, Option<u64>)> = held.iter().copied().map(|d| {
@@ -3335,7 +3303,7 @@ impl Pool {
                     .map(|r| r.total.saturating_sub(r.free));
                 (d, used)
             }).collect();
-            let (_, _, left) = pool.reconcile_foreign_gpus(&active_holder_gpus, &readings, &mut told);
+            let (_, _, left) = pool.reconcile_foreign_gpus(&readings, &mut told);
             if left == 0 {
                 return;
             }
@@ -14241,7 +14209,8 @@ mod option_b_pool_tests {
         );
         standalone.stop().expect("stop standalone");
 
-        // 2. Arbiter-managed instance: stays in service despite sibling VRAM.
+        // 2. Arbiter-managed instance: `foreign_at_start` returns early without probing NVML or
+        //    spawning a watcher thread, keeping the GPU in service.
         let mut arbiter_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
             "devices": "0",
             "host": { "mode": "dedicated" },
@@ -14250,14 +14219,15 @@ mod option_b_pool_tests {
         .unwrap();
         arbiter_cfg.inventory = vec![gpu_row];
         let arbiter_pool = Pool::new(&dir.path().join("arbiter"), arbiter_cfg, store).expect("arbiter pool");
-        arbiter_pool.record_foreign_at_start(|_| sibling_reading());
-        assert_eq!(arbiter_pool.serving_width(), 1, "arbiter-managed GPU must stay in service despite sibling VRAM");
+        arbiter_pool.foreign_at_start();
+        assert!(arbiter_pool.foreign_watch.lock().unwrap().is_none(), "arbiter-managed pool must not spawn gpu-foreign watcher");
+        assert_eq!(arbiter_pool.serving_width(), 1, "arbiter-managed GPU must stay in service");
         assert!(arbiter_pool.out_of_service().is_empty(), "arbiter-managed GPU must have zero foreign faults");
         arbiter_pool.stop().expect("stop arbiter pool");
     }
 
     #[test]
-    fn foreign_watcher_returns_arbiter_gpu_once_killed_executor_exits_despite_sibling_vram() {
+    fn foreign_watcher_returns_gpu_once_used_vram_drops_to_idle() {
         const GIB: u64 = 1 << 30;
         let dir = tempfile::tempdir().expect("tempdir");
         let store = crate::storage::open(&dir.path().join("store")).expect("store");
@@ -14272,52 +14242,8 @@ mod option_b_pool_tests {
             memory_class: "discrete".into(),
         };
 
-        // 1. Arbiter-managed pool after crash-restart sweep killed our own stale executor on GPU 0
-        //    while a sibling container still holds 20 GiB (> IDLE_USE) on the shared card.
-        let mut arbiter_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
-            "devices": "0",
-            "host": { "mode": "dedicated" },
-            "arbiter_managed": true,
-        }))
-        .unwrap();
-        arbiter_cfg.inventory = vec![gpu_row.clone()];
-        let arbiter_pool =
-            Pool::new(&dir.path().join("arbiter-sweep"), arbiter_cfg, store.clone()).expect("arbiter pool");
-        arbiter_pool.foreign.lock().unwrap().insert(
-            0,
-            Foreign {
-                at: std::time::Instant::now(),
-                bytes: 24 * GIB,
-                pids: vec![42_001],
-                ended: vec![42_001],
-            },
-        );
-        arbiter_pool.refresh_out();
-        assert_eq!(arbiter_pool.serving_width(), 0);
-
-        // While the killed earlier executor is still alive (e.g. exiting or stuck in D-state),
-        // GPU 0 stays quarantined.
-        let mut told = std::collections::BTreeSet::new();
-        let active_holders = std::collections::BTreeSet::from([0usize]);
-        let (back, _, left) =
-            arbiter_pool.reconcile_foreign_gpus(&active_holders, &[(0, Some(20 * GIB))], &mut told);
-        assert!(back.is_empty());
-        assert_eq!(left, 1);
-        assert_eq!(arbiter_pool.serving_width(), 0);
-
-        // Once all killed earlier executors on GPU 0 have exited, GPU 0 immediately returns to
-        // service even though the sibling still holds 20 GiB (> IDLE_USE).
-        let no_holders = std::collections::BTreeSet::new();
-        let (back, _, left) =
-            arbiter_pool.reconcile_foreign_gpus(&no_holders, &[(0, Some(20 * GIB))], &mut told);
-        assert_eq!(back, vec![0]);
-        assert_eq!(left, 0);
-        assert_eq!(arbiter_pool.serving_width(), 1);
-        assert!(arbiter_pool.out_of_service().is_empty());
-        arbiter_pool.stop().expect("stop arbiter pool");
-
-        // 2. Non-arbiter dedicated pool keeps GPU 0 quarantined while used > IDLE_USE even after
-        //    killed executors exit, and returns to service only once used <= IDLE_USE.
+        // Non-arbiter dedicated pool keeps GPU 0 quarantined while used > IDLE_USE, and returns to
+        // service once used <= IDLE_USE.
         let mut standalone_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
             "devices": "0",
             "host": { "mode": "dedicated" },
@@ -14338,20 +14264,14 @@ mod option_b_pool_tests {
         );
         standalone_pool.refresh_out();
         let mut standalone_told = std::collections::BTreeSet::new();
-        let (back, _, left) = standalone_pool.reconcile_foreign_gpus(
-            &no_holders,
-            &[(0, Some(20 * GIB))],
-            &mut standalone_told,
-        );
+        let (back, _, left) =
+            standalone_pool.reconcile_foreign_gpus(&[(0, Some(20 * GIB))], &mut standalone_told);
         assert!(back.is_empty());
         assert_eq!(left, 1);
         assert_eq!(standalone_pool.serving_width(), 0);
 
-        let (back, _, left) = standalone_pool.reconcile_foreign_gpus(
-            &no_holders,
-            &[(0, Some(IDLE_USE))],
-            &mut standalone_told,
-        );
+        let (back, _, left) =
+            standalone_pool.reconcile_foreign_gpus(&[(0, Some(IDLE_USE))], &mut standalone_told);
         assert_eq!(back, vec![0]);
         assert_eq!(left, 0);
         assert_eq!(standalone_pool.serving_width(), 1);

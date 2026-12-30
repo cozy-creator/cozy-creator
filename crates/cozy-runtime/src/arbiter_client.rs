@@ -124,7 +124,7 @@ pub struct WelcomeGpuInfo {
 }
 
 /// Arbiter -> Engine wire message (`cozy-arbiter/1`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
     Welcome {
@@ -165,116 +165,8 @@ pub enum ServerMsg {
     },
     /// Forward-compatible fallback for unrecognized `type` tags from newer arbiters so unknown
     /// notifications (such as `expand_available`) are skipped cleanly without dropping the socket.
-    #[serde(skip_serializing)]
-    Unknown {
-        msg_type: String,
-    },
-}
-
-impl<'de> Deserialize<'de> for ServerMsg {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(tag = "type", rename_all = "snake_case")]
-        enum KnownServerMsg {
-            Welcome {
-                protocol_version: u32,
-                server_version: String,
-                heartbeat_interval_ms: u64,
-                #[serde(default)]
-                vram_share_bytes: Option<u64>,
-                #[serde(default)]
-                gpus: Vec<WelcomeGpuInfo>,
-            },
-            Grant {
-                request_id: String,
-                lease_id: String,
-                gpu_indices: Vec<u32>,
-                vram_cap_bytes: u64,
-                time_slice_ms: u64,
-            },
-            Denied {
-                request_id: String,
-                reason: String,
-                retry_after_ms: Option<u64>,
-            },
-            Yield {
-                lease_id: String,
-                deadline_ms: u64,
-                reason: String,
-            },
-            ParkNow {
-                reason: String,
-            },
-            Error {
-                message: String,
-            },
-        }
-
-        let val = serde_json::Value::deserialize(deserializer)?;
-        let Some(msg_type) = val.get("type").and_then(serde_json::Value::as_str) else {
-            return Err(serde::de::Error::missing_field("type"));
-        };
-        match msg_type {
-            "welcome" | "grant" | "denied" | "yield" | "park_now" | "error" => {
-                let known: KnownServerMsg =
-                    serde_json::from_value(val).map_err(serde::de::Error::custom)?;
-                Ok(match known {
-                    KnownServerMsg::Welcome {
-                        protocol_version,
-                        server_version,
-                        heartbeat_interval_ms,
-                        vram_share_bytes,
-                        gpus,
-                    } => Self::Welcome {
-                        protocol_version,
-                        server_version,
-                        heartbeat_interval_ms,
-                        vram_share_bytes,
-                        gpus,
-                    },
-                    KnownServerMsg::Grant {
-                        request_id,
-                        lease_id,
-                        gpu_indices,
-                        vram_cap_bytes,
-                        time_slice_ms,
-                    } => Self::Grant {
-                        request_id,
-                        lease_id,
-                        gpu_indices,
-                        vram_cap_bytes,
-                        time_slice_ms,
-                    },
-                    KnownServerMsg::Denied {
-                        request_id,
-                        reason,
-                        retry_after_ms,
-                    } => Self::Denied {
-                        request_id,
-                        reason,
-                        retry_after_ms,
-                    },
-                    KnownServerMsg::Yield {
-                        lease_id,
-                        deadline_ms,
-                        reason,
-                    } => Self::Yield {
-                        lease_id,
-                        deadline_ms,
-                        reason,
-                    },
-                    KnownServerMsg::ParkNow { reason } => Self::ParkNow { reason },
-                    KnownServerMsg::Error { message } => Self::Error { message },
-                })
-            }
-            other => Ok(Self::Unknown {
-                msg_type: other.to_owned(),
-            }),
-        }
-    }
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
 /// Encode a `cozy-arbiter/1` frame: `[u32 BE len]` + UTF-8 JSON payload.
@@ -1645,10 +1537,9 @@ mod imp {
                                     "unexpected duplicate Welcome from external GPU arbiter"
                                 );
                             }
-                            ServerMsg::Unknown { msg_type } => {
+                            ServerMsg::Unknown => {
                                 tracing::debug!(
                                     target: crate::config::MACHINE,
-                                    msg_type = %msg_type,
                                     "ignoring unrecognized message type from external GPU arbiter"
                                 );
                             }
@@ -2297,21 +2188,11 @@ mod tests {
             r#"{"type":"expand_available","lease_id":"lease-1","gpu_indices":[1,2],"extra":{"nested":true}}"#,
         )
         .expect("unknown ServerMsg type must deserialize to Unknown");
-        assert_eq!(
-            unknown_expand,
-            ServerMsg::Unknown {
-                msg_type: "expand_available".into()
-            }
-        );
+        assert_eq!(unknown_expand, ServerMsg::Unknown);
         let unknown_future: ServerMsg =
             serde_json::from_str(r#"{"type":"future_msg","payload":123}"#)
                 .expect("future ServerMsg type must deserialize to Unknown");
-        assert_eq!(
-            unknown_future,
-            ServerMsg::Unknown {
-                msg_type: "future_msg".into()
-            }
-        );
+        assert_eq!(unknown_future, ServerMsg::Unknown);
         // Missing `type` or malformed known variant must still fail loudly.
         assert!(serde_json::from_str::<ServerMsg>(r#"{"lease_id":"x"}"#).is_err());
         assert!(serde_json::from_str::<ServerMsg>(r#"{"type":"grant","request_id":"r1"}"#).is_err());

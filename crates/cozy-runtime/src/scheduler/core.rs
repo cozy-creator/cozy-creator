@@ -456,10 +456,10 @@ impl Core {
         !waiting.any(|spec| rooms.iter().filter(|&&room| least_vram(spec) <= room).count() >= least_width(spec))
     }
     /// Check whether `lease` names faulted or unknown GPUs leaving fewer healthy GPUs than any
-    /// waiting job requires. GPUs whose worker spawn is underway (`r.spawning`) or has a transient
-    /// backoff retry planned/pending (`retrying_or_spawning`) are excluded so first-start retries
-    /// complete cleanly under the active lease. Returns `Some(reason)` when the lease cannot run
-    /// any waiting job because of permanently faulted/unusable GPUs in `lease.gpu_indices`.
+    /// waiting job requires. GPUs whose worker spawn is underway or has a transient backoff retry
+    /// planned/pending (`retrying_or_spawning`) are excluded so first-start retries complete
+    /// cleanly under the active lease. Returns `Some(reason)` when the lease cannot run any
+    /// waiting job because of permanently faulted/unusable GPUs in `lease.gpu_indices`.
     fn grant_lacks_healthy_gpus_for_waiting(
         &self,
         lease: &ExternalGpuLease,
@@ -472,9 +472,7 @@ impl Core {
         let mut faulted_notes = Vec::new();
         for &ord in &lease.gpu_indices {
             match self.gpus.iter().find(|(_, r)| r.ordinal == ord) {
-                Some((gpu_id, r))
-                    if !r.gpu_faulted || r.spawning || retrying_or_spawning.contains(gpu_id) =>
-                {
+                Some((gpu_id, r)) if !r.gpu_faulted || retrying_or_spawning.contains(gpu_id) => {
                     healthy_rooms.push(r.leased_room(lease));
                 }
                 Some((_, r)) => {
@@ -5355,6 +5353,27 @@ mod tests {
             vec![Command::SpawnWorker { gpu: gpu(1), next_incarnation: 1 }]
         );
         assert!(c.held_external_lease_faulted_for_waiting(&BTreeSet::new()).is_none());
+
+        // Regression: a GPU that faulted while `spawning` was true (e.g. non-retryable worker
+        // startup failure) MUST still be rejected on a subsequent re-grant when not in
+        // `retrying_or_spawning`.
+        let _ = c.apply(Tick(6), Event::GpuFault { gpu: gpu(1), reason: "init failed".into() });
+        assert!(c.gpus[&gpu(1)].gpu_faulted && c.gpus[&gpu(1)].spawning);
+        let _ = c.apply(Tick(7), Event::ExternalLeaseReleased { lease_id: "lease-mixed".into() });
+        let regrant_bad = c.apply(
+            Tick(8),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-regrant-bad".into(),
+                gpu_indices: vec![1],
+                vram_cap_bytes: 24 * GIB,
+                time_slice_ms: 30_000,
+            }),
+        );
+        assert!(regrant_bad.is_empty());
+        let why2 = c
+            .held_external_lease_faulted_for_waiting(&BTreeSet::new())
+            .expect("re-granted GPU faulted during spawn must be flagged");
+        assert!(why2.contains("GPU 1") && why2.contains("init failed"), "{why2}");
     }
 
     #[test]

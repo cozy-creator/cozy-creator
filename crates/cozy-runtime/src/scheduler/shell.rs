@@ -2702,7 +2702,11 @@ impl Reactor {
             .core
             .external_lease
             .as_ref()
-            .filter(|_| self.core.external_lease_required && self.core.external_lease_yielding.is_none())
+            .filter(|_| {
+                self.core.external_lease_required
+                    && self.core.external_lease_yielding.is_none()
+                    && !self.upgrade_in_flight
+            })
             .map(|l| &l.gpu_indices);
         // Under an external arbiter, jobs wider than the currently held lease are awaiting a lease
         // upgrade / re-acquire (which clears transient retryable spawn failures on release); judge
@@ -3354,6 +3358,7 @@ impl Reactor {
                 }
                 InboxMsg::SpawnRetryDue { gpu } => {
                     if self.pending_spawn_retries.remove(&gpu) && !self.try_respawn_failed_workers(Some(&gpu)) {
+                        self.maybe_request_external_lease();
                         self.fail_unservable_queued_jobs();
                     }
                 }
@@ -3493,6 +3498,7 @@ impl Reactor {
                 }
                 InboxMsg::ExternalLeaseGranted(lease) => {
                     self.upgrade_in_flight = false;
+                    self.lease_acquire_in_flight = None;
                     self.apply_event(CoreEvent::ExternalLeaseGranted(lease));
                     self.maybe_request_external_lease();
                 }
@@ -4511,6 +4517,7 @@ impl Reactor {
         {
             let _ = self.schedule_spawn_backoff_retry(&gpu, backoff_ms);
         }
+        self.maybe_request_external_lease();
         self.fail_unservable_queued_jobs();
     }
 
@@ -6129,6 +6136,7 @@ mod tests {
         request_gates: Arc<Mutex<BTreeMap<String, Arc<(Mutex<RequestGateState>, Condvar)>>>>,
         behaviors: Mutex<BTreeMap<PhysicalGpuId, MockWorkerBehavior>>,
         fail_spawns: Arc<Mutex<BTreeMap<PhysicalGpuId, VecDeque<String>>>>,
+        fail_spawns_nonretryable: Arc<Mutex<BTreeMap<PhysicalGpuId, VecDeque<String>>>>,
         spawn_hooks: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), Box<dyn FnOnce() + Send>>>>,
         drop_eof_next_load: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         reap_hooks: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), Box<dyn FnOnce() -> bool + Send>>>>,
@@ -6178,6 +6186,7 @@ mod tests {
                 request_gates: Arc::new(Mutex::new(BTreeMap::new())),
                 behaviors: Mutex::new(BTreeMap::new()),
                 fail_spawns: Arc::new(Mutex::new(BTreeMap::new())),
+                fail_spawns_nonretryable: Arc::new(Mutex::new(BTreeMap::new())),
                 spawn_hooks: Arc::new(Mutex::new(BTreeMap::new())),
                 drop_eof_next_load: Arc::new(Mutex::new(BTreeSet::new())),
                 reap_hooks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -6242,6 +6251,20 @@ mod tests {
             let hook = self.spawn_hooks.lock().unwrap().remove(&(gpu.clone(), incarnation));
             if let Some(hook) = hook {
                 hook();
+            }
+            #[cfg(unix)]
+            if let Some(stderr_tail) = self
+                .fail_spawns_nonretryable
+                .lock()
+                .unwrap()
+                .get_mut(gpu)
+                .and_then(VecDeque::pop_front)
+            {
+                use std::os::unix::process::ExitStatusExt as _;
+                return Err(io::Error::other(device_executor::EndedBeforeStart {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stderr_tail,
+                }));
             }
             if let Some(err_msg) = self
                 .fail_spawns
@@ -11879,6 +11902,120 @@ mod tests {
             .expect("unusable lease must be immediately released back to arbiter");
         assert_eq!(returned, "lease-broken-gpu0");
         assert!(spawner.spawns.lock().unwrap().is_empty(), "must not spawn worker on faulted GPU");
+
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// Two runs, one after the other, on a GPU whose worker fails startup with a non-retryable
+    /// error: Run 1 is granted GPU 0, startup fails deterministically (setting `gpu_faulted`,
+    /// failing Run 1, and releasing lease 1 back to the arbiter). Run 2 is then submitted and the
+    /// arbiter grants GPU 0 again. Run 2 MUST NOT hang — it must immediately release the second
+    /// lease back to the arbiter and fail cleanly with GPU 0's fault reason without attempting a
+    /// new spawn.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_nonretryable_spawn_failure_does_not_hang_subsequent_run_on_regranted_gpu() {
+        use crate::arbiter_client::{ClientMsg, read_frame, write_frame};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-nonretryable-regrant.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (released_tx, released_rx) = mpsc::channel::<String>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(&mut stream, &mock_welcome(60_000)).unwrap();
+            let mut grant_seq = 0u32;
+            while let Ok(Some(msg)) = read_frame::<_, ClientMsg>(&mut stream) {
+                match msg {
+                    ClientMsg::AcquireLease { request_id, .. } => {
+                        grant_seq += 1;
+                        write_frame(
+                            &mut stream,
+                            &mock_grant(request_id, &format!("lease-broken-run-{grant_seq}"), vec![0]),
+                        )
+                        .unwrap();
+                    }
+                    ClientMsg::Release { lease_id, .. } | ClientMsg::Released { lease_id, .. } => {
+                        let _ = released_tx.send(lease_id);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let spawner = MockSpawner::new();
+        spawner.fail_spawns_nonretryable.lock().unwrap().insert(
+            gpu_id(0),
+            VecDeque::from(["CUDA error: broken GPU init".to_owned()]),
+        );
+        // 2-GPU host so GPU 1 remains healthy unleased and Run 2 genuinely requests a fresh lease.
+        let sched = boot_arbiter_sched(2, spawner.clone());
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach");
+
+        // Run 1: granted GPU 0, worker startup fails non-retryably -> Run 1 fails and lease 1 is
+        // released back to the arbiter.
+        let (_, rx1) = submits(&sched, 942, 4, None);
+        let err1 = match rx1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("run 1 must not hang on non-retryable spawn failure")
+        {
+            Ok(_) => panic!("run 1 must fail when GPU 0 startup fails non-retryably"),
+            Err(err) => err,
+        };
+        let msg1 = err1.to_string();
+        assert!(
+            msg1.contains("GPU 0")
+                && (msg1.contains("worker_exited") || msg1.contains("broken GPU init")),
+            "run 1 failure must surface GPU 0 startup fault: {msg1}"
+        );
+        let rel1 = released_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lease 1 must be released back to arbiter after non-retryable spawn failure");
+        assert_eq!(rel1, "lease-broken-run-1");
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched.active_external_lease().is_none()
+                && sched.gpu_occupancy().first().is_some_and(|o| {
+                    o.out_of_service
+                        && !o.spawn_retryable
+                        && o.spawn_fault_reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("broken GPU init"))
+                })
+        }));
+
+        // Run 2: submitted after lease 1 released; arbiter grants GPU 0 a second time. Must NOT
+        // hang — must immediately release lease 2 and fail cleanly with GPU 0's fault reason.
+        let (_, rx2) = submits(&sched, 943, 4, None);
+        let err2 = match rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("run 2 must not hang when arbiter re-grants non-retryably faulted GPU 0")
+        {
+            Ok(_) => panic!("run 2 must fail when re-granted faulted GPU 0"),
+            Err(err) => err,
+        };
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("GPU 0")
+                && (msg2.contains("worker_exited") || msg2.contains("broken GPU init")),
+            "run 2 failure must surface GPU 0 startup fault: {msg2}"
+        );
+        let rel2 = released_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lease 2 must be immediately released back to arbiter");
+        assert_eq!(rel2, "lease-broken-run-2");
+        assert!(
+            spawner.spawns.lock().unwrap().is_empty(),
+            "no worker should succeed/start on non-retryably faulted GPU 0"
+        );
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched.active_external_lease().is_none()
+        }));
 
         sched.stop();
         srv.join().unwrap();
