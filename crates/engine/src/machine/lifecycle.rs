@@ -140,6 +140,8 @@ struct State {
 }
 
 pub(crate) struct Lifecycle {
+    /// It keeps projects: left unused it goes to sleep, and its rental goes on (`release_when_idle`).
+    sleeps: AtomicBool,
     rental: bool,
     /// The idle window: `IDLE_GRACE_MS` unless the grant names another.
     pub(super) grace: i64,
@@ -278,6 +280,7 @@ impl Lifecycle {
                 holding: false,
                 activating: false,
             }),
+            sleeps: AtomicBool::new(false),
             admissions: AtomicUsize::new(0),
             epoch: AtomicU64::new(0),
             following: AtomicUsize::new(0),
@@ -447,10 +450,11 @@ impl Lifecycle {
         }
         // This computer's machine past its deadline but not yet exiting takes the call.
         if state.ledger.released || (self.rental && self.due(&state, now_ms())) {
-            return Err(Error::unavailable(
-                "machine_released",
-                format!("this machine released itself after {} minutes idle", self.grace / 60_000),
-            ));
+            let minutes = self.grace / 60_000;
+            return Err(match self.sleeps.load(Ordering::Acquire) {
+                true => Error::unavailable("machine_sleeps", format!("this machine went to sleep after {minutes} minutes unused; its next start takes this")),
+                false => Error::unavailable("machine_released", format!("this machine released itself after {minutes} minutes idle")),
+            });
         }
         self.admissions.fetch_add(1, Ordering::AcqRel);
         self.epoch.fetch_add(1, Ordering::AcqRel);
@@ -572,10 +576,10 @@ impl Lifecycle {
         let mut state = self.state.lock().unwrap();
         // Past its deadline while an update holds the release, it isn't released: the keepalive is taken (cl-1236).
         if state.ledger.released || (self.due(&state, now) && !self.working(&state)) {
-            return Err(Error::unavailable(
-                "machine_released",
-                "this rental's idle release is already due or committed",
-            ));
+            return Err(match self.sleeps.load(Ordering::Acquire) {
+                true => Error::unavailable("machine_sleeps", "this machine is going to sleep"),
+                false => Error::unavailable("machine_released", "this rental's idle release is already due or committed"),
+            });
         }
         let mut ledger = state.ledger.clone();
         // Rentals run as long as needed while actively kept alive; the 15-minute idle rule
@@ -625,6 +629,11 @@ impl Lifecycle {
 
     pub(crate) fn released(&self) -> bool {
         self.state.lock().unwrap().ledger.released
+    }
+
+    /// Its rental ends with it. One that only goes to sleep doesn't say so: its controller would wait for that end.
+    pub(crate) fn gives_up_its_rental(&self) -> bool {
+        !self.sleeps.load(Ordering::Acquire) && self.released()
     }
 
     /// Work came between this computer's machine's claim and its stop: it serves on.
@@ -826,6 +835,7 @@ pub(crate) async fn release_when_idle(
 ) {
     // It only leaves. Its rental goes on, with what its projects have here, until its person ends it: whoever started it starts it again.
     let keeps = engine.sealed_vault().is_some_and(|vault| vault.keeps());
+    lifecycle.sleeps.store(keeps, Ordering::Release);
     let _exit_guard = LifecycleExitGuard(lifecycle.clone());
     let (mut next_ask, mut unanswered, mut unread) = (0, 2_500, false);
     let mut nvml_watchdog = NvmlWedgeWatchdog::new();

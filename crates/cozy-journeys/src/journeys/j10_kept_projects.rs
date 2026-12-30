@@ -512,8 +512,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     }
     clean("after a new start")?;
 
-    // Nobody uses it for long, and no Hub answers: it leaves by itself, and what the projects have there stays.
-    way.becomes(Is::Cut);
+    // Nobody uses it for long, and no Hub answers: it leaves by itself, and what the projects have there stays. The computer that's
+    // connected takes that for sleep, not for the rental's end, so its next runs go there.
     rental.kill();
     let settings = std::fs::read_to_string(at.join(".cozy/config.toml"))?;
     std::fs::write(at.join(".cozy/config.toml"), format!("dev = true\n{settings}idle_seconds = 20\n"))?;
@@ -523,6 +523,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         None => true,
     }))?;
     std::fs::write(at.join(".cozy/config.toml"), settings)?;
+    way.becomes(Is::Cut);
     rental.kill();
     rental.start()?;
     within(Duration::from_secs(120), "the rental after it left", || Ok(closed()? == all))?;
