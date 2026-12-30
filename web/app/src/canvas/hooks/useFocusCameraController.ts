@@ -6,7 +6,7 @@ import { saveViewport } from "../../app/view"
 import type { Board } from "../board/Board"
 import type { Viewport } from "../board/Camera"
 import type { CanvasStore } from "../CanvasStore"
-import { room } from "../room"
+import { room, seen } from "../room"
 import { focusedAssetPath } from "../focusedRename"
 import type { Box } from "../graph"
 import { aspectOf, bodyBox, HEAD, shownOf, takingOf } from "../shown"
@@ -515,7 +515,7 @@ export function useFocusCameraController({
       if (!pane) return
       const from = aimed()
       const targetZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom))
-      const { left, right } = room()
+      const { left, right } = seen()
       const [x, y] = [(left + right) / 2 - pane.left, pane.height / 2]
       const view = { x: x - ((x - from.x) * targetZoom) / from.zoom, y: y - ((y - from.y) * targetZoom) / from.zoom, zoom: targetZoom }
       // The aim lasts until its glide lands, however late its frames come (cl-1027), not for a fixed time.
