@@ -971,6 +971,16 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Which of a Character's sheets a reference is: whose, and `face` or `body`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterSheet {
+    pub character_id: String,
+    pub sheet: String,
+    /// The model is to get this Character's two sheets as one picture. Whoever writes the prompt says so, as its words depend on it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub joined: bool,
+}
+
 /// One staged media reference bound inside a [`PromptInput`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -990,6 +1000,8 @@ pub struct PromptReference {
     pub use_audio: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_owner: Option<String>,
+    #[serde(rename = "metadata", default, skip_serializing_if = "Option::is_none")]
+    pub character_sheet: Option<CharacterSheet>,
     /// Of a sound that the take being gone on from has already: the second of that take at which it began. It's heard on from there.
     /// Without it, a sound begins with the new part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1059,6 +1071,7 @@ impl PromptInput {
                                     asset_type: None,
                                     use_audio: false,
                                     voice_owner: None,
+                                    character_sheet: None,
                                     began_s: None,
                                 });
                                 continue;
@@ -1103,6 +1116,7 @@ impl PromptInput {
                                         asset_type: None,
                                         use_audio: false,
                                         voice_owner: None,
+                                        character_sheet: None,
                                         began_s: None,
                                     });
                                 }
@@ -1357,6 +1371,7 @@ fn parse_prompt_reference_obj(
             });
         }
     };
+    let mut character_sheet = None;
     let began_s = match r_obj.remove("began_s") {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => Some(value.as_f64().filter(|second| second.is_finite()).ok_or_else(|| SchemaError::InvalidType {
@@ -1367,6 +1382,10 @@ fn parse_prompt_reference_obj(
     match r_obj.remove("metadata") {
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::Object(meta)) => {
+            if let (Some(serde_json::Value::String(character_id)), Some(serde_json::Value::String(sheet))) = (meta.get("character_id"), meta.get("sheet")) {
+                let joined = meta.get("joined") == Some(&serde_json::Value::Bool(true));
+                character_sheet = Some(CharacterSheet { character_id: character_id.clone(), sheet: sheet.clone(), joined });
+            }
             if asset_type.is_none()
                 && let Some(serde_json::Value::String(s)) = meta.get("asset_type")
             {
@@ -1398,6 +1417,7 @@ fn parse_prompt_reference_obj(
         asset_type,
         use_audio,
         voice_owner,
+        character_sheet,
         began_s,
     }))
 }

@@ -12,6 +12,8 @@ pub(in crate::project) struct Selected<'a> {
     pub face: String,
     pub body: Option<String>,
     pub description: String,
+    /// Somebody wrote or changed the description; otherwise it's what `character/prepare` saw.
+    pub own_words: bool,
 }
 
 impl Selected<'_> {
@@ -186,6 +188,8 @@ impl Asset {
             }
             (Some(body), description(look.description.or(take.description))?)
         };
-        Ok(Selected { look: look.id, take: id, face, body, description })
+        // A named Look's take has the instruction that somebody gave for it.
+        let own_words = look.description.is_some() || look.id != "default";
+        Ok(Selected { look: look.id, take: id, face, body, description, own_words })
     }
 }

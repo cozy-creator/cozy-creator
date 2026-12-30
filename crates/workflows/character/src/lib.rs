@@ -1015,6 +1015,29 @@ mod tests {
         assert_eq!(b_out.len(), 128 * 64 * 4);
     }
 
+    /// Qwen-Image 2 gets a Character's sheets as one picture (cm-016), and finds the front and the back in a trimmed sheet too.
+    #[test]
+    fn a_trimmed_body_sheet_comes_apart_into_the_front_and_the_back() {
+        let (pw, ph) = (300usize, 400usize);
+        let panel = |figure_w: usize, color: [u8; 4]| {
+            let mut img = solid_rgba(pw, ph, [255, 255, 255, 255]);
+            for y in 40..360 {
+                for x in (pw - figure_w) / 2..(pw + figure_w) / 2 {
+                    img[(y * pw + x) * 4..][..4].copy_from_slice(&color);
+                }
+            }
+            img
+        };
+        let (front, back, face) = ([25, 70, 50, 255], [160, 40, 30, 255], solid_rgba(400, 200, [90, 90, 90, 255]));
+        for figure_w in [60, 150, 240] {
+            let (l, r) = (panel(figure_w, front), panel(figure_w, back));
+            let (w, h, body) = stitch_body_panels_trimmed_rgba8((&l, pw, ph), (&r, pw, ph), BODY_AUTO_TRIM_MARGIN_X_FRACTION, BODY_AUTO_TRIM_MARGIN_Y_FRACTION).unwrap();
+            let (picture, (all_w, all_h)) = strassen_media::character_picture((&face, (400, 200)), (&body, (w, h))).unwrap();
+            let at = |y: u32| <[u8; 4]>::try_from(&picture[((y * all_w + (1024 + all_w) / 2) * 4) as usize..][..4]).unwrap();
+            assert_eq!([at(all_h / 4), at(all_h * 3 / 4)], [front, back], "a sheet of {w}x{h}");
+        }
+    }
+
     #[test]
     fn look_neutral_face_crop_splits_two_panel_sheets_and_keeps_single_portraits() {
         // Exact ~2:1 expression sheets (2 MP = 2896×1448, legacy 1 MP = 2048×1024, odd rounding)

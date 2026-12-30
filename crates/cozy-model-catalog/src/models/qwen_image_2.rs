@@ -7,7 +7,7 @@ use crate::shared::{
     quantize_entrypoint, weights_output,
 };
 
-const QWEN2_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}";
+const QWEN2_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"one_picture_per_person\":true,\"promote_edit_to_front\":true}}";
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Qwen-Image-2.1, the 40-step base model.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "transparent" => "The `transparent` toggle has been removed; use `_/birefnet/remove_background` for transparent cutouts."))]

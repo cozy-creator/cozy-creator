@@ -188,6 +188,7 @@ fn parse_direct_pictures(raw: Vec<Value>) -> Result<(Vec<PreparedPicture>, bool)
             asset_type: None,
             use_audio: false,
             voice_owner: None,
+            character_sheet: None,
             began_s: None,
         });
     }

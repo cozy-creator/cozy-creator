@@ -16,6 +16,7 @@ use strassen::diffusion::{
     compress_spatial_ref_tokens_with_rgb_guide,
 };
 use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
+use strassen_media::character_picture;
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
     crop_edit_frame_overlap_rgba8, is_pure_outpaint, outpaint_paste_allowed, overlap_patches,
@@ -1379,6 +1380,12 @@ where
             rgba = kept.give(rgba, dims).map_err(|why| strassen::prelude::AuthorError::InvalidOp { op: format!("{}::kept_size", policy.op_prefix), detail: why.to_string() })?;
             dims = kept.given;
         }
+        if let Some(body) = &r.body_sheet {
+            let body = req.staged_image(&body.artifact_id)?;
+            let body = req.open_image(&body).await?;
+            (rgba, dims) = character_picture((&rgba, dims), (&body.to_rgba8()?, (body.width(), body.height())))
+                .map_err(|e| strassen::prelude::AuthorError::InvalidOp { op: format!("{}::character_picture", policy.op_prefix), detail: e.to_string() })?;
+        }
         let prepared = prepare_image_reference_rgba(
             &rgba, dims, idx, layout, edit_frame, policy,
             |canvas_dims| cond_dims_for_edit(r, canvas_dims),
@@ -1518,7 +1525,7 @@ mod tests {
             effective_prompt: "Extend it.".into(), negative_prompt: String::new(), width, height, rows: 4, cols: 8, steps: 4, guidance_scale: 1.0,
             seed: 1, turbo: true, upscale: false, denoise: 1.0, has_edit_target: true,
             edit_frame: Some(EditFrame::rect(0.0, 0.0, 2.0, 1.0).with_preserve_interior(true)),
-            references: vec![crate::prepare::ResolvedImageRef { artifact_id: "a".into(), digest: String::new(), is_edit: true, src_width: side, src_height: side, prep_width: side, prep_height: side }],
+            references: vec![crate::prepare::ResolvedImageRef { artifact_id: "a".into(), digest: String::new(), is_edit: true, src_width: side, src_height: side, prep_width: side, prep_height: side, body_sheet: None }],
             init_artifact_id: None, init_digest: None, single_ref_crop_box: None, kept_size: None, total_ref_tokens: 0,
         };
         let mask: Vec<u8> = (0..height * width).map(|i| if i % width < 64 { 0 } else { 255 }).collect();

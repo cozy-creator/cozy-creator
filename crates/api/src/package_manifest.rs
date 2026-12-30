@@ -191,6 +191,9 @@ pub struct PromptSpec {
     /// Default `.` -> ` ` dot-to-space normalization for `{name}` when a rule doesn't override it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub normalize_dots: bool,
+    /// The model draws a person once for each picture it gets, so a Character's two sheets go in as one picture, if nothing else goes in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_picture_per_person: bool,
     /// Ordered label rules; the first rule whose `when` holds (or is absent) formats the mention.
     /// Empty defaults to keeping `<{name}>` (stripped of `edit:` prefix).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -206,6 +209,7 @@ impl Default for PromptSpec {
             promote_edit_to_front: true,
             supports_edit: true,
             normalize_dots: false,
+            one_picture_per_person: false,
             labels: Vec::new(),
         }
     }
@@ -1313,6 +1317,7 @@ mod tests {
             promote_edit_to_front: true,
             supports_edit: true,
             normalize_dots: false,
+            one_picture_per_person: false,
             labels: vec![
                 LabelRule {
                     when: Some("size(references) == 1".into()),

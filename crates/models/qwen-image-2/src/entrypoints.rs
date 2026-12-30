@@ -10,6 +10,7 @@ use std::sync::Arc;
 use cozy_model_catalog::models::qwen_image_2::{
     GenerateInput, GenerateTurboInput, ImageInput, SPEC as QWEN_IMAGE_2_SPEC, UpscaleInput,
 };
+use cozy_plugin_spec::{PromptInput, PromptReference, StagedMedia};
 use qwen_lm::qwen3_vl;
 use serde::{Deserialize, Serialize};
 use strassen::Error;
@@ -1608,12 +1609,9 @@ fn renumber_promoted_angle_ref_labels(
     out
 }
 
-/// Shift `<imageN>` tags by `+1` when an explicit source image is prepended as `<image1>`.
-fn shift_angle_ref_labels(prompt: &str, extra_refs: usize) -> String {
-    if extra_refs == 0 {
-        return prompt.to_owned();
-    }
-    let (mut spans, mut cursor, mut max_seen) = (Vec::new(), 0usize, 0usize);
+/// Where each `<imageN>` tag in `prompt` begins and ends, and its number.
+fn angle_ref_tags(prompt: &str) -> Vec<(usize, usize, usize)> {
+    let (mut tags, mut cursor) = (Vec::new(), 0usize);
     while let Some(rel_open) = prompt[cursor..].find('<') {
         let open = cursor + rel_open;
         let Some(rel_close) = prompt[open + 1..].find('>') else {
@@ -1621,24 +1619,58 @@ fn shift_angle_ref_labels(prompt: &str, extra_refs: usize) -> String {
         };
         let close = open + 1 + rel_close;
         if let Some((_, _, n)) = parse_angle_ref_parts(&prompt[open + 1..close]) {
-            max_seen = max_seen.max(n);
-            spans.push((open, close + 1, n));
+            tags.push((open, close + 1, n));
             cursor = close + 1;
         } else {
             cursor = open + 1;
         }
     }
-    if spans.is_empty() || max_seen > extra_refs {
-        return prompt.to_owned();
-    }
-    let (mut out, mut last) = (String::with_capacity(prompt.len() + spans.len()), 0usize);
-    for (s, e, n) in spans {
-        out.push_str(&prompt[last..s]);
-        out.push_str(&format!("<image{}>", n + 1));
-        last = e;
+    tags
+}
+
+fn renumber_angle_ref_tags(prompt: &str, tags: &[(usize, usize, usize)], number: impl Fn(usize) -> usize) -> String {
+    let (mut out, mut last) = (String::with_capacity(prompt.len() + tags.len()), 0usize);
+    for &(start, end, n) in tags {
+        out.push_str(&prompt[last..start]);
+        out.push_str(&format!("<image{}>", number(n)));
+        last = end;
     }
     out.push_str(&prompt[last..]);
     out
+}
+
+/// Shift `<imageN>` tags by `+1` when an explicit source image is prepended as `<image1>`.
+fn shift_angle_ref_labels(prompt: &str, extra_refs: usize) -> String {
+    let tags = angle_ref_tags(prompt);
+    if extra_refs == 0 || tags.iter().any(|&(_, _, n)| n > extra_refs) {
+        return prompt.to_owned();
+    }
+    renumber_angle_ref_tags(prompt, &tags, |n| n + 1)
+}
+
+/// Takes each Character's body sheet out of `prompt` where it follows that Character's face sheet and the two are marked as `joined`: they go in as
+/// one picture (`strassen_media::character_picture`), as the model draws a person once for each picture (cm-016). Gives the body sheet of each
+/// reference that's left, in their order. The prompt's `<imageN>` tags follow; other words, such as "picture 3", stay.
+fn join_character_sheets(prompt: &mut PromptInput) -> Vec<Option<StagedMedia>> {
+    let whose = |r: &PromptReference, which: &str| r.character_sheet.as_ref().filter(|s| s.joined && s.sheet == which).map(|s| s.character_id.clone());
+    let (mut kept, mut bodies, mut number) = (Vec::<PromptReference>::new(), Vec::<Option<StagedMedia>>::new(), vec![]);
+    for reference in std::mem::take(&mut prompt.references) {
+        let body = whose(&reference, "body");
+        match (kept.last(), bodies.last_mut()) {
+            (Some(face), Some(slot)) if slot.is_none() && body.is_some() && body == whose(face, "face") => *slot = Some(reference.media),
+            _ => {
+                kept.push(reference);
+                bodies.push(None);
+            }
+        }
+        number.push(kept.len());
+    }
+    if kept.len() < number.len() {
+        let tags = angle_ref_tags(&prompt.text);
+        prompt.text = renumber_angle_ref_tags(&prompt.text, &tags, |n| number.get(n - 1).copied().unwrap_or(n));
+    }
+    prompt.references = kept;
+    bodies
 }
 
 fn build_qwen2_layout(
@@ -1648,6 +1680,7 @@ fn build_qwen2_layout(
     is_staged: bool,
 ) -> strassen_model::Result<(Qwen2ResolvedLayout, ImageDitPrepareSummary)> {
     validate_megapixels(f.megapixels)?;
+    f.body_sheets = join_character_sheets(&mut f.prompt);
     let (prompt_text, mut references, edit) =
         take_edit_references(std::mem::take(&mut f.prompt), "Qwen-Image 2.1", QWEN2_MAX_REFERENCES)?;
     let mut upscale_source_prepended = false;
@@ -3304,6 +3337,67 @@ mod tests {
         assert_eq!(req.drop_prefix.as_deref(), Some(QWEN_IMAGE_2_SYS_PREFIX));
         assert_eq!(req.drop_idx, 0);
         assert_eq!(req.expected_hidden_dim, Some(3584));
+    }
+
+    fn sheet(who: &str, which: &str, file: &str) -> serde_json::Value {
+        json!({
+            "key": format!("{who} {which}"), "type": "image", "file": file, "asset_type": "character",
+            "role": "reference", "description": "", "metadata": {"character_id": who, "look_id": "default", "take_id": "t", "sheet": which, "joined": true}
+        })
+    }
+
+    /// What the model gets of a request as Calcifer's binder sends it: the layout, each reference's file with its body sheet's, and how many the run's record names.
+    fn asked(entrypoint: &str, mut ask: serde_json::Value, text: &str, references: Vec<serde_json::Value>) -> (Qwen2ResolvedLayout, Vec<(&'static str, Option<&'static str>)>, usize) {
+        const FILES: [(&str, u32, u32); 5] =
+            [("scene", 1920, 1080), ("eve-face", 2048, 1024), ("eve-body", 3520, 2368), ("eve-coat", 3520, 2368), ("jay-face", 2048, 1024)];
+        let mut staged = StagedInputs::default();
+        for (n, (id, w, h)) in FILES.into_iter().enumerate() {
+            let mut item = cozy_plugin_spec::ResolvedStagedMedia::from_path(id, MediaKind::Image, format!("/virtual/{id}.png").into());
+            (item.width, item.height, item.sha256) = (Some(w), Some(h), Some(format!("{:064x}", n + 1)));
+            staged.insert(item);
+        }
+        ask["prompt"] = json!({"text": text, "references": references});
+        let hints = package().prepare_invocation(entrypoint, ask, &PrepareMeta::default(), Some(&staged)).unwrap();
+        let layout = Qwen2ResolvedLayout::clone(&hints.prepared_state::<Qwen2ResolvedLayout>().unwrap());
+        let file = |digest: &str| FILES[usize::from_str_radix(&digest[digest.len() - 2..], 16).unwrap() - 1].0;
+        let files = layout.references.iter().map(|r| (file(&r.digest), r.body_sheet.as_ref().map(|body| file(&body.digest)))).collect();
+        (layout, files, hints.output_meta.references.len())
+    }
+
+    /// A Character's two sheets go in as one picture, and the prompt's tags follow (cm-016).
+    #[test]
+    fn a_character_is_one_picture_and_the_prompt_counts_it_once() {
+        // Eve 2 is a copy of Eve in another Look: they share the file of the face sheet.
+        let (got, files, recorded) = asked(
+            "image", json!({"aspect_ratio": "16:9", "megapixels": 2.0}),
+            "Picture 4 people: Eve (<image1>, <image2>), Eve 2 (<image3>, <image4>) and Jay (<image5>) in a picture 3 metres wide.",
+            vec![
+                sheet("eve", "face", "eve-face"), sheet("eve", "body", "eve-body"), sheet("eve2", "face", "eve-face"), sheet("eve2", "body", "eve-coat"),
+                sheet("jay", "face", "jay-face"),
+            ],
+        );
+        assert_eq!(
+            got.effective_prompt,
+            "Picture 4 people: Eve (<image1>, <image1>), Eve 2 (<image2>, <image2>) and Jay (<image3>) in a picture 3 metres wide."
+        );
+        assert_eq!(files, [("eve-face", Some("eve-body")), ("eve-face", Some("eve-coat")), ("jay-face", None)]);
+        assert_eq!(recorded, 5, "the run's record names every sheet");
+        let eve = &got.references[0];
+        assert_eq!((eve.src_width, eve.src_height), (1024 + 381, 1024));
+        assert!((900_000..1_200_000).contains(&(eve.prep_width * eve.prep_height)), "{eve:?}");
+    }
+
+    /// Whoever writes the prompt decides on it: sheets that aren't marked go in as they are.
+    #[test]
+    fn a_characters_two_sheets_go_in_as_they_are_unless_they_are_to_be_joined() {
+        let image = json!({"aspect_ratio": "16:9", "megapixels": 2.0});
+        let mut eve = vec![sheet("eve", "face", "eve-face"), sheet("eve", "body", "eve-body")];
+        for reference in &mut eve {
+            reference["metadata"].as_object_mut().unwrap().remove("joined");
+        }
+        let (got, files, _) = asked("image", image, "Eve (<image1>, <image2>) at sea.", eve);
+        assert_eq!(got.effective_prompt, "Eve (<image1>, <image2>) at sea.");
+        assert_eq!(files, [("eve-face", None), ("eve-body", None)]);
     }
 
     #[test]

@@ -2159,7 +2159,11 @@ impl<'a> Binder<'a> {
         }
 
         // 4. Compute each kept reference's rendered label once from `spec.labels` (xs-253).
-        let label_by_key = labels::labels(spec, &self.call.callable.request, &self.request(), &state.references, &state.names, carried.is_some());
+        let request = self.request();
+        if spec.one_picture_per_person && state.only_characters() && request.get(EDIT_FRAME_FIELD).is_none_or(Value::is_null) {
+            state.join_sheets();
+        }
+        let label_by_key = labels::labels(spec, &self.call.callable.request, &request, &state.references, &state.names, carried.is_some());
 
         // 5. Render final prompt text from tokenized segments.
         let mut rendered_text = if state.characters.is_empty() {
@@ -3412,6 +3416,68 @@ mod tests {
         assert!(run("<Face:Bob>", None, BTreeSet::from([hash('c')])).is_err());
         for prompt in ["<Face:Alice> <Alice>", "<Alice> <Face:Alice.Winter>", "<Face:Plate>", "<Face:Missing>"] {
             assert!(run(prompt, None, BTreeSet::new()).is_err(), "{prompt}");
+        }
+    }
+
+    /// Qwen-Image 2 draws a person once for each picture, so where nothing but Characters goes in, it gets each one's two sheets as one, and the
+    /// words `character/prepare` wrote stay out. Everywhere else both sheets and all words go in as before (cm-016).
+    #[test]
+    fn characters_alone_are_one_picture_each_and_only_somebodys_own_words_describe_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for c in 'a'..='e' {
+            lock.files.insert(hash(c), folder::File { sha256: hash(c), path: format!("files/{c}.png"), here: true, ..Default::default() });
+        }
+        let person = |name: &str, face, body, own: Option<&str>| Boxed {
+            name: name.into(), id: format!("{name}-id"), at: None,
+            fields: vec![("node_kind".into(), json!("image")), ("character".into(), json!({"raws": [], "looks": [
+                {"id": "default", "name": "Default", "approved": "first", "description": own,
+                 "takes": [{"id": "first", "face": hash(face), "body": hash(body), "description": format!("{name} as prepare saw them")}]}
+            ]}))],
+        };
+        let written = Written { head: vec![], boxes: vec![
+            person("Alice", 'a', 'b', None), person("Bob", 'c', 'd', Some("a red scarf")),
+            Boxed { id: "plate".into(), name: "Plate".into(), at: None, fields: vec![("node_kind".into(), json!("image"))] },
+        ]};
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![Standing::default(), Standing::default(), Standing {
+            state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash('e'))])), ..Default::default()
+        }];
+        let run = |package: &str, function: &str, more: Value| {
+            let iface = api::builtins::find(package).unwrap().interface();
+            let callable = iface.callables.iter().find(|c| c.name == function).unwrap();
+            let fields = more.as_object().unwrap().clone();
+            let bound = bind(&Call { name: "shot", tool: &format!("{package}/{function}"), package: &format!("_/{package}"), title: "Qwen-Image 2.1",
+                callable, fields: &fields, reserved: &[], doc: &doc, own: None, lock: &lock, stand: &stand,
+                gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None }).unwrap();
+            let sent = &bound.payload["prompt"];
+            let references = sent["references"].as_array().unwrap().iter()
+                .map(|r| (r["metadata"]["sheet"].as_str().unwrap_or("").to_owned(), r["metadata"]["joined"] == json!(true), r["description"].as_str().unwrap_or("").to_owned()))
+                .collect::<Vec<_>>();
+            (sent["text"].as_str().unwrap().to_owned(), references)
+        };
+        let sheet = |which: &str, joined, said: &str| (which.to_owned(), joined, said.to_owned());
+
+        let (text, references) = run("qwen-image-2", "image", json!({"prompt": "<Alice> greets <Bob>."}));
+        assert_eq!(references, [sheet("face", true, ""), sheet("body", true, ""), sheet("face", true, "a red scarf"), sheet("body", true, "a red scarf")]);
+        assert!(!text.contains("prepare") && text.contains("a red scarf"), "{text}");
+
+        let (text, references) = run("qwen-image-2", "image", json!({"prompt": "<Alice> greets <Face:Bob>."}));
+        assert_eq!(references, [sheet("face", true, ""), sheet("body", true, ""), sheet("face", false, "")]);
+        assert!(!text.contains("prepare"), "{text}");
+
+        for (package, function, more) in [
+            ("qwen-image-2", "image", json!({"prompt": "<Alice> sits down in <edit:Plate>."})),
+            ("qwen-image-2", "image", json!({"prompt": "<Alice> sits down in <Plate>."})),
+            ("qwen-image-2", "image", json!({"prompt": "<Alice> at sea.", "edit_frame": {"x": 0.0, "y": 0.25, "w": 1.0, "h": 0.5}})),
+            ("qwen-image-2", "upscale", json!({"prompt": "<Alice> at sea.", "image": "<Plate>"})),
+            ("minimax-h3-image", "generate", json!({"prompt": "<Alice> at sea."})),
+            ("flux.3-klein", "image", json!({"prompt": "<Alice> at sea."})),
+        ] {
+            let (text, references) = run(package, function, more.clone());
+            assert!(references.iter().all(|r| !r.1), "{package}/{function} {more}: {references:?}");
+            assert!(text.contains("Alice as prepare saw them"), "{package}/{function} {more}: {text}");
         }
     }
 
