@@ -1070,6 +1070,9 @@ pub struct ClipNow {
     pub width: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u64>,
+    /// A video's displayed width divided by its height, including pixel aspect and rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_aspect: Option<f64>,
     /// Why a render goes on without it: it has no file to read here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<String>,

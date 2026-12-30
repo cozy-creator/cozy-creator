@@ -54,9 +54,9 @@ pub(crate) struct Piece {
 }
 
 impl Piece {
-    /// How it lies in a canvas, its own picture `size`: one of that shape but for how models round their sizes fills it either way.
-    fn lies(&self, size: (u64, u64), canvas: (u64, u64)) -> Framing {
-        if rounds_to(size, canvas.0 as f64 / canvas.1 as f64) { Framing::Fill } else { self.framing }
+    /// How it lies in a canvas, its own displayed `aspect`: one of that shape but for how models round their sizes fills it either way.
+    fn lies(&self, aspect: f64, canvas: (u64, u64)) -> Framing {
+        if rounds_to(aspect, canvas.0 as f64 / canvas.1 as f64) { Framing::Fill } else { self.framing }
     }
 
     /// Its frames at `fps` within its take, `end` at most the take's last; None before its take is
@@ -162,9 +162,17 @@ fn fails_alone(ffmpeg: &Path, ffprobe: &Path, piece: &Piece, canvas: &Canvas) ->
     };
     let fps = canvas.fps;
     let (start, end) = piece.frames(fps).unwrap_or((0, probed.frames));
-    let (width, height) = canvas.edit_size(probed.size);
+    let (width, height) = canvas.edit_size(probed.size, probed.display_aspect);
     let native = piece.shape.is_some_and(|shape| !retimed(&shape, fps));
-    let video = whole_filter(piece.still, native, fps, (start, end), (width, height), piece.lies(probed.size, (width, height)));
+    let video = whole_filter(
+        piece.still,
+        native,
+        fps,
+        (start, end),
+        (width, height),
+        probed.nonsquare_sar,
+        piece.lies(probed.display_aspect(), (width, height)),
+    );
     let sound = sound_filter((start, end), fps);
     let mut command = quiet(ffmpeg);
     if piece.still {
@@ -219,13 +227,17 @@ pub(crate) fn cut_around(
 }
 
 /// A piece's frames as a whole encode takes them: retimed unless it runs at the cut's rate, a still's transparency going to black, then
-/// cut by frame and laid in the canvas.
-fn whole_filter(still: bool, native: bool, fps: f64, (start, end): (u64, u64), (width, height): (u64, u64), framing: Framing) -> String {
+/// cut by frame, normalized to square pixels when its source has non-square SAR, and laid in the canvas.
+fn whole_filter(still: bool, native: bool, fps: f64, (start, end): (u64, u64), (width, height): (u64, u64), nonsquare_sar: bool, framing: Framing) -> String {
     // A take at another rate is retimed first (each frame its source's nearest in time), then cut by frame like any other.
     let retime = match (still, native) {
         (true, _) => "premultiply=inplace=1,".to_owned(),
         (false, true) => String::new(),
         (false, false) => format!("fps={fps},"),
+    };
+    let square = match nonsquare_sar {
+        true => "scale=max(2\\,trunc(iw*max(1\\,sar)/2)*2):max(2\\,trunc(ih*max(1\\,1/sar)/2)*2),setsar=1,",
+        false => "",
     };
     let laid = match framing {
         Framing::Fill => format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"),
@@ -233,7 +245,7 @@ fn whole_filter(still: bool, native: bool, fps: f64, (start, end): (u64, u64), (
             "scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
         ),
     };
-    format!("{retime}trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS,{laid},setsar=1,format=yuv420p")
+    format!("{retime}trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS,{square}{laid},setsar=1,format=yuv420p")
 }
 
 /// A piece's sound at its frames' times.
@@ -259,17 +271,16 @@ pub(crate) fn measure(pieces: &[Piece], fps: f64) -> Option<Cutted> {
 /// multiples, which moves it this much at most (832x480 is 2.5% from 16:9).
 const ROUNDED: f64 = 0.03;
 
-/// Whether a picture of `size` is of this aspect but for that.
-fn rounds_to(size: (u64, u64), ratio: f64) -> bool {
-    (size.0 as f64 / size.1 as f64 / ratio - 1.0).abs() <= ROUNDED
+/// Whether a picture of `aspect` is of this ratio but for that.
+fn rounds_to(aspect: f64, ratio: f64) -> bool {
+    (aspect / ratio - 1.0).abs() <= ROUNDED
 }
 
-/// The standard ratio nearest a picture of `size`, as eyes judge it: by how many times over. The page's `standardRatio` is the same.
-fn nearest_standard(size: (u64, u64)) -> f64 {
-    let own = size.0 as f64 / size.1 as f64;
+/// The standard ratio nearest a picture of `aspect`, as eyes judge it: by how many times over. The page's `standardRatio` is the same.
+fn nearest_standard(aspect: f64) -> f64 {
     let ratios = STANDARD_RATIOS.iter().filter_map(|said| said.split_once(':')).filter_map(|(w, h)| Some(w.parse::<f64>().ok()? / h.parse::<f64>().ok()?));
-    let off = |ratio: &f64| (own / ratio).ln().abs();
-    ratios.min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or(own)
+    let off = |ratio: &f64| (aspect / ratio).ln().abs();
+    ratios.min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or(aspect)
 }
 
 /// The canvas a cut's clips lie in: its aspect (None: the standard one nearest its first take's), its short edge when `resolution` sets
@@ -307,15 +318,17 @@ impl Canvas {
         Self { ratio, short, fps, framing }
     }
 
-    /// The cut's size: `resolution`'s, else the first take's own (`first`) when its aspect is this one
-    /// but for how models round their sizes and its sides are even (H3's 1344x768 at 16:9), so takes of
+    /// The cut's size: `resolution`'s, else the first take's own (`first`) when its displayed aspect matches its coded shape,
+    /// is this ratio but for how models round their sizes, and its sides are even (H3's 1344x768 at 16:9), so takes of
     /// that size join with no encode; else this aspect at that take's short edge.
-    pub(crate) fn edit_size(&self, first: (u64, u64)) -> (u64, u64) {
-        let ratio = self.ratio.unwrap_or_else(|| nearest_standard(first));
+    pub(crate) fn edit_size(&self, first: (u64, u64), display_aspect: Option<f64>) -> (u64, u64) {
+        let coded = first.0 as f64 / first.1 as f64;
+        let own = display_aspect.unwrap_or(coded);
+        let ratio = self.ratio.unwrap_or_else(|| nearest_standard(own));
         if let Some(short) = self.short {
             return size(ratio, short);
         }
-        match rounds_to(first, ratio) && first.0 % 2 == 0 && first.1 % 2 == 0 {
+        match (coded / own - 1.0).abs() <= 1e-3 && rounds_to(own, ratio) && first.0 % 2 == 0 && first.1 % 2 == 0 {
             true => first,
             false => size(ratio, first.0.min(first.1)),
         }
@@ -357,10 +370,11 @@ fn framing_of(value: &Value) -> Option<Framing> {
 
 /// Width and height on this aspect for `short` as its short edge, each even.
 fn size(ratio: f64, short: u64) -> (u64, u64) {
-    let long = |s: f64| ((s / 2.0).round() as u64) * 2;
+    let even = |s: f64| ((s / 2.0).round() as u64).max(1) * 2;
+    let short = even(short as f64);
     match ratio >= 1.0 {
-        true => (long(short as f64 * ratio), short),
-        false => (short, long(short as f64 / ratio)),
+        true => (even(short as f64 * ratio), short),
+        false => (short, even(short as f64 / ratio)),
     }
 }
 
@@ -698,7 +712,7 @@ pub(crate) fn timeline_now(clips: Vec<Clip>, fps: f64, fields: &Map<String, Valu
     let now = |clip: Clip| {
         let name = mentions_in(&json!(clip.clip)).into_iter().next().unwrap_or_else(|| clip.clip.clone());
         let file = files(&name).and_then(|files| folder::main_of(&files).and_then(|sha256| lock.files.get(sha256)).cloned().ok_or_else(|| "no version yet".to_owned()));
-        let mut row = ClipNow { clip, name, field: None, path: None, holds: None, width: None, height: None, missing: None };
+        let mut row = ClipNow { clip, name, field: None, path: None, holds: None, width: None, height: None, display_aspect: None, missing: None };
         match file {
             Err(why) => row.missing = Some(why),
             Ok(file) => {
@@ -706,6 +720,7 @@ pub(crate) fn timeline_now(clips: Vec<Clip>, fps: f64, fields: &Map<String, Valu
                 row.holds = shape.map(|shape| available(&shape, fps));
                 row.width = (file.width > 0).then_some(file.width);
                 row.height = (file.height > 0).then_some(file.height);
+                row.display_aspect = file.display_aspect;
                 row.field = Some(file.field().to_owned());
                 row.missing = (!file.here).then(|| "not on this computer".to_owned());
                 row.path = Some(file.path);
@@ -779,7 +794,7 @@ fn cut(
 ) -> Result<(Cutted, PathBuf), Error> {
     let probes = pieces.iter().map(|piece| probe(ffprobe, &piece.path, true)).collect::<Result<Vec<_>, _>>()?;
     let (fps, rate) = (canvas.fps, canvas.fps.to_string());
-    let (width, height) = canvas.edit_size(probes[0].size);
+    let (width, height) = canvas.edit_size(probes[0].size, probes[0].display_aspect);
     // Each piece's frames at the project's rate, within its take, as the lock records it.
     let Some(made) = measure(pieces, fps) else {
         let unprobed: Vec<&str> = pieces.iter().filter(|piece| piece.shape.is_none()).map(|piece| piece.asset.as_str()).collect();
@@ -797,7 +812,7 @@ fn cut(
     let mut done = 0;
     let fast = fast
         && (pieces.iter().zip(&probes))
-            .all(|(piece, p)| p.video == probes[0].video && p.video.starts_with("h264 ") && p.size == (width, height) && native(piece, p));
+            .all(|(piece, p)| p.video == probes[0].video && p.video.starts_with("h264 ") && !p.nonsquare_sar && !p.rotated && p.size == (width, height) && native(piece, p));
     if fast {
         let mut list = String::new();
         for (k, ((piece, probe), &(start, end))) in pieces.iter().zip(&probes).zip(&ranges).enumerate() {
@@ -853,7 +868,19 @@ fn cut(
                 whole.args(["-loop", "1", "-framerate", &rate, "-t", &held]);
             }
             whole.input(&piece.path);
-            let _ = write!(filter, "[{k}:v]{}[v{k}];", whole_filter(piece.still, native(piece, probe), fps, (*start, *end), (width, height), piece.lies(probe.size, (width, height))));
+            let _ = write!(
+                filter,
+                "[{k}:v]{}[v{k}];",
+                whole_filter(
+                    piece.still,
+                    native(piece, probe),
+                    fps,
+                    (*start, *end),
+                    (width, height),
+                    probe.nonsquare_sar,
+                    piece.lies(probe.display_aspect(), (width, height)),
+                )
+            );
             let _ = write!(joined, "[v{k}]");
         }
         let _ = write!(filter, "{joined}concat=n={}:v=1:a=0[v]", pieces.len());
@@ -922,7 +949,7 @@ pub(crate) fn timeline(ffprobe: &Path, folder: &Folder, pieces: &[Piece], canvas
 /// OpenTimelineIO has no place for a frame's size or how a clip lies in it: both are in `metadata.cozy`.
 fn otio(name: &str, pieces: &[Piece], probes: &[Probe], ranges: &[(u64, u64)], canvas: &Canvas) -> Value {
     let fps = canvas.fps;
-    let size = probes.first().map(|first| canvas.edit_size(first.size));
+    let size = probes.first().map(|first| canvas.edit_size(first.size, first.display_aspect));
     let time = |value: u64| json!({"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": value as f64});
     let range = |start: u64, frames: u64| json!({"OTIO_SCHEMA": "TimeRange.1", "start_time": time(start), "duration": time(frames)});
     let item = |schema: &str, name: &str, metadata: Value, source: Value| {
@@ -948,7 +975,7 @@ fn otio(name: &str, pieces: &[Piece], probes: &[Probe], ranges: &[(u64, u64)], c
                 Some(shape) if retimed(&shape, fps) => (json!({"cozy": {"retimed_from_fps": shape.fps}}), available(&shape, fps)),
                 Some(shape) => (json!({}), available(&shape, fps)),
             };
-            if !sound && size.is_some_and(|size| piece.lies(probe.size, size) == Framing::Fit) {
+            if !sound && size.is_some_and(|size| piece.lies(probe.display_aspect(), size) == Framing::Fit) {
                 metadata["cozy"]["framing"] = json!(Framing::Fit);
             }
             let mut clip = item("Clip.2", &piece.asset, metadata, range(start, end - start));
@@ -1031,6 +1058,8 @@ struct Probe {
     video: String,
     size: (u64, u64),
     display_aspect: Option<f64>,
+    nonsquare_sar: bool,
+    rotated: bool,
     pix_fmt: String,
     /// Frames a second on average, as the models count them.
     rate: f64,
@@ -1043,6 +1072,12 @@ struct Probe {
     video_bit_rate: Option<u64>,
     sound: Option<Sound>,
     keys: Vec<u64>,
+}
+
+impl Probe {
+    fn display_aspect(&self) -> f64 {
+        self.display_aspect.unwrap_or(self.size.0 as f64 / self.size.1 as f64)
+    }
 }
 
 /// A file's sound as ffprobe reads it.
@@ -1185,6 +1220,22 @@ pub(crate) fn display_aspect(ffprobe: &Path, path: &Path) -> Option<f64> {
     video_aspect(data["streams"].get(0)?)
 }
 
+fn stream_rotation(stream: &Value) -> i64 {
+    stream["side_data_list"]
+        .as_array()
+        .and_then(|items| items.iter().find_map(|item| item["rotation"].as_i64()))
+        .or_else(|| stream["tags"]["rotate"].as_str()?.parse().ok())
+        .unwrap_or(0)
+}
+
+fn stream_nonsquare_sar(stream: &Value) -> bool {
+    stream["sample_aspect_ratio"]
+        .as_str()
+        .and_then(|text| text.split_once(':'))
+        .and_then(|(w, h)| Some((w.parse::<u64>().ok()?, h.parse::<u64>().ok()?)))
+        .is_some_and(|(w, h)| w > 0 && h > 0 && w != h)
+}
+
 fn video_aspect(stream: &Value) -> Option<f64> {
     let ratio = |value: &Value| {
         let (width, height) = value.as_str()?.split_once(':')?;
@@ -1195,9 +1246,7 @@ fn video_aspect(stream: &Value) -> Option<f64> {
         let (width, height) = (number(&stream["width"])?, number(&stream["height"])?);
         (width > 0 && height > 0).then(|| width as f64 / height as f64 * ratio(&stream["sample_aspect_ratio"]).unwrap_or(1.0))
     })?;
-    let rotation = stream["side_data_list"].as_array().and_then(|items| items.iter().find_map(|item| item["rotation"].as_i64()))
-        .or_else(|| stream["tags"]["rotate"].as_str()?.parse().ok())
-        .unwrap_or(0);
+    let rotation = stream_rotation(stream);
     Some(if rotation.rem_euclid(180) == 90 { display.recip() } else { display })
 }
 
@@ -1260,6 +1309,8 @@ fn probe(ffprobe: &Path, path: &Path, keys: bool) -> Result<Probe, Error> {
         video: format!("{codec} {width}x{height} {pix_fmt} {rate_text}"),
         size: (width, height),
         display_aspect: video_aspect(&video),
+        nonsquare_sar: stream_nonsquare_sar(&video),
+        rotated: stream_rotation(&video).rem_euclid(360) != 0,
         pix_fmt,
         rate,
         rate_text,
@@ -1706,6 +1757,92 @@ mod tests {
         assert_eq!((size, seen[1].0), ((624, 352), ["grey", "grey", "white"]));
         let (size, ..) = film(&[piece("odd", 500, 350, Framing::Fit)], &canvas(json!({})));
         assert_eq!(size, (526, 350), "3:2 at its short edge");
+
+        // Anamorphic (non-square SAR) and display-rotated phone clips match their displayed shape without stretching.
+        let anamorphic_path = root.path().join("files/anamorphic.mp4");
+        let mut made = quiet(ffmpeg);
+        made.args(["-f", "lavfi", "-i", "color=c=0x808080:s=480x360:r=24:d=1,drawbox=x=172:y=90:w=135:h=180:c=white:t=fill,setsar=4/3"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&anamorphic_path);
+        run(&mut made).unwrap();
+        let anamorphic = Piece {
+            asset: "anamorphic".into(),
+            path: anamorphic_path,
+            digest: format!("sha256:{:x<64}", "anamorphic"),
+            file: "files/anamorphic.mp4".into(),
+            shape: Some(Shape { width: 480, height: 360, fps: 24.0, frames: 24 }),
+            still: false,
+            start: 0,
+            end: 12,
+            framing: Framing::Fit,
+        };
+        let (size, seen, otio) = film(&[anamorphic], &canvas(json!({"aspect_ratio": "16:9", "framing": "fit"})));
+        assert_eq!(size, (640, 360), "anamorphic 480x360 SAR 4:3 displays as 16:9 (640x360)");
+        assert_eq!(seen[0].0, ["grey", "grey", "white"]);
+        near(seen[0].1, 180);
+        near(seen[0].2, 180);
+        assert_eq!(otio["tracks"]["children"][0]["children"][0]["metadata"]["cozy"]["framing"], Value::Null);
+
+        let rotated_src = root.path().join("files/rotated_src.mp4");
+        let rotated_path = root.path().join("files/rotated.mp4");
+        let mut made = quiet(ffmpeg);
+        made.args(["-f", "lavfi", "-i", "color=c=0x808080:s=640x360:r=24:d=1,drawbox=x=230:y=90:w=180:h=180:c=white:t=fill"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&rotated_src);
+        run(&mut made).unwrap();
+        let mut tag = quiet(ffmpeg);
+        tag.args(["-display_rotation:v:0", "90"]).input(&rotated_src).args(["-c", "copy"]).arg(&rotated_path);
+        run(&mut tag).unwrap();
+        let rotated = Piece {
+            asset: "rotated".into(),
+            path: rotated_path,
+            digest: format!("sha256:{:x<64}", "rotated"),
+            file: "files/rotated.mp4".into(),
+            shape: Some(Shape { width: 640, height: 360, fps: 24.0, frames: 24 }),
+            still: false,
+            start: 0,
+            end: 12,
+            framing: Framing::Fit,
+        };
+        let (size, seen, _) = film(&[rotated], &canvas(json!({})));
+        assert_eq!(size, (360, 640), "90-degree rotated 640x360 clip gets an upright 9:16 canvas");
+        assert_eq!(seen[0].0, ["grey", "grey", "white"]);
+        near(seen[0].1, 180);
+        near(seen[0].2, 180);
+        let rotated_fit = Piece {
+            asset: "rotated".into(),
+            path: root.path().join("files/rotated.mp4"),
+            digest: format!("sha256:{:x<64}", "rotated"),
+            file: "files/rotated.mp4".into(),
+            shape: Some(Shape { width: 640, height: 360, fps: 24.0, frames: 24 }),
+            still: false,
+            start: 0,
+            end: 12,
+            framing: Framing::Fit,
+        };
+        let (size, seen, otio) = film(&[rotated_fit], &canvas(json!({"aspect_ratio": "16:9", "framing": "fit"})));
+        assert_eq!(size, (640, 360));
+        assert_eq!(seen[0].0, ["black", "grey", "white"], "rotated upright clip pillarboxes in 16:9 Fit");
+        near(seen[0].1, 101);
+        near(seen[0].2, 101);
+        assert_eq!(otio["tracks"]["children"][0]["children"][0]["metadata"]["cozy"]["framing"], json!("fit"));
+    }
+
+    #[test]
+    fn edit_size_and_lies_follow_display_aspect() {
+        let canvas = |fields: Value| Canvas::of(fields.as_object().unwrap(), &mut vec![]);
+        // Rotated phone video (1920x1080 coded, 9:16 displayed):
+        assert_eq!(canvas(json!({})).edit_size((1920, 1080), Some(9.0 / 16.0)), (1080, 1920));
+        assert_eq!(canvas(json!({"aspect_ratio": "9:16"})).edit_size((1920, 1080), Some(9.0 / 16.0)), (1080, 1920));
+        assert_eq!(canvas(json!({"aspect_ratio": "16:9"})).edit_size((1920, 1080), Some(9.0 / 16.0)), (1920, 1080));
+        // Anamorphic HDV (1440x1080 coded, 16:9 displayed):
+        assert_eq!(canvas(json!({})).edit_size((1440, 1080), Some(16.0 / 9.0)), (1920, 1080));
+        assert_eq!(canvas(json!({"aspect_ratio": "16:9"})).edit_size((1440, 1080), Some(16.0 / 9.0)), (1920, 1080));
+        // Rounded square-pixel model output still keeps its own even size for fast join:
+        assert_eq!(canvas(json!({"aspect_ratio": "16:9"})).edit_size((1344, 768), Some(1344.0 / 768.0)), (1344, 768));
+        // Odd short edge still yields even dimensions for yuv420p:
+        let (w, h) = canvas(json!({"aspect_ratio": "16:9"})).edit_size((501, 351), None);
+        assert_eq!((w % 2, h % 2), (0, 0));
     }
 
     /// A phone's clip slows down in the dark. The Canvas counts at the rate measured here, a model at the file's average.

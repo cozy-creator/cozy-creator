@@ -89,12 +89,28 @@ describe("A Timeline's shape", () => {
     assert.equal(shape([], [{ clip: "<new>" }], undefined), undefined, "a file that isn't measured yet says nothing")
   })
   it("is its film's own where the first clip only rounds its size, and such a clip fills it either way", async () => {
-    const { filmAspect, liesIn } = await load("canvas/timeline/model")
+    const { cutShape, filmAspect, liesIn } = await load("canvas/timeline/model")
     const wide = clip(1344, 768), tall = clip(720, 1280)
+    const rotated = clip(1920, 1080, { display_aspect: 9 / 16 })
+    const anamorphic = clip(1440, 1080, { display_aspect: 16 / 9 })
     assert.equal(filmAspect("16:9", [wide, tall]), 1344 / 768)
     assert.equal(filmAspect("16:9", [wide], "1080p"), 16 / 9)
     assert.equal(filmAspect("16:9", [tall, wide]), 16 / 9)
-    assert.deepEqual([liesIn(wide, "fit", 16 / 9), liesIn(tall, "fit", 16 / 9), liesIn({ ...tall, framing: "fill" }, "fit", 16 / 9), liesIn({ ...tall, framing: "fit" }, "fill", 16 / 9)], ["fill", "fit", "fill", "fit"])
+    assert.equal(cutShape([rotated]), "9:16")
+    assert.equal(cutShape([anamorphic]), "16:9")
+    assert.equal(filmAspect("9:16", [rotated]), 9 / 16)
+    assert.equal(filmAspect("16:9", [anamorphic]), 16 / 9)
+    assert.deepEqual(
+      [
+        liesIn(wide, "fit", 16 / 9),
+        liesIn(tall, "fit", 16 / 9),
+        liesIn(rotated, "fit", 16 / 9),
+        liesIn(anamorphic, "fit", 16 / 9),
+        liesIn({ ...tall, framing: "fill" }, "fit", 16 / 9),
+        liesIn({ ...tall, framing: "fit" }, "fill", 16 / 9),
+      ],
+      ["fill", "fit", "fit", "fill", "fill", "fit"],
+    )
   })
   it("comes back with the version an edit carries on from, with all that version was cut with", async () => {
     const { broughtBack } = await load("canvas/timeline/model")
@@ -911,6 +927,23 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.equal(pos()?.x, 0, "Canvas Undo reverts card move back to x=0")
     assert.equal(prompt(), "a wolf", "Canvas Undo must never clobber node-local prompt optimistically")
     await settled()
+  })
+
+  it("dragging a corner back to the same aspect ratio leaves no empty undo step", async () => {
+    open({ ...card("film"), kind: "video", tool: "cozy/edit", fields: { node_kind: "video", aspect_ratio: "16:9" } })
+    const control = { field: "aspect_ratio", type: "enum" }
+    store.focusedName.set("film")
+    const scope = store.activeHistoryScope()
+    store.setShape("film", control, undefined, "16:9")
+    await settled()
+    assert.equal(store.history.nextUndo(scope), undefined, "no-op corner drag creates no undo step")
+    store.setShape("film", control, undefined, "9:16")
+    await settled()
+    assert.equal(store.valueOf("film", "aspect_ratio"), "9:16")
+    assert.equal(store.history.nextUndo(scope)?.words, "Reshaped film")
+    store.undo()
+    await settled()
+    assert.equal(store.valueOf("film", "aspect_ratio"), "16:9")
   })
 })
 

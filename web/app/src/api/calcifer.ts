@@ -878,6 +878,10 @@ field?: string | null, path?: string | null,
  */
 holds?: number | null, width?: number | null, height?: number | null,
 /**
+ * A video's displayed width divided by its height, including pixel aspect and rotation.
+ */
+display_aspect?: number | null,
+/**
  * Why a render goes on without it: it has no file to read here.
  */
 missing?: string | null,

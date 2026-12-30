@@ -3,6 +3,7 @@ import { useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 import { Thumb } from "../Media"
 import { onlyHere } from "../pageFiles"
+import { displayAspect } from "../shown"
 import type { ClipNow, Framing } from "../../api/calcifer"
 import { isStill, type Layout, liesIn, named, plannedOf, type Placed } from "./model"
 import { fileOf, type Preview } from "./Preview"
@@ -16,7 +17,7 @@ export function Strip({ place, scale }: { place: Placed; scale: number }) {
   const { clip } = place
   const sha256 = clip.sha256
   if (!sha256) return null
-  const tile = PICTURE_HEIGHT * (clip.width && clip.height ? clip.width / clip.height : 16 / 9)
+  const tile = PICTURE_HEIGHT * (displayAspect(clip) ?? 16 / 9)
   // A video dropped here has the one picture until its frames are made.
   const tiles = (isStill(clip) || files.drawn(sha256)) && (
     <div className="tl-tiles">

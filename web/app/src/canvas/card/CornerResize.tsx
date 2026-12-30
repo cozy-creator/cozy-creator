@@ -148,8 +148,11 @@ export function CornerResize({ name, view, width, shape, onShape }: { name: stri
       dragged && beginDrag(active) ? applyPoint(active, { clientX: event.clientX, clientY: event.clientY }) : null
     const wasStarted = active.stage !== null
     teardownDrag(active)
-    if (finalShape && onShape) onShape(finalShape)
-    else if (finalShape) store.setShape(name, active.control, undefined, finalShape)
+    if (finalShape && onShape) {
+      if (finalShape !== shape) onShape(finalShape)
+    } else if (finalShape) {
+      store.setShape(name, active.control, undefined, finalShape)
+    }
     if (wasStarted) focusResizeRef.current?.end(Boolean(finalShape))
     setNearest(null)
   }

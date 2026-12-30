@@ -4,7 +4,7 @@ import type { Asset, Clip, ClipNow, Framing, TimelineNow } from "../../api/calci
 import type { CanvasStore } from "../CanvasStore"
 import { baseOf, frameParts, frameRate, framesIn } from "../ranges"
 import { ratioWords } from "../ratios"
-import { isRatio, ratioOf, shownOf, valueIn } from "../shown"
+import { displayAspect, isRatio, ratioOf, shownOf, valueIn } from "../shown"
 
 /** How long a still lasts until a handle says otherwise, as Calcifer reads one with no `frames`. */
 export const STILL_S = 3
@@ -38,12 +38,13 @@ export interface Placed {
 }
 
 /** The first clip whose size is known: what a cut's own size is read from. */
-const measured = (clips: ClipNow[]) => clips.find((clip) => clip.width && clip.height)
+const measured = (clips: ClipNow[]) => clips.find((clip) => displayAspect(clip) !== undefined)
 
 /** An Edit's shape while it has none of its own: the standard ratio nearest its first clip's, 16:9 with none. */
 export function cutShape(clips: ClipNow[]): string {
   const first = measured(clips)
-  return first ? ratioWords(first.width! / first.height!) : "16:9"
+  const own = displayAspect(first)
+  return own ? ratioWords(own) : "16:9"
 }
 
 /** What's written as a cut goes from `before` to `after`. With no shape of its own yet (`shape`), its first clip gives it one, once:
@@ -63,14 +64,20 @@ export const broughtBack = (from: CutSettings, now: Record<string, unknown>): Re
 
 /** How far a clip's shape may be from its frame's and still be it, as models round their sizes (Calcifer's `ROUNDED`). */
 const ROUNDED = 0.03
-const roundsTo = (clip: ClipNow, aspect: number) => Boolean(clip.width && clip.height && Math.abs(clip.width / clip.height / aspect - 1) <= ROUNDED)
+const roundsTo = (clip: ClipNow, aspect: number) => {
+  const own = displayAspect(clip)
+  return own !== undefined && Math.abs(own / aspect - 1) <= ROUNDED
+}
 
 /** The film's own shape: its frame's, or its first clip's where that is of this shape and sets the size (Calcifer's `Canvas::edit_size`). */
 export function filmAspect(shape: string, clips: ClipNow[], resolution: unknown): number {
   const aspect = ratioOf(shape) ?? 16 / 9
   const first = measured(clips)
-  if (!first || resolution || !roundsTo(first, aspect) || first.width! % 2 || first.height! % 2) return aspect
-  return first.width! / first.height!
+  const own = displayAspect(first)
+  if (!first || !first.width || !first.height || !own || resolution || !roundsTo(first, aspect) || first.width % 2 || first.height % 2) return aspect
+  const coded = first.width / first.height
+  if (Math.abs(coded / own - 1) > 1e-3) return aspect
+  return coded
 }
 
 /** How `clip` lies in a frame of `aspect`: one of its shape fills it either way. */
@@ -214,6 +221,7 @@ export function clipOf(store: CanvasStore, name: string, fps: number): ClipNow |
     path: shown?.path || store.files.get(shown?.sha256)?.plays,
     width: shown?.width,
     height: shown?.height,
+    display_aspect: shown?.display_aspect,
     holds: field === "video" && (shown?.frames || shown?.duration_ms) ? framesIn(shown, fps) : undefined,
     missing: shown ? undefined : UNMADE,
   }

@@ -7150,6 +7150,11 @@ export class CanvasStore {
 
   setShape(name: string, control: BoxField, width: number | undefined, shape: string) {
     const held = this.valueOf(name, control.field)
+    if (held === shape && width === undefined) {
+      this.patchUi(name, { shape: undefined })
+      this.reshape(name)
+      return
+    }
     const edit = width !== undefined ? this.step(`Reshaped ${name}`, [name], undefined, SCOPE_CANVAS, undefined, true) : this.stepNode(name, `Reshaped ${name}`)
     if (held !== shape) void this.setField(name, control.field, shape, edit)
     this.patchUi(name, { shape: undefined })
