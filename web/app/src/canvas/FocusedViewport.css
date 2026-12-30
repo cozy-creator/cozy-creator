@@ -289,9 +289,6 @@
   background: color-mix(in srgb, var(--panel) 88%, transparent);
   z-index: 10;
 }
-.focus-frame:has(.image-edit-action) > .focus-image-zoom {
-  bottom: 60px;
-}
 /* While a picture, a video or an orbit is looked at: never over words being written, a take being made or a sound. */
 .focus-frame:is(:has(.in-frame), :has(.making), :has(audio)) > .focus-image-zoom {
   display: none;

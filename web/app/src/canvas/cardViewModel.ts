@@ -159,7 +159,12 @@ export interface CardViewModel {
   readonly showApproved: boolean
   readonly footerRoom: number
   readonly cardClassName: string
+  /** In the new frame of Focus (cl-1927): what it's set to stands in a panel below its picture. */
+  readonly framed: boolean
 }
+
+/** The boxes that have the new frame of Focus (cl-1927): every picture but a character's. */
+export const isFramed = (asset: Asset | null | undefined): boolean => asset?.kind === "image" && !asset.fields?.character
 
 /** Data attribute `data-kind` classifying a focused card's role. */
 export function kindOf(view: NodeRecord): string {
@@ -399,11 +404,12 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     surface = { kind: "media_card", editing, isWatching }
   }
 
+  const framed = here && isFramed(asset)
   const footerRoom =
-    cut || isCropping || isTimeline
+    cut || isCropping || isTimeline || framed
       ? 0
       : fielded
-        ? (asset?.kind === "image" || asset?.kind === "video") && !asset.timeline
+        ? asset?.kind === "video" && !asset.timeline
           ? 320
           : 220
         : view.ui.slowOpen
@@ -418,6 +424,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     showApproved && "showing-approved",
     here && "here",
     cut && "edits",
+    framed && "framed",
     isTimeline && "planning",
     !isTimeline && plays && "plays",
   ]
@@ -468,5 +475,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     showApproved,
     footerRoom,
     cardClassName,
+    framed,
   }
 }

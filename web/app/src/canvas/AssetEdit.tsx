@@ -9,7 +9,8 @@ import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { isAutoTool, lookupTool } from "./autoRoute"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
-import { useCanvasStore, useElement } from "./context"
+import { isFramed } from "./cardViewModel"
+import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { EnhancedPromptDrawer } from "./EnhancedPromptDrawer"
 import { collectHiddenInferableOverrides } from "./inferredParams"
@@ -21,7 +22,7 @@ import { MentionText } from "./MentionText"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
 import { useClosesInPlace } from "./RenderOnNew"
 import { RenderTime } from "./RenderTime"
-import { makes, makingRun, valuesOf, watched } from "./shown"
+import { activeTakeOf, makes, makingRun, shownOf, valuesOf, watched } from "./shown"
 import { shouldShowRenderButton } from "./takeOrder"
 import { isEditPlate, mentionsIn, type Row, rowsIn } from "./text"
 import { UNSUPPORTED, UnsupportedNote } from "./Unsupported"
@@ -132,6 +133,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
         label={label}
         missing={missing}
         focus={focus}
+        placeholder={isPrimaryPrompt && isFramed(view.asset) ? "What's in the picture?" : undefined}
         thumbs={!inFrame}
         onDraft={bound.draft}
         onSave={bound.save}
@@ -817,16 +819,38 @@ export function TextAsset({ name, view }: { name: string; view: NodeRecord }) {
 /** Render. Shown only inside an unrendered draft take slot (Owner decision 2026-12-18). */
 export function RenderButton({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
-  if (!shouldShowRenderButton(view)) return null
+  const { drafts } = useDraftTakes(name)
+  // A take on its way that's looked at is stopped where it was started.
+  const target = isFramed(view.asset) && watched(view) ? activeTakeOf(view) : undefined
+  if (target)
+    return (
+      <span className="render-at">
+        <button type="button" className="run stops canvas-control" aria-label="Stop" title="Stop this take" onClick={(event) => event.detail < 2 && store.cancelTake(name, target)}>
+          <Icon name="stop" />
+          Stop
+        </button>
+      </span>
+    )
+  // On a finished take it makes one more. A draft that waits is looked at first: nothing is rendered unseen.
+  const again = isFramed(view.asset) && Boolean(view.asset?.tool) && !view.ui.hereWords
+  if (!again && !shouldShowRenderButton(view)) return null
+  const looked = again ? shownOf(view)?.number : undefined
+  const waiting = again ? [...drafts].sort((a, b) => b.number - a.number)[0] : undefined
   return (
     <span className="render-at">
-      <RenderTime name={name} view={view} />
+      {!again && <RenderTime name={name} view={view} />}
       <button
         type="button"
         className="run canvas-control"
         aria-label="Render"
-        title={view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
-        onClick={() => store.run(name)}
+        title={waiting ? "Opens the draft that waits to be rendered" : again ? `Render another ${view.asset!.noun}` : view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
+        onClick={(event) => {
+          // Stop and Render change over in one place: the rest of a double click is for neither.
+          if (event.detail > 1) return
+          if (waiting) store.selectDraftTake(name, waiting.id)
+          else if (again && looked !== undefined) void store.again(name, looked)
+          else store.run(name)
+        }}
       >
         <Icon name="play" />
         Render

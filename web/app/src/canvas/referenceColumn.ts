@@ -53,8 +53,6 @@ export interface TakeReferencesOverride {
   fields?: Record<string, unknown> | null
   /** Semantic reference IDs omitted by Qwen-4 for this take (`cl-1851`). */
   omittedReferences?: readonly string[] | null
-  /** Include `<edit:...>` source targets in the left column (true when viewing a rendered/failed take). */
-  includeEditTargets?: boolean
 }
 
 /**
@@ -173,14 +171,12 @@ function mentionDedupKey(
 }
 
 /**
- * Collects reference assets (`<name>`, `<name.N>`, `<slot:name>`, `<ref:name>`, and `<edit:...>` when
- * `takeOverride.includeEditTargets` is true) for Focus mode's left references column.
+ * Everything the words mention (`<name>`, `<name.N>`, `<slot:name>`, `<ref:name>`, `<edit:...>`), for Focus's column at the left:
+ * what's edited comes first.
  *
- * - In draft mode (`takeOverride` omitted): reads the active draft's live fields via `store.valueOf`
- *   and excludes `<edit:...>` mentions (the edit target exclusively owns the draft center backdrop).
+ * - In draft mode (`takeOverride` omitted): reads the active draft's live fields via `store.valueOf`.
  * - In take-viewing mode (`takeOverride` provided): reads ONLY that take's persisted `fields` + `tool`
- *   and includes `<edit:...>` sources first with an `Edit` badge so the left rail always matches the
- *   viewed take rather than a different draft's stale references (cl-1411).
+ *   so the list always matches the viewed take rather than a different draft's stale references (cl-1411).
  */
 export function collectFocusReferences(
   store: CanvasStore,
@@ -240,7 +236,6 @@ export function collectFocusReferences(
 
   const toolFields = isTakeScoped ? fields : store.toolFieldsOf(name)
   const missingSet = isTakeScoped ? new Set<string>() : new Set(asset.missing ?? [])
-  const includeEditTargets = Boolean(takeOverride?.includeEditTargets)
   const omittedRefs = isTakeScoped
     ? (takeOverride.omittedReferences ?? [])
     : readDraftOmittedReferences(store, name, asset, rewriterSetting)
@@ -254,8 +249,6 @@ export function collectFocusReferences(
     const isPlate = plate && (slotField?.field === plate.field || (parsedRole.kind === "slot" && parsedRole.key === "plate")
       || (parsedRole.kind === "edit" && store.kindOf(mention, name) === "video"))
     const isEdit = parsedRole.kind === "edit" || isPlate
-    // Image edits own the center backdrop. A video source stays visible in the references rail.
-    if (isEdit && !isPlate && !includeEditTargets) continue
 
     const said = store.mentionOf(mention, name)
     const explicitMissing = missingSet.has(mention)

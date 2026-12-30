@@ -216,6 +216,16 @@ export function FocusControlsRow({
   )
 }
 
+/** What's to be done about a render, or a slow one: below everything else in the new frame. */
+export function FocusStatus({ name, view, vm }: { name: string; view: NodeRecord; vm: CardViewModel }) {
+  return (
+    <div className="fs-status">
+      <SlowNotice name={name} view={view} />
+      {vm.showStatus && <Status view={view} name={name} />}
+    </div>
+  )
+}
+
 /** Focus bottom footer (`.here-under`): slow-run notice, parameter controls, take chip, and render status.
  *  Renders a fragment so `.here-under` stays a direct grid child of `.card.focus-card`. */
 export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord; vm: CardViewModel }) {
