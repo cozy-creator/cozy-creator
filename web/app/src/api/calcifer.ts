@@ -166,6 +166,11 @@ next?: Array<string>,
 board: Board, };
 
 /**
+ * A take asked of one of a box's drafts (`project::Runs::draft`), as its run keeps it.
+ */
+export type AskedDraft = { box_id: string, draft: string, };
+
+/**
  * How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).
  */
 export type AskedPrompt = {
@@ -201,11 +206,6 @@ with?: AskedWith | null,
  * The draft of a box that it makes a take of: asked again there, of the same.
  */
 draft?: AskedDraft | null, };
-
-/**
- * A take asked of one of a box's drafts (`project::Runs::draft`), as its run keeps it.
- */
-export type AskedDraft = { box_id: string, draft: string, };
 
 /**
  * A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.
