@@ -132,6 +132,7 @@ mod update_tests;
 #[cfg(all(test, unix))]
 mod power_loss_tests;
 mod nodes;
+mod timeline_plan;
 mod owed;
 mod remote;
 mod render_plan;

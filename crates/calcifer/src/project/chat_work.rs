@@ -328,7 +328,7 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         })?;
         return Ok(true);
     }
-    if let Some(what) = functions::takes(project, &edit_of(project, name, answer)?, &call.name, &arguments)? {
+    if let Some(what) = functions::takes(api, project, &edit_of(project, name, answer)?, &call.name, &arguments)? {
         match now.work.asked.get(&call.id) {
             Some(Asked::Yes) => {}
             Some(asked) => {
@@ -354,7 +354,7 @@ async fn judged(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now)
     let name = &now.work.name;
     let (edit, mut takes) = (edit_of(project, name, answer)?, vec![]);
     for call in now.turn.own().filter(|call| !now.turn.did.contains_key(&call.id)) {
-        if let Some(what) = functions::takes(project, &edit, &call.name, &Value::String(call.arguments.clone()))? {
+        if let Some(what) = functions::takes(api, project, &edit, &call.name, &Value::String(call.arguments.clone()))? {
             takes.push((call.id.clone(), what));
         }
     }
