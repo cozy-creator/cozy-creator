@@ -229,7 +229,7 @@ fn stage(
         ));
     }
     if updates.fixed() && (cohort.brings_a_build() || !spec.inputs.is_empty()) {
-        return Err(Error::forbidden("fixed_build", "this machine runs only the Cozy it was started with"));
+        return Err(Error::forbidden("fixed_build", crate::machine::update::FIXED_BUILD));
     }
     if cohort.source.is_some() {
         cohort.validate_source(&spec.inputs, owns, updates.accepts_source())?;
@@ -339,6 +339,7 @@ fn refusal(code: u16, message: String) -> Error {
     }
     match code {
         400 => Error::validation("invalid_update", message),
+        403 => Error::forbidden("fixed_build", message),
         409 => Error::conflict("update_refused", message),
         503 => Error::unavailable("update_unavailable", message),
         _ => Error::internal("update_failed", message),

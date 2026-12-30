@@ -2112,9 +2112,11 @@ struct PreparedStrassen {
     staging_dir: PathBuf,
 }
 
+pub(crate) const FIXED_BUILD: &str = "this machine runs only the Cozy it was started with";
+
 /// The refusal of a machine that runs only the program it was started as.
 fn fixed_build() -> (u16, String) {
-    (403, "fixed_build: This machine runs only the Cozy it was started with.".into())
+    (403, FIXED_BUILD.into())
 }
 
 fn is_strassen_stage_file(file: &str) -> bool {

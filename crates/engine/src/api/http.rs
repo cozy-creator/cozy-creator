@@ -2223,6 +2223,79 @@ mod tests {
         assert!(ready(&machine), "this computer's machine has no Hub to accept it");
     }
 
+    /// A machine started with `--fixed-build` runs no other program: not one its owner sends, which is asked its version before it's
+    /// installed, and none that its folders name from before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fixed_build_runs_no_other_program() {
+        use crate::machine::{binary, update};
+        let dir = tempfile::tempdir().unwrap();
+        // It leaves a file when it's run.
+        let (program, ran) = (dir.path().join("cozy"), dir.path().join("ran"));
+        let code = format!("#include <stdio.h>\nint main(void) {{ fclose(fopen(\"{}\", \"w\")); puts(\"cozy 9.9.9-dev\"); }}\n", ran.display());
+        std::fs::write(dir.path().join("cozy.c"), code).unwrap();
+        let built = std::process::Command::new("cc").arg(dir.path().join("cozy.c")).arg("-o").arg(&program).status().unwrap();
+        assert!(built.success());
+        let _ = binary::check(&program);
+        assert!(ran.is_file(), "it runs when it's asked its version");
+        std::fs::remove_file(&ran).unwrap();
+
+        let owner = api::machine::capability::MlDsa65Keypair::from_seed(&[0x57; 32]).unwrap();
+        let keys = crate::api::auth::Keys::fixed(vec![owner.verifying_key()]);
+        let worker = "worker-fixed";
+        let (mut machine, runs) = test_machine(dir.path(), worker, keys, api::config::EncryptObjects::Off);
+        let root = dir.path().join("root");
+        let engine = root.join("var/lib/cozy/engine");
+        let paths = update::Paths::new(&engine, &root).fixed(true);
+        std::fs::write(engine.join("binary-dev"), "9.9.9-dev").unwrap();
+        let status = serde_json::json!({"operation": "before", "state": "starting"});
+        let pending = serde_json::json!({"status": status, "binary": program});
+        std::fs::write(paths.update("pending.json"), pending.to_string()).unwrap();
+        let queued = serde_json::json!([{
+            "request": {"operation": "waiting", "binary": {"version": "9.9.9"}},
+            "status": {"operation": "waiting", "state": "queued"},
+        }]);
+        std::fs::write(paths.update("queued.json"), queued.to_string()).unwrap();
+        assert!(matches!(update::recover_activation(&paths).unwrap(), update::Recovered::Nothing));
+        let updates = update::Updates::open(paths.clone(), runs.service.engine.clone(), Some(machine.lifecycle.clone()), None).unwrap();
+        assert!(updates.update("waiting").is_none() && !updates.dev());
+        updates.commit_and_ready(|| {}, |_| panic!("it restarts")).unwrap();
+        machine.updates = updates;
+        assert!(!crate::api::machine_status::identity_frame(&machine).node.has_capability(v1::node_cap::RC_BUILDS_V1));
+
+        let mut app = router(Arc::new(machine), runs);
+        let auth = machine_cap(&owner, worker);
+        let bytes = std::fs::read(&program).unwrap();
+        let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&bytes));
+        let put = Request::put(format!("/v1/objects/{digest}")).header(header::AUTHORIZATION, &auth).header(header::CONTENT_LENGTH, bytes.len());
+        let length = bytes.len();
+        assert!(send(&mut app, put.body(Body::from(bytes)).unwrap()).await.status().is_success());
+        let mut ask = async |id: &str, payload: serde_json::Value, field: Option<&str>| {
+            let inputs: Vec<_> = field.iter().map(|field| serde_json::json!({"field": field, "digest": digest, "length": length})).collect();
+            let body = serde_json::json!({"id": id, "spec": {"kind": "update", "payload": payload, "inputs": inputs}});
+            let request = Request::post(path::RUNS).header(header::AUTHORIZATION, &auth).header(header::CONTENT_TYPE, "application/json");
+            let answer = send(&mut app, request.body(Body::from(body.to_string())).unwrap()).await;
+            let status = answer.status();
+            (status, String::from_utf8(axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap())
+        };
+        for (id, payload, field) in [
+            ("engine", serde_json::json!({"engine": "9.9.9-dev"}), Some("engine")),
+            ("strassen", serde_json::json!({"strassen": "strassen-bundle.tar.gz"}), Some("strassen")),
+            ("source", serde_json::json!({"source": "both"}), Some("source")),
+            ("release", serde_json::json!({"engine": "9.9.9"}), None),
+            ("installed", serde_json::json!({"cozy": "9.9.9"}), None),
+            ("smuggled", serde_json::json!({"mode": "dedicated"}), Some("engine")),
+        ] {
+            let (status, body) = ask(id, payload, field).await;
+            assert!(status == StatusCode::FORBIDDEN && body.contains("fixed_build"), "{id}: {status} {body}");
+        }
+        assert!(std::fs::read_dir(paths.update("staged")).unwrap().next().is_none(), "nothing is staged");
+        assert!(!ran.exists());
+        // Its settings are still its owner's.
+        let (status, body) = ask("setting", serde_json::json!({"gpu_memory_limit": 0}), None).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
     fn machine_cap(key: &api::machine::capability::MlDsa65Keypair, worker_id: &str) -> String {
         let token = capability::mint(
             key,
