@@ -24,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch, tag or SHA to test instead of the one it runs on (scope cpu only)"
+        description: "A branch of this repository to test instead of the one it runs on (scope cpu only)"
         type: string
         required: false
         default: ""
@@ -138,7 +138,8 @@ jobs:
           fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             [ -z "$REF" ] || [ "$SCOPE" = cpu ] || { echo "::error::a run with a rented GPU tests the ref it runs on: start it with --ref $REF"; exit 1; }
-            echo "target_ref=${REF:-$GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            target=$GITHUB_REF_NAME; [ -z "$REF" ] || target=refs/heads/$REF
+            echo "target_ref=$target" >> "$GITHUB_OUTPUT"
             case "$SCOPE" in
               cpu) echo "run_cpu=true" >> "$GITHUB_OUTPUT"; echo "run_gpu=false" >> "$GITHUB_OUTPUT" ;;
               gpu) echo "run_cpu=false" >> "$GITHUB_OUTPUT"; echo "run_gpu=true" >> "$GITHUB_OUTPUT" ;;
