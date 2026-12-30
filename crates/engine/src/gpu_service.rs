@@ -11108,6 +11108,40 @@ mod option_b_pool_tests {
         assert!(pool.spawner_ctx.endpoint().unwrap().0.starts_with(memory) && !pool.spawner_ctx.ephemeral_tmp().unwrap().unwrap().starts_with(memory));
     }
 
+    /// On a machine that keeps projects: while nobody has one open, what's in line there waits and the dispatcher rests. Once somebody has it
+    /// open again it goes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_line_waits_quietly_until_its_project_is_opened_again() {
+        let machine = OneGpu::rental(&[("none", 0)]);
+        let engine = &machine.service.engine;
+        let vault = engine.sealed_vault().unwrap().clone();
+        vault.keep();
+        let opens = || vault.unlock_scope(OneGpu::PROJECT, [0x77; 32], "u").unwrap();
+        let connected = vault.connect("u");
+        opens();
+        drop(connected);
+        machine.in_project(|| {
+            let runs = [0, 1].map(|gpus| machine.takes(&format!("run-{gpus}"), "none", gpus, None));
+            for run in &runs { machine.waits(run, "waiting for its project to be opened"); }
+            let before = engine.activity_epoch();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            assert!(engine.activity_epoch() - before < 5, "{} rounds for nothing", engine.activity_epoch() - before);
+
+            let _connected = vault.connect("u");
+            opens();
+            machine.comes_to(&runs[0], State::Starting);
+            machine.comes_to(&runs[1], State::Completed);
+
+            // Its person follows a run already as their new Status stream begins, which takes away what was open.
+            let _following = vault.enter(OneGpu::PROJECT, "u").unwrap();
+            let _again = vault.connect("u");
+            assert!(vault.enter(OneGpu::PROJECT, "u").is_none());
+            let later = machine.takes("later", "none", 1, None);
+            machine.comes_to(&later, State::Completed);
+        });
+    }
+
     /// cl-1585: a host may begin to swap at any time. From then on no run of an encrypted project starts there, on a GPU or without, though it
     /// was in line before, and each says why; the one that runs goes on.
     #[cfg(target_os = "linux")]

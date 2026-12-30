@@ -9,6 +9,18 @@ const [ACROSS, DOWN] = [16, 9]
 const greys = (args: string[]) =>
   [...execFileSync("ffmpeg", ["-v", "error", ...args, "-vf", `scale=${ACROSS}:${DOWN}:flags=area,format=gray`, "-frames:v", "1", "-f", "rawvideo", "-"])]
 
+/** Where `on` is once it has stood still for three looks: a clip that lands rescales the strip, and the film that begins to render moves the player. */
+async function still(on: Locator) {
+  let was = "", looks = 0
+  await expect.poll(async () => {
+    const now = JSON.stringify(await on.boundingBox())
+    looks = now !== "null" && now === was ? looks + 1 : 1
+    was = now
+    return looks
+  }, { intervals: [150] }).toBeGreaterThanOrEqual(3)
+  return JSON.parse(was) as { x: number; y: number; width: number; height: number }
+}
+
 test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill it or fit in it as in its film", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-11", info)
@@ -31,9 +43,11 @@ test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill
     // An empty one is 16:9. Its first clip gives it its shape, and no other one.
     await page.goto(`${scratch.url}/nodes/film`)
     await expect(shape).toHaveText("16:9", { timeout: 20_000 })
+    // While Focus still comes in, the canvas below it takes what's let go.
+    await expect(page.locator(".focus-viewport:not([data-entering]) .tl")).toBeVisible()
     const cdp = await page.context().newCDPSession(page)
     const drop = async (name: keyof typeof sources, on: Locator, count: number) => {
-      const { x, y, width, height } = (await on.boundingBox())!
+      const { x, y, width, height } = await still(on)
       const file = path.join(scratch.supportDir, `${name}.${sources[name][0] === "image" ? "png" : "mp4"}`)
       const mine = path.join(scratch.supportDir, `my_${path.basename(file)}`)
       fs.copyFileSync(file, mine)
@@ -49,10 +63,13 @@ test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill
     await page.waitForTimeout(400)
     await shots.snap(page, "first_clip_gives_it")
 
+    // The film's first cut brings the column of its takes, and the player shrinks for it, also under a hand that holds its corner.
+    await expect.poll(() => (JSON.parse(runCozy(["get", "film", "--takes", "--full", "--json"], scratch.projectDir)).nodes.film.takes ?? []).length, { timeout: 40_000 }).toBeGreaterThan(0)
+
     // Dragged by its corner, it snaps.
     const player = page.locator(".tl-player")
     const dragTo = async (across: number, down: number, live?: string) => {
-      const corner = (await player.locator(".corner").boundingBox())!, frame = (await player.boundingBox())!
+      const corner = await still(player.locator(".corner")), frame = (await player.boundingBox())!
       await page.mouse.move(corner.x + corner.width / 2, corner.y + corner.height / 2)
       await page.mouse.down()
       await page.mouse.move(frame.x + frame.width / 2 + across, frame.y + frame.height / 2 + down, { steps: 14 })
@@ -146,7 +163,7 @@ test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill
     await expect.poll(chosen).toEqual(["16:9", "fit"])
     await expect(page.locator(".tl-joining")).toHaveCount(0, { timeout: 40_000 })
     const frames = Number(await clips.first().getAttribute("data-frames"))
-    const end = (await clips.first().locator(".tl-handle.out").boundingBox())!
+    const end = await still(clips.first().locator(".tl-handle.out"))
     await page.mouse.move(end.x + end.width / 2, end.y + end.height / 2)
     await page.mouse.down()
     await page.mouse.move(end.x - 30, end.y + end.height / 2, { steps: 6 })

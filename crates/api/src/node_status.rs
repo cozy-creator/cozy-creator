@@ -153,6 +153,9 @@ pub struct NodeStatus {
     /// Lowercase 64-hex SHA-256 digest of the active on-disk/loaded Strassen kernel sidecar library.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_sha256: Option<String>,
+    /// It stays the same machine wherever it runs, and keeps what projects have there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_projects: bool,
     /// `os/arch`.
     pub platform: String,
     /// Distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`); empty when unread.

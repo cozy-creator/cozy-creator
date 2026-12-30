@@ -324,6 +324,9 @@ impl Paths {
         self.strassen_lib = Some(lib);
         self
     }
+    pub(super) fn is_fixed(&self) -> bool {
+        self.fixed
+    }
     pub(crate) fn update(&self, name: &str) -> PathBuf {
         self.engine.join("update").join(name)
     }

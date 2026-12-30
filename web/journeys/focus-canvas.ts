@@ -757,8 +757,9 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
           const rect = held.querySelector(name)?.getBoundingClientRect()
           return rect?.width && rect.height ? [{ name, rect }] : []
         })
+        const wide = [...held.querySelectorAll(".fs-row")].filter((row) => row.lastElementChild!.getBoundingClientRect().right > row.getBoundingClientRect().right + 1).map((row) => `${row.textContent} leaves its row`)
         const out = rects.filter(({ rect }) => rect.right > innerWidth || rect.bottom > innerHeight).map(({ name }) => `${name} leaves the window`)
-        return [...out, ...rects.flatMap((a, i) => rects.slice(i + 1).filter((b) => Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left) > 6 && Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top) > 1).map((b) => `${a.name} over ${b.name}`))]
+        return [...wide, ...out, ...rects.flatMap((a, i) => rects.slice(i + 1).filter((b) => Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left) > 6 && Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top) > 1).map((b) => `${a.name} over ${b.name}`))]
       })
       expect(over, `${size.width} x ${size.height}`).toEqual([])
     }
@@ -798,6 +799,12 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
     await focus.getByLabel("Shape").selectOption("9:16")
     await apart({ width: 1280, height: 720 })
     await shots.snap(page, "tall")
+    // The model with the most sizes, in the narrowest panel.
+    await focus.getByRole("button", { name: /^Model:/ }).click()
+    await focus.locator('[data-tool-option="ideogram-4-6"]').click()
+    await expect(focus.getByRole("button", { name: "Model: Ideogram 4.6" })).toBeVisible()
+    await apart({ width: 1280, height: 720 })
+    await shots.snap(page, "most_sizes")
 
     // A take let go on the settings goes into the words, as on the picture.
     await page.setViewportSize({ width: 1440, height: 900 })

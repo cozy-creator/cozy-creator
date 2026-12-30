@@ -325,6 +325,8 @@ pub(crate) struct Project {
     folder: Folder,
     /// Which file its project.db was as it opened (`db_file`): another there is another project's, or a restored copy, never this one.
     db_file: Option<(u64, u64)>,
+    /// What it opens its files on rentals with that keep them, once its secret is kept. None: it's encrypted, and has a key of its own.
+    store: Option<std::sync::OnceLock<crate::hosted::StoreRoot>>,
     /// What its files say, as last read.
     model: tokio::sync::Mutex<Option<Arc<model::Model>>>,
     /// What streams were last told of it.
@@ -770,6 +772,14 @@ impl Projects {
             }
             None => {
                 let unseen=unseen::read(&folder,&id)?;
+                // An encrypted project has its key for this already (`vault::ProjectWorkerScope`).
+                let store = (!vault::encrypted(&root)).then(std::sync::OnceLock::new);
+                if let Some(kept) = &store {
+                    match store_root(&folder, &id, false) {
+                        Ok(root) => drop(kept.set(root)),
+                        Err(why) => warn!("a project has no key yet for what it has on rentals that keep projects: {why}"),
+                    }
+                }
                 let place = (!vault::encrypted(&root)).then(|| std::fs::File::open(dir).ok()).flatten();
                 let watch = (!vault::encrypted(&root)).then(|| watch(&id, dir)).flatten();
                 let project = Arc::new(Project {
@@ -780,6 +790,7 @@ impl Projects {
                     mount_id,
                     folder,
                     db_file: file,
+                    store,
                     jobs: Jobs::new(id.clone()),
                     model: tokio::sync::Mutex::default(),
                     told: Mutex::default(),
@@ -895,10 +906,12 @@ pub(crate) struct Located {
     pub(crate) id: String,
     pub(crate) root: PathBuf,
     file: Option<(u64, u64)>,
+    /// `Project::store` of one that's open.
+    pub(crate) store: Option<crate::hosted::Store>,
 }
 
 impl Located {
-    pub(crate) fn named(id: &str, root: &FsPath) -> Self { Self { id: id.to_owned(), root: root.to_owned(), file: None } }
+    pub(crate) fn named(id: &str, root: &FsPath) -> Self { Self { id: id.to_owned(), root: root.to_owned(), file: None, store: None } }
 
     /// Whether the plain project is the one in `view`. Of one that's open, nothing there is opened to tell.
     pub(crate) fn is_in(&self, view: &FsPath) -> bool {
@@ -1943,11 +1956,34 @@ fn lost_sight() -> Error {
     Error::new(Kind::Unavailable, "render_lost", "Cozy lost track of how this render was asked for, so it wasn't made.").remedy("Press Render again.")
 }
 
+/// What project `id` in `folder` opens its files on rentals with, its secret made if there's none: `now` or not at all, else once it can be.
+fn store_root(folder: &Folder, id: &str, now: bool) -> crate::hosted::Store {
+    let made = |tx: &rusqlite::Transaction<'_>| db::make_store_secret(tx, id);
+    let secret = match folder.journal_read(|conn| db::store_secret(conn, id)) {
+        Ok(Some(secret)) => Ok(secret),
+        Ok(None) if now => folder.journal_write_now(made),
+        Ok(None) => folder.journal_write(made),
+        Err(error) => Err(error),
+    };
+    let secret = secret.map_err(|error| match error {
+        crate::store::StoreError::ProjectKey(why) => why,
+        error => format!("the secret that opens its files there can't be kept ({error})"),
+    })?;
+    crate::hosted::StoreRoot::of(&secret, id).ok_or_else(|| "the key to its files there can't be made".to_owned())
+}
+
 impl Project {
     /// Whether its folder is where it's open: not deleted, nor moved, with a copy of it on its way there or not.
     fn in_place(&self) -> bool { self.root.exists() && (self.place.is_none() || db_file(&self.folder.dir) == self.db_file) }
 
-    fn located(&self) -> Located { Located { id: self.id.clone(), root: self.root.clone(), file: self.place.as_ref().and(self.db_file) } }
+    fn located(&self) -> Located { Located { id: self.id.clone(), root: self.root.clone(), file: self.place.as_ref().and(self.db_file), store: self.store() } }
+
+    /// What it opens its files on rentals with, or why it can't: then it's tried again, now or not at all.
+    fn store(&self) -> Option<crate::hosted::Store> {
+        let kept = self.store.as_ref()?;
+        if let Some(root) = kept.get() { return Some(Ok(root.clone())); }
+        Some(store_root(&self.folder, &self.id, true).inspect(|root| drop(kept.set(root.clone()))))
+    }
 
     /// `task` goes on for the project until it ends or the project is stopped (`stop`).
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {
@@ -9334,7 +9370,7 @@ impl Walk {
         if !file.stays() || self.folder().file_exists(&file.path) {
             return Reach::Here;
         }
-        if let Some(machine) = self.host.holding(&file.sha256, file.length, on).await {
+        if let Some(machine) = self.host.holding(&self.project.located(), &file.sha256, file.length, on).await {
             return Reach::There(machine);
         }
         match self.host.fetchable(&self.folder().dir, &file.sha256, &file.machine).await {

@@ -1249,7 +1249,7 @@ impl Service {
         });
 
         let on_gpus = if source_ready.is_empty() { vec![] } else { self.on_gpus(&pool) };
-        let (mut place, held) = (0, self.engine.held());
+        let (mut place, updating) = (0, self.engine.held());
         let mut next_gpu: Option<(RunKey, Execution, Plan)> = None;
         let mut next_gpu_seen = false;
         let mut left_waiting: Vec<(RunKey, Execution)> = vec![];
@@ -1258,6 +1258,9 @@ impl Service {
             let invocation = &record.invocation;
             let root = invocation.parent.is_empty();
             let step = crate::sealed_vault::within_scope_opt(scope.as_deref(), || -> io::Result<()> {
+                // The claim looks again: its person can leave until then.
+                let left_alone = root && self.engine.left_alone();
+                let held = updating || left_alone;
                 let mut no_room = false;
                 if invocation.degree == 0 {
                     // A run doesn't overtake one whose files wait for room.
@@ -1323,8 +1326,10 @@ impl Service {
                     let mut others: Vec<(&Option<String>, &Execution)> = vec![];
                     // As the log says it: the runs holding the CPU by their numbers here.
                     let mut numbered = None;
-                    let why = if held {
+                    let why = if updating {
                         "waiting for this machine to finish updating".to_owned()
+                    } else if left_alone {
+                        "waiting for its project to be opened".to_owned()
                     } else if invocation.degree > 0 && gpu_fenced {
                         "waiting for an earlier process to let go of the GPUs".to_owned()
                     } else if cpu_full {

@@ -20,4 +20,5 @@ pub(crate) mod speed;
 pub(crate) mod ssh;
 pub(crate) mod stuck;
 pub(crate) mod supervise;
+pub(crate) mod own;
 pub(crate) mod update;

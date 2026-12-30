@@ -11,6 +11,7 @@ use std::{
 };
 
 use api::{calcifer::project::VaultRenamed, error::{Error, Kind}};
+use project_mount::Zeroizing;
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params, types::Value as Sql};
 use sha2::{Digest as _, Sha256};
 
@@ -523,6 +524,27 @@ pub(crate) fn identity(conn: &Connection) -> Option<(String, String)> {
 pub(crate) fn address(conn: &Connection) -> Option<(String, Option<String>)> {
     let (id, _) = identity(conn)?;
     Some((id, conn.query_row("SELECT value FROM meta WHERE key = 'code'", [], |row| row.get(0)).optional().ok()?))
+}
+
+const STORE_SECRET: &str = "store_secret";
+
+/// The secret of the project `id` for what it has on rentals (`hosted`). It's kept with the id, so that a copy, which has another, has none.
+/// One that can't be read is an error and never passes for none: what the project has there opens with nothing else.
+pub(crate) fn store_secret(conn: &Connection, id: &str) -> crate::store::Result<Option<Zeroizing<[u8; 32]>>> {
+    let kept = Zeroizing::new(try_meta(conn, STORE_SECRET)?.unwrap_or_default());
+    let Some(spelled) = kept.strip_prefix(id).and_then(|rest| rest.strip_prefix(' ')) else { return Ok(None) };
+    let raw = Zeroizing::new(hex::decode(spelled).unwrap_or_default());
+    raw.as_slice().try_into().map(|secret| Some(Zeroizing::new(secret))).map_err(|_| crate::store::StoreError::ProjectKey("the secret that opens its files there can't be read".into()))
+}
+
+/// [`store_secret`], made if there's none. In a write of its own, so of two that make it at once one does.
+pub(crate) fn make_store_secret(tx: &rusqlite::Transaction<'_>, id: &str) -> crate::store::Result<Zeroizing<[u8; 32]>> {
+    if let Some(kept) = store_secret(tx, id)? { return Ok(kept); }
+    let mut made = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *made).map_err(|error| crate::store::StoreError::ProjectKey(format!("the secret that opens its files there can't be made ({error})")))?;
+    let kept = Zeroizing::new(format!("{id} {}", *Zeroizing::new(hex::encode(&*made))));
+    tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [STORE_SECRET, kept.as_str()])?;
+    Ok(made)
 }
 
 /// Keeps the project's identity and optional public code in one transaction.

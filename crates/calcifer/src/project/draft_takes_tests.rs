@@ -344,8 +344,11 @@ async fn drafts_kept_beside_the_project_move_into_it() {
         for (box_id, id, active, words) in [(held.as_str(), "a", 0, "Red"), (held.as_str(), "b", 1, "Blue"), ("a-deleted-box", "c", 1, "Gone")] {
             tx.execute("INSERT INTO project_drafts (box, id, number, at_ms, active, record) VALUES (?1, ?2, 2, ?3, ?4, ?5)", params![box_id, id, 1000 + active, active, json!(["fixture/image", { "prompt": words }]).to_string()])?;
         }
+        // The same opening gives it its secret for what it has on rentals.
+        tx.execute("DELETE FROM meta WHERE key = 'store_secret'", [])?;
         Ok(())
     }).unwrap();
+    let mut secrets = vec![];
     drop(project);
     api.projects.close_all_open(Instant::now() + std::time::Duration::from_secs(10));
     // Opened by somebody's edit: that one's Undo takes back only itself.
@@ -356,8 +359,10 @@ async fn drafts_kept_beside_the_project_move_into_it() {
         let project = api.projects.open(&api, &dir).unwrap();
         assert_eq!(page.drafts("Performer").await.1, [said_by("b", true, "Blue"), said_by("a", false, "Red")]);
         assert!(project.folder.journal_read(beside).unwrap().is_none());
+        secrets.push(project.folder.journal_read(|conn| crate::project::db::store_secret(conn, &id)).unwrap().expect("a secret"));
         assert_eq!(project.folder.reading_boxes(|written| written.get("Slogan").unwrap().get("text").cloned()).unwrap(), Some(json!("Open late")));
         drop(project);
         api.projects.close_all_open(Instant::now() + std::time::Duration::from_secs(10));
     }
+    assert!(*secrets[0] == *secrets[1], "it keeps its secret");
 }
