@@ -715,6 +715,9 @@ async fn resolve_install_input(
         return Err(wasm_artifact_required_error(&canonical_pkg, &card.release));
     }
     let (taken, checked) = crate::hub::held::keep(api, &hub, &canonical_pkg, &card.release).await?;
+    if Some(checked.digest.as_str()) != card.digest() {
+        return Err(cards::unfit(&shown(&canonical_pkg), &card.release, "its card and its files have different digests"));
+    }
     let module = checked.module.ok_or_else(|| wasm_artifact_required_error(&canonical_pkg, &card.release))?;
     let held = crate::hub::held::module(&module.sha256)
         .ok_or_else(|| Error::internal("release_blob_unheld", format!("{canonical_pkg}'s module isn't held here")))?;
@@ -1115,6 +1118,56 @@ pub(crate) mod tests {
 
         let Json(Tools { tools: after }) = list_tools(&api, Asked::default()).await.unwrap();
         assert!(!after.iter().any(|t| t.id == "acme/filter/apply"));
+    }
+
+    /// A package from a Hub is installed as its release says. Whatever comes with another manifest or list under the same digest isn't.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_package_from_a_hub_is_installed_as_its_release_says() {
+        use api::hub::release::Module;
+        use axum::routing::{get, post};
+        use std::sync::Mutex;
+
+        let (_root, api) = test_api();
+        let held = crate::runs::files::hold(&sample_wasm()).unwrap();
+        let module = Module { sha256: held.to_string().trim_start_matches("sha256:").to_owned(), length: sample_wasm().len() as u64 };
+        let manifest = |export: &str| json!({
+            "format": "cozy.package/1", "package": "acme/blur", "release": "1.0.0",
+            "functions": [{ "name": "apply", "tool": { "label": "Blur" }, "module": "blur", "export": export,
+                "request": { "fields": [] }, "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] } }],
+        });
+        let (genuine, other) = (Release::own(&manifest("apply"), Some(&module)), Release::own(&manifest("else"), Some(&module)));
+        let mixed = Release { files: genuine.files.clone(), manifest: other.manifest.clone() };
+        let digest = genuine.check("").unwrap().digest;
+
+        // What the Hub says of it now: on its card and in its install plan.
+        let says = Arc::new(Mutex::new((genuine.clone(), genuine.clone())));
+        let answer = |of: &Release, digest: &str| {
+            let manifest: Value = serde_json::from_str(&of.manifest).unwrap();
+            json!({ "release": "1.0.0", "release_digest": digest, "manifest": manifest, "files": of.files })
+        };
+        let (card, plan) = (says.clone(), says.clone());
+        let (carded, planned) = (digest.clone(), digest.clone());
+        let routes = axum::Router::new()
+            .route("/v1/packages/{org}/{name}/releases/{release}", get(move || async move {
+                let mut card = answer(&card.lock().unwrap().0, &carded);
+                card["release"] = json!({ "release": "1.0.0", "digest": carded });
+                Json(card)
+            }))
+            .route("/v1/packages/{org}/{name}/download", post(move || async move { Json(answer(&plan.lock().unwrap().1, &planned)) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let install = async || install(&api, serde_json::from_value(json!({ "package": "acme/blur", "version": "1.0.0", "hub": hub })).unwrap()).await;
+        for (card, plan) in [(&other, &genuine), (&mixed, &genuine), (&genuine, &mixed), (&genuine, &other)] {
+            *says.lock().unwrap() = (card.clone(), plan.clone());
+            assert_eq!(install().await.unwrap_err().code, "release_changed");
+            assert!(api.packages.resolve_installed("acme/blur").is_none());
+        }
+        *says.lock().unwrap() = (genuine.clone(), genuine.clone());
+        install().await.unwrap();
+        let installed = api.packages.resolve_installed("acme/blur").unwrap();
+        assert_eq!((&installed.digest, &installed.release), (&digest, &genuine));
     }
 
     #[test]
