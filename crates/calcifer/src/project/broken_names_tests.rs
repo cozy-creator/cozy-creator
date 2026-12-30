@@ -21,6 +21,9 @@ async fn boxes(page: &Page) {
         }
     }).unwrap();
     page.ask("DELETE", "assets/Photo", Value::Null).await;
+    for model in ["flux.3-klein/image", "minimax-h3/generate", "qwen4/write"] {
+        super::hear_own(&page.api, model.to_owned()).await;
+    }
     written(page, "Mara", "flux.3-klein/image", json!({"prompt": "A baker in a white apron", "node_kind": "image"}));
 }
 

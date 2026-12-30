@@ -20,7 +20,7 @@ async function leaves(page: Page) {
 async function types(page: Page, words: string) {
   await page.locator('.focus-body [contenteditable]:not([contenteditable="false"])').first().click()
   await page.keyboard.press("ControlOrMeta+a")
-  await page.keyboard.type(words)
+  await page.keyboard.type(words, { delay: 10 })
   // The list of names that `<` opened is closed by the name's own end.
   await expect(page.locator(".name-menu")).toBeHidden()
 }
@@ -57,7 +57,7 @@ test("UI-10: a name that doesn't work is said under its box and refused at Rende
     await refused(/^There's no Ghost in this project\. Take it out of the prompt, or add a box with that name\.$/, "a_name_of_nothing")
 
     await types(page, "<harbour> as a painting")
-    await expect(focus.locator(".chip.unsupported")).toHaveCount(1)
+    await expect(focus.locator("[contenteditable] .chip.unsupported")).toHaveCount(1)
     await refused(/^harbour is a video, and .+ takes only pictures\. Take it out of the prompt, or choose another model\.$/, "a_clip_for_a_picture_model")
 
     await types(page, Array.from({ length: 17 }, (_, n) => `<harbour:${n * 6}>`).join(" "))

@@ -3052,9 +3052,7 @@ fn heard_of(api: &Arc<Api>, with: &str, dir: &FsPath) -> Option<Arc<Package>> {
                 false => Host::new(&api).published("", &with, &[]).await,
             };
             if let Ok(package) = found {
-                api.projects.heard.lock().expect("heard lock").entry(key).or_default().package = Some(Arc::new(package));
-                api.projects.heard_changes.fetch_add(1, Ordering::Relaxed);
-                api.projects.now_open().iter().for_each(|project| crate::events::project_settled(&project.folder.dir));
+                now_heard(&api, key, package);
             }
         });
     }
@@ -3068,8 +3066,13 @@ async fn hear_own(api: &Arc<Api>, with: String) {
         return;
     }
     if let Ok(package) = Host::new(api).published("", &with, &[]).await {
-        api.projects.heard.lock().expect("heard lock").entry(with).or_default().package = Some(Arc::new(package));
+        now_heard(api, with, package);
     }
+}
+
+fn now_heard(api: &Api, key: String, package: Package) {
+    api.projects.heard.lock().expect("heard lock").entry(key).or_default().package = Some(Arc::new(package));
+    package_came(api);
 }
 
 /// The open projects are read again, as a package came: a word that nothing knew may be its.

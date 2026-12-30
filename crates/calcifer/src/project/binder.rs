@@ -157,6 +157,8 @@ struct Named {
     made_by: String,
     own: bool,
     asset_type: Option<String>,
+    /// All of a video, as the part that was asked for can't be cut before it's measured.
+    uncut: bool,
 }
 
 /// A declared top-level media slot field on the target tool (`Type::Asset`, `Type::Media`, or a list of either).
@@ -1524,7 +1526,8 @@ impl<'a> Binder<'a> {
                 return PromptAction::Keep;
             }
             if let Some(why) = self.unusable(inner, &[TEXT], &kind) {
-                self.refused(at, inner, why);
+                // What a chat is told beside its question names boxes by their names.
+                if self.call.callable.field(super::chat::MESSAGES).is_some() { self.left_out(at, inner, why) } else { self.refused(at, inner, why) }
                 return PromptAction::Words(mention.name.to_owned());
             }
             let words = self.named(&mention).flatten().filter(|named| named.kind == TEXT).and_then(|named| self.words_of(&named));
@@ -1694,6 +1697,7 @@ impl<'a> Binder<'a> {
                         made_by: String::new(),
                         own: false,
                         asset_type: self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.clone()),
+                        uncut: false,
                     };
                     let value = match slot_extras {
                         Some(extras) => self.media(&placeholder, extras),
@@ -1824,7 +1828,7 @@ impl<'a> Binder<'a> {
         };
         // A part that couldn't be cut is sent whole, which may be a kind this can't use.
         if let Some(why) = self.unusable(inner, takes, &named.kind) {
-            self.refused(at, inner, why);
+            if named.uncut { self.left_out(at, inner, why) } else { self.refused(at, inner, why) }
             return PromptAction::Words(mention.name.to_owned());
         }
         if named.kind == TEXT {
@@ -2354,7 +2358,10 @@ impl<'a> Binder<'a> {
             Err(why) => {
                 match why {
                     Uncut::Never(why) => self.broke(&named.key.clone(), format!("{} {why}", named.key), None),
-                    Uncut::NotYet(why) => self.warn(format!("{}: <{}> {why}, so Cozy sends all of it.", self.call.name, named.key)),
+                    Uncut::NotYet(why) => {
+                        named.uncut = true;
+                        self.warn(format!("{}: <{}> {why}, so Cozy sends all of it.", self.call.name, named.key));
+                    }
                 }
                 if let Some(j) = self.box_of(mention) {
                     named.key = graph::Mention { span: None, ..*mention }.spelled(&self.call.doc.assets[j].name);
@@ -2406,7 +2413,7 @@ impl<'a> Binder<'a> {
         let made_by = version.and_then(|version| version.tool.clone()).unwrap_or_default();
         let metadata = version.map(|version| version.metadata_of(&file)).unwrap_or_default();
         let asset_type = asset.asset_type.clone();
-        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description: asset.description.clone(), metadata, made_by, own: Some(j) == self.call.own, asset_type }))
+        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description: asset.description.clone(), metadata, made_by, own: Some(j) == self.call.own, asset_type, uncut: false }))
     }
 
     /// The run's own reference `mention` names, whole: no version, part or range of it.
@@ -2416,7 +2423,7 @@ impl<'a> Binder<'a> {
         }
         let own = self.call.inline.iter().find(|inline| name_key(&inline.name) == name_key(mention.name))?;
         let files = Files::from([(own.kind.clone(), own.file.clone())]);
-        Some(Named { key: own.name.clone(), kind: own.kind.clone(), file: own.file.clone(), files, description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None })
+        Some(Named { key: own.name.clone(), kind: own.kind.clone(), file: own.file.clone(), files, description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None, uncut: false })
     }
 
     /// Frames `from` to `to` of a video, to be cut: past its end, to its end.
@@ -2601,8 +2608,8 @@ impl<'a> Binder<'a> {
                     [file] if kind != "file" && file.media().is_some_and(|media| media != kind) => {
                         self.broke(text, format!("Its {} takes {}, and what's there is {}. Choose another.", at.replace('_', " "), a(kind), a(file.media().unwrap_or_default())), None);
                     }
-                    [file] => found.push(Named { key: String::new(), kind: file.media().unwrap_or(kind).to_owned(), file: file.sha256.clone(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
-                    _ => found.push(Named { key: String::new(), kind: kind.to_owned(), file: text.to_owned(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
+                    [file] => found.push(Named { key: String::new(), kind: file.media().unwrap_or(kind).to_owned(), file: file.sha256.clone(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None, uncut: false }),
+                    _ => found.push(Named { key: String::new(), kind: kind.to_owned(), file: text.to_owned(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None, uncut: false }),
                 }
                 continue;
             }
@@ -2631,11 +2638,12 @@ impl<'a> Binder<'a> {
                         made_by: String::new(),
                         own: false,
                         asset_type: self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.clone()),
+                        uncut: false,
                     }),
                     None => self.no_file(at, inner, &mention),
                     Some(named) if kind != "file" && named.kind != kind => {
                         let why = self.unusable(inner, &[kind], &named.kind).unwrap_or_default();
-                        self.refused(at, inner, why);
+                        if named.uncut { self.left_out(at, inner, why) } else { self.refused(at, inner, why) }
                     }
                     Some(named) => found.push(named),
                 }
@@ -3213,6 +3221,7 @@ mod tests {
             made_by: String::new(),
             own: false,
             asset_type: None,
+            uncut: false,
         };
         (Binder::new(call, false), named)
     }
