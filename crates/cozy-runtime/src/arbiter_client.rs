@@ -38,10 +38,6 @@ const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default cooperative drain budget (ms) when `ParkNow` arrives with an active lease.
 #[cfg(unix)]
 const DEFAULT_PARK_DRAIN_MS: u64 = 5_000;
-/// Polling cadence while waiting for stuck worker processes to exit before finishing a withheld
-/// lease release (also woken immediately when a worker exit or stuck-process clear is reported).
-#[cfg(unix)]
-const PENDING_RELEASE_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Lease scheduling priority matching `cozy-arbiter/1` (`Flex < Regular < High`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -70,6 +66,12 @@ pub enum ClientMsg {
         protocol_version: u32,
         engine_version: String,
         pid: u32,
+        /// Explicitly advertises lease-scoped GPU worker lifecycle (zero workers when unleased).
+        #[serde(default)]
+        lease_scoped_workers: bool,
+        /// Explicitly advertises whether this engine handles `expand_available` notifications.
+        #[serde(default)]
+        supports_expand: bool,
     },
     AcquireLease {
         request_id: String,
@@ -122,7 +124,7 @@ pub struct WelcomeGpuInfo {
 }
 
 /// Arbiter -> Engine wire message (`cozy-arbiter/1`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
     Welcome {
@@ -161,6 +163,118 @@ pub enum ServerMsg {
     Error {
         message: String,
     },
+    /// Forward-compatible fallback for unrecognized `type` tags from newer arbiters so unknown
+    /// notifications (such as `expand_available`) are skipped cleanly without dropping the socket.
+    #[serde(skip_serializing)]
+    Unknown {
+        msg_type: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for ServerMsg {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum KnownServerMsg {
+            Welcome {
+                protocol_version: u32,
+                server_version: String,
+                heartbeat_interval_ms: u64,
+                #[serde(default)]
+                vram_share_bytes: Option<u64>,
+                #[serde(default)]
+                gpus: Vec<WelcomeGpuInfo>,
+            },
+            Grant {
+                request_id: String,
+                lease_id: String,
+                gpu_indices: Vec<u32>,
+                vram_cap_bytes: u64,
+                time_slice_ms: u64,
+            },
+            Denied {
+                request_id: String,
+                reason: String,
+                retry_after_ms: Option<u64>,
+            },
+            Yield {
+                lease_id: String,
+                deadline_ms: u64,
+                reason: String,
+            },
+            ParkNow {
+                reason: String,
+            },
+            Error {
+                message: String,
+            },
+        }
+
+        let val = serde_json::Value::deserialize(deserializer)?;
+        let Some(msg_type) = val.get("type").and_then(serde_json::Value::as_str) else {
+            return Err(serde::de::Error::missing_field("type"));
+        };
+        match msg_type {
+            "welcome" | "grant" | "denied" | "yield" | "park_now" | "error" => {
+                let known: KnownServerMsg =
+                    serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+                Ok(match known {
+                    KnownServerMsg::Welcome {
+                        protocol_version,
+                        server_version,
+                        heartbeat_interval_ms,
+                        vram_share_bytes,
+                        gpus,
+                    } => Self::Welcome {
+                        protocol_version,
+                        server_version,
+                        heartbeat_interval_ms,
+                        vram_share_bytes,
+                        gpus,
+                    },
+                    KnownServerMsg::Grant {
+                        request_id,
+                        lease_id,
+                        gpu_indices,
+                        vram_cap_bytes,
+                        time_slice_ms,
+                    } => Self::Grant {
+                        request_id,
+                        lease_id,
+                        gpu_indices,
+                        vram_cap_bytes,
+                        time_slice_ms,
+                    },
+                    KnownServerMsg::Denied {
+                        request_id,
+                        reason,
+                        retry_after_ms,
+                    } => Self::Denied {
+                        request_id,
+                        reason,
+                        retry_after_ms,
+                    },
+                    KnownServerMsg::Yield {
+                        lease_id,
+                        deadline_ms,
+                        reason,
+                    } => Self::Yield {
+                        lease_id,
+                        deadline_ms,
+                        reason,
+                    },
+                    KnownServerMsg::ParkNow { reason } => Self::ParkNow { reason },
+                    KnownServerMsg::Error { message } => Self::Error { message },
+                })
+            }
+            other => Ok(Self::Unknown {
+                msg_type: other.to_owned(),
+            }),
+        }
+    }
 }
 
 /// Encode a `cozy-arbiter/1` frame: `[u32 BE len]` + UTF-8 JSON payload.
@@ -582,6 +696,8 @@ mod imp {
             protocol_version: PROTOCOL_VERSION,
             engine_version: config.engine_version.clone(),
             pid: std::process::id(),
+            lease_scoped_workers: true,
+            supports_expand: false,
         };
         write_frame(&mut stream, &hello)?;
 
@@ -1529,6 +1645,13 @@ mod imp {
                                     "unexpected duplicate Welcome from external GPU arbiter"
                                 );
                             }
+                            ServerMsg::Unknown { msg_type } => {
+                                tracing::debug!(
+                                    target: crate::config::MACHINE,
+                                    msg_type = %msg_type,
+                                    "ignoring unrecognized message type from external GPU arbiter"
+                                );
+                            }
                         },
                         Ok(None) => {
                             let reason = "external GPU arbiter closed connection (EOF)".to_owned();
@@ -2028,9 +2151,6 @@ mod imp {
             }
 
             let mut wait = next_hb.saturating_duration_since(Instant::now());
-            if has_pending_release && !disconnected {
-                wait = wait.min(PENDING_RELEASE_RECHECK_INTERVAL);
-            }
             if !status.has_active_or_waiting_work {
                 if let Some(release_after) = shared.config.idle_vram_release {
                     if last_released_episode != Some(status.idle_episode) {
@@ -2157,6 +2277,8 @@ mod tests {
             protocol_version: 1,
             engine_version: "0.30.0-dev".into(),
             pid: 4242,
+            lease_scoped_workers: true,
+            supports_expand: false,
         };
         assert_eq!(
             serde_json::to_value(&hello).unwrap(),
@@ -2164,9 +2286,35 @@ mod tests {
                 "type": "hello",
                 "protocol_version": 1,
                 "engine_version": "0.30.0-dev",
-                "pid": 4242
+                "pid": 4242,
+                "lease_scoped_workers": true,
+                "supports_expand": false
             })
         );
+        // Unknown future ServerMsg types (e.g. `expand_available`) must deserialize as `Unknown`
+        // instead of failing frame parsing and dropping the arbiter socket.
+        let unknown_expand: ServerMsg = serde_json::from_str(
+            r#"{"type":"expand_available","lease_id":"lease-1","gpu_indices":[1,2],"extra":{"nested":true}}"#,
+        )
+        .expect("unknown ServerMsg type must deserialize to Unknown");
+        assert_eq!(
+            unknown_expand,
+            ServerMsg::Unknown {
+                msg_type: "expand_available".into()
+            }
+        );
+        let unknown_future: ServerMsg =
+            serde_json::from_str(r#"{"type":"future_msg","payload":123}"#)
+                .expect("future ServerMsg type must deserialize to Unknown");
+        assert_eq!(
+            unknown_future,
+            ServerMsg::Unknown {
+                msg_type: "future_msg".into()
+            }
+        );
+        // Missing `type` or malformed known variant must still fail loudly.
+        assert!(serde_json::from_str::<ServerMsg>(r#"{"lease_id":"x"}"#).is_err());
+        assert!(serde_json::from_str::<ServerMsg>(r#"{"type":"grant","request_id":"r1"}"#).is_err());
 
         let acquire = ClientMsg::AcquireLease {
             request_id: "req-1".into(),
@@ -2358,6 +2506,8 @@ mod tests {
             protocol_version: 1,
             engine_version: "x".repeat(MAX_FRAME_BYTES),
             pid: 1,
+            lease_scoped_workers: true,
+            supports_expand: false,
         };
         let err = encode_frame(&huge).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -2470,6 +2620,8 @@ mod tests {
                     hello,
                     ClientMsg::Hello {
                         protocol_version: 1,
+                        lease_scoped_workers: true,
+                        supports_expand: false,
                         ..
                     }
                 ));
@@ -3448,6 +3600,164 @@ mod tests {
                 )),
                 "stale gen1 Released/Release MUST NEVER leak onto gen2 socket: {msgs:?}"
             );
+        }
+
+        #[test]
+        fn unknown_server_msg_is_skipped_without_dropping_connection() {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("arbiter-unknown-msg.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let (released_tx, released_rx) = mpsc::channel::<String>();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let hello: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+                assert!(matches!(
+                    hello,
+                    ClientMsg::Hello {
+                        lease_scoped_workers: true,
+                        supports_expand: false,
+                        ..
+                    }
+                ));
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Welcome {
+                        protocol_version: 1,
+                        server_version: "mock/1.2".into(),
+                        heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
+                        gpus: vec![],
+                    },
+                )
+                .unwrap();
+
+                // Emit two forward-compatible unknown server frames BEFORE any Grant.
+                write_frame(
+                    &mut stream,
+                    &serde_json::json!({
+                        "type": "expand_available",
+                        "lease_id": "lease-0",
+                        "gpu_indices": [1, 2],
+                    }),
+                )
+                .unwrap();
+                write_frame(
+                    &mut stream,
+                    &serde_json::json!({
+                        "type": "future_msg",
+                        "payload": {"nested": true},
+                    }),
+                )
+                .unwrap();
+
+                while let Ok(Some(msg)) = read_frame::<_, ClientMsg>(&mut stream) {
+                    match msg {
+                        ClientMsg::AcquireLease { request_id, .. } => {
+                            write_frame(
+                                &mut stream,
+                                &ServerMsg::Grant {
+                                    request_id,
+                                    lease_id: "lease-after-unknown".into(),
+                                    gpu_indices: vec![0],
+                                    vram_cap_bytes: 8 << 30,
+                                    time_slice_ms: 30_000,
+                                },
+                            )
+                            .unwrap();
+                            // Send another unknown message mid-lease right before Yield.
+                            write_frame(
+                                &mut stream,
+                                &serde_json::json!({
+                                    "type": "expand_available",
+                                    "lease_id": "lease-after-unknown",
+                                    "gpu_indices": [1],
+                                }),
+                            )
+                            .unwrap();
+                            write_frame(
+                                &mut stream,
+                                &ServerMsg::Yield {
+                                    lease_id: "lease-after-unknown".into(),
+                                    deadline_ms: 5_000,
+                                    reason: "test_yield".into(),
+                                },
+                            )
+                            .unwrap();
+                        }
+                        ClientMsg::Released { lease_id, .. } => {
+                            let _ = released_tx.send(lease_id);
+                            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            struct UnknownMsgHooks {
+                disconnected: AtomicU64,
+            }
+            impl ArbiterHooks for UnknownMsgHooks {
+                fn runtime_status(&self) -> ArbiterRuntimeStatus {
+                    ArbiterRuntimeStatus::default()
+                }
+                fn on_lease_granted(&self, _: &LeaseGrant) {}
+                fn on_yield(&self, _: &str, _: u64, _: &str) -> YieldReleaseOutcome {
+                    YieldReleaseOutcome {
+                        active_matched: true,
+                        resumable: true,
+                        vram_bytes_remaining: 0,
+                        all_workers_exited: true,
+                    }
+                }
+                fn on_idle_vram_release(&self) -> Option<(Option<String>, u64)> {
+                    None
+                }
+                fn on_park_now(&self, _: &str) -> bool {
+                    true
+                }
+                fn on_disconnected(&self, _: &str) {
+                    self.disconnected.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+
+            let hooks = Arc::new(UnknownMsgHooks {
+                disconnected: AtomicU64::new(0),
+            });
+            let client =
+                ArbiterClient::connect(ArbiterClientConfig::new(&sock), hooks.clone()).unwrap();
+
+            let grant = client
+                .acquire_lease(
+                    LeaseRequest {
+                        min_vram_bytes: 4 << 30,
+                        ideal_vram_bytes: 8 << 30,
+                        gpu_count: 1,
+                        min_gpus: None,
+                        priority: LeasePriority::Regular,
+                    },
+                    &CancelHandle::new(),
+                )
+                .expect("acquire must succeed after unknown server messages");
+            assert_eq!(grant.lease_id, "lease-after-unknown");
+            assert_eq!(
+                released_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("Yield after unknown message must still complete Released"),
+                "lease-after-unknown"
+            );
+            assert!(!client.is_disconnected());
+            assert_eq!(
+                hooks.disconnected.load(Ordering::Acquire),
+                0,
+                "unknown server messages must NEVER trigger socket disconnect"
+            );
+
+            let _ = done_tx.send(());
+            client.stop();
+            srv.join().unwrap();
         }
     }
 }

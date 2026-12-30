@@ -440,6 +440,8 @@ impl Core {
         })
     }
     /// Whether a lease is held, nothing runs, and it's too small for every job that waits.
+    /// Leases referencing unknown GPU ordinals are handled by
+    /// [`Self::held_external_lease_faulted_for_waiting`] rather than misreported as undersized.
     pub(super) fn held_external_lease_insufficient_for_waiting(&self) -> bool {
         let Some(lease) = self.external_lease.as_ref().filter(|_| {
             self.external_lease_yielding.is_none() && self.running.is_empty() && self.has_waiting_work()
@@ -447,22 +449,35 @@ impl Core {
             return false;
         };
         let rooms = self.lease_rooms(lease);
+        if rooms.len() != lease.gpu_indices.len() {
+            return false;
+        }
         let mut waiting = self.queued.values().map(|e| &e.spec).chain(self.paused.values().map(|p| &p.spec));
         !waiting.any(|spec| rooms.iter().filter(|&&room| least_vram(spec) <= room).count() >= least_width(spec))
     }
     /// Check whether `lease` names faulted or unknown GPUs leaving fewer healthy GPUs than any
-    /// waiting job requires. Returns `Some(reason)` when the lease cannot run any waiting job
-    /// because of faulted/unusable GPUs in `lease.gpu_indices`.
-    fn grant_lacks_healthy_gpus_for_waiting(&self, lease: &ExternalGpuLease) -> Option<String> {
+    /// waiting job requires. GPUs whose worker spawn is underway (`r.spawning`) or has a transient
+    /// backoff retry planned/pending (`retrying_or_spawning`) are excluded so first-start retries
+    /// complete cleanly under the active lease. Returns `Some(reason)` when the lease cannot run
+    /// any waiting job because of permanently faulted/unusable GPUs in `lease.gpu_indices`.
+    fn grant_lacks_healthy_gpus_for_waiting(
+        &self,
+        lease: &ExternalGpuLease,
+        retrying_or_spawning: &BTreeSet<PhysicalGpuId>,
+    ) -> Option<String> {
         if !self.has_waiting_work() {
             return None;
         }
         let mut healthy_rooms = Vec::new();
         let mut faulted_notes = Vec::new();
         for &ord in &lease.gpu_indices {
-            match self.gpus.values().find(|r| r.ordinal == ord) {
-                Some(r) if !r.gpu_faulted => healthy_rooms.push(r.leased_room(lease)),
-                Some(r) => {
+            match self.gpus.iter().find(|(_, r)| r.ordinal == ord) {
+                Some((gpu_id, r))
+                    if !r.gpu_faulted || r.spawning || retrying_or_spawning.contains(gpu_id) =>
+                {
+                    healthy_rooms.push(r.leased_room(lease));
+                }
+                Some((_, r)) => {
                     let why = match &r.state {
                         GpuState::Out { reason } if !reason.is_empty() => reason.as_str(),
                         _ => "faulted",
@@ -497,14 +512,17 @@ impl Core {
     }
     /// Whether the currently held external lease names faulted/broken GPUs leaving too few
     /// healthy GPUs for any waiting job (so the lease must be released and the run failed
-    /// cleanly rather than waiting forever).
-    pub(super) fn held_external_lease_faulted_for_waiting(&self) -> Option<String> {
+    /// cleanly rather than waiting forever). Excludes GPUs in `retrying_or_spawning`.
+    pub(super) fn held_external_lease_faulted_for_waiting(
+        &self,
+        retrying_or_spawning: &BTreeSet<PhysicalGpuId>,
+    ) -> Option<String> {
         let lease = self.external_lease.as_ref().filter(|_| {
             self.external_lease_yielding.is_none()
                 && self.running.is_empty()
                 && self.has_waiting_work()
         })?;
-        self.grant_lacks_healthy_gpus_for_waiting(lease)
+        self.grant_lacks_healthy_gpus_for_waiting(lease, retrying_or_spawning)
     }
     /// Compute the lease request parameters (`job_id`, `min_vram_bytes`, `ideal_vram_bytes`,
     /// `min_gpus`, `max_gpus`, `priority`) for the highest-priority waiting (paused or queued)
@@ -1551,7 +1569,9 @@ impl Core {
             }
             Event::ExternalLeaseGranted(lease) => {
                 let granted_indices = lease.gpu_indices.clone();
-                let usable = self.grant_lacks_healthy_gpus_for_waiting(&lease).is_none();
+                let usable = self
+                    .grant_lacks_healthy_gpus_for_waiting(&lease, &BTreeSet::new())
+                    .is_none();
                 self.external_lease = Some(lease);
                 self.external_lease_yielding = None;
                 if usable {
@@ -5310,8 +5330,14 @@ mod tests {
             }),
         );
         assert!(grant_bad.is_empty());
-        let why = c.held_external_lease_faulted_for_waiting().expect("faulted lease must be flagged");
+        let why = c
+            .held_external_lease_faulted_for_waiting(&BTreeSet::new())
+            .expect("faulted lease must be flagged");
         assert!(why.contains("GPU 0") && why.contains("xid 79"), "{why}");
+        assert!(
+            c.held_external_lease_faulted_for_waiting(&BTreeSet::from([gpu(0)])).is_none(),
+            "GPU with planned/active spawn retry must NOT be treated as permanently broken"
+        );
 
         // Granting [0, 1] for a job that can run at width 1 succeeds on healthy GPU 1.
         let _ = c.apply(Tick(4), Event::ExternalLeaseReleased { lease_id: "lease-bad".into() });
@@ -5328,7 +5354,7 @@ mod tests {
             grant_mixed,
             vec![Command::SpawnWorker { gpu: gpu(1), next_incarnation: 1 }]
         );
-        assert!(c.held_external_lease_faulted_for_waiting().is_none());
+        assert!(c.held_external_lease_faulted_for_waiting(&BTreeSet::new()).is_none());
     }
 
     #[test]

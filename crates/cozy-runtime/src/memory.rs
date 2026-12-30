@@ -18,13 +18,21 @@ pub(crate) struct Gpu {
     pub uuid: String,
     /// What the card has beyond the development `gpu_memory_limit`: never free here.
     absent: u64,
+    /// When true (`--gpu-arbiter-socket`), never open direct NVML device handles from the main
+    /// engine process; VRAM telemetry arrives from lease-scoped workers via `GpuResidency`.
+    arbiter_managed: bool,
 }
 
 impl Gpu {
-    pub(crate) fn create(entry: &str, inventory: &[receipt::Gpu], limit: Option<u64>) -> Option<Self> {
+    pub(crate) fn create(
+        entry: &str,
+        inventory: &[receipt::Gpu],
+        limit: Option<u64>,
+        arbiter_managed: bool,
+    ) -> Option<Self> {
         let row = row(entry, inventory)?;
         let absent = limit.map_or(0, |limit| row.memory_bytes.saturating_sub(limit));
-        Some(Self { uuid: row.device_uuid.clone(), absent })
+        Some(Self { uuid: row.device_uuid.clone(), absent, arbiter_managed })
     }
 
     /// A current driver reading, never a reservation or permission to allocate; under a
@@ -35,6 +43,9 @@ impl Gpu {
     }
 
     fn cached_free(&self) -> Option<u64> {
+        if self.arbiter_managed {
+            return None;
+        }
         if platform::gpu::is_monitored(&self.uuid) {
             platform::gpu::cached_reading(&self.uuid).map(|r| r.free)
         } else {
@@ -49,6 +60,9 @@ impl Gpu {
 
     /// The whole card's free bytes, whatever the development limit, as a worker reports them (`nvml_free_bytes`).
     pub(crate) fn driver_free(&self) -> Option<u64> {
+        if self.arbiter_managed {
+            return None;
+        }
         platform::gpu::Device::open(&self.uuid).and_then(|gpu| gpu.free()).ok().or_else(|| self.cached_free())
     }
 
@@ -61,6 +75,9 @@ impl Gpu {
     /// Reads exclusively from the non-blocking background NVML snapshot cache when monitored so
     /// `/v1/status` can never block in the NVIDIA kernel driver (`cl-1435`).
     pub(crate) fn status(&self, tenants: &Tenants) -> Option<api::machine::GpuMemory> {
+        if self.arbiter_managed {
+            return None;
+        }
         let read = if platform::gpu::is_monitored(&self.uuid) {
             platform::gpu::cached_reading(&self.uuid)?
         } else {

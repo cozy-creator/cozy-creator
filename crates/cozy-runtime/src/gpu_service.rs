@@ -157,9 +157,8 @@ pub(crate) struct GpuConfig {
     /// The folder of the card's compiled programs and the executors' home, where it isn't the pool's own.
     #[serde(default)]
     pub programs_root: Option<PathBuf>,
-    /// True when `--gpu-arbiter-socket` manages cross-tenant GPU sharing on this host:
-    /// delegates cross-container VRAM isolation to the external arbiter (skipping startup
-    /// foreign-VRAM quarantine for non-owned processes), sizes quantization VRAM from the
+    /// True when `--gpu-arbiter-socket` coordinates shared GPU access on this host: skips direct
+    /// NVML probing and startup foreign-VRAM quarantine, sizes quantization VRAM from the
     /// arbiter's stable share rather than raw unshared `cuMemGetInfo()`, boots GPUs unleased
     /// without spawning workers until `ExternalLeaseGranted`, and retires workers before
     /// releasing each lease.
@@ -1994,19 +1993,24 @@ impl Pool {
                         entry,
                         &config.inventory,
                         config.gpu_memory_limit,
+                        config.arbiter_managed,
                     )
                     .map(Arc::new),
                     #[cfg(target_os = "linux")]
                     ledger: open().map(Arc::new),
-                    display: memory::row(entry, &config.inventory)
-                        .and_then(|row| platform::gpu::Device::open(&row.device_uuid).ok())
-                        .filter(|device| device.display_active().unwrap_or(false))
-                        .inspect(|_| {
-                            tracing::info!(
-                                "GPU {entry} drives a display: each run keeps free what it uses plus {} MiB",
-                                DISPLAY_MARGIN >> 20
-                            )
-                        }),
+                    display: (!config.arbiter_managed)
+                        .then(|| {
+                            memory::row(entry, &config.inventory)
+                                .and_then(|row| platform::gpu::Device::open(&row.device_uuid).ok())
+                                .filter(|device| device.display_active().unwrap_or(false))
+                                .inspect(|_| {
+                                    tracing::info!(
+                                        "GPU {entry} drives a display: each run keeps free what it uses plus {} MiB",
+                                        DISPLAY_MARGIN >> 20
+                                    )
+                                })
+                        })
+                        .flatten(),
                 }
             })
             .collect();
@@ -2035,17 +2039,25 @@ impl Pool {
                 }
             }
         }
-        let probed_interconnect = match platform::gpu::probe_interconnect(
-            &envelope.iter().map(String::as_str).collect::<Vec<_>>(),
-        ) {
-            platform::gpu::InterconnectClass::NvSwitchFull => {
-                api::machine::InterconnectClass::NvSwitchFull
+        let probed_interconnect = if config.arbiter_managed {
+            api::machine::InterconnectClass::PcieFast
+        } else {
+            match platform::gpu::probe_interconnect(
+                &envelope.iter().map(String::as_str).collect::<Vec<_>>(),
+            ) {
+                platform::gpu::InterconnectClass::NvSwitchFull => {
+                    api::machine::InterconnectClass::NvSwitchFull
+                }
+                platform::gpu::InterconnectClass::NvLinkIslands { island_size } => {
+                    api::machine::InterconnectClass::NvLinkIslands { island_size }
+                }
+                platform::gpu::InterconnectClass::PcieFast => {
+                    api::machine::InterconnectClass::PcieFast
+                }
+                platform::gpu::InterconnectClass::PcieSlow => {
+                    api::machine::InterconnectClass::PcieSlow
+                }
             }
-            platform::gpu::InterconnectClass::NvLinkIslands { island_size } => {
-                api::machine::InterconnectClass::NvLinkIslands { island_size }
-            }
-            platform::gpu::InterconnectClass::PcieFast => api::machine::InterconnectClass::PcieFast,
-            platform::gpu::InterconnectClass::PcieSlow => api::machine::InterconnectClass::PcieSlow,
         };
         let host_budget = Arc::new(crate::scheduler::HostRamBudget::new(ram));
         let mut gpu_ids = Vec::with_capacity(devices.len());
@@ -2806,6 +2818,9 @@ impl Pool {
     /// Runs are placed by each GPU's latest reading, and one waiting for memory another program holds starts once that program
     /// gives it back (cl-1473).
     pub(crate) fn watch_free_memory(self: &Arc<Self>) {
+        if self.has_arbiter() {
+            return;
+        }
         let pool = Arc::downgrade(self);
         let tell = move || {
             let Some(pool) = pool.upgrade() else { return };
@@ -2900,6 +2915,9 @@ impl Pool {
 
     /// A driver fault on one of its GPUs fails every run with an executor there at once.
     pub(crate) fn watch_faults(self: &Arc<Self>) {
+        if self.has_arbiter() {
+            return;
+        }
         let pool = Arc::downgrade(self);
         platform::gpu::watch_faults(Arc::new(move |fault| {
             if let Some(pool) = pool.upgrade() {
@@ -2937,7 +2955,9 @@ impl Pool {
         let tenant = self.tenants.lock().unwrap().get(&pid).map(|t| (t.start..t.start + t.width.max(1), t.exact.try_clone()));
         let readings: Vec<Option<platform::gpu::Reading>> = self.devices.iter()
             .map(|d| {
-                if platform::gpu::is_monitored(&d.entry) {
+                if self.has_arbiter() {
+                    None
+                } else if platform::gpu::is_monitored(&d.entry) {
                     platform::gpu::cached_reading(&d.entry)
                 } else {
                     platform::gpu::Device::open(&d.entry).and_then(|gpu| gpu.read()).ok()
@@ -2963,6 +2983,7 @@ impl Pool {
             back once it exits", shown.join(", "), stuck.command);
         self.notes.note(serde_json::json!({"event": "gpu_lost", "pid": pid, "wchan": stuck.wchan, "gpus": gpus}));
         self.lost.lock().unwrap().insert(pid, Lost { stuck, gpus });
+        self.scheduler.record_stuck_gpu_pid(pid);
         self.refresh_out();
         let exact = match tenant.and_then(|(_, exact)| exact.ok()) {
             Some(exact) => Some(exact),
@@ -2990,6 +3011,7 @@ impl Pool {
         let back: Vec<u32> = gone.gpus.iter().map(|(gpu, _)| *gpu).collect();
         tracing::info!("pid {pid} exited: GPU {back:?} no longer held by it");
         self.notes.note(serde_json::json!({"event": "gpu_back", "pid": pid, "gpus": back}));
+        self.scheduler.clear_stuck_gpu_pid(pid);
         self.refresh_out();
         self.scheduler.notify_stuck_worker_exited();
     }
@@ -3245,9 +3267,13 @@ impl Pool {
     /// executor of its own it can see is ended; the GPU is out of service until its memory is back.
     /// A dedicated machine counts any such use, seen or not (a container's driver pids aren't its
     /// own); a shared one only its own executors', as other programs' memory is theirs. When
-    /// `--gpu-arbiter-socket` is active, non-owned foreign VRAM is delegated to the arbiter while
-    /// stale earlier executors belonging to this machine are still swept.
+    /// `--gpu-arbiter-socket` is active, direct NVML probing is skipped so the engine main
+    /// process holds zero `/dev/nvidia*` fds while unleased (shared GPU VRAM accounting is owned
+    /// by the external arbiter).
     pub(crate) fn foreign_at_start(self: &Arc<Self>) {
+        if self.has_arbiter() {
+            return;
+        }
         let Some(mut holders) = self.record_foreign_at_start(|entry| {
             platform::gpu::Device::open(entry)
                 .and_then(|gpu| gpu.read())
@@ -5882,6 +5908,7 @@ impl Pool {
         };
         let driver = match samples {
             Some(samples) => platform::gpu::Peak::replay(samples, Some(hot)),
+            None if self.has_arbiter() => None,
             None => platform::gpu::Peak::watch(
                 gpus.iter().map(|d| d.entry.clone()).collect(),
                 Some(hot),
@@ -7028,6 +7055,7 @@ impl Pool {
         let replayed = samples.is_some();
         let driver = match samples {
             Some(samples) => platform::gpu::Peak::replay(samples, None),
+            None if self.has_arbiter() => None,
             None => platform::gpu::Peak::watch(gpu_entries.clone(), None),
         };
         let reply = worker

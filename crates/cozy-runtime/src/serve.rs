@@ -400,23 +400,13 @@ fn run_machine(
     // the pod proofs used.
     boot.at("gpus");
     // After an engine that can't exit, a fresh process must still open the GPUs as an executor does (cl-977).
-    // When `--gpu-arbiter-socket` manages GPU leases, skip boot-time CUDA device probing because
-    // device access is granted only while a lease is held.
-    let (mut gpus, mut gpu_problems, opened) = receipt::gpus(
-        visible_devices.as_deref(),
-        !stuck.is_empty(),
-        gpu_arbiter_socket.is_some(),
-    );
-    // Under `--gpu-arbiter-socket`, require authoritative GPU inventory from `Welcome.gpus`
-    // whenever local NVML discovery sees no devices (or incomplete metadata) rather than guessing
-    // GPU indices from `/proc` device minors.
-    if let Some(socket_path) = gpu_arbiter_socket.as_ref() {
-        if !visible_devices.as_deref().is_some_and(|v| v.trim().is_empty())
-            && (gpus.is_empty()
-                || gpus
-                    .iter()
-                    .any(|g| g.memory_bytes == 0 || g.compute_cap.is_empty()))
-        {
+    // When `--gpu-arbiter-socket` manages GPU leases, prefer `Welcome.gpus` before touching NVML
+    // so the main engine process keeps zero `/dev/nvidia*` fds open while unleased, and defer
+    // startup CUDA context probing (`GpuOpenCheck::Skipped`).
+    let (mut gpus, mut gpu_problems, opened) = if let Some(socket_path) = gpu_arbiter_socket.as_ref() {
+        if visible_devices.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            (Vec::new(), Vec::new(), receipt::GpuOpenCheck::Skipped)
+        } else {
             let welcome = crate::arbiter_client::probe_welcome(
                 &crate::arbiter_client::ArbiterClientConfig::new(socket_path),
             )
@@ -431,16 +421,22 @@ fn run_machine(
                 visible_devices.as_deref(),
             );
             if !from_welcome.is_empty() {
-                gpus = from_welcome;
-                gpu_problems.clear();
-            } else if gpus.is_empty() {
-                return Err(io::Error::other(format!(
-                    "external GPU arbiter on {} advertised no usable GPUs (Welcome.gpus is empty or missing)",
-                    socket_path.display()
-                )));
+                (from_welcome, Vec::new(), receipt::GpuOpenCheck::Skipped)
+            } else {
+                let (probed, problems, check) =
+                    receipt::gpus(visible_devices.as_deref(), !stuck.is_empty(), true);
+                if probed.is_empty() {
+                    return Err(io::Error::other(format!(
+                        "external GPU arbiter on {} advertised no usable GPUs (Welcome.gpus is empty or missing)",
+                        socket_path.display()
+                    )));
+                }
+                (probed, problems, check)
             }
         }
-    }
+    } else {
+        receipt::gpus(visible_devices.as_deref(), !stuck.is_empty(), false)
+    };
     // A driver below CUDA 13.0's floor serves no GPU; the machine stays for CPU work.
     if let Some(why) = gpus.first().and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version)) {
         gpu_problems.push(why);
@@ -649,7 +645,7 @@ fn run_machine(
             }));
         }
     }
-    if !gpus.is_empty() && gpu_samples.is_none() {
+    if !gpus.is_empty() && gpu_samples.is_none() && gpu_arbiter_socket.is_none() {
         let monitored: Vec<(u32, String)> = gpus
             .iter()
             .map(|g| (g.device_index, g.device_uuid.clone()))
