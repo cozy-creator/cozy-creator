@@ -3336,12 +3336,16 @@ export type ProjectView = { viewport: ProjectViewport | null, selection: Array<s
 /**
  * The takes that cards show in place of the one that stands, as a person looked at them last, by id.
  */
-viewed: Array<string>, };
+viewed: Array<string>,
+/**
+ * The chat with the assistant is shut in this project. None: it has yet to be shown over its boxes, and is open.
+ */
+assistant_shut?: boolean | null, };
 
 /**
  * Supplied view fields replace the corresponding saved fields.
  */
-export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, viewed?: Array<string> | null, };
+export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, viewed?: Array<string> | null, assistant_shut?: boolean | null, };
 
 /**
  * A canvas position and zoom level.

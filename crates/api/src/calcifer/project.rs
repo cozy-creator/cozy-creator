@@ -20,6 +20,9 @@ pub struct ProjectView {
     /// The takes that cards show in place of the one that stands, as a person looked at them last, by id.
     #[serde(default)]
     pub viewed: Vec<String>,
+    /// The chat with the assistant is shut in this project. None: it has yet to be shown over its boxes, and is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_shut: Option<bool>,
 }
 
 /// Supplied view fields replace the corresponding saved fields.
@@ -32,6 +35,8 @@ pub struct ProjectViewPatch {
     pub selection: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewed: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_shut: Option<bool>,
 }
 
 /// A canvas position and zoom level.
