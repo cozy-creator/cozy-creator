@@ -138,7 +138,10 @@ pub(crate) struct Seen {
     /// When its last frame came, else (none came since this Calcifer started) its first failed attempt (unix ms).
     heard: Option<i64>,
     /// This computer's word that it is broken: silent since an update restarted it (cl-977). Cleared when it answers.
-    silent: Option<v1::Broken>,
+    pub(crate) silent: Option<v1::Broken>,
+    /// Another machine serves this rental now, by its Hub's word: nothing goes there before its person takes it (`accept`). `silent`
+    /// says so.
+    pub(crate) another: Option<Endpoint>,
     unreachable: Option<String>,
     /// Since when it has not answered (unix ms).
     since: Option<i64>,
@@ -1022,6 +1025,7 @@ impl Machines {
             signing_key,
             false,
             scratch_secret,
+            None,
         )
         .map_err(|e| {
             Error::new(
@@ -1651,6 +1655,9 @@ impl Machines {
             if self.ended_here(&target.machine) || (target.cancel.is_empty() && crate::project::vault::remote_scopes(&self).iter().any(same)) {
                 return;
             }
+            if !self.live_own_remote_machines().contains(&(target.machine.clone(), target.pin)) {
+                return;
+            }
             let link = self.calcifer.link(&target.machine).ok().flatten();
             if self.lock_scopes(vec![(target.clone(), link)], timeout).await.is_empty() {
                 return;
@@ -1918,7 +1925,7 @@ impl Machines {
         }
         let (mut held, mut activity, mut finished, mut queue) = (vec![], vec![], vec![], vec![]);
         // Copied under the lock and worked out after it: a picture never holds up what a machine's Status says.
-        let seen = lock(&self.seen).get(&row.name).map(|seen| Seen { frame: seen.frame.clone(), boot: seen.boot.clone(), attempt: seen.attempt.clone(), unreachable: seen.unreachable.clone(), silent: seen.silent.clone(), vouched: seen.vouched.clone(), unanswered: seen.unanswered, ..*seen });
+        let seen = lock(&self.seen).get(&row.name).map(|seen| Seen { frame: seen.frame.clone(), boot: seen.boot.clone(), attempt: seen.attempt.clone(), unreachable: seen.unreachable.clone(), silent: seen.silent.clone(), another: seen.another.clone(), vouched: seen.vouched.clone(), unanswered: seen.unanswered, ..*seen });
         if let Some(seen) = seen {
             if seen.stopped {
                 machine.state = MachineState::Stopped;
@@ -2644,7 +2651,7 @@ impl Machines {
             seen.frame = Some(frame);
             seen.heard = Some(crate::store::now_ms());
             seen.since = None;
-            seen.silent = None;
+            (seen.silent, seen.another) = (None, None);
             seen.unanswered = None;
             (seen.unreachable.take().is_some(), ready)
         };
@@ -3002,7 +3009,7 @@ impl Machines {
             return Err(closing_refusal(&name, &reason));
         }
         if let Some(broken) = self.broken(&name) {
-            return Err(broken_refusal(&name, &broken.message));
+            return Err(broken_refusal(&name, &broken));
         }
         let failed = match lock(&self.seen).get(&name) {
             Some(seen) if seen.unreachable.is_some() => true,
@@ -3021,6 +3028,7 @@ impl Machines {
             Some(Word::Gone(cause)) => return Err(ended_refusal(&name, &cause)),
             Some(Word::Closing(reason)) => return Err(closing_refusal(&name, &reason)),
             Some(Word::Moved | Word::Booting | Word::Replaced) => return Ok(()),
+            Some(Word::Another(broken)) => return Err(broken_refusal(&name, &broken)),
             Some(Word::Up) | None => {}
         }
         // Its stream's failure may have been a moment's: one connect of its own.
@@ -3116,6 +3124,10 @@ impl Machines {
                     Ok((on, said)) => Ok((on, None, said)),
                     Err(e) => Err(Unplaced::Waits(format!("waiting for a machine that can take it: {}", e.message))),
                 },
+            };
+            let placed = match (placed, self.awaited(&set)) {
+                (Err(Unplaced::Waits(_) | Unplaced::Unable(_)), Some(said)) => Err(Unplaced::Waits(said)),
+                (placed, _) => placed,
             };
             let (name, offer, said) = match placed {
                 Ok((On::Machine(name), offer, said)) => (name, offer, said),
@@ -3248,9 +3260,22 @@ impl Machines {
             return Some(format!("{name} is ending"));
         }
         if let Some(broken) = self.broken(name) {
-            return Some(format!("{name} isn't working ({})", broken.message));
+            return Some(not_working(name, &broken));
         }
         self.closing(name).map(|why| format!("{name} is ending ({why})"))
+    }
+
+    /// `gone`, but not for a rental that came back as another machine: what it was chosen for waits with it for its person's word.
+    pub(crate) fn given_up(&self, name: &str) -> Option<String> {
+        self.gone(name).filter(|_| self.pending_end(name).ok().flatten().is_some() || self.awaited(&[On::Machine(name.to_owned())]).is_none())
+    }
+
+    /// What the first of `set` that came back as another machine says, while its person hasn't taken it (`accept`).
+    pub(crate) fn awaited(&self, set: &[On]) -> Option<String> {
+        set.iter().find_map(|on| match on {
+            On::Machine(name) => self.broken(name).filter(|broken| broken.code == ANOTHER).map(|broken| broken.message),
+            _ => None,
+        })
     }
 
     /// Whether `name` ended or is no machine here: it leaves every project's chosen machines (cl-920).
@@ -3429,6 +3454,7 @@ pub(crate) async fn fresh(machines: &Arc<Machines>, text: &str, projects: &[Stri
             return Err(match machines.hub_word(&row.name).await {
                 Some(Word::Gone(cause)) => ended_refusal(&row.name, &cause),
                 Some(Word::Closing(reason)) => closing_refusal(&row.name, &reason),
+                Some(Word::Another(broken)) => broken_refusal(&row.name, &broken),
                 _ => unavailable(e),
             });
         }
@@ -3589,6 +3615,11 @@ pub(crate) async fn unshare(
 pub(crate) struct Force {
     #[serde(default)]
     force: bool,
+}
+
+/// `POST /v1/machines/{name}/accept`: the machine that a rental came back as is used as a new one.
+pub(crate) async fn accept(State(api): State<Arc<Api>>, UrlPath(name): UrlPath<String>) -> Result<Json<Machine>, Refusal> {
+    api.machines.accept(&name).await.map(Json).map_err(Refusal)
 }
 
 pub(crate) async fn end(
@@ -4250,12 +4281,32 @@ fn ended_refusal(name: &str, reason: &str) -> Error {
 /// Why machine `name` is broken (cl-977): its own Status's word, else this computer's.
 fn broken_in(name: &str, seen: &Seen) -> Option<v1::Broken> {
     // Stopped, this computer's machine's last word is not what it is now: its next start checks again.
+    if seen.another.is_some() {
+        return seen.silent.clone();
+    }
     let said = seen.frame.as_ref().filter(|_| !(seen.stopped && name == "local")).and_then(|frame| frame.broken.clone());
     said.or_else(|| seen.silent.clone())
 }
 
-pub(crate) fn broken_refusal(name: &str, reason: &str) -> Error {
-    Error::new(Kind::Unavailable, "machine_broken", format!("{name} isn't working ({reason})."))
+/// The code of a rental that came back as another machine (`Machines::another`), of its state and of what's refused for it.
+pub(crate) const ANOTHER: &str = "machine_changed";
+
+/// That `name` is `broken`, as its runs say it.
+pub(crate) fn not_working(name: &str, broken: &v1::Broken) -> String {
+    match broken.code.as_str() {
+        ANOTHER => broken.message.trim_end_matches('.').to_owned(),
+        _ => format!("{name} isn't working ({})", broken.message),
+    }
+}
+
+pub(crate) fn broken_refusal(name: &str, broken: &v1::Broken) -> Error {
+    if broken.code == ANOTHER {
+        return Error::new(Kind::Conflict, ANOTHER, broken.message.clone())
+            .remedy("Use it as a new machine, or end the rental.")
+            .next(format!("cozy machine accept {name}"))
+            .next(format!("cozy machine end {name}"));
+    }
+    Error::new(Kind::Unavailable, "machine_broken", format!("{name} isn't working ({}).", broken.message))
         .remedy("It won't take work, and a rental ends. Run it on another machine, or rent a new one.")
         .next(format!("cozy machine show {name}"))
 }

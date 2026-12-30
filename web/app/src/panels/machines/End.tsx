@@ -4,7 +4,7 @@ import type { Machine, MachineList } from "../../api/calcifer"
 import { say } from "../../ui/notes"
 import { Confirm, Failure, useAsk } from "../common"
 import { usdAnHour } from "../format"
-import { called, stableName } from "./words"
+import { called, cameBackNew, stableName } from "./words"
 
 /** Puts what an ask answered into the list at once; the stream says the same a moment later. */
 function useKeepInList() {
@@ -13,8 +13,28 @@ function useKeepInList() {
     queries.setQueryData<MachineList>(["machines"], (list) => list && { ...list, machines: list.machines.map((held) => (held.name === machine.name ? machine : held)) })
 }
 
+/** A rental that came back as a new machine: what happened, and its person's two ways on. */
+export function CameBack({ machine }: { machine: Machine }) {
+  const { client } = useConnection()
+  const keep = useKeepInList()
+  const ask = useAsk()
+  if (!cameBackNew(machine)) return null
+  return (
+    <div className="came-back">
+      <p>{machine.broken?.message}</p>
+      <div className="machine-actions">
+        <button type="button" className="tb" disabled={ask.busy} onClick={() => void ask.run(async () => keep(await client.acceptMachine(stableName(machine))))}>
+          Use as a new machine
+        </button>
+        <End machine={machine} label="End rental" />
+        <Failure error={ask.error} lead={`Couldn't use ${called(machine)}`} />
+      </div>
+    </div>
+  )
+}
+
 /** Ends it: what it waits for, then until the Hub confirms it has ended. Nothing here says it's gone until the Hub has. */
-export function End({ machine }: { machine: Machine }) {
+export function End({ machine, label = "End" }: { machine: Machine; label?: string }) {
   const { client } = useConnection()
   const keep = useKeepInList()
   const ask = useAsk()
@@ -50,7 +70,7 @@ export function End({ machine }: { machine: Machine }) {
     <>
       {machine.state !== "ending" && (
         <Confirm
-          label="End"
+          label={label}
           disabled={ask.busy}
           says={
             order

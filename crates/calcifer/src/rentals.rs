@@ -1328,6 +1328,8 @@ impl Machines {
             return Some(Word::Closing(reason));
         }
         match endpoint(&rental) {
+            // Its certificate is what it is known by: with another one it's another machine, wherever it is.
+            Some(endpoint) if row.endpoint.as_ref().is_some_and(|known| known.pin != endpoint.pin) => Some(self.another(name, endpoint)),
             Some(endpoint) if row.endpoint.as_ref() != Some(&endpoint) => {
                 row.endpoint = Some(endpoint);
                 if let Err(e) = self.calcifer.put_machine(&row) {
@@ -1340,15 +1342,19 @@ impl Machines {
             Some(_) => Some(Word::Up),
             None if rental.state == "ready" => Some(Word::Up),
             // Its Hub is placing it on another host (th-405: its host's link measured under the floor). The address it had is no
-            // machine's now: what that host held returns to Calcifer's queue, and its new boot is followed to its new address.
-            None if row.endpoint.is_some() && rental.boot.as_ref().is_some_and(|boot| boot.replanned_from.is_some()) => {
+            // machine's now: what that host held returns to Calcifer's queue, and its new boot is followed to its new address. Once
+            // something was sent to it, it's known by its certificate: what comes at the new address says whether it's the same.
+            None if row.endpoint.is_some()
+                && rental.boot.as_ref().is_some_and(|boot| boot.replanned_from.is_some())
+                && self.store().untouched(&id).unwrap_or(false) =>
+            {
                 (row.endpoint, row.state) = (None, MachineState::Booting);
                 if let Err(e) = self.calcifer.put_machine(&row) {
                     warn!(machine = name, "recording that its Hub is placing it on another host: {e}");
                     return Some(Word::Booting);
                 }
                 self.rebooting(name, boot_phase(&rental), attempt(&rental));
-                if let Err(e) = self.calcifer.machine_replaced(name, &replaced_why(name, &rental)) {
+                if let Err(e) = self.calcifer.machine_replaced(name, &replaced_why(name, &rental), false) {
                     warn!(machine = name, "returning what its last host held to the queue: {e}");
                 }
                 self.follow_boot(row);
@@ -1356,6 +1362,46 @@ impl Machines {
             }
             None => Some(Word::Booting),
         }
+    }
+
+    /// `name` is another machine now, at `endpoint`. The certificate it's known by stays, so nothing reaches that one.
+    fn another(&self, name: &str, endpoint: Endpoint) -> Word {
+        let message = format!("{name} came back as a new machine, probably after a restart. Nothing has been sent to it yet.");
+        let broken = ::api::machine::Broken { code: crate::machines::ANOTHER.into(), message };
+        let new = {
+            let mut seen = lock(&self.seen);
+            // Taken meanwhile (`accept`, which clears this once it's kept).
+            if self.store().machine(name).ok().flatten().is_some_and(|row| row.endpoint.is_some_and(|known| known.pin == endpoint.pin)) {
+                return Word::Up;
+            }
+            let seen = seen.entry(name.to_owned()).or_default();
+            seen.silent = Some(broken.clone());
+            seen.another.replace(endpoint.clone()) != Some(endpoint)
+        };
+        if new {
+            warn!(machine = name, "it came back with another certificate");
+            self.calcifer.touch(name);
+            self.calcifer.machine_changed();
+        }
+        Word::Another(broken)
+    }
+
+    /// Takes the machine that serves rental `text` now (`another`) as a new one: it's known by its certificate from here on, and what the
+    /// one before it held returns to the queue.
+    pub(crate) async fn accept(self: &Arc<Self>, text: &str) -> Result<Machine, Error> {
+        let mut row = self.named_now(text).await?;
+        let Some(endpoint) = lock(&self.seen).get(&row.name).and_then(|seen| seen.another.clone()) else {
+            return Err(Error::new(Kind::Conflict, "machine_unchanged", format!("{} is the machine it was.", row.name)).next(format!("cozy machine show {}", row.name)));
+        };
+        row.endpoint = Some(endpoint);
+        // While nothing goes there yet.
+        self.calcifer.machine_replaced(&row.name, &format!("{} came back as a new machine", row.name), true).map_err(internal)?;
+        self.calcifer.put_machine(&row).map_err(internal)?;
+        self.rebooting(&row.name, None, None);
+        self.calcifer.touch(&row.name);
+        self.watch(&row);
+        self.placing.notify_one();
+        self.picture(&row)
     }
 
     /// Lists every Hub's live rentals. A recorded rental its Hub no longer lists is read by id,
@@ -2031,6 +2077,8 @@ pub(crate) enum Word {
     /// Its Hub is placing it on another host: the address it had is forgotten, its runs are back in the queue, and its boot is
     /// followed (th-405).
     Replaced,
+    /// It serves with another certificate: its person decides (`accept`).
+    Another(::api::machine::Broken),
 }
 
 /// Why a rental's runs left the host its Hub replaced, as their logs say it (`Store::requeue_machine`).
@@ -3175,6 +3223,8 @@ pub(crate) mod tests {
         pub(crate) ours: Arc<AtomicBool>,
         /// The machine takes calls and answers none, as it never answers an unlock.
         pub(crate) silent: Arc<AtomicBool>,
+        /// What the Hub says of it.
+        pub(crate) says: Arc<Mutex<serde_json::Value>>,
         serving: [tokio::task::AbortHandle; 2],
     }
 
@@ -3252,16 +3302,17 @@ pub(crate) mod tests {
                 "rental_id": "rental-1", "name": "rental-0a0b0c0d", "machine_name": "ryuk", "state": "ready",
                 "worker_id": "worker-1", "worker_address": address, "cert_pem": cert,
             });
+            let says = Arc::new(Mutex::new(listed));
             let app = Router::new()
                 .route("/v1/rentals", get({
-                    let (ours, listed) = (ours.clone(), listed.clone());
-                    move || async move { Json(serde_json::json!({"rentals": if ours.load(Ordering::Acquire) { vec![listed] } else { vec![] }})) }
+                    let (ours, says) = (ours.clone(), says.clone());
+                    move || async move { Json(serde_json::json!({"rentals": if ours.load(Ordering::Acquire) { vec![lock(&says).clone()] } else { vec![] }})) }
                 }))
                 .route("/v1/rentals/{id}", get({
-                    let ours = ours.clone();
+                    let (ours, says) = (ours.clone(), says.clone());
                     move || async move {
                         match ours.load(Ordering::Acquire) {
-                            true => Json(listed).into_response(),
+                            true => Json(lock(&says).clone()).into_response(),
                             false => refuse(StatusCode::NOT_FOUND, "not_found", "rental.not_found", "the rental is not visible to this caller".into()),
                         }
                     }
@@ -3288,7 +3339,7 @@ pub(crate) mod tests {
                     Json(serde_json::json!({"resource": at, "authorization_servers": [], "authorization_details_types_supported": []}))
                 }));
             let listing = tokio::spawn(async move { axum::serve(listen, app).await.unwrap() }).abort_handle();
-            Self { hub, pin: *pin.get().unwrap(), lease, calls, ours, silent, serving: [answering, listing] }
+            Self { hub, pin: *pin.get().unwrap(), lease, calls, ours, silent, says, serving: [answering, listing] }
         }
 
         /// Signs the computer at `home` in with a new key, which the lease names only once told to.
@@ -3316,6 +3367,65 @@ pub(crate) mod tests {
             let cfg = config::Config { hub_url: self.hub.clone(), ..Default::default() };
             (calcifer.clone(), Machines::start_with_resume(calcifer, home.clone(), dir, &cfg, false), home)
         }
+    }
+
+    /// A rental's certificate is kept from its first contact: at a new address with the same one it's followed, with another one nothing is
+    /// sent, and what waits for it stays, till its person takes it as a new machine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rental_is_known_by_its_certificate() {
+        let (rental, other) = (Elsewhere::new().await, Elsewhere::new().await);
+        let dir = tempfile::tempdir().unwrap();
+        let (calcifer, machines, home) = rental.computer(dir.path());
+        let key = rental.sign_in(&home);
+        rental.admit(&key);
+        other.admit(&key);
+        machines.list_hub(rental.hub.as_str()).await;
+        let store = calcifer.maintenance_store();
+        let known = || store.machine("ryuk").unwrap().unwrap().endpoint.unwrap();
+        assert_eq!(known().pin, rental.pin);
+
+        // Asked only how it is, nothing was sent to it; from the first call that says anything, something was.
+        let link = calcifer.link("ryuk").unwrap().unwrap();
+        link.status().await.unwrap();
+        assert!(store.untouched("rental-1").unwrap());
+        let _ = link.keepalive().await;
+        assert!(!store.untouched("rental-1").unwrap());
+
+        // Another address, the same certificate. It answers nothing more, as a machine that's gone.
+        rental.silent.store(true, Ordering::Release);
+        let address = known().address.replace("127.0.0.1", "localhost");
+        lock(&rental.says)["worker_address"] = address.clone().into();
+        assert!(matches!(machines.hub_word("ryuk").await, Some(Word::Moved)));
+        assert_eq!(known().address, address);
+
+        // On its way to another host, it stays the machine it was till a certificate says otherwise.
+        let first = lock(&rental.says).clone();
+        *lock(&rental.says) = serde_json::json!({
+            "rental_id": "rental-1", "name": "rental-0a0b0c0d", "machine_name": "ryuk", "state": "acquiring",
+            "boot": {"attempt": 2, "state": "creating", "replanned_from": {"attempt": 1, "failure_code": "host_link_slow"}},
+        });
+        assert!(matches!(machines.hub_word("ryuk").await, Some(Word::Booting)));
+        assert_eq!(known().pin, rental.pin);
+
+        // Another certificate.
+        *lock(&rental.says) = first;
+        for part in ["worker_address", "cert_pem"] {
+            let new = lock(&other.says)[part].clone();
+            lock(&rental.says)[part] = new;
+        }
+        assert!(matches!(machines.hub_word("ryuk").await, Some(Word::Another(_))));
+        assert_eq!(known().pin, rental.pin);
+        let refused = machines.reach("ryuk").await.err().unwrap();
+        assert_eq!((refused.kind, refused.code.as_str()), (Kind::Conflict, "machine_changed"));
+        assert_eq!(machines.picture(&store.machine("ryuk").unwrap().unwrap()).unwrap().broken.unwrap().code, "machine_changed");
+        assert!(lock(&other.calls).is_empty(), "{:?}", lock(&other.calls));
+
+        // Taken as a new machine, it's known by its own from then on.
+        let taken = machines.accept("ryuk").await.unwrap();
+        assert!(taken.broken.is_none());
+        assert_eq!(known().pin, other.pin);
+        other.soon("nobody follows it", || machines.live_frame("ryuk").is_some()).await;
+        assert_eq!(machines.accept("ryuk").await.unwrap_err().code, "machine_unchanged");
     }
 
     /// A rental another client of the account ordered answers this computer's device key, which the Hub's lease names on it, and no

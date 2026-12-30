@@ -250,7 +250,7 @@ pub(crate) fn candidates(api: &Arc<Api>, work: &Work<'_>) -> Result<Candidates, 
         let pinned: Vec<On> = crate::project::pinned_machines(api, project)?.into_iter().map(On::Machine).collect();
         // One that is ending still answers, so it would be quoted and picked, but it takes no new run (cl-1578).
         let mut live = normalize(&pinned);
-        live.retain(|on| !matches!(on, On::Machine(name) if api.machines.gone(name).is_some()));
+        live.retain(|on| !matches!(on, On::Machine(name) if api.machines.given_up(name).is_some()));
         if live.is_empty() && !pinned.is_empty() {
             // Every pinned machine is gone: fall back to own pool (never an unnamed peer, cl-1066).
             return Ok(Candidates {
@@ -1192,7 +1192,7 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
     }
     let (row, link) = machines.linked(text).map_err(|e| e.into_message())?;
     if let Some(broken) = machines.broken(&row.name) {
-        return Err(format!("it isn't working ({})", broken.message));
+        return Err(crate::machines::not_working("it", &broken));
     }
     // Its Status as its open stream says it; with none open (it stopped answering, or never did), what it answers now, or no quote: one
     // that doesn't answer isn't a candidate, never placed on what it said before, until it answers again (xs-199).

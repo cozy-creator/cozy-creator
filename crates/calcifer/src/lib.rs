@@ -2306,25 +2306,26 @@ impl Calcifer {
     /// run held under a name it had before returns as its driver finds that name is this machine. Answers the runs it moved.
     pub(crate) fn machine_ended(&self, name: &str, reason: &str) -> Result<HashSet<RunId>, Error> {
         let events = self.store.machine_ended(name, reason, &|id| self.unkept(id))?;
-        self.requeued(name, events, &store::ended_why(name, reason))
+        self.requeued(name, events, &store::ended_why(name, reason), false)
     }
 
     /// A rental its Hub is placing on another host (th-405): what its last host held returns to Calcifer's queue as from a machine
     /// lost, saying `why`. The rental stays, booting.
-    pub(crate) fn machine_replaced(&self, name: &str, why: &str) -> Result<(), Error> {
-        let events = self.store.requeue_machine(name, why, &|id| self.unkept(id))?;
-        self.requeued(name, events, why)?;
+    /// `stays`: `RunJournal::requeue_from`.
+    pub(crate) fn machine_replaced(&self, name: &str, why: &str, stays: bool) -> Result<(), Error> {
+        let events = self.store.requeue_from(name, why, stays, &|id| self.unkept(id))?;
+        self.requeued(name, events, why, stays)?;
         Ok(())
     }
 
     /// `events` of the runs `name` held in Calcifer's own journal, and every project's the same (`why`): each is told and woken,
     /// and nothing dials the address it had. A project whose requeue errs is said and passed over: its runs' drivers, woken by the
     /// machine's change, settle them (`drive`'s ended machine).
-    fn requeued(&self, name: &str, mut events: Vec<(RunId, Event)>, why: &str) -> Result<HashSet<RunId>, Error> {
+    fn requeued(&self, name: &str, mut events: Vec<(RunId, Event)>, why: &str, stays: bool) -> Result<HashSet<RunId>, Error> {
         for owner in self.owners() {
             // Tried, as every project is: one under a lock keeps its runs as they were.
             if let Ok(store) = owner.try_store() {
-                match store.requeue_machine(name, why, &|id| self.unkept(id)) {
+                match store.requeue_from(name, why, stays, &|id| self.unkept(id)) {
                     Ok(left) => events.extend(left),
                     Err(e) => warn!(machine = name, "a project's runs on it, back to the queue: {e}"),
                 }
@@ -3759,10 +3760,23 @@ impl Calcifer {
             }
             // Broken (cl-977): an unsent run leaves it now, as from one ending. One it holds is followed on: it settles there (its
             // GPUs out of service fail it, to be placed again) or with the machine's end.
+            // Its rental came back as another machine: what this one held, or what is for it alone, waits till its person takes that one or
+            // ends it.
+            let said = self.broken(&name);
+            let another = said.as_ref().is_some_and(|broken| broken.code == machines::ANOTHER);
             if run.state == State::Queued
-                && let Some(broken) = self.broken(&name)
+                && let Some(broken) = &said
+                && !(another && (run.pinned || run.kind != ::api::calcifer::Kind::Call))
             {
-                self.left_unsent(&run, &format!("{name} isn't working ({})", broken.message), "machine_broken");
+                self.left_unsent(&run, &machines::not_working(&name, broken), "machine_broken");
+                continue;
+            }
+            if let Some(broken) = said.filter(|_| another) {
+                self.waiting(id, broken.message);
+                tokio::select! {
+                    _ = changed.changed() => {}
+                    _ = wake.notified() => {}
+                }
                 continue;
             }
             let Some(link) = link else {
@@ -4061,11 +4075,19 @@ impl Calcifer {
                     let scratch_secret = self
                         .machines()
                         .and_then(|m| crate::machine_client::load_scratch_secret(m.hubs.home()));
+                    let first = row.rental_id.clone().map(|id| {
+                        let machines = self.machines().map(|machines| Arc::downgrade(&machines));
+                        machine_client::First::new(move || {
+                            let machines = machines.as_ref().and_then(Weak::upgrade).ok_or("Cozy is starting or stopping")?;
+                            machines.store().sends_to(&id).map_err(|e| e.to_string())
+                        })
+                    });
                     let link = Link::new(
                         endpoint,
                         key,
                         row.kind == ::api::calcifer::MachineKind::Rental,
                         scratch_secret,
+                        first,
                     )
                     .map_err(|e| e.to_string())?;
                     entry.link = Some((endpoint.clone(), link.clone()));

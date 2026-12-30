@@ -20,7 +20,8 @@ import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction
 import type { MachinesAsk } from "./Machines"
 import { useRemovalsTold } from "./removals"
 import { Stop } from "./Stop"
-import { called, endsWords, gpusWords, isMachineBusy, slowWords, stableName, stateWords } from "./words"
+import { CameBack } from "./End"
+import { called, cameBackNew, endsWords, gpusWords, isMachineBusy, slowWords, stableName, stateWords } from "./words"
 import "./MachineTabs.css"
 
 type Mark = "broken" | "slow" | "up" | "download" | "upload" | "install" | "work" | "idle" | "preload"
@@ -29,6 +30,7 @@ type Mark = "broken" | "slow" | "up" | "download" | "upload" | "install" | "work
  *  blinking while it runs inference; steady grey with nothing to do (plus a muted download arrow while speculatively preloading). Steady red
  *  first while something makes its runs slow (cl-913). */
 function marksOf(machine: Machine, doing: Doing[], speculative: SpeculativePreload[]): Mark[] {
+  if (cameBackNew(machine)) return ["up"]
   if (machine.broken || machine.end_failed || machine.disk_full || machine.unreachable_since_ms || machine.rental?.unreachable_since_ms) return ["broken"]
   if (machine.state === "booting" || machine.state === "ending") return ["up"]
   if (machine.state !== "ready" && machine.state !== "stopped") return ["broken"]
@@ -361,6 +363,7 @@ function Activity({
         <Spec machine={machine} now={now} />
         {showIdleCountdown && <small className="activity-idle">{endsWords(machine, now)}</small>}
       </header>
+      <CameBack machine={machine} />
       {slowWords(machine).map((line) => (
         <p className="warn slow" key={line}>
           {line}

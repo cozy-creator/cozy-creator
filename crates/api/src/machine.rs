@@ -2314,7 +2314,8 @@ pub struct Operation {
 
 /// Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the engine
 /// before this one can't exit (it is in `stuck`) and a fresh process can't open its GPUs; Calcifer's own, for a rental that
-/// hasn't answered since an update restarted it, `silent_after_update`, or whose key is gone from this computer, `key_lost`.
+/// hasn't answered since an update restarted it, `silent_after_update`, whose key is gone from this computer, `key_lost`, or that came back
+/// with another certificate, `machine_changed`: nothing is sent to it before `POST /v1/machines/{name}/accept`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(default)]

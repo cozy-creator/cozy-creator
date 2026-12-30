@@ -9,7 +9,10 @@
 //! unanswered PING ends them, so its runs are attached again at the service after it.
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Mutex, OnceLock, RwLock},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -282,6 +285,33 @@ pub(crate) struct Machine {
     project_scope: Option<RemoteProjectScope>,
     /// Shared by every copy of this connection ([`Machine::cut`]).
     cut: CancellationToken,
+    /// Called before the first request that says anything (`says_nothing`): what it can't note isn't sent.
+    first: Option<Arc<First>>,
+}
+
+/// Notes that something is about to be sent to a machine, once.
+pub(crate) struct First {
+    noted: AtomicBool,
+    note: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+}
+
+impl First {
+    pub(crate) fn new(note: impl Fn() -> Result<(), String> + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { noted: AtomicBool::new(false), note: Box::new(note) })
+    }
+
+    fn note(&self) -> Result<(), Error> {
+        if !self.noted.load(Ordering::Acquire) {
+            (self.note)().map_err(|why| Error::Transport(format!("nothing was sent, as this computer couldn't note it: {why}")))?;
+            self.noted.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+/// Whether `request` only asks a machine how it is.
+fn says_nothing(request: &reqwest::Request) -> bool {
+    request.method() == Method::GET && request.body().is_none() && !request.headers().contains_key(PROJECT_SCOPE) && request.url().query().is_none() && [path::STATUS, path::HEALTH].contains(&request.url().path())
 }
 
 /// What a ranged `GET` of an output answered: the revision, the output's whole length, the
@@ -342,7 +372,12 @@ impl Machine {
             scratch_secret: None,
             project_scope: None,
             cut: CancellationToken::new(),
+            first: None,
         })
+    }
+
+    pub(crate) fn with_first(self, first: Option<Arc<First>>) -> Self {
+        Self { first, ..self }
     }
 
     /// Races pinned-TLS connects across all configured candidate endpoints (Happy Eyeballs) and
@@ -373,6 +408,12 @@ impl Machine {
 
     /// The answer to `request`, unless this connection is cut: broken, as the machine may have got the request.
     async fn answer(&self, request: RequestBuilder) -> Result<Response, Error> {
+        let (client, request) = request.build_split();
+        let request = request.map_err(transport)?;
+        if let Some(first) = self.first.as_ref().filter(|_| !says_nothing(&request)) {
+            first.note()?;
+        }
+        let request = RequestBuilder::from_parts(client, request);
         tokio::select! {
             biased;
             () = self.cut.cancelled() => Err(Error::Transport("this computer's sign-in changed".into())),

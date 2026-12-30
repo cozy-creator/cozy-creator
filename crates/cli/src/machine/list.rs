@@ -701,6 +701,7 @@ fn kind(m: &Machine) -> &'static str {
 
 pub(crate) fn state_cell(m: &Machine) -> String {
     let mut cell = match m.state {
+        MachineState::Ready | MachineState::Booting if m.broken.as_ref().is_some_and(|b| b.code == "machine_changed") => "came back as a new machine".into(),
         MachineState::Ready | MachineState::Booting if m.broken.is_some() => format!("broken: {}", m.broken.as_ref().map_or("", |b| b.code.as_str())),
         MachineState::Booting => match &m.boot {
             Some(boot) => format!("booting · {boot}"),
@@ -868,6 +869,7 @@ pub(crate) fn broken(m: &Machine) -> Option<String> {
     let broken = m.broken.as_ref().filter(|_| m.state != MachineState::Ended)?;
     let then = match m.kind {
         MachineKind::Rental if m.status.as_ref().is_some_and(|s| s.node.phase == api::calcifer::NodePhase::Releasing) => "it is releasing itself",
+        _ if broken.code == "machine_changed" => return Some(format!("{} Use it as a new machine: `cozy machine accept {name}`. Or end the rental: `cozy machine end {name}`.", broken.message, name = m.name)),
         MachineKind::Rental if broken.code == "key_lost" => "nothing can be sent to it any more, and it costs money until you end it",
         MachineKind::Rental if broken.code == "silent_after_update" => "it takes no new work; its Hub releases it if it stays silent",
         MachineKind::Rental => "it releases itself once nothing runs there",

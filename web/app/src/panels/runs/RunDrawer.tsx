@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import type { Run } from "../../api/calcifer"
 import { CopyError, runText } from "../../ui/CopyError"
 import { Link, Navigate, useParams } from "react-router-dom"
-import { applyRunsToLists, newerRun, runFullQuery, runQuery } from "../../api/queries"
+import { applyRunsToLists, machinesQuery, newerRun, runFullQuery, runQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useTo } from "../../app/Shell"
 import { useProjectHref, useProjectId } from "../../app/project"
@@ -13,6 +13,8 @@ import { masked, when } from "../format"
 import { Outputs } from "./Outputs"
 import { Report } from "./Report"
 import { RunLog } from "./RunLog"
+import { CameBack } from "../machines/End"
+import { waitsForNew } from "../machines/words"
 import { attemptWords, eta, progressWords, runName, runTime, settled, stalledWords, statusClass, statusWord, target, waitLine } from "./words"
 
 /** A run's name, `SE-5` (cl-987): a link from anywhere. */
@@ -52,6 +54,7 @@ function NumberedRun() {
   const live = Boolean(run && !settled(run))
   const now = useNow(live)
   const cancel = useAsk()
+  const { data: machines } = useQuery(machinesQuery(client))
 
   if (!run) {
     return (
@@ -63,7 +66,8 @@ function NumberedRun() {
 
   const asked = full?.request
   const canceling = Boolean(live && (run.cancel_requested || cancel.busy))
-  const wait = waitLine(run)
+  const waitsFor = waitsForNew(run, machines?.machines ?? [])
+  const wait = waitsFor ? "" : waitLine(run)
   return (
     <DrawerFrame
       title={`Run ${runName(run)}`}
@@ -122,6 +126,7 @@ function NumberedRun() {
           )}
         </div>
       )}
+      {waitsFor && <CameBack machine={waitsFor} />}
       {live && !canceling && <Bar fraction={run.progress?.done_fraction} />}
       {live && <p className="muted">{canceling ? "Canceling…" : progressWords(run, { includeEta: false })}</p>}
       <KV

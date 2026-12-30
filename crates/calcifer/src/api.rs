@@ -332,6 +332,7 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
             "/v1/machines/{name}",
             get(machines::show).delete(machines::end),
         )
+        .route("/v1/machines/{name}/accept", post(machines::accept))
         .route("/v1/machines/{name}/keepalive", post(machines::keepalive))
         .route("/v1/machines/{name}/evict", post(machines::evict))
         .route("/v1/machines/{name}/scheduler/replay", get(machines::scheduler_replay))

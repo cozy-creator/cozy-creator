@@ -2552,6 +2552,12 @@ button:disabled {
   gap: 8px;
   margin: 10px 0;
 }
+.runrow .came-back {
+  padding: 0 9px 4px;
+}
+.came-back p {
+  margin: 6px 0;
+}
 .machine-actions > p,
 .machine-actions > .failure {
   flex-basis: 100%;

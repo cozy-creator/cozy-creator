@@ -209,6 +209,7 @@ function faceNow(seen: Seen): Face {
   }
   const waiting = waitReason(run.waiting, seen.boxOf, run.name)
   if (!run.machine) {
+    if (waiting.includes(" came back as a new machine")) return face("queued", waitFor(run.waiting))
     const renting = waiting?.match(/^renting (.+)$/)
     return renting ? face("renting", "Placing the order", `Renting ${renting[1]}`) : run.queue_position != null ? face("queued", "Queued,", where, `${ordinal(run.queue_position)} in line`) : face("queued", "Queued")
   }

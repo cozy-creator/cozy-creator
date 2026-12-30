@@ -444,6 +444,7 @@ A machine is this computer's (`local`, started when used), a rental, or another 
   - An order its Hub has not answered stops at once (`ending`, no `rental_id`): it buys nothing more, and leaves
     the list once its Hub answers and anything it placed is ending. So does one whose run ended, or that its Hub
     has not answered for an hour.
+- `POST /v1/machines/{name}/accept`: `Machine`. A rental is known by its certificate. One that answers with another is `broken` with the code `machine_changed`, and nothing is sent to it (`409 machine_changed`) until this takes it as a new machine or it's ended. Work for it waits, then goes on. Nothing to take: `409 machine_unchanged`.
 - `POST /v1/machines/{name}/keepalive`: `Keepalive`. It restarts a rental's 15-minute idle clock once the
   machine acknowledges.
 - `POST /v1/machines/{name}/update` (`MachineUpdate`), with an `Idempotency-Key`: updates the machine's Engine (the unified `cozy` binary embedding `cozy-runtime` and TensorFS), Strassen kernel sidecars (`strassen`), or machine settings (`gpu_memory_limit`, `mode`) in one update, a job of the machine's (cl-1028), and one restart. Any other run for that machine waits here for its end, saying `getting <name> ready`, and goes to what it became. It goes on when its caller leaves. If a later one for the same machine is recorded first, it ends with `update_superseded`.
@@ -931,6 +932,7 @@ The CLI resolves the current directory to an existing project and sends its abso
 | `machine rent` | `GET /v1/rental-skus` |
 | `machine rent <sku>` | `POST /v1/rental-quotes`, `POST /v1/machines` (rent), then `GET /v1/events` until ready or ended |
 | `machine end <name> [--force]` | `DELETE /v1/machines/{name}`, then `GET /v1/events` until ended |
+| `machine accept <name>` | `POST /v1/machines/{name}/accept` |
 | `machine keepalive <name>` | `POST /v1/machines/{name}/keepalive` |
 | `machine update <name> [--engine V\|PATH] [--strassen PATH] [--source DIR]` | a file or source archive `HEAD`/`PUT /v1/files/sha256:<hex>`, `POST /v1/machines/{name}/update`, then its job's events |
 | `machine add <name> <address>` | `POST /v1/machines` (add) |

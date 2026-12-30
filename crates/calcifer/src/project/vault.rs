@@ -735,6 +735,8 @@ pub(crate) fn note_remote_scope_used(scope: &ProjectWorkerScope, pin: [u8; 32], 
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteScope {
     pub machine: String,
+    /// Its certificate's: another machine of that name never had the project.
+    pub pin: [u8; 32],
     pub scope: String,
     /// The runs there that its lock didn't wait for, by the names they were sent under.
     pub cancel: Vec<String>,
@@ -749,7 +751,7 @@ fn worker_scope_targets_for_session(machines: &crate::machines::Machines, sessio
         .into_iter()
         .filter_map(|(name, pin)| {
             let scope = session.unlocked_remote_scopes.get(&pin)?.clone();
-            Some(RemoteScope { cancel: session.let_go.get(&name).cloned().unwrap_or_default(), machine: name, scope })
+            Some(RemoteScope { cancel: session.let_go.get(&name).cloned().unwrap_or_default(), machine: name, pin, scope })
         })
         .collect()
 }

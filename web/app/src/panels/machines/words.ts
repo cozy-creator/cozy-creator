@@ -1,4 +1,4 @@
-import type { GpuHeat, Machine } from "../../api/calcifer"
+import type { GpuHeat, Machine, Run } from "../../api/calcifer"
 import { bytes, span, usd } from "../format"
 
 /** What `name` in a route means: a machine's name, former name or rental id. */
@@ -31,13 +31,25 @@ export const gpusWords = (machine: Machine) => {
   return `${many(rental.gpus)}${rental.accelerator}`
 }
 
+const CHANGED = "machine_changed"
+
+/** Whether `machine`, a rental, came back with another certificate: nothing is sent to it before its person uses it as a new one. */
+export const cameBackNew = (machine: Machine) => machine.broken?.code === CHANGED && machine.state !== "ended" && machine.state !== "ending"
+
+/** The machine a run waits for that came back as a new one: the one it's on, or the one Cozy's queue names for it. */
+export const waitsForNew = (run: Pick<Run, "machine" | "waiting" | "settled_at_ms">, machines: readonly Machine[]) =>
+  run.settled_at_ms == null
+    ? machines.find((machine) => cameBackNew(machine) && (run.machine ? run.machine === machine.name : Boolean(run.waiting?.includes(machine.broken?.message ?? ""))))
+    : undefined
+
 /** Whether `machine` downloads something to start with, whose row says how far that is. */
 export const fetchesToStart = (machine: Machine) => (machine.operations ?? []).some((operation) => operation.kind === "download")
 
 /** Its state in a word or two, with why where that's known: `Ready`, `Starting up (pulling the image)`, `Ending (vast stopped
  *  it)`. A rental is up, ending or ended, never offline in between (Paul 11-17). */
 export function stateWords(machine: Machine, now: number): string {
-  if (machine.broken && machine.state !== "ended") return `Not working (${machine.broken.message.replace(/\.$/, "")})`
+  if (cameBackNew(machine)) return "Came back as a new machine"
+  if (machine.broken && machine.broken.code !== CHANGED && machine.state !== "ended") return `Not working (${machine.broken.message.replace(/\.$/, "")})`
   const unverified = machine.unverified ? " (may be out of date)" : ""
   switch (machine.state) {
     case "booting":
@@ -70,7 +82,7 @@ export const endingWords = (machine: Machine) =>
 /** Why nothing runs on it, and what becomes of it (cl-977). */
 export function brokenWords(machine: Machine): string {
   const broken = machine.broken
-  if (!broken || machine.state === "ended") return ""
+  if (!broken || machine.state === "ended" || broken.code === CHANGED) return ""
   const then =
     machine.kind !== "rental"
       ? "Cozy won't send it work. It stops after 2 idle minutes, and checks itself again the next time it's needed."

@@ -6333,12 +6333,12 @@ impl Walk {
         let on = on.as_slice();
         let gone: Vec<String> = (on.iter())
             .filter_map(|on| match on {
-                On::Machine(name) => api.machines.gone(name),
+                On::Machine(name) => api.machines.given_up(name),
                 _ => None,
             })
             .collect();
         if gone.is_empty() || gone.len() < on.len() {
-            return Ok(on.iter().filter(|on| !matches!(on, On::Machine(name) if api.machines.gone(name).is_some())).cloned().collect());
+            return Ok(on.iter().filter(|on| !matches!(on, On::Machine(name) if api.machines.given_up(name).is_some())).cloned().collect());
         }
         // The set a render naming none takes, under this project's storage policy. `any` alone is a rental, which never comes uninvited.
         let automatic = crate::placement::candidates(

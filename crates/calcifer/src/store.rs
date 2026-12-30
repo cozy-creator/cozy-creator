@@ -155,6 +155,8 @@ const ENDED_KEPT_MS: i64 = 60_000;
 /// A run this much older than the measurements kept, still not settled, never will be: `drop_measurements` goes past it.
 const GIVEN_UP_MS: i64 = 30 * 24 * 3600 * 1000;
 /// The newest run number whose measurements `drop_measurements` has gone past.
+/// The rentals nothing has been sent to since they first had an address (`Store::sends_to`). One that isn't here may have been sent anything.
+const RENTALS_UNTOUCHED: &str = "CREATE TABLE IF NOT EXISTS rentals_untouched (rental_id TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;";
 const MEASUREMENTS_DROPPED: &str = "CREATE TABLE IF NOT EXISTS measurements_dropped (through INTEGER NOT NULL) STRICT;";
 /// Each name a rental had before its current one (cl-1125): a project's run keeps the name it was sent by, and an order replanned onto
 /// another host is named again.
@@ -1804,7 +1806,7 @@ pub(crate) trait RunJournal {
         self.journal_write(|tx| match run_in(tx, id)? {
             Some(row) if row.state != State::Settled && (!unsent || row.state == State::Queued) => {
                 let served = match (row.pinned, row.machine.as_deref()) { (true, Some(name)) => self.journal_served(tx, name)?, _ => false };
-                requeue_in(tx, &row, why, served, said)
+                requeue_in(tx, &row, why, served, false, said)
             }
             _ => Ok(vec![]),
         })
@@ -1898,6 +1900,12 @@ pub(crate) trait RunJournal {
     /// Returns every unsettled run on `machine` to Calcifer's queue, saying `why` (`requeue_in`, cl-1132): it ended, or is no machine
     /// here. `said`: what each one's journal hasn't of its words. Answers the events, by run.
     fn requeue_machine(&self, machine: &str, why: &str, said: Said<'_>) -> Result<Vec<(RunId, Event)>> {
+        self.requeue_from(machine, why, false, said)
+    }
+
+    /// As `requeue_machine`; `stays`: another machine goes on under this one's name, so what was asked on it (`--on`) or is its own job
+    /// goes there: what this one never took as it is, a call it took as its next attempt.
+    fn requeue_from(&self, machine: &str, why: &str, stays: bool, said: Said<'_>) -> Result<Vec<(RunId, Event)>> {
         self.journal_write(|tx| {
             let mut statement = tx.prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM runs WHERE machine = ?1 AND state <> 'settled' AND (?2 IS NULL OR owner=?2) ORDER BY number"
@@ -1906,8 +1914,11 @@ pub(crate) trait RunJournal {
             let mut events = vec![];
             for row in rows {
                 let row = row?;
-                let served = match (row.pinned, row.machine.as_deref()) { (true, Some(name)) => self.journal_served(tx, name)?, _ => false };
-                events.extend(requeue_in(tx, &row, why, served, said)?.into_iter().map(|event| (row.id.clone(), event)));
+                if stays && row.state == State::Queued && (row.pinned || row.kind != Kind::Call) && !row.cancel_requested {
+                    continue;
+                }
+                let served = match (row.pinned && !stays, row.machine.as_deref()) { (true, Some(name)) => self.journal_served(tx, name)?, _ => false };
+                events.extend(requeue_in(tx, &row, why, served, stays, said)?.into_iter().map(|event| (row.id.clone(), event)));
             }
             Ok(events)
         })
@@ -2333,6 +2344,7 @@ impl Store {
     pub(crate) fn machine_ended(&self, machine: &str, reason: &str, said: Said<'_>) -> Result<Vec<(RunId, Event)>> {
         self.machine(machine)?.ok_or_else(|| StoreError::UnknownMachine(machine.into()))?;
         self.write(|tx| {
+            tx.execute("DELETE FROM rentals_untouched WHERE rental_id = (SELECT rental_id FROM machines WHERE name = ?1)", [machine])?;
             tx.execute("UPDATE machines SET state = 'ended', reason = ?2, ended_at = coalesce(ended_at, ?3) WHERE name = ?1", params![machine, reason, now_ms()])?;
             // Its warm set goes; the jobs it ran stay with it, what it did, until it goes (cl-1028).
             tx.execute("DELETE FROM machine_warm WHERE machine = ?1", [machine])?;
@@ -2423,6 +2435,7 @@ impl Store {
         writer.execute_batch(ANSWERS)?;
         writer.execute_batch(MEASUREMENTS_DROPPED)?;
         writer.execute_batch(MACHINE_NAMES)?;
+        writer.execute_batch(RENTALS_UNTOUCHED)?;
         writer.execute_batch(crate::project::journal::PLACEMENTS)?;
         writer.execute_batch(crate::project::journal::WORDS)?;
         writer.execute_batch(crate::project::journal::RETRIES)?;
@@ -2728,6 +2741,19 @@ impl Store {
 
     pub(crate) fn put_machine(&self, machine: &MachineRow) -> Result<()> {
         self.write(|tx| put_machine_in(tx, machine))
+    }
+
+    /// Notes, on the disk before it returns, that something is about to be sent to rental `id`.
+    pub(crate) fn sends_to(&self, id: &str) -> Result<()> {
+        if !self.untouched(id)? {
+            return Ok(());
+        }
+        self.write(|tx| Ok(tx.execute("DELETE FROM rentals_untouched WHERE rental_id = ?1", [id]).map(drop)?))
+    }
+
+    /// Whether nothing was ever sent to rental `id`, as far as this computer is sure of it.
+    pub(crate) fn untouched(&self, id: &str) -> Result<bool> {
+        self.read(|conn| Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM rentals_untouched WHERE rental_id = ?1)", [id], |r| r.get(0))?))
     }
 
     /// Persists updated candidate `addresses` (JSON array) for a machine without touching its other fields.
@@ -3209,6 +3235,15 @@ fn put_machine_in(tx: &Transaction, machine: &MachineRow) -> Result<()> {
         None => (None, None, None, "[]".to_owned()),
     };
     let tier = machine.tier.map(PeerTier::as_str);
+    // Its first address: nothing was sent there before it's recorded.
+    if let (Some(id), MachineKind::Rental) = (&machine.rental_id, machine.kind) {
+        let had: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM machines WHERE rental_id = ?1 AND address IS NOT NULL)", [id], |r| r.get(0))?;
+        match machine.state == MachineState::Ended || machine.endpoint.is_none() {
+            true => tx.execute("DELETE FROM rentals_untouched WHERE rental_id = ?1", [id])?,
+            false if !had => tx.execute("INSERT OR IGNORE INTO rentals_untouched (rental_id) VALUES (?1)", [id])?,
+            false => 0,
+        };
+    }
     // A new machine under an ended one's name keeps none of its lines.
     if machine.state != MachineState::Ended {
         tx.execute(
@@ -3748,7 +3783,7 @@ fn retried(tx: &Transaction, id: &str, why: &str) -> Result<()> {
 /// it fails in one line. A pin is to a machine: a rental whose order never filled (it never served) was none yet, so a call asked of
 /// it is placed again, as `--on new:<sku>`'s is (Paul 11-19). One its asker canceled ends canceled. What it `said` goes into its journal first,
 /// for whichever end it comes to, now or from the queue.
-fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: Said<'_>) -> Result<Vec<Event>> {
+fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, stays: bool, said: Said<'_>) -> Result<Vec<Event>> {
     let id = row.id.as_str();
     keep_said(tx, &row.id, said)?;
     if row.cancel_requested {
@@ -3785,11 +3820,12 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: Sai
     tx.execute("INSERT OR REPLACE INTO run_came_from (run, machine) SELECT id, machine FROM runs WHERE id = ?1 AND machine IS NOT NULL", [id])?;
     tx.execute(
         "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_number = NULL, machine_state = NULL, accepted_at = NULL, started_at = NULL,
-            machine = NULL, wants = 'any', pinned = 0
+            machine = CASE WHEN ?3 THEN machine END, wants = CASE WHEN ?3 THEN wants ELSE 'any' END, pinned = ?3
          WHERE id = ?1",
-        params![id, attempt],
+        params![id, attempt, row.pinned && stays],
     )?;
     let text = match taken {
+        true if row.pinned && stays => format!("attempt {tried} stopped: {why}; attempt {} of {ATTEMPTS} goes there", tried + 1),
         true => format!("attempt {tried} stopped: {why}; attempt {} of {ATTEMPTS} goes wherever it finishes soonest", tried + 1),
         false => format!("{why} before it took {run}; Cozy places it again, wherever it finishes soonest"),
     };

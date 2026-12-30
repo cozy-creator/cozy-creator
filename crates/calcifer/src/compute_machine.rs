@@ -224,6 +224,7 @@ impl RemoteMachine {
         key: MlDsa65Keypair,
         is_rental: bool,
         scratch_secret: Option<Arc<project_vault::wrap::ScratchVaultSecret>>,
+        first: Option<Arc<crate::machine_client::First>>,
     ) -> Result<Self, LinkError> {
         let auth = Auth::Key {
             key: Arc::new(key),
@@ -231,7 +232,7 @@ impl RemoteMachine {
             legacy_rental_worker: is_rental.then(|| endpoint.worker_id.clone()),
         };
         let mut machine =
-            Machine::with_addresses(&endpoint.address, &endpoint.addresses, endpoint.pin, auth)?;
+            Machine::with_addresses(&endpoint.address, &endpoint.addresses, endpoint.pin, auth)?.with_first(first);
         if let Some(secret) = scratch_secret {
             machine = machine.with_scratch_secret(secret);
         }

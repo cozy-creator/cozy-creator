@@ -4,10 +4,12 @@ import { Link, useSearchParams } from "react-router-dom"
 import { machinesQuery, projectQuery, runsInfiniteQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useTo } from "../../app/Shell"
-import type { Run } from "../../api/calcifer"
+import type { Machine, Run } from "../../api/calcifer"
 import type { Project } from "../../types"
 import { Bar, Failure, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
+import { CameBack } from "../machines/End"
+import { waitsForNew } from "../machines/words"
 import { progressWords, runName, runTime, settled, stalledWords, statusClass, statusWord, target } from "./words"
 
 const STATUSES = ["queued", "in_progress", "completed", "failed", "canceled"]
@@ -24,7 +26,7 @@ function boxesOf(project: Project | undefined): Map<number, string> {
   return boxes
 }
 
-function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
+function RunRow({ run, now, box, waitsFor }: { run: Run; now: number; box?: string; waitsFor?: Machine }) {
   const to = useTo()
   const live = !settled(run)
   const line = run.status === "failed"
@@ -53,10 +55,11 @@ function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
           <small>{runTime(run, now)}</small>
         </span>
         {box && <small className="under fn">{target(run)}</small>}
-        {line && <small className="under">{line}</small>}
+        {line && !waitsFor && <small className="under">{line}</small>}
         {run.stalled && <small className="under warn">{stalledWords(run.stalled, now)}</small>}
         {live && !run.cancel_requested && <Bar fraction={run.progress?.done_fraction} />}
       </Link>
+      {waitsFor && <CameBack machine={waitsFor} />}
     </li>
   )
 }
@@ -143,7 +146,7 @@ export function Runs() {
       <Failure error={error} lead="Couldn't load runs" />
       <ul className={isPlaceholderData ? "rows is-updating" : "rows"}>
         {runs.map((run) => (
-          <RunRow key={run.id} run={run} now={now} box={run.project_id === id ? boxes.get(run.number) : undefined} />
+          <RunRow key={run.id} run={run} now={now} box={run.project_id === id ? boxes.get(run.number) : undefined} waitsFor={waitsForNew(run, machines?.machines ?? [])} />
         ))}
       </ul>
       {data && !isPlaceholderData && !runs.length && (

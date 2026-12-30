@@ -26,12 +26,12 @@ use sha2::{Digest, Sha256};
 use super::j1_vault::{as_a_page, calcifer};
 use crate::harness::{CozyRunner, HarnessConfig, IsolatedHome, JourneyError, ScratchProject, free_loopback_port, http_client, random_hex, scan_dir_for_plaintext};
 
-const RENTAL: &str = "rental";
+pub(super) const RENTAL: &str = "rental";
 /// No Hub answers here, so a model's run waits.
 const NO_HUB: &str = "hub_url = \"https://hub.invalid\"\n";
 const PICTURE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4kWIEAANWAV/oF4RSAAAAAElFTkSuQmCC";
 
-fn failed(why: impl Into<String>) -> JourneyError {
+pub(super) fn failed(why: impl Into<String>) -> JourneyError {
     JourneyError::Assertion(why.into())
 }
 
@@ -155,16 +155,34 @@ fn looked(forms: &[(&'static str, Vec<u8>)], raw: &[u8]) -> Vec<(&'static str, S
 }
 
 /// A rental's engine as its first process starts it, with its home and temporary files on `at`, and its card's driver in `driver`.
-struct Rental<'a> {
-    cozy: &'a Path,
-    at: &'a Path,
-    driver: PathBuf,
-    port: String,
-    engine: Option<Child>,
+pub(super) struct Rental<'a> {
+    pub cozy: &'a Path,
+    pub at: &'a Path,
+    pub driver: PathBuf,
+    pub port: String,
+    pub engine: Option<Child>,
 }
 
 impl Rental<'_> {
-    fn start(&mut self) -> Result<(), JourneyError> {
+    /// Its folder, for a first start: it knows a computer by the key its Hub's last lease named.
+    pub(super) fn prepare(at: &Path, key: &api::machine::capability::MlDsa65Keypair) -> Result<(), JourneyError> {
+        let state = at.join("root/var/lib/cozy/machine");
+        std::fs::create_dir_all(&state)?;
+        std::fs::create_dir_all(at.join("tmp"))?;
+        std::fs::create_dir_all(at.join(".cozy"))?;
+        std::fs::write(at.join(".cozy/config.toml"), format!("[machine]\nroot = \"{}\"\n", at.join("root").display()))?;
+        std::fs::write(state.join("lease.json"), json!({"keys": [URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes())]}).to_string())?;
+        // Else a rental with a network puts the RC's newest program where the tested one lies.
+        let update = at.join("root/var/lib/cozy/engine/update");
+        std::fs::create_dir_all(&update)?;
+        Ok(std::fs::write(update.join("manual-engine-override"), "")?)
+    }
+
+    pub(super) fn certificate(&self) -> Result<String, JourneyError> {
+        Ok(std::fs::read_to_string(self.at.join("root/run/cozy/bootstrap/tls.crt"))?)
+    }
+
+    pub(super) fn start(&mut self) -> Result<(), JourneyError> {
         let log = std::fs::File::options().create(true).append(true).open(self.at.join("serve.log"))?;
         let mut serve = Command::new(self.cozy);
         serve.args(["machine", "serve", "--rental"]).current_dir(self.at).env_clear();
@@ -179,7 +197,7 @@ impl Rental<'_> {
     }
 
     /// Ends all of it at once, as a crash or a power loss does.
-    fn kill(&mut self) {
+    pub(super) fn kill(&mut self) {
         if let Some(mut engine) = self.engine.take() {
             let _ = Command::new("kill").args(["-9", "--", &format!("-{}", engine.id())]).output();
             let _ = engine.wait();
@@ -193,7 +211,7 @@ impl Drop for Rental<'_> {
     }
 }
 
-fn until(what: &str, mut holds: impl FnMut() -> Result<bool, JourneyError>) -> Result<(), JourneyError> {
+pub(super) fn until(what: &str, mut holds: impl FnMut() -> Result<bool, JourneyError>) -> Result<(), JourneyError> {
     let end = Instant::now() + Duration::from_secs(90);
     while !holds()? {
         if Instant::now() > end {
@@ -205,29 +223,29 @@ fn until(what: &str, mut holds: impl FnMut() -> Result<bool, JourneyError>) -> R
 }
 
 /// A project that uses the rental, and what it has in all it sends there.
-struct User<'a> {
-    runner: &'a CozyRunner,
-    id: String,
-    folder: PathBuf,
-    marker: String,
+pub(super) struct User<'a> {
+    pub runner: &'a CozyRunner,
+    pub id: String,
+    pub folder: PathBuf,
+    pub marker: String,
     /// What its files in and out have instead, and what its own packages have.
-    files: String,
-    package: String,
+    pub files: String,
+    pub package: String,
 }
 
 impl User<'_> {
-    fn cozy(&self, args: &[&str]) -> Result<Value, JourneyError> {
+    pub(super) fn cozy(&self, args: &[&str]) -> Result<Value, JourneyError> {
         self.runner.run_json(&args[..args.len().min(2)].join(" "), &[args, &["--json"]].concat(), &self.folder)
     }
 
     /// Whether the run of `target`, `given` this, was taken, and ended well if this waits for its end.
-    fn run(&self, target: &str, given: &str, more: &[&str]) -> Result<bool, JourneyError> {
+    pub(super) fn run(&self, target: &str, given: &str, more: &[&str]) -> Result<bool, JourneyError> {
         let args = [&["run", target, given, "--on", RENTAL], more, &["--json"]].concat();
         self.runner.run_raw(target, &args, &self.folder).map(|ran| ran.exit_code == 0)
     }
 
     /// [`Self::run`], left to go on: the run's name.
-    fn send(&self, target: &str, given: &str, more: &[&str]) -> Result<String, JourneyError> {
+    pub(super) fn send(&self, target: &str, given: &str, more: &[&str]) -> Result<String, JourneyError> {
         match self.run(target, given, &[more, &["--detach"]].concat())? {
             true => Ok(self.states()?[0].0.clone()),
             false => Err(failed(format!("{target} wasn't taken"))),
@@ -235,7 +253,7 @@ impl User<'_> {
     }
 
     /// The states of its runs, newest first: `sent` before the rental has one, `waits` for one behind another there.
-    fn states(&self) -> Result<Vec<(String, String)>, JourneyError> {
+    pub(super) fn states(&self) -> Result<Vec<(String, String)>, JourneyError> {
         let listed = self.cozy(&["run", "ls"])?;
         let text = |run: &Value, key: &str| run[key].as_str().unwrap_or_default().to_owned();
         let state = |run: &Value| match text(run, "waiting") {
@@ -246,9 +264,9 @@ impl User<'_> {
         Ok(listed["runs"].as_array().into_iter().flatten().map(|run| (text(run, "name"), state(run))).collect())
     }
 
-    /// Its own packages, and runs that end, with files in and out.
-    fn begin(&self) -> Result<Vec<Vec<u8>>, JourneyError> {
-        let (marker, files, package) = (&self.marker, &self.files, &self.package);
+    /// Its own packages: `echo`, `spin` and `wrong`, and `paint`.
+    pub(super) fn packages(&self) -> Result<(), JourneyError> {
+        let package = &self.package;
         for (module, functions) in [
             (include_str!("echo.wat"), [("echo", "input", "str"), ("spin", "input", "str"), ("wrong", "input", "{ asset = \"image\" }")].as_slice()),
             (include_str!("paint.wat"), &[("paint", "image", "{ asset = \"image\" }")]),
@@ -265,6 +283,13 @@ impl User<'_> {
             std::fs::write(folder.join("cozy.toml"), about)?;
             self.cozy(&["package", "build", &folder.to_string_lossy()])?;
         }
+        Ok(())
+    }
+
+    /// Its packages, and runs that end, with files in and out.
+    fn begin(&self) -> Result<Vec<Vec<u8>>, JourneyError> {
+        let (marker, files, package) = (&self.marker, &self.files, &self.package);
+        self.packages()?;
         let picture = self.folder.join(format!("{marker}.png"));
         std::fs::write(&picture, [STANDARD.decode(PICTURE).expect("a picture"), format!("{files} picture").into_bytes()].concat())?;
         let given = format!("input={marker} input");
@@ -344,7 +369,7 @@ impl User<'_> {
 }
 
 /// The stand-in for a card's driver, in `driver`.
-fn card(driver: &Path) -> Result<(), JourneyError> {
+pub(super) fn card(driver: &Path) -> Result<(), JourneyError> {
     std::fs::create_dir(driver)?;
     let [source, nvml, cuda] = ["card.c", "libnvidia-ml.so.1", "libcuda.so.1"].map(|name| driver.join(name));
     std::fs::write(&source, include_str!("card.c"))?;
@@ -414,24 +439,14 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
 
     let bare = runner.run_json("new, plain", &["new", &plain.path.to_string_lossy(), "--unencrypted", "--no-open", "--json"], home.path())?;
 
-    // The rental knows this computer by the key its Hub's last lease named.
-    let state = disk.at.join("root/var/lib/cozy/machine");
-    std::fs::create_dir_all(&state)?;
-    std::fs::create_dir_all(disk.at.join("tmp"))?;
-    std::fs::create_dir_all(disk.at.join(".cozy"))?;
-    std::fs::write(disk.at.join(".cozy/config.toml"), format!("[machine]\nroot = \"{}\"\n", disk.at.join("root").display()))?;
     let owner = home.path().join(".cozy/keys/owner.pem");
     let key = api::machine::capability::MlDsa65Keypair::from_pkcs8_pem(&std::fs::read_to_string(&owner)?).map_err(|e| failed(e.to_string()))?;
-    std::fs::write(state.join("lease.json"), json!({"keys": [URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes())]}).to_string())?;
-    // Else a rental with a network puts the RC's newest program where the tested one lies.
-    let update = disk.at.join("root/var/lib/cozy/engine/update");
-    std::fs::create_dir_all(&update)?;
-    std::fs::write(update.join("manual-engine-override"), "")?;
+    Rental::prepare(&disk.at, &key)?;
     let driver = home.path().join("driver");
     card(&driver)?;
     let mut rental = Rental { cozy: &config.cozy_bin, at: &disk.at, driver, port: free_loopback_port()?.to_string(), engine: None };
     rental.start()?;
-    let cert = std::fs::read_to_string(disk.at.join("root/run/cozy/bootstrap/tls.crt"))?;
+    let cert = rental.certificate()?;
     let cert: String = cert.lines().skip(1).take_while(|line| !line.starts_with("---")).collect();
     let (pin, address) = (Sha256::digest(STANDARD.decode(cert).map_err(|e| failed(e.to_string()))?), format!("127.0.0.1:{}", rental.port));
     rusqlite::Connection::open(home.path().join(".cozy/calcifer/state.db")).and_then(|calcifer| calcifer.execute(

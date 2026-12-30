@@ -106,18 +106,20 @@ pub(crate) struct Link {
 impl Link {
     /// The remote machine at `endpoint`, connected on first use and again whenever it breaks.
     /// `is_rental` is true ONLY for Hub rentals (allowing legacy `worker_id` caps when a v0.29.0
-    /// rental lacks `FINGERPRINT_AUTH_V1`); peers and home machines always use `sha256:<pin>`.
+    /// rental lacks `FINGERPRINT_AUTH_V1`); peers and home machines always use `sha256:<pin>`. `first`: `machine_client::First`.
     pub(crate) fn new(
         endpoint: &store::Endpoint,
         key: MlDsa65Keypair,
         is_rental: bool,
         scratch_secret: Option<Arc<project_vault::wrap::ScratchVaultSecret>>,
+        first: Option<Arc<crate::machine_client::First>>,
     ) -> Result<Self, LinkError> {
         Ok(Self::from_machine(Arc::new(RemoteMachine::new(
             endpoint,
             key,
             is_rental,
             scratch_secret,
+            first,
         )?)))
     }
 

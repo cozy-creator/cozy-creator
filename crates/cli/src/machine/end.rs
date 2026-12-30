@@ -210,6 +210,17 @@ async fn ended(
     Ok(machine)
 }
 
+/// Takes the machine a rental came back as (`POST /v1/machines/{name}/accept`).
+pub(crate) async fn accept(ctx: &Context, name: &str) -> Result<ExitCode, Error> {
+    let machine: Machine = ctx.calcifer().await?.post(&format!("{}/accept", route(name)?), &serde_json::json!({}), None).await?;
+    if ctx.json {
+        output::json(&machine);
+        return Ok(ExitCode::SUCCESS);
+    }
+    output::Record::new().field("machine", &machine.name).field("state", super::list::state_cell(&machine)).print(ctx);
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Resets a rental's idle clock once; it answers only after the machine acknowledged.
 pub(crate) async fn keepalive(ctx: &Context, name: &str) -> Result<ExitCode, Error> {
     let path = format!("{}/keepalive", route(name)?);

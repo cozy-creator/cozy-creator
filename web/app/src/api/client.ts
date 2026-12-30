@@ -1174,6 +1174,10 @@ export class Client {
     return this.json(`${machine(name)}${force ? "?force=true" : ""}`, { method: "DELETE" })
   }
 
+  acceptMachine(name: string): Promise<Machine> {
+    return this.write("POST", `${machine(name)}/accept`, {})
+  }
+
   keepAlive(name: string): Promise<Keepalive> {
     return this.write("POST", `${machine(name)}/keepalive`, {})
   }
