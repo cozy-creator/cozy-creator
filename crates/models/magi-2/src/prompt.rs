@@ -126,6 +126,9 @@ pub struct PromptEncodeOptions<'a> {
     pub tokenizer: Option<&'a dyn SplitBpeTokenizer>,
     /// Whether an unconditional / negative prompt embedding is also required (CFG variants).
     pub include_uncond: bool,
+    /// When `true` (`MAGI-2-preview` / `Refiner 7B`, verbatim `qwen35.py::Qwen35TextEncoder.encode`),
+    /// encode the raw prompt text directly at layer 61 without Flagship's Chinese ChatML header.
+    pub raw_prompt: bool,
 }
 
 /// Load deterministic MAGI-2 prompt embeddings (`[seq_len, 5120]` or `[1, seq_len, 5120]`) from a
@@ -279,11 +282,17 @@ pub fn encode_prompt_or_load_file(
                     .into(),
             )
         })?;
-        let (pos_embeds, pos_seq) =
-            encode_single_magi2_prompt(prompt, references, te, opts.tokenizer)?;
+        let (pos_embeds, pos_seq) = encode_single_magi2_prompt(
+            prompt,
+            references,
+            te,
+            opts.tokenizer,
+            opts.raw_prompt,
+        )?;
         let (null_prompt_embeds, null_seq_len) = if opts.include_uncond {
             let neg = negative_prompt.unwrap_or(DEFAULT_PREVIEW_NEGATIVE_PROMPT);
-            let (neg_emb, neg_seq) = encode_single_magi2_prompt(neg, &[], te, opts.tokenizer)?;
+            let (neg_emb, neg_seq) =
+                encode_single_magi2_prompt(neg, &[], te, opts.tokenizer, opts.raw_prompt)?;
             (Some(neg_emb), neg_seq)
         } else {
             (None, 0)
@@ -317,17 +326,31 @@ fn encode_single_magi2_prompt(
     references: &[ReferenceSlotKind],
     te: &dyn TextEncoderService,
     tokenizer: Option<&dyn SplitBpeTokenizer>,
+    raw_prompt: bool,
 ) -> Result<(Vec<f32>, usize)> {
-    let msg = format_magi2_chat_message(prompt, references);
-    let mut req = if let Some(tok) = tokenizer {
-        let split = build_split_bpe_token_ids(prompt, references, tok)?;
-        qwen35_text_encode_request(&msg.full_chat_text, split.prompt_start)
+    let mut req = if raw_prompt {
+        // Verbatim `SandAI-org/MAGI-2-preview/inference/model/qwen35.py`: encode raw prompt text
+        // directly at `FEATURE_LAYER = 61` (`skip_layer = 2`), no ChatML wrapper or drop prefix.
+        TextEncodeRequest::new(prompt, MAX_PROMPT_TOKENS + 32)
+            .with_layer_indices(vec![FEATURE_LAYER as i32])
+            .with_max_layer(FEATURE_LAYER + 1)
+            .with_hf_hidden_state_index(false)
+            .with_include_final_norm(false)
+            .with_chat_template_tokens(false, false)
+            .with_expected_hidden_dim(FEATURE_DIM)
+            .with_fail_on_overflow(true)
     } else {
-        let prefix_with_delim = format!(
-            "{QWEN_IM_START}user\n{}{USER_PROMPT_DELIMITER}",
-            msg.user_prefix_until_label
-        );
-        qwen35_text_encode_request(&msg.full_chat_text, 0).with_drop_prefix(prefix_with_delim)
+        let msg = format_magi2_chat_message(prompt, references);
+        if let Some(tok) = tokenizer {
+            let split = build_split_bpe_token_ids(prompt, references, tok)?;
+            qwen35_text_encode_request(&msg.full_chat_text, split.prompt_start)
+        } else {
+            let prefix_with_delim = format!(
+                "{QWEN_IM_START}user\n{}{USER_PROMPT_DELIMITER}",
+                msg.user_prefix_until_label
+            );
+            qwen35_text_encode_request(&msg.full_chat_text, 0).with_drop_prefix(prefix_with_delim)
+        }
     };
     req.expected_hidden_dim = Some(FEATURE_DIM);
 
@@ -824,6 +847,7 @@ mod tests {
                 text_encoder: Some(&svc),
                 tokenizer: Some(&tok),
                 include_uncond: true,
+                raw_prompt: false,
             },
         )
         .unwrap();
@@ -842,6 +866,7 @@ mod tests {
                 text_encoder: None,
                 tokenizer: None,
                 include_uncond: true,
+                raw_prompt: false,
             },
         )
         .unwrap();

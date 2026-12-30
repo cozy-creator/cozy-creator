@@ -79,7 +79,8 @@ pub use dit_moe_kernels::{
     attention_apply_sinks_gate_f32, bf16_to_f32, exact_sigmoid_f32, f32_to_bf16_rn,
     flash_attention_bf16_lse_ref, int4_convrot_unpack_to_int8_ref, kron_regular_h4_256_f32,
     mhc_post_update4_bf16, mhc_post_update4_f32, mhc_pre_mix4_bf16, mhc_pre_mix4_f32,
-    mhc_sinkhorn20_4x4_f32, moe_gather_bf16_ref, moe_topk_sigmoid_biased_f32, swiglu7_bf16,
+    mhc_sinkhorn20_4x4_f32, mhc_sinkhorn20_4x4_with_mode_f32, moe_gather_bf16_ref,
+    moe_topk_sigmoid_biased_f32, swiglu7_bf16,
     swiglu7_convrot256_quantize_int8_bf16, swiglu7_convrot256_quantize_int8_f32, swiglu7_f32,
     swiglu7_scalar_f32,
 };

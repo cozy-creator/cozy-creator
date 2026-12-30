@@ -290,15 +290,23 @@ fn linear_bias_f32(
     out
 }
 
-/// Sinkhorn-Knopp doubly-stochastic projection of `[T, n, n]` logits verbatim from
-/// `magi2.py::HyperConnection`:
-/// ```text
-/// m = softmax(logits, dim=-1) + eps
-/// for _ in 0..iters:
-///     m /= m.sum(dim=-2, keepdim=True) + eps   // column normalization
-///     m /= m.sum(dim=-1, keepdim=True) + eps   // row normalization
-/// ```
+/// Sinkhorn-Knopp doubly-stochastic projection of `[T, n, n]` logits (Flagship row-softmax init).
 pub fn sinkhorn_knopp_f32(logits: &[f32], rows: usize, n: usize, iters: usize, eps: f32) -> Result<Vec<f32>> {
+    sinkhorn_knopp_with_mode_f32(logits, rows, n, iters, eps, true)
+}
+
+/// Sinkhorn-Knopp doubly-stochastic projection of `[T, n, n]` logits verbatim from:
+/// - `row_softmax_init = true` (`magi2.py::HyperConnection`): `softmax(logits, dim=-1) + eps`
+/// - `row_softmax_init = false` (`magi2_preview.py:1681`): `exp(logits - amax(dim=(-2, -1)))`
+/// followed by `iters` iterations of column normalization (`dim=-2`) then row normalization (`dim=-1`).
+pub fn sinkhorn_knopp_with_mode_f32(
+    logits: &[f32],
+    rows: usize,
+    n: usize,
+    iters: usize,
+    eps: f32,
+    row_softmax_init: bool,
+) -> Result<Vec<f32>> {
     if logits.len() != rows * n * n {
         return Err(Magi2Error::Shape(format!(
             "sinkhorn_knopp_f32 len {} != {rows}*{n}*{n}",
@@ -310,19 +318,27 @@ pub fn sinkhorn_knopp_f32(logits: &[f32], rows: usize, n: usize, iters: usize, e
     let mut col_sums = vec![0.0_f32; n];
     for t in 0..rows {
         let src = &logits[t * n * n..(t + 1) * n * n];
-        // Initial row-wise softmax + eps
-        for i in 0..n {
-            let row = &src[i * n..(i + 1) * n];
-            let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0_f32;
-            for j in 0..n {
-                let e = (row[j] - max_v).exp();
-                mat[i * n + j] = e;
-                sum += e;
+        if row_softmax_init {
+            // Flagship: initial row-wise softmax + eps
+            for i in 0..n {
+                let row = &src[i * n..(i + 1) * n];
+                let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0_f32;
+                for j in 0..n {
+                    let e = (row[j] - max_v).exp();
+                    mat[i * n + j] = e;
+                    sum += e;
+                }
+                let inv = 1.0_f32 / sum;
+                for j in 0..n {
+                    mat[i * n + j] = mat[i * n + j] * inv + eps;
+                }
             }
-            let inv = 1.0_f32 / sum;
-            for j in 0..n {
-                mat[i * n + j] = mat[i * n + j] * inv + eps;
+        } else {
+            // Preview: global max across all n*n entries
+            let gmax = src.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            for k in 0..(n * n) {
+                mat[k] = (src[k] - gmax).exp();
             }
         }
         for _ in 0..iters {
@@ -563,12 +579,13 @@ impl HyperConnectionWeights {
             }
         }
 
-        let h_res = sinkhorn_knopp_f32(
+        let h_res = sinkhorn_knopp_with_mode_f32(
             &res_logits,
             rows,
             n,
             self.sinkhorn_iters,
             self.sinkhorn_eps,
+            self.style == MhcStyle::Flagship,
         )?;
         Ok((h_post, h_res, mixed))
     }
@@ -1436,7 +1453,7 @@ impl Magi2Refiner {
         video_grid_coords: &[[usize; 3]],
         valid: usize,
     ) -> Result<Vec<f32>> {
-        let rows = modality.len();
+        let _rows = modality.len();
         let width = self.inner.config.residual_width();
         let rope_feats = self.inner.rope.forward(coords)?;
         let mut hidden = self.inner.pre_adapter.forward(x, text, modality)?;

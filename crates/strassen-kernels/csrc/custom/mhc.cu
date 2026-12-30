@@ -23,7 +23,16 @@ __device__ __forceinline__ float finite_or_zero(float v) {
     return isfinite(v) ? v : 0.0f;
 }
 
-__device__ __forceinline__ void row_stabilized_exp4(
+__device__ __forceinline__ void normalize4(float& a, float& b, float& c, float& d) {
+    const float sum = (a + b) + (c + d);
+    const float inv = __fdiv_rn(1.0f, sum + kSinkhornEps);
+    a *= inv;
+    b *= inv;
+    c *= inv;
+    d *= inv;
+}
+
+__device__ __forceinline__ void row_softmax_eps4(
     float l0,
     float l1,
     float l2,
@@ -38,28 +47,27 @@ __device__ __forceinline__ void row_stabilized_exp4(
     if (isfinite(l2)) rmax = fmaxf(rmax, l2);
     if (isfinite(l3)) rmax = fmaxf(rmax, l3);
     if (!isfinite(rmax)) {
-        o0 = 0.25f;
-        o1 = 0.25f;
-        o2 = 0.25f;
-        o3 = 0.25f;
+        o0 = o1 = o2 = o3 = 0.25f + kSinkhornEps;
         return;
     }
     o0 = isfinite(l0) ? finite_or_zero(expf(l0 - rmax)) : 0.0f;
     o1 = isfinite(l1) ? finite_or_zero(expf(l1 - rmax)) : 0.0f;
     o2 = isfinite(l2) ? finite_or_zero(expf(l2 - rmax)) : 0.0f;
     o3 = isfinite(l3) ? finite_or_zero(expf(l3 - rmax)) : 0.0f;
-}
-
-__device__ __forceinline__ void normalize4(float& a, float& b, float& c, float& d) {
-    const float sum = (a + b) + (c + d);
-    const float inv = __fdiv_rn(1.0f, sum + kSinkhornEps);
-    a *= inv;
-    b *= inv;
-    c *= inv;
-    d *= inv;
+    const float sum = (o0 + o1) + (o2 + o3);
+    const float inv = (sum > 0.0f) ? __fdiv_rn(1.0f, sum) : 0.25f;
+    o0 = o0 * inv + kSinkhornEps;
+    o1 = o1 * inv + kSinkhornEps;
+    o2 = o2 * inv + kSinkhornEps;
+    o3 = o3 * inv + kSinkhornEps;
 }
 
 // 1 thread per token: all 16 entries stay in scalar FP32 registers (0B local memory / 0 spills).
+// Matches SandAI MAGI-2 verbatim:
+// - RowSoftmaxInit = false (Preview 114B, `magi2_preview.py:1681`): global-max `exp(h - amax)`
+// - RowSoftmaxInit = true  (Flagship 482B, `magi2.py:319`): per-row `softmax(h, dim=-1) + 1e-12`
+// followed by 20 iterations of COLUMN normalization first (`dim=-2`), then ROW normalization (`dim=-1`).
+template <bool RowSoftmaxInit>
 __global__ void __launch_bounds__(256) mhc_sinkhorn20_4x4_kernel(
     const float* __restrict__ logits,
     float* __restrict__ out,
@@ -74,22 +82,60 @@ __global__ void __launch_bounds__(256) mhc_sinkhorn20_4x4_kernel(
         float m20, m21, m22, m23;
         float m30, m31, m32, m33;
 
-        row_stabilized_exp4(in_row[0], in_row[1], in_row[2], in_row[3], m00, m01, m02, m03);
-        row_stabilized_exp4(in_row[4], in_row[5], in_row[6], in_row[7], m10, m11, m12, m13);
-        row_stabilized_exp4(in_row[8], in_row[9], in_row[10], in_row[11], m20, m21, m22, m23);
-        row_stabilized_exp4(in_row[12], in_row[13], in_row[14], in_row[15], m30, m31, m32, m33);
+        if constexpr (RowSoftmaxInit) {
+            row_softmax_eps4(in_row[0], in_row[1], in_row[2], in_row[3], m00, m01, m02, m03);
+            row_softmax_eps4(in_row[4], in_row[5], in_row[6], in_row[7], m10, m11, m12, m13);
+            row_softmax_eps4(in_row[8], in_row[9], in_row[10], in_row[11], m20, m21, m22, m23);
+            row_softmax_eps4(in_row[12], in_row[13], in_row[14], in_row[15], m30, m31, m32, m33);
+        } else {
+            float gmax = -INFINITY;
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                const float v = in_row[k];
+                if (isfinite(v)) {
+                    gmax = fmaxf(gmax, v);
+                }
+            }
+
+            if (!isfinite(gmax)) {
+                m00 = m01 = m02 = m03 = 0.25f;
+                m10 = m11 = m12 = m13 = 0.25f;
+                m20 = m21 = m22 = m23 = 0.25f;
+                m30 = m31 = m32 = m33 = 0.25f;
+            } else {
+                auto safe_exp = [gmax](float v) {
+                    return isfinite(v) ? finite_or_zero(expf(v - gmax)) : 0.0f;
+                };
+                m00 = safe_exp(in_row[0]);
+                m01 = safe_exp(in_row[1]);
+                m02 = safe_exp(in_row[2]);
+                m03 = safe_exp(in_row[3]);
+                m10 = safe_exp(in_row[4]);
+                m11 = safe_exp(in_row[5]);
+                m12 = safe_exp(in_row[6]);
+                m13 = safe_exp(in_row[7]);
+                m20 = safe_exp(in_row[8]);
+                m21 = safe_exp(in_row[9]);
+                m22 = safe_exp(in_row[10]);
+                m23 = safe_exp(in_row[11]);
+                m30 = safe_exp(in_row[12]);
+                m31 = safe_exp(in_row[13]);
+                m32 = safe_exp(in_row[14]);
+                m33 = safe_exp(in_row[15]);
+            }
+        }
 
 #pragma unroll
         for (int iter = 0; iter < kSinkhornIters; ++iter) {
-            normalize4(m00, m01, m02, m03);
-            normalize4(m10, m11, m12, m13);
-            normalize4(m20, m21, m22, m23);
-            normalize4(m30, m31, m32, m33);
-
             normalize4(m00, m10, m20, m30);
             normalize4(m01, m11, m21, m31);
             normalize4(m02, m12, m22, m32);
             normalize4(m03, m13, m23, m33);
+
+            normalize4(m00, m01, m02, m03);
+            normalize4(m10, m11, m12, m13);
+            normalize4(m20, m21, m22, m23);
+            normalize4(m30, m31, m32, m33);
         }
 
         float* out_row = out + tok * 16;
@@ -263,6 +309,7 @@ STRASSEN_EXPORT int mhc_sinkhorn20_4x4(
     const float* logits,
     float* out,
     int64_t num_tokens,
+    int row_softmax_init,
     cudaStream_t stream) {
     if (num_tokens < 0) {
         return static_cast<int>(cudaErrorInvalidValue);
@@ -275,7 +322,11 @@ STRASSEN_EXPORT int mhc_sinkhorn20_4x4(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = grid_1d(num_tokens, kThreads);
-    mhc_sinkhorn20_4x4_kernel<<<blocks, kThreads, 0, stream>>>(logits, out, num_tokens);
+    if (row_softmax_init != 0) {
+        mhc_sinkhorn20_4x4_kernel<true><<<blocks, kThreads, 0, stream>>>(logits, out, num_tokens);
+    } else {
+        mhc_sinkhorn20_4x4_kernel<false><<<blocks, kThreads, 0, stream>>>(logits, out, num_tokens);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 

@@ -843,7 +843,7 @@ STRASSEN_KERNEL(fn_type = "FnStrassenMhcPreMix4Bf16", unit = "custom/mhc.cu", gr
 STRASSEN_EXPORT CuResult mhc_pre_mix4(const void* x, const float* h_pre, void* out, int64_t num_tokens, int channels, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenMhcSinkhorn20F32", unit = "custom/mhc.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "f32", max_spill_bytes = 0, required_symbol = true)
-STRASSEN_EXPORT CuResult mhc_sinkhorn20_4x4(const float* logits, float* out, int64_t num_tokens, cudaStream_t stream);
+STRASSEN_EXPORT CuResult mhc_sinkhorn20_4x4(const float* logits, float* out, int64_t num_tokens, int row_softmax_init, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenAffineModulateBf16", unit = "custom/adaln.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "f16")
 STRASSEN_EXPORT CuResult modulate_f16(const void* x, const void* shift, const void* scale, void* out, int64_t rows, int dim, int64_t rows_per_frame, cudaStream_t stream);

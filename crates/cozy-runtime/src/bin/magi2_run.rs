@@ -33,8 +33,8 @@ use cozy_runtime::plugin_host::native_te_adapter::StrassenNativeTeService;
 use magi_2::{
     Magi2ConvertRequest, Magi2GenerateReport, Magi2GenerateRequest, Magi2GpuBackend,
     Magi2KernelParityItem, Magi2KernelParityReport, Magi2QuantFormat, Magi2Variant,
-    NonCommercialAttestation, RealMagi2Converter, RealMagi2GpuBackend, RealMagi2GpuConfig,
-    run_magi2_convert, run_magi2_generate,
+    NonCommercialAttestation, PromptEncodeOptions, RealMagi2Converter, RealMagi2GpuBackend,
+    RealMagi2GpuConfig, encode_prompt_or_load_file, run_magi2_convert, run_magi2_generate,
 };
 use strassen::author::CheckpointWeightStore;
 use strassen::{DitAttentionBackend, Engine, SmArch};
@@ -58,6 +58,8 @@ enum Command {
     KernelParity(KernelParityArgs),
     /// Convert a MAGI-2 checkpoint directory into quantized `cozytensors/2` slab format.
     Convert(ConvertArgs),
+    /// Encode a MAGI-2 prompt via live `Qwen3.5-27B` (layer 61, 5120-d) into a reusable `.safetensors` file.
+    EncodePrompt(EncodePromptArgs),
     /// Generate a synchronized audio-video `.mp4` clip on 1..8 GPUs.
     Generate(GenerateArgs),
 }
@@ -185,6 +187,41 @@ struct ConvertArgs {
     /// Emit machine-readable JSON conversion report.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct EncodePromptArgs {
+    /// Live `Qwen3.5-27B` `cozytensors/2` checkpoint folder path.
+    #[arg(long, value_name = "PATH")]
+    text_encoder: PathBuf,
+
+    /// Text prompt describing the generated video + synchronized audio.
+    #[arg(long)]
+    prompt: String,
+
+    /// Optional negative prompt override when `--include-uncond` is set.
+    #[arg(long)]
+    negative_prompt: Option<String>,
+
+    /// Also encode the unconditional/negative prompt (required for CFG Preview 114B / Refiner 7B).
+    #[arg(long)]
+    include_uncond: bool,
+
+    /// Encode raw prompt text without Flagship's Chinese ChatML header (`preview-114b` / `refiner-7b`).
+    #[arg(long)]
+    raw_prompt: bool,
+
+    /// Destination `.safetensors` path.
+    #[arg(long, value_name = "FILE")]
+    output: PathBuf,
+
+    /// Optional per-GPU VRAM ceiling in GiB.
+    #[arg(long, value_name = "GIB")]
+    vram_cap_gib: Option<f64>,
+
+    /// Optional explicit per-SM kernel sidecar path.
+    #[arg(long, value_name = "PATH")]
+    sidecar: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -386,6 +423,7 @@ fn main() -> ExitCode {
     let res = match cli.command {
         Command::KernelParity(args) => cmd_kernel_parity(&args),
         Command::Convert(args) => cmd_convert(&args),
+        Command::EncodePrompt(args) => cmd_encode_prompt(&args),
         Command::Generate(args) => cmd_generate(&args),
     };
     match res {
@@ -432,6 +470,44 @@ fn cmd_convert(args: &ConvertArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_encode_prompt(args: &EncodePromptArgs) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let vram_cap_bytes = args
+        .vram_cap_gib
+        .filter(|&g| g.is_finite() && g > 0.0)
+        .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64);
+    let engine = build_engine(0, vram_cap_bytes, args.sidecar.as_deref())?;
+    let live_te = open_live_qwen35_text_encoder(&args.text_encoder, engine, vram_cap_bytes)?;
+    let embeds = encode_prompt_or_load_file(
+        &args.prompt,
+        args.negative_prompt.as_deref(),
+        &[],
+        &PromptEncodeOptions {
+            prompt_embeds_path: None,
+            save_prompt_embeds_path: Some(&args.output),
+            text_encoder: Some(&live_te),
+            tokenizer: None,
+            include_uncond: args.include_uncond,
+            raw_prompt: args.raw_prompt,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let pos_rms = (embeds.prompt_embeds.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>()
+        / embeds.prompt_embeds.len().max(1) as f64)
+        .sqrt();
+    println!(
+        "encoded prompt -> {} (pos=[{}, {}] rms={:.4}, uncond_seq={}, {:.1} ms)",
+        args.output.display(),
+        embeds.seq_len,
+        embeds.hidden_dim,
+        pos_rms,
+        embeds.null_seq_len,
+        ms,
+    );
+    Ok(())
+}
+
 fn cmd_generate(args: &GenerateArgs) -> Result<(), String> {
     if args.gpus == 0 {
         return Err("--gpus must be >= 1".to_owned());
@@ -463,13 +539,43 @@ fn cmd_generate(args: &GenerateArgs) -> Result<(), String> {
         .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64);
     let engine = build_engine(0, vram_cap_bytes, args.sidecar.as_deref())?;
 
-    let live_te = match args.text_encoder.as_deref() {
-        Some(te_path) => Some(open_live_qwen35_text_encoder(
-            te_path,
-            Arc::clone(&engine),
-            vram_cap_bytes,
-        )?),
-        None => None,
+    // If live Qwen3.5-27B text encoding is requested, run it FIRST and drop the text-encoder
+    // service immediately so all ~17 GiB of Qwen3.5 VRAM is freed before loading the 114B/482B DiT.
+    let mut temp_embeds_cleanup: Option<PathBuf> = None;
+    let effective_prompt_embeds = if let Some(te_path) = args.text_encoder.as_deref() {
+        let variant: Magi2Variant = args.variant.into();
+        let include_uncond = matches!(variant, Magi2Variant::Preview114B);
+        let raw_prompt = matches!(variant, Magi2Variant::Preview114B | Magi2Variant::Refiner7B);
+        let save_path = match args.save_prompt_embeds.clone() {
+            Some(p) => p,
+            None => {
+                let p = std::env::temp_dir().join(format!(
+                    "magi2_prompt_embeds_{}.safetensors",
+                    std::process::id()
+                ));
+                temp_embeds_cleanup = Some(p.clone());
+                p
+            }
+        };
+        let live_te = open_live_qwen35_text_encoder(te_path, Arc::clone(&engine), vram_cap_bytes)?;
+        let _ = encode_prompt_or_load_file(
+            &args.prompt,
+            args.negative_prompt.as_deref(),
+            &[],
+            &PromptEncodeOptions {
+                prompt_embeds_path: None,
+                save_prompt_embeds_path: Some(&save_path),
+                text_encoder: Some(&live_te),
+                tokenizer: None,
+                include_uncond,
+                raw_prompt,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        drop(live_te);
+        Some(save_path)
+    } else {
+        args.prompt_embeds.clone()
     };
 
     let attestation = args
@@ -493,9 +599,13 @@ fn cmd_generate(args: &GenerateArgs) -> Result<(), String> {
         video_vae_path: args.video_vae.clone(),
         audio_vae_path: args.audio_vae.clone(),
         audio_stats_path: args.audio_stats.clone(),
-        text_encoder_path: args.text_encoder.clone(),
-        prompt_embeds_path: args.prompt_embeds.clone(),
-        save_prompt_embeds_path: args.save_prompt_embeds.clone(),
+        text_encoder_path: None,
+        prompt_embeds_path: effective_prompt_embeds,
+        save_prompt_embeds_path: if args.text_encoder.is_some() {
+            None
+        } else {
+            args.save_prompt_embeds.clone()
+        },
         prompt: args.prompt.clone(),
         negative_prompt: args.negative_prompt.clone(),
         output_mp4: args.output.clone(),
@@ -523,11 +633,11 @@ fn cmd_generate(args: &GenerateArgs) -> Result<(), String> {
         rank0_engine: Some(Arc::clone(&engine)),
         host_pinned_budget_bytes: None,
     });
-    let te_ref: Option<&dyn TextEncoderService> = live_te
-        .as_ref()
-        .map(|svc| svc as &dyn TextEncoderService);
-    let report = run_magi2_generate(&req, &mut backend, te_ref, engine)
-        .map_err(|e| e.to_string())?;
+    let res = run_magi2_generate(&req, &mut backend, None, engine).map_err(|e| e.to_string());
+    if let Some(tmp) = temp_embeds_cleanup {
+        let _ = fs::remove_file(tmp);
+    }
+    let report = res?;
 
     if let Some(ref json_path) = args.json_report {
         if let Some(parent) = json_path.parent()
@@ -891,14 +1001,20 @@ fn run_kernel_parity_suite(
         d_in.upload_sync(&f32_to_le_bytes(&logits), stream).map_err(|e| e.to_string())?;
 
         kernels
-            .mhc_sinkhorn20_4x4(d_in.ptr(), d_out.ptr(), nt as i64, stream)
+            .mhc_sinkhorn20_4x4(d_in.ptr(), d_out.ptr(), nt as i64, false, stream)
             .map_err(|e| e.to_string())?;
         rt.sync_compute().map_err(|e| e.to_string())?;
         let mut eager_b = vec![0u8; logits.len() * 4];
         d_out.download_sync(&mut eager_b, stream).map_err(|e| e.to_string())?;
 
         rt.capture_block_graph(1, |r| {
-            kernels.mhc_sinkhorn20_4x4(d_in.ptr(), d_out.ptr(), nt as i64, r.compute_stream_handle())
+            kernels.mhc_sinkhorn20_4x4(
+                d_in.ptr(),
+                d_out.ptr(),
+                nt as i64,
+                false,
+                r.compute_stream_handle(),
+            )
         })
         .map_err(|e| e.to_string())?;
         rt.launch_block_graph(1).map_err(|e| e.to_string())?;

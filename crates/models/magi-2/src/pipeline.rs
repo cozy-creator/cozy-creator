@@ -17,7 +17,7 @@ use strassen::{DitStepMetrics, Engine};
 use strassen_model::{DitMoeTierPlan, TextEncoderService};
 
 use crate::audio_vae::{
-    EarVaeConfig, StableAudioOpenConfig, decode_ear_vae_latents, decode_stable_audio_open_latents,
+    EarVaeConfig, decode_ear_vae_latents, decode_stable_audio_open_latents,
     load_audio_latent_stats, load_ear_vae_weights, load_stable_audio_open_decoder_weights,
 };
 use crate::config::{Magi2Config, Magi2Error, Magi2Variant, Result};
@@ -322,6 +322,9 @@ pub trait Magi2GpuBackend: Send + Sync {
     fn run_extra_kernel_parity(&self, _device: i32) -> Result<Vec<Magi2KernelParityItem>> {
         Ok(Vec::new())
     }
+
+    /// Release all loaded DiT GPU / pinned-RAM weights before running downstream VAEs.
+    fn unload_model(&mut self) {}
 
     /// Peak VRAM observed across all loaded models / steps (MiB per GPU).
     fn peak_vram_mib(&self) -> f64 {
@@ -633,6 +636,7 @@ pub fn run_magi2_generate(
             text_encoder,
             tokenizer: None,
             include_uncond: base_cfg.eval.use_cfg,
+            raw_prompt: matches!(req.variant, Magi2Variant::Preview114B | Magi2Variant::Refiner7B),
         },
     )?;
     let prompt_encode_ms = t_prompt.elapsed().as_secs_f64() * 1000.0;
@@ -727,6 +731,31 @@ pub fn run_magi2_generate(
         peak_vram_mib = peak_vram_mib.max(out.peak_vram_mib);
         if let Some(ref m) = out.dit_metrics {
             accumulate_dit_metrics(&mut agg_dit_metrics, m);
+            let rms = |xs: &[f32]| -> f64 {
+                if xs.is_empty() {
+                    return 0.0;
+                }
+                (xs.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / xs.len() as f64)
+                    .sqrt()
+            };
+            if step_idx < 3 || step_idx + 1 == schedule.steps || (step_idx + 1) % 10 == 0 {
+                eprintln!(
+                    "[magi2 base {}/{}] t={:.4}->{:.4} step={:.1}ms v_vel_rms={:.3} a_vel_rms={:.3} z_v_rms={:.3} z_a_rms={:.3} h2d={:.2}GiB disk={:.2}GiB peak_vram={:.2}GiB skip={}",
+                    step_idx + 1,
+                    schedule.steps,
+                    vt,
+                    vt_next,
+                    m.step_ms,
+                    rms(&out.video_velocity),
+                    rms(&out.audio_velocity),
+                    rms(&video_latent),
+                    rms(&audio_latent),
+                    m.h2d_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    m.disk_read_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    m.peak_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    out.moe_skipped,
+                );
+            }
         }
 
         if let Some(ref probe) = out.layer1_residual_probe {
@@ -836,6 +865,15 @@ pub fn run_magi2_generate(
             peak_vram_mib = peak_vram_mib.max(out.peak_vram_mib);
             if let Some(ref m) = out.dit_metrics {
                 accumulate_dit_metrics(&mut agg_dit_metrics, m);
+                eprintln!(
+                    "[magi2 refiner {}/{}] t={:.4}->{:.4} step={:.1}ms peak_vram={:.2}GiB",
+                    step_idx + 1,
+                    ref_schedule.steps,
+                    vt,
+                    vt_next,
+                    m.step_ms,
+                    m.peak_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
             }
             euler_step_f32(&mut video_latent, &out.video_velocity, vt, vt_next)?;
         }
@@ -845,6 +883,9 @@ pub fn run_magi2_generate(
         output_height = target_h;
         output_fps = req.fps * 2.0;
     }
+
+    // Release all DiT GPU/pinned-RAM weights before running TurboVAED & Audio VAE!
+    backend.unload_model();
 
     // 5. Video VAE Decode (`MAGI-2-TurboVAED` / `TurboV3-Wan22-TinyShallow_7_7`)
     let t_vvae = Instant::now();
@@ -972,8 +1013,10 @@ pub fn run_magi2_generate(
             } else {
                 0.0
             };
-            let h2d = if m.h2d_ms > 0.0 {
-                (m.h2d_bytes as f64 / 1e9) / (m.h2d_ms / 1e3)
+            // `h2d_ms` records async `cuMemcpyHtoDAsync` enqueue time rather than DMA completion,
+            // so report honest sustained step-averaged H2D throughput (`h2d_bytes / step_ms`).
+            let h2d = if m.step_ms > 0.0 && m.h2d_bytes > 0 {
+                (m.h2d_bytes as f64 / 1e9) / (m.step_ms / 1e3)
             } else {
                 0.0
             };

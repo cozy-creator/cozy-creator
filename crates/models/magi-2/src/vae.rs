@@ -683,62 +683,204 @@ pub fn decode_turbo_vaed_to_rgb8(
         HostAuthorSession::open_cpu(engine, store)?
     };
 
+    // Automatic spatial overlap-blended tiling for high-res (1080p Refiner) or tight VRAM caps
+    // (<= 12 GiB, including 6 GiB consumer cards), keeping TurboVAED peak VRAM < 2.5 GiB!
+    let low_vram = vram_cap_bytes.is_some_and(|b| b <= 12 * 1024 * 1024 * 1024);
+    let need_spatial_tiling = low_vram || (pix_h * pix_w > 512 * 896);
+    let (tile_lh, tile_lw, ov_l) = if low_vram {
+        (16usize.min(latent_h), 16usize.min(latent_w), 4usize)
+    } else if need_spatial_tiling {
+        (32usize.min(latent_h), 32usize.min(latent_w), 4usize)
+    } else {
+        (latent_h, latent_w, 0usize)
+    };
+    let build_ranges = |total: usize, tile: usize, ov: usize| -> Vec<(usize, usize)> {
+        if tile >= total || ov == 0 {
+            return vec![(0, total)];
+        }
+        let stride = tile.saturating_sub(ov).max(1);
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        loop {
+            let end = (start + tile).min(total);
+            let adj_start = end.saturating_sub(tile);
+            ranges.push((adj_start, end));
+            if end >= total {
+                break;
+            }
+            start = adj_start + stride;
+        }
+        ranges
+    };
+    let h_tiles = build_ranges(latent_h, tile_lh, ov_l);
+    let w_tiles = build_ranges(latent_w, tile_lw, ov_l);
+    let ratio = cfg.spatial_compression_ratio;
+
     for (_, win) in selected {
         let chunk_t = win.input_latent_end - win.input_latent_start;
-        let mut z_chunk = vec![0.0_f32; c * chunk_t * hw];
-        for ch in 0..c {
-            let src_off = (ch * padded_t + win.input_latent_start) * hw;
-            let dst_off = ch * chunk_t * hw;
-            z_chunk[dst_off..dst_off + chunk_t * hw]
-                .copy_from_slice(&padded[src_off..src_off + chunk_t * hw]);
-        }
-        let cfg_c = cfg.clone();
-        let is_first = win.is_first_chunk;
-        let (out_shape, vals) = {
-            let mut env = harness.env();
-            host.run_request(&mut env, 1, move |req| {
-                Box::pin(async move {
-                    let z_in = req
-                        .import(HostTensor::from_f32(
-                            &z_chunk,
-                            [1, c, chunk_t, latent_h, latent_w],
-                        )?)
-                        .await?;
-                    let y = req
-                        .compute(&z_in, |ops, z| {
-                            record_turbo_vaed_chunk_ops(ops, &cfg_c, z, is_first)
-                        })
-                        .await?;
-                    let ht = req.readback(&y).await?;
-                    Ok((ht.shape().to_vec(), ht.to_f32()?))
-                })
-            })?
-        };
-        if out_shape.len() != 5 || out_shape[0] != 1 || out_shape[1] != 3 {
-            return Err(Magi2Error::Shape(format!(
-                "TurboVAED chunk output shape {out_shape:?} expected [1, 3, T, H, W]"
-            )));
-        }
-        let t_out = out_shape[2];
-        let oh = out_shape[3];
-        let ow = out_shape[4];
-        if oh != pix_h || ow != pix_w || win.skip_output_frames + win.keep_output_frames > t_out {
-            return Err(Magi2Error::Shape(format!(
-                "TurboVAED chunk output {out_shape:?} incompatible with pix={pix_h}x{pix_w}, skip={}, keep={}",
-                win.skip_output_frames, win.keep_output_frames
-            )));
-        }
-        let plane = t_out * pix_h * pix_w;
+        let kept_f = win.keep_output_frames;
         let sp = pix_h * pix_w;
-        for f in win.skip_output_frames..win.skip_output_frames + win.keep_output_frames {
-            let f_off = f * sp;
-            for idx in 0..sp {
-                let r = vals[f_off + idx];
-                let g = vals[plane + f_off + idx];
-                let b = vals[2 * plane + f_off + idx];
-                rgb8.push(((r * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
-                rgb8.push(((g * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
-                rgb8.push(((b * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+
+        if h_tiles.len() == 1 && w_tiles.len() == 1 {
+            let mut z_chunk = vec![0.0_f32; c * chunk_t * hw];
+            for ch in 0..c {
+                let src_off = (ch * padded_t + win.input_latent_start) * hw;
+                let dst_off = ch * chunk_t * hw;
+                z_chunk[dst_off..dst_off + chunk_t * hw]
+                    .copy_from_slice(&padded[src_off..src_off + chunk_t * hw]);
+            }
+            let cfg_c = cfg.clone();
+            let is_first = win.is_first_chunk;
+            let (out_shape, vals) = {
+                let mut env = harness.env();
+                host.run_request(&mut env, 1, move |req| {
+                    Box::pin(async move {
+                        let z_in = req
+                            .import(HostTensor::from_f32(
+                                &z_chunk,
+                                [1, c, chunk_t, latent_h, latent_w],
+                            )?)
+                            .await?;
+                        let y = req
+                            .compute(&z_in, |ops, z| {
+                                record_turbo_vaed_chunk_ops(ops, &cfg_c, z, is_first)
+                            })
+                            .await?;
+                        let ht = req.readback(&y).await?;
+                        Ok((ht.shape().to_vec(), ht.to_f32()?))
+                    })
+                })?
+            };
+            if out_shape.len() != 5 || out_shape[0] != 1 || out_shape[1] != 3 {
+                return Err(Magi2Error::Shape(format!(
+                    "TurboVAED chunk output shape {out_shape:?} expected [1, 3, T, H, W]"
+                )));
+            }
+            let t_out = out_shape[2];
+            let oh = out_shape[3];
+            let ow = out_shape[4];
+            if oh != pix_h || ow != pix_w || win.skip_output_frames + kept_f > t_out {
+                return Err(Magi2Error::Shape(format!(
+                    "TurboVAED chunk output {out_shape:?} incompatible with pix={pix_h}x{pix_w}, skip={}, keep={kept_f}",
+                    win.skip_output_frames
+                )));
+            }
+            let plane = t_out * sp;
+            for f in win.skip_output_frames..win.skip_output_frames + kept_f {
+                let f_off = f * sp;
+                for idx in 0..sp {
+                    let r = vals[f_off + idx];
+                    let g = vals[plane + f_off + idx];
+                    let b = vals[2 * plane + f_off + idx];
+                    rgb8.push(((r * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                    rgb8.push(((g * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                    rgb8.push(((b * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                }
+            }
+        } else {
+            // Spatially tiled decode with linear ramp feathering across overlap bands.
+            let mut acc_rgb = vec![0.0_f32; kept_f * sp * 3];
+            let mut acc_w = vec![0.0_f32; sp];
+            let ov_px = (ov_l * ratio).max(1) as f32;
+            for &(lh0, lh1) in &h_tiles {
+                let th = lh1 - lh0;
+                let has_top = lh0 > 0;
+                let has_bot = lh1 < latent_h;
+                let ph0 = lh0 * ratio;
+                let tile_ph = th * ratio;
+                for &(lw0, lw1) in &w_tiles {
+                    let tw = lw1 - lw0;
+                    let has_left = lw0 > 0;
+                    let has_right = lw1 < latent_w;
+                    let pw0 = lw0 * ratio;
+                    let tile_pw = tw * ratio;
+
+                    let mut z_tile = vec![0.0_f32; c * chunk_t * th * tw];
+                    for ch in 0..c {
+                        for t_rel in 0..chunk_t {
+                            let src_t_base = (ch * padded_t + win.input_latent_start + t_rel) * hw;
+                            let dst_t_base = (ch * chunk_t + t_rel) * th * tw;
+                            for r in 0..th {
+                                let src_row = src_t_base + (lh0 + r) * latent_w + lw0;
+                                let dst_row = dst_t_base + r * tw;
+                                z_tile[dst_row..dst_row + tw]
+                                    .copy_from_slice(&padded[src_row..src_row + tw]);
+                            }
+                        }
+                    }
+                    let cfg_c = cfg.clone();
+                    let is_first = win.is_first_chunk;
+                    let (out_shape, vals) = {
+                        let mut env = harness.env();
+                        host.run_request(&mut env, 1, move |req| {
+                            Box::pin(async move {
+                                let z_in = req
+                                    .import(HostTensor::from_f32(
+                                        &z_tile,
+                                        [1, c, chunk_t, th, tw],
+                                    )?)
+                                    .await?;
+                                let y = req
+                                    .compute(&z_in, |ops, z| {
+                                        record_turbo_vaed_chunk_ops(ops, &cfg_c, z, is_first)
+                                    })
+                                    .await?;
+                                let ht = req.readback(&y).await?;
+                                Ok((ht.shape().to_vec(), ht.to_f32()?))
+                            })
+                        })?
+                    };
+                    let t_out = out_shape[2];
+                    let tile_sp = tile_ph * tile_pw;
+                    let plane = t_out * tile_sp;
+                    for py in 0..tile_ph {
+                        let wy = {
+                            let mut w = 1.0_f32;
+                            if has_top && (py as f32) < ov_px {
+                                w = w.min((py as f32 + 0.5) / ov_px);
+                            }
+                            if has_bot && ((tile_ph - 1 - py) as f32) < ov_px {
+                                w = w.min(((tile_ph - 1 - py) as f32 + 0.5) / ov_px);
+                            }
+                            w.max(1e-4)
+                        };
+                        for px in 0..tile_pw {
+                            let wx = {
+                                let mut w = 1.0_f32;
+                                if has_left && (px as f32) < ov_px {
+                                    w = w.min((px as f32 + 0.5) / ov_px);
+                                }
+                                if has_right && ((tile_pw - 1 - px) as f32) < ov_px {
+                                    w = w.min(((tile_pw - 1 - px) as f32 + 0.5) / ov_px);
+                                }
+                                w.max(1e-4)
+                            };
+                            let w_tot = wy * wx;
+                            let g_idx = (ph0 + py) * pix_w + (pw0 + px);
+                            acc_w[g_idx] += w_tot;
+                            let l_idx = py * tile_pw + px;
+                            for f_rel in 0..kept_f {
+                                let f_off = (win.skip_output_frames + f_rel) * tile_sp + l_idx;
+                                let dst = (f_rel * sp + g_idx) * 3;
+                                acc_rgb[dst] += vals[f_off] * w_tot;
+                                acc_rgb[dst + 1] += vals[plane + f_off] * w_tot;
+                                acc_rgb[dst + 2] += vals[2 * plane + f_off] * w_tot;
+                            }
+                        }
+                    }
+                }
+            }
+            for f_rel in 0..kept_f {
+                for g_idx in 0..sp {
+                    let inv_w = acc_w[g_idx].max(1e-6).recip();
+                    let src = (f_rel * sp + g_idx) * 3;
+                    let r = acc_rgb[src] * inv_w;
+                    let g = acc_rgb[src + 1] * inv_w;
+                    let b = acc_rgb[src + 2] * inv_w;
+                    rgb8.push(((r * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                    rgb8.push(((g * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                    rgb8.push(((b * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                }
             }
         }
     }

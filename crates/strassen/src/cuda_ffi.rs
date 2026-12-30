@@ -10117,6 +10117,7 @@ impl StrassenKernelOps {
         logits: CuDevicePtr,
         out: CuDevicePtr,
         num_tokens: i64,
+        row_softmax_init: bool,
         stream: StreamHandle,
     ) -> Result<()> {
         let func = self.ew().mhc_sinkhorn20_4x4.ok_or_else(|| {
@@ -10124,7 +10125,13 @@ impl StrassenKernelOps {
         })?;
         // SAFETY: Caller supplies valid FP32 device buffers `[num_tokens, 4, 4]`.
         check_cu("mhc_sinkhorn20_4x4", unsafe {
-            func(logits as *const f32, out as *mut f32, num_tokens, stream.raw())
+            func(
+                logits as *const f32,
+                out as *mut f32,
+                num_tokens,
+                i32::from(row_softmax_init),
+                stream.raw(),
+            )
         })
     }
 

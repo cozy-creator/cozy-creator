@@ -945,6 +945,10 @@ fn insert_oobleck_safetensors_with_weight_norm(
             weight_gs.insert(stem.to_owned(), vals);
         } else if let Some(stem) = key.strip_suffix(".weight_v") {
             weight_vs.insert(stem.to_owned(), (view.shape.to_vec(), vals));
+        } else if let Some(stem) = key.strip_suffix("_norm.gamma") {
+            store.insert_f32(slot, format!("{stem}_norm.weight"), view.shape.to_vec(), &vals)?;
+        } else if let Some(stem) = key.strip_suffix("_norm.beta") {
+            store.insert_f32(slot, format!("{stem}_norm.bias"), view.shape.to_vec(), &vals)?;
         } else {
             store.insert_f32(slot, key, view.shape.to_vec(), &vals)?;
         }

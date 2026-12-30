@@ -207,6 +207,7 @@ pub(crate) struct RefinerBlockWindowPlan {
     /// Length `video_tokens`: maps block-ordered index -> original `[T, H, W]` video token index.
     pub block_to_raster: Vec<usize>,
     /// Length `video_tokens`: maps original `[T, H, W]` video token index -> block-ordered index.
+    #[allow(dead_code)]
     pub raster_to_block: Vec<usize>,
     pub block_q_starts: Vec<usize>,
     pub block_q_counts: Vec<usize>,
@@ -439,6 +440,13 @@ impl Magi2GpuBackend for RealMagi2GpuBackend {
         }
     }
 
+    fn unload_model(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let Ok(mut guard) = self.session.lock() {
+            *guard = None;
+        }
+    }
+
     fn peak_vram_mib(&self) -> f64 {
         self.peak_vram_mib
     }
@@ -468,7 +476,7 @@ mod cuda_impl {
     };
     use strassen_model::{
         DitMoeParallelRank, DitMoeResidencyBudget, DitMoeResidencyPlan, DitMoeTierPlan,
-        ExpertSlabLocation, per_rank_host_budget, plan_head_tiling,
+        ExpertSlabLocation, per_rank_host_budget,
     };
 
     use super::{
@@ -1094,6 +1102,7 @@ mod cuda_impl {
 
     struct MhcBranchLayout {
         zero_centered_norm: bool,
+        row_softmax_init: bool,
         norm_weight_f32: Option<Vec<usize>>,
         proj_f32: Vec<usize>,
         bias_f32: usize,
@@ -1177,6 +1186,7 @@ mod cuda_impl {
                 let bias_off = packer.push_aligned(&f32_to_le_bytes(&bias));
                 Ok(MhcBranchLayout {
                     zero_centered_norm: false,
+                    row_softmax_init: true,
                     norm_weight_f32: None,
                     proj_f32: proj_offs,
                     bias_f32: bias_off,
@@ -1249,6 +1259,7 @@ mod cuda_impl {
                 let bias_off = packer.push_aligned(&f32_to_le_bytes(&bias));
                 Ok(MhcBranchLayout {
                     zero_centered_norm: true,
+                    row_softmax_init: false,
                     norm_weight_f32: shared_norm_offs.cloned(),
                     proj_f32: vec![proj_off],
                     bias_f32: bias_off,
@@ -1322,8 +1333,121 @@ mod cuda_impl {
         /// Host-BF16 cached `h_38 - h_2` residual delta for this rank's local shard.
         cached_moe_residual_bf16: Option<Vec<u8>>,
         cached_moe_residual_elems: usize,
+        /// Run CFG cond + uncond sequentially when VRAM cap cannot fit merged `batch=2` activations.
+        sequential_cfg: bool,
+        /// Drop attention scratch before allocating MoE scratch on tight VRAM caps (`<= 10 GiB`).
+        scoped_low_vram: bool,
+        /// Token chunk size for F32 `PreAdapter`/`mHC`/`PostAdapter` scratch buffers.
+        f32_chunk_tokens: usize,
+        /// Token chunk size for Dense/Shared/Modality FFN scratch buffers.
+        ffn_chunk_tokens: usize,
         tier_plan: Option<DitMoeTierPlan>,
         resident_vram_mib: f64,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn estimate_step_vram_bytes(
+        cfg: &Magi2Config,
+        local_seq: usize,
+        global_seq: usize,
+        world_size: usize,
+        owned_h: usize,
+        batch_factor: usize,
+        max_routed_slab: u64,
+        f32_chunk: usize,
+        ffn_chunk: usize,
+        scoped_low_vram: bool,
+        effective_vram_cap: u64,
+    ) -> u64 {
+        let c = cfg.hidden_size;
+        let d = cfg.head_dim;
+        let hq = cfg.num_heads_q;
+        let hkv = cfg.num_heads_kv;
+        let q_size = hq * d;
+        let kv_size = hkv * d;
+        let total_qkv = q_size + 2 * kv_size;
+        let width = cfg.residual_width();
+        let n_streams = cfg.mhc.num_stream;
+        let hc_out = 2 * n_streams + n_streams * n_streams;
+        let max_inter = cfg.moe.as_ref().map_or(cfg.intermediate_size, |m| {
+            cfg.intermediate_size
+                .max(m.shared_expert_intermediate_size)
+                .max(m.modality_specific_expert_intermediate_size)
+        });
+
+        let s_max = local_seq.saturating_mul(batch_factor) as u64;
+        let g_max = global_seq.saturating_mul(batch_factor) as u64;
+
+        let streams_bf16 = s_max * (width as u64) * 2;
+        let branch_bufs = 3 * s_max * (c as u64) * 2;
+        let f32_chunks = 2 * (f32_chunk as u64) * (width as u64) * 4;
+        let ffn_chunks = (ffn_chunk as u64) * ((3 * max_inter + c) as u64) * 2;
+        let mhc_small = if cfg.mhc.style != MhcStyle::None {
+            s_max * ((hc_out + 2 * n_streams + 2 * n_streams * n_streams) as u64) * 4
+        } else {
+            0
+        };
+
+        let attn_base = s_max * (((total_qkv + 2 * q_size + 2 * kv_size) * 2 + hq * 4) as u64);
+        let ulysses_ws = if world_size > 1 {
+            6 * (local_seq as u64) * (q_size as u64) * 2
+        } else {
+            0
+        };
+        let attn_bytes = attn_base + ulysses_ws;
+
+        let moe_bytes = if let Some(ref moe) = cfg.moe {
+            let mid = moe.moe_hidden_size(c) as u64;
+            let d_head = moe.head_dim(c) as u64;
+            let split_merge = 2 * s_max * mid * 2;
+            let ep_and_head = if owned_h == 0 {
+                0
+            } else if world_size > 1 {
+                2 * g_max * ((owned_h + 1) as u64) * d_head * 2
+            } else if owned_h > 1 {
+                2 * g_max * d_head * 2
+            } else {
+                0
+            };
+            let moe_exec_scratch = g_max
+                * ((2 * moe.top_k * moe.head_dim(c) * 2
+                    + moe.num_experts * 4
+                    + moe.top_k * 20
+                    + moe.head_dim(c) * 4) as u64)
+                + 384 * 1024 * 1024;
+            split_merge + ep_and_head + moe_exec_scratch
+        } else {
+            0
+        };
+
+        let working = if scoped_low_vram {
+            attn_bytes.max(moe_bytes)
+        } else {
+            attn_bytes + moe_bytes
+        };
+        let non_routed_staging = if cfg.moe.is_some() {
+            2 * 384 * 1024 * 1024_u64
+        } else {
+            2 * 448 * 1024 * 1024_u64
+        };
+        let routed_staging = 2 * (max_routed_slab.saturating_mul(3) / 2);
+        let quant_act_scratch = s_max * (c as u64) * 2 + 256 * 1024 * 1024_u64;
+        let slack = if effective_vram_cap <= 8 * 1024 * 1024 * 1024 {
+            512 * 1024 * 1024_u64
+        } else {
+            1_536 * 1024 * 1024_u64
+        };
+
+        streams_bf16
+            .saturating_add(branch_bufs)
+            .saturating_add(f32_chunks)
+            .saturating_add(ffn_chunks)
+            .saturating_add(mhc_small)
+            .saturating_add(working)
+            .saturating_add(non_routed_staging)
+            .saturating_add(routed_staging)
+            .saturating_add(quant_act_scratch)
+            .saturating_add(slack)
     }
 
     impl RankRuntime {
@@ -1356,27 +1480,94 @@ mod cuda_impl {
                 exec.warm_connect_nccl().map_err(map_strassen)?;
             }
 
-            // Compute static 3-tier plan & safe VRAM weight budget.
+            let max_routed_slab_u64 = store
+                .all_slab_layouts()
+                .iter()
+                .map(|s| s.read_bytes)
+                .max()
+                .unwrap_or(0);
+
+            // Compute static 3-tier plan & exact activation-aware safe VRAM weight budget.
             let effective_vram_cap = vram_cap_bytes.unwrap_or_else(|| engine.vram_budget_bytes());
+            let local_seq = seq_len_hint.div_ceil(world_size.max(1)).max(1);
+            let global_seq = seq_len_hint.max(1);
+            let par = DitMoeParallelRank::new(rank, world_size)?;
+            let owned_h_hint = cfg
+                .moe
+                .as_ref()
+                .and_then(|m| par.head_range(m.num_heads).ok())
+                .map(|r| r.len())
+                .unwrap_or(0);
+
+            let mut sequential_cfg = false;
+            let mut scoped_low_vram = effective_vram_cap <= 10 * 1024 * 1024 * 1024;
+            let mut f32_chunk_tokens = if scoped_low_vram { 1024 } else { 2048 };
+            let mut ffn_chunk_tokens = if scoped_low_vram { 2048 } else { 4096 };
+            let mut batch_factor = if cfg.eval.use_cfg { 2 } else { 1 };
+
+            let mut act_reserve = estimate_step_vram_bytes(
+                &cfg,
+                local_seq,
+                global_seq,
+                world_size,
+                owned_h_hint,
+                batch_factor,
+                max_routed_slab_u64,
+                f32_chunk_tokens,
+                ffn_chunk_tokens,
+                scoped_low_vram,
+                effective_vram_cap,
+            );
+            if cfg.eval.use_cfg && act_reserve > (effective_vram_cap * 65) / 100 {
+                sequential_cfg = true;
+                batch_factor = 1;
+                scoped_low_vram = true;
+                f32_chunk_tokens = 1024;
+                ffn_chunk_tokens = 2048;
+                act_reserve = estimate_step_vram_bytes(
+                    &cfg,
+                    local_seq,
+                    global_seq,
+                    world_size,
+                    owned_h_hint,
+                    batch_factor,
+                    max_routed_slab_u64,
+                    f32_chunk_tokens,
+                    ffn_chunk_tokens,
+                    scoped_low_vram,
+                    effective_vram_cap,
+                );
+            } else if !scoped_low_vram && act_reserve > (effective_vram_cap * 75) / 100 {
+                scoped_low_vram = true;
+                f32_chunk_tokens = 1024;
+                ffn_chunk_tokens = 2048;
+                act_reserve = estimate_step_vram_bytes(
+                    &cfg,
+                    local_seq,
+                    global_seq,
+                    world_size,
+                    owned_h_hint,
+                    batch_factor,
+                    max_routed_slab_u64,
+                    f32_chunk_tokens,
+                    ffn_chunk_tokens,
+                    scoped_low_vram,
+                    effective_vram_cap,
+                );
+            }
+
+            let safe_vram_weights = {
+                let (pre_used, total_hw) = exec.engine().mem_info().unwrap_or((0, effective_vram_cap));
+                let eff_cap = effective_vram_cap.min(total_hw);
+                eff_cap.saturating_sub(pre_used).saturating_sub(act_reserve)
+            };
             let (tier_plan, head_range, vram_weight_budget, non_routed_in_vram) =
                 if let Some(spec) = store.dit_moe_layout_spec() {
-                    let local_seq = seq_len_hint.div_ceil(world_size.max(1)).max(1);
-                    let remaining_vram = plan_head_tiling(&spec, local_seq, effective_vram_cap)
-                        .map(|t| t.remaining_weight_vram_bytes)
-                        .unwrap_or(0);
-                    // Leave 512 MiB safety slack for cuBLAS/runtime/adapter buffers.
-                    let safe_vram_weights = remaining_vram.saturating_sub(512 * 1024 * 1024);
-                    let par = DitMoeParallelRank::new(rank, world_size)?;
                     let budget = DitMoeResidencyBudget::new(safe_vram_weights, per_rank_pinned_budget);
                     let plan = DitMoeResidencyPlan::plan_for_rank(&spec, budget, par)?;
                     let hr = plan.head_range.clone();
-                    let nr_vram = plan.non_routed_location == ExpertSlabLocation::VramPinned;
-                    (Some(plan), hr, safe_vram_weights, nr_vram)
+                    (Some(plan), hr, safe_vram_weights, safe_vram_weights > 0)
                 } else {
-                    // Dense Refiner 7B: reserve 2.5 GiB for activations/workspace, pin layers in VRAM
-                    // while budget permits, spill tail layers to Tier-1 PinnedHostRam!
-                    let reserve = 2_560 * 1024 * 1024_u64;
-                    let safe_vram_weights = effective_vram_cap.saturating_sub(reserve);
                     (None, 0..0, safe_vram_weights, safe_vram_weights > 0)
                 };
 
@@ -1406,6 +1597,8 @@ mod cuda_impl {
                 final_linear_video: upload_f32("post_adapter.final_linear_video.weight")?,
                 final_linear_audio: upload_opt_f32("post_adapter.final_linear_audio.weight")?,
             };
+
+
 
             // 2. Open DirectSlabReader for Tier-2 NVMe streaming and create dual ThreeTierWeightBanks.
             let disk_reader = Arc::new(DirectSlabReader::open_path(store_path).map_err(|e| {
@@ -1585,13 +1778,23 @@ mod cuda_impl {
                         });
                     }
 
-                    let expert_biases_f32 = if tensor_exists(
+                    // Prefer `expert_bias_ema` over `expert_bias` (verbatim
+                    // `magi2_checkpointing.py::_apply_router_bias_ema`).
+                    let bias_key = if tensor_exists(
+                        &store,
+                        &format!("{prefix}.mlp.moe_mlp.router.expert_bias_ema"),
+                    ) {
+                        Some(format!("{prefix}.mlp.moe_mlp.router.expert_bias_ema"))
+                    } else if tensor_exists(
                         &store,
                         &format!("{prefix}.mlp.moe_mlp.router.expert_bias"),
                     ) {
-                        let bias_all = store.read_non_routed_f32(&format!(
-                            "{prefix}.mlp.moe_mlp.router.expert_bias"
-                        ))?;
+                        Some(format!("{prefix}.mlp.moe_mlp.router.expert_bias"))
+                    } else {
+                        None
+                    };
+                    let expert_biases_f32 = if let Some(ref key) = bias_key {
+                        let bias_all = store.read_non_routed_f32(key)?;
                         let mut b_offs = Vec::with_capacity(head_range.len());
                         for h in head_range.clone() {
                             let start = h * moe.num_experts;
@@ -1743,6 +1946,7 @@ mod cuda_impl {
                 });
             }
 
+
             // 4. Register routed MoE slabs strictly for THIS rank's disjoint `head_range` across
             //    Tier-0 VRAM -> Tier-1 PinnedHostRam -> Tier-2 DirectDisk!
             let owned_heads = head_range.len();
@@ -1813,12 +2017,26 @@ mod cuda_impl {
                 routed_slabs[slab_layout.layer][local_head].push(batch);
             }
 
+
             exec.sample_vram_peak();
             let resident_vram_mib = exec
                 .engine()
                 .mem_info()
                 .map(|(used, _)| used as f64 / (1024.0 * 1024.0))
                 .unwrap_or(0.0);
+            eprintln!(
+                "[magi2 rank {rank}/{world_size}] loaded: vram_slabs={} ({:.2} GiB) ram_slabs={} ({:.2} GiB) disk_slabs={} | seq_cfg={} low_vram={} act_reserve={:.2} GiB budget={:.2} GiB resident={:.2} GiB",
+                non_routed_bank.vram_slab_count() + routed_bank.vram_slab_count(),
+                vram_used as f64 / (1024.0 * 1024.0 * 1024.0),
+                non_routed_bank.ram_slab_count() + routed_bank.ram_slab_count(),
+                pinned_used as f64 / (1024.0 * 1024.0 * 1024.0),
+                routed_bank.disk_slab_count(),
+                sequential_cfg,
+                scoped_low_vram,
+                act_reserve as f64 / (1024.0 * 1024.0 * 1024.0),
+                vram_weight_budget as f64 / (1024.0 * 1024.0 * 1024.0),
+                resident_vram_mib / 1024.0,
+            );
 
             Ok(Self {
                 rank,
@@ -1836,6 +2054,10 @@ mod cuda_impl {
                 magcache: None,
                 cached_moe_residual_bf16: None,
                 cached_moe_residual_elems: 0,
+                sequential_cfg,
+                scoped_low_vram,
+                f32_chunk_tokens,
+                ffn_chunk_tokens,
                 tier_plan,
                 resident_vram_mib,
             })
@@ -1989,7 +2211,8 @@ mod cuda_impl {
         fn run_linear_g_to_f32(
             exec: &mut DitMoeGpuExecutor,
             x_bf16_ptr: u64,
-            x_f32_scratch: &DitGpuBuf,
+            f32_chunk_scratch: u64,
+            f32_chunk_cap_tokens: usize,
             gate_f32_ptr: u64,
             slab_base: u64,
             mats: &[QuantMatrixSlabLayout],
@@ -2022,21 +2245,19 @@ mod cuda_impl {
                         )
                         .map_err(map_strassen),
                     DitQuantFormat::F32 => {
-                        exec.cast_bf16_to_f32(
-                            x_bf16_ptr + x_off_bf16,
-                            x_f32_scratch.ptr(),
-                            cnt * c,
-                        )
-                        .map_err(map_strassen)?;
-                        exec.linear_f32(
-                            x_f32_scratch.ptr(),
-                            w.weight_ptr,
-                            gate_f32_ptr + g_off_f32,
-                            cnt,
-                            hq,
-                            c,
-                        )
-                        .map_err(map_strassen)
+                        let step = f32_chunk_cap_tokens.max(1);
+                        let mut off = 0usize;
+                        while off < cnt {
+                            let take = (cnt - off).min(step);
+                            let bx = x_bf16_ptr + ((tok_off + off) * c * 2) as u64;
+                            let bg = gate_f32_ptr + ((tok_off + off) * hq * 4) as u64;
+                            exec.cast_bf16_to_f32(bx, f32_chunk_scratch, take * c)
+                                .map_err(map_strassen)?;
+                            exec.linear_f32(f32_chunk_scratch, w.weight_ptr, bg, take, hq, c)
+                                .map_err(map_strassen)?;
+                            off += take;
+                        }
+                        Ok(())
                     }
                     _ => {
                         // Quantized linear_g fallback: compute BF16 then cast to F32.
@@ -2065,13 +2286,104 @@ mod cuda_impl {
             Ok(())
         }
 
-        /// Compute GPU mHC pre-mix (`h_pre`, `h_post`, `h_res`, `branch_in`) for 4 streams.
+        /// Chunked Dense / Shared / Modality SwiGLU7 FFN (`gate_up -> swiglu7 -> down`), saving
+        /// multi-GiB activation buffers while preserving Audio/Text BF16 outlier protection.
+        #[allow(clippy::too_many_arguments)]
+        fn run_chunked_swiglu_ffn(
+            exec: &mut DitMoeGpuExecutor,
+            x_ptr: u64,
+            out_ptr: u64,
+            gu_chunk_ptr: u64,
+            act_chunk_ptr: u64,
+            aux_chunk_ptr: u64,
+            chunk_cap: usize,
+            slab_base: u64,
+            gate_up_mats: &[QuantMatrixSlabLayout],
+            down_mats: &[QuantMatrixSlabLayout],
+            branches: &[BranchShardPlan],
+            inter: usize,
+            interleaved: bool,
+            accumulate: bool,
+        ) -> Result<()> {
+            let total_tokens: usize = branches.iter().map(|b| b.local_len).sum();
+            if total_tokens == 0 || gate_up_mats.is_empty() || down_mats.is_empty() {
+                return Ok(());
+            }
+            let c = gate_up_mats[0].in_features;
+            let row_bytes = (c * 2) as u64;
+            let step = chunk_cap.max(1);
+
+            let run_seg = |exec: &mut DitMoeGpuExecutor,
+                           tok_start: usize,
+                           cnt: usize,
+                           m: usize|
+             -> Result<()> {
+                let gu_mat = &gate_up_mats[m.min(gate_up_mats.len() - 1)];
+                let dn_mat = &down_mats[m.min(down_mats.len() - 1)];
+                let gu_w = gu_mat.resolve(slab_base);
+                let dn_w = dn_mat.resolve(slab_base);
+                let protect = m > 0;
+                let mut off = 0usize;
+                while off < cnt {
+                    let take = (cnt - off).min(step);
+                    let x_sub = x_ptr + ((tok_start + off) as u64) * row_bytes;
+                    let y_sub = out_ptr + ((tok_start + off) as u64) * row_bytes;
+                    if protect {
+                        exec.linear_quantized_outlier_protected(x_sub, &gu_w, gu_chunk_ptr, take)
+                            .map_err(map_strassen)?;
+                    } else {
+                        exec.linear_quantized(x_sub, &gu_w, gu_chunk_ptr, take)
+                            .map_err(map_strassen)?;
+                    }
+                    exec.swiglu7_bf16(gu_chunk_ptr, act_chunk_ptr, take, inter, interleaved)
+                        .map_err(map_strassen)?;
+                    let dst = if accumulate { aux_chunk_ptr } else { y_sub };
+                    if protect {
+                        exec.linear_quantized_outlier_protected(act_chunk_ptr, &dn_w, dst, take)
+                            .map_err(map_strassen)?;
+                    } else {
+                        exec.linear_quantized(act_chunk_ptr, &dn_w, dst, take)
+                            .map_err(map_strassen)?;
+                    }
+                    if accumulate {
+                        exec.add_residual_bf16(y_sub, aux_chunk_ptr, take, c)
+                            .map_err(map_strassen)?;
+                    }
+                    off += take;
+                }
+                Ok(())
+            };
+
+            if gate_up_mats.len() == 1
+                && down_mats.len() == 1
+                && !gate_up_mats[0].format.is_convrot_int8_family()
+                && !down_mats[0].format.is_convrot_int8_family()
+            {
+                return run_seg(exec, 0, total_tokens, 0);
+            }
+
+            let mut tok_cursor = 0usize;
+            for branch in branches {
+                for (m, &cnt) in branch.modality_sizes.iter().enumerate() {
+                    if cnt == 0 {
+                        continue;
+                    }
+                    run_seg(exec, tok_cursor, cnt, m)?;
+                    tok_cursor += cnt;
+                }
+            }
+            Ok(())
+        }
+
+        /// Compute GPU mHC pre-mix (`h_pre`, `h_post`, `h_res`, `branch_in`) for 4 streams using
+        /// fixed-size F32 scratch chunks (`f32_chunk_a`, `f32_chunk_b`) instead of full-sequence F32.
         #[allow(clippy::too_many_arguments)]
         fn run_mhc_pre(
             exec: &mut DitMoeGpuExecutor,
             streams_bf16: u64,
-            streams_f32: u64,
-            normed_f32: u64,
+            f32_chunk_a: u64,
+            f32_chunk_b: u64,
+            f32_chunk_cap: usize,
             h_all_f32: u64,
             h_pre_f32: u64,
             h_post_f32: u64,
@@ -2090,73 +2402,53 @@ mod cuda_impl {
             }
             let width = n * c;
             let hc_out = 2 * n + n * n;
+            let step = f32_chunk_cap.max(1);
 
-            // 1. Cast streams `[S_local, width]` BF16 -> F32 and RMSNorm across `width`.
-            exec.cast_bf16_to_f32(streams_bf16, streams_f32, total_tokens * width)
-                .map_err(map_strassen)?;
-
-            match &mhc.norm_weight_f32 {
-                None => {
+            // 1 & 2. Chunked BF16->F32 cast + RMSNorm across `width` + linear `[chunk, width] -> [chunk, 2n+n^2]`.
+            let run_mhc_seg = |exec: &mut DitMoeGpuExecutor,
+                               tok_start: usize,
+                               cnt: usize,
+                               m: usize|
+             -> Result<()> {
+                let norm_w_ptr = mhc.norm_weight_f32.as_ref().map(|offs| {
+                    slab_base + offs[m.min(offs.len() - 1)] as u64
+                });
+                let proj_w_ptr =
+                    slab_base + mhc.proj_f32[m.min(mhc.proj_f32.len() - 1)] as u64;
+                let mut off = 0usize;
+                while off < cnt {
+                    let take = (cnt - off).min(step);
+                    let src_bf16 = streams_bf16 + ((tok_start + off) * width * 2) as u64;
+                    let dst_all = h_all_f32 + ((tok_start + off) * hc_out * 4) as u64;
+                    exec.cast_bf16_to_f32(src_bf16, f32_chunk_a, take * width)
+                        .map_err(map_strassen)?;
                     exec.rms_norm_f32(
-                        streams_f32,
-                        None,
-                        normed_f32,
-                        total_tokens,
+                        f32_chunk_a,
+                        norm_w_ptr,
+                        f32_chunk_b,
+                        take,
                         width,
                         MAGI2_NORM_EPS,
-                        false,
+                        if norm_w_ptr.is_some() {
+                            mhc.zero_centered_norm
+                        } else {
+                            false
+                        },
                     )
                     .map_err(map_strassen)?;
+                    exec.linear_f32(f32_chunk_b, proj_w_ptr, dst_all, take, hc_out, width)
+                        .map_err(map_strassen)?;
+                    off += take;
                 }
-                Some(offs) if offs.len() == 1 => {
-                    exec.rms_norm_f32(
-                        streams_f32,
-                        Some(slab_base + offs[0] as u64),
-                        normed_f32,
-                        total_tokens,
-                        width,
-                        MAGI2_NORM_EPS,
-                        mhc.zero_centered_norm,
-                    )
-                    .map_err(map_strassen)?;
-                }
-                Some(offs) => {
-                    let mut tok_cursor = 0usize;
-                    let row_bytes = (width * 4) as u64;
-                    for branch in branches {
-                        for (m, &cnt) in branch.modality_sizes.iter().enumerate() {
-                            if cnt == 0 {
-                                continue;
-                            }
-                            let off = (tok_cursor as u64) * row_bytes;
-                            let w_ptr = slab_base + offs[m.min(offs.len() - 1)] as u64;
-                            exec.rms_norm_f32(
-                                streams_f32 + off,
-                                Some(w_ptr),
-                                normed_f32 + off,
-                                cnt,
-                                width,
-                                MAGI2_NORM_EPS,
-                                mhc.zero_centered_norm,
-                            )
-                            .map_err(map_strassen)?;
-                            tok_cursor += cnt;
-                        }
-                    }
-                }
-            }
+                Ok(())
+            };
 
-            // 2. Linear projection `[S_local, width] -> [S_local, 2n + n^2]` + bias.
-            if mhc.proj_f32.len() == 1 {
-                exec.linear_f32(
-                    normed_f32,
-                    slab_base + mhc.proj_f32[0] as u64,
-                    h_all_f32,
-                    total_tokens,
-                    hc_out,
-                    width,
-                )
-                .map_err(map_strassen)?;
+            let shared_norm = mhc
+                .norm_weight_f32
+                .as_ref()
+                .is_none_or(|offs| offs.len() == 1);
+            if shared_norm && mhc.proj_f32.len() == 1 {
+                run_mhc_seg(exec, 0, total_tokens, 0)?;
             } else {
                 let mut tok_cursor = 0usize;
                 for branch in branches {
@@ -2164,16 +2456,7 @@ mod cuda_impl {
                         if cnt == 0 {
                             continue;
                         }
-                        let w_ptr = slab_base + mhc.proj_f32[m.min(mhc.proj_f32.len() - 1)] as u64;
-                        exec.linear_f32(
-                            normed_f32 + (tok_cursor * width * 4) as u64,
-                            w_ptr,
-                            h_all_f32 + (tok_cursor * hc_out * 4) as u64,
-                            cnt,
-                            hc_out,
-                            width,
-                        )
-                        .map_err(map_strassen)?;
+                        run_mhc_seg(exec, tok_cursor, cnt, m)?;
                         tok_cursor += cnt;
                     }
                 }
@@ -2209,8 +2492,13 @@ mod cuda_impl {
                 .map_err(map_strassen)?;
             exec.sigmoid_f32(h_post_f32, h_post_f32, total_tokens * n, true)
                 .map_err(map_strassen)?;
-            exec.mhc_sinkhorn20_4x4(res_logits_f32, h_res_f32, total_tokens)
-                .map_err(map_strassen)?;
+            exec.mhc_sinkhorn20_4x4(
+                res_logits_f32,
+                h_res_f32,
+                total_tokens,
+                mhc.row_softmax_init,
+            )
+            .map_err(map_strassen)?;
             exec.mhc_pre_mix4(streams_bf16, h_pre_f32, branch_in_bf16, total_tokens, c)
                 .map_err(map_strassen)?;
             Ok(())
@@ -2245,26 +2533,31 @@ mod cuda_impl {
                     0,
                 )?
             } else {
-                let clock = MagiClock::new(dp.clone(), t_stride);
-                let seconds = clock
-                    .video_seconds(grid[0], fps)
-                    .max(clock.audio_seconds(audio_len));
+                // Verbatim `SandAI-org/MAGI-2-preview/inference/pipeline/preview_data_proxy.py:283-305`:
+                // - video: integer `0..T-1`, `ref = grid` (`spatial_rope_interpolation = "extra"`)
+                // - audio: integer `0..A-1`, `ref_t = (A - 1) / 8 + 1`
+                // - text:  `ref = (1, 1, 1)`, `offset_t = -text_len` (Preview) or `0` (Refiner)
                 let mut all = Vec::new();
-                let v_pos = clock.video_positions(grid[0], fps, Some(seconds));
-                all.extend(build_grid_coords_3axis(grid, grid, Some(&v_pos))?);
+                all.extend(build_grid_coords_3axis(grid, grid, None)?);
                 if audio_len > 0 {
-                    let a_pos = clock.audio_positions(audio_len, 0.0, Some(seconds));
+                    let magic_audio_ref_t = (audio_len.saturating_sub(1)) / 8 + 1;
                     all.extend(build_grid_coords_3axis(
                         [audio_len, 1, 1],
-                        [audio_len, 1, 1],
-                        Some(&a_pos),
+                        [magic_audio_ref_t, 1, 1],
+                        None,
                     )?);
                 }
                 if text_len > 0 {
+                    let t_offset = if self.cfg.variant == Magi2Variant::Refiner7B {
+                        0.0_f32
+                    } else {
+                        -(text_len as f32)
+                    };
+                    let text_t: Vec<f32> = (0..text_len).map(|i| (i as f32) + t_offset).collect();
                     all.extend(build_grid_coords_3axis(
                         [text_len, 1, 1],
-                        [text_len, 1, 1],
-                        None,
+                        [1, 1, 1],
+                        Some(&text_t),
                     )?);
                 }
                 all
@@ -2294,20 +2587,6 @@ mod cuda_impl {
         // --------------------------------------------------------------------
 
         fn run_step(&mut self, payload: &RankStepPayload) -> Result<RankStepOutput> {
-            let t_step = Instant::now();
-            self.exec.take_metrics(); // reset counters for this step
-
-            let c = self.cfg.hidden_size;
-            let d = self.cfg.head_dim;
-            let hq = self.cfg.num_heads_q;
-            let hkv = self.cfg.num_heads_kv;
-            let q_size = hq * d;
-            let kv_size = hkv * d;
-            let total_qkv = q_size + 2 * kv_size;
-            let n_streams = self.cfg.mhc.num_stream;
-            let width = self.cfg.residual_width();
-            let zero_centered = self.cfg.zero_centered_rms_norm;
-
             let [_vc, vt, vh, vw] = payload.video_shape;
             let video_tokens = vt * vh * vw;
             let audio_tokens = payload.audio_shape[0];
@@ -2330,24 +2609,84 @@ mod cuda_impl {
                 None
             };
 
-            let mut branches = Vec::with_capacity(2);
-            branches.push(cond_shard.clone());
-            if let Some(ref u) = uncond_shard {
-                branches.push(u.clone());
+            if payload.use_cfg && self.sequential_cfg {
+                let u_shard = uncond_shard.clone().expect("use_cfg implies uncond_shard");
+                let mut out_c = self.run_step_branches(payload, &[(0usize, cond_shard.clone())], false)?;
+                let out_u = self.run_step_branches(payload, &[(1usize, u_shard)], false)?;
+                out_c.uncond_shard = uncond_shard;
+                out_c.uncond_video_tokens = out_u.uncond_video_tokens;
+                out_c.uncond_audio_tokens = out_u.uncond_audio_tokens;
+                out_c.metrics.step_ms += out_u.metrics.step_ms;
+                out_c.metrics.attn_ms += out_u.metrics.attn_ms;
+                out_c.metrics.moe_ms += out_u.metrics.moe_ms;
+                out_c.metrics.comm_ms += out_u.metrics.comm_ms;
+                out_c.metrics.disk_read_bytes += out_u.metrics.disk_read_bytes;
+                out_c.metrics.h2d_bytes += out_u.metrics.h2d_bytes;
+                out_c.metrics.peak_vram_bytes =
+                    out_c.metrics.peak_vram_bytes.max(out_u.metrics.peak_vram_bytes);
+                out_c.metrics.disk_streamed_slabs += out_u.metrics.disk_streamed_slabs;
+                return Ok(out_c);
             }
+
+            let mut specs = Vec::with_capacity(2);
+            specs.push((0usize, cond_shard.clone()));
+            if let Some(ref u) = uncond_shard {
+                specs.push((1usize, u.clone()));
+            }
+            let mut out = self.run_step_branches(payload, &specs, payload.magcache_skip_allowed)?;
+            out.cond_shard = cond_shard;
+            out.uncond_shard = uncond_shard;
+            Ok(out)
+        }
+
+        fn run_step_branches(
+            &mut self,
+            payload: &RankStepPayload,
+            branch_specs: &[(usize, BranchShardPlan)],
+            magcache_allowed: bool,
+        ) -> Result<RankStepOutput> {
+            let t_step = Instant::now();
+            self.exec.take_metrics(); // reset counters for this pass
+
+            let c = self.cfg.hidden_size;
+            let d = self.cfg.head_dim;
+            let hq = self.cfg.num_heads_q;
+            let hkv = self.cfg.num_heads_kv;
+            let q_size = hq * d;
+            let kv_size = hkv * d;
+            let total_qkv = q_size + 2 * kv_size;
+            let n_streams = self.cfg.mhc.num_stream;
+            let width = self.cfg.residual_width();
+            let zero_centered = self.cfg.zero_centered_rms_norm;
+
+            let [_vc, vt, vh, vw] = payload.video_shape;
+            let audio_tokens = payload.audio_shape[0];
+            let branches: Vec<BranchShardPlan> =
+                branch_specs.iter().map(|(_, b)| b.clone()).collect();
             let s_local: usize = branches.iter().map(|b| b.local_len).sum();
             let attn_scale = (d as f32).sqrt().recip();
 
-            // 1. PreAdapter on GPU (F32) + channel `0..64` sinusoidal time overwrite -> BF16 streams.
-            let streams_f32 = self.exec.alloc_zero_buf(s_local * width * 4).map_err(map_strassen)?;
+            // Fixed-size F32 & FFN scratch chunks (saves ~17 GiB vs full-sequence F32 buffers!).
+            let f32_chunk_cap = self.f32_chunk_tokens.min(s_local.max(1));
+            let f32_chunk_a = self
+                .exec
+                .alloc_buf(f32_chunk_cap * width * 4)
+                .map_err(map_strassen)?;
+            let f32_chunk_b = self
+                .exec
+                .alloc_buf(f32_chunk_cap * width * 4)
+                .map_err(map_strassen)?;
+
+            // 1. Chunked PreAdapter on GPU (F32) + channel `0..64` sinusoidal time overwrite -> BF16 streams.
             let streams_bf16 = self.exec.alloc_buf(s_local * width * 2).map_err(map_strassen)?;
 
             let time_dim = self.cfg.eval.data_proxy.time_channel_dim;
             let video_t_per_frame = vec![payload.video_t; vt];
-            let mut local_time_f32 = Vec::with_capacity(s_local * time_dim);
+            let video_tokens = vt * vh * vw;
 
             let mut row_cursor = 0usize;
-            for (b_idx, branch) in branches.iter().enumerate() {
+            for (orig_b_idx, branch) in branch_specs {
+                let b_idx = *orig_b_idx;
                 let text_src: &[f32] = if b_idx == 0 {
                     &payload.prompt_embeds
                 } else {
@@ -2360,61 +2699,6 @@ mod cuda_impl {
                 } else {
                     payload.null_prompt_seq_len
                 };
-
-                // Video embedder
-                if !branch.video_global.is_empty() {
-                    let v_cnt = branch.video_global.len();
-                    let v_ch = self.cfg.video_in_channels;
-                    let v_slice = &payload.video_tokens
-                        [branch.video_global.start * v_ch..branch.video_global.end * v_ch];
-                    let d_v = self.exec.upload_buf(&f32_to_le_bytes(v_slice)).map_err(map_strassen)?;
-                    let dst = streams_f32.ptr() + (row_cursor * width * 4) as u64;
-                    self.exec
-                        .linear_f32(d_v.ptr(), self.pre_adapter.video_w.ptr(), dst, v_cnt, width, v_ch)
-                        .map_err(map_strassen)?;
-                    self.exec
-                        .add_bias_f32(dst, self.pre_adapter.video_b.ptr(), v_cnt, width)
-                        .map_err(map_strassen)?;
-                    row_cursor += v_cnt;
-                }
-                // Audio embedder
-                if !branch.audio_global.is_empty() {
-                    let a_cnt = branch.audio_global.len();
-                    let a_ch = self.cfg.audio_in_channels;
-                    let a_w = self.pre_adapter.audio_w.as_ref().ok_or_else(|| {
-                        Magi2Error::Config("checkpoint missing pre_adapter.audio_embedder.weight".into())
-                    })?;
-                    let a_b = self.pre_adapter.audio_b.as_ref().ok_or_else(|| {
-                        Magi2Error::Config("checkpoint missing pre_adapter.audio_embedder.bias".into())
-                    })?;
-                    let a_slice = &payload.audio_latent
-                        [branch.audio_global.start * a_ch..branch.audio_global.end * a_ch];
-                    let d_a = self.exec.upload_buf(&f32_to_le_bytes(a_slice)).map_err(map_strassen)?;
-                    let dst = streams_f32.ptr() + (row_cursor * width * 4) as u64;
-                    self.exec
-                        .linear_f32(d_a.ptr(), a_w.ptr(), dst, a_cnt, width, a_ch)
-                        .map_err(map_strassen)?;
-                    self.exec
-                        .add_bias_f32(dst, a_b.ptr(), a_cnt, width)
-                        .map_err(map_strassen)?;
-                    row_cursor += a_cnt;
-                }
-                // Text embedder
-                if !branch.text_global.is_empty() {
-                    let t_cnt = branch.text_global.len();
-                    let t_ch = self.cfg.text_in_channels;
-                    let t_slice =
-                        &text_src[branch.text_global.start * t_ch..branch.text_global.end * t_ch];
-                    let d_t = self.exec.upload_buf(&f32_to_le_bytes(t_slice)).map_err(map_strassen)?;
-                    let dst = streams_f32.ptr() + (row_cursor * width * 4) as u64;
-                    self.exec
-                        .linear_f32(d_t.ptr(), self.pre_adapter.text_w.ptr(), dst, t_cnt, width, t_ch)
-                        .map_err(map_strassen)?;
-                    self.exec
-                        .add_bias_f32(dst, self.pre_adapter.text_b.ptr(), t_cnt, width)
-                        .map_err(map_strassen)?;
-                    row_cursor += t_cnt;
-                }
 
                 // Exact step sinusoidal time features sliced to this rank's shard.
                 let full_tf = build_step_time_features(
@@ -2436,36 +2720,107 @@ mod cuda_impl {
                     }
                     tf_for_branch = perm_tf;
                 }
-                local_time_f32.extend_from_slice(
-                    &tf_for_branch[branch.global_range.start * time_dim
-                        ..branch.global_range.end * time_dim],
-                );
-            }
+                let branch_tf = &tf_for_branch[branch.global_range.start * time_dim
+                    ..branch.global_range.end * time_dim];
+                let mut branch_row = 0usize;
 
-            if s_local > 0 && time_dim > 0 {
-                let d_tf = self
-                    .exec
-                    .upload_buf(&f32_to_le_bytes(&local_time_f32))
-                    .map_err(map_strassen)?;
-                self.exec
-                    .memcpy_2d_dtod(
-                        streams_f32.ptr(),
-                        width * 4,
-                        d_tf.ptr(),
-                        time_dim * 4,
-                        time_dim * 4,
-                        s_local,
-                    )
-                    .map_err(map_strassen)?;
+                // Helper to chunked-embed a modality slice, overwrite time channels, and cast to streams_bf16.
+                let mut embed_modality_chunks = |src_f32: &[f32],
+                                                 in_ch: usize,
+                                                 cnt: usize,
+                                                 w_ptr: u64,
+                                                 b_ptr: u64|
+                 -> Result<()> {
+                    let mut off = 0usize;
+                    while off < cnt {
+                        let take = (cnt - off).min(f32_chunk_cap);
+                        let sub = &src_f32[off * in_ch..(off + take) * in_ch];
+                        let d_in = self.exec.upload_buf(&f32_to_le_bytes(sub)).map_err(map_strassen)?;
+                        self.exec
+                            .linear_f32(d_in.ptr(), w_ptr, f32_chunk_a.ptr(), take, width, in_ch)
+                            .map_err(map_strassen)?;
+                        self.exec
+                            .add_bias_f32(f32_chunk_a.ptr(), b_ptr, take, width)
+                            .map_err(map_strassen)?;
+                        if time_dim > 0 {
+                            let tf_sub = &branch_tf
+                                [(branch_row + off) * time_dim..(branch_row + off + take) * time_dim];
+                            let d_tf = self
+                                .exec
+                                .upload_buf(&f32_to_le_bytes(tf_sub))
+                                .map_err(map_strassen)?;
+                            self.exec
+                                .memcpy_2d_dtod(
+                                    f32_chunk_a.ptr(),
+                                    width * 4,
+                                    d_tf.ptr(),
+                                    time_dim * 4,
+                                    time_dim * 4,
+                                    take,
+                                )
+                                .map_err(map_strassen)?;
+                        }
+                        let dst_bf16 =
+                            streams_bf16.ptr() + ((row_cursor + off) * width * 2) as u64;
+                        self.exec
+                            .cast_f32_to_bf16(f32_chunk_a.ptr(), dst_bf16, take * width)
+                            .map_err(map_strassen)?;
+                        off += take;
+                    }
+                    row_cursor += cnt;
+                    branch_row += cnt;
+                    Ok(())
+                };
+
+                // Video embedder
+                if !branch.video_global.is_empty() {
+                    let v_cnt = branch.video_global.len();
+                    let v_ch = self.cfg.video_in_channels;
+                    let v_slice = &payload.video_tokens
+                        [branch.video_global.start * v_ch..branch.video_global.end * v_ch];
+                    embed_modality_chunks(
+                        v_slice,
+                        v_ch,
+                        v_cnt,
+                        self.pre_adapter.video_w.ptr(),
+                        self.pre_adapter.video_b.ptr(),
+                    )?;
+                }
+                // Audio embedder
+                if !branch.audio_global.is_empty() {
+                    let a_cnt = branch.audio_global.len();
+                    let a_ch = self.cfg.audio_in_channels;
+                    let a_w = self.pre_adapter.audio_w.as_ref().ok_or_else(|| {
+                        Magi2Error::Config("checkpoint missing pre_adapter.audio_embedder.weight".into())
+                    })?;
+                    let a_b = self.pre_adapter.audio_b.as_ref().ok_or_else(|| {
+                        Magi2Error::Config("checkpoint missing pre_adapter.audio_embedder.bias".into())
+                    })?;
+                    let a_slice = &payload.audio_latent
+                        [branch.audio_global.start * a_ch..branch.audio_global.end * a_ch];
+                    embed_modality_chunks(a_slice, a_ch, a_cnt, a_w.ptr(), a_b.ptr())?;
+                }
+                // Text embedder
+                if !branch.text_global.is_empty() {
+                    let t_cnt = branch.text_global.len();
+                    let t_ch = self.cfg.text_in_channels;
+                    let t_slice =
+                        &text_src[branch.text_global.start * t_ch..branch.text_global.end * t_ch];
+                    embed_modality_chunks(
+                        t_slice,
+                        t_ch,
+                        t_cnt,
+                        self.pre_adapter.text_w.ptr(),
+                        self.pre_adapter.text_b.ptr(),
+                    )?;
+                }
             }
-            self.exec
-                .cast_f32_to_bf16(streams_f32.ptr(), streams_bf16.ptr(), s_local * width)
-                .map_err(map_strassen)?;
 
             // 2. Build & upload per-branch RoPE `(cos, sin)` tables once for all layers.
             let mut branch_ropes: Vec<(DitGpuBuf, DitGpuBuf, usize)> =
-                Vec::with_capacity(branches.len());
-            for (b_idx, branch) in branches.iter().enumerate() {
+                Vec::with_capacity(branch_specs.len());
+            for (orig_b_idx, branch) in branch_specs {
+                let b_idx = *orig_b_idx;
                 let text_len = if b_idx == 0 {
                     payload.prompt_seq_len
                 } else {
@@ -2509,22 +2864,33 @@ mod cuda_impl {
             let branch_in = self.exec.alloc_buf(s_local * c * 2).map_err(map_strassen)?;
             let x_norm = self.exec.alloc_buf(s_local * c * 2).map_err(map_strassen)?;
             let branch_out = self.exec.alloc_buf(s_local * c * 2).map_err(map_strassen)?;
-            let qkv_buf = self.exec.alloc_buf(s_local * total_qkv * 2).map_err(map_strassen)?;
-            let q_buf = self.exec.alloc_buf(s_local * q_size * 2).map_err(map_strassen)?;
-            let k_buf = self.exec.alloc_buf(s_local * kv_size * 2).map_err(map_strassen)?;
-            let v_buf = self.exec.alloc_buf(s_local * kv_size * 2).map_err(map_strassen)?;
-            let attn_out = self.exec.alloc_buf(s_local * q_size * 2).map_err(map_strassen)?;
-            let gate_f32 = self.exec.alloc_buf(s_local * hq * 4).map_err(map_strassen)?;
-            let x_f32_tmp = self.exec.alloc_buf(s_local * c * 4).map_err(map_strassen)?;
 
-            // mHC scratch buffers (only allocated when mHC is enabled)
-            let mhc_enabled = self.cfg.mhc.style != MhcStyle::None;
-            let hc_out = 2 * n_streams + n_streams * n_streams;
-            let mhc_normed_f32 = if mhc_enabled {
-                Some(self.exec.alloc_buf(s_local * width * 4).map_err(map_strassen)?)
+            let alloc_attn_bufs = |exec: &DitMoeGpuExecutor| -> Result<(
+                DitGpuBuf,
+                DitGpuBuf,
+                DitGpuBuf,
+                DitGpuBuf,
+                DitGpuBuf,
+                DitGpuBuf,
+            )> {
+                Ok((
+                    exec.alloc_buf(s_local * total_qkv * 2).map_err(map_strassen)?,
+                    exec.alloc_buf(s_local * q_size * 2).map_err(map_strassen)?,
+                    exec.alloc_buf(s_local * kv_size * 2).map_err(map_strassen)?,
+                    exec.alloc_buf(s_local * kv_size * 2).map_err(map_strassen)?,
+                    exec.alloc_buf(s_local * q_size * 2).map_err(map_strassen)?,
+                    exec.alloc_buf(s_local * hq * 4).map_err(map_strassen)?,
+                ))
+            };
+            let persistent_attn_bufs = if !self.scoped_low_vram {
+                Some(alloc_attn_bufs(&self.exec)?)
             } else {
                 None
             };
+
+            // mHC small control buffers (only allocated when mHC is enabled)
+            let mhc_enabled = self.cfg.mhc.style != MhcStyle::None;
+            let hc_out = 2 * n_streams + n_streams * n_streams;
             let mhc_all_f32 = if mhc_enabled {
                 Some(self.exec.alloc_buf(s_local * hc_out * 4).map_err(map_strassen)?)
             } else {
@@ -2551,7 +2917,7 @@ mod cuda_impl {
                 None
             };
 
-            // Dense / shared / modality FFN scratch buffers (sized to max intermediate width)
+            // Fixed-size chunked Dense / Shared / Modality FFN scratch buffers (saves ~4.7 GiB!)
             let max_inter = self
                 .cfg
                 .moe
@@ -2562,61 +2928,90 @@ mod cuda_impl {
                         .max(m.shared_expert_intermediate_size)
                         .max(m.modality_specific_expert_intermediate_size)
                 });
-            let ffn_gu_buf = self.exec.alloc_buf(s_local * 2 * max_inter * 2).map_err(map_strassen)?;
-            let ffn_act_buf = self.exec.alloc_buf(s_local * max_inter * 2).map_err(map_strassen)?;
-            let ffn_aux_out = self.exec.alloc_buf(s_local * c * 2).map_err(map_strassen)?;
+            let ffn_chunk_cap = self.ffn_chunk_tokens.min(s_local.max(1));
+            let ffn_gu_buf = self
+                .exec
+                .alloc_buf(ffn_chunk_cap * 2 * max_inter * 2)
+                .map_err(map_strassen)?;
+            let ffn_act_buf = self
+                .exec
+                .alloc_buf(ffn_chunk_cap * max_inter * 2)
+                .map_err(map_strassen)?;
+            let ffn_aux_out = self
+                .exec
+                .alloc_buf(ffn_chunk_cap * c * 2)
+                .map_err(map_strassen)?;
 
-            // MoE Head-EP buffers (only allocated when this model has MoE layers)
-            let moe_bufs = if let Some(ref moe) = self.cfg.moe {
-                let mid = moe.moe_hidden_size(c);
-                let d_head = moe.head_dim(c);
-                let owned_h = self.head_range.len();
-                let global_tokens_all: usize = branches.iter().map(|b| b.global_total).sum();
-                let split_buf = self.exec.alloc_buf(s_local * mid * 2).map_err(map_strassen)?;
-                let merge_in_buf = self.exec.alloc_buf(s_local * mid * 2).map_err(map_strassen)?;
-                let ep_in = if owned_h > 0 {
-                    Some(
-                        self.exec
-                            .alloc_buf(global_tokens_all * owned_h * d_head * 2)
-                            .map_err(map_strassen)?,
-                    )
+            // MoE Head-EP buffers (zero-copy `world_size == 1`, scoped under `scoped_low_vram`!)
+            let alloc_moe_bufs = |exec: &DitMoeGpuExecutor| -> Result<Option<(
+                DitGpuBuf,
+                DitGpuBuf,
+                Option<DitGpuBuf>,
+                Option<DitGpuBuf>,
+                Option<DitGpuBuf>,
+                Option<DitGpuBuf>,
+            )>> {
+                if let Some(ref moe) = self.cfg.moe {
+                    let mid = moe.moe_hidden_size(c);
+                    let d_head = moe.head_dim(c);
+                    let owned_h = self.head_range.len();
+                    let global_tokens_all: usize = branches.iter().map(|b| b.global_total).sum();
+                    let split_buf = exec.alloc_buf(s_local * mid * 2).map_err(map_strassen)?;
+                    let merge_in_buf = exec.alloc_buf(s_local * mid * 2).map_err(map_strassen)?;
+                    let need_ep = owned_h > 0 && self.world_size > 1;
+                    let ep_in = if need_ep {
+                        Some(
+                            exec.alloc_buf(global_tokens_all * owned_h * d_head * 2)
+                                .map_err(map_strassen)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let ep_out = if need_ep {
+                        Some(
+                            exec.alloc_buf(global_tokens_all * owned_h * d_head * 2)
+                                .map_err(map_strassen)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let need_contig = owned_h > 1;
+                    let head_x_contig = if need_contig {
+                        Some(
+                            exec.alloc_buf(global_tokens_all * d_head * 2)
+                                .map_err(map_strassen)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let head_y_contig = if need_contig {
+                        Some(
+                            exec.alloc_buf(global_tokens_all * d_head * 2)
+                                .map_err(map_strassen)?,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok(Some((
+                        split_buf,
+                        merge_in_buf,
+                        ep_in,
+                        ep_out,
+                        head_x_contig,
+                        head_y_contig,
+                    )))
                 } else {
-                    None
-                };
-                let ep_out = if owned_h > 0 {
-                    Some(
-                        self.exec
-                            .alloc_buf(global_tokens_all * owned_h * d_head * 2)
-                            .map_err(map_strassen)?,
-                    )
-                } else {
-                    None
-                };
-                let head_x_contig = if owned_h > 0 {
-                    Some(
-                        self.exec
-                            .alloc_buf(global_tokens_all * d_head * 2)
-                            .map_err(map_strassen)?,
-                    )
-                } else {
-                    None
-                };
-                let head_y_contig = if owned_h > 0 {
-                    Some(
-                        self.exec
-                            .alloc_buf(global_tokens_all * d_head * 2)
-                            .map_err(map_strassen)?,
-                    )
-                } else {
-                    None
-                };
-                Some((split_buf, merge_in_buf, ep_in, ep_out, head_x_contig, head_y_contig))
+                    Ok(None)
+                }
+            };
+            let persistent_moe_bufs = if !self.scoped_low_vram {
+                alloc_moe_bufs(&self.exec)?
             } else {
                 None
             };
 
             // 4. Initialize synchronized Rank-0 MagCache controller on step 0 if enabled.
-            if payload.magcache_skip_allowed && self.rank == 0 && payload.step_idx == 0 {
+            if magcache_allowed && self.rank == 0 && payload.step_idx == 0 {
                 let mc_cfg = match self.cfg.variant {
                     Magi2Variant::Preview114B => MagCacheConfig::conservative_preview(),
                     Magi2Variant::Flagship482B => MagCacheConfig::conservative_flagship(),
@@ -2662,8 +3057,9 @@ mod cuda_impl {
                     Self::run_mhc_pre(
                         &mut self.exec,
                         streams_bf16.ptr(),
-                        streams_f32.ptr(),
-                        mhc_normed_f32.as_ref().expect("mhc_normed").ptr(),
+                        f32_chunk_a.ptr(),
+                        f32_chunk_b.ptr(),
+                        f32_chunk_cap,
                         mhc_all_f32.as_ref().expect("mhc_all").ptr(),
                         mhc_pre_f32.as_ref().expect("mhc_pre").ptr(),
                         mhc_post_f32.as_ref().expect("mhc_post").ptr(),
@@ -2683,6 +3079,16 @@ mod cuda_impl {
 
                 // --- 5b. MagiAttention ---
                 {
+                    let scoped_attn = if persistent_attn_bufs.is_none() {
+                        Some(alloc_attn_bufs(&self.exec)?)
+                    } else {
+                        None
+                    };
+                    let (qkv_buf, q_buf, k_buf, v_buf, attn_out, gate_f32) = persistent_attn_bufs
+                        .as_ref()
+                        .or(scoped_attn.as_ref())
+                        .expect("attn_bufs");
+
                     let attn = &self.layers[layer_idx].attn;
                     Self::run_modality_rms_norm_bf16(
                         &self.exec,
@@ -2699,7 +3105,8 @@ mod cuda_impl {
                         Self::run_linear_g_to_f32(
                             &mut self.exec,
                             x_norm.ptr(),
-                            &x_f32_tmp,
+                            f32_chunk_a.ptr(),
+                            f32_chunk_cap,
                             gate_f32.ptr(),
                             slab_base,
                             lin_g,
@@ -2779,8 +3186,8 @@ mod cuda_impl {
                         && !payload.refiner_plans.is_empty();
 
                     let mut b_tok_off = 0usize;
-                    for (b_idx, branch) in branches.iter().enumerate() {
-                        let (d_cos, d_sin, rot_dim) = &branch_ropes[b_idx];
+                    for (local_b_idx, (orig_b_idx, branch)) in branch_specs.iter().enumerate() {
+                        let (d_cos, d_sin, rot_dim) = &branch_ropes[local_b_idx];
                         let rot_dim = *rot_dim;
                         let q_b = q_buf.ptr() + (b_tok_off * q_size * 2) as u64;
                         let k_b = k_buf.ptr() + (b_tok_off * kv_size * 2) as u64;
@@ -2835,7 +3242,7 @@ mod cuda_impl {
                         };
 
                         if is_local_window {
-                            let rp = &payload.refiner_plans[b_idx];
+                            let rp = &payload.refiner_plans[*orig_b_idx];
                             self.exec
                                 .attention_block_window_bf16(
                                     q_b,
@@ -2846,8 +3253,8 @@ mod cuda_impl {
                                     attn_cfg,
                                     &rp.block_q_starts,
                                     &rp.block_q_counts,
-                                    &refiner_kv_ptrs_per_branch[b_idx],
-                                    &refiner_kv_counts_per_branch[b_idx],
+                                    &refiner_kv_ptrs_per_branch[*orig_b_idx],
+                                    &refiner_kv_counts_per_branch[*orig_b_idx],
                                     rp.text_q_start,
                                     rp.text_q_count,
                                 )
@@ -2877,6 +3284,9 @@ mod cuda_impl {
                         &attn.linear_proj,
                         &branches,
                     )?;
+                    if scoped_attn.is_some() {
+                        self.exec.sync_compute().map_err(map_strassen)?;
+                    }
                 }
 
                 // --- 5c. Attention mHC post-update (or standard residual for Refiner) ---
@@ -2903,8 +3313,9 @@ mod cuda_impl {
                     Self::run_mhc_pre(
                         &mut self.exec,
                         streams_bf16.ptr(),
-                        streams_f32.ptr(),
-                        mhc_normed_f32.as_ref().expect("mhc_normed").ptr(),
+                        f32_chunk_a.ptr(),
+                        f32_chunk_b.ptr(),
+                        f32_chunk_cap,
                         mhc_all_f32.as_ref().expect("mhc_all").ptr(),
                         mhc_pre_f32.as_ref().expect("mhc_pre").ptr(),
                         mhc_post_f32.as_ref().expect("mhc_post").ptr(),
@@ -2942,30 +3353,21 @@ mod cuda_impl {
                             c,
                             zero_centered,
                         )?;
-                        Self::run_grouped_linear(
+                        Self::run_chunked_swiglu_ffn(
                             &mut self.exec,
                             x_norm.ptr(),
+                            branch_out.ptr(),
                             ffn_gu_buf.ptr(),
+                            ffn_act_buf.ptr(),
+                            ffn_aux_out.ptr(),
+                            ffn_chunk_cap,
                             slab_base,
                             gate_up,
-                            &branches,
-                        )?;
-                        self.exec
-                            .swiglu7_bf16(
-                                ffn_gu_buf.ptr(),
-                                ffn_act_buf.ptr(),
-                                s_local,
-                                inter,
-                                *interleaved,
-                            )
-                            .map_err(map_strassen)?;
-                        Self::run_grouped_linear(
-                            &mut self.exec,
-                            ffn_act_buf.ptr(),
-                            branch_out.ptr(),
-                            slab_base,
                             down,
                             &branches,
+                            inter,
+                            *interleaved,
+                            false,
                         )?;
                     }
                     MlpLayerLayout::MoE {
@@ -3000,6 +3402,11 @@ mod cuda_impl {
                             zero_centered,
                         )?;
 
+                        let scoped_moe = if persistent_moe_bufs.is_none() {
+                            alloc_moe_bufs(&self.exec)?
+                        } else {
+                            None
+                        };
                         let (
                             split_buf,
                             merge_in_buf,
@@ -3007,7 +3414,10 @@ mod cuda_impl {
                             ep_out_opt,
                             head_x_opt,
                             head_y_opt,
-                        ) = moe_bufs.as_ref().expect("moe_bufs");
+                        ) = persistent_moe_bufs
+                            .as_ref()
+                            .or(scoped_moe.as_ref())
+                            .expect("moe_bufs");
 
                         // 1. Optional `split_linear`
                         let split_out_ptr = if let Some(sl) = split_linear {
@@ -3024,26 +3434,31 @@ mod cuda_impl {
                             x_norm.ptr()
                         };
 
-                        // 2. Head-EP All-to-All forward per branch -> contiguous `[S_all, H_r, d_head]`
-                        if let (Some(ep_in), Some(ep_out), Some(head_x), Some(head_y)) =
-                            (ep_in_opt, ep_out_opt, head_x_opt, head_y_opt)
-                        {
-                            let mut local_off = 0usize;
-                            let mut global_off = 0usize;
-                            for branch in &branches {
-                                self.exec
-                                    .moe_head_ep_all_to_all_fwd(
-                                        split_out_ptr + (local_off * mid * 2) as u64,
-                                        ep_in.ptr()
-                                            + (global_off * owned_h * d_head * 2) as u64,
-                                        branch.global_total,
-                                        num_heads,
-                                        d_head,
-                                    )
-                                    .map_err(map_strassen)?;
-                                local_off += branch.local_len;
-                                global_off += branch.global_total;
-                            }
+                        // 2. Head-EP All-to-All forward (zero-copy alias when `world_size == 1`!)
+                        if owned_h > 0 {
+                            let (heads_in_base, heads_out_base) = if self.world_size > 1 {
+                                let ep_in = ep_in_opt.as_ref().expect("ep_in");
+                                let ep_out = ep_out_opt.as_ref().expect("ep_out");
+                                let mut local_off = 0usize;
+                                let mut global_off = 0usize;
+                                for branch in &branches {
+                                    self.exec
+                                        .moe_head_ep_all_to_all_fwd(
+                                            split_out_ptr + (local_off * mid * 2) as u64,
+                                            ep_in.ptr()
+                                                + (global_off * owned_h * d_head * 2) as u64,
+                                            branch.global_total,
+                                            num_heads,
+                                            d_head,
+                                        )
+                                        .map_err(map_strassen)?;
+                                    local_off += branch.local_len;
+                                    global_off += branch.global_total;
+                                }
+                                (ep_in.ptr(), ep_out.ptr())
+                            } else {
+                                (split_out_ptr, merge_in_buf.ptr())
+                            };
 
                             // 3. Execute each owned MoE head via `DitMoeGpuExecutor::moe_head_forward`
                             //    over double-buffered `ThreeTierWeightBank` slabs!
@@ -3059,11 +3474,12 @@ mod cuda_impl {
 
                             for local_h in 0..owned_h {
                                 let head_in_ptr = if owned_h == 1 {
-                                    ep_in.ptr()
+                                    heads_in_base
                                 } else {
+                                    let head_x = head_x_opt.as_ref().expect("head_x");
                                     self.exec
                                         .copy_strided(
-                                            ep_in.ptr() + (local_h * d_head * 2) as u64,
+                                            heads_in_base + (local_h * d_head * 2) as u64,
                                             head_x.ptr(),
                                             &[global_tokens_all as i64, d_head as i64],
                                             &[(owned_h * d_head) as i64, 1],
@@ -3073,9 +3489,9 @@ mod cuda_impl {
                                     head_x.ptr()
                                 };
                                 let head_out_ptr = if owned_h == 1 {
-                                    ep_out.ptr()
+                                    heads_out_base
                                 } else {
-                                    head_y.ptr()
+                                    head_y_opt.as_ref().expect("head_y").ptr()
                                 };
 
                                 let router_w = router_weights[local_h].resolve(slab_base);
@@ -3099,9 +3515,9 @@ mod cuda_impl {
                                 if owned_h > 1 {
                                     self.exec
                                         .memcpy_2d_dtod(
-                                            ep_out.ptr() + (local_h * d_head * 2) as u64,
+                                            heads_out_base + (local_h * d_head * 2) as u64,
                                             owned_h * d_head * 2,
-                                            head_y.ptr(),
+                                            head_out_ptr,
                                             d_head * 2,
                                             d_head * 2,
                                             global_tokens_all,
@@ -3110,22 +3526,25 @@ mod cuda_impl {
                                 }
                             }
 
-                            // 4. Head-EP All-to-All backward per branch -> `[S_r, H_moe, d_head]`
-                            let mut local_off = 0usize;
-                            let mut global_off = 0usize;
-                            for branch in &branches {
-                                self.exec
-                                    .moe_head_ep_all_to_all_bwd(
-                                        ep_out.ptr()
-                                            + (global_off * owned_h * d_head * 2) as u64,
-                                        merge_in_buf.ptr() + (local_off * mid * 2) as u64,
-                                        branch.global_total,
-                                        num_heads,
-                                        d_head,
-                                    )
-                                    .map_err(map_strassen)?;
-                                local_off += branch.local_len;
-                                global_off += branch.global_total;
+                            // 4. Head-EP All-to-All backward per branch (no-op when `world_size == 1`)
+                            if self.world_size > 1 {
+                                let ep_out = ep_out_opt.as_ref().expect("ep_out");
+                                let mut local_off = 0usize;
+                                let mut global_off = 0usize;
+                                for branch in &branches {
+                                    self.exec
+                                        .moe_head_ep_all_to_all_bwd(
+                                            ep_out.ptr()
+                                                + (global_off * owned_h * d_head * 2) as u64,
+                                            merge_in_buf.ptr() + (local_off * mid * 2) as u64,
+                                            branch.global_total,
+                                            num_heads,
+                                            d_head,
+                                        )
+                                        .map_err(map_strassen)?;
+                                    local_off += branch.local_len;
+                                    global_off += branch.global_total;
+                                }
                             }
                         } else {
                             // Rank owns 0 MoE heads (`world_size > num_heads`): still participates
@@ -3171,67 +3590,47 @@ mod cuda_impl {
                                 .map_err(map_strassen)?;
                         }
 
-                        // 6. Shared expert -> accumulate into `branch_out`
+                        if scoped_moe.is_some() {
+                            self.exec.sync_compute().map_err(map_strassen)?;
+                        }
+
+                        // 6. Chunked Shared expert -> accumulate into `branch_out`
                         let sh_inter = moe_cfg.shared_expert_intermediate_size;
-                        Self::run_grouped_linear(
+                        Self::run_chunked_swiglu_ffn(
                             &mut self.exec,
                             x_norm.ptr(),
+                            branch_out.ptr(),
                             ffn_gu_buf.ptr(),
+                            ffn_act_buf.ptr(),
+                            ffn_aux_out.ptr(),
+                            ffn_chunk_cap,
                             slab_base,
                             &[*shared_gate_up],
-                            &branches,
-                        )?;
-                        self.exec
-                            .swiglu7_bf16(
-                                ffn_gu_buf.ptr(),
-                                ffn_act_buf.ptr(),
-                                s_local,
-                                sh_inter,
-                                *shared_interleaved,
-                            )
-                            .map_err(map_strassen)?;
-                        Self::run_grouped_linear(
-                            &mut self.exec,
-                            ffn_act_buf.ptr(),
-                            ffn_aux_out.ptr(),
-                            slab_base,
                             &[*shared_down],
                             &branches,
+                            sh_inter,
+                            *shared_interleaved,
+                            true,
                         )?;
-                        self.exec
-                            .add_residual_bf16(branch_out.ptr(), ffn_aux_out.ptr(), s_local, c)
-                            .map_err(map_strassen)?;
 
-                        // 7. Modality-specific shared experts -> accumulate into `branch_out`
+                        // 7. Chunked Modality-specific shared experts -> accumulate into `branch_out`
                         let mod_inter = moe_cfg.modality_specific_expert_intermediate_size;
-                        Self::run_grouped_linear(
+                        Self::run_chunked_swiglu_ffn(
                             &mut self.exec,
                             x_norm.ptr(),
+                            branch_out.ptr(),
                             ffn_gu_buf.ptr(),
-                            slab_base,
-                            modality_gate_up,
-                            &branches,
-                        )?;
-                        self.exec
-                            .swiglu7_bf16(
-                                ffn_gu_buf.ptr(),
-                                ffn_act_buf.ptr(),
-                                s_local,
-                                mod_inter,
-                                *shared_interleaved,
-                            )
-                            .map_err(map_strassen)?;
-                        Self::run_grouped_linear(
-                            &mut self.exec,
                             ffn_act_buf.ptr(),
                             ffn_aux_out.ptr(),
+                            ffn_chunk_cap,
                             slab_base,
+                            modality_gate_up,
                             modality_down,
                             &branches,
+                            mod_inter,
+                            *shared_interleaved,
+                            true,
                         )?;
-                        self.exec
-                            .add_residual_bf16(branch_out.ptr(), ffn_aux_out.ptr(), s_local, c)
-                            .map_err(map_strassen)?;
                     }
                 }
 
@@ -3261,7 +3660,7 @@ mod cuda_impl {
                 // --- 5g. First-Block Residual Cache (`--magcache`) right after Layer 1 ---
                 let tail_dense_start = num_layers.saturating_sub(2);
                 let last_moe_layer = num_layers.saturating_sub(3);
-                if payload.magcache_skip_allowed
+                if magcache_allowed
                     && layer_idx == 1
                     && num_layers >= 5
                     && self.cfg.moe.is_some()
@@ -3350,13 +3749,17 @@ mod cuda_impl {
                 layer_idx += 1;
             }
 
-            // 6. PostAdapter on GPU (F32) -> download ONLY this rank's local video & audio velocities.
-            self.exec
-                .cast_bf16_to_f32(streams_bf16.ptr(), streams_f32.ptr(), s_local * width)
-                .map_err(map_strassen)?;
-            let post_norm_f32 = self.exec.alloc_buf(s_local * width * 4).map_err(map_strassen)?;
+            // Free per-layer attention/MoE buffers before chunked PostAdapter.
+            drop(persistent_attn_bufs);
+            drop(persistent_moe_bufs);
+
+            // 6. Chunked PostAdapter on GPU (F32) -> download ONLY this rank's local video & audio velocities.
             let v_out_ch = self.cfg.video_in_channels;
             let a_out_ch = self.cfg.audio_in_channels;
+            let d_out_chunk = self
+                .exec
+                .alloc_buf(f32_chunk_cap * v_out_ch.max(a_out_ch) * 4)
+                .map_err(map_strassen)?;
 
             let mut cond_video_tokens = Vec::new();
             let mut cond_audio_tokens = Vec::new();
@@ -3364,43 +3767,56 @@ mod cuda_impl {
             let mut uncond_audio_tokens = Vec::new();
 
             let mut tok_cursor = 0usize;
-            for (b_idx, branch) in branches.iter().enumerate() {
+            for (orig_b_idx, branch) in branch_specs {
+                let b_idx = *orig_b_idx;
                 let v_cnt = branch.video_global.len();
                 let a_cnt = branch.audio_global.len();
                 let t_cnt = branch.text_global.len();
 
                 if v_cnt > 0 {
-                    let src = streams_f32.ptr() + (tok_cursor * width * 4) as u64;
                     let norm_w = self.post_adapter.final_norm_video.as_ref().map(DitGpuBuf::ptr);
-                    self.exec
-                        .rms_norm_f32(
-                            src,
-                            norm_w,
-                            post_norm_f32.ptr(),
-                            v_cnt,
-                            width,
-                            MAGI2_NORM_EPS,
-                            zero_centered,
-                        )
-                        .map_err(map_strassen)?;
-                    let d_vout = self.exec.alloc_buf(v_cnt * v_out_ch * 4).map_err(map_strassen)?;
-                    self.exec
-                        .linear_f32(
-                            post_norm_f32.ptr(),
-                            self.post_adapter.final_linear_video.ptr(),
-                            d_vout.ptr(),
-                            v_cnt,
-                            v_out_ch,
-                            width,
-                        )
-                        .map_err(map_strassen)?;
-                    let mut raw = vec![0u8; v_cnt * v_out_ch * 4];
-                    self.exec.download_from(&d_vout, 0, &mut raw).map_err(map_strassen)?;
-                    let vals = le_bytes_to_f32(&raw);
+                    let lin_w = self.post_adapter.final_linear_video.ptr();
+                    let mut out_vals = Vec::with_capacity(v_cnt * v_out_ch);
+                    let mut off = 0usize;
+                    while off < v_cnt {
+                        let take = (v_cnt - off).min(f32_chunk_cap);
+                        let src_bf16 =
+                            streams_bf16.ptr() + ((tok_cursor + off) * width * 2) as u64;
+                        self.exec
+                            .cast_bf16_to_f32(src_bf16, f32_chunk_a.ptr(), take * width)
+                            .map_err(map_strassen)?;
+                        self.exec
+                            .rms_norm_f32(
+                                f32_chunk_a.ptr(),
+                                norm_w,
+                                f32_chunk_b.ptr(),
+                                take,
+                                width,
+                                MAGI2_NORM_EPS,
+                                zero_centered,
+                            )
+                            .map_err(map_strassen)?;
+                        self.exec
+                            .linear_f32(
+                                f32_chunk_b.ptr(),
+                                lin_w,
+                                d_out_chunk.ptr(),
+                                take,
+                                v_out_ch,
+                                width,
+                            )
+                            .map_err(map_strassen)?;
+                        let mut raw = vec![0u8; take * v_out_ch * 4];
+                        self.exec
+                            .download_from(&d_out_chunk, 0, &mut raw)
+                            .map_err(map_strassen)?;
+                        out_vals.extend_from_slice(&le_bytes_to_f32(&raw));
+                        off += take;
+                    }
                     if b_idx == 0 {
-                        cond_video_tokens = vals;
+                        cond_video_tokens = out_vals;
                     } else {
-                        uncond_video_tokens = vals;
+                        uncond_video_tokens = out_vals;
                     }
                 }
                 tok_cursor += v_cnt;
@@ -3411,37 +3827,48 @@ mod cuda_impl {
                             "checkpoint missing post_adapter.final_linear_audio.weight".into(),
                         )
                     })?;
-                    let src = streams_f32.ptr() + (tok_cursor * width * 4) as u64;
                     let norm_w = self.post_adapter.final_norm_audio.as_ref().map(DitGpuBuf::ptr);
-                    self.exec
-                        .rms_norm_f32(
-                            src,
-                            norm_w,
-                            post_norm_f32.ptr(),
-                            a_cnt,
-                            width,
-                            MAGI2_NORM_EPS,
-                            zero_centered,
-                        )
-                        .map_err(map_strassen)?;
-                    let d_aout = self.exec.alloc_buf(a_cnt * a_out_ch * 4).map_err(map_strassen)?;
-                    self.exec
-                        .linear_f32(
-                            post_norm_f32.ptr(),
-                            a_lin.ptr(),
-                            d_aout.ptr(),
-                            a_cnt,
-                            a_out_ch,
-                            width,
-                        )
-                        .map_err(map_strassen)?;
-                    let mut raw = vec![0u8; a_cnt * a_out_ch * 4];
-                    self.exec.download_from(&d_aout, 0, &mut raw).map_err(map_strassen)?;
-                    let vals = le_bytes_to_f32(&raw);
+                    let mut out_vals = Vec::with_capacity(a_cnt * a_out_ch);
+                    let mut off = 0usize;
+                    while off < a_cnt {
+                        let take = (a_cnt - off).min(f32_chunk_cap);
+                        let src_bf16 =
+                            streams_bf16.ptr() + ((tok_cursor + off) * width * 2) as u64;
+                        self.exec
+                            .cast_bf16_to_f32(src_bf16, f32_chunk_a.ptr(), take * width)
+                            .map_err(map_strassen)?;
+                        self.exec
+                            .rms_norm_f32(
+                                f32_chunk_a.ptr(),
+                                norm_w,
+                                f32_chunk_b.ptr(),
+                                take,
+                                width,
+                                MAGI2_NORM_EPS,
+                                zero_centered,
+                            )
+                            .map_err(map_strassen)?;
+                        self.exec
+                            .linear_f32(
+                                f32_chunk_b.ptr(),
+                                a_lin.ptr(),
+                                d_out_chunk.ptr(),
+                                take,
+                                a_out_ch,
+                                width,
+                            )
+                            .map_err(map_strassen)?;
+                        let mut raw = vec![0u8; take * a_out_ch * 4];
+                        self.exec
+                            .download_from(&d_out_chunk, 0, &mut raw)
+                            .map_err(map_strassen)?;
+                        out_vals.extend_from_slice(&le_bytes_to_f32(&raw));
+                        off += take;
+                    }
                     if b_idx == 0 {
-                        cond_audio_tokens = vals;
+                        cond_audio_tokens = out_vals;
                     } else {
-                        uncond_audio_tokens = vals;
+                        uncond_audio_tokens = out_vals;
                     }
                 }
                 tok_cursor += a_cnt + t_cnt;
@@ -3458,9 +3885,11 @@ mod cuda_impl {
             metrics.ram_resident_slabs =
                 self.non_routed_bank.ram_slab_count() + self.routed_bank.ram_slab_count();
 
+            let first_shard = branch_specs[0].1.clone();
+            let second_shard = branch_specs.get(1).map(|(_, b)| b.clone());
             Ok(RankStepOutput {
-                cond_shard,
-                uncond_shard,
+                cond_shard: first_shard,
+                uncond_shard: second_shard,
                 cond_video_tokens,
                 cond_audio_tokens,
                 uncond_video_tokens,

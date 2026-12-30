@@ -170,9 +170,19 @@ pub fn moe_topk_sigmoid_biased_f32(
     })
 }
 
-/// Exact CPU reference for `mhc_sinkhorn20_4x4`: 20-iteration Sinkhorn-Knopp doubly-stochastic
-/// projection of `[num_tokens, 4, 4]` logits into positive matrices with unit row and column sums.
+/// Exact CPU reference for `mhc_sinkhorn20_4x4` (Preview global-max `exp(h - amax)` init).
 pub fn mhc_sinkhorn20_4x4_f32(logits: &[f32], num_tokens: usize) -> Result<Vec<f32>> {
+    mhc_sinkhorn20_4x4_with_mode_f32(logits, num_tokens, false)
+}
+
+/// Exact CPU reference for `mhc_sinkhorn20_4x4` supporting both Preview (`row_softmax_init = false`,
+/// global-max `exp(h - amax)`) and Flagship (`row_softmax_init = true`, per-row `softmax(h) + 1e-12`),
+/// followed by 20 iterations of column-first then row-second Sinkhorn normalization.
+pub fn mhc_sinkhorn20_4x4_with_mode_f32(
+    logits: &[f32],
+    num_tokens: usize,
+    row_softmax_init: bool,
+) -> Result<Vec<f32>> {
     let expected = num_tokens
         .checked_mul(16)
         .ok_or_else(|| Error::Config("mhc_sinkhorn20_4x4_f32: size overflow".into()))?;
@@ -187,39 +197,63 @@ pub fn mhc_sinkhorn20_4x4_f32(logits: &[f32], num_tokens: usize) -> Result<Vec<f
 
     for tok in 0..num_tokens {
         let src = &logits[tok * 16..(tok + 1) * 16];
-        let mut m = [[0.0_f32; 4]; 4];
-        for r in 0..4 {
-            let mut rmax = f32::NEG_INFINITY;
-            for c in 0..4 {
-                let v = src[r * 4 + c];
-                if v.is_finite() {
-                    rmax = rmax.max(v);
-                }
-            }
-            if !rmax.is_finite() {
-                m[r] = [0.25_f32; 4];
-            } else {
+        let mut m = [[0.25_f32; 4]; 4];
+        if row_softmax_init {
+            for r in 0..4 {
+                let mut rmax = f32::NEG_INFINITY;
                 for c in 0..4 {
                     let v = src[r * 4 + c];
-                    let e = if v.is_finite() { (v - rmax).exp() } else { 0.0_f32 };
-                    m[r][c] = if e.is_finite() { e } else { 0.0_f32 };
+                    if v.is_finite() {
+                        rmax = rmax.max(v);
+                    }
+                }
+                if !rmax.is_finite() {
+                    m[r] = [0.25_f32 + EPS; 4];
+                } else {
+                    for c in 0..4 {
+                        let v = src[r * 4 + c];
+                        let e = if v.is_finite() { (v - rmax).exp() } else { 0.0_f32 };
+                        m[r][c] = if e.is_finite() { e } else { 0.0_f32 };
+                    }
+                    let sum = (m[r][0] + m[r][1]) + (m[r][2] + m[r][3]);
+                    let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.25_f32 };
+                    for v in &mut m[r] {
+                        *v = *v * inv + EPS;
+                    }
+                }
+            }
+        } else {
+            let mut gmax = f32::NEG_INFINITY;
+            for &v in src {
+                if v.is_finite() {
+                    gmax = gmax.max(v);
+                }
+            }
+            if gmax.is_finite() {
+                for r in 0..4 {
+                    for c in 0..4 {
+                        let v = src[r * 4 + c];
+                        let e = if v.is_finite() { (v - gmax).exp() } else { 0.0_f32 };
+                        m[r][c] = if e.is_finite() { e } else { 0.0_f32 };
+                    }
                 }
             }
         }
 
         for _ in 0..MHC_SINKHORN_ITERS {
-            for row in &mut m {
-                let sum = (row[0] + row[1]) + (row[2] + row[3]);
-                let inv = 1.0_f32 / (sum + EPS);
-                for v in row.iter_mut() {
-                    *v *= inv;
-                }
-            }
+            // Column norm first (dim=-2), then row norm (dim=-1) — matches SandAI MAGI-2 verbatim.
             for c in 0..4 {
                 let sum = (m[0][c] + m[1][c]) + (m[2][c] + m[3][c]);
                 let inv = 1.0_f32 / (sum + EPS);
                 for row in &mut m {
                     row[c] *= inv;
+                }
+            }
+            for row in &mut m {
+                let sum = (row[0] + row[1]) + (row[2] + row[3]);
+                let inv = 1.0_f32 / (sum + EPS);
+                for v in row.iter_mut() {
+                    *v *= inv;
                 }
             }
         }
@@ -1002,9 +1036,39 @@ mod tests {
             for c in 0..channels {
                 let sum_before: f32 = (0..4).map(|s| x[(t * 4 + s) * channels + c]).sum();
                 let sum_after: f32 = (0..4).map(|s| updated[(t * 4 + s) * channels + c]).sum();
+                // Sinkhorn ends on row normalization (matching SandAI MAGI-2 verbatim), so column
+                // sums converge to `1 ± 1e-4` after 20 iters, giving stream-sum error `<= 5e-4`.
                 assert!(
-                    (sum_before - sum_after).abs() < 1e-4,
+                    (sum_before - sum_after).abs() < 5e-4,
                     "doubly-stochastic mHC must conserve stream sum ({sum_before} vs {sum_after})"
+                );
+            }
+        }
+
+        // Regression test on real trained MAGI-2 Preview L12.attn near-rank-deficient logits:
+        // global-max exp + col-then-row Sinkhorn yields `m[3,3] ≈ 2.57e-4` (whereas per-row exp
+        // + row-then-col blew up to `0.6751`, a 2,700x error).
+        let l12_logits = [
+            -13.67_f32, 18.26, -14.09, 16.03,
+            -0.65, -17.42, 0.20, -17.75,
+            -0.50, -16.87, -0.35, -17.00,
+            1.19, -15.85, -0.88, -13.06,
+        ];
+        let l12_preview = mhc_sinkhorn20_4x4_with_mode_f32(&l12_logits, 1, false).unwrap();
+        assert!(
+            l12_preview[15] < 1e-3,
+            "Preview global-max Sinkhorn m[3,3] should be ~2.57e-4, got {}",
+            l12_preview[15]
+        );
+        // Flagship row-softmax+eps init produces finite non-negative row-normalized matrices.
+        let flagship = mhc_sinkhorn20_4x4_with_mode_f32(&logits, tokens, true).unwrap();
+        for tok in 0..tokens {
+            let m = &flagship[tok * 16..(tok + 1) * 16];
+            for r in 0..4 {
+                let row_sum: f32 = (0..4).map(|c| m[r * 4 + c]).sum();
+                assert!(
+                    (row_sum - 1.0).abs() < 1e-4,
+                    "flagship tok {tok} row {r} sum {row_sum} != 1"
                 );
             }
         }

@@ -49,7 +49,8 @@ use crate::engine::{CaptureSegmentError, CudaEngineInner, Engine, GraphSlotKey, 
 use crate::exec::dit_moe_kernels::{
     attention_apply_sinks_gate_bf16, bf16_to_f32, exact_sigmoid_f32, f32_to_bf16_rn,
     flash_attention_bf16_lse_ref, int4_convrot_unpack_to_int8_ref, kron_regular_h4_256_f32,
-    mhc_post_update4_bf16, mhc_pre_mix4_bf16, mhc_sinkhorn20_4x4_f32, moe_gather_bf16_ref,
+    mhc_post_update4_bf16, mhc_pre_mix4_bf16, mhc_sinkhorn20_4x4_f32,
+    mhc_sinkhorn20_4x4_with_mode_f32, moe_gather_bf16_ref,
     moe_topk_sigmoid_biased_f32, swiglu7_bf16, swiglu7_convrot256_quantize_int8_bf16,
 };
 #[cfg(feature = "cuda")]
@@ -2310,14 +2311,20 @@ impl DitMoeGpuExecutor {
         logits_f32: CuDevicePtr,
         out_f32: CuDevicePtr,
         num_tokens: usize,
+        row_softmax_init: bool,
     ) -> Result<()> {
         if num_tokens == 0 {
             return Ok(());
         }
         self.engine.bind_current_thread_context()?;
         let cuda = self.engine.cuda_inner()?;
-        cuda.ops()
-            .mhc_sinkhorn20_4x4(logits_f32, out_f32, num_tokens as i64, cuda.compute_stream())
+        cuda.ops().mhc_sinkhorn20_4x4(
+            logits_f32,
+            out_f32,
+            num_tokens as i64,
+            row_softmax_init,
+            cuda.compute_stream(),
+        )
     }
 
     /// 4-stream pre-mix `out[t, c] = sum_{s=0..4} h_pre[t, s] * x[t, s, c]` (BF16 I/O, FP32 weights).
@@ -3377,14 +3384,24 @@ impl DitMoeGpuExecutor {
         });
 
         // --------------------------------------------------------------------
-        // 3. mhc_sinkhorn20_4x4
+        // 3. mhc_sinkhorn20_4x4 (both Preview global-max exp & Flagship row-softmax+eps modes)
         // --------------------------------------------------------------------
         let (mhc_s, mhc_c) = (24usize, 128usize);
         let sink_logits: Vec<f32> = (0..mhc_s * 16).map(|_| next_f32() * 2.5).collect();
         let ref_h_res = mhc_sinkhorn20_4x4_f32(&sink_logits, mhc_s)?;
+        let ref_h_res_flagship = mhc_sinkhorn20_4x4_with_mode_f32(&sink_logits, mhc_s, true)?;
         let d_sink_logits = alloc_u8(&f32_to_bytes(&sink_logits))?;
         let d_h_res = alloc_zero(mhc_s * 16 * 4)?;
-        ops.mhc_sinkhorn20_4x4(d_sink_logits.ptr(), d_h_res.ptr(), mhc_s as i64, stream)?;
+        ops.mhc_sinkhorn20_4x4(d_sink_logits.ptr(), d_h_res.ptr(), mhc_s as i64, true, stream)?;
+        let mut raw_h_res_flagship = vec![0u8; mhc_s * 16 * 4];
+        d_h_res.download_at_sync(0, &mut raw_h_res_flagship, stream)?;
+        let got_h_res_flagship = bytes_to_f32(&raw_h_res_flagship);
+        let flagship_err = got_h_res_flagship
+            .iter()
+            .zip(ref_h_res_flagship.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        ops.mhc_sinkhorn20_4x4(d_sink_logits.ptr(), d_h_res.ptr(), mhc_s as i64, false, stream)?;
         let mut raw_h_res = vec![0u8; mhc_s * 16 * 4];
         d_h_res.download_at_sync(0, &mut raw_h_res, stream)?;
         let got_h_res = bytes_to_f32(&raw_h_res);
@@ -3392,13 +3409,14 @@ impl DitMoeGpuExecutor {
             .iter()
             .zip(ref_h_res.iter())
             .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
+            .fold(0.0_f32, f32::max)
+            .max(flagship_err);
         entries.push(KernelParityEntry {
             kernel_name: "mhc_sinkhorn20_4x4".to_owned(),
             passed: h_res_err <= 1e-5,
             max_abs_err: h_res_err,
             tolerance: 1e-5,
-            detail: format!("tokens={mhc_s}, max_abs_err={h_res_err:.3e}"),
+            detail: format!("tokens={mhc_s}, preview_and_flagship_max_abs_err={h_res_err:.3e}"),
         });
 
         // --------------------------------------------------------------------
@@ -3708,7 +3726,7 @@ impl DitMoeGpuExecutor {
         // CUDA Graph Capture & Replay Bit-Equivalence across the MAGI-2 chain
         // --------------------------------------------------------------------
         let launch_chain = || -> Result<()> {
-            ops.mhc_sinkhorn20_4x4(d_sink_logits.ptr(), d_h_res.ptr(), mhc_s as i64, stream)?;
+            ops.mhc_sinkhorn20_4x4(d_sink_logits.ptr(), d_h_res.ptr(), mhc_s as i64, false, stream)?;
             ops.mhc_pre_mix4(
                 d_mhc_x.ptr(),
                 d_mhc_h_pre.ptr(),
