@@ -1783,7 +1783,7 @@ impl Publisher {
         lock.lock().map_err(io_failure)?;
         let packages = service.engine.packages_root(service.catalog.root(), &request.package).map_err(io_failure)?;
         let gen_dir = packages.join(&identity);
-        if !gen_dir.join("generation.json").is_file() {
+        if !installed_whole(&gen_dir, &identity) {
             if gen_dir.exists() {
                 fs::remove_dir_all(&gen_dir).map_err(io_failure)?;
             }
@@ -3560,7 +3560,7 @@ pub(crate) fn publish_native_generation(
     native: &crate::native_executor::NativeExecutor,
 ) -> Result<(), Failure> {
     let dir = generations.join(identity);
-    if dir.join("generation.json").is_file() {
+    if installed_whole(&dir, identity) {
         return Ok(());
     }
     if dir.exists() {
@@ -3838,9 +3838,27 @@ fn kept_card(generation: &Path) -> Option<Card> {
     Card::sent(&fs::read(generation.join(CARD)).ok()?, "").ok()
 }
 
-/// Nothing is loaded from a generation without its checked release (`Catalog::resolve`): one from before is installed anew.
-pub(crate) fn has_release(generation: &Path) -> bool {
-    kept_card(generation).is_some()
+/// Whether what `record` in `generation` runs is what the checked release beside it says: its module, and its interface, also as its workers
+/// read it. Nothing else is loaded (`Catalog::resolve`), and an installation from before is written anew. A built-in's code is this Cozy's
+/// own, so its interface isn't worked out again each time it's looked up.
+pub(crate) fn as_released(generation: &Path, record: &crate::catalog::Generation) -> bool {
+    let Some(card) = kept_card(generation) else { return false };
+    let native = record.native_executor.as_ref();
+    let module = native.and_then(|native| native.wasm_module()).map(|(_, sha256)| sha256.to_owned());
+    let interface = record.builtin()
+        || record.interface == card.interface
+        || execution_interface(&record.package, &card.interface, native).is_ok_and(|interface| interface == record.interface);
+    let for_workers = match fs::read(generation.join(INTERFACE)) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).is_ok_and(|written| written == record.interface),
+        // `HeldGeneration::interface_file` writes it from the record.
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    };
+    module == card.module.map(|module| module.sha256) && interface && for_workers
+}
+
+/// The installation `identity` in `generation` is whole and as released, so it stays as it is.
+fn installed_whole(generation: &Path, identity: &str) -> bool {
+    crate::catalog::Generation::read(generation, identity).is_ok_and(|record| as_released(generation, &record))
 }
 
 /// `release`'s install plan, read at its Hub and held to `pinned`, a release digest (empty: none; `xs-196`, `xs-247`).
@@ -3857,6 +3875,8 @@ fn hub_card(catalog: &Catalog, package: &str, release: &str, pinned: &str) -> Re
     let card = Card::of(taken, pinned).map_err(|why| {
         ("release_changed", format!("{package}@{release} at {} isn't the release this run was pinned to: {why}. A published release never changes, so nothing of it is used", catalog.origin()))
     })?;
+    release::of(&card.interface, package, release)
+        .map_err(|why| ("release_changed", format!("{package}@{release} at {} isn't what the Hub gave: {why}", catalog.origin())))?;
     Ok(Card { url, ..card })
 }
 
@@ -5446,7 +5466,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (kept, fits) in [(serde_json::to_vec(&genuine).unwrap(), true), (serde_json::to_vec(&mixed).unwrap(), false), (json!({"interface": manifest("run"), "digest": digest}).to_string().into_bytes(), false)] {
             fs::write(dir.path().join(CARD), kept).unwrap();
-            assert_eq!(has_release(dir.path()), fits);
+            assert_eq!(kept_card(dir.path()).is_some(), fits);
+        }
+
+        // What's installed runs only as the release beside it says, and is written anew otherwise.
+        let native = |sha256: &str| crate::native_executor::NativeExecutor::InProcessWasm { wasm_module: "module.wasm".into(), wasm_sha256: sha256.repeat(64) };
+        let (root, identity) = (dir.path().join("generations"), "0".repeat(32));
+        let at = root.join(&identity);
+        let installs = || publish_native_generation(&root, &identity, "acme/demo", "0.2.0", &manifest("run"), "", &native("a")).unwrap();
+        let catalog = crate::catalog::Catalog::new(&root).unwrap();
+        let changes: [(&str, &dyn Fn(String) -> String); 5] = [
+            ("generation.json", &|text| text.replace(&"a".repeat(64), &"b".repeat(64))),
+            ("generation.json", &|text| text.replace("\"run\"", "\"else\"")),
+            (INTERFACE, &|text| text.replace("\"run\"", "\"else\"")),
+            (CARD, &|_| serde_json::to_string(&other).unwrap()),
+            (CARD, &|_| "{}".into()),
+        ];
+        for (file, change) in changes {
+            installs();
+            fs::write(at.join("module.wasm"), b"\0asm").unwrap();
+            assert!(catalog.resolve(&identity).is_ok());
+            fs::write(at.join(file), change(fs::read_to_string(at.join(file)).unwrap())).unwrap();
+            assert!(catalog.resolve(&identity).is_err(), "{file}");
+            installs();
+            assert!(installed_whole(&at, &identity) && !at.join("module.wasm").exists(), "{file} isn't written anew");
         }
     }
 

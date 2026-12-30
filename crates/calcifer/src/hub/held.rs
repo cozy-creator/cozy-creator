@@ -137,6 +137,7 @@ pub(crate) async fn keep(api: &Arc<Api>, hub: &str, package: &str, release: &str
     }
     let (taken, url) = plan.taken();
     let checked = taken.check("").map_err(unfit)?;
+    api::hub::release::of(&checked.interface, package, release).map_err(unfit)?;
     if let Some(module) = &checked.module {
         if module.length > MAX_WASM_BYTES {
             return Err(unfit(format!("its module has {} bytes, more than a package may", module.length)));

@@ -165,6 +165,10 @@ pub(super) async fn publish(
     }
     // As everybody who takes it writes it again from the Hub's answer (`hub::release`).
     let manifest_bytes = canonical_json(&manifest_doc).into_bytes();
+    if serde_json::from_slice::<Value>(&manifest_bytes).ok().map(|again| canonical_json(&again).into_bytes()).as_ref() != Some(&manifest_bytes) {
+        let said = "manifest.json has a number that changes each time it's written, so nobody could check the package.";
+        return Err(Error::new(Kind::Validation, "package_manifest_invalid", said).remedy("Write its numbers with fewer digits."));
+    }
     let release = manifest.release.clone();
 
     // Collect content-addressed media-typed blobs to publish.

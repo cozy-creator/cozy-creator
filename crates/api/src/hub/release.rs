@@ -36,6 +36,15 @@ pub struct Checked {
     pub module: Option<Module>,
 }
 
+/// Whether the checked `manifest` is `package`'s at `release`: a Hub can also give another one's, whole in itself.
+pub fn of(manifest: &Value, package: &str, release: &str) -> Result<(), String> {
+    let said = |key: &str| manifest[key].as_str().unwrap_or_default();
+    match said("package").eq_ignore_ascii_case(package) && said("release") == release {
+        true => Ok(()),
+        false => Err(format!("its manifest is that of {:?} {:?}", said("package"), said("release"))),
+    }
+}
+
 fn sha256(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
@@ -139,6 +148,9 @@ mod tests {
         ] {
             assert!(what.contains(why), "{what}");
         }
+
+        assert!(of(&checked.interface, "acme/tool", "1.0.0").is_ok());
+        assert!(of(&checked.interface, "acme/tool", "1.0.1").is_err() && of(&checked.interface, "acme/else", "1.0.0").is_err());
 
         // A list with another module than its manifest names, whatever digest it has.
         let mut mixed = Release::own(&manifest, None);

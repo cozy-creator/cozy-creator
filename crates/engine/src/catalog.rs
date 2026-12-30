@@ -37,6 +37,20 @@ pub(crate) struct Generation {
     pub environment: String,
 }
 impl Generation {
+    /// The one in `directory`, as its files say it.
+    pub(crate) fn read(directory: &Path, identity: &str) -> io::Result<Self> {
+        let manifest = platform::durable::open_nofollow(&directory.join("generation.json"), OpenOptions::new().read(true))?;
+        let mut record: Self =
+            serde_json::from_reader(io::BufReader::new(manifest)).map_err(io::Error::other)?;
+        if record.identity != identity {
+            return Err(invalid("generation identity differs from its installation"));
+        }
+        if let Some(module) = record.native_executor.as_mut().and_then(|native| native.wasm_module_mut()) {
+            *module = directory.join(&*module);
+        }
+        Ok(record)
+    }
+
     /// Whether it's one of Cozy's built-ins, not a `.wasm` package under such a name. Its number is this Cozy's, whichever one
     /// installed it.
     pub(crate) fn builtin(&self) -> bool {
@@ -143,8 +157,8 @@ impl Catalog {
                 )));
             }
         }
-        if !crate::published::has_release(&directory) {
-            return Err(invalid("Cozy checks each package against its release before using it, and can't check this one. Retry the run to install it again."));
+        if !crate::published::as_released(&directory, &record) {
+            return Err(invalid("Cozy checks each package against its release before using it, and this one doesn't fit it. Retry the run to install it again."));
         }
         if let Some((wasm_path, _)) = native.wasm_module() {
             let meta = fs::symlink_metadata(wasm_path).map_err(|_| {
@@ -190,16 +204,7 @@ impl Catalog {
         Ok(private.map(|packages| packages.join(identity)).filter(|path| path.is_dir()).unwrap_or(shared))
     }
     fn read(&self, directory: &Path, identity: &str) -> io::Result<Generation> {
-        let manifest = platform::durable::open_nofollow(&directory.join("generation.json"), OpenOptions::new().read(true))?;
-        let mut record: Generation =
-            serde_json::from_reader(io::BufReader::new(manifest)).map_err(io::Error::other)?;
-        if record.identity != identity {
-            return Err(invalid("generation identity differs from its installation"));
-        }
-        if let Some(module) = record.native_executor.as_mut().and_then(|native| native.wasm_module_mut()) {
-            *module = directory.join(&*module);
-        }
-        Ok(record)
+        Generation::read(directory, identity)
     }
     /// The projects' own packages among those of all.
     pub(crate) fn of_projects(&self) -> io::Result<HashSet<String>> {
