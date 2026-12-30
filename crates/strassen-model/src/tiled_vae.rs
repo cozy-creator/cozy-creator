@@ -1110,9 +1110,9 @@ where
         let _ = req.memory_phase(MemoryPhase::NeedsRam { bytes: ram_of(&initial_plan, &temporal) });
     }
     let (mut cur_plan, mut relieved, mut attempt) = (initial_plan, false, 0usize);
-    let started = Instant::now();
     let local_done = loop {
         req.check_cancelled()?;
+        let started = Instant::now();
         let attempt_res: AuthorResult<LocalSliceDone> = async {
             if attempt > 0 {
                 on_reset(state)?;
@@ -1142,19 +1142,20 @@ where
             }
         }
         .await;
-        tracing::info!(
-            rank = rank_cfg.rank,
-            world_size,
-            windows = my_slice.window_end - my_slice.window_start,
-            local_ms = started.elapsed().as_millis() as u64,
-            "tiled_vae own windows decoded"
-        );
+        let local_ms = started.elapsed().as_millis() as u64;
 
         if let Err(ref err) = attempt_res && is_cancelled_error(err) {
             return Err(attempt_res.err().unwrap());
         }
         let all_ok = if distributed_active { req.distributed().all_true(attempt_res.is_ok())? } else { attempt_res.is_ok() };
         if all_ok {
+            tracing::info!(
+                rank = rank_cfg.rank,
+                world_size,
+                windows = my_slice.window_end - my_slice.window_start,
+                local_ms,
+                "tiled_vae own windows decoded"
+            );
             break attempt_res.expect("all_ok guarantees Ok");
         }
         let ok_or_oom = attempt_res.as_ref().map_or_else(AuthorError::is_oom, |_| true);
@@ -1362,6 +1363,7 @@ impl<'a> ActiveMp4Sink<'a> {
         // The ffmpeg before has to end first: the next one writes to the same file.
         drop(self.writer.take());
         self.writer = Some(start_mp4(&self.mp4_cfg, self.audio)?);
+        self.waited = Duration::ZERO;
         Ok(())
     }
 
