@@ -34,7 +34,6 @@ pub const WORKER_KEYBAG_VERSION: u32 = 2;
 pub const MAX_WORKER_KEYBAG_BYTES: u64 = 64 * 1024;
 
 const KEYCHECK_DOMAIN: &[u8] = b"cozy-worker-keycheck/1\0";
-const BLOB_NAME_DOMAIN: &[u8] = b"cozy-blob-name/1\0";
 const WORKER_ROOT_INFO: &[u8] = b"cozy-worker-root/2";
 const WORKER_SCOPE_ID_INFO: &[u8] = b"cozy-worker-scope-id/2";
 const WORKER_VAULT_KEY_INFO: &[u8] = b"cozy-worker-vault-key/2";
@@ -45,16 +44,14 @@ const SCRATCH_LABEL: &[u8] = b"scratch";
 ///
 /// Prevents raw SHA-256 digests, run IDs, or output names from appearing in directory listings.
 pub fn hmac_blob_name(key: &[u8; 32], logical_name: &str) -> String {
-    let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, key);
-    let mut ctx = hmac::Context::with_key(&hmac_key);
-    ctx.update(BLOB_NAME_DOMAIN);
-    ctx.update(logical_name.as_bytes());
-    hex::encode(ctx.sign().as_ref())
+    crate::hmac_blob_name_impl(key, logical_name)
 }
+
+type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
 
 /// Parses one strict ASN.1 DER TLV element from `input`.
 /// Returns `(tag, full_tlv, value, remainder)`.
-fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8], &[u8])> {
+fn read_der_tlv(input: &[u8]) -> Result<DerTlv<'_>> {
     if input.len() < 2 {
         return Err(Error::Format("truncated DER TLV"));
     }
@@ -579,7 +576,7 @@ mod tests {
         assert_eq!(extracted_mldsa, mldsa65_spki.as_slice());
         let spki_hash_mldsa = x509_spki_sha256(&mldsa65_cert).unwrap();
         assert_eq!(spki_hash_mldsa, <[u8; 32]>::from(Sha256::digest(&mldsa65_spki)));
-        assert_ne!(spki_hash_p256_vs_mldsa(spki_hash_1, spki_hash_mldsa), true);
+        assert!(!spki_hash_p256_vs_mldsa(spki_hash_1, spki_hash_mldsa));
 
         // 3. Reject malformed / truncated / trailing-garbage DER.
         assert!(x509_spki_sha256(&[]).is_err());

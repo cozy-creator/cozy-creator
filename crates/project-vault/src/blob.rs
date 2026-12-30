@@ -30,7 +30,7 @@ use std::{
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{Error, Result};
 
@@ -497,7 +497,9 @@ impl DecryptingFileReader {
             last_chunk_index,
             pos: 0,
             cached_index: None,
-            cached_chunk: Zeroizing::new(Vec::new()),
+            // Pre-allocate full chunk capacity so seeking from a short tail chunk to a full 64 KiB
+            // chunk never reallocates and frees an unzeroized plaintext buffer.
+            cached_chunk: Zeroizing::new(Vec::with_capacity(BLOB_CHUNK_BYTES)),
         };
 
         // 0-byte blobs never enter the chunk loop on Read::read; authenticate chunk 0 now so
@@ -535,10 +537,75 @@ impl DecryptingFileReader {
         result
     }
 
+    /// Reads exact plaintext bytes at `offset`, preserving typed vault [`Error`]s (such as
+    /// [`Error::Unlock`] on AEAD tag failure) without downgrading them to `io::Error`.
+    pub(crate) fn read_exact_at_checked(&mut self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let len_u64 = u64::try_from(buf.len()).map_err(|_| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "byte range length overflow",
+            ))
+        })?;
+        let end = offset.checked_add(len_u64).ok_or_else(|| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "byte range offset overflow",
+            ))
+        })?;
+        if end > self.plaintext_len {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "byte range out of bounds",
+            )));
+        }
+        if buf.is_empty() {
+            if self.plaintext_len > 0 {
+                let probe_chunk = offset.min(self.plaintext_len - 1) / BLOB_CHUNK_BYTES as u64;
+                self.load_chunk(probe_chunk)?;
+            }
+            return Ok(());
+        }
+        let mut cur_offset = offset;
+        let mut written = 0usize;
+        while written < buf.len() {
+            let chunk_index = cur_offset / BLOB_CHUNK_BYTES as u64;
+            let in_chunk = (cur_offset % BLOB_CHUNK_BYTES as u64) as usize;
+            if let Err(err) = self.load_chunk(chunk_index) {
+                buf[..written].zeroize();
+                return Err(err);
+            }
+            let available = self.cached_chunk.len().saturating_sub(in_chunk);
+            if available == 0 {
+                buf[..written].zeroize();
+                return Err(Error::Unlock);
+            }
+            let take = (buf.len() - written).min(available);
+            buf[written..written + take]
+                .copy_from_slice(&self.cached_chunk[in_chunk..in_chunk + take]);
+            written += take;
+            cur_offset += take as u64;
+        }
+        Ok(())
+    }
+
+    fn clear_cache(&mut self) {
+        self.cached_chunk.as_mut_slice().zeroize();
+        self.cached_chunk.clear();
+        self.cached_index = None;
+    }
+
     fn load_chunk(&mut self, chunk_index: u64) -> Result<()> {
         if self.cached_index == Some(chunk_index) {
             return Ok(());
         }
+        if let Err(err) = self.load_chunk_inner(chunk_index) {
+            self.clear_cache();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn load_chunk_inner(&mut self, chunk_index: u64) -> Result<()> {
         if chunk_index > self.last_chunk_index {
             return Err(Error::Unlock);
         }
@@ -598,6 +665,7 @@ impl DecryptingFileReader {
             .map_err(|_| Error::Unlock)?;
 
         let pt_len = opened.len();
+        self.cached_chunk.as_mut_slice().zeroize();
         self.cached_chunk.clear();
         self.cached_chunk.extend_from_slice(&frame_buf[..pt_len]);
         self.cached_index = Some(chunk_index);
@@ -858,5 +926,60 @@ mod tests {
         let mut bad_buf = vec![0u8; 64];
         let err = tampered_reader.read_exact(&mut bad_buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Stale plaintext from chunk 0 must be wiped from cache after chunk 2 AEAD failure.
+        assert!(tampered_reader.cached_index.is_none());
+        assert!(tampered_reader.cached_chunk.is_empty());
+    }
+
+    #[test]
+    fn decrypting_file_reader_preallocates_cache_and_zeroizes_partial_buffer_on_aead_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.czvb1");
+        let key = BlobKey::generate().unwrap();
+        let aad = test_aad("partial-zeroize");
+
+        // 2 full chunks + short 500-byte tail chunk.
+        let plaintext: Vec<u8> = (0..(BLOB_CHUNK_BYTES * 2 + 500))
+            .map(|i| ((i * 37 + 11) % 251) as u8)
+            .collect();
+        let sealed = seal_bytes(&key, aad, &plaintext).unwrap();
+        std::fs::write(&path, &sealed).unwrap();
+
+        let mut reader = DecryptingFileReader::open_path(&path, &key, aad).unwrap();
+        assert!(reader.cached_chunk.capacity() >= BLOB_CHUNK_BYTES);
+        let initial_ptr = reader.cached_chunk.as_ptr();
+
+        // Read short tail chunk first, then seek back to full chunk 0: cache must not reallocate.
+        let mut tail = vec![0u8; 500];
+        reader
+            .read_exact_at_checked(&mut tail, (BLOB_CHUNK_BYTES * 2) as u64)
+            .unwrap();
+        assert_eq!(tail, plaintext[BLOB_CHUNK_BYTES * 2..]);
+        let mut head = vec![0u8; 1024];
+        reader.read_exact_at_checked(&mut head, 0).unwrap();
+        assert_eq!(head, plaintext[..1024]);
+        assert_eq!(
+            reader.cached_chunk.as_ptr(),
+            initial_ptr,
+            "cached_chunk must not reallocate between short tail and full 64 KiB chunk"
+        );
+
+        // Corrupt chunk 1 on disk; span chunk 0 -> chunk 1 via read_exact_at_checked.
+        let mut raw = sealed;
+        raw[(HEADER_BYTES + FULL_FRAME_BYTES + FRAME_HEADER_BYTES + 4) as usize] ^= 0xAA;
+        std::fs::write(&path, &raw).unwrap();
+
+        let mut tampered = DecryptingFileReader::open_path(&path, &key, aad).unwrap();
+        let mut out = vec![0xCCu8; BLOB_CHUNK_BYTES + 128];
+        assert!(matches!(
+            tampered.read_exact_at_checked(&mut out, 0),
+            Err(Error::Unlock)
+        ));
+        assert!(
+            out[..BLOB_CHUNK_BYTES].iter().all(|&b| b == 0),
+            "chunk 0 plaintext copied before chunk 1 AEAD error must be zeroized"
+        );
+        assert!(tampered.cached_index.is_none());
+        assert!(tampered.cached_chunk.is_empty());
     }
 }
