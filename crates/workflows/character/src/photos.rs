@@ -19,7 +19,7 @@ const SELECT: &str = r#"Check every photo. Each must show one clear foreground p
 An artist then draws this person anew for a character sheet. Decide what on their head and face belongs to them. What they are known by or always wear stays, such as a covering worn for faith or everyday glasses. What is optional comes off, such as sunglasses, a cap, headphones or a mask. If you aren't sure, it stays.
 taken_off: what comes off, in a few words, or empty. unseen: what it hides in every photo, such as "the hair" or "the eyes", or empty.
 person: one or two sentences for the artist. The length, color and shape of the hair as far as a photo shows it, and what stays on the head and face. Name nothing else that is worn, and nothing that isn't there.
-clothes: empty, unless the user asks for other clothes or another build; then one sentence on that."#;
+clothes: empty, unless the user asks for other clothes, another build, or to use only the face from the photo (ignoring its outfit); then one sentence describing the requested clothes and build, or simple neutral everyday clothes if none were specified."#;
 const LOCATE: &str = r#"Count prominent foreground people. If there is one, give a tight rectangle around the head including hair and chin but not shoulders. Otherwise use [0,0,0,0] and other. Use coordinates from 0 to 1000 relative to image width and height. Report the visible expression as neutral, smile or other. Only JSON {"people":1,"head":[xmin,ymin,xmax,ymax],"expression":"smile"}."#;
 
 /// What the drawings are told of the person, so that both sheets show the same: decided once from the photos and what somebody asked for (`cl-1811`).
@@ -366,11 +366,20 @@ impl PhotoSelectOps for RequestPhotoOps<'_, '_> {
             .collect::<Vec<_>>();
         let question = match self.instruction {
             "" => SELECT.to_owned(),
-            asked => format!("{SELECT}\nThe user asks for this. It goes before all of the above, also for which photo to choose, and what is to be seen of it belongs into person or clothes: {}", json!(asked)),
+            asked => format!(
+                "{SELECT}\nThe user asks for this. It goes before all of the above, also for which photo to choose (set neutral or smile to 0 if a photo's eyewear, headwear or appearance conflicts with what the user asks), and what is to be seen of it belongs into person or clothes: {}",
+                json!(asked)
+            ),
         };
         let mut chosen: Selection = parse(&ask(self.req, &ids, &question, Some(selection_schema(ids.len()))).await?)?;
+        for part in [&mut chosen.words.person, &mut chosen.words.clothes] {
+            *part = part.trim().to_owned();
+        }
         for part in [&mut chosen.words.taken_off, &mut chosen.words.unseen] {
-            part.truncate(part.trim_end_matches('.').len());
+            *part = part.trim().trim_end_matches('.').trim().to_owned();
+        }
+        if self.instruction.is_empty() {
+            chosen.words.clothes.clear();
         }
         Ok(chosen)
     }

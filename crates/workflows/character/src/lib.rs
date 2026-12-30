@@ -622,10 +622,21 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     }
     let head = photos.neutral.as_ref().unwrap_or(&photos.head);
     req.stage("Generating the front view");
+    let (front_images, front_base) = if photos.words.clothes.is_empty() {
+        (vec![photos.wide.clone(), head.staged_ref()], FRONT_VIEW)
+    } else {
+        (vec![head.staged_ref()], FRONT_VIEW_OWN_CLOTHES)
+    };
+    let from_photo = photos.words.from_a_photo();
+    let front_prompt = [front_base, &from_photo, &photos.words.clothes]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     let front = draw(
         req,
-        &[photos.wide.clone(), head.staged_ref()],
-        format!("{FRONT_VIEW} {} {}", photos.words.from_a_photo(), photos.words.clothes).trim_end(),
+        &front_images,
+        &front_prompt,
         BODY_PANEL_ASPECT_RATIO,
         input.seed,
         4.0,
@@ -636,7 +647,7 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     let back = draw(
         req,
         &[front.staged_ref()],
-        &format!("{BACK_VIEW} {}", photos.words.person),
+        format!("{BACK_VIEW} {}", photos.words.person).trim_end(),
         BODY_PANEL_ASPECT_RATIO,
         input.seed.map(|s| s.wrapping_add(1)),
         4.0,
@@ -771,6 +782,8 @@ async fn frames(req: &mut Request<'_>, input: FramesInput) -> Result<find::Frame
 }
 
 const FRONT_VIEW: &str = "Single head-to-toe studio catalog photograph of one adult standing upright and square to the camera. Head upright and level, eyes straight at the lens, with a calm neutral resting facial expression, relaxed cheeks, and closed lips at rest even if a source photo smiles. Arms relaxed slightly clear of the sides, open hands, feet shoulder-width apart, full shoes and top of head visible with comfortable margin. Copy this person's exact facial identity, facial proportions, skin texture, hairline, coloring, and age from <image2>. Take their clothing and build from <image1>. Pose them afresh with all props and scenery removed on a plain solid pure white seamless studio background with soft even light. No extra figures, split panels, lettering, or borders.";
+
+const FRONT_VIEW_OWN_CLOTHES: &str = "Single head-to-toe studio catalog photograph of one adult standing upright and square to the camera. Head upright and level, eyes straight at the lens, with a calm neutral resting facial expression, relaxed cheeks, and closed lips at rest even if a source photo smiles. Arms relaxed slightly clear of the sides, open hands, feet shoulder-width apart, full shoes and top of head visible with comfortable margin. Copy this person's exact facial identity, facial proportions, skin texture, hairline, coloring, and age from <image1>. Pose them afresh with all props and scenery removed on a plain solid pure white seamless studio background with soft even light. No extra figures, split panels, lettering, or borders.";
 
 const BACK_VIEW: &str = "Single head-to-toe studio catalog photograph of the exact same person from <image1> rotated 180 degrees to face directly away from the camera, showing strictly the rear view. Only the back of their head, hair, neck, shoulders, back of their outfit, back of their open hands, and heels and backs of their shoes are visible; do NOT show their face, eyes, nose, mouth, or front torso, and do not turn the head back toward the camera. Arms relaxed slightly clear of the sides and feet shoulder-width apart. Match the exact body proportions, height, head-to-toe framing, scale, footwear, outfit fabric and colors, soft even lighting, and plain solid pure white seamless studio background of <image1>. Full shoes and top of head visible with comfortable margin. No extra figures, split panels, lettering, or borders.";
 
@@ -1364,11 +1377,22 @@ mod tests {
         }
 
         let (asked, drawn, told) = prepared(1, Some(" As in the first photo, in a red coat. "), json!({
-            "person": "Short grey hair.", "clothes": "She wears a red coat.", "taken_off": "a cap.", "unseen": "the hair"
+            "person": "Short grey hair.", "clothes": "She wears a red coat.", "taken_off": " a cap. ", "unseen": "the hair."
         }));
+        assert!(asked.contains("set neutral or smile to 0"), "{asked}");
         assert!(asked.ends_with(r#""As in the first photo, in a red coat.""#), "{asked}");
         let off = "Take off what is worn in the photo: a cap. Show the head and the whole face without it.";
         assert_eq!(drawn.iter().map(|prompt| (prompt.contains(off), prompt.contains("red coat"))).collect::<Vec<_>>(), [(true, true), (false, false), (true, false), (true, false)]);
+        assert!(!drawn[0].contains("Take their clothing and build from <image1>."), "outfit override must not contradict itself: {}", drawn[0]);
+        assert!(drawn[0].contains("and age from <image1>."), "front view references head as <image1> when outfit is overridden: {}", drawn[0]);
         assert_eq!(told, ["Taken off: a cap. No photo shows the hair, so that's a guess."]);
+
+        // Without an instruction, stray clothes or whitespace-only taken_off/unseen are dropped cleanly.
+        let (_, drawn, told) = prepared(1, None, json!({
+            "person": person, "clothes": "Blue jeans.", "taken_off": " . ", "unseen": "  "
+        }));
+        assert!(drawn[0].contains("Take their clothing and build from <image1>."), "{drawn:?}");
+        assert!(!drawn[0].contains("Blue jeans") && !drawn[0].contains("Take off"), "{drawn:?}");
+        assert_eq!(told, Vec::<String>::new());
     }
 }
