@@ -1043,10 +1043,10 @@ pub(crate) fn integrity(conn: &Connection, at: &Path) -> Result<Vec<String>, Err
             // A read takes the document: the rows aren't read.
             return Ok(found);
         }
+        // A read takes the document: another Cozy's rows aren't read, and may hold other columns.
+        Some(kept) if !kept.is_ours() => return Ok(found),
         // A read takes the document, and the rows are said as they differ.
         Some(kept) if kept.digest != read => found.push(format!("rows changed past Calcifer: their digest is {}, their last commit's {}", read.hex(), kept.digest.hex())),
-        // Nor does a read take another Cozy's.
-        Some(kept) if !kept.is_ours() => return Ok(found),
         Some(_) => {}
     }
     found.extend(rows_differ(&rows, &projected));
