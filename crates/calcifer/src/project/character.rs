@@ -252,6 +252,56 @@ pub(super) fn unpaired(mut character: Value) -> Value {
     character
 }
 
+/// What a chat reads of a Character: the boxes with its photos, and what somebody asked for.
+pub(super) fn told(character: &Value) -> (Vec<&str>, &str) {
+    let photos = character["raws"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|raw| raw.trim_matches(['<', '>'])).collect();
+    (photos, character["looks"][0]["prompt"].as_str().unwrap_or_default())
+}
+
+/// `held`, or a new Character, with these photos and what's asked for of the Default Look.
+pub(super) fn asked(held: Option<&Value>, photos: Option<Vec<&str>>, instruction: Option<&str>) -> Value {
+    let mut character = held.cloned().unwrap_or_else(|| json!({"raws": [], "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]}));
+    if let Some(photos) = photos.filter(|photos| *photos != told(&character).0) {
+        let old_raws = character["raws"].as_array().cloned().unwrap_or_default();
+        let old_pins = character["rawPins"].as_array().cloned().unwrap_or_default();
+        let raw_key = |raw: &str| graph::name_key(raw.trim_matches(['<', '>']));
+        let mut pairs: Vec<Option<(String, Value)>> = old_raws
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, raw)| {
+                let raw = raw.as_str()?.to_owned();
+                let pin = old_pins.get(i).cloned().unwrap_or(Value::Null);
+                Some(Some((raw, pin)))
+            })
+            .collect();
+        let mut new_raws = Vec::with_capacity(photos.len());
+        let mut new_pins = Vec::with_capacity(photos.len());
+        for photo in &photos {
+            let key = graph::name_key(photo);
+            let matched = pairs
+                .iter_mut()
+                .find(|entry| entry.as_ref().is_some_and(|(raw, _)| raw_key(raw) == key))
+                .and_then(Option::take);
+            match matched {
+                Some((raw, pin)) => {
+                    new_raws.push(Value::String(raw));
+                    new_pins.push(pin);
+                }
+                None => {
+                    new_raws.push(Value::String(format!("<{photo}>")));
+                    new_pins.push(Value::Null);
+                }
+            }
+        }
+        character["raws"] = Value::Array(new_raws);
+        character["rawPins"] = if new_pins.iter().all(Value::is_null) { Value::Null } else { Value::Array(new_pins) };
+    }
+    if let Some(instruction) = instruction {
+        character["looks"][0]["prompt"] = json!(instruction);
+    }
+    character
+}
+
 /// Generated takes belong to the project. A client can select a known take, never substitute
 /// a different face or body under an existing id. A write from an older tab may omit later takes.
 fn preserve_takes(old: Option<&Value>, value: &mut Value) -> Result<(), Error> {

@@ -4347,6 +4347,10 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     if asked.target_video_shot().is_some() && asked.names.iter().all(|name| video_timeline::is_plain(written.get(name).and_then(|held| held.get(format::VIDEO_TIMELINE)))) {
         (asked.video_shot, asked.video_span) = (None, None);
     }
+    // Who names a Character's box alone, as a chat and `cozy render` do, means its Default Look.
+    if asked.character_look.is_none() && asked.question.is_none() && let [name] = asked.names.as_slice() && written.get(name).is_some_and(|held| held.get("character").is_some_and(|held| !held.is_null())) {
+        asked.character_look = Some("default".to_owned());
+    }
     let question = asked.question.as_deref().or((!asked.returned.is_empty() || how.goes_on.is_some()).then_some(""));
     let target_shot = asked.target_video_shot().map(str::to_owned);
     let (digest, snapshot, asks) = match (question, asked.character_look.as_deref()) {

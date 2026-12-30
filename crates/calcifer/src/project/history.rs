@@ -493,6 +493,37 @@ pub(super) fn is_chats(folder: &Folder, edit: &str, held: &Boxed, field: Option<
     })
 }
 
+/// What `field` of box `held` held before the chat's active writes for `edit`, or its current value if `edit` hasn't left `held` as it stands.
+/// None: `held` has no `field`, or `edit` created `held` (so nothing in `field` was the person's).
+pub(super) fn owners_field(folder: &Folder, edit: &str, held: &Boxed, field: &str) -> Option<Value> {
+    let current = held.get(field).filter(|value| !value.is_null())?;
+    let entries = book(folder).entries();
+    let of = entries
+        .iter()
+        .rev()
+        .filter(|entry| entry.is_chats() && entry.undone.is_none() && entry.edits.iter().any(|held| held == edit));
+    for change in of.flat_map(|entry| entry.changes.iter().rev()) {
+        if name_key(change.name()) != name_key(&held.name) {
+            continue;
+        }
+        match change {
+            Change::Asset { before: None, after: Some(left), .. } if left.get(field) == Some(current) => return None,
+            Change::Asset { before: Some(before), after: Some(left), .. } if left.get(field) == Some(current) => {
+                return before.get(field).cloned().filter(|value| !value.is_null());
+            }
+            Change::Fields { fields, .. } => {
+                if let Some((before, left)) = fields.get(field)
+                    && left == current
+                {
+                    return (!before.is_null()).then(|| before.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(current.clone())
+}
+
 /// The keys of the names that chats gave boxes they made, the oldest first, as far back as the history goes.
 pub(super) fn named_by_chats(folder: &Folder) -> Vec<String> {
     let mut named = vec![];
