@@ -538,9 +538,7 @@ pub(super) async fn patch(
         };
         // Its answer is kept with it, in its transaction, at the heads it commits (cl-885).
         let mut patched = folder.act(|| {
-            // What a window wrote in a draft that another window has left since goes there.
-            let rest = super::draft_takes::written_elsewhere(folder, &name, &asked)?;
-            let mut patched = patched(folder, &name, rest.as_ref().unwrap_or(&asked), &ready)?;
+            let mut patched = patched(folder, &name, &asked, &ready)?;
             match fields.is_empty() {
                 true => super::keyed::answering(StatusCode::OK, &patched),
                 false => {

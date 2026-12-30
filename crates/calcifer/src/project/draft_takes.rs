@@ -23,7 +23,7 @@ use serde_json::{Map, Value, json};
 use super::{
     Folder, Project, assets,
     crdt::{Prose, split_field_path},
-    edits::{Merged, anew, merged},
+    edits::{Merged, merged},
     folder::Lock,
     format::{ASSET_TYPE, DRAFTS, ENHANCED, NODE_KIND, PROMPT, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, VIDEO_TIMELINE, canonical, end_trimmed},
     unseen::{id_of, key_of},
@@ -413,76 +413,6 @@ pub(super) async fn patch(State(api): State<Arc<Api>>, Path((id, name, draft)): 
         held.map(|held| api.enhancer.cancel_box(&project.id, &held));
     }
     Ok(Json(DraftPatched { drafts, fields, heads }))
-}
-
-/// What of `asked` was written on box `name` while it said another draft than now, or while none was open, goes there: another window still shows that.
-/// The rest of `asked` is the box's; None: all of it.
-pub(super) fn written_elsewhere(folder: &Folder, name: &str, asked: &AssetPatch) -> Result<Option<AssetPatch>, Error> {
-    if asked.tool.is_some() || asked.typed.is_none() && asked.made_on.is_empty() {
-        return Ok(None);
-    }
-    let (Some(held), Some(document)) = (folder.reading_boxes(|written| written.get(name).cloned())?, folder.document()?) else { return Ok(None) };
-    let lock = folder.lock()?;
-    let its = |field: &str| !OF_BOX.contains(&field);
-    let is_kept = |draft: &Draft| kept(&held).is_some_and(|kept| kept.contains_key(&draft.id));
-    let (mut own, mut rest) = (AssetPatch { fields: Map::new(), tool: None, made_on: BTreeMap::new(), after: None, typed: None }, asked.clone());
-    let mut there = None;
-    if let Some(typed) = &mut rest.typed {
-        there = shown_then(&document, &held, &lock, &typed.heads, Some(&*typed))?;
-        if there.is_some() {
-            let (words, left) = std::mem::take(&mut typed.fields).into_iter().partition(|(path, _)| its(path.split('.').next().unwrap_or(path)));
-            typed.fields = left;
-            own.typed = Some(Typed { fields: words, ..typed.clone() });
-        }
-    }
-    for (field, heads) in asked.made_on.iter().filter(|(field, _)| its(field)) {
-        let Some(then) = shown_then(&document, &held, &lock, heads, None)? else { continue };
-        let (draft, _) = there.get_or_insert_with(|| then.clone());
-        if (draft.id == then.0.id || !is_kept(draft) && !is_kept(&then.0)) && let Some(value) = rest.fields.remove(field) {
-            rest.made_on.remove(field);
-            own.fields.insert(field.clone(), value);
-        }
-    }
-    let Some((draft, then)) = there else { return Ok(None) };
-    write_away(folder, name, draft, &own, Some(&then))?;
-    Ok(Some(rest))
-}
-
-/// The draft that a window shows which has box `held` as it was at `heads`, if that isn't what the box says now, and the box's fields of then. Where none
-/// was open, or it's gone since: the draft that was made of those words, else a new one with them.
-fn shown_then(document: &super::crdt::Document, held: &Boxed, lock: &Lock, heads: &[String], typed: Option<&Typed>) -> Result<Option<(Draft, Value)>, Error> {
-    let open_then = document.open_draft_at(&held.id, heads);
-    let Some(open) = open_of(held).filter(|now| open_then.as_ref() != Some(*now)) else { return Ok(None) };
-    let Some(then) = document.fields_at(&held.id, heads)? else { return Ok(None) };
-    let drafts = list(held);
-    if let Some(draft) = drafts.iter().find(|draft| Some(&draft.id) == open_then.as_ref()) {
-        return Ok(Some((draft.clone(), then)));
-    }
-    let was = then[PROMPT].as_str().unwrap_or_default();
-    let to = typed.and_then(|typed| typed.to.get(PROMPT)).map(String::as_str);
-    let same = |words: &str| words == was || Some(words) == to;
-    let now = held.get(PROMPT).and_then(Value::as_str).unwrap_or_default();
-    if same(now) || was.trim().is_empty() && typed.is_none() {
-        return Ok(None);
-    }
-    let words = |draft: &Draft| draft.fields.get(PROMPT).and_then(Value::as_str).unwrap_or_default().to_owned();
-    // One that was there beside those words is another.
-    let there = |id: &str| then[DRAFTS][KEPT].get(id).is_some();
-    let since: Vec<&Draft> = drafts.iter().filter(|draft| !draft.active && !there(&draft.id)).collect();
-    let made_of_it = match since.iter().find(|draft| same(&words(draft))) {
-        None if !there(open) && !anew(was, now) => return Ok(None),
-        found => found.or_else(|| since.iter().find(|draft| !anew(was, &words(draft)))),
-    };
-    let draft = match made_of_it {
-        Some(draft) => Draft::clone(draft),
-        None => {
-            let mut fields = then.as_object().cloned().unwrap_or_default();
-            let tool = fields.remove(TOOL).and_then(|tool| tool.as_str().map(str::to_owned));
-            fields.retain(|field, _| !OF_BOX.contains(&field.as_str()));
-            Draft { id: new_id(), number: next_number(held, lock), at_ms: super::now_ms(), tool, fields, ..Draft::default() }
-        }
-    };
-    Ok(Some((draft, then)))
 }
 
 /// `asked` of draft `id`, which box `held` says now but didn't where the words of `asked` were typed: on the draft's own words of then. Each field whole,
