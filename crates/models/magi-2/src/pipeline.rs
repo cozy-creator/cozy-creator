@@ -391,6 +391,18 @@ fn capture_steps(steps: usize) -> [usize; 5] {
     [1, (steps / 4).max(1), (steps / 2).max(1), (3 * steps / 4).max(1), steps]
 }
 
+/// The latents and time a later step was given: as cheap as writing them, where both branches cost two more passes.
+fn capture_state(dir: &Path, input: &Magi2StepInput<'_>) -> Result<()> {
+    write_capture(
+        &dir.join(format!("step_{:03}.safetensors", input.step_idx + 1)),
+        &[
+            ("time", &[2], &[input.video_t, input.audio_t]),
+            ("video_latent", &input.video_shape, input.video_latent),
+            ("audio_latent", &input.audio_shape, input.audio_latent),
+        ],
+    )
+}
+
 /// Each branch's velocity before guidance, with the latents and time it was given.
 fn capture_branches(dir: &Path, input: &Magi2StepInput<'_>, backend: &mut dyn Magi2GpuBackend) -> Result<()> {
     let time = [input.video_t, input.audio_t];
@@ -533,8 +545,8 @@ pub struct Magi2GenerateRequest {
     /// Start noise from a file (`video_noise [C,T,H,W]`, `audio_noise [L,C]`, for the refiner
     /// `refiner_noise`) instead of the seed, to repeat a film of the original.
     pub noise_path: Option<PathBuf>,
-    /// Folder that gets the start noise, both text features, the velocity of each branch at a few
-    /// steps and the last latents.
+    /// Folder that gets the start noise, both text features, the velocity of each branch at the first
+    /// step, the latents at a few more and the last ones.
     pub capture_dir: Option<PathBuf>,
     pub magcache: bool,
     pub attestation: Option<NonCommercialAttestation>,
@@ -766,7 +778,7 @@ pub fn run_magi2_generate(
         if let Some(dir) = &req.capture_dir
             && capture_steps(schedule.steps).contains(&(step_idx + 1))
         {
-            capture_branches(dir, &step_in, backend)?;
+            if step_idx == 0 { capture_branches(dir, &step_in, backend)? } else { capture_state(dir, &step_in)? }
         }
         let out = backend.denoise_step(&step_in)?;
         peak_vram_mib = peak_vram_mib.max(out.peak_vram_mib);

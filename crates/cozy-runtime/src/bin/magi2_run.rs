@@ -335,8 +335,8 @@ struct GenerateArgs {
     #[arg(long, value_name = "PATH")]
     noise: Option<PathBuf>,
 
-    /// Folder for start noise, text features, both branches' velocities at five steps and the
-    /// last latents.
+    /// Folder for start noise, text features, both branches' velocities at the first step, the
+    /// latents at four more and the last ones.
     #[arg(long, value_name = "DIR")]
     capture: Option<PathBuf>,
 
