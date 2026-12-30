@@ -3881,7 +3881,10 @@ export class CanvasStore {
   }
 
   private failed(id: NodeId, name: string, failure: ErrorBody, versionNumber?: number) {
-    if (!this.retired) happened({ what: "failed", why: formatRenderFailure(name, failure).headline, at: this.placeOf(id, versionNumber) })
+    if (this.retired) return
+    const { headline } = formatRenderFailure(name, failure)
+    const why = this.chatOf(name) ? headline.replace(`${name} didn't render`, `${name} didn't answer`) : headline
+    happened({ what: "failed", why, at: this.placeOf(id, versionNumber) })
   }
 
   retry(name: string, how: Pick<Also, "asWritten" | "videoMakes"> = {}) {
