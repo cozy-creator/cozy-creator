@@ -1,4 +1,5 @@
 name: journeys
+run-name: ${{ inputs.ref && format('journeys {0}', inputs.ref) || '' }}
 # Real end-to-end user journeys (xs-275, xs-276, xs-277, xs-278, xs-279):
 # - Every push to `rc/*` + nightly ($0/day on ubuntu-24.04): CLI CPU journeys (J1, J2, J7a, J8, J9)
 #   and live Playwright Canvas UI CPU journeys (UI-1, UI-2, UI-5) with canonical receipt.json + screenshots.
@@ -12,6 +13,8 @@ name: journeys
 #   git SHA, binary digest & SIDECAR_SCHEMA_HASH, runs J3–J7b + UI-3/UI-4 (+ optional real cozy-eval),
 #   records benchmark ledger rows & runs the 10% warm-latency regression judge (`cozy-journeys bench-judge`),
 #   emits canonical receipt.json, and verifies termination + $0.00/hr BEFORE deleting isolated home.
+# - A branch: `gh workflow run journeys.yaml --ref rc/<x.y.z> -f ref=<branch>`. It runs on the RC, so it reads the RC's caches, which a run on the
+#   branch can't, and saves 5 minutes or so. With a change to this file itself: `--ref <branch>` and no `ref`.
 on:
   push:
     branches:
@@ -20,6 +23,11 @@ on:
     - cron: '15 7 * * *'
   workflow_dispatch:
     inputs:
+      ref:
+        description: "Branch, tag or SHA to test instead of the one it runs on (scope cpu only)"
+        type: string
+        required: false
+        default: ""
       scope:
         description: "Journey scope to run: cpu (free), gpu (rented pod), or all"
         type: choice
@@ -93,7 +101,7 @@ on:
         default: false
 
 concurrency:
-  group: journeys-${{ github.event_name }}-${{ inputs.scope || 'cpu' }}-${{ github.ref }}
+  group: journeys-${{ github.event_name }}-${{ inputs.scope || 'cpu' }}-${{ inputs.ref || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -118,6 +126,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           SCOPE: ${{ inputs.scope || 'cpu' }}
+          REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "push" ]; then
@@ -128,7 +137,8 @@ jobs:
             exit 0
           fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "target_ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            [ -z "$REF" ] || [ "$SCOPE" = cpu ] || { echo "::error::a run with a rented GPU tests the ref it runs on: start it with --ref $REF"; exit 1; }
+            echo "target_ref=${REF:-$GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             case "$SCOPE" in
               cpu) echo "run_cpu=true" >> "$GITHUB_OUTPUT"; echo "run_gpu=false" >> "$GITHUB_OUTPUT" ;;
               gpu) echo "run_cpu=false" >> "$GITHUB_OUTPUT"; echo "run_gpu=true" >> "$GITHUB_OUTPUT" ;;
@@ -173,6 +183,8 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.target_ref }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - run: |
           set -euo pipefail
           test=project::power_loss_tests::a_run_outlives_a_power_loss_at_every_moment
@@ -198,6 +210,8 @@ jobs:
           install: false
       - uses: ./.github/actions/ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - name: Prepare pinned encrypted filesystem helper & verify FUSE
         run: |
           set -euo pipefail
@@ -340,6 +354,8 @@ jobs:
           package-json-file: web/app/package.json
           install: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - uses: ./.github/actions/ffmpeg
       - name: Prepare pinned encrypted filesystem helper & verify FUSE
         run: |
@@ -516,6 +532,8 @@ jobs:
           install: false
       - uses: ./.github/actions/ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - name: Prepare pinned encrypted filesystem helper & verify FUSE before rent
         run: |
           set -euo pipefail
