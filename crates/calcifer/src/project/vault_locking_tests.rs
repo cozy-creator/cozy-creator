@@ -461,6 +461,60 @@ async fn a_lock_goes_on_past_a_request_that_waits() {
     asks.await.unwrap();
 }
 
+/// A project that nothing else holds stays open till a request to it is answered (cl-1915), and a lock goes past that request at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_lock_goes_past_a_request_that_keeps_its_project_open() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "answers", "secret-passphrase-answers");
+    let open = || api.projects.now_open().iter().any(|project| project.id == vault.id);
+    let (asked, answer) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    let (asks, waits) = (asked.clone(), answer.clone());
+    let route = axum::Router::new()
+        .route("/v1/projects/{id}/slow", axum::routing::get(move || async move { asks.notify_one(); waits.notified().await; "said" }))
+        .route_layer(axum::middleware::from_fn_with_state(api.clone(), super::super::keyed::answered));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/projects/{}/slow", listener.local_addr().unwrap(), vault.id);
+    let served = tokio::spawn(async move { axum::serve(listener, route).await });
+    assert!(!open());
+    let slow = tokio::spawn(async move { reqwest::get(url).await.unwrap().text().await.unwrap() });
+    asked.notified().await;
+    assert!(open(), "it's open while the request is answered");
+    let began = Instant::now();
+    let changed = operated(&api, &vault, "lock", None).and_then(|changed| tokio::task::block_in_place(|| once_locked(&vault.root, changed)));
+    assert_eq!(changed.unwrap_or_else(|refused| panic!("{refused:?}")).vault.state, "locked");
+    assert!(began.elapsed() < LOCK_DRAIN / 2 && !vault.mount.forced_end.load(Ordering::Acquire), "{:?}", began.elapsed());
+    assert!(!open() && !slow.is_finished());
+    answer.notify_one();
+    assert_eq!(slow.await.unwrap(), "said");
+    served.abort();
+}
+
+/// After an update a project is read from another build's rows. What a lock writes down of the work it ends needs nothing of the document, which
+/// takes seconds to read in a large project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_never_reads_the_document() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "unread", "secret-passphrase-unread");
+    let at = vault.mount.view.join(db::DB);
+    let read = || db::DECODED.lock().unwrap().iter().filter(|its| **its == at).count();
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    project.folder.document().unwrap();
+    assert!(read() > 0);
+    drop(project);
+    while api.projects.now_open().iter().any(|project| project.id == vault.id) { tokio::time::sleep(Duration::from_millis(20)).await; }
+    let theirs = "UPDATE meta SET value = json_set(value, '$.by', substr(json_extract(value, '$.by'), 1, 17) || 'another build') WHERE key = 'rows_at'";
+    assert_eq!(rusqlite::Connection::open(&at).unwrap().execute(theirs, []).unwrap(), 1);
+    let before = read();
+    let _open = api.projects.open(&api, &vault.root).unwrap();
+    let changed = operated(&api, &vault, "lock", None).and_then(|changed| tokio::task::block_in_place(|| once_locked(&vault.root, changed)));
+    assert_eq!(changed.unwrap_or_else(|refused| panic!("{refused:?}")).vault.state, "locked");
+    assert_eq!(read(), before);
+}
+
 /// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -270,6 +270,12 @@ pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
     let ended = |held: &super::folder::Asset| held.holds() && held.lapsed(now);
     let emptied = |held: &super::folder::Asset| !held.holds() && held.deleted_ms.is_some();
 
+    // Mostly nothing is over yet, as at each opening: then it's a look alone, and no act, which may have to read the whole document (cl-1915).
+    let lock = folder.lock()?;
+    if !lock.assets.iter().any(|(key, held)| set_aside(key) && (ended(held) || emptied(held))) {
+        return Ok(next_due(&lock, window, now));
+    }
+
     // Compute live set and commit lock mutations atomically inside `folder.act()`.
     // All disk unlinks happen strictly *after* SQLite commits.
     let (next, freed, paths, films) = folder.act(|| {
