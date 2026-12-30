@@ -17,6 +17,7 @@ mod coming;
 mod compaction;
 mod compute_machine;
 mod cozy;
+mod disk;
 mod display_label;
 mod doing;
 mod elsewhere;
