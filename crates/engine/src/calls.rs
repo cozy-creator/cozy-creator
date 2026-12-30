@@ -2127,7 +2127,7 @@ fn invocables(
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned);
                 let digest = call
-                    .get("digest")
+                    .get("release_digest")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned);
