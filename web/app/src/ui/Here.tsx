@@ -49,7 +49,7 @@ function Said({ said }: { said: Answer }) {
     }
   }, [said])
   return (
-    <div ref={own} className="here" role="alert">
+    <div ref={own} className="said-here" role="alert">
       <p>
         {said.words}
         {said.remedy && <span className="muted"> {said.remedy}</span>}

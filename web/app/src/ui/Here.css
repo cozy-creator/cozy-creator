@@ -1,5 +1,5 @@
 /* Why something can't be done, beside where it was asked for: over everything, as it's the answer to the last press. */
-.here {
+.said-here {
   position: fixed;
   top: 0;
   left: 0;
@@ -15,14 +15,14 @@
   box-shadow: 0 8px 24px var(--shadow);
   font-size: var(--body);
 }
-.here p {
+.said-here p {
   margin: 0;
   padding: 4px 0;
   overflow-wrap: anywhere;
   user-select: text;
   -webkit-user-select: text;
 }
-.here .iconb {
+.said-here .iconb {
   flex: none;
   width: 28px;
   height: 28px;
