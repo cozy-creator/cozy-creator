@@ -4199,7 +4199,7 @@ no_enhance?: boolean,
 with?: With | null,
 /**
  * One box's draft, by its id: its takes are made of this one, whichever is open. Once one of them has landed and none is on its way, the draft is
- * gone, unless it was changed since.
+ * gone, unless it was changed since. An open one goes when it's left.
  */
 draft?: string | null, };
 
