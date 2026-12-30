@@ -1952,8 +1952,10 @@ impl Calcifer {
                 return Ok(None);
             }
         }
-        let past = lock(&self.past_cancel);
-        if past.contains(id) {
+        // Only a run of Calcifer's own is ever in it. A project's save can take long, and its stop holds up nobody else's.
+        let own = matches!(self.run_store(id.as_str())?, store::RunStore::Maintenance(_));
+        let past = own.then(|| lock(&self.past_cancel));
+        if past.as_ref().is_some_and(|past| past.contains(id)) {
             return Err(Error::Refused(::api::error::Error::conflict("operation_goes_on", "This can't be stopped once it began.")));
         }
         // Its machine hears it before it's written down: that write may wait for a disk that this very run keeps busy (cl-1906), or for another

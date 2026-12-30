@@ -58,9 +58,11 @@ impl Going {
         Self { api, told, project, at, run }
     }
 
-    async fn hears(&self, what: &str) {
-        let hears = async { while !self.told.canceled.lock().unwrap().iter().any(|id| id == self.run.sent_id().as_str()) { tokio::time::sleep(Duration::from_millis(20)).await } };
-        soon(&format!("the machine for the stop of {what}"), hears).await;
+    async fn hears(&self, what: &str) { self.told_of(what, &self.run).await }
+
+    async fn told_of(&self, what: &str, run: &RunRow) {
+        let told = || self.told.canceled.lock().unwrap().iter().any(|id| id == run.sent_id().as_str());
+        soon(&format!("the machine for the stop of {what}"), async { while !told() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
     }
 }
 
@@ -88,6 +90,30 @@ fn a_stop_reaches_its_machine_while_a_save_waits_for_the_disk() {
             run_that("the kept stop", &going.api, project, |now| now.id == run.id && (now.cancel_requested || now.state == State::Settled)).await;
             going.api.down().await.unwrap();
         }
+    });
+}
+
+/// Two runs stopped one after the other, while a save of their project waits for the disk: the second one's machine hears it too, though the first
+/// stop isn't saved yet.
+#[test]
+fn a_second_stop_doesnt_wait_for_the_first() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let going = Going::new(root.path()).await;
+        let (project, at) = (&going.project, &going.at);
+        makes(&going.api, project, "Ship", "p-h3-image/generate").await;
+        renders(&going.api, project, json!({"names": ["Ship"], "on": ["rental"], "no_enhance": true})).await;
+        let ship = run_that("a second render", &going.api, project, |run| run.state == State::Accepted && run.id != going.run.id).await;
+        let stuck = project.folder.stuck();
+        let mut stops = vec![];
+        for (what, run) in [("Boat", &going.run), ("Ship", &ship)] {
+            stops.push(tokio::spawn(answered(Client::new().post(format!("{at}/runs/{}/cancel", run.id)))));
+            going.told_of(what, run).await;
+        }
+        assert!(stuck.waits());
+        drop(stuck);
+        for stop in stops { soon("a stop's answer", stop).await.unwrap(); }
+        going.api.down().await.unwrap();
     });
 }
 
