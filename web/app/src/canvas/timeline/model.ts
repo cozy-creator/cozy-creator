@@ -1,6 +1,6 @@
 // An Edit as the box holds it: clips end to end on one track, every point a whole frame at the edit's rate. No gaps and no overlaps
 // can be written, since a clip has no place of its own: where it sits is the sum of what's before it. Time runs left to right at one scale.
-import type { Asset, Clip, ClipNow, Framing } from "../../api/calcifer"
+import type { Asset, Clip, ClipNow, Framing, TimelineNow } from "../../api/calcifer"
 import type { CanvasStore } from "../CanvasStore"
 import { baseOf, frameParts, frameRate, framesIn } from "../ranges"
 import { ratioWords } from "../ratios"
@@ -52,6 +52,14 @@ export function cutFields(before: ClipNow[], after: ClipNow[], shape: unknown): 
   const gives = isRatio(shape) ? undefined : [before, after].find(measured)
   return { timeline: wire(after), ...(gives ? { aspect_ratio: cutShape(gives) } : {}) }
 }
+
+/** What a cut is made with beside its clips. */
+export type CutSettings = Partial<Omit<TimelineNow, "tracks">>
+const UNSET = { fps: 24, aspect_ratio: null, resolution: null, framing: "fill" } as const
+
+/** Of what a version was cut with, what its box doesn't say `now`: an edit that carries on from the version brings it back. */
+export const broughtBack = (from: CutSettings, now: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries((Object.keys(UNSET) as (keyof typeof UNSET)[]).filter((field) => (from[field] ?? UNSET[field]) !== (now[field] ?? UNSET[field])).map((field) => [field, from[field] ?? null]))
 
 /** How far a clip's shape may be from its frame's and still be it, as models round their sizes (Calcifer's `ROUNDED`). */
 const ROUNDED = 0.03

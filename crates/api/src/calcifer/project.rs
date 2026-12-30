@@ -1034,6 +1034,13 @@ pub struct Clip {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TimelineNow {
     pub fps: f64,
+    /// Its frame as its fields said it: its shape, its short edge and how clips of another shape lie in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<Framing>,
     pub tracks: Vec<TrackNow>,
 }
 

@@ -4486,7 +4486,11 @@ export type TargetFunction = { function: string, description?: string, };
 /**
  * An Edit's clips as they read now, or as they read when a version of it was rendered.
  */
-export type TimelineNow = { fps: number, tracks: Array<TrackNow>, };
+export type TimelineNow = { fps: number,
+/**
+ * Its frame as its fields said it: its shape, its short edge and how clips of another shape lie in it.
+ */
+aspect_ratio?: string | null, resolution?: string | null, framing?: Framing | null, tracks: Array<TrackNow>, };
 
 export type TimelineSyncCursor = { last_seen_op_id: number, last_seen_undone_uids?: { [key in string]: number }, last_seen_timeline?: JsonValue | null, last_seen_etag: string, };
 

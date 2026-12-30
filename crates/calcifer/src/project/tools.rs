@@ -693,8 +693,8 @@ mod timeline_tests {
     }
 }
 
-/// `clips` and what each reads, at `fps`: `files` answers a name's files, or why it has none.
-pub(crate) fn timeline_now(clips: Vec<Clip>, fps: f64, files: impl Fn(&str) -> Result<folder::Files, String>, lock: &Lock) -> TimelineNow {
+/// `clips` and what each reads, at `fps`, in the frame that `fields` say: `files` answers a name's files, or why it has none.
+pub(crate) fn timeline_now(clips: Vec<Clip>, fps: f64, fields: &Map<String, Value>, files: impl Fn(&str) -> Result<folder::Files, String>, lock: &Lock) -> TimelineNow {
     let now = |clip: Clip| {
         let name = mentions_in(&json!(clip.clip)).into_iter().next().unwrap_or_else(|| clip.clip.clone());
         let file = files(&name).and_then(|files| folder::main_of(&files).and_then(|sha256| lock.files.get(sha256)).cloned().ok_or_else(|| "no version yet".to_owned()));
@@ -714,7 +714,8 @@ pub(crate) fn timeline_now(clips: Vec<Clip>, fps: f64, files: impl Fn(&str) -> R
         }
         row
     };
-    TimelineNow { fps, tracks: vec![TrackNow { clips: clips.into_iter().map(now).collect() }] }
+    let said = |field: &str| fields.get(field).and_then(Value::as_str).map(str::to_owned);
+    TimelineNow { fps, aspect_ratio: said("aspect_ratio"), resolution: said("resolution"), framing: fields.get("framing").and_then(framing_of), tracks: vec![TrackNow { clips: clips.into_iter().map(now).collect() }] }
 }
 
 /// A cut's pieces, and what its clips name with nothing made yet, skipped. A whole take is what its function made.

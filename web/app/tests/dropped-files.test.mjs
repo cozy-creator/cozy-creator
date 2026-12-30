@@ -96,6 +96,13 @@ describe("A Timeline's shape", () => {
     assert.equal(filmAspect("16:9", [tall, wide]), 16 / 9)
     assert.deepEqual([liesIn(wide, "fit", 16 / 9), liesIn(tall, "fit", 16 / 9), liesIn({ ...tall, framing: "fill" }, "fit", 16 / 9), liesIn({ ...tall, framing: "fit" }, "fill", 16 / 9)], ["fill", "fit", "fill", "fit"])
   })
+  it("comes back with the version an edit carries on from, with all that version was cut with", async () => {
+    const { broughtBack } = await load("canvas/timeline/model")
+    const first = { fps: 24, aspect_ratio: "9:16", tracks: [] }
+    assert.deepEqual(broughtBack(first, { aspect_ratio: "16:9", framing: "fit", resolution: "720p" }), { aspect_ratio: "9:16", resolution: null, framing: null })
+    assert.deepEqual(broughtBack(first, { fps: 24, aspect_ratio: "9:16", framing: "fill" }), {}, "nothing's said that's so already")
+    assert.deepEqual(broughtBack({ fps: 30, tracks: [] }, {}), { fps: 30 })
+  })
   it("keeps a clip's own way as the clip is cut in two and written", async () => {
     const { split, wire } = await load("canvas/timeline/model")
     const cut = split([clip(720, 1280, { framing: "fit" }), clip(1344, 768)], 24, 20)

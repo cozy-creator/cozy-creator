@@ -17,7 +17,7 @@ test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill
     const sources = { wide: ["video", "640x360"], tall: ["video", "360x640"], square: ["image", "480x480"] } as const
     const boxes = Object.entries(sources).map(([name, [kind, size]]) => filed(scratch, name, kind, `testsrc2=size=${size}:rate=24`))
     const cut = (name: string, clips: string[]) => `${name}:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips: ${JSON.stringify(clips.map((clip) => ({ clip: `<${clip}>` })))}\n`
-    runCozy(["apply", "-f", "-"], scratch.projectDir, boxes.join("") + cut("written", ["wide", "tall", "square"]) + cut("film", []))
+    runCozy(["apply", "-f", "-"], scratch.projectDir, boxes.join("") + cut("written", ["wide", "tall", "square"]) + cut("film", []) + cut("scope", ["wide"]).replace("fps: 24", 'fps: 24\n    aspect_ratio: "2.39:1"'))
     const said = () => JSON.parse(runCozy(["get", "film", "--json"], scratch.projectDir)).nodes.film["cozy/edit"] as { aspect_ratio?: string; framing?: string; timeline: { tracks: { clips: Record<string, unknown>[] }[] } }
 
     // One without a shape of its own, written by hand: the one nearest its first clip's.
@@ -69,9 +69,9 @@ test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill
     await expect.poll(() => said().aspect_ratio).toBe("16:9")
 
     // What the player shows is what the film is, whichever way each clip lies in it.
-    const film = path.join(JSON.parse(runCozy(["vault", "status", "--json"], scratch.projectDir)).view, "film.mp4")
+    const newest = path.join(JSON.parse(runCozy(["vault", "status", "--json"], scratch.projectDir)).view, "film.mp4")
     const clips = page.locator(".tl-clip")
-    const looks = async (n: number) => {
+    const looks = async (n: number, film = newest) => {
       await clips.nth(n).click()
       const frame = Number(await page.locator(".tl-playhead").getAttribute("data-frame"))
       await expect(page.locator(".tl-monitor")).toHaveAttribute("data-clip", (await clips.nth(n).getAttribute("data-name"))!)
@@ -123,6 +123,25 @@ test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill
     await page.keyboard.press("Shift+F10")
     await page.getByRole("menuitem", { name: "Fit in the frame" }).click()
     await expect.poll(() => said().timeline.tracks[0].clips.map((clip) => clip.framing ?? null)).toEqual([null, null, null])
+
+    // A version looked at is in its own film's shape, and an edit carries on from it as it was cut.
+    await page.locator('.takes .take[data-take="1"]').click()
+    await expect(shape).toHaveText("9:16")
+    await expect(ways.getByRole("radio", { name: "Fill" })).toHaveAttribute("aria-checked", "true")
+    const { width: across, height: down } = (await player.boundingBox())!
+    expect(across / down).toBeCloseTo(9 / 16, 1)
+    const taken = JSON.parse(runCozy(["get", "film", "--takes", "--full", "--json"], scratch.projectDir)).nodes.film.takes as { number: number; file: string }[]
+    await looks(0, path.resolve(path.dirname(newest), taken.find((take) => take.number === 1)!.file))
+    await shots.snap(page, "version_1")
+    const held = await clips.count()
+    await page.keyboard.press("s")
+    await expect(clips).toHaveCount(held + 1)
+    await expect.poll(() => [said().aspect_ratio, said().framing ?? "fill", said().timeline.tracks[0].clips.length]).toEqual(["9:16", "fill", held + 1])
+    await expect(shape).toHaveText("9:16")
+
+    // One written by hand says what it is.
+    await page.goto(`${scratch.url}/nodes/scope`)
+    await expect(shape).toHaveText("2.39:1", { timeout: 20_000 })
     health.assertClean("at the end")
   } finally {
     await page.close()

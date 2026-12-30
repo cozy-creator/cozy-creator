@@ -52,6 +52,11 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
       className="asset-menu"
       role="menu"
       aria-label={label}
+      // Opened by a key that some systems answer as it's let go: its own menu is there by then.
+      onContextMenu={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+      }}
       initial={{ opacity: 0, y: -4, scale: 0.96 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={POPOVER_TRANSITION}
