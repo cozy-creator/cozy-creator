@@ -685,6 +685,7 @@ impl Log {
         // In memory it has no log.
         all.get_mut(18..20)?.fill(1);
         let mut left = rusqlite::Connection::open_in_memory().ok()?;
+        super::sealed::in_memory(&left).ok()?;
         left.deserialize_read_exact(rusqlite::MAIN_DB, &all[..], all.len(), true).ok()?;
         Some(left)
     }

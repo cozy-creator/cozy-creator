@@ -50,6 +50,7 @@ pub fn open_if(path: &Path, flags: OpenFlags, wait: Duration, agrees: Option<tor
         LazyLock::force(&FILES);
         let database = Connection::open_with_flags_and_vfs(path, flags, NAME)?;
         database.busy_timeout(wait)?;
+        in_memory(&database)?;
         database.file_control(None::<&str>, FileControl::PersistWal(&mut 1))?;
         // With any limit the last close empties the log. This one never cuts it before that.
         database.query_row(&format!("PRAGMA journal_size_limit = {}", i64::MAX), [], |_| Ok(()))?;
@@ -107,6 +108,11 @@ pub fn open_if(path: &Path, flags: OpenFlags, wait: Duration, agrees: Option<tor
             Ok(database)
         }
     }
+}
+
+/// What SQLite sorts or keeps for a while stays in memory: nothing of a project belongs anywhere but in its folder.
+pub(super) fn in_memory(database: &Connection) -> rusqlite::Result<()> {
+    database.pragma_update(None, "temp_store", "MEMORY")
 }
 
 /// Counts as a connection that has the log open.

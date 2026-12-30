@@ -282,7 +282,6 @@ fn current_reader(path: &Path, read_only: bool) -> Result<Connection, Error> {
     // Only a current one: a project.db not yet migrated is opened as the project's reader opens it, which migrates it.
     require_current(&conn, path)?;
     conn.pragma_update(None, "query_only", "ON").map_err(|error| sql(path, error))?;
-    conn.pragma_update(None, "temp_store", "MEMORY").map_err(|error| sql(path, error))?;
     crate::store::register_owner(&conn, path.parent().map(Path::to_owned)).map_err(|error| sql(path, error))?;
     Ok(conn)
 }
@@ -502,7 +501,6 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(e)?;
     conn.execute_batch(DIRECTOR_LOOP_SCHEMA).map_err(e)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
-    conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
     // What's deleted is overwritten, not left in a free page.
     conn.pragma_update(None, "secure_delete", "ON").map_err(e)?;
     crate::store::register_owner(conn, path.parent().map(Path::to_owned)).map_err(e)?;
