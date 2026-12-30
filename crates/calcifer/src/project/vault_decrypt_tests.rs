@@ -1852,6 +1852,17 @@ async fn a_part_that_can_t_go_stays() {
     assert!(part.exists() && named(&project.root, &part), "{:?}", status(&project.root).kept);
     for at in [&runtime, &part.join(BACKING), &part.join(format!("{LEAVING}one"))] { mode(at, 0o700); }
 
+    // Nor does one hold up what else is to go in before a lock.
+    let project = Replacing::set_aside(false);
+    let part = project.root.join(".cozy-vault-stage-left");
+    fs::create_dir_all(part.join(BACKING)).unwrap();
+    leaving_in(&part, &project.id);
+    let view = part.join(format!("{LEAVING}one"));
+    mode(&view, 0o100);
+    take_in_before_lock(&project.api, &project.root, &mut Progress::quiet());
+    assert!(!project.aside().exists() && project.original_is_whole(&project.kept()) && view.exists() && named(&project.root, &part), "{:?}", status(&project.root).kept);
+    mode(&view, 0o700);
+
     // The side of a copy that goes, where it's settled.
     let project = Replacing::new(true);
     leaving_in(&project.record.staged, &project.id);

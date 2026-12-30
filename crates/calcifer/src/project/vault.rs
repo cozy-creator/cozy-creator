@@ -5735,7 +5735,7 @@ fn stay_open(root: &FsPath) {
 /// without what can't go in, and the lock's answer names that ([`readable_beside`]).
 fn take_in_before_lock(api: &Api, root: &FsPath, progress: &mut Progress) {
     let took = copied_open(root).iter().try_for_each(|view| set_aside(root, view, KeptCopy::opened))
-        .and_then(|()| stray_parts(root).iter().filter(|part| readable_part(part)).try_for_each(|part| put_aside(root, part, &[], true)))
+        .and_then(|()| stray_parts(root).iter().filter(|part| readable_part(part)).try_for_each(|part| part_out(root, part, &[])))
         .and_then(|()| take_in(api, root, progress));
     if let Err(why) = took { not_in_yet(root, &why); }
 }
