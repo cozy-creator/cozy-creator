@@ -341,8 +341,17 @@ fn visit(way: Way, at: Option<usize>, dir: &Path) -> Visit {
 /// The project in `dir`, opened as a person's is, and each record of it changed as the edits of one are.
 async fn opened_and_saved(way: Way, root: &Path, dir: &Path) -> Result<(), String> {
     let api = build_test_api(root);
+    let done = saved_in(&api, way, dir).await;
+    // Ended for good, as each holds 10 MB and there are over a thousand places.
+    api.down().await.map_err(|error| format!("Calcifer doesn't end: {}", error.message))?;
+    api.machines.close();
+    api.calcifer.close();
+    done
+}
+
+async fn saved_in(api: &std::sync::Arc<crate::api::Api>, way: Way, dir: &Path) -> Result<(), String> {
     let said = |what: &str, error: api::error::Error| format!("{what}: {}", error.message);
-    let project = api.projects.open(&api, dir).map_err(|error| said("not opened", error))?;
+    let project = api.projects.open(api, dir).map_err(|error| said("not opened", error))?;
     let folder = &project.folder;
     super::format::Doc::load(folder).map_err(|error| said("its boxes aren't read", error))?;
     let failed = |error| said("not saved", error);
