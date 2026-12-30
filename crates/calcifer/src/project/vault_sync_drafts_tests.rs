@@ -224,10 +224,21 @@ async fn any_steps(seed: u64) -> Vec<String> {
 /// that was typed is gone but what somebody who had it took out, by Undo only what that step had brought, and no box is blank. Another seed: `any_steps(<seed>)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_written_in_a_draft_is_lost_whatever_is_done() {
-    let began = std::time::Instant::now();
+    search(1..=4).await;
+}
+
+/// The same on 2400 boxes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "takes ten minutes"]
+async fn nothing_written_in_a_draft_is_lost_in_a_wide_search() {
+    search(1..=60).await;
+}
+
+async fn search(seeds: std::ops::RangeInclusive<u64>) {
+    let (began, boxes) = (std::time::Instant::now(), seeds.clone().count() * BOXES);
     let mut wrong = vec![];
-    for seed in 1..=4 { wrong.extend(any_steps(seed).await); }
-    println!("160 boxes in {:.1} s", began.elapsed().as_secs_f64());
+    for seed in seeds { wrong.extend(any_steps(seed).await); }
+    println!("{boxes} boxes in {:.1} s", began.elapsed().as_secs_f64());
     wrong.sort_by_key(String::len);
     let all: Vec<_> = wrong.iter().map(|one| one.lines().next().unwrap()).collect();
     assert!(wrong.is_empty(), "{} wrong:\n{}\nThe three shortest:\n{}", wrong.len(), all.join("\n"), wrong.iter().take(3).cloned().collect::<Vec<_>>().join("\n\n"));
