@@ -146,7 +146,7 @@ pub(super) async fn of(api: &Arc<Api>, project: &Arc<Project>) -> Result<Arc<Mod
         // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
         let _here = _reading.share();
         read.require_view()?;
-        read_model(&reading_api, &read, rev, heard, prev.as_deref())
+        read_model(&reading_api, &read, rev, heard, prev.as_deref(), true)
     }).await;
     let model = Arc::new(answer.map_err(|why| Error::new(Kind::Internal, "project_read", why.to_string()))??);
     let read_ms = began.elapsed().as_secs_f64() * 1000.0;
@@ -167,7 +167,8 @@ pub(super) async fn of(api: &Arc<Api>, project: &Arc<Project>) -> Result<Arc<Mod
     Ok(model)
 }
 
-fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: Option<&Model>) -> Result<Model, Error> {
+/// `learns`: whether what its installed packages declare is looked up first, and the project read once more if there's anything new.
+fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: Option<&Model>, learns: bool) -> Result<Model, Error> {
     let folder = &project.folder;
     // All of one revision: a take that lands meanwhile is in none of it.
     let super::folder::NodeSnapshot { written, heads, seq, lock, walk, .. } = folder.node_snapshot()?;
@@ -176,8 +177,8 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let box_ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.id.clone())).collect();
     let ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), unseen::id_of(held))).collect();
     let doc = Doc::of(folder, &written, &lock)?;
-    if super::workflows::learns(api, folder, &doc) {
-        return read_model(api, project, rev, heard, prev);
+    if learns && super::workflows::learns(api, folder, &doc) {
+        return read_model(api, project, rev, heard, prev, false);
     }
     let heads = (*heads).clone();
     let stand = doc.stand(&lock);
