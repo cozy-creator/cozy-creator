@@ -24,12 +24,12 @@ an `edited-*` side copy. The retained version's media and timeline stay in `file
 
 ## Schema
 
-The schema's number (`user_version`) is 1. Cozys up to v0.29.0 went up to 7 before it began again, so the next change of it is number 8; the document's `format` has only been 1, and its next is 2. A project with a higher number than those is refused as one that a newer Cozy has changed, and nothing in it is touched.
+The schema's number (`user_version`) is 1. Cozys up to v0.29.0 went up to 7 before it began again, so the next change of it is number 8; the document's `format` is 2, or 1 in a project that no Cozy with `crdt_tail` has edited yet (below), and its next is 3. A project with a higher number than those is refused as one that a newer Cozy has changed, and nothing in it is touched.
 
 | Table | Row |
 |---|---|
-| `crdt_document(id, format, snapshot, heads)` | The complete native Automerge snapshot and causal heads; logical schema 1 |
-| `crdt_changes(hash, seq, actor, bytes)` | Original immutable native changes, keyed by native change hash |
+| `crdt_document(id, format, snapshot, heads)` | The native Automerge document as it was last written whole, and its causal heads then; logical schema 1 |
+| `crdt_tail(n, bytes, heads, length)` | What each edit added to it since, the heads after that, and how much the rows up to it hold |
 | `meta(key, value)` | `seq`: the revision, one more per committed transaction; `format`: 1; `id` and `name`, the project's identity (cl-819); `board`: the board its last render ended on, and whose (a copy's or another Calcifer's isn't shown); `rows_at`: the document's heads and stream length the rows were written at, and their digest; `conflicts`: the document's concurrent alternatives; `walk_unread`: whose `walk` it was, and what of it couldn't be read, as it was: each piece `{at, was}`, or the whole text if none could be. The rest goes on (cl-1544) |
 | `head(key, value)` | A top-level section other than `assets` (`defaults`), as JSON |
 | `boxes(key, name, ord, id)` | One box: its name key, its name as written, its place in the list, its permanent id |
@@ -38,13 +38,11 @@ The schema's number (`user_version`) is 1. Cozys up to v0.29.0 went up to 7 befo
 | `lock_assets(key, name, kind, numbered, tried, failed)` | A box's record: the last number given, the last seed tried, its failure. `key#n` is an orphan set aside |
 | `versions(key, number, discarded, record)` | One version or take, `record` its JSON (files, seed, run, key, pickup, clips, text) |
 | `lock_files(sha256, record)` | A file's row where the file can't say it: where it stays, its parts, or the whole hash of one no version or run records, which a box names only the start of (`Lock::keeps_row`) |
-| `run_files(run, function, output, sha256)` | What a `cozy run` left in the project |
 | `facts(kind, name, value)` | A package's tags (`reserved`) and what a tool makes (`makes`), as last read |
 | `walk(id, record)` | What the render owes: its asks, pending runs, renames, numbers, and the folder and Calcifer it is bound to |
 | `asked(digest, text)` | The project's boxes as a render asked them (its snapshot, JSON, by sha256), until the render ends; one `walk_unread` names stays |
 | `measured(sha256, record)` | What is measured of a file. Disposable |
 | `request_keys(key, digest, status, content_type, body, at_ms)` | One write's `Idempotency-Key`, its ask's digest and its answer, a day |
-| `ops(id, seq, at_ms, by, words, edits, changes, undone)` | One history entry: undo/redo. `id` is the same on every computer; `seq` only orders them, and two computers can give the same one |
 | `project_keys(key, ord)` | Every key its runs were named by (`KEY-N`, cl-987), in the order it took them: the last is its key now |
 
 Schema 4 (cl-885): a read takes the `head`, `boxes`, `fields` and `canvas` rows, the heads and `meta` `conflicts`, which each commit
@@ -52,9 +50,13 @@ writes with the document; the document is decoded only to write, for history, or
 document's heads and stream length the rows were written at, and a digest of the rows (each row's SHA-256, XORed, moved by every row a
 commit takes out or puts in). A read checks both: a document set in place by another writer, cut short, holding two boxes of one name
 (which rows can't say), or rows changed past Calcifer, and the document is read instead; the next write rewrites the rows whole. `GET /v1/projects/{id}/integrity` lists where the rows differ from the document; e2e checks
-it after every write. History reads the document, never `ops`.
+it after every write. History reads the document.
 `walk`, `asked`, `measured` and request keys remain local SQL bookkeeping. A render's temporary `asked` text is dropped at settlement;
 its retained versions keep original text, input digest, files, seed, tool, pickup/clips, warnings and actual global run identity.
+
+**An edit is a row (cl-1600).** The document's stream is `crdt_document.snapshot` and then the rows of `crdt_tail` in their order, read in one transaction. An edit adds one row in its own transaction and leaves the snapshot alone, so what it writes doesn't grow with the project. A stream more than 1 MB longer than its snapshot is written whole again at the first edit after it was read from the file, in a transaction before that edit's and only once it was read back and says the same; if that fails or another program is writing, everything stays as it was and the edit goes on. A sync that brings changes writes it whole, too.
+
+A project with `format` 1 is from a Cozy before `crdt_tail` and has all of its stream in the snapshot. It's read as it is, and looking at it changes nothing; its first edit or sync adds `crdt_tail`, sets `format` to 2 and drops the tables nothing reads (`crdt_changes`, `ops`, `run_files`, `project_diagnostics`, `project_headers`, `journal_migrations`), in the same transaction. From then on a Cozy from before says that a newer one changed it, and doesn't open it. What's deleted from the file is overwritten there (`secure_delete`); the document itself keeps its history, with the words of deleted boxes, for undo and for syncing.
 
 `project/crdt.rs` maps boxes, assets, versions, canvas and history by permanent IDs rather than names or local display numbers.
 Explicit presence tombstones retain concurrently written children. The document uses native maps/lists/scalars, not one opaque JSON
@@ -63,7 +65,7 @@ same actor counter. Concurrent scalar alternatives remain in `get_all` and surfa
 person's choice. No network replication service is introduced in this phase.
 
 In memory Calcifer holds one copy per folder (`folder::Shared`): the boxes (`written::Written`), the canvas, the lock and the walk. A
-read costs no query. A write is applied to a copy of what it changes and committed as native changes plus a recoverable snapshot and
+read costs no query. A write is applied to a copy of what it changes and committed as native changes and
 projection row changes. Another connection's commit (`PRAGMA data_version`) drops the copy. Two connections: the one that writes lives in the write turn, and one that
 only reads answers what the copy doesn't hold (history, keys, asked texts, `meta`). A read never waits on a writer, even one waiting
 out another program's write lock (cl-837). The copy, its history and the connections last as long as anything holds the project open
@@ -134,7 +136,7 @@ stands, and is answered in `kept` as it is. This is checked in the transaction, 
 
 Only schema 1 databases with the current native Automerge storage format and required schema 1
 tables and columns (`meta`, `boxes.id`, `fields`, `canvas.attached_to`, `canvas.collapsed`,
-`lock_runs`, `runs`, `project_keys`, `crdt_document`, `crdt_changes`) are opened.
+`lock_runs`, `runs`, `project_keys`, `crdt_document`) are opened.
 `db::open` opens an existing file only. Read-only SQLite inspection validates `user_version = 1`,
 required schema tables/columns, and the canonical native storage format before any writable
 connection setup, pragmas or DDL. Stale pre-0.1 databases, unversioned/empty existing databases,

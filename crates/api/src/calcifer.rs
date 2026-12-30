@@ -131,15 +131,12 @@ pub const MENTION_UNUSED: &str = "mention_unused";
 /// retry` and the page's Retry ask it again where it finishes soonest now.
 pub const MACHINE_LOST: &str = "machine_lost";
 
-/// A run that has not moved: since when, on which machine, and what that machine costs an hour
-/// (none: not a rental, or its Hub has not said).
+/// A run that has not moved: since when, and on which machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Stalled {
     pub since_ms: i64,
     pub machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usd_micros_per_hour: Option<i64>,
 }
 
 /// A local file a run reads.
@@ -743,6 +740,17 @@ pub struct AskedPrompt {
     /// The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shot: Option<String>,
+    /// The box it makes a take of with another tool than that box's own: asked again there, with the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<AskedWith>,
+}
+
+/// A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AskedWith {
+    pub box_id: String,
+    pub with: project::With,
 }
 
 impl AskedPrompt {
@@ -753,6 +761,7 @@ impl AskedPrompt {
             && self.selected_references.is_empty()
             && self.omitted_references.is_empty()
             && self.shot.is_none()
+            && self.with.is_none()
     }
 }
 

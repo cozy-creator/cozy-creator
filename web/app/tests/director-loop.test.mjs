@@ -47,12 +47,9 @@ const {
   canStopLoop,
   candidateFilmMedia,
   describeApprovalSummary,
-  describeBudgetProgress,
   describeOtherMachine,
-  formatUsdMicros,
+  describeProgress,
   groupCandidateFilmsByShot,
-  parseUsdInputToMicros,
-  usdMicrosToInput,
 } = await import("../src/canvas/timeline/directorLoop.ts")
 
 function baseLoop(overrides = {}) {
@@ -61,19 +58,14 @@ function baseLoop(overrides = {}) {
     proposal_id: "prop-1",
     status: "proposed",
     shots: [
-      { id: "s1", label: "Opening" },
-      { id: "s2", label: "Harbor" },
+      { id: "s1", label: "Opening", render_ms: 60_000 },
+      { id: "s2", label: "Harbor", render_ms: 120_000 },
     ],
     max_renders: 4,
     renders_used: 0,
     max_retries_per_shot: 1,
-    estimated_per_render_usd_micros: 150_000,
-    is_local_machine: false,
+    left_ms: 180_000,
     target_machine: "gpu-pod-1",
-    default_max_usd_micros: 600_000,
-    max_usd_micros: 600_000,
-    spent_usd_micros: 0,
-    in_flight_reserved_usd_micros: 0,
     rationale: "Render and verify opening shots.",
     status_message: "",
     candidate_films: [],
@@ -82,67 +74,45 @@ function baseLoop(overrides = {}) {
 }
 
 describe("directorLoop view-model helpers", () => {
-  it("formats and parses editable USD cap input accurately", () => {
-    assert.equal(formatUsdMicros(150_000), "$0.15")
-    assert.equal(formatUsdMicros(0), "$0.00")
-    assert.equal(usdMicrosToInput(600_000), "0.60")
-    assert.equal(parseUsdInputToMicros("0.35"), 350_000)
-    assert.equal(parseUsdInputToMicros("$1.25"), 1_250_000)
-    assert.equal(parseUsdInputToMicros("2"), 2_000_000)
-    assert.equal(parseUsdInputToMicros("-1.00"), null)
-    assert.equal(parseUsdInputToMicros("abc"), null)
-    assert.equal(parseUsdInputToMicros(""), null)
-  })
-
-  it("shows exact scope, rewrite disclosure, overrun note, max renders, estimated cost, and editable cap on rental", () => {
+  it("shows the scope, the limits and how long each shot takes, and no price anywhere", () => {
     const summary = describeApprovalSummary(baseLoop())
     assert.equal(summary.shotsText, "Opening (s1), Harbor (s2)")
-    assert.equal(summary.mayRewriteScriptsText, "May rewrite scripts of: Opening (s1), Harbor (s2)")
-    assert.equal(summary.maxRendersText, "At most 4 renders (up to 1 retry/shot)")
-    assert.equal(summary.estimatedCostText, "~$0.15 / render on gpu-pod-1")
-    assert.match(summary.overrunNote, /under way isn't stopped at this sum/)
-    assert.equal(summary.defaultCapInput, "0.60")
-    assert.equal(summary.editableCap, true)
-    assert.equal(canStartLoop(baseLoop(), "0.60"), true)
-    assert.equal(canStartLoop(baseLoop(), "0.00"), false)
-    assert.equal(canStartLoop(baseLoop(), "bad"), false)
+    assert.equal(summary.mayRewriteScriptsText, "Qwen4 may change the words of: Opening (s1), Harbor (s2)")
+    assert.equal(summary.limitText, "4 renders (one second try per shot)")
+    assert.equal(describeApprovalSummary(baseLoop({ max_renders: 1, max_retries_per_shot: 0 })).limitText, "1 render (no second tries)")
+    assert.equal(describeApprovalSummary(baseLoop({ max_retries_per_shot: 2 })).limitText, "4 renders (2 more tries per shot)")
+    assert.equal(summary.timeText, "About 3 min on gpu-pod-1: Opening about 60 s, Harbor about 2 min. Longer with Qwen4's looks and second tries.")
+    const one = describeApprovalSummary(baseLoop({ shots: [{ id: "s1", render_ms: 60_000 }], left_ms: 60_000, target_machine: "local" }))
+    assert.equal(one.timeText, "About 60 s on this computer. Longer with Qwen4's looks and second tries.")
+    const counted = baseLoop({ answers_counted: true, left_ms: 240_000 })
+    assert.equal(describeApprovalSummary(counted).timeText, "About 4 min on gpu-pod-1: Opening about 60 s, Harbor about 2 min, and Qwen4's looks. Longer with second tries.")
+    assert.equal(describeApprovalSummary({ ...counted, shots: counted.shots.slice(0, 1), max_retries_per_shot: 0 }).timeText, "About 4 min on gpu-pod-1 with Qwen4's looks.")
+    assert.equal(describeProgress({ ...counted, status: "running" }), "0/4 renders · about 4 min left")
+    for (const said of [...Object.values(summary), ...Object.values(one)]) assert.doesNotMatch(said, /\$|cost|USD/i)
   })
 
-  it("makes no number up where nothing says how long a render takes", () => {
-    const unknown = baseLoop({ estimated_per_render_usd_micros: null, default_max_usd_micros: null })
-    const summary = describeApprovalSummary(unknown)
-    assert.equal(summary.estimatedCostText, "Not known: nothing says yet how long a render takes on gpu-pod-1")
-    assert.equal(summary.defaultCapInput, "")
-    assert.equal(canStartLoop(unknown, ""), false, "the person says the sum")
-    assert.equal(canStartLoop(unknown, "2"), true)
+  it("makes no time up, and can start all the same", () => {
+    const unknown = baseLoop({ left_ms: null })
+    assert.equal(describeApprovalSummary(unknown).timeText, "Not known yet on gpu-pod-1")
+    assert.match(describeApprovalSummary(baseLoop({ target_machine: null, left_ms: null })).timeText, /no GPU machine is ready/)
+    assert.equal(canStartLoop(unknown), true)
+    assert.equal(canStartLoop(baseLoop({ shots: [] })), false)
   })
 
-  it("shows No cost on this computer ($0 local GPU) when targeting local GPU", () => {
-    const local = baseLoop({
-      is_local_machine: true,
-      target_machine: "local",
-      estimated_per_render_usd_micros: 0,
-      default_max_usd_micros: 0,
-      max_usd_micros: 0,
-    })
-    const summary = describeApprovalSummary(local)
-    assert.equal(summary.estimatedCostText, "No cost on this computer ($0 local GPU)")
-    assert.equal(summary.overrunNote, null)
-    assert.equal(summary.editableCap, false)
-    assert.equal(canStartLoop(local, "0.00"), true)
-    assert.equal(
-      describeBudgetProgress({ ...local, status: "running", renders_used: 1 }),
-      "1/4 renders · No cost",
-    )
+  it("says while it goes on how long the renders take that are left", () => {
+    assert.equal(describeProgress(baseLoop({ status: "running", renders_used: 1, left_ms: 120_000 })), "1/4 renders · about 2 min of rendering left")
+    assert.equal(describeProgress(baseLoop({ status: "paused", left_ms: null })), "0/4 renders · time left not known yet")
+    assert.equal(describeProgress(baseLoop({ status: "running", renders_used: 2, left_ms: 0 })), "2/4 renders")
+    assert.equal(describeProgress(baseLoop({ status: "completed", renders_used: 2, left_ms: 0 })), "2/4 renders")
   })
 
   it("enforces Stop vs Pause vs Go on button states across lifecycle", () => {
-    const running = baseLoop({ status: "running", renders_used: 1, spent_usd_micros: 150_000 })
+    const running = baseLoop({ status: "running", renders_used: 1 })
     assert.equal(canPauseLoop(running), true)
     assert.equal(canStopLoop(running), true)
     assert.equal(canResumeLoop(running), false)
 
-    const paused = baseLoop({ status: "paused", renders_used: 1, spent_usd_micros: 150_000 })
+    const paused = baseLoop({ status: "paused", renders_used: 1 })
     assert.equal(canPauseLoop(paused), false)
     assert.equal(canResumeLoop(paused), true)
     assert.equal(canStopLoop(paused), true)
@@ -190,12 +160,11 @@ describe("directorLoop view-model helpers", () => {
     assert.equal(m2.videoUrl, "/v1/projects/p1/files/bbbb.mp4")
   })
 
-  it("names another machine and its price only while paused, and asks for a sum where none was needed before", () => {
-    const loop = (more) => ({ status: "paused", max_usd_micros: 500_000, other_machine: { name: "sting", usd_micros_per_hour: 1_430_000, estimated_per_render_usd_micros: 30_000 }, ...more })
-    assert.deepEqual(describeOtherMachine(loop()), { name: "sting", costText: "$1.43 an hour, ~$0.03 / render", needsSum: false })
-    assert.equal(describeOtherMachine(loop({ max_usd_micros: 0 })).needsSum, true)
-    assert.deepEqual(describeOtherMachine(loop({ max_usd_micros: 0, other_machine: { name: "local" } })), { name: "local", costText: "No cost on local", needsSum: false })
-    assert.match(describeOtherMachine(loop({ other_machine: { name: "sting", usd_micros_per_hour: 1_430_000 } })).costText, /isn't known yet/)
+  it("names another machine and its time only while paused", () => {
+    const loop = (more) => baseLoop({ status: "paused", other_machine: { name: "sting", left_ms: 120_000 }, ...more })
+    assert.deepEqual(describeOtherMachine(loop()), { name: "sting", timeText: "about 2 min of rendering left" })
+    assert.equal(describeOtherMachine(loop({ other_machine: { name: "sting" } })).timeText, "time left not known yet")
+    assert.equal(describeOtherMachine(loop({ other_machine: { name: "sting", left_ms: 0 } })).timeText, null)
     assert.equal(describeOtherMachine(loop({ status: "running" })), null)
     assert.equal(describeOtherMachine(loop({ other_machine: null })), null)
   })

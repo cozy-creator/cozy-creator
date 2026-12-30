@@ -95,8 +95,8 @@ function InstalledTab() {
                 ? `No installed .wasm packages match “${typed.trim()}”.`
                 : `No installed tools match “${typed.trim()}”.`
               : dev
-                ? "No custom .wasm packages installed yet. Use More tools to add packages from TensorHub or a local .wasm file."
-                : "No extra tools installed yet. Open More tools to browse and install tools."}
+                ? "No custom .wasm packages installed yet. Use More models to add packages from TensorHub or a local .wasm file."
+                : "No extra models installed yet. Open More models to browse and install them."}
           </p>
         )}
       </Section>
@@ -346,7 +346,7 @@ export function Packages() {
           className={`tab ${tab === "browse" ? "on" : ""}`}
           onClick={() => selectTab("browse")}
         >
-          More tools
+          More models
         </button>
       </div>
       {tab === "installed" ? <InstalledTab /> : <BrowseInstallTab />}

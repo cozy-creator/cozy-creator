@@ -103,6 +103,7 @@ import type {
   VaultStatus,
   VaultChanged,
   VaultEvent,
+  With,
   WorkNow,
   WorkSay,
   Deleted,
@@ -156,6 +157,8 @@ export interface EnhanceAssetResponse {
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
 export interface CropAssetRequest {
   version?: number
+  /** The upscale of that version that's cut, by its id; none: the version's own picture. */
+  upscale?: string
   x: number
   y: number
   w: number
@@ -716,14 +719,30 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
+    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "with" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
   }
 
+  /** A run that ended without its result, asked again as it was. */
+  retryRun(id: string, run: number, key: string): Promise<unknown> {
+    return this.write("POST", `${project(id)}/runs/${run}/retry`, {}, key)
+  }
+
+  /** Which of take `number`'s upscales stands for it; null: its own file. */
+  pickUpscale(id: string, name: string, number: number, upscale: string | null): Promise<unknown> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}/upscale`, { id: upscale })
+  }
+
+  /** An upscale discarded, or with `back` beside its take again. */
+  moveUpscale(id: string, name: string, upscale: string, back = false): Promise<unknown> {
+    if (back) return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, {})
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, undefined)
+  }
+
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "with" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
   }
 
@@ -783,7 +802,7 @@ export class Client {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/pause`, {}, undefined, write)
   }
 
-  /** Resumes a paused autonomous director loop ("Go on"), preserving counters and USD cap (cl-1848). */
+  /** Resumes a paused autonomous director loop ("Go on"), preserving its counters (cl-1848). */
   resumeDirectorLoop(id: string, name: string, body: DirectorLoopResume = {}, write: Write = {}): Promise<DirectorLoopView> {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/resume`, body, undefined, write)
   }
@@ -824,8 +843,8 @@ export class Client {
   }
 
   /** What a render of `names` on this computer alone would do poorly, a line a tool. */
-  fit(id: string, names: string[]): Promise<Fit> {
-    return this.write("POST", `${project(id)}/fit`, { names })
+  fit(id: string, names: string[], made?: With): Promise<Fit> {
+    return this.write("POST", `${project(id)}/fit`, { names, with: made })
   }
 
   /** A tool dropped on the canvas. */

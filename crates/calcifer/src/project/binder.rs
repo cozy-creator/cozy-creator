@@ -532,7 +532,6 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
             return Err(Error::new(Kind::Usage, "tool_input_missing", said).remedy(format!("{step} {}'s {label}.", call.name)));
         }
     }
-    binder.leaves_clip();
     binder.bound.warnings.dedup();
     Ok(binder.bound)
 }
@@ -1479,20 +1478,6 @@ impl<'a> Binder<'a> {
             .map(|s| s.field.name.as_str())
     }
 
-    /// Says what changes a clip that the words mark to change, where this function only goes on from one: MiniMax H3 Edit, of the same package
-    /// (cl-1887). Built-in packages alone: of another, only its own function is read here.
-    fn leaves_clip(&mut self) {
-        let Some((_, inner)) = self.edit_target.clone().filter(|_| self.video_plate().is_none()) else { return };
-        if graph::mention(&inner).and_then(|mention| self.kind_of(&mention)).as_deref() != Some("video") {
-            return;
-        }
-        let takes_clip = |tool: &api::calcifer::tool::Tool| tool.fields.iter().any(|field| field.field == "plate" && field.required && field.accept.as_deref() == Some("video"));
-        let tools = api::builtins::find(self.call.package).map(|package| package.tools()).unwrap_or_default();
-        let Some(editor) = tools.into_iter().find(|tool| tool.function != self.call.callable.name && !tool.hidden_in_palette && takes_clip(tool)) else { return };
-        let tool = api::calcifer::node::plain(&editor.id);
-        self.warn(format!("{}: {} makes a new video from <{inner}>. To change this clip itself, use {} ({tool}).", self.call.name, self.call.title, editor.label));
-    }
-
     fn record_edit_target(&mut self, mention: &graph::Mention, inner: &str) {
         let canonical = self.canonical_target_key(mention);
         match &self.edit_target {
@@ -1943,6 +1928,7 @@ impl<'a> Binder<'a> {
             };
             bundle.lock_required_single_reference();
             let plan = InvocationPlan {
+                workflow: None,
                 references: plan_refs,
                 params: BTreeMap::new(),
                 prompt: PromptBody::from_wire_str(&cleaned_text, form),
@@ -4758,11 +4744,6 @@ mod tests {
         let generated = bind(&h3_call!(&same_video)).unwrap();
         assert!(!generated.payload.contains_key("plate"));
         assert_eq!(generated.payload["prompt"]["references"][0]["role"], "edit");
-        // Said, with what changes the clip itself; nothing of it where the clip is only mentioned (cl-1887).
-        let says = |bound: &Bound| bound.warnings.iter().any(|said| said.contains("makes a new video from <Edit:clip>. To change this clip itself, use MiniMax H3 Edit (minimax-h3/edit)."));
-        assert!(says(&generated), "{:?}", generated.warnings);
-        let mentioned = Map::from_iter([("prompt".to_owned(), json!("<clip> goes on."))]);
-        assert!(!says(&bind(&h3_call!(&mentioned)).unwrap()) && !says(&both));
 
         // 11. `Type::Media` slot binds full media object with description, and `foreseen` fills unmade slot placeholders.
         let media_callable: Callable = serde_json::from_value(json!({

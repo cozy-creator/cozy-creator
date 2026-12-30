@@ -1,5 +1,6 @@
 import type { Asset, MainFile } from "../api/calcifer"
 import { characterOf } from "./character/model"
+import { upscaleName } from "./versions"
 
 export interface Pin {
   id: string
@@ -35,6 +36,11 @@ export function candidates(assets: Asset[]): Candidate[] {
         elapsed: take.execution_ms,
         ...(character ? { sheet: "body" as const, look: look?.id ?? take.character_look ?? undefined } : {}),
       }]
+      // Each upscale beside its take, as they come out a little different.
+      for (const upscale of take.upscales ?? []) {
+        if (!upscale.main?.path || !upscale.main.sha256 || upscale.main.absent) continue
+        list.push({ id: take.id, sha256: upscale.main.sha256, label: `${asset.name}.${take.number} · ${upscaleName(upscale)}`, file: upscale.main, approved, elapsed: upscale.execution_ms })
+      }
       if (character && take.face?.path && take.face.sha256 && !take.face.absent && take.face.sha256 !== file.sha256) {
         list.push({
           id: take.id,

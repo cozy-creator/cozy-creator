@@ -3167,6 +3167,8 @@ fn a_message_cut_off_partway_is_kept_with_what_it_did() {
         let (api, project) = video(root.path()).await;
         let thread = async || director_chat::read(State(api.clone()), Path((project.id.clone(), "Film".to_owned()))).await.unwrap().0;
         let one = json!([{ "op": "replace_plan", "shots": [{ "id": "a", "duration_s": 6.0, "prompt": valid_base_prompt("Rain on a quay.") }] }]);
+        let begun = async || super::model::of(&api, &project).await.unwrap().state(&project, true).assets.into_iter().find(|row| row.name == "Film").unwrap().director;
+        assert_eq!(begun().await, None);
         let mut found = vec![];
         for (asks, replies, plans) in [("Only think", vec![], false), ("Draft a quay", vec![edits("c1", "Drafted a quay", one)], true)] {
             let model = Silent(Mutex::new(replies.into()), Default::default());
@@ -3174,6 +3176,7 @@ fn a_message_cut_off_partway_is_kept_with_what_it_did() {
                 _ = director_chat::run_director_turn(&api, &project, "Film", asks, &[], &model) => panic!("the model never answers"),
                 () = model.1.notified() => {}
             }
+            assert_eq!(begun().await, Some(api::calcifer::project::DirectorNow::Begun), "its box says so, before it has a shot too");
             let thread = thread().await;
             assert_eq!(plan_of(&project).is_some_and(|plan| !plan.shots.is_empty()), plans);
             found.push((asks, thread.turns.iter().any(|turn| turn.user_text == asks), !plans || thread.turns.iter().any(|turn| turn.timeline_committed)));

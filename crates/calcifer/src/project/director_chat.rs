@@ -90,6 +90,7 @@ struct Question<'a>(&'a Project, &'a str);
 impl Drop for Question<'_> {
     fn drop(&mut self) {
         self.0.director_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(self.1);
+        crate::events::project_settled(&self.0.folder.dir);
     }
 }
 
@@ -194,8 +195,6 @@ pub(super) struct DirectorModelReply {
     pub thinking: String,
     pub calls: Vec<Called>,
     pub room: Option<Room>,
-    pub run_id: Option<String>,
-    pub metered_usd_micros: Option<u64>,
 }
 
 /// Abstraction over the Director LLM call so deterministic invariant tests can drive real
@@ -219,12 +218,6 @@ pub(super) trait DirectorModel: Send + Sync {
                 "Director backend does not implement raw_ask.",
             ))
         })
-    }
-
-    /// Drain any metered USD cost accumulated by `raw_ask` or failed/canceled Qwen-4 runs since
-    /// the previous check (used by the autonomous director loop budget accountant; `cl-1848`).
-    fn take_side_cost_usd_micros(&self) -> u64 {
-        0
     }
 }
 
@@ -480,8 +473,6 @@ impl DirectorModel for Qwen4DirectorModel {
                 thinking: probe.thinking,
                 calls: probe.calls,
                 room: probe.room,
-                run_id: Some(run.id.as_str().to_owned()),
-                metered_usd_micros: None,
             })
         })
     }
@@ -1832,7 +1823,7 @@ async fn execute_director_loop(
                     | director_loop::EXTRACT_ANCHOR_TOOL => Ok(Did::failed(
                         if loop_enabled {
                             format!(
-                                "Tool `{}` requires an explicitly approved director loop grant. Call `{}` first so the user can review the scope and USD cap and click Start.",
+                                "Tool `{}` requires an explicitly approved director loop grant. Call `{}` first so the user can review it and click Start.",
                                 call.name,
                                 director_loop::PROPOSE_LOOP_TOOL,
                             )
@@ -2287,8 +2278,8 @@ pub(super) async fn read(
     Path((id, name)): Path<(String, String)>,
 ) -> Result<Json<DirectorThread>, Refusal> {
     let project = api.projects.get(&api, &id)?;
-    // The thread is read all the same if nobody can say what its loop would cost now.
-    let _ = director_loop::requote(&api, &project, &name).await;
+    // The thread is read all the same if nobody can say where its loop would go now.
+    let _ = director_loop::look_again(&api, &project, &name).await;
     let _access = vault::admit_root(&project.root).await.map_err(Refusal)?;
     project.require_view().map_err(Refusal)?;
     let (box_id, box_name, timeline_etag) = resolve_video_box(&project, &name).map_err(Refusal)?;
@@ -2480,7 +2471,7 @@ pub(super) async fn loop_pause(
 }
 
 /// `POST /v1/projects/{id}/assets/{name}/director/loop/resume`: `"Go on"` — clears the pause flag
-/// (`Paused -> Running`), preserving exact spent USD, render counts, USD cap, and shot scope.
+/// (`Paused -> Running`), preserving render counts and shot scope.
 pub(super) async fn loop_resume(
     State(api): State<Arc<Api>>,
     Path((id, name)): Path<(String, String)>,

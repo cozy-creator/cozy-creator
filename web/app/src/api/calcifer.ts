@@ -192,7 +192,16 @@ omitted_references?: Array<string>,
 /**
  * The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
  */
-shot?: string | null, };
+shot?: string | null,
+/**
+ * The box it makes a take of with another tool than that box's own: asked again there, with the same.
+ */
+with?: AskedWith | null, };
+
+/**
+ * A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.
+ */
+export type AskedWith = { box_id: string, with: With, };
 
 /**
  * A render waiting on a person's own computer for their word on what it downloads there first (cl-1762): once, on how much Cozy's models
@@ -256,6 +265,10 @@ noun: string,
  * The tool that makes it. None for a file.
  */
 tool?: string | null,
+/**
+ * Which function of it a render runs, as its words are now.
+ */
+runs?: BoxRuns | null,
 /**
  * How many it has.
  */
@@ -399,7 +412,11 @@ drafts?: Drafts | null,
 /**
  * Live status of a queued or in-progress prompt enhancement for this box (`cl-1855`).
  */
-enhancing?: EnhancingNow | null, };
+enhancing?: EnhancingNow | null,
+/**
+ * Its chat with Qwen4 about its timeline, once somebody has written there.
+ */
+director?: DirectorNow | null, };
 
 /**
  * What `DELETE /v1/projects/{id}/assets/{name}` took, and where its box sat: undo puts it back, its versions with it.
@@ -569,6 +586,27 @@ run_ms: number | null, basis: Basis,
  * here on a CPU.
  */
 faster?: Faster | null, };
+
+/**
+ * Which function a box's words ask its model for (`workflow::Runs`).
+ */
+export type BoxRuns = {
+/**
+ * `minimax-h3/edit`. Empty where its words can't be made.
+ */
+tool?: string,
+/**
+ * What decided.
+ */
+by?: DecidedBy | null, keyword?: string | null,
+/**
+ * The mention the keyword is for.
+ */
+on?: string | null,
+/**
+ * Why its words can't be made, and what to do.
+ */
+refused?: string | null, };
 
 /**
  * Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the engine
@@ -931,6 +969,11 @@ export type Cut = { cut: string, path: string, fps: number, cut_at_ms?: number |
 without?: Array<string>, };
 
 /**
+ * What decided.
+ */
+export type DecidedBy = "named" | "keyword" | "chosen" | "ordinary";
+
+/**
  * `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
  */
 export type Deleted = { items: Array<DeletedItem>,
@@ -976,17 +1019,13 @@ export type DirectorCleared = { box_id: string, cleared: number, };
 export type DirectorLoopCandidateFilm = { shot_id: string, film_id: string, attempt: number, video_sha256?: string | null, video_path?: string | null, thumb_url?: string | null, video_url?: string | null, diagnosis?: string | null, plays: boolean, };
 
 /**
- * A machine that a loop could go on on, and what it costs.
+ * A machine that a loop could go on on.
  */
 export type DirectorLoopMachine = { name: string,
 /**
- * None: it costs nothing.
+ * `DirectorLoopView::left_ms` there.
  */
-usd_micros_per_hour?: number | null,
-/**
- * None: nothing here says how long a render takes there.
- */
-estimated_per_render_usd_micros?: number | null, };
+left_ms?: number | null, };
 
 export type DirectorLoopResume = {
 /**
@@ -994,19 +1033,19 @@ export type DirectorLoopResume = {
  */
 proposal_id?: string | null,
 /**
- * Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`), with the price that was shown.
+ * Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`).
  */
-on?: Array<On>, usd_micros_per_hour?: number | null,
+on?: Array<On>, hub?: string, };
+
+export type DirectorLoopShot = { id: string, label?: string | null,
 /**
- * The most it may cost in all from now on; none: as approved. A loop that cost nothing until now needs one on a rental.
+ * How long its render takes where the loop goes. None: not known.
  */
-max_usd_micros?: number | null, hub?: string, };
+render_ms?: number | null, };
 
-export type DirectorLoopShot = { id: string, label?: string | null, };
+export type DirectorLoopStart = { proposal_id?: string | null, max_renders?: number | null, max_retries_per_shot?: number | null, on?: Array<On>, hub?: string, };
 
-export type DirectorLoopStart = { proposal_id?: string | null, max_usd_micros?: number | null, max_renders?: number | null, max_retries_per_shot?: number | null, on?: Array<On>, hub?: string, };
-
-export type DirectorLoopStatus = "proposed" | "running" | "pausing" | "paused" | "stopped" | "completed" | "budget_reached" | "needs_choice";
+export type DirectorLoopStatus = "proposed" | "running" | "pausing" | "paused" | "stopped" | "completed" | "limit_reached" | "needs_choice";
 
 export type DirectorLoopToggle = { enabled: boolean, };
 
@@ -1014,13 +1053,22 @@ export type DirectorLoopToggled = { box_id: string, loop_enabled: boolean, loop_
 
 export type DirectorLoopView = { box_id: string, proposal_id: string, status: DirectorLoopStatus, shots: Array<DirectorLoopShot>, max_renders: number, renders_used: number, max_retries_per_shot: number, attempts_by_shot?: { [key in string]: number },
 /**
- * What a render of one of its shots is estimated to cost, on average. None: nothing here says how long one takes.
+ * How long what's left takes, if each shot succeeds at its next render. None: not known.
  */
-estimated_per_render_usd_micros?: number | null, is_local_machine: boolean, target_machine?: string | null, default_max_usd_micros?: number | null, max_usd_micros: number, spent_usd_micros: number, in_flight_reserved_usd_micros: number, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null,
+left_ms?: number | null,
+/**
+ * Qwen4's answers are in `left_ms`; else it's the renders alone, as nobody knows how long those take.
+ */
+answers_counted: boolean, target_machine?: string | null, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null,
 /**
  * It's paused, its machine isn't ready any more, and this one is: Go on there takes the person's click (`DirectorLoopResume::on`).
  */
 other_machine?: DirectorLoopMachine | null, };
+
+/**
+ * The chat about a video's timeline, as far as its box shows it: somebody has written there, or it waits for a person's word.
+ */
+export type DirectorNow = "begun" | "asks";
 
 export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
 
@@ -1205,6 +1253,47 @@ export type Fit = { tools: Array<ToolFit>,
 estimates?: Array<BoxEstimate>, };
 
 /**
+ * A workflow with the function that declares it.
+ */
+export type Flow = {
+/**
+ * Its own package's, or another's as `package/function`.
+ */
+function: string, makes: string, gets: Gets, keyword: string, does: string,
+/**
+ * The field that the mentioned file goes into.
+ */
+field: string,
+/**
+ * What may be mentioned with it: `video`, `image`, `character`.
+ */
+kinds: Array<string>,
+/**
+ * The words have to mention one of these beside it.
+ */
+beside?: Array<string>,
+/**
+ * The settings that come with it.
+ */
+sets?: Record<string, JsonValue>,
+/**
+ * What the function is told where no language model writes it (`WorkflowSpec::text`). Empty: the person's words as they are.
+ */
+text?: string,
+/**
+ * The mentioned file in the words, where the function has it in a field and not by name: `the guide video`.
+ */
+called?: string,
+/**
+ * The words of a file of `kinds` begin with it as this model is put on it.
+ */
+bare?: boolean,
+/**
+ * Works on something finished: a button there too, and a keyword in any model's box.
+ */
+on_take?: boolean, };
+
+/**
  * One model a search found, with its newest release, lanes, author and kind.
  */
 export type FoundModel = { model: string, role?: string | null,
@@ -1276,6 +1365,11 @@ asks: boolean, };
  * A GEMM kernel; one that served below its lane says what it served, what it wanted and why.
  */
 export type Gemm = { kernel: string, format: string, fallback?: Fallback | null, };
+
+/**
+ * How a function gets the file its keyword stands before.
+ */
+export type Gets = "marked" | "mentioned" | "field";
 
 /**
  * One of a machine's GPUs: its name, memory, driver and family.
@@ -4038,7 +4132,11 @@ unattended?: boolean,
 /**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
-no_enhance?: boolean, };
+no_enhance?: boolean,
+/**
+ * Made with this tool and these fields in place of all the box's own, which stay as they are: one box's.
+ */
+with?: With | null, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -4141,10 +4239,9 @@ args: Array<string>,
 line: string, };
 
 /**
- * A run that has not moved: since when, on which machine, and what that machine costs an hour
- * (none: not a rental, or its Hub has not said).
+ * A run that has not moved: since when, and on which machine.
  */
-export type Stalled = { since_ms: number, machine: string, usd_micros_per_hour?: number | null, };
+export type Stalled = { since_ms: number, machine: string, };
 
 /**
  * How an asset stands, for a client that shows it rather than says it (`status` says it).
@@ -4303,6 +4400,10 @@ after?: string | null,
  */
 character_look?: string | null,
 /**
+ * What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
+ */
+with?: With | null,
+/**
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */
 why?: string | null,
@@ -4313,7 +4414,11 @@ summing?: SumNow | null,
 /**
  * A chat's: the summary it goes on from in place of older messages.
  */
-summary?: SummaryNow | null, };
+summary?: SummaryNow | null,
+/**
+ * An upscale's: the id of its take.
+ */
+upscale_of?: string | null, };
 
 /**
  * `GET /v1/targets?target=`: what a run of `target` calls, resolved as `POST /v1/runs` resolves it.
@@ -4387,9 +4492,13 @@ refused?: string | null, };
  */
 export type Tool = {
 /**
- * What a box names as its `tool`: `qwen-image-2/image`, `acme/sketchlab/draw`.
+ * What a box names as its `tool`: a model, `minimax-h3`, or one function of it, `minimax-h3/edit`.
  */
-id: string, package: string, function: string,
+id: string, package: string,
+/**
+ * Empty: a model. Its boxes' words say which of its functions runs (`workflows`), and `fields` are what any of those takes.
+ */
+function: string,
 /**
  * The release this box was read from: the one its machine holds, else the Hub's newest.
  */
@@ -4482,7 +4591,11 @@ router_priority?: number,
  * Optional per-media-kind field lists for multi-kind tools (`cozy/auto`: `"image"`, `"video"`, `"audio"`),
  * allowing `GET /v1/tools` to emit a single unique `cozy/auto` descriptor without colliding IDs.
  */
-kind_fields?: { [key in string]: Array<ToolField> }, };
+kind_fields?: { [key in string]: Array<ToolField> },
+/**
+ * The words before a mention that ask for a function: a model's own, or this function's.
+ */
+workflows?: Array<Flow>, };
 
 /**
  * One thing a box asks for: a field of its tool's struct.
@@ -4795,6 +4908,33 @@ export type Updating = { machine: Machine, run?: Run | null,
 target: string, };
 
 /**
+ * A take's picture or clip, larger (cl-1912): `2K`, the second of that size. No take, and it has no number among them.
+ */
+export type Upscale = { id: string,
+/**
+ * `2K`, `1080p`. Empty until its file is measured.
+ */
+size?: string,
+/**
+ * 1, 2, 3 of that size, and never given again.
+ */
+nth: number,
+/**
+ * It stands for its take.
+ */
+picked?: boolean,
+/**
+ * The tool that made it.
+ */
+with?: string | null, seed?: number | null, created_at_ms?: number | null, execution_ms?: number | null, run?: number | null, main?: MainFile | null, };
+
+export type UpscaleFailed = {
+/**
+ * The upscale's, from the render that asked for it.
+ */
+id: string, error: ErrorBody, run?: number | null, };
+
+/**
  * POST /v1/projects/{id}/vault. Credentials are deliberately not Debug; neither the request nor its response is cached in history.
  */
 export type VaultAsk = { action: string, passphrase?: string | null, recovery_secret?: string | null, idle_timeout_s?: number | null, max_duration_s?: number | null, };
@@ -5028,6 +5168,23 @@ character_look?: string | null,
  */
 face?: MainFile | null,
 /**
+ * The tool it was asked with in place of its box's own (`Runs.with`), for this take alone.
+ */
+with?: string | null,
+/**
+ * Its upscales, in the order they were made. The one that's `picked` is what plays, what's downloaded and what a timeline shows; with none
+ * it's this take's own file, `main`.
+ */
+upscales?: Array<Upscale>,
+/**
+ * Those on their way, which are among no box's `takes`.
+ */
+upscaling?: Array<TakeNow>,
+/**
+ * Why its last upscale failed, until it's upscaled again: nothing else of the take or its box did.
+ */
+upscale_failed?: UpscaleFailed | null,
+/**
  * What its run said of it, a line each.
  */
 said?: Array<string>,
@@ -5119,6 +5276,15 @@ video: ToMake,
  * Of one shot alone, by its id.
  */
 shots: { [key in string]: ToMake }, };
+
+/**
+ * What one take of a box is made with in place of the box's own tool and fields (cl-1912).
+ */
+export type With = { tool: string, fields: Record<string, unknown>,
+/**
+ * The id of the take this is an upscale of. It lands beside that take (`VersionPrefix.upscales`), and not as a take of its own.
+ */
+of?: string | null, };
 
 /**
  * What a call of a chat's would do once its person agrees (`Function::asks`).

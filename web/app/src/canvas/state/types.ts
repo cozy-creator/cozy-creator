@@ -1,7 +1,7 @@
 import type { ChatUi } from "../chat"
 import type { Pasted } from "../pasted"
 import { same } from "../words"
-import type { Agreed, Asks, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
+import type { Agreed, Asks, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing, With } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
 /** Stable per-store canonical node identity, invariant across renames and name reuse. */
@@ -40,6 +40,10 @@ export interface Also {
   readonly on?: string
   readonly gpus?: number
   readonly agreed?: Agreed
+  /** Made with this tool and these fields in place of the box's own. */
+  readonly with?: With
+  /** Where what was typed for it is kept till Calcifer has it (`CanvasStore.asking`). */
+  readonly asking?: string
   /** Its prompt isn't rewritten first. */
   readonly asWritten?: boolean
   /** What a chat is asked: its prompt field is only the composer. */
@@ -71,6 +75,8 @@ export interface OptimisticTake {
   readonly ackSeq: MutationSeq | null
   readonly characterLook?: string
   readonly createdAt?: number
+  /** Another tool than its box's makes it. */
+  readonly with?: With
 }
 
 /** In-flight/draft write payload carried inside `writing` (and preserved across concurrent `creating`/`renaming`). */
@@ -209,7 +215,7 @@ export interface NodeUiState {
   readonly seek?: { readonly at: number; readonly ask: number }
   /** Active Focus tab for generative video nodes (`cl-1847`: defaults to `"video"`). */
   readonly focusTab?: "video" | "chat"
-  /** It was a new, empty H3 box as Focus opened it: its timeline shows, empty. */
+  /** Its timeline shows, empty: a person asked for one in an empty H3 box, or took its last shot out. */
   readonly newTimeline?: boolean
   /** Subtle live status pills rendered on the inactive Video/Chat Focus tab. */
   readonly tabBadge?: {

@@ -33,6 +33,7 @@ pub(crate) mod goes;
 pub(crate) mod report;
 pub(crate) mod spec;
 pub(crate) mod target;
+mod words;
 
 use bind::Terms;
 use target::Resolved;
@@ -1169,6 +1170,7 @@ impl Unwritten {
                 },
             };
             let plan = ::api::invocation_plan::InvocationPlan {
+                workflow: None,
                 references: plan_refs,
                 params: made.params.clone(),
                 prompt: ::api::invocation_plan::PromptBody::from_wire_str(&made.prompt, form),
@@ -1502,8 +1504,14 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             card.interface_document(),
         )
     };
+    // A model named alone: its words say which function.
+    let worded = match function.or(target::only_function(interface)) {
+        None if given => words::asked(interface, ask, direct_enhancer_mode == ::api::canonical_prompt::EnhancerMode::Off)?,
+        _ => None,
+    };
+    let ask = worded.as_ref().map_or(ask, |(_, ask)| ask);
     // Refused or listed before anything starts or installs.
-    let Some(function) = function.or(target::only_function(interface).filter(|_| given)) else {
+    let Some(function) = function.or(target::only_function(interface).filter(|_| given)).or(worded.as_ref().map(|(function, _)| function.as_str())) else {
         let release = match &resolved {
             Resolved::Release { release: Some(release), .. } => Some(release.as_str()),
             _ => None,
@@ -1809,10 +1817,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     if let Some(goes) = &submit.goes {
         let words = if goes.divide { "Qwen4 divides its description over them first." } else { "Each gets the prompt as it's written." };
         notes.push(Note { level: NoteLevel::Info, message: format!("It's made in {} segments, one after the other, each from the end of the one before. {words}", goes.count()) });
-        // Its length, time and price are the whole shot's (`placement::Job::goes`).
+        // Its length and time are the whole shot's (`placement::Job::goes`).
         let offer = offers.first().and_then(|offers| offers.iter().find(|offer| offer.machine == submit.on));
         let ms = offer.and_then(|offer| Some(offer.finish_at_ms? - offer.start_at_ms?));
-        notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(api, &submit.on, ms)) }));
+        notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(&submit.on, ms)) }));
     }
     // A GPU this computer would run it poorly on, said as a render's box says it, never asked (cl-897).
     if submit.on.is_local() && gpu && ask.warm.is_none() {
@@ -5750,6 +5758,7 @@ pub(crate) mod tests {
         assert_eq!(klein_bundle.available_assets.len(), 1);
         assert_eq!(klein_bundle.available_assets[0].id, "ref_1");
         let klein_plan = ::api::invocation_plan::InvocationPlan {
+            workflow: None,
             references: Some(vec![::api::invocation_plan::SelectedRef::new("ref_1")]),
             params: BTreeMap::new(),
             prompt: ::api::invocation_plan::PromptBody::Text("Warm 35mm portrait of <ref_1>.".into()),

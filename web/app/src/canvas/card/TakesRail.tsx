@@ -1,3 +1,4 @@
+import { UpscaleSign } from "./UpscaleSign"
 import { type CSSProperties, useState } from "react"
 import type { MainFile, Tool } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
@@ -14,7 +15,7 @@ import { downloadable, Preview, Thumb, usePreview } from "../Media"
 import { caretToEnd } from "../MentionText"
 import { activeTakeOf, makingShape, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
 import type { NodeRecord } from "../state"
-import { canDraftNewTake, projectNodeTakes } from "../takeOrder"
+import { projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
 import { rowsIn, took } from "../text"
 
@@ -135,7 +136,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
   const viewedFailed = onWords || watch ? null : viewedFailedVersion(view)
   const { drafts, activeDraftId } = useDraftTakes(name)
   const { items, hasTakes } = projectNodeTakes(view, look ? [] : drafts, drafts.length)
-  const canDraft = newTake !== undefined || canDraftNewTake(asset)
+  const canDraft = newTake !== undefined || store.startsTakes(name)
   if (!hasTakes) return null
   const isImage = asset.kind === "image"
   const isVideo = asset.kind === "video"
@@ -186,7 +187,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
             data-new-take-btn="true"
             aria-label="New Take"
             title="Create a new draft take copying the newest take"
-            onClick={() => newTake ? newTake() : void store.newDraftTake(name)}
+            onClick={() => newTake ? newTake() : store.startTake(name)}
           >
             <Icon name="plus" />
             <span>New Take</span>
@@ -392,6 +393,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                 ) : null}
                 {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
               </button>
+              <UpscaleSign name={name} take={version} />
               <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
                 <Icon name="trash" />
               </button>

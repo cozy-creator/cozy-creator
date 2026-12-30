@@ -84,7 +84,7 @@ const { selectActiveEnhancedEntry } = await import("../src/canvas/EnhancedPrompt
 const { goingOn } = await import("../src/canvas/toolchange.ts")
 
 const H3_GENERATE = {
-  id: "_/minimax-h3/generate",
+  id: "_/minimax-h3",
   package: "_/minimax-h3",
   package_title: "MiniMax H3",
   function: "generate",
@@ -194,7 +194,7 @@ describe("cl-1844: inferred_params chip formatting and EnhancedPromptDrawer pres
   it("preserves inferred_params on the active EnhancedPromptDrawer entry", () => {
     const entry = selectActiveEnhancedEntry(
       {
-        "minimax-h3/generate": {
+        "minimax-h3": {
           prompt: "[Shot 1] Falling snow in quiet moonlight.",
           active: true,
           basis: "abc123",
@@ -203,7 +203,7 @@ describe("cl-1844: inferred_params chip formatting and EnhancedPromptDrawer pres
           inferred_params: { duration_s: 12, generate_audio: false, hear_source_audio: false },
         },
       },
-      "minimax-h3/generate",
+      "minimax-h3",
       "abc123",
       "qwen4",
     )

@@ -156,7 +156,7 @@ function RentFor({ name, again, onRented }: { name: string; again?: Card; onRent
   const now = useSignal(order)
   const id = store.projectId ?? ""
   const { data: only } = useQuery({ ...projectQuery(client, stream, id), enabled: Boolean(id), select: pinned })
-  const quote = useCallback((card: Card) => store.renderQuote(name, card), [store, name])
+  const quote = useCallback((card: Card) => store.renderQuote(name, card, store.held(name)), [store, name])
   const rented = async ({ machine }: Rented, sku?: string) => {
     const rental = stableName(machine)
     const card = sku ? `the new ${cards(sku)}` : "the new rental"

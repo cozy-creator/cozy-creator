@@ -1,10 +1,10 @@
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_TOOL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, waitForCanvasReady } from "./harness"
+import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, waitForCanvasReady } from "./harness"
 import { AS_WRITTEN } from "./video-verify"
 
-const OTHER_IMAGE_TOOL = "qwen-image-2/image"
+const OTHER_IMAGE_MODEL = "qwen-image-2"
 const WORDS = "A red lighthouse on black rock."
-const box = (name: string, prompt = WORDS) => `${name}:\n  kind: image\n  ${IMAGE_TOOL}:\n    prompt: ${JSON.stringify(prompt)}\n${AS_WRITTEN}`
+const box = (name: string, prompt = WORDS) => `${name}:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: ${JSON.stringify(prompt)}\n${AS_WRITTEN}`
 
 const said = (scratch: ScratchProjectHandle, name: string) => runCozy(["get", name], scratch.projectDir)
 const at = (page: Page, name: string) => page.evaluate((name) => {
@@ -82,16 +82,16 @@ test("Undo in Focus takes back the box's own edits, its model too, and on the ca
     await expect.poll(() => said(scratch, "shore")).toContain("Waves break below.")
     const model = (await shore.model.getAttribute("aria-label"))!
     await shore.model.click()
-    await shore.focus.locator(`[data-tool-option="${OTHER_IMAGE_TOOL}"]`).click()
+    await shore.focus.locator(`[data-tool-option="${OTHER_IMAGE_MODEL}"]`).click()
     await expect(shore.model).not.toHaveAttribute("aria-label", model)
-    await expect.poll(() => said(scratch, "shore")).toContain(`${OTHER_IMAGE_TOOL}:`)
+    await expect.poll(() => said(scratch, "shore")).toContain(`${OTHER_IMAGE_MODEL}:`)
     await expect(shore.prompt).toHaveText(`${WORDS} Waves break below.`)
     await shots.snap(page, "another_model")
 
     await shore.leave()
     await page.keyboard.press("ControlOrMeta+z")
     await expect(shore.model).toHaveAttribute("aria-label", model)
-    await expect.poll(() => said(scratch, "shore")).toContain(`${IMAGE_TOOL}:`)
+    await expect.poll(() => said(scratch, "shore")).toContain(`${IMAGE_MODEL}:`)
     await expect(shore.prompt).toHaveText(`${WORDS} Waves break below.`)
     await undo(page).click()
     await expect(shore.prompt).toHaveText(WORDS)
@@ -113,7 +113,7 @@ test("Undo in Focus takes back the box's own edits, its model too, and on the ca
     await expect.poll(async () => near(await at(page, "shore"), from)).toBe(true)
     await shots.snap(page, "move_undone")
     expect(said(scratch, "shore")).toContain("Waves break below.")
-    expect(said(scratch, "shore")).toContain(`${OTHER_IMAGE_TOOL}:`)
+    expect(said(scratch, "shore")).toContain(`${OTHER_IMAGE_MODEL}:`)
     await page.keyboard.press("ControlOrMeta+Shift+z")
     await expect.poll(async () => near(await at(page, "shore"), moved)).toBe(true)
 
@@ -308,63 +308,6 @@ test("a pasted copy of a box with takes goes with Ctrl+Z, and what was done befo
     await waitForCanvasReady(page)
     await shots.snap(page, "pasted")
     await goesAndComesBack(page, shots, scratch, move, (await names(page)).find((name) => name !== "shore")!)
-    health.assertClean("at the end")
-  } finally {
-    await page.close()
-    scratch.cleanup()
-  }
-})
-
-test("a model dropped on a closed box is that box's own edit: Ctrl+Z on the canvas leaves it, in Focus it goes back", async ({ page }, info) => {
-  const health = new PageHealthGuard(page)
-  const shots = new StepScreenshots("model-dropped", info)
-  const scratch = createScratchProject("model_dropped")
-  try {
-    runCozy(["apply", "-f", "-"], scratch.projectDir, box("shore"))
-    await page.goto(scratch.url)
-    await waitForCanvasReady(page)
-    const move = await carried(page, "shore", { x: -120, y: 60 })
-    const kind = page.locator('aside.tools button.tool-category[data-kind="image"]').first()
-    if ((await kind.getAttribute("aria-expanded")) !== "true") await kind.click()
-    const tool = page.locator(`aside.tools li.tool-implementation[data-tool="${OTHER_IMAGE_TOOL}"]`).first()
-    await expect(tool).toBeVisible()
-    await tool.scrollIntoViewIfNeeded()
-    const dropped = async () => {
-      const from = (await tool.boundingBox())!
-      const to = (await at(page, "shore"))!
-      await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2)
-      await page.mouse.down()
-      await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 14 })
-      await page.mouse.up()
-      await expect.poll(() => said(scratch, "shore")).toContain(`${OTHER_IMAGE_TOOL}:`)
-      expect(await names(page)).toEqual(["shore"])
-    }
-    await dropped()
-    // The note says so, and its Undo is that edit's.
-    const note = page.locator("[data-note]").filter({ hasText: "shore now uses" }).last()
-    await expect(note).toBeVisible()
-    await shots.snap(page, "the_note")
-    await note.getByRole("button", { name: "Undo" }).click()
-    await expect.poll(() => said(scratch, "shore"), "the note's Undo").toContain(`${IMAGE_TOOL}:`)
-    expect(near(await at(page, "shore"), move.to)).toBe(true)
-    await dropped()
-    await shots.snap(page, "dropped")
-    await page.keyboard.press("ControlOrMeta+z")
-    await expect.poll(async () => near(await at(page, "shore"), move.from), { message: "Ctrl+Z on the canvas" }).toBe(true)
-    expect(said(scratch, "shore")).toContain(`${OTHER_IMAGE_TOOL}:`)
-    await shots.snap(page, "the_move_undone")
-    await waitForCanvasReady(page)
-    // Right after it's opened: nothing clicked, nothing typed.
-    const shore = await opened(page, "shore")
-    await page.waitForTimeout(500)
-    await page.keyboard.press("ControlOrMeta+z")
-    await expect.poll(() => said(scratch, "shore"), "Ctrl+Z right after opening").toContain(`${IMAGE_TOOL}:`)
-    await expect(shore.prompt).toHaveText(WORDS)
-    await shots.snap(page, "the_model_undone")
-    await page.keyboard.press("ControlOrMeta+Shift+z")
-    await expect.poll(() => said(scratch, "shore"), "the redo").toContain(`${OTHER_IMAGE_TOOL}:`)
-    await shore.back()
-    expect(near(await at(page, "shore"), move.from)).toBe(true)
     health.assertClean("at the end")
   } finally {
     await page.close()

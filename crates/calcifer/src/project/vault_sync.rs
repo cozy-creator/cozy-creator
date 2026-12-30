@@ -1080,10 +1080,14 @@ async fn sync_project_dir_with_gate(
                         Ok(merged)
                     })
                 };
-                match open {
+                let merged = match &open {
                     Some(project) => project.merged(merge),
                     None => merge(&mut |_, commit| commit()),
+                };
+                if let (Ok(_), Some(project)) = (&merged, &open) {
+                    super::upscales::follow(&project.id, &project.folder)?;
                 }
+                merged
             })
             .await
             .map_err(|_| Error::internal("vault_sync_join", "vault sync merge task stopped"))??;

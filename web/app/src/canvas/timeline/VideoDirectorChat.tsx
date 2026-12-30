@@ -597,7 +597,7 @@ export function VideoDirectorChat({
             data-testid="director-loop-toggle"
             className={`tb director-loop-switch${loopEnabled ? " on" : ""}`}
             disabled={!projectId || togglingLoop}
-            title="Opt-in per video: lets the Director propose an autonomous render, watch, and revise loop after you approve shots and a USD cap."
+            title="Opt-in per video: lets the Director propose an autonomous render, watch, and revise loop after you approve its shots and how often it may render."
             onClick={() => void toggleAutoDirect()}
           >
             Auto-direct: {loopEnabled ? "On" : "Off"}
