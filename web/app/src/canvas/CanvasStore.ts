@@ -47,7 +47,7 @@ import { formatErrorNotice, formatRenderFailure } from "../ui/errorCopy"
 import { here } from "../ui/inPlace"
 import { happened, type Place } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
-import { signal } from "../ui/signal"
+import { type Signal, signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
 import { type Acting, type TakeAction, takeActions, takeIn } from "./finished"
@@ -57,6 +57,7 @@ import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
 import { seen as clearNow } from "./room"
 import { counted, pastedAfter, type Pasted, pastedOf } from "./pasted"
+import { type At, heard, isAssistant, madeByAssistant, tellAssistant, type Telling } from "./assistant"
 import { chatField, type Turn, turnsOf, wentOn } from "./chat"
 import { fieldsOf, fullRows, heldTo, isEdit, mainText, startingFields } from "./controls"
 import {
@@ -145,7 +146,7 @@ import {
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf, pickedUpscale } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
-import { plainProject, saveViewed } from "../app/view"
+import { loadAssistantShut, plainProject, saveAssistantShut, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
 import {
   EMPTY_SET,
@@ -486,6 +487,19 @@ export class CanvasStore {
   readonly drawn = signal(false)
   readonly estimates = signal<ReadonlyMap<string, BoxEstimate>>(new Map())
   readonly machineSet = signal("")
+  /** What the project's assistant is called among its boxes: "" until somebody has written to it. */
+  readonly assistantName = signal("")
+  /** What's typed to it and not sent. */
+  readonly toAssistant = signal<{ readonly text: string; readonly pasted: Pasted }>({ text: "", pasted: [] })
+  readonly telling = signal<readonly Telling[]>([])
+  /** Whether the chat with it is open: on the canvas and in Focus alike. */
+  readonly assistantOpen: Signal<boolean>
+  /** Somebody has seen the chat over this project's boxes, or shut it, before this page. */
+  readonly assistantDecided: boolean
+  /** Takes of the assistant's that were stopped, each with the one its card asked for instead and now shows. */
+  readonly retaken = signal<ReadonlyMap<string, string>>(new Map())
+  /** The caret goes to its field as that's shown next. */
+  readonly assistantCaret = signal(false)
 
   readonly outbox: OutboxPort
   readonly history: PageHistory<Snap[]>
@@ -511,6 +525,8 @@ export class CanvasStore {
   /** Each field's newest write that isn't answered yet, by what reads it: a refused one gives back only the fields no later one carries. */
   private newest = new Map<NodeId, Record<string, object>>()
   private aims = new Map<NodeId, string>()
+  /** The takes this page asked for. */
+  private askedHere = new Set<string>()
   private draftTakes = new Map<NodeId, NodeDraftState>()
   /** Each box's drafts whose takes are on their way (`settleSent`). */
   private sentDrafts = new Map<NodeId, readonly DraftTake[]>()
@@ -590,6 +606,8 @@ export class CanvasStore {
     this.client = client
     this.outbox = outbox
     this.projectId = projectId
+    this.assistantOpen = signal(!loadAssistantShut(projectId))
+    this.assistantDecided = loadAssistantShut(projectId) !== undefined
     this.ports = { ...DEFAULT_PORTS, ...ports }
     this.history = new PageHistory(client, () => this.projectId, () => outbox.edits(), (id) => Boolean(this.getById(id as NodeId)))
     this.focusedName.subscribe(() => {
@@ -665,14 +683,22 @@ export class CanvasStore {
     if (lines?.length) this.here(lines.join(" "), undefined, box)
   }
 
+  private isAssistants(id: NodeId, take: string): boolean {
+    if ([...this.retaken.get().values()].includes(take)) return true
+    if (this.askedHere.has(take)) return false
+    const rec = this.getById(id)
+    return Boolean(rec?.asset?.id && madeByAssistant(this.state?.assets.find(isAssistant), rec.asset.id, rec.localName, take))
+  }
+
   /** Box `id`, as a notice points at it: open while it's in Focus. Opened, it shows take `number`. */
-  private placeOf(id: NodeId, number?: number): Place {
+  private placeOf(id: NodeId, number?: number, take?: string): Place {
     const name = this.getById(id)?.localName ?? ""
     const now = () => this.getById(id)?.localName ?? name
     return {
       project: this.projectId ?? undefined,
       name: now,
-      isOpen: () => this.focusedName.get() === now(),
+      // In the open chat a take the assistant makes shows by itself, done or failed: `take` is given where it's the take that is.
+      isOpen: () => this.focusedName.get() === now() || Boolean(take && this.assistantOpen.get() && this.isAssistants(id, take)),
       open: () => {
         const rec = this.getById(id)
         if (!rec) return
@@ -686,7 +712,7 @@ export class CanvasStore {
   }
 
   get empty() {
-    return !this.byLocalName.size && !this.state?.assets.length && !this.state?.entities?.length
+    return this.activeRecords().next().done === true && !this.state?.assets.some((asset) => !isAssistant(asset)) && !this.state?.entities?.length
   }
 
   /** Node ids whose inline rename overlay (`ui.draftName`) is active. */
@@ -821,18 +847,19 @@ export class CanvasStore {
     return res.effects
   }
 
+  /** The boxes of the canvas: the assistant is none. */
   private activeRecords(): IterableIterator<NodeRecord> {
     const out: NodeRecord[] = []
     for (const id of this.byLocalName.values()) {
       const rec = this.records.get(id)
-      if (rec && rec.overlay.kind !== "deleting") out.push(rec)
+      if (rec && rec.overlay.kind !== "deleting" && !isAssistant(rec.asset)) out.push(rec)
     }
     return out[Symbol.iterator]()
   }
 
   /** The project's boxes, the newest last. */
   boxes(): Asset[] {
-    return [...this.records.values()].flatMap((rec) => (rec.overlay.kind !== "deleting" && rec.asset) || [])
+    return [...this.records.values()].flatMap((rec) => (rec.overlay.kind !== "deleting" && !isAssistant(rec.asset) && rec.asset) || [])
   }
 
   private activeRecordByName(name: string): NodeRecord | undefined {
@@ -973,6 +1000,9 @@ export class CanvasStore {
     this.selectedIds.clear()
     this.initialSelection.clear()
     this.initialViewed.clear()
+    this.assistantName.set("")
+    this.toAssistant.set({ text: "", pasted: [] })
+    this.telling.set([])
     this.tools.set(new Map())
     for (const listeners of this.subscribers.values()) for (const listener of listeners) listener()
     for (const told of [...this.hearing]) told()
@@ -1011,6 +1041,12 @@ export class CanvasStore {
 
   idOf(name: string): NodeId | undefined {
     return this.byLocalName.get(name)
+  }
+
+  /** What the box with Calcifer's id `box` is called by now. None: it's gone. */
+  nameOfBox(box: string): string | undefined {
+    for (const rec of this.activeRecords()) if (rec.asset?.id === box) return rec.localName
+    return undefined
   }
 
   nameOfId(id: string): string | undefined {
@@ -1983,7 +2019,7 @@ export class CanvasStore {
   }
 
   takenBesides(name: string): string[] {
-    const out: string[] = []
+    const out: string[] = [this.assistantName.get()]
     for (const rec of this.activeRecords()) {
       if (rec.localName !== name) out.push(rec.localName)
     }
@@ -2383,14 +2419,14 @@ export class CanvasStore {
       })),
     ]
     if (this.seen) for (const item of freshItems) this.landings.add(item.name)
-    this.addNodes(freshItems.filter((item) => rows.has(item.name)).map((item) => ({ item, row: rows.get(item.name)! })))
-    const homeless = freshItems.filter((item) => !rows.has(item.name))
+    this.addNodes(freshItems.filter((item) => rows.has(item.name) || isAssistant(item.asset)).map((item) => ({ item, row: rows.get(item.name) ?? { x: 0, y: 0 } })))
+    const homeless = freshItems.filter((item) => !rows.has(item.name) && !isAssistant(item.asset))
     if (homeless.length) void this.findHomes(homeless)
 
     if ([...beforeIds].some((id) => !this.getById(id))) this.followAll()
     if (!this.seen) {
       this.seen = true
-      this.ports.onFirstRead?.(snapshot.presentNames.size > 0)
+      this.ports.onFirstRead?.(!this.empty)
       this.separate()
       this.sendLastWords()
       void this.takeOverDrafts()
@@ -2418,6 +2454,10 @@ export class CanvasStore {
     if (namesChanged && this.names.get() === namesRevisionBefore) {
       this.names.set(this.names.get() + 1)
     }
+    const assistant = state.assets.find(isAssistant)
+    this.assistantName.set(assistant?.name ?? "")
+    const telling = this.telling.get()
+    if (assistant && telling.some(({ take }) => heard(assistant, take))) this.telling.set(telling.filter(({ take }) => !heard(assistant, take)))
     for (const told of [...this.hearing]) told()
   }
 
@@ -2472,7 +2512,8 @@ export class CanvasStore {
       makingRun: asset.making?.length ? this.runs.get(Math.min(...asset.making)) : undefined,
     })
 
-    if (!this.hasRead) {
+    // What the assistant couldn't do stands in its thread.
+    if (!this.hasRead || isAssistant(asset)) {
       this.seedNotifiedFailures(id, asset)
     } else {
       let seen = this.notifiedFailedTakes.get(id)
@@ -2488,7 +2529,7 @@ export class CanvasStore {
         if (!alreadyNotified) {
           seen.add(assetFailureKey(version.failure))
           notifiedPrefixFailure = true
-          this.failed(id, cur.localName, version.failure, version.number)
+          this.failed(id, cur.localName, version.failure, version)
         }
       }
       for (const version of asset.prefixes ?? []) {
@@ -2516,7 +2557,7 @@ export class CanvasStore {
         if (!alreadyNotified && !matchedJustNotified) {
           const matchingVersion = [...failedPrefixes]
             .reverse()
-            .find((version) => version.failure.message === asset.failure!.message)?.number
+            .find((version) => version.failure.message === asset.failure!.message)
           this.failed(id, cur.localName, asset.failure, matchingVersion)
         }
       } else {
@@ -2694,14 +2735,14 @@ export class CanvasStore {
     }
 
     // Landing notification for newly produced successful take (failed takes notify via `this.failed`).
-    if (assetChanged && this.hasRead && latest && newest !== prevLatest?.number) {
+    if (assetChanged && this.hasRead && !isAssistant(asset) && latest && newest !== prevLatest?.number) {
       const wasMaking = Boolean(
         (latest.id && takingOf(prev).some((t) => t.id === latest.id)) ||
           (latest.run != null && prevAsset?.making?.includes(latest.run)),
       )
       if (wasMaking && !this.retired) {
         const pictured = latest.main && ["image", "video"].includes(latest.main.field) ? latest.main.sha256 : undefined
-        happened({ what: "done", kind: asset.kind, sha256: pictured, at: this.placeOf(id, latest.number) })
+        happened({ what: "done", kind: asset.kind, sha256: pictured, at: this.placeOf(id, latest.number, latest.id) })
       }
     }
   }
@@ -2754,7 +2795,7 @@ export class CanvasStore {
     this.addNodes(found.map((item) => ({ item, row: cards[item.name] })))
     const left = wanted.filter(({ name }) => !cards[name])
     if (!left.length) return
-    const nothingYet = !this.byLocalName.size
+    const nothingYet = this.activeRecords().next().done === true
     const homes = this.homes(left)
     for (const [name, row] of homes) rows.set(name, row)
     this.addNodes(left.map((item) => ({ item, row: homes.get(item.name)! })))
@@ -2903,6 +2944,7 @@ export class CanvasStore {
         this.owners.set(num, id)
         this.askRun(num)
       }
+      if (isAssistant(item.asset)) continue
       nodes.push(this.buildBoardNode(record, row, this.selectedIds.has(id)))
       addedIds.push(id)
     }
@@ -3104,7 +3146,7 @@ export class CanvasStore {
 
   private separate() {
     const field = this.field(undefined, true)
-    for (const name of [...this.byLocalName.keys()].sort()) {
+    for (const name of [...this.activeRecords()].map((rec) => rec.localName).sort()) {
       const rec = this.get(name)
       if (!rec) continue
       const box = this.boxOf(name, true)
@@ -3367,6 +3409,52 @@ export class CanvasStore {
     }
   }
 
+  openAssistant(open: boolean) {
+    this.assistantOpen.set(open)
+    const project = this.projectId
+    if (!project || !saveAssistantShut(project, !open)) return
+    this.outbox.add({ view: `${project} assistant`, send: (once, action) => this.client.patchProjectView(project, { assistant_shut: !open }, { once, action }) })
+  }
+
+  /** Says to the project's assistant what's typed to it, and where its person is. */
+  tellAssistant(at?: At) {
+    const project = this.projectId
+    const { text, pasted } = this.toAssistant.get()
+    if (!project || !text.trim()) return
+    this.acceptNames()
+    const said: Telling = { take: newTakeId(), text, pasted: counted(pasted, text), at }
+    this.toAssistant.set({ text: "", pasted: [] })
+    this.telling.set([...this.telling.get(), said])
+    const saved = Promise.all([...this.activeRecords()].map((rec) => this.ready(rec.localName)))
+    this.outbox.add<MessageNow[]>({
+      uses: [said.take],
+      // It reads the boxes: what's typed in them goes first.
+      send: (once: WriteInTurn["once"], action: string) => saved.then(() => tellAssistant(this.client, project, said, { once, action })),
+      refused: (error) => {
+        this.telling.set(this.telling.get().filter((one) => one !== said))
+        this.backToAssistant(said.text, said.pasted)
+        this.here("Couldn't send that", error)
+      },
+    })
+  }
+
+  /** `words` go back where they were typed to the assistant, before what was typed since. */
+  private backToAssistant(words: string, pasted: Pasted) {
+    const since = this.toAssistant.get()
+    if (!since.text.trim()) return this.toAssistant.set({ text: words, pasted })
+    const before = words.length + 2
+    this.toAssistant.set({ text: `${words}\n\n${since.text}`, pasted: [...pasted, ...since.pasted.map(([from, to]) => [from + before, to + before] as const)] })
+  }
+
+  /** Takes a message in line out of it, back to where it was typed. */
+  async takeBackFromAssistant(message: MessageNow) {
+    const name = this.assistantName.get()
+    const whole = await this.messageOf(name, message)
+    if (!whole) return
+    this.backToAssistant(whole.text, pastedOf(whole))
+    await this.unline(name, message.take)
+  }
+
   /** Asks chat `name` `words` after `answer`, or, with none, as a conversation of its own. `instead`: the unanswered turn it asks again.
    *  `returned`: what the functions `answer` called returned, with or without words. `pasted`: what of the words was. */
   ask(name: string, words: string, answer: Turn | undefined, instead?: Turn, returned?: Returned[], pasted: Pasted = []) {
@@ -3624,6 +3712,7 @@ export class CanvasStore {
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
 
     const take = also.take ?? newTakeId()
+    this.askedHere.add(take)
     if (!targetedTimeline && !also.take) this.aims.set(id, take)
     also = { ...also, take }
 
@@ -3771,11 +3860,18 @@ export class CanvasStore {
     }
   }
 
-  private failed(id: NodeId, name: string, failure: ErrorBody, versionNumber?: number) {
+  private failed(id: NodeId, name: string, failure: ErrorBody, version?: VersionPrefix) {
     if (this.retired) return
     const { headline } = formatRenderFailure(name, failure)
     const why = this.chatOf(name) ? headline.replace(`${name} didn't render`, `${name} didn't answer`) : headline
-    happened({ what: "failed", why, at: this.placeOf(id, versionNumber) })
+    happened({ what: "failed", why, at: this.placeOf(id, version?.number, version?.id) })
+  }
+
+  /** Makes the assistant's take `stopped` of box `name` after all. */
+  retake(name: string, stopped: string) {
+    const take = newTakeId()
+    this.retaken.set(new Map(this.retaken.get()).set(stopped, take))
+    this.run(name, { take })
   }
 
   retry(name: string, how: Pick<Also, "asWritten" | "videoMakes"> = {}) {
@@ -5954,6 +6050,11 @@ export class CanvasStore {
     return () => void this.carets.delete(key)
   }
 
+  /** Names each of `names` in text `place` of `node`, where its caret last was. */
+  nameIn(node: string, place: string, names: string[]) {
+    for (const name of names) this.carets.get(`${node}:${place}`)?.(name)
+  }
+
   // ─── Drag Drop Targets ────────────────────────────────────────────────────
 
   /** The boxes that show a picture, by name. */
@@ -6731,7 +6832,7 @@ export class CanvasStore {
   // ─── Creating & Placing Boxes ─────────────────────────────────────────────
 
   private nameFor(wanted: string): string {
-    const taken: string[] = []
+    const taken: string[] = [this.assistantName.get()]
     for (const rec of this.activeRecords()) {
       taken.push(rec.localName)
       if (rec.overlay.kind === "renaming") taken.push(rec.overlay.draftName)

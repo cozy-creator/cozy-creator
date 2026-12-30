@@ -32,6 +32,7 @@ function updateProjectView(id: string, patch: ProjectViewPatch): boolean {
     viewport: patch.viewport ?? view.viewport,
     selection: patch.selection ?? view.selection,
     viewed: patch.viewed ?? view.viewed,
+    assistant_shut: patch.assistant_shut ?? view.assistant_shut,
   })
   return true
 }
@@ -54,6 +55,7 @@ function write(key: string, value: unknown) {
 
 const TOOLS_KEY = "cozy.tools-shut"
 const ASSETS_KEY = "cozy.timeline-assets"
+const ASSISTANT_KEY = "cozy.assistant-height"
 const NSFW_KEY = "cozy.show-nsfw"
 
 /** The global Settings preference starts on; an explicitly saved false remains off. */
@@ -80,6 +82,9 @@ const assetsViews = new Map<string | null, AssetsView>()
 export const loadAssetsView = (id: string | null): AssetsView => assetsViews.get(id) ?? { order: "newest", noVideos: false, noPictures: false, unused: false, width: 268 }
 export const saveAssetsView = (id: string | null, view: AssetsView) => void assetsViews.set(id, view)
 
+export const loadAssistantHeight = () => read<number>(ASSISTANT_KEY) ?? undefined
+export const saveAssistantHeight = (height: number | undefined) => write(ASSISTANT_KEY, height ?? null)
+
 export const loadViewport = (id: string | null) => id ? views.get(id)?.viewport ?? null : null
 export const saveViewport = (id: string, viewport: Viewport) => updateProjectView(id, { viewport })
 export const loadSelection = (id: string | null) => id ? views.get(id)?.selection ?? [] : []
@@ -87,4 +92,6 @@ export const saveSelection = (id: string, names: string[]) => updateProjectView(
 /** The takes that cards show in place of the one that stands (`ProjectView`). */
 export const loadViewed = (id: string | null) => id ? views.get(id)?.viewed ?? [] : []
 export const saveViewed = (id: string, takes: string[]) => updateProjectView(id, { viewed: takes })
-
+/** The chat with the assistant is as it was left in a project. None: it has yet to be shown over its boxes, and is open. */
+export const loadAssistantShut = (id: string | null) => (id ? views.get(id)?.assistant_shut : undefined) ?? undefined
+export const saveAssistantShut = (id: string, shut: boolean) => updateProjectView(id, { assistant_shut: shut })
