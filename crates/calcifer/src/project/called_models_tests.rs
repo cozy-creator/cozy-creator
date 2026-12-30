@@ -1676,3 +1676,52 @@ fn an_edits_run_is_there_while_its_kind_is_chosen() {
         comes(&project, "its end", api.down()).await.unwrap();
     });
 }
+
+/// A run goes with the releases it may come to call, also through its package's own functions and through those it calls, each once.
+#[test]
+fn a_run_goes_with_the_releases_it_calls() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let install = |n: u8, name: &str, functions: &[(&str, Value)]| {
+            let functions: Vec<Value> = functions.iter().map(|(name, calls)| json!({"name": name, "tool": {"label": name, "named": "filter"}, "request": {"fields": [{"name": "prompt", "type": "str", "wire": "required"}]}, "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}, "calls": calls})).collect();
+            api.packages.install(crate::packages_store::InstallInput {
+                package: name.into(), version: "1.0.0".into(), summary: String::new(), wasm_bytes: vec![0, b'a', b's', b'm', 1, 0, 0, 0, 0, 2, 1, n], expected_sha256: None,
+                interface_doc: json!({"format": "cozy.package/1", "package": name, "release": "1.0.0", "functions": functions}),
+                wit_version: None, signature: None, origin: Some("local".into()),
+            }).unwrap();
+        };
+        let other = format!("sha256:{}", "a".repeat(64));
+        install(3, "acme/third", &[("cut", json!([{"package": "acme/second", "function": "draw"}]))]);
+        install(4, "acme/fourth", &[("cut", json!([]))]);
+        let fourth = api.packages.resolve_installed("acme/fourth").unwrap().digest;
+        install(1, "acme/first", &[
+            ("make", json!([{"package": "acme/first", "function": "part"}, {"package": "_/flux.3-klein", "function": "image"}, {"package": "acme/third", "function": "cut", "release": "1.0.0"}])),
+            ("part", json!([{"package": "acme/second", "function": "draw"}, {"package": "acme/unknown", "function": "run", "release": "3.0.0"}])),
+            ("same", json!([{"package": "acme/fourth", "function": "cut", "release": "1.0.0", "release_digest": fourth}])),
+            ("other", json!([{"package": "acme/fourth", "function": "cut", "release": "1.0.0", "release_digest": other}])),
+            ("alone", json!([])),
+        ]);
+        install(2, "acme/second", &[("draw", json!([{"package": "acme/third", "function": "cut", "release": "1.0.0"}])), ("more", json!([{"package": "acme/fourth", "function": "cut"}]))]);
+
+        let (host, hub, on) = (Host::new(&api), "http://127.0.0.1:9", On::Machine("local".into()));
+        let read = host.read_published(hub, "acme/first", &on).await.unwrap();
+        let goes = async |function: &str| {
+            let mut staged = vec![];
+            let source = |callee: &super::host::Renderer, _: &mut Vec<_>| {
+                assert_eq!(callee.digest, api.packages.resolve_installed(&callee.package).unwrap().digest);
+                Ok(v1::Release { card: "a-card".into(), ..v1::Release::of(&callee.package, &callee.release, &callee.digest) })
+            };
+            let found = host.releases_called(hub, &read.function(function).unwrap(), &on, &mut staged, source).await.unwrap();
+            assert!(found.iter().all(|release| release.release == "1.0.0" && release.card == "a-card"));
+            found.into_iter().map(|release| release.package).collect::<Vec<_>>()
+        };
+        // The one that's called without a release stands first, though it's found last.
+        assert_eq!(goes("make").await, ["acme/second", "acme/third"]);
+        // Listed by a digest it's that one, or it's left to the machine.
+        assert_eq!(goes("same").await, ["acme/fourth"]);
+        assert!(goes("other").await.is_empty());
+        assert!(goes("alone").await.is_empty());
+        api.down().await.unwrap();
+    });
+}

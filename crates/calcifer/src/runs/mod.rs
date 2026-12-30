@@ -1561,6 +1561,19 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         }
     };
     let (mut submit, mut notes, remote_inputs, explicit_fields, raw_prompt_text) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
+    if purpose == For::Run && !callable.calls.is_empty() {
+        let Resolved::Release { package, card, .. } = &resolved;
+        let caller = crate::project::host::Package::of_card(package.clone(), None, card, has_wasm).function(&callable.name)?;
+        let source = |callee: &crate::project::host::Renderer, staged: &mut Vec<StagedInput>| match api.packages.installed_as(&callee.package, &callee.release) {
+            Some(installed) => {
+                let (card, files) = installed.stage_card()?;
+                staged.extend(files);
+                Ok(v1::Release { package: callee.package.clone(), release: installed.version, digest: installed.digest, card })
+            }
+            None => Ok(v1::Release::of(&callee.package, &callee.release, &callee.digest)),
+        };
+        submit.spec.calls = crate::project::host::Host::new(api).releases_called(&hub, &caller, &submit.on, &mut submit.inputs, source).await?;
+    }
     if let (Some(_), Some(named)) = (&ended, ask.project.as_deref()) {
         api.projects.store(api, named).await?.machines_ended_said();
     }

@@ -276,6 +276,11 @@ impl User<'_> {
 
     /// A package of its own named after its first function: each has a name, and its output's name and type.
     pub(super) fn package(&self, module: &str, functions: &[(&str, &str, &str)]) -> Result<(), JourneyError> {
+        self.package_with(module, functions, "")
+    }
+
+    /// The same, `more` standing below its last function in its `cozy.toml`.
+    pub(super) fn package_with(&self, module: &str, functions: &[(&str, &str, &str)], more: &str) -> Result<(), JourneyError> {
         let package = &self.package;
         let name = format!("{}-{package}", functions[0].0);
         let folder = self.folder.join(&name);
@@ -286,7 +291,7 @@ impl User<'_> {
             let kind = if kind.starts_with('{') { (*kind).to_owned() } else { format!("\"{kind}\"") };
             about += &format!("\n[[functions]]\nname = \"{name}\"\naccelerator = false\n[functions.request]\nfields = [{{ name = \"input\", type = \"str\", wire = \"required\" }}, {{ name = \"file\", type = {{ asset = \"image\" }}, wire = \"optional\" }}]\n[functions.result]\nfields = [{{ name = \"{output}\", type = {kind} }}]\n");
         }
-        std::fs::write(folder.join("cozy.toml"), about)?;
+        std::fs::write(folder.join("cozy.toml"), about + more)?;
         self.cozy(&["package", "build", &folder.to_string_lossy()]).map(drop)
     }
 
