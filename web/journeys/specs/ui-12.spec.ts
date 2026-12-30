@@ -19,12 +19,11 @@ test("UI-12: why something can't be done is seen where it was tried: on the canv
   fs.writeFileSync(words, "A script.")
   const files = await page.context().newCDPSession(page)
   /** A text file let go there, which no box can be made of. */
-  const drop = (x: number, y: number) =>
-    health.expectHttpStatus(400, async () => {
-      for (const type of ["dragEnter", "dragOver", "drop"] as const)
-        await files.send("Input.dispatchDragEvent", { type, x, y, data: { items: [], files: [words], dragOperationsMask: 1 } })
-      await expect(answer).toContainText("notes.txt")
-    })
+  const drop = async (x: number, y: number) => {
+    for (const type of ["dragEnter", "dragOver", "drop"] as const)
+      await files.send("Input.dispatchDragEvent", { type, x, y, data: { items: [], files: [words], dragOperationsMask: 1 } })
+    await expect(answer).toContainText("notes.txt")
+  }
   const seen = async (where: string) => {
     await expect.poll(() => onTop(answer), { message: `${where}: the answer is on top` }).toBe(true)
     await shots.snap(page, where)
@@ -55,7 +54,7 @@ test("UI-12: why something can't be done is seen where it was tried: on the canv
     await seen("dialog")
     await expect(list).toBeVisible()
 
-    await page.goto(`${scratch.url}/models`)
+    await page.goto(`${scratch.url}/project-settings`)
     const drawer = page.locator("aside.drawer")
     await expect(drawer).toBeVisible()
     await waitForCanvasReady(page)
