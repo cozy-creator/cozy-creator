@@ -4,11 +4,12 @@ import { Link, useSearchParams } from "react-router-dom"
 import { machinesQuery, projectQuery, runsInfiniteQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useTo } from "../../app/Shell"
-import type { Run } from "../../api/calcifer"
+import type { Queued, Run } from "../../api/calcifer"
+import { focusedAssetPath } from "../../canvas/focusedRename"
 import { Bar, Failure, useDevMode, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
 import { shownMachine } from "../machines/words"
-import { boxesOf, progressWords, runName, runTime, settled, stalledWords, statusClass, statusWord, target } from "./words"
+import { boxesOf, progressWords, runName, runTime, settled, stalledWords, statusClass, statusWord, target, unsent, unsentWords } from "./words"
 
 const STATUSES = ["queued", "in_progress", "completed", "failed", "canceled"]
 const PAGE = 50
@@ -52,6 +53,25 @@ function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
   )
 }
 
+/** A render that has no run yet: why, and its box, where it's canceled or helped on. */
+function UnsentRow({ item }: { item: Queued }) {
+  const to = useTo()
+  const why = unsentWords(item)
+  return (
+    <li className="runrow" data-unsent={item.name}>
+      <Link to={to(focusedAssetPath(item.name))}>
+        <span className="line">
+          <span className="dot s-queued" />
+          <b>{item.name}</b>
+          <span className="sp" />
+          <small>{item.running ? "Starting" : "Waiting"}</small>
+        </span>
+        {why && <small className="under">{why}</small>}
+      </Link>
+    </li>
+  )
+}
+
 /** This project's runs, by machine and status. Every run is a project's (cl-1028): with none open there are none. */
 export function Runs() {
   const { client, stream } = useConnection()
@@ -63,6 +83,8 @@ export function Runs() {
   const [params, setParams] = useSearchParams()
   const status = params.get("status") ?? ""
   const machine = params.get("machine") ?? ""
+  // They're on no machine yet.
+  const waiting = !machine && (!status || status === "queued") ? unsent(project) : []
   const { data, error, hasNextPage, isFetchingNextPage, isPlaceholderData, fetchNextPage } = useInfiniteQuery({
     ...runsInfiniteQuery(client, id ?? "", { status, machine }, PAGE),
     enabled: Boolean(id),
@@ -134,11 +156,14 @@ export function Runs() {
       </div>
       <Failure error={error} lead="Couldn't load runs" />
       <ul className={isPlaceholderData ? "rows is-updating" : "rows"}>
+        {waiting.map((item, at) => (
+          <UnsentRow key={`${item.name} ${at}`} item={item} />
+        ))}
         {runs.map((run) => (
           <RunRow key={run.id} run={run} now={now} box={run.project_id === id ? boxes.get(run.number) : undefined} />
         ))}
       </ul>
-      {data && !isPlaceholderData && !runs.length && (
+      {data && !isPlaceholderData && !runs.length && !waiting.length && (
         <p className="muted">
           {status || machine ? "No runs match these filters." : "No runs in this project yet."}
           {dev && !status && !machine && (

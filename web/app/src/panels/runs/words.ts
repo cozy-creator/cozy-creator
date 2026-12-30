@@ -1,4 +1,4 @@
-import type { Progress, Retry, Run, Stalled } from "../../api/calcifer"
+import type { Progress, Queued, Retry, Run, Stalled } from "../../api/calcifer"
 import type { Project } from "../../types"
 import { ordinal, percentOf, shown, span } from "../format"
 import { machineInWords } from "../machines/words"
@@ -16,6 +16,13 @@ export function boxesOf(project: Project | undefined): Map<number, string> {
   }
   return boxes
 }
+
+/** The renders `project` still has to send, in their order: no run names them yet, so no list of runs has them. */
+export const unsent = (project: Pick<Project, "queue"> | undefined): Queued[] => (project?.queue ?? []).filter((item) => item.run == null)
+
+/** Why one of them waits, as far as it's known. */
+export const unsentWords = (item: Queued): string =>
+  item.no_machine?.line ?? item.no_room?.why ?? item.asks?.line ?? (item.fetching ? `Downloading ${item.fetching}` : item.rewriting ? "Its prompt is rewritten first" : "")
 
 /** What names it anywhere (cl-987): `SE-5`, its project's key and its number there. */
 export const runName = (run: Run) => run.name || String(run.number)
