@@ -324,7 +324,7 @@ function Making({ view, name, run, cardWidth }: { view: NodeRecord; name: string
   if (!control) return null
   // In a picture's Focus it's the sheet it was as a draft: its words as they were typed, over the pale picture that's edited (cl-1927).
   const watch = view.ui.here && isFramed(view.asset) ? watched(view) : null
-  const typed = watch?.id ? store.sentFields(name, watch.id)?.[control.field] : undefined
+  const typed = watch?.id ? store.sentTake(name, watch.id)?.fields[control.field] : undefined
   const own = typed ?? valueIn(view, control.field)
   const asked = run !== undefined && !isError && typed === undefined
   const words = asked ? textOf(data?.request?.input[control.field]) : typeof own === "string" ? own : null

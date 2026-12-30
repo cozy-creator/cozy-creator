@@ -29,7 +29,7 @@
 .tw-prompt[data-open] > button:last-child .icon {
   transform: rotate(180deg);
 }
-.take-words .fs-row > :last-child {
+.take-asked .fs-row > :last-child {
   min-width: 0;
   overflow: hidden;
   text-align: right;
@@ -37,7 +37,7 @@
   white-space: nowrap;
   user-select: text;
 }
-.take-words .fs-row .tb {
+.take-asked .fs-row .tb {
   height: 26px;
   min-height: 0;
   margin-left: 8px;
@@ -47,7 +47,16 @@
 .tw-plan {
   border-top: 1px solid var(--line);
 }
-.tw-plan > button {
+.tw-plan > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.tw-plan > div > button:last-child {
+  height: 24px;
+  min-height: 0;
+}
+.tw-plan > div > [aria-expanded] {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -58,15 +67,15 @@
   color: var(--ink);
   font: inherit;
 }
-.tw-plan > button .icon {
+.tw-plan > div > [aria-expanded] .icon {
   width: 15px;
   height: 15px;
 }
-.tw-plan > button[aria-expanded="true"] .icon {
+.tw-plan > div > [aria-expanded="true"] .icon {
   transform: rotate(90deg);
 }
 .tw-plan > p {
-  max-height: 160px;
+  max-height: min(160px, 14vh);
   margin: 0 0 6px;
   overflow-y: auto;
   line-height: 1.5;

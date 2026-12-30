@@ -1281,10 +1281,10 @@ export class CanvasStore {
     if (!deepEqualDraftValue(cur, next)) this.notify(rec.localName)
   }
 
-  /** What take `take` of box `name` was asked with, as it was typed, while it's on its way. */
-  sentFields(name: string, take: string): Record<string, unknown> | undefined {
+  /** What take `take` of box `name` was asked with, model and all, as it was typed, while it's on its way. */
+  sentTake(name: string, take: string): DraftTake | undefined {
     const id = this.idOf(name)
-    return id && this.sentDrafts.get(id)?.find((draft) => draft.id === take)?.fields
+    return id && this.sentDrafts.get(id)?.find((draft) => draft.id === take)
   }
 
   private setDrafts(id: NodeId, state: NodeDraftState, sent: readonly DraftTake[]) {

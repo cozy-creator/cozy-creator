@@ -861,7 +861,14 @@ test("one more of an older take is asked for with its own words, a double click 
     const tile = (number: number) => focus.locator(`.take[data-take="${number}"]`)
     const render = focus.getByRole("button", { name: "Render", exact: true })
     const stop = focus.getByRole("button", { name: "Stop", exact: true })
-    for (const off of await focus.locator(".take-draft-close").all()) await off.click({ force: true })
+    const noDrafts = async () => {
+      const off = focus.locator(".take-draft-close")
+      for (let left = await off.count(); left; left--) {
+        await off.first().click({ force: true })
+        await expect(off).toHaveCount(left - 1)
+      }
+    }
+    await noDrafts()
 
     // The menu is of the tile that's pressed, not of the take in view. A tile without a take has none.
     await tile(1).click()
@@ -880,13 +887,24 @@ test("one more of an older take is asked for with its own words, a double click 
     await stop.click()
     await expect(stop).toHaveCount(0)
     await page.waitForTimeout(1500)
-    for (const off of await focus.locator(".take-draft-close").all()) await off.click({ force: true })
+    await noDrafts()
     runs.clear()
 
     await tile(1).click()
     // A take has its own words and settings below it. Its draft is as high, so nothing moves as one becomes the other.
     await expect(tile(1)).toHaveAttribute("aria-pressed", "true")
     await page.setViewportSize({ width: 1280, height: 720 })
+    // While a take's own are still being read, the one before it lends it nothing.
+    await page.route(/nodes\?names=boat\.2/, async (route) => {
+      await new Promise((done) => setTimeout(done, 1500))
+      await route.continue()
+    })
+    await tile(2).click()
+    const other = focus.getByRole("region", { name: "Take 2" })
+    await expect(other).toBeVisible()
+    await expect(other).toHaveText("Prompt")
+    await expect(other.locator(".tw-prompt > p")).toHaveText("A green boat.")
+    await tile(1).click()
     const own = focus.getByRole("region", { name: "Take 1" })
     await expect(own.locator(".tw-prompt > p")).toHaveText("A red boat.")
     await expect(own.locator('[data-fact="Seed"]')).toContainText("7")
@@ -913,13 +931,20 @@ test("one more of an older take is asked for with its own words, a double click 
     await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/A red boat\./)
     expect(runCozy(["get", "boat"], scratch.projectDir)).not.toMatch(/seed: 7/)
     await shots.snap(page, "asked")
+    // Another model for the next take is nothing to the one on its way.
+    await focus.getByRole("button", { name: "New Take" }).click()
+    await focus.getByRole("button", { name: /^Model:/ }).click()
+    await focus.locator('[data-tool-option]:not([aria-selected="true"]):not([data-auto-option])').first().click()
+    await expect(focus.getByRole("button", { name: "Model: FLUX.3 Klein" })).toHaveCount(0)
+    await focus.locator(".take.making").click()
+    await expect(said.locator('[data-fact="Model"]')).toContainText("FLUX.3 Klein")
     await stop.dblclick()
     await expect(stop).toHaveCount(0)
     await page.waitForTimeout(1500)
     expect(runs.size, "the second click on Stop asks for nothing").toBe(1)
 
     // Who writes while an older take's words are still being asked for keeps what they write, and nothing is rendered.
-    for (const off of await focus.locator(".take-draft-close").all()) await off.click({ force: true })
+    await noDrafts()
     await tile(1).click()
     await page.evaluate(() => sessionStorage.setItem("hold", "1"))
     await page.reload()
