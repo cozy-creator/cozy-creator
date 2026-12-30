@@ -77,9 +77,10 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         await opens(page, scratch, ["boat", "Shot_1", "net"])
         const panel = page.getByRole("group", { name: "Export" })
         const open = () => page.locator(".tl-export-at").getByRole("button", { name: "Export", exact: true }).first().click()
-        const saved = async (label: RegExp) => {
+        const saved = async (label: RegExp, meanwhile = async () => {}) => {
           const coming = page.waitForEvent("download", { timeout: 60_000 })
           await panel.getByRole("button", { name: label }).click()
+          await meanwhile()
           const file = path.join(scratch.supportDir, "saved.mp4")
           await (await coming).saveAs(file)
           return size(file)
@@ -90,8 +91,11 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         expect(await saved(/^Export without Shot_1$/)).toBe("640,360,240")
         await panel.getByLabel("Resolution").selectOption({ label: "720p" })
         await expect.poll(() => node(scratch, "film")["cozy/edit"].resolution).toBe("720p")
-        expect(await saved(/^Export without Shot_1$/)).toBe("1280,720,240")
-        await panel.getByRole("button", { name: "Close" }).click()
+        const shut = async () => {
+          await panel.getByRole("button", { name: "Close" }).click()
+          await expect(panel).toHaveCount(0)
+        }
+        expect(await saved(/^Export without Shot_1$/, shut), "it goes on with its panel shut").toBe("1280,720,240")
 
         // Clip tools are a picked clip's. Taken out and brought back by Undo.
         await expect(page.getByRole("button", { name: "Delete clip" })).toHaveCount(0)
@@ -108,9 +112,11 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         const cdp = await page.context().newCDPSession(page)
         const mine = path.join(scratch.supportDir, "mine.mp4")
         fs.copyFileSync(path.join(scratch.supportDir, "net.mp4"), mine)
-        const last = (await page.locator(".tl-clip").last().boundingBox())!
+        await expect(page.locator(".tl-clip")).toHaveCount(2)
+        // Behind the last clip, which still slides into its place.
+        const { x, y } = await page.locator(".tl-scroll").evaluate((track) => { const at = track.getBoundingClientRect(); return { x: at.right - 60, y: at.bottom - 50 } })
         for (const type of ["dragEnter", "dragOver", "drop"] as const)
-          await cdp.send("Input.dispatchDragEvent", { type, x: last.x + last.width * 0.9, y: last.y + 40, data: { items: [], files: [mine], dragOperationsMask: 1 } })
+          await cdp.send("Input.dispatchDragEvent", { type, x, y, data: { items: [], files: [mine], dragOperationsMask: 1 } })
         await expect.poll(() => clipsOf(scratch), { timeout: 30_000 }).toEqual(["boat", "Shot_1", "mine"])
         await page.locator(".history").getByRole("button", { name: "Undo", exact: true }).click()
         await expect.poll(() => clipsOf(scratch)).toEqual(["boat", "Shot_1"])
@@ -134,6 +140,14 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         await expect(page.locator(".tl-older")).toHaveCount(0)
         await page.locator(".history").getByRole("button", { name: "Undo", exact: true }).click()
         await expect.poll(() => [clipsOf(scratch).join(), node(scratch, "film")["cozy/edit"].resolution ?? null], { message: "one Undo takes all of it back" }).toEqual(["boat,Shot_1", "720p"])
+
+        // It's that very cut: a clip whose box shows another take by now keeps the one it was cut with.
+        runCozy(["apply", "-f", "-"], scratch.projectDir, `boat:\n  kind: video\n  rev: ${node(scratch, "boat").rev}\n  approved: 2\n  takes:\n    - number: 1\n    - file: ${path.join(scratch.supportDir, "net.mp4")}\n`)
+        await expect.poll(() => node(scratch, "boat").approved).toBe(2)
+        await page.locator('.tl-cuts .take[data-take="1"]').click()
+        await page.getByRole("button", { name: "Make it the film" }).click()
+        await expect.poll(() => clipsOf(scratch).join()).toBe("boat.1,Shot_1,net")
+        await expect(page.locator(".tl-older")).toHaveCount(0)
         health.assertClean("at the end")
       } finally {
         await page.close()

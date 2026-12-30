@@ -6,6 +6,7 @@ import { Icon } from "../ui/Icon"
 import { here } from "../ui/inPlace"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
+import { isEdit } from "./controls"
 import { whyFailed } from "./shown"
 import { took } from "./text"
 import { videoButton } from "./timeline/renderButtons"
@@ -48,7 +49,8 @@ const OF_MACHINES = new Set(["machine_unreachable", "machine_ended", "machine_na
 export function WhyItFailed({ view, name }: { view: NodeRecord; name: string }) {
   const failure = whyFailed(view)
   const { asset } = view
-  if (!failure || !asset || asset.prefixes?.at(-1)?.failure?.message === failure.message) return null
+  // A failed take says it itself where the takes stand. A Timeline shows none, so it's said here.
+  if (!failure || !asset || (!isEdit(asset) && asset.prefixes?.at(-1)?.failure?.message === failure.message)) return null
   return (
     <div className="failed-take-panel of-box canvas-control" role="region" aria-label={`Why ${name} didn't render`}>
       <FailureCard name={name} asset={asset} failure={failure} />

@@ -1,19 +1,31 @@
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { createPortal } from "react-dom"
-import type { Asset, ClipNow, MainFile } from "../../api/calcifer"
+import type { Asset, ClipNow, VersionPrefix } from "../../api/calcifer"
 import { useConnection } from "../../app/Connection"
 import { Icon } from "../../ui/Icon"
-import type { CanvasStore } from "../CanvasStore"
+import { useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 import { CloseInPlace, useClosesInPlace } from "../RenderOnNew"
-import { isRenderAsked } from "../state"
+import { whyFailed } from "../shown"
 import { took } from "../text"
-import { boxOf, plannedOf, standingFilm } from "./model"
+import { exportFilm, exports } from "./exportFilm"
+import { boxOf, filmOf, GONE, leftOut, lookOf, UNMADE } from "./model"
+import { shotIs } from "./ShotSheet"
 
-/** Whether a shot is being made, or waits its turn. */
-export function comesNow(store: CanvasStore, shot: string): boolean {
-  const view = store.get(shot)
-  return Boolean(view && (view.asset?.standing === "making" || view.ui.queued || view.ui.waiting || isRenderAsked(view)))
+const many = (names: string[], what: string) => (names.length > 3 ? `${names.length} ${what}` : names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : (names[0] ?? ""))
+const are = (names: string[], one: string, more: string) => (names.length === 1 ? one : more)
+
+/** What a film goes without, a sentence for each reason. */
+export function lacks(clips: ClipNow[]): string[] {
+  const why = new Map<string, Set<string>>()
+  for (const clip of clips) if (clip.missing) why.set(clip.missing, (why.get(clip.missing) ?? new Set()).add(boxOf(clip)))
+  return [...why].map(([missing, boxes]) => {
+    const names = [...boxes]
+    const said = many(names, "clips")
+    if (missing === UNMADE) return `${said} ${are(names, "isn't", "aren't")} made yet.`
+    if (missing === GONE) return `${said} ${are(names, "isn't", "aren't")} in the project any more.`
+    return `${said} ${are(names, "is", "are")} ${missing}.`
+  })
 }
 
 /** How long making `shots` takes, one after the other, where each would go now. */
@@ -37,29 +49,45 @@ function useTime(shots: string[], of: string): number | undefined {
 }
 
 /** At the top right of a Timeline: Render makes the shots that aren't made yet, Export puts the film together and saves it. */
-export function FilmActions({ name, asset, clips, film, settled, settings, slot }: { name: string; asset: Asset; clips: ClipNow[]; /** The one looked at, where that isn't the Timeline as it is now. */ film?: MainFile; /** All that was changed is in the project. */ settled: boolean; settings?: ReactNode; slot: HTMLElement }) {
+export function FilmActions({ name, asset, clips, film: looked, settled, settings, slot, onShow }: { name: string; asset: Asset; clips: ClipNow[]; /** The one looked at, where that isn't the Timeline as it is now. */ film?: VersionPrefix; /** All that was changed is in the project. */ settled: boolean; settings?: ReactNode; slot: HTMLElement; /** Shows this shot in the film's place. */ onShow: (shot: string) => void }) {
   const store = useCanvasStore()
-  const unmade = [...new Set(clips.filter((clip) => plannedOf(clip)).map(boxOf))]
+  const { client } = useConnection()
+  const unmade = [...new Set(clips.filter((clip) => clip.missing === UNMADE).map(boxOf))]
   // Their boxes change while this one doesn't.
-  const waits = useSyncExternalStore(store.sceneRevision.subscribe, () => unmade.map((shot) => `${shot} ${comesNow(store, shot)} ${store.get(shot)?.asset?.etag}`).join("\n"))
-  const missing = unmade.filter((shot) => !comesNow(store, shot))
-  const ms = useTime(missing, waits)
+  const now = useSyncExternalStore(store.sceneRevision.subscribe, () => unmade.map((shot) => `${shot} ${shotIs(store, shot)} ${store.get(shot)?.asset?.etag}`).join("\n"))
+  const of = (is: ReturnType<typeof shotIs>) => unmade.filter((shot) => shotIs(store, shot) === is)
+  const [ready, waiting, wordless, making] = [of("ready"), of("waiting"), of("wordless"), of("making")]
+  const ms = useTime(ready, now)
   const [open, setOpen] = useState(false)
   const panel = useRef<HTMLSpanElement>(null)
   useClosesInPlace(open, (element) => Boolean(panel.current?.contains(element)), () => setOpen(false))
-  const left = unmade.map((shot) => (unmade.length > 3 ? undefined : shot)).filter(Boolean).join(unmade.length === 2 ? " and " : ", ") || `${unmade.length} shots`
+  const goes = useSignal(exports).has(store.idOf(name)!)
+  const view = store.get(name)
+  const why = view && whyFailed(view)
+  const film = looked ?? (settled && asset.standing !== "making" ? filmOf(asset, lookOf(asset.timeline)) : undefined)
+  const without = lacks(clips)
+  const unread = leftOut(film, asset)
+  const left = [...new Set(clips.filter((clip) => clip.missing).map(boxOf))]
+  const shots = (count: number) => (count === 1 ? "1 shot" : `${count} shots`)
   return createPortal(
     <span className="tl-film-actions canvas-control">
-      {unmade.length > 0 && (
+      {waiting.length > 0 && (
+        <button type="button" className="act canvas-control" title={`Shows what ${waiting[0]} waits for`} onClick={() => onShow(waiting[0])}>
+          {shots(waiting.length)} {are(waiting, "waits", "wait")}
+        </button>
+      )}
+      {ready.length > 0 ? (
         <span className="render-time" title={ms === undefined ? undefined : "Typical time once they start, one after the other"}>
-          {missing.length ? (missing.length === 1 ? "1 shot" : `${missing.length} shots`) : unmade.length === 1 ? "1 shot is being made" : `${unmade.length} shots are being made`}
+          {shots(ready.length)}
           {ms !== undefined && `, ${took(ms)}`}
         </span>
+      ) : (
+        making.length > 0 && !waiting.length && <span className="render-time">{shots(making.length)} {are(making, "is", "are")} being made</span>
       )}
       <span ref={panel} className="tl-export-at">
         <button type="button" className="tb" aria-expanded={open} disabled={!clips.some((clip) => !clip.missing)} onClick={() => setOpen(!open)}>
           <Icon name="download" />
-          Export
+          {goes ? "Exporting" : "Export"}
         </button>
         {open && (
           <div className="tl-export" role="group" aria-label="Export">
@@ -68,53 +96,36 @@ export function FilmActions({ name, asset, clips, film, settled, settings, slot 
               <CloseInPlace onClose={() => setOpen(false)} />
             </header>
             {settings}
-            {unmade.length > 0 && <p role="note" className="tl-lacks">{left} {unmade.length === 1 ? "isn't" : "aren't"} made yet. Without {unmade.length === 1 ? "it" : "them"} the film goes straight on to what follows.</p>}
-            <Save name={name} asset={asset} film={film} settled={settled} label={unmade.length ? `Export without ${left}` : "Save the film"} />
+            {without.length > 0 && <p role="note" className="tl-lacks">{without.join(" ")} Without {are(left, "it", "them")} the film goes straight on to what follows.</p>}
+            {unread.length > 0 && <p role="note" className="tl-lacks">{unread.join(". ")}.</p>}
+            <button type="button" className="run canvas-control" disabled={goes} onClick={() => void exportFilm(store, client, name, film)}>
+              <Icon name="download" />
+              {goes ? "Putting it together" : left.length ? `Export without ${many(left, "clips")}` : "Save the film"}
+            </button>
+            {why && !goes && <p role="alert" className="tl-lacks">The film wasn't put together: {why.message}</p>}
+            {goes && <p className="muted">It's saved as soon as it's there, also with this shut.</p>}
           </div>
         )}
       </span>
       <button
         type="button"
         className="run canvas-control"
-        disabled={!missing.length}
-        title={missing.length === 1 ? `Makes ${missing[0]}` : missing.length ? "Makes every shot that isn't made yet" : unmade.length ? "They're being made" : clips.length ? "Every shot is made" : "There's no shot on the timeline yet"}
+        disabled={!ready.length}
+        title={
+          ready.length === 1 ? `Makes ${ready[0]}`
+            : ready.length ? "Makes every shot that isn't made yet"
+            : waiting.length ? `${many(waiting, "shots")} ${are(waiting, "waits", "wait")} already`
+            : wordless.length ? `Say what's to be seen in ${many(wordless, "shots")} first`
+            : making.length ? "They're being made"
+            : clips.length ? "Every shot is made" : "There's no shot on the timeline yet"
+        }
         // The rest of a double click is for whatever stands here by then.
-        onClick={(event) => event.detail < 2 && missing.forEach((shot) => store.run(shot))}
+        onClick={(event) => event.detail < 2 && ready.forEach((shot) => store.run(shot))}
       >
         <Icon name="play" />
         Render
       </button>
     </span>,
     slot,
-  )
-}
-
-/** Saves the film as the timeline is now: at once if it's put together, else as soon as it is. */
-function Save({ name, asset, film: looked, settled, label }: { name: string; asset: Asset; film?: MainFile; settled: boolean; label: string }) {
-  const { client } = useConnection()
-  const store = useCanvasStore()
-  const [wanted, setWanted] = useState(false)
-  const film = looked ?? (settled && asset.standing !== "making" ? standingFilm(asset) : undefined)
-  const path = film?.path
-  useEffect(() => {
-    if (!wanted) return
-    if (asset.failure) return setWanted(false)
-    if (!path || !store.projectId) return
-    setWanted(false)
-    client.download(client.file(store.projectId, path), name)
-  }, [wanted, path, asset.failure, client, store, name])
-  return (
-    <button
-      type="button"
-      className="run canvas-control"
-      disabled={wanted}
-      onClick={() => {
-        setWanted(true)
-        if (settled && !path && asset.standing !== "making") store.join(name)
-      }}
-    >
-      <Icon name="download" />
-      {wanted ? "Putting it together" : label}
-    </button>
   )
 }

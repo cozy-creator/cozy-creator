@@ -16,7 +16,7 @@ import { Thumb } from "../Media"
 import { displayAspect, isRatio, valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
 import { AssetsPanel, heldOf } from "./AssetsPanel"
-import { boxOf, broughtBack, clipAt, clockAt, clipOf, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, indexAt, isCutNow, isStill, lay, mention, moved, named, plannedOf, type Placed, rulerLabel, split, trimmedIn, trimmedOut, withPlans, xOf } from "./model"
+import { boxOf, broughtBack, clipAt, clockAt, clipOf, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, heldToTakes, indexAt, isCutNow, isStill, lay, mention, moved, named, plannedOf, type Placed, rulerLabel, split, trimmedIn, trimmedOut, withPlans, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
 import { Preview } from "./Preview"
@@ -376,8 +376,10 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       if (!gesture.current) begin()
       gesture.current = false
       awaited.current = null
-      setDraft(next)
       const { viewed, from } = carrying.current
+      // An older cut is that one again: its clips keep the takes it was cut with.
+      if (viewed) next = heldToTakes(store, next).clips
+      setDraft(next)
       const targetName = resolveName()
       const now = targetName ? valuesOf(store.get(targetName)) : {}
       pendingWrite.current = { ...pendingWrite.current, ...(viewed && broughtBack(viewed, now)), ...cutFields(current.current, next, shaped.current), ...change }
@@ -743,6 +745,13 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
 
   // Looked at, and not the Timeline as it is now.
   const older = Boolean(viewed && !draft && !isCutNow(viewed, asset))
+  const { gone, since } = heldToTakes(store, older ? clips : [])
+  const show = (shot: string) => {
+    const at = layout.placed.find((held) => boxOf(held.clip) === shot)
+    if (!at) return
+    setSelected(at.index)
+    preview.seek(at.at)
+  }
   const [playAt, setPlayAt] = useState<HTMLElement | null>(null)
   const picked = selected === null ? undefined : clips[selected]
   const pickedSaid = picked && (picked.name ?? named(picked))
@@ -751,7 +760,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   const pulled = trim ? layout.placed[trim.index] : undefined
   return (
     <>
-      {asset && actions && <FilmActions name={name} asset={asset} clips={clips} film={older ? (version?.main ?? undefined) : undefined} settled={!draft && !Object.keys(sentFieldsOf(view) ?? {}).length} settings={settings} slot={actions} />}
+      {asset && actions && <FilmActions name={name} asset={asset} clips={clips} film={older && version?.main ? version : undefined} settled={!draft && !Object.keys(sentFieldsOf(view) ?? {}).length} settings={settings} slot={actions} onShow={show} />}
       <AssetsPanel name={name} clips={clips} cuts={view && asset && (asset.prefixes ?? []).filter((held) => held.main).length > 1 ? <TakesRail view={view} name={name} width={160} /> : undefined} open={assetsOpen} toggle={toggleAssets} panel={assets} onKeyDown={keyInAssets} onAdd={addHeld} onNewShot={() => addShot(selected, SLOT_S)} />
       {slotMenu && (
         <Menu x={slotMenu.x} y={slotMenu.y} label="Add a clip" close={closeSlotMenu}>
@@ -822,6 +831,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
           {older && version && (
             <div className="tl-older canvas-control">
               <span>Cut {version.number}</span>
+              {gone.length > 0 && <span className="tl-lost">{gone.length > 2 ? `${gone.length} clips` : gone.join(" and ")} will look different: the take or size it had is gone or no longer picked</span>}
+              {since.length > 0 && <span className="tl-lost">{since.length > 2 ? `${since.length} shots` : since.join(" and ")} will be in it: made since then</span>}
               <button type="button" className="tb" title="The timeline is cut like this again" onClick={() => commit(clips)}>
                 Make it the film
               </button>

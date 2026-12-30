@@ -120,15 +120,30 @@ describe("A Timeline's shape", () => {
     assert.deepEqual(broughtBack({ fps: 30, tracks: [] }, {}), { fps: 30 })
   })
   it("has one film for each way it's cut: the one of now stands, whatever else was cut since or before", async () => {
-    const { isCutNow, standingFilm } = await load("canvas/timeline/model")
+    const { filmOf, isCutNow, lookOf } = await load("canvas/timeline/model")
     const made = (sha256, more) => ({ clip: "<a>", sha256, ...more })
     const cut = (clips, more) => ({ fps: 24, tracks: [{ clips }], ...more })
     const film = (number, timeline) => ({ number, timeline, main: { path: `${number}.mp4` } })
     const now = cut([made("a", { in: 0 }), { clip: "<b>", missing: "no version yet" }], { framing: "fill" })
     const asset = { timeline: now, prefixes: [film(1, cut([made("a")])), film(2, cut([made("a")], { resolution: "720p" })), film(3, cut([made("a", { out: 5 })])), film(4, cut([made("c")]))] }
-    assert.equal(standingFilm(asset).path, "1.mp4")
-    assert.equal(standingFilm({ ...asset, timeline: cut([made("a")], { framing: "fit" }) }), undefined)
+    assert.equal(filmOf(asset, lookOf(now)).main.path, "1.mp4")
+    assert.equal(filmOf(asset, lookOf(cut([made("a")], { framing: "fit" }))), undefined)
     assert.equal(isCutNow(asset.prefixes[1].timeline, asset), false, "another size is another film")
+  })
+  it("prefers a film that's on this computer", async () => {
+    const { filmOf, lookOf } = await load("canvas/timeline/model")
+    const timeline = { fps: 24, tracks: [{ clips: [{ clip: "<a>", sha256: "a" }] }] }
+    const asset = { timeline, prefixes: [{ number: 1, timeline, main: { path: "here.mp4" } }, { number: 2, timeline, main: { path: "there.mp4", absent: true } }] }
+    assert.equal(filmOf(asset, lookOf(timeline)).main.path, "here.mp4")
+  })
+  it("names every clip an export goes without, and why", async () => {
+    const { lacks } = await vite.ssrLoadModule("/src/canvas/timeline/FilmActions.tsx")
+    const without = (name, missing) => ({ clip: `<${name}>`, missing })
+    assert.deepEqual(lacks([{ clip: "<a>", sha256: "a" }]), [])
+    assert.deepEqual(
+      lacks([without("still", "no version yet"), without("shot", "no version yet"), without("old", "no longer in the project"), without("far", "not on this computer"), without("shot", "no version yet")]),
+      ["still and shot aren't made yet.", "old isn't in the project any more.", "far is not on this computer."],
+    )
   })
   it("says a time as people read it", async () => {
     const { clockAt, rulerLabel } = await load("canvas/timeline/model")
@@ -231,6 +246,110 @@ describe("While a dropped file is on its way to Calcifer", () => {
   beforeEach(() => open(card("shot", "a cat")))
   // Files go one after another, for the whole page.
   afterEach(() => landed())
+
+  describe("a film's export", () => {
+    const timeline = { fps: 24, tracks: [{ clips: [{ clip: "<boat>", sha256: "boat" }] }] }
+    const film = (more) => ({ ...card("film", ""), kind: "video", tool: "cozy/edit", timeline, ...more })
+    const joined = { number: 1, prefix: "f", timeline, main: { ...main, field: "video", path: "files/film.mp4" } }
+    const broken = (message) => ({ kind: "failed", code: "ffmpeg", message })
+    let exporting, exports, moving, answers, saved
+    const press = () => void exporting.exportFilm(store, { file: (_, path) => path, download: (path, name) => saved.push(`${name}: ${path}`) }, "film")
+    const row = () => moving.get().map(({ kind, subject }) => `${kind} ${subject}`)
+    const said = () => answers.get().map(({ words }) => words)
+    beforeEach(async () => {
+      exporting = await load("canvas/timeline/exportFilm")
+      ;({ exports } = exporting)
+      ;({ moving } = await load("api/moving"))
+      ;({ answers } = await load("ui/inPlace"))
+      answers.set([])
+      saved = []
+      open(film())
+    })
+
+    it("goes on with nothing of it open, has its row, and ends in the file", async () => {
+      press()
+      press()
+      await settled()
+      assert.deepEqual(sent, ["render film"], "once")
+      assert.deepEqual([row(), exports.get().size], [["edit film"], 1])
+      read([film({ standing: "making" })])
+      assert.deepEqual([saved, row()], [[], ["edit film"]])
+      read([film({ standing: "current", prefixes: [joined] })])
+      await settled()
+      assert.deepEqual([saved, row(), said(), exports.get().size], [["film: files/film.mp4"], [], [], 0])
+    })
+
+    it("ends in the reason when the film can't be put together, and can be pressed again", async () => {
+      press()
+      await settled()
+      read([film({ standing: "making" })])
+      read([film({ failure: broken("boat has no picture in it") })])
+      await settled()
+      assert.equal(said().length, 1)
+      assert.match(said()[0], /film wasn't exported: boat has no picture in it/)
+      assert.deepEqual([saved, row(), exports.get().size], [[], [], 0])
+
+      // The old failure is still on record as it's asked again.
+      press()
+      assert.equal(exports.get().size, 1)
+      await settled()
+      read([film({ standing: "making" })])
+      read([film({ standing: "current", prefixes: [joined] })])
+      await settled()
+      assert.deepEqual(saved, ["film: files/film.mp4"])
+    })
+
+    it("says which clip couldn't be read and was left out of the file", async () => {
+      press()
+      await settled()
+      read([film({ standing: "current", prefixes: [{ ...joined, without: ["net: its file can't be read"] }] })])
+      await settled()
+      assert.deepEqual([saved, said()], [["film: files/film.mp4"], ["film is saved. net was left out: its file can't be read"]])
+    })
+
+    it("ends in the reason when Cozy isn't there", async () => {
+      client.render = async () => { throw new ApiError(400, { kind: "invalid", code: "invalid", message: "There's no room on this disk" }) }
+      press()
+      await settled(150)
+      assert.match(said()[0] ?? "", /There's no room on this disk/)
+      assert.deepEqual([saved, row()], [[], []])
+    })
+
+    it("says nothing when its person stops it in the queue", async () => {
+      const { stopMoving } = await load("api/moving")
+      press()
+      await settled()
+      stopMoving(moving.get()[0].id)
+      await settled()
+      read([film({ standing: "current", prefixes: [joined] })])
+      await settled()
+      assert.deepEqual([saved, said(), row(), exports.get().size], [[], [], [], 0])
+    })
+  })
+
+  it("holds an older cut to the takes it was cut with", async () => {
+    const { heldToTakes } = await load("canvas/timeline/model")
+    const take = (number) => ({ number, prefix: `${number}`, main: { ...main, field: "video", sha256: `take ${number}` } })
+    const box = { ...hero, name: "boat", kind: "video", prefixes: [take(1), take(2)], version: 2, approved: 2, last_number: 2, sha256: "take 2", field: "video" }
+    open(box)
+    const cut = (...clips) => heldToTakes(store, clips.map(([clip, sha256, missing]) => ({ clip, sha256, missing })))
+    const said = ({ clips, gone, since }) => [clips.map(({ clip }) => clip).join(), gone.join(), since.join()]
+    assert.deepEqual(said(cut(["<boat>", "take 1"])), ["<boat.1>", "", ""], "another take is picked by now")
+    assert.deepEqual(said(cut(["<boat>", "take 2"])), ["<boat>", "", ""], "the same one still is: it goes on following its box")
+    assert.deepEqual(said(cut(["<boat.1>", "take 1"])), ["<boat.1>", "", ""])
+    assert.deepEqual(said(cut(["<boat>", "deleted"])), ["<boat>", "boat", ""])
+    assert.deepEqual(said(cut(["<boat>", undefined, "no version yet"])), ["<boat>", "", "boat"])
+  })
+
+  it("tells a shot that waits for its person from one that's being made", async () => {
+    const { shotIs } = await vite.ssrLoadModule("/src/canvas/timeline/ShotSheet.tsx")
+    open(card("shot", "a cat"), card("bare", ""), { ...card("made", "a dog"), standing: "making" })
+    assert.deepEqual(["shot", "bare", "made"].map((name) => shotIs(store, name)), ["ready", "wordless", "making"])
+    machines = []
+    store.run("shot")
+    await settled()
+    assert.equal(shotIs(store, "shot"), "waiting", "no machine to go to")
+  })
 
   it("saves what's typed without it, and then says it before the render that uses it", async () => {
     await drop("shot")
