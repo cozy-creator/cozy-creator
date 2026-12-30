@@ -140,6 +140,91 @@ async fn a_closed_project_is_known_by_its_folder_alone() {
     }
 }
 
+/// A locked project from another computer is found by its folder: its page asks for the passphrase, and it's listed once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_locked_project_that_was_never_opened_here_is_found_by_its_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(temp.path()).unwrap();
+    let api = make_api(&base);
+    let root = base.join("brought along");
+    fs::create_dir_all(root.join(BACKING)).unwrap();
+    let mut created = Keybag::create("project-brought-along", SecretString::from("a passphrase of some length".to_owned())).unwrap();
+    let code = crate::project::code::derived("project-brought-along");
+    created.keybag.set_code(&code).unwrap();
+    created.keybag.save(&root.join(KEYBAG_FILE)).unwrap();
+    for _ in 0..2 {
+        let found = crate::project::address(State(api.clone()), Path(root.to_string_lossy().into_owned())).await.map_err(|refused| refused.0).unwrap().0;
+        assert_eq!((found.id.as_str(), found.code.as_str(), found.vault.unwrap().state.as_str()), ("project-brought-along", code.as_str(), "locked"));
+        assert_eq!(api.calcifer.store().known_projects().unwrap().iter().filter(|entry| entry.path == root).count(), 1);
+        assert!(row(&api, &root).id.starts_with(crate::project::LOCKED));
+    }
+    // A folder without a project is refused: nothing is made in it, and it isn't listed.
+    let empty = base.join("holiday pictures");
+    fs::create_dir(&empty).unwrap();
+    assert!(crate::project::address(State(api.clone()), Path(empty.to_string_lossy().into_owned())).await.is_err());
+    assert!(fs::read_dir(&empty).unwrap().next().is_none() && api.calcifer.store().known_projects().unwrap().len() == 1);
+}
+
+/// A backup's folder never takes the place of the project it's a copy of, whether that's open, locked or decrypted here: it's refused with
+/// where the project is, and opens once that's moved away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_s_folder_leaves_the_project_it_was_made_of() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(temp.path()).unwrap();
+    let api = make_api(&base);
+    let asked = async |root: &FsPath| crate::project::address(State(api.clone()), Path(root.to_string_lossy().into_owned())).await.map(|found| found.0.id).map_err(|refused| refused.0);
+    let copied = |root: &FsPath, name: &str| {
+        let copy = base.join(name);
+        fs::create_dir_all(copy.join(BACKING)).unwrap();
+        fs::copy(root.join(KEYBAG_FILE), copy.join(KEYBAG_FILE)).unwrap();
+        copy
+    };
+    let refused = async |copy: &FsPath, original: &FsPath| {
+        let before: Vec<_> = api.calcifer.store().known_projects().unwrap().into_iter().map(|entry| (entry.id, entry.path)).collect();
+        for _ in 0..2 {
+            let error = asked(copy).await.unwrap_err();
+            assert!(error.code == "vault_project_copy" && error.message.contains(&*original.to_string_lossy()), "{error:?}");
+        }
+        assert_eq!(api.calcifer.store().known_projects().unwrap().into_iter().map(|entry| (entry.id, entry.path)).collect::<Vec<_>>(), before);
+    };
+
+    let vault = open_test_vault(&api, &base, "diary", "a passphrase of some length");
+    locking_tests::clocks_off(&vault.root);
+    let copy = copied(&vault.root, "diary, backup");
+    refused(&copy, &vault.root).await;
+    // Kept by its folder all the same, it takes nothing from the one that's open.
+    api.calcifer.store().project_locked(&vault.id, &copy).unwrap();
+    let known = api.calcifer.store().known_projects().unwrap();
+    assert!(known.len() == 2 && known.iter().any(|entry| entry.id == vault.id && entry.path == vault.root), "{known:?}");
+    refused(&copy, &vault.root).await;
+    assert!(held(&vault.root).is_some() && location(&api, &vault.id).unwrap() == vault.root);
+    let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+    let root = location(&api, &vault.id).unwrap();
+    tokio::task::block_in_place(|| operate(&api, &root, &mut ask, &mut Progress::quiet())).map(drop).unwrap();
+    assert!(held(&vault.root).is_none());
+
+    // Locked, it's still the one that's known, until it's moved away.
+    refused(&copy, &vault.root).await;
+    assert_eq!(asked(&vault.root).await.unwrap(), vault.id);
+    fs::rename(&vault.root, base.join("elsewhere")).unwrap();
+    assert_eq!(asked(&copy).await.unwrap(), vault.id);
+    assert!(api.calcifer.store().known_projects().unwrap().iter().all(|entry| entry.path == copy));
+
+    // One decrypted here since the copy was made.
+    let (id, root) = ("project-decrypted-since", base.join("letters"));
+    fs::create_dir(&root).unwrap();
+    db::create(&root.join(db::DB), &db::Stored { written: super::super::written::Written::default().into(), ..Default::default() }, &[], &[]).unwrap();
+    db::set_identity(&mut db::open(&root.join(db::DB)).unwrap(), &root.join(db::DB), id, "letters", Some(&crate::project::code::derived(id))).unwrap();
+    api.calcifer.store().project_opened(id, "letters", &root, None, None).unwrap();
+    let copy = base.join("letters, backup");
+    fs::create_dir_all(copy.join(BACKING)).unwrap();
+    let mut created = Keybag::create(id, SecretString::from("a passphrase of some length".to_owned())).unwrap();
+    created.keybag.set_code(&crate::project::code::derived(id)).unwrap();
+    created.keybag.save(&copy.join(KEYBAG_FILE)).unwrap();
+    refused(&copy, &root).await;
+}
+
 /// A project that moved with the folder above it, a link left in its place, has one row in the index and is found by its name: one opened
 /// where it is now, and one that moved while it closed. A plain project's row stays, whatever else is at its path.
 #[cfg(unix)]

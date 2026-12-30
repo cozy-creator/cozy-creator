@@ -1733,6 +1733,17 @@ fn moved_from(root: &FsPath) -> Option<PathBuf> {
     (!in_place(&from)).then_some(from)
 }
 
+/// Whether project `id` is open in the folder `root`, which hasn't moved since. It takes no session's lock.
+pub(crate) fn open_at(root: &FsPath, id: &str) -> bool {
+    KEY_ROOTS.lock().expect("vault project roots").get(id).is_some_and(|known| known == root) && held(root).is_some() && in_place(root)
+}
+
+/// The folder project `id` is open in ([`open_at`]).
+fn open_folder(id: &str) -> Option<PathBuf> {
+    let root = KEY_ROOTS.lock().expect("vault project roots").get(id).cloned()?;
+    open_at(&root, id).then_some(root)
+}
+
 fn located(api: &Api, named: &str) -> Result<PathBuf, Error> {
     if api::target::written_as_path(named) {
         let path = FsPath::new(named);
@@ -1758,6 +1769,8 @@ fn located(api: &Api, named: &str) -> Result<PathBuf, Error> {
         if let Some(root) = path.ancestors().find(|root| encrypted(root)) { return Ok(root.to_owned()); }
         return super::named(api, named);
     }
+    // Whatever else has its id, it's the open one that is meant.
+    if let Some(root) = open_folder(named) { return Ok(root); }
     Ok(super::known(api, named)?.path)
 }
 

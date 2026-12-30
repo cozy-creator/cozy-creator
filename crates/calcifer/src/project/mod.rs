@@ -2846,7 +2846,15 @@ async fn list(State(api): State<Arc<Api>>, Query(page): Query<Page>) -> Result<J
 /// A compact link can reach the unlock UI using only the index, while content stays locked.
 async fn address(State(api): State<Arc<Api>>, Path(reference): Path<String>) -> Result<Json<api::calcifer::project::Address>, Refusal> {
     if api::target::written_as_path(reference.trim()) {
-        let project = api.projects.get(&api, &reference)?;
+        let project = match api.projects.get(&api, &reference) {
+            // Locked, and perhaps never opened here: it's kept by its folder, and its page asks for the passphrase.
+            Err(Refusal(error)) if error.code == "project_locked" => {
+                let entry = locked_at(&api, reference.trim()).map_err(Refusal)?;
+                let vault = Some(vault::status_of(&entry.path));
+                return Ok(Json(api::calcifer::project::Address { id: entry.id, code: entry.code, key: String::new(), gone: None, vault }));
+            }
+            project => project?,
+        };
         let _turn = vault::read_gate(&project.root).await;
         let vault = Some(vault::status_of(&project.root));
         return Ok(Json(api::calcifer::project::Address { id: project.id.clone(), code: project.code.clone(), key: project.key(), gone: None, vault }));
@@ -2855,6 +2863,25 @@ async fn address(State(api): State<Arc<Api>>, Path(reference): Path<String>) -> 
     let _turn = vault::read_gate(&entry.path).await;
     let vault = Some(vault::status_of(&entry.path));
     Ok(Json(api::calcifer::project::Address { id: entry.id, code: entry.code, key: readable_key(&entry.path, entry.key), gone: None, vault }))
+}
+
+/// The locked project in the folder `named`, which the index has from now on. A copy of one it knows elsewhere is refused: they share their
+/// id and code, so the page would open the other, and keeping the copy would let go of that one's row.
+fn locked_at(api: &Api, named: &str) -> Result<crate::state::KnownProject, Error> {
+    let root = vault::location(api, named)?;
+    let id = vault::project_id(&root).ok_or_else(|| Error::new(Kind::Unavailable, "vault_identity", "the project's keybag can't be read"))?;
+    match known(api, &id) {
+        Ok(entry) if entry.path == root => return Ok(entry),
+        Ok(other) => {
+            let open = if vault::open_at(&other.path, &id) { ", which is open" } else { "" };
+            let said = format!("This is a copy of the project in {}{open}. Go on there, or move that folder away to open the copy.", other.path.display());
+            return Err(Error::new(Kind::Conflict, "vault_project_copy", said));
+        }
+        Err(error) if error.code == "project_unknown" => {}
+        Err(error) => return Err(error),
+    }
+    api.calcifer.store().project_locked(&id, &root).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
+    known(api, &id)
 }
 
 /// A project's key (its `KEY-N`) from the index, said only while the project can be read: a locking one's is its project.db's, as a

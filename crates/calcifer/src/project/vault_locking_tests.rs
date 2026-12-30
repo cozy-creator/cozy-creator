@@ -3636,6 +3636,8 @@ async fn an_encrypted_project_is_nowhere_once_no_folder_holds_it() {
     let locked = vault.root.with_file_name("locked film");
     fs::create_dir_all(locked.join(BACKING)).unwrap();
     fs::copy(vault.root.join(KEYBAG_FILE), locked.join(KEYBAG_FILE)).unwrap();
+    // Open, it would keep its id where it is.
+    SESSIONS.lock().unwrap().remove(&vault.root);
     store.project_locked(&vault.id, &locked).unwrap();
     assert!(store.known_project(&vault.id).unwrap().is_none() && !nowhere());
     fs::write(locked.join(KEYBAG_FILE), "torn").unwrap();
