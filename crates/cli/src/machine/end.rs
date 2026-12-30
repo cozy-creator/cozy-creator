@@ -133,12 +133,16 @@ fn not_ended(m: &Machine) -> Error {
         .next(format!("cozy machine end {handle}"))
 }
 
-/// An end its Hub has not affirmed within `RELEASE_WAIT` of the release: what may still bill, and where to look.
-fn still_billing(m: &Machine) -> Error {
+/// An end its Hub has not affirmed within `RELEASE_WAIT`: what it costs, and where to look. Whether the Hub has the request at all,
+/// only Calcifer's `end_unconfirmed` says.
+fn unaffirmed(m: &Machine) -> Error {
     let (name, handle) = (m.called(), m.handle());
     let minutes = RELEASE_WAIT.as_secs() / 60;
+    let costs = m.end_unconfirmed.clone().unwrap_or_else(|| {
+        format!("Cozy doesn't know yet whether the Hub has the request to end it, and keeps asking. Until it has, {} may go on costing money.", billing(m))
+    });
     Error::new(Kind::Unavailable, "end_unconfirmed", format!("{name} is still shutting down: its Hub has not said it is gone after {minutes} min"))
-        .remedy(format!("{} may still be billing; Calcifer keeps asking its Hub, and `cozy machine ls` shows it until it is gone", billing(m)))
+        .remedy(format!("{costs} `cozy machine ls` shows it until it is gone."))
         .next(format!("cozy machine show {handle}"))
 }
 
@@ -186,7 +190,7 @@ async fn ended(
             }
         };
         tokio::select! {
-            () = over => return Err(still_billing(&machine)),
+            () = over => return Err(unaffirmed(&machine)),
             next = following.next(calcifer) => machine = match next? {
                 Some(next) => next,
                 // Left the list: as Calcifer records it now. An added machine, which has no
@@ -765,6 +769,19 @@ fn up_to_date(ctx: &Context, m: &Machine, s: &MachineStatus) -> Result<ExitCode,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_end_nobody_confirmed_warns_of_its_cost_until_the_hub_has_the_request() {
+        let mut machine: Machine = serde_json::from_value(serde_json::json!({
+            "name": "amber-fox", "kind": "rental", "state": "ending", "hub": "https://tensorhub.com", "rental_id": "r-1",
+            "rental": {"sku": "rtx-4090", "accelerator": "RTX 4090", "gpus": 1, "usd_micros_per_hour": 700_000, "rented_at_ms": 0, "disk_gb": 300}
+        }))
+        .unwrap();
+        let remedy = |machine: &Machine| unaffirmed(machine).remedy.clone().unwrap();
+        assert!(remedy(&machine).contains("Until it has, rental r-1 at $0.70/hour may go on costing money."), "{}", remedy(&machine));
+        machine.end_unconfirmed = Some("The Hub took the request.".into());
+        assert_eq!(remedy(&machine), "The Hub took the request. `cozy machine ls` shows it until it is gone.");
+    }
 
     #[test]
     fn activate_request_updates_when_behind_and_skips_when_current() {
