@@ -109,6 +109,8 @@ fn main() {
     v.visit::<project::AssetPatch>();
     v.visit::<project::Unanswered>();
     v.visit::<project::AssetPatched>();
+    v.visit::<project::DraftPatch>();
+    v.visit::<project::DraftPatched>();
     v.visit::<project::AssetDeleted>();
     v.visit::<project::VersionMoved>();
     v.visit::<project::Approved>();

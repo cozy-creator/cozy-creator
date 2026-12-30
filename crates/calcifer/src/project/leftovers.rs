@@ -16,7 +16,7 @@ use axum::{
 };
 
 use super::{
-    Doc, Project, blocking, draft_takes,
+    Doc, Project, blocking,
     folder::{Folder, Lock},
     history, purge, vault, walker,
 };
@@ -80,7 +80,7 @@ impl Needed {
             let said = "A newer Cozy has edited this project, and this one can't tell which files that still needs. Update Cozy, then look again.";
             return Ok(Err(Error::new(Kind::Conflict, "project_newer", said).next("cozy update")));
         };
-        draft_takes::stored(folder, &[])?.into_iter().for_each(|draft| named.add("", &draft.into()));
+        folder.reading_boxes(|written| written.boxes.iter().filter_map(|held| held.get(super::format::DRAFTS)).for_each(|drafts| named.add("", drafts)))?;
         Ok(Ok(Self { kept, named, runs: used.runs }))
     }
 

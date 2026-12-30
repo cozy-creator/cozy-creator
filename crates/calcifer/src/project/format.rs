@@ -25,7 +25,7 @@ use super::{
 /// The name that cancels every asset's work.
 pub(crate) const ALL: &str = "all";
 /// What the platform reads of an asset. Any other key is an input.
-const PLATFORM: [&str; 13] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const PLATFORM: [&str; 14] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, DRAFTS];
 /// What's said of what a newer Cozy wrote.
 const UPDATE: &str = "Update Cozy to use it.";
 /// What goes on a function's first call, beside its input.
@@ -46,6 +46,8 @@ pub(super) const SELECTED_VERSION: &str = "selected_version";
 pub(super) const SELECTED_VERSION_ID: &str = "selected_version_id";
 /// A person's star on an asset, to find it again (cl-892): no input, so it's in no key.
 pub(super) const STARRED: &str = "starred";
+/// What the box's next takes would be made of (`draft_takes`): in no key, as a take is made of what the box says.
+pub(super) const DRAFTS: &str = "drafts";
 /// Per-model enhanced prompt map (`enhanced[model_key] -> { prompt, negative_prompt }`).
 pub(super) const ENHANCED: &str = "enhanced";
 /// Optional prompt rewriter override (`"native"` or explicit model ref; absent/null means default Qwen-4).

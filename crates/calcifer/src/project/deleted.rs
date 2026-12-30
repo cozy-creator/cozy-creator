@@ -151,7 +151,6 @@ pub(super) async fn restore(State(api): State<Arc<Api>>, Path((id, item)): Path<
     });
     let restored = restored.map_err(Refusal)?;
     project.walker.lock().expect("walker lock").readings.values_mut().for_each(|reading| reading.moved(&restored.name));
-    super::draft_takes::boxes_moved(&project);
     project.asked.notify_one();
     Ok(Json(restored))
 }
@@ -180,13 +179,10 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, item)): Path<(
                 lock.end_take(&is.name, number, ended);
             }
         })?;
-        Ok((entries, of.gone))
+        Ok(entries)
     });
-    let (entries, gone) = done.map_err(Refusal)?;
+    let entries = done.map_err(Refusal)?;
     history::committed(folder, Some(entries));
-    if let Gone::Box { back, .. } = &gone {
-        super::draft_takes::end(&project, back);
-    }
     purge::deleted(&project.id, now_ms());
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1476,7 +1476,7 @@ pub struct Asset {
     /// project's: each person has theirs. `POST …/versions/{number}/seen` clears one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unseen: Vec<u32>,
-    /// Its drafts on this computer; none if it had none since the project was opened.
+    /// Its drafts, on every computer of the project; none if it had none since the project was opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafts: Option<Drafts>,
     /// Live status of a queued or in-progress prompt enhancement for this box (`cl-1855`).
@@ -1522,19 +1522,53 @@ pub struct Drafts {
 
 /// What a take of a box would be made of. The `active` one is what the box itself says now: its own `fields` are from when it was last left.
 /// Also what `PUT /v1/projects/{id}/assets/{name}/drafts/{draft}` takes, where the address has its `id`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Draft {
     #[serde(default)]
     pub id: String,
+    /// 0 asks for the next one.
+    #[serde(default)]
     pub number: u32,
+    /// 0 is now.
+    #[serde(default)]
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub at_ms: i64,
     #[serde(default)]
     pub active: bool,
+    /// The assistant's answer that wrote it. None: a person did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     pub tool: Option<String>,
     #[serde(default)]
     pub fields: Map<String, Value>,
+}
+
+/// `PATCH /v1/projects/{id}/assets/{name}/drafts/{draft}`: what it names of this draft, open or not, as `AssetPatch` does of a box.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DraftPatch {
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub fields: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<Typed>,
+    /// True opens it: the box says this one from now, and what it said stays in the draft it was. False: the box has no open draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+}
+
+/// Its answer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DraftPatched {
+    pub drafts: Drafts,
+    /// Each field written, whole, as the draft has it at `heads`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heads: Vec<String>,
 }
 
 /// `POST /v1/projects/{id}/read`: these boxes, as they stand, at once: what a page reads of what the stream said changed.

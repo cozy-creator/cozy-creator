@@ -417,3 +417,34 @@ async fn three_computers_rewrite_one_text_in_any_order() {
     }
     assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong[0]);
 }
+
+/// A draft written on one computer is on the other once they synced, and what each typed in another draft stands in that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drafts_go_to_every_computer() {
+    let f = Fixture::new().await;
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    let sync = async || {
+        for of in [&a, &b, &a] {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+    };
+    let drafts = |of: &Computer| field(of, "one", "drafts")["kept"].clone();
+    for (draft, words) in [("night", FOX), ("noon", LIGHTHOUSE)] {
+        let (status, said) = ask("PUT", &a, &format!("assets/one/drafts/{draft}"), json!({"tool": "flux.3-klein/image", "fields": {"prompt": words}})).await;
+        assert_eq!(status, 200, "{said}");
+    }
+    sync().await;
+    assert_eq!((&drafts(&b)["night"]["fields"]["prompt"], &drafts(&b)["noon"]["fields"]["prompt"]), (&json!(FOX), &json!(LIGHTHOUSE)));
+
+    for (of, draft, words) in [(&a, "night", "an old red fox in the snow at dawn, soft light"), (&b, "night", "a red fox in the snow at dusk, soft light"), (&b, "noon", STORM)] {
+        let (status, said) = ask("PATCH", of, &format!("assets/one/drafts/{draft}"), json!({"fields": {"prompt": words}})).await;
+        assert_eq!(status, 200, "{said}");
+    }
+    sync().await;
+    for of in [&a, &b] {
+        assert_eq!(drafts(of)["night"]["fields"]["prompt"], "an old red fox in the snow at dusk, soft light");
+        assert_eq!(drafts(of)["noon"]["fields"]["prompt"], STORM);
+        assert!(names::opened(&of.1).conflicts.is_empty());
+    }
+}

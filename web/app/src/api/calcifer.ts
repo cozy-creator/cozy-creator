@@ -406,7 +406,7 @@ rendering?: number | null,
  */
 unseen?: Array<number>,
 /**
- * Its drafts on this computer; none if it had none since the project was opened.
+ * Its drafts, on every computer of the project; none if it had none since the project was opened.
  */
 drafts?: Drafts | null,
 /**
@@ -1094,7 +1094,37 @@ export type DiskFull = { line: string, models: Array<Removable>, };
  * What a take of a box would be made of. The `active` one is what the box itself says now: its own `fields` are from when it was last left.
  * Also what `PUT /v1/projects/{id}/assets/{name}/drafts/{draft}` takes, where the address has its `id`.
  */
-export type Draft = { id: string, number: number, at_ms: number, active: boolean, tool: string | null, fields: { [key in string]: JsonValue }, };
+export type Draft = { id: string,
+/**
+ * 0 asks for the next one.
+ */
+number: number,
+/**
+ * 0 is now.
+ */
+at_ms: number, active: boolean,
+/**
+ * The assistant's answer that wrote it. None: a person did.
+ */
+from?: string | null, tool: string | null, fields: { [key in string]: JsonValue }, };
+
+/**
+ * `PATCH /v1/projects/{id}/assets/{name}/drafts/{draft}`: what it names of this draft, open or not, as `AssetPatch` does of a box.
+ */
+export type DraftPatch = { fields?: { [key in string]: JsonValue }, tool?: string | null, typed?: Typed | null,
+/**
+ * True opens it: the box says this one from now, and what it said stays in the draft it was. False: the box has no open draft.
+ */
+active?: boolean | null, };
+
+/**
+ * Its answer.
+ */
+export type DraftPatched = { drafts: Drafts,
+/**
+ * Each field written, whole, as the draft has it at `heads`.
+ */
+fields?: { [key in string]: JsonValue }, heads?: Array<string>, };
 
 /**
  * A box's drafts, newest first, as they were at `rev`: of two answers the one with the higher `rev` is later.
