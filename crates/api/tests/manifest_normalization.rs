@@ -2,7 +2,7 @@ use api::interface::{self, Interface, PackageManifest};
 use serde_json::{Value, json};
 
 fn manifest(function: Value) -> Value {
-    json!({"format":"cozy.package/1","package":"_/flux-2","release":"0.14.0","cozy":">=0.29.0",
+    json!({"format":"cozy.package/1","package":"_/flux-2","release":"0.14.0","cozy":">=0.1.0",
         "family":"flux2","summary":"Probe","functions":[function]})
 }
 

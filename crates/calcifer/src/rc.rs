@@ -829,6 +829,11 @@ mod tests {
         assert!(!on_rc(&frame.node.version), "plain stock release must not count as on_rc");
         machines.record_test_frame(name, frame.clone());
 
+        // One that its image brought up on 0.30 moves too, though 0.1.0 is the smaller number.
+        insert_rental(&machines, "pod-before", "rent-before-1", &root);
+        machines.record_test_frame("pod-before", ready_frame("0.30.0-rc.768+g61fd24f7", "boot-1", "linux/x86_64"));
+        assert!(machines.current("pod-before").await.unwrap().update().is_some_and(|update| update.target.contains(&rc_version)));
+
         // Queue a user job BEFORE `current()` runs so `busy > 0` (the exact fresh-rental boot race).
         queue_job(&calcifer, "job-1", name).await;
         assert_eq!(calcifer.busy(name).unwrap(), 1);
@@ -989,6 +994,17 @@ mod tests {
         let Before::AsItIs(said) = machines.current(name).await.unwrap() else { panic!("work goes to it without a word") };
         assert!(said.starts_with(&format!("{name} runs Cozy 0.29.0, and this computer ")), "{said}");
         assert!(said.ends_with(&format!(": its update failed: simulated failure. If the run fails, update it with `cozy machine update {name}`.")), "{said}");
+
+        // The same on the released 0.1.0, of a rental whose image brought up 0.30: it moves before its work, and if that fails, the run says so.
+        let before = ready_frame("0.30.0-rc.768+g61fd24f7", "boot-1", "linux/x86_64");
+        insert_rental(&machines, "pod-first", "rent-first-1", &root);
+        machines.record_test_frame("pod-first", before.clone());
+        let update = machines.to_minor("pod-first", &before, "0.1.0", true).await.unwrap().update().expect("it moves");
+        assert_eq!(update.target, "engine 0.1.0");
+        let failed = api::calcifer::Reason { code: "update_failed".into(), message: "simulated failure".into(), ..Default::default() };
+        machines.store().fail(update.id.as_str(), failed).unwrap();
+        let Before::AsItIs(said) = machines.to_minor("pod-first", &before, "0.1.0", true).await.unwrap() else { panic!("work goes to it without a word") };
+        assert!(said.starts_with("pod-first runs Cozy 0.30.0-rc.768, and this computer ") && said.contains("its update failed: simulated failure"), "{said}");
 
         // A new `boot_id` retries cleanly.
         machines.record_test_frame(name, ready_frame(&open(), "boot-2", "linux/x86_64"));

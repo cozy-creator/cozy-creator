@@ -81,6 +81,14 @@ pub fn dev(version: &str) -> bool {
     version.contains("+dev.g") || version.contains("-dev") || is_rc_prerelease(version)
 }
 
+/// How Cozy's versions `a` and `b` follow each other: as SemVer has it, but that 0.20 to 0.30 came before 0.1.0, the first release. (No
+/// older one is left; 0.24 is the oldest that was still to be had.) That goes once no machine runs one. What a package asks of Cozy is
+/// SemVer's alone.
+pub fn order(a: &semver::Version, b: &semver::Version) -> std::cmp::Ordering {
+    let before = |version: &semver::Version| version.major == 0 && (20..=30).contains(&version.minor);
+    before(b).cmp(&before(a)).then_with(|| a.cmp_precedence(b))
+}
+
 /// Compares a rolling RC `candidate` build against `current`, using SemVer 2.0.0 precedence first
 /// (`0.29.0-dev+g... < 0.29.0-rc.17+g... < 0.29.0-rc.18+g... < 0.29.0`) and falling back to
 /// newest-first `SHA256SUMS` index order (`ordered_versions`) + `SHA256SUMS.old` downgrade guard
@@ -105,7 +113,7 @@ pub fn compare_rc_build(
             VersionMove::Up
         };
     };
-    match cand.cmp_precedence(&curr) {
+    match order(&cand, &curr) {
         std::cmp::Ordering::Less => VersionMove::Down,
         std::cmp::Ordering::Greater => VersionMove::Up,
         std::cmp::Ordering::Equal => {
@@ -395,6 +403,23 @@ mod tests {
         assert!(!moves(0, "0.29.1", false));
         assert!(!moves(0, "0.30.0", false));
         assert!(!moves(3, versions[1], false), "no build for this platform");
+        let first = rc_builds(&format!("{}  cozy-0.1.0-rc.1+g44444444-linux-x86_64\n", "b".repeat(64)), "cozy", "linux/x86_64");
+        for (current, goes) in [("0.30.0-rc.768+g61fd24f7", true), ("0.29.0-dev+g0efc56fd", true), ("0.29.0", true), ("0.1.0-rc.2+g55555555", false), ("0.2.0-rc.1+g66666666", false)] {
+            assert_eq!(moves_onto_rc(&first, current, false), goes, "{current}");
+        }
+    }
+
+    #[test]
+    fn versions_have_one_order_and_the_first_release_follows_what_came_before_it() {
+        let ordered = [
+            "0.24.0", "0.28.3", "0.29.0-dev+g0efc56fd", "0.29.0-rc.54+g986a4daf", "0.29.0", "0.30.0-rc.555+gf0ed759c", "0.30.0-rc.768+g61fd24f7",
+            "0.1.0-dev", "0.1.0-rc.1+g11111111", "0.1.0", "0.1.1", "0.2.0-rc.1", "0.2.0", "0.19.0", "1.0.0",
+        ].map(|version| semver::Version::parse(version).unwrap());
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                assert_eq!(order(a, b), i.cmp(&j), "{a} and {b}");
+            }
+        }
     }
 
     #[test]

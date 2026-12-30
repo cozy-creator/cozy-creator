@@ -3093,7 +3093,7 @@ pub(crate) mod tests {
             for (name, state, swap) in [("swaps", ::api::calcifer::MachineState::Ready, Swap::Disk), ("keeps", ::api::calcifer::MachineState::Booting, Swap::Off)] {
                 api.calcifer.maintenance_store().put_machine(&rented(dir.path(), name, state)).unwrap();
                 let phase = if name == "swaps" { NodePhase::Ready } else { NodePhase::default() };
-                let node = NodeStatus { phase, ..Default::default() };
+                let node = NodeStatus { phase, version: ::api::RELEASE.into(), ..Default::default() };
                 api.machines.record_test_frame(name, StatusFrame { files_memory_bytes: Some(1 << 30), swap: Some(swap), node, ..Default::default() });
             }
             let ask = |on: Vec<super::On>| RunRequest {
