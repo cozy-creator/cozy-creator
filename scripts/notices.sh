@@ -6,28 +6,41 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 out=web/app/dist/assets/NOTICES.txt
 
-version=0.9.3
-arch=$(uname -m)
-case $arch in
-  x86_64) sha256=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4 ;;
-  aarch64) sha256=eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e ;;
-  *) echo "scripts/notices.sh: no cargo-about for $arch" >&2; exit 1 ;;
-esac
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-curl -sSfL --retry 5 "https://github.com/EmbarkStudios/cargo-about/releases/download/$version/cargo-about-$version-$arch-unknown-linux-musl.tar.gz" -o "$dir/about.tar.gz"
-printf '%s  %s\n' "$sha256" "$dir/about.tar.gz" | sha256sum --check --strict --quiet
-tar -xzf "$dir/about.tar.gz" -C "$dir" --strip-components=1
 
-cargo fetch --locked
-sed "s|@here@|$PWD/scripts/notices|" scripts/notices/about.toml > "$dir/about.toml"
-"$dir/cargo-about" generate --frozen --fail -m crates/cozy/Cargo.toml -c "$dir/about.toml" -o "$dir/crates.txt" scripts/notices/crates.hbs
+# The crates' part takes most of the time and only changes with these files, so it's kept in target/notices.
+crates=target/notices/$(git ls-files -z Cargo.lock '*Cargo.toml' scripts/notices scripts/notices.sh | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+if [ ! -d "$crates" ]; then
+  mkdir "$dir/made"
+  version=0.9.3
+  arch=$(uname -m)
+  case $arch in
+    x86_64) sha256=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4 ;;
+    aarch64) sha256=eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e ;;
+    *) echo "scripts/notices.sh: no cargo-about for $arch" >&2; exit 1 ;;
+  esac
+  curl -sSfL --retry 5 "https://github.com/EmbarkStudios/cargo-about/releases/download/$version/cargo-about-$version-$arch-unknown-linux-musl.tar.gz" -o "$dir/about.tar.gz"
+  printf '%s  %s\n' "$sha256" "$dir/about.tar.gz" | sha256sum --check --strict --quiet
+  tar -xzf "$dir/about.tar.gz" -C "$dir" --strip-components=1
 
-# For a license file it doesn't recognise, cargo-about prints the license's blank form without a word.
-awk '/^  [A-Za-z][A-Za-z0-9_-]* [0-9]/ { if (!listing) crates = ""; crates = crates " " $1; listing = 1; next }
-     { listing = 0 }
-     /<(year|owner|copyright holders?)>/ { print "scripts/notices.sh: a blank form for" crates ": " $0 > "/dev/stderr"; blank = 1 }
-     END { exit blank }' "$dir/crates.txt"
+  cargo fetch --locked
+  sed "s|@here@|$PWD/scripts/notices|" scripts/notices/about.toml > "$dir/about.toml"
+  "$dir/cargo-about" generate --frozen --fail -m crates/cozy/Cargo.toml -c "$dir/about.toml" -o "$dir/made/crates.txt" scripts/notices/crates.hbs
+
+  # For a license file it doesn't recognise, cargo-about prints the license's blank form without a word.
+  awk '/^  [A-Za-z][A-Za-z0-9_-]* [0-9]/ { if (!listing) crates = ""; crates = crates " " $1; listing = 1; next }
+       { listing = 0 }
+       /<(year|owner|copyright holders?)>/ { print "scripts/notices.sh: a blank form for" crates ": " $0 > "/dev/stderr"; blank = 1 }
+       END { exit blank }' "$dir/made/crates.txt"
+
+  # What some crates add to their license.
+  grep -oE '^  [A-Za-z][A-Za-z0-9_-]* [0-9][^ ]*' "$dir/made/crates.txt" | sort -u | while read -r name version; do
+    find "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$name-$version" -maxdepth 1 -type f \( -name 'NOTICE*' -o -name 'COPYRIGHT*' -o -name 'THIRD_PARTY*' \) \
+      -printf "\n$name $version, %f\n\n" -exec cat {} \;
+  done > "$dir/made/notices.txt"
+  mkdir -p target/notices && mv "$dir/made" "$crates"
+fi
 
 # Vite leaves an entry empty when the package has no license file; ours for those lie in scripts/notices. The page's own package
 # has its text in web/app/NOTICES.txt.
@@ -48,12 +61,6 @@ awk -v accepted="$(sed -n '/^accepted/,/^]/s/^ *"\(.*\)",$/(\1)/p' scripts/notic
      { print }
      END { close_entry(); exit bad }' web/app/dist/.vite/license.md > "$dir/packages.md"
 
-# What some crates add to their license.
-grep -oE '^  [A-Za-z][A-Za-z0-9_-]* [0-9][^ ]*' "$dir/crates.txt" | sort -u | while read -r name version; do
-  find "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$name-$version" -maxdepth 1 -type f \( -name 'NOTICE*' -o -name 'COPYRIGHT*' -o -name 'THIRD_PARTY*' \) \
-    -printf "\n$name $version, %f\n\n" -exec cat {} \;
-done > "$dir/crates-notices.txt"
-
 part() { printf '\n%s\n%s\n%s\n\n' "$bar" "$1" "$bar"; shift; cat "$@"; }
 bar=$(printf '=%.0s' {1..80})
 kernels=crates/strassen-kernels helper=crates/project-mount/helper
@@ -68,9 +75,9 @@ kernels=crates/strassen-kernels helper=crates/project-mount/helper
   part "GPU kernels: Apache License 2.0" "$kernels/LICENSE"
   part "The encrypted filesystem" "$helper/NOTICE.md" "$helper/LICENSE.securefs.md"
   for file in "$helper"/licenses/*.txt; do part "The encrypted filesystem: $(basename "$file" .txt)" "$file"; done
-  part "Rust crates" "$dir/crates.txt"
-  part "Rust crates: their notices" "$dir/crates-notices.txt"
+  part "Rust crates" "$crates/crates.txt"
+  part "Rust crates: their notices" "$crates/notices.txt"
   echo "Rust's standard library, which is in Cozy too, is licensed under MIT or Apache-2.0: https://github.com/rust-lang/rust"
 } > "$dir/notices.txt"
 install -m 0644 "$dir/notices.txt" "$out"
-echo "$out: $(wc -c < "$out") bytes, $(grep -oE '^  [A-Za-z][A-Za-z0-9_-]* [0-9][^ ]*' "$dir/crates.txt" | sort -u | wc -l) crates"
+echo "$out: $(wc -c < "$out") bytes, $(grep -oE '^  [A-Za-z][A-Za-z0-9_-]* [0-9][^ ]*' "$crates/crates.txt" | sort -u | wc -l) crates"
