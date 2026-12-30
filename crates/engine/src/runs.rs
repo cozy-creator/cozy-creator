@@ -915,12 +915,30 @@ fn canonical_child_package(raw: &str) -> String {
         .unwrap_or(norm)
 }
 
+/// What `caller`'s manifest `interface` lists of its `function`'s call of `package`/`entrypoint`. A package calls its own functions and those
+/// it lists (`calls`), nothing else: what it doesn't is refused here, before anybody is asked for it. None: it's its own.
+fn listed_call<'a>(interface: &'a Value, caller: &str, function: &str, package: &str, entrypoint: &str) -> Result<Option<&'a Value>, Refused> {
+    let listed = api::interface::entrypoint(interface, function).and_then(|entry| entry.get("calls")).and_then(Value::as_array);
+    let named = |call: &&Value| {
+        call["function"].as_str() == Some(entrypoint) && call["package"].as_str().is_some_and(|named| canonical_child_package(named) == package)
+    };
+    match listed.and_then(|calls| calls.iter().find(named)) {
+        None if canonical_child_package(caller) == package => Ok(None),
+        None => {
+            let (caller, package) = (api::names::shown(caller), api::names::shown(package));
+            Err(refused("child_undeclared", format!("{caller}/{function} doesn't list {package}/{entrypoint} among its calls, so it can't call it. Its author can add it to `calls` in the package's manifest.")))
+        }
+        call => Ok(call),
+    }
+}
+
 /// Choose the child `Source` for an in-process `.wasm` `child_package_call`: prefer an active
 /// local installation, otherwise use `Source::Release`. A built-in is this Cozy's own, whatever release is asked.
 fn child_package_call_source(
     matching_install: Option<Installation>,
     package: &str,
     release: Option<&str>,
+    digest: Option<&str>,
 ) -> Source {
     match matching_install {
         Some(inst) => Source::Installation(inst.alias),
@@ -932,7 +950,7 @@ fn child_package_call_source(
             Source::Release {
                 package: package.to_owned(),
                 release: release.to_owned(),
-                digest: String::new(),
+                digest: digest.unwrap_or_default().to_owned(),
                 card: String::new(),
             }
         }
@@ -3185,6 +3203,12 @@ impl Runs {
         let parent_key = self.service.engine.run_key(&parent.id);
         let context = self.contexts.lock().unwrap().get(&parent_key).cloned();
 
+        let canonical_pkg = canonical_child_package(package);
+        let held = self.service.catalog.resolve(&parent.invocation.generation)?;
+        let listed = listed_call(&held.record.interface, &held.record.package, &parent.invocation.entrypoint, &canonical_pkg, entrypoint)?;
+        let said = |key: &str| listed.and_then(|call| call[key].as_str()).map(str::trim).filter(|said| !said.is_empty());
+        let release = said("release").or(release);
+
         // Prefer a matching local actor installation if present (enabling `.wasm` -> `.wasm`
         // and offline local-package child calls without requiring a Hub round-trip).
         let matching_install = self
@@ -3199,27 +3223,8 @@ impl Runs {
                         && !self.is_builtin(inst)
                 })
             });
-        let source = child_package_call_source(matching_install, package, release);
-
-        let canonical_pkg = canonical_child_package(package);
-        let expected_schema_hash = (!parent.invocation.generation.is_empty())
-            .then(|| self.service.catalog.resolve(&parent.invocation.generation).ok())
-            .flatten()
-            .and_then(|held| {
-                api::interface::entrypoint(&held.record.interface, &parent.invocation.entrypoint)
-                    .and_then(|entry| entry.get("calls"))
-                    .and_then(Value::as_array)
-                    .and_then(|list| {
-                        list.iter().find(|c| {
-                            c.get("function").and_then(Value::as_str) == Some(entrypoint)
-                                && c.get("package")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|p| canonical_child_package(p) == canonical_pkg)
-                        })
-                    })
-                    .and_then(|c| c.get("schema_hash").and_then(Value::as_str))
-                    .and_then(api::registry::normalize_schema_hash)
-            });
+        let source = child_package_call_source(matching_install, package, release, said("release_digest"));
+        let expected_schema_hash = said("schema_hash").and_then(api::registry::normalize_schema_hash);
 
         let spec = Spec {
             local_private: self.service.engine.private_storage(&parent.id)?,
@@ -3411,30 +3416,24 @@ impl Runs {
             }
         }
 
-        // Enforce declared manifest `calls` allowlist/policy whenever the parent entrypoint
-        // declares a `calls` array (explicit `"calls": []` permits 0 child calls; omit `"calls"`
-        // for unrestricted actor-installed / built-in calls, `P2-1`).
-        let parent_fn_entry =
-            api::interface::entrypoint(&parent_interface, &parent_exec.invocation.entrypoint);
-        let declared_calls = parent_fn_entry
-            .and_then(|entry| entry.get("calls"))
-            .and_then(Value::as_array);
-        let matched_declared_call = declared_calls.and_then(|list| {
-            list.iter().find(|c| {
-                c.get("function").and_then(Value::as_str) == Some(entrypoint)
-                    && c.get("package")
-                        .and_then(Value::as_str)
-                        .is_some_and(|p| canonical_child_package(p) == requested_pkg)
-            })
-        });
-        if declared_calls.is_some() && matched_declared_call.is_none() {
-            return Err(refused(
-                "child_undeclared",
-                format!(
-                    "{requested_pkg}/{entrypoint} is not allowed by {caller}/{}'s declared manifest calls",
-                    parent_exec.invocation.entrypoint
-                ),
-            ));
+        // Enforce general nesting depth and call-chain cycle invariants before resolution.
+        self.enforce_child_chain_limits(&parent_exec, &requested_pkg, entrypoint)?;
+
+        // One of Cozy's own is held to its compiled declarations above, and its list, if it has one.
+        let function = &parent_exec.invocation.entrypoint;
+        let own = api::builtins::find(&caller_pkg).is_some();
+        let unlisted = api::interface::entrypoint(&parent_interface, function).is_none_or(|entry| !entry["calls"].is_array());
+        let matched_declared_call = match own && unlisted {
+            true => None,
+            false => listed_call(&parent_interface, &caller, function, &requested_pkg, entrypoint)?,
+        };
+        // Nor does a package name a model that it wasn't given: it hands on its own by their checkpoints.
+        let names = |choice: &stored::ModelChoice| {
+            !choice.model.is_empty() || !choice.source.is_empty() || choice.adapters.iter().any(|adapter| !adapter.model.is_empty() || !adapter.source.is_empty())
+        };
+        if !own && passed.iter().any(names) {
+            let caller = api::names::shown(&caller);
+            return Err(refused("child_undeclared", format!("{caller}/{function} names a model for {requested_pkg}/{entrypoint}. A package can only hand on a model it was given.")));
         }
 
         let pinned_release = matched_declared_call
@@ -3456,9 +3455,6 @@ impl Runs {
                     .as_deref()
                     .and_then(api::registry::normalize_schema_hash)
             });
-
-        // Enforce general nesting depth and call-chain cycle invariants before resolution.
-        self.enforce_child_chain_limits(&parent_exec, &requested_pkg, entrypoint)?;
 
         // Resolve child uniformly across: (1) own package, (2) actor-installed package (`.wasm` or
         // native), (3) built-in package (using pre-cached descriptor, `cl-1495`), and (4) declared
@@ -5974,7 +5970,8 @@ mod model_need_tests {
                     "name": "apply",
                     "accelerator": false,
                     "request": { "fields": [{ "name": "strength", "type": "float", "wire": "optional", "default": 0.5 }] },
-                    "result": { "fields": [{ "name": "text", "type": "str" }] }
+                    "result": { "fields": [{ "name": "text", "type": "str" }] },
+                    "calls": [{ "package": "_/flux.3-klein", "function": "image" }]
                 },
                 {
                     "name": "secret_internal",
@@ -6140,6 +6137,27 @@ mod model_need_tests {
         let spec = runs.child_spec("alice", &root_a.id, &klein, "image", json!({}), vec![], "d-klein", &[]).expect("Cozy's own has it");
         assert!(matches!(spec.source, Source::Release { ref package, .. } if package == "_/flux.3-klein"));
 
+        // The same for a call from a package that runs in the engine itself, whatever it puts into the name.
+        for (package, function) in [("acme/some-words", "run"), ("_/flux.3-klein", "edit"), ("_/qwen3.5", "ask")] {
+            let refused = runs.child_package_call(&root_a, "a-request", "an-intent", package, None, function, json!({}), vec![]).err().unwrap();
+            assert_eq!(refused.code, "child_undeclared", "{package}/{function}");
+        }
+
+        // A model is handed on by its checkpoint, never named: not here, nor as a LoRA or a source.
+        let choice = |set: fn(&mut stored::ModelChoice)| {
+            let mut choice = stored::ModelChoice { parameter: "image.models.model".into(), ..Default::default() };
+            set(&mut choice);
+            choice
+        };
+        for named in [
+            choice(|choice| choice.model = "acme/some-model".into()),
+            choice(|choice| choice.source = "hf://acme/some-model@main".into()),
+            choice(|choice| choice.adapters = vec![stored::DownloadAdapterRef { model: "acme/some-lora".into(), ..Default::default() }]),
+        ] {
+            let refused = runs.child_spec("alice", &root_a.id, &klein, "image", json!({}), vec![], "d-named", &[named]).err().unwrap();
+            assert_eq!(refused.code, "child_undeclared");
+        }
+
         // Verify post-fetch `verify_resolved_schema_hash` enforces exact pinned hash match (`P1-2`).
         let fetched_fn = &child_iface["functions"][0];
         let real_hash = api::interface::function_schema_hash("acme/child-filter", fetched_fn).unwrap();
@@ -6284,28 +6302,28 @@ mod model_need_tests {
             _ => panic!("expected Source::Release for unpinned _/flux.3-klein child"),
         }
 
-        match child_package_call_source(None, "_/flux.3-klein", None) {
+        match child_package_call_source(None, "_/flux.3-klein", None, None) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
                 assert_eq!(release, api::release());
             }
             _ => panic!("expected Source::Release for unpinned built-in child_package_call"),
         }
-        match child_package_call_source(None, "flux.3-klein", Some("  ")) {
+        match child_package_call_source(None, "flux.3-klein", Some("  "), None) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
                 assert_eq!(release, api::release());
             }
             _ => panic!("expected blank release on built-in alias to default to embedded release"),
         }
-        match child_package_call_source(None, "_/flux.3-klein", Some("9.9.9")) {
+        match child_package_call_source(None, "_/flux.3-klein", Some("9.9.9"), None) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
                 assert_eq!(release, api::release());
             }
             _ => panic!("a built-in is this Cozy's own, whatever release is asked"),
         }
-        match child_package_call_source(None, "acme/custom-pkg", None) {
+        match child_package_call_source(None, "acme/custom-pkg", None, None) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "acme/custom-pkg");
                 assert!(release.is_empty());
@@ -6318,6 +6336,7 @@ mod model_need_tests {
                 ..Default::default()
             }),
             "_/flux.3-klein",
+            None,
             None,
         ) {
             Source::Installation(alias) => assert_eq!(alias, "inst-local"),
