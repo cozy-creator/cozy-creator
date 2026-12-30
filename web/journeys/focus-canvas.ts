@@ -831,11 +831,14 @@ test("one more of an older take is asked for with its own words, a double click 
     // Nothing is rendered here, so what its takes were made with, and that a third one failed, is put on what Calcifer answers.
     await page.addInitScript(() => {
       const own = window.fetch
+      const says = (number: number) => ["A red boat.", "A green boat.", "A gold boat."][number - 1]
+      const held = sessionStorage.getItem("hold") ? new Promise<void>((done) => Object.assign(window, { letGo: done })) : undefined
       const marked = (value: unknown): unknown => {
         if (Array.isArray(value)) return value.map(marked)
         if (!value || typeof value !== "object") return value
         const held = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, marked(inner)])) as Record<string, unknown>
-        if (Array.isArray(held.versions)) held.versions = held.versions.map((take: { number: number; fields?: object }) => ({ ...take, fields: { ...take.fields, seed: 7, prompt: take.number === 1 ? "A red boat." : "A green boat." } }))
+        if (Array.isArray(held.versions)) held.versions = [1, 2, 3].map((number) => ({ ...(held.versions as { number: number }[]).find((take) => take.number === number), number, fields: { seed: 7, prompt: says(number) } }))
+        if (Array.isArray(held.takes)) held.takes = held.takes.map((take: { number: number }) => ("origin" in take ? { ...take, origin: "rendered", tool: "flux.3-klein/image", fields: { seed: 7, prompt: says(take.number) } } : take))
         if (held.name === "boat" && Array.isArray(held.prefixes) && !held.prefixes.some((take: { number: number }) => take.number === 3))
           held.prefixes = [...held.prefixes, { number: 3, id: "project-0123456789abcdef0123456789abcdef", prefix: "", run: 7, failure: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory." } }]
         return held
@@ -844,11 +847,13 @@ test("one more of an older take is asked for with its own words, a double click 
         const answer = await own(...asked)
         if (!answer.ok || !answer.url.includes("/v1/projects/") || !answer.headers.get("Content-Type")?.includes("application/json")) return answer
         const body = await answer.text()
+        if (held && body.includes('"versions":[')) await held
         return new Response(body ? JSON.stringify(marked(JSON.parse(body))) : null, answer)
       }
     })
-    const runs: string[] = []
-    page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/runs")) runs.push(request.postData() ?? "") })
+    // An ask that's sent twice under one key is one render.
+    const runs = new Set<string | null>()
+    page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/runs")) runs.add(request.headers()["idempotency-key"] ?? request.postData()) })
     await page.goto(`${scratch.url}/nodes/boat`)
     const focus = page.locator('section.focus-viewport[data-focused-asset="boat"]')
     const tile = (number: number) => focus.locator(`.take[data-take="${number}"]`)
@@ -865,22 +870,69 @@ test("one more of an older take is asked for with its own words, a double click 
     await focus.locator(".takes").click({ button: "right", position: { x: 4, y: 2 } })
     await expect(page.getByRole("menu")).toHaveCount(0)
 
+    // One more of a take that failed is asked for with that take's words.
+    await tile(3).click()
+    await render.click()
+    await expect(focus.locator(".making-words")).toHaveText("A gold boat.")
+    await expect.poll(() => runs.size).toBe(1)
+    await stop.click()
+    await expect(stop).toHaveCount(0)
+    await page.waitForTimeout(1500)
+    for (const off of await focus.locator(".take-draft-close").all()) await off.click({ force: true })
+    runs.clear()
+
+    await tile(1).click()
+    // A take has its own words and settings below it. Its draft is as high, so nothing moves as one becomes the other.
     await expect(tile(1)).toHaveAttribute("aria-pressed", "true")
+    await page.setViewportSize({ width: 1280, height: 720 })
+    const own = focus.getByRole("region", { name: "Take 1" })
+    await expect(own.locator(".tw-prompt > p")).toHaveText("A red boat.")
+    await expect(own.locator('[data-fact="Seed"]')).toContainText("7")
+    await shots.snap(page, "take_with_its_words")
+    const size = async () => {
+      await page.waitForTimeout(400)
+      const { y, height } = (await focus.locator(".focus-frame").boundingBox())!
+      return [Math.round(y), Math.round(height)]
+    }
+    const asTake = await size()
+    await focus.getByRole("button", { name: "New Take" }).click()
+    await expect(focus.getByRole("region", { name: "Settings" })).toBeVisible()
+    expect(await size()).toEqual(asTake)
+    await focus.locator(".take-draft-close").click({ force: true })
+
+    await tile(1).click()
     await render.dblclick()
     await expect(stop).toBeVisible()
     await expect(focus.locator(".making-words")).toHaveText("A red boat.")
     // What it's asked with stands below it, where its draft had its settings.
     const said = focus.getByRole("region", { name: "What it's asked with" })
-    await expect(said.locator(".tw-prompt > p")).toHaveText("A red boat.")
     await expect(said.locator('[data-fact="Model"]')).toContainText("FLUX.3 Klein")
-    await expect.poll(() => runs.length).toBe(1)
+    await expect.poll(() => runs.size).toBe(1)
     await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/A red boat\./)
     expect(runCozy(["get", "boat"], scratch.projectDir)).not.toMatch(/seed: 7/)
     await shots.snap(page, "asked")
     await stop.dblclick()
     await expect(stop).toHaveCount(0)
     await page.waitForTimeout(1500)
-    expect(runs, "the second click on Stop asks for nothing").toHaveLength(1)
+    expect(runs.size, "the second click on Stop asks for nothing").toBe(1)
+
+    // Who writes while an older take's words are still being asked for keeps what they write, and nothing is rendered.
+    for (const off of await focus.locator(".take-draft-close").all()) await off.click({ force: true })
+    await tile(1).click()
+    await page.evaluate(() => sessionStorage.setItem("hold", "1"))
+    await page.reload()
+    await tile(2).click()
+    await render.click()
+    await focus.locator(".focus-frame").hover()
+    await focus.getByRole("button", { name: "Go on" }).click()
+    const words = focus.locator(".in-frame .mention-text")
+    await words.click()
+    await page.keyboard.press("ControlOrMeta+a")
+    await page.keyboard.type("A paper boat.")
+    await page.evaluate(() => (window as unknown as { letGo(): void }).letGo())
+    await page.waitForTimeout(1200)
+    await expect(words).toHaveText("A paper boat.")
+    expect(runs.size).toBe(1)
     health.assertClean("at the end")
   } finally {
     await page.close()

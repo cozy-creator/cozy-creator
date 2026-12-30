@@ -45,9 +45,10 @@ export function TakeWords({ name, view, number }: { name: string; view: NodeReco
   const facts = takeFacts(fields, values, (data?.inferred_params ?? {}) as Record<string, unknown>)
   return (
     <section className="fs-panel take-words" aria-label={coming ? "What it's asked with" : `Take ${number}`}>
-      <div className="tw-prompt" data-open={open || undefined}>
+      {/* On its way, the sheet above still says the words. */}
+      {coming ? <b>Settings</b> : <div className="tw-prompt" data-open={open || undefined}>
         <b>Prompt</b>
-        <p>{words ? <SaidWords name={name} words={words} /> : <span className="muted">{data || coming ? "No words" : ""}</span>}</p>
+        <p>{words ? <SaidWords name={name} words={words} /> : <span className="muted">{data ? "No words" : ""}</span>}</p>
         {words && (
           <>
             <CopyPromptButton text={words} label="prompt" />
@@ -56,7 +57,7 @@ export function TakeWords({ name, view, number }: { name: string; view: NodeReco
             </button>
           </>
         )}
-      </div>
+      </div>}
       <div className="fs-rows">
         <Fact label="Model" title={model?.toolId}>
           {model?.toolLabel ?? (tool ? toolName(tool) : "")}

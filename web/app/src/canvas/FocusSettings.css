@@ -1,6 +1,8 @@
+/* As high for a draft, its render and its take, so that the picture above keeps its size as one becomes the other. */
 .fs-panel {
   position: relative;
   box-sizing: border-box;
+  min-height: 162px;
   padding: 10px 16px;
   border: 1.5px solid var(--line2);
   border-radius: 12px;
