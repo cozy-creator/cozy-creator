@@ -2475,6 +2475,9 @@ button:disabled {
 .runrow b {
   font: var(--w-heading) var(--heading) var(--mono);
 }
+.runrow .line b {
+  white-space: nowrap;
+}
 .runrow small,
 .outputs small {
   color: var(--faint);
