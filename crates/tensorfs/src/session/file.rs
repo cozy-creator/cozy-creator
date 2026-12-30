@@ -241,4 +241,52 @@ mod tests {
         assert!(checkpoint.write_file(&dest).is_err());
         assert_eq!(std::fs::read(dest).unwrap(), b"previous complete export");
     }
+
+    /// A header file without its weights, on a disk of its own, opened and shut again; and whether the store still has them after a collection.
+    fn opened_on_a_drive(dir: &std::path::Path) -> (Client, std::path::PathBuf, impl Fn(&Client) -> bool) {
+        let client = client(dir.join("store"));
+        let (header, weights, tokenizer) = crate::store::file::tests::fixture();
+        let made = [client.store.put_bytes(&weights).unwrap(), client.store.put_bytes(&tokenizer).unwrap()];
+        std::fs::create_dir(dir.join("drive")).unwrap();
+        let file = dir.join("drive").join("model.cozytensors");
+        std::fs::write(&file, header.to_cbor().unwrap()).unwrap();
+        let options = Open { local_files_only: true, ..Open::default() };
+        drop(crate::fetch::runtime().unwrap().block_on(client.open(file.to_str().unwrap(), &options)).unwrap());
+        let stay = move |client: &Client| {
+            let _ = client.store.collect_garbage(u64::MAX, std::time::Duration::ZERO).unwrap();
+            made.iter().all(|object| client.store.holds(object))
+        };
+        (client, file, stay)
+    }
+
+    /// Not found on a disk that isn't there says nothing of the file; on the disk it was on, it's gone.
+    #[test]
+    fn a_header_files_weights_stay_while_its_drive_is_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, file, stay) = opened_on_a_drive(dir.path());
+        assert!(stay(&client));
+        let record = std::fs::read_dir(client.store.root().join("files")).unwrap().next().unwrap().unwrap().path();
+        let kept = std::fs::read(&record).unwrap();
+        let mut elsewhere: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+        elsewhere["disk"] = 7.into();
+        std::fs::write(&record, elsewhere.to_string()).unwrap();
+        std::fs::rename(dir.path().join("drive"), dir.path().join("away")).unwrap();
+        assert!(stay(&client), "its drive is away");
+        std::fs::rename(dir.path().join("away"), dir.path().join("drive")).unwrap();
+        assert!(stay(&client));
+        std::fs::write(&record, kept).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(!stay(&client), "deleted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_header_files_weights_stay_while_it_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, file, stay) = opened_on_a_drive(dir.path());
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&file, &file).unwrap();
+        assert!(std::fs::metadata(&file).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
+        assert!(stay(&client));
+    }
 }

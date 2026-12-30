@@ -6784,6 +6784,8 @@ impl Walk {
         }
         loop {
             self.in_place()?;
+            // A lock that has the project waits for this walk to end. A landing that it refuses stays owed, and would be tried again at once, for ever.
+            drop(vault::read_gate(&self.project.root).await?);
             self.deletions()?;
             self.joined(&mut first).await?;
             self.arrivals(&mut first)?;

@@ -1197,7 +1197,7 @@ async fn unlock_vault_scope(
 }
 
 /// `POST /v1/vault-scopes/{scope}/lock`: the caller has it open no more, and those of its runs it names are canceled. With nobody else
-/// who uses it, flushes `journal.czvb1`, drops SQLite, and zeroizes `K_scope`, now or when what goes on in it is over; answers whether
+/// who uses it, flushes `journal.sealed`, drops SQLite, and zeroizes `K_scope`, now or when what goes on in it is over; answers whether
 /// it's locked.
 async fn lock_vault_scope(
     State(m): State<Machine>,
