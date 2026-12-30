@@ -296,20 +296,19 @@ function Focus({ name, view, character }: Props & { character: Character }) {
         ) : (
           <div className="character-draft">
             <h2>{isBase ? "Prepare Character" : look.name}</h2>
-            {isBase ? <p>Drop photos here to create both sheets. Use one clear foreground person per photo.</p> : (
-              <textarea key={look.id} aria-label="Look instructions" rows={3}
-                placeholder="Describe the new Look…" value={look.prompt} onBlur={save}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !waiting && !(watchingPending && !draft) && canPrepare) {
-                    e.preventDefault()
-                    prepare()
-                  }
-                }}
-                onChange={(e) => {
-                  const prompt = e.target.value
-                  void change((l) => ({ ...l, prompt }), true)
-                }} />
-            )}
+            {isBase && <p>Drop photos here to create both sheets. Use one clear foreground person per photo.</p>}
+            <textarea key={look.id} aria-label={isBase ? "Character instructions" : "Look instructions"} rows={3}
+              placeholder={isBase ? "Optional: how they should look, such as “keep the hat” or “as in the second photo”" : "Describe the new Look…"} value={look.prompt} onBlur={save}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !waiting && !(watchingPending && !draft) && canPrepare) {
+                  e.preventDefault()
+                  prepare()
+                }
+              }}
+              onChange={(e) => {
+                const prompt = e.target.value
+                void change((l) => ({ ...l, prompt }), true)
+              }} />
             {!isBase && !hasSource && <p>Select a take in {source?.name ?? "the starting Look"} first.</p>}
             <Status name={name} view={view} />
             {!waiting && !(watchingPending && !draft) && (

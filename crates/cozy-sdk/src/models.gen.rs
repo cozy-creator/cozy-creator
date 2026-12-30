@@ -274,6 +274,9 @@ impl ModelRequest for CharacterLookRequest {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CharacterPrepareRequest {
     pub images: Vec<MediaInput>,
+    /// How the Character should look or be made from the photos, in plain words ("keep the glasses", "as in the second photo"). Without it, Qwen4 decides what on the head and face belongs to the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
 }

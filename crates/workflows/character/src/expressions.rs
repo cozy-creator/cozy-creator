@@ -52,8 +52,9 @@ async fn portrait(
             "Relax the mouth corners and cheeks for a neutral resting expression. Let the eyes open naturally and the lips rest together."
         }
     };
+    let person = views.words.from_a_photo();
     let prompt = format!(
-        "Edit <image1>. Make a single clear studio headshot of this same person. {expression} Preserve the distinctive facial proportions, natural asymmetries, age, skin tone, hair and hairline. Remove all head and face accessories completely: no hats, caps, beanies, hoods, helmets, glasses, eyeglasses, sunglasses, headbands, headphones, earpieces, or face coverings or masks — show them bare-headed with unobstructed eyes, eyebrows, hairline, and ears. Front-facing, eyes toward camera, full head including hair and chin, neck and clothed shoulders. Soft even light on a plain solid pure white seamless studio background. Remove any props and scenery. No other people, panels, lettering, or borders."
+        "Edit <image1>. Make a single clear studio headshot of this same person. {expression} Preserve the distinctive facial proportions, natural asymmetries, age, skin tone, hair and hairline. {person} Front-facing, eyes toward camera. A close picture of the head alone, with all of the hair and the chin: the lower edge of the picture cuts through the neck, so that no shoulders, chest or clothes are in it. Soft even light on a plain solid pure white seamless studio background. Remove any props and scenery. No other people, panels, lettering, or borders."
     );
     let source = photo.as_ref().unwrap_or(&views.head);
     draw(

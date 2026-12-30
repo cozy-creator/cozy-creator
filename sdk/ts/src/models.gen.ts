@@ -824,6 +824,8 @@ export interface CharacterLookRequest {
 /** Request payload for `character/prepare`: Build a turnaround, expression sheet and description from photos of one person. */
 export interface CharacterPrepareRequest {
   images: ModelMediaInput[];
+  /** How the Character should look or be made from the photos, in plain words ("keep the glasses", "as in the second photo"). Without it, Qwen4 decides what on the head and face belongs to the person. */
+  instruction?: string | null;
   seed?: number | null;
 }
 

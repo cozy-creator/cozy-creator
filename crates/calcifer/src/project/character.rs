@@ -174,6 +174,9 @@ pub(super) fn snapshot(
             .collect::<Result<Vec<_>, _>>()?;
         fields.push(("tool".into(), json!("_/character/prepare")));
         fields.push(("images".into(), json!(images)));
+        if let Some(text) = look["prompt"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            fields.push(("instruction".into(), json!(text)));
+        }
     } else {
         let source = look["sourceLookId"].as_str().ok_or_else(|| invalid("Choose a source Look."))?;
         let parent = named(&character["looks"], source)?;

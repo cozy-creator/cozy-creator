@@ -24,7 +24,14 @@ async fn character_take_survives_source_edit_and_stale_patch() {
     assert_eq!(plan.doc.target(index), "_/character/prepare");
     let fields = plan.doc.inputs_of(index);
     assert_eq!(fields["images"], json!([raw]));
-    assert!(!fields.contains_key("character"));
+    assert!(!fields.contains_key("character") && !fields.contains_key("instruction"));
+    // What somebody asks for goes along, and stands with the take it made.
+    let mut asked = draft(&raw);
+    asked["looks"][0]["prompt"] = json!(" keep the glasses ");
+    folder.edit(|w| w.set("Actor", json!({"character":asked}).as_object().unwrap()).map(drop)).unwrap();
+    let plan = planned(&api, &project.id, render("default"), &Terms::default()).await.map_err(|r| r.0).unwrap();
+    let fields = plan.doc.inputs_of(plan.doc.find("Actor").unwrap());
+    assert_eq!(fields["instruction"], json!("keep the glasses"));
     let request = plan.ask.takes[0].clone();
     let key = request.key.clone();
     folder.update_walk(|walk| {
@@ -58,6 +65,7 @@ async fn character_take_survives_source_edit_and_stale_patch() {
     assert_eq!(t["sources"], json!([raw]));
     assert_eq!(t["id"], key);
     assert_eq!(t["description"], "Blue coat");
+    assert_eq!(t["prompt"], "keep the glasses");
     assert_eq!(c["looks"][0]["approved"], key);
     assert_eq!(c["raws"], json!([]));
     let lock = folder.lock().unwrap();

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use strassen::prelude::*;
 
 pub(super) struct Views {
+    pub words: Words,
     pub head: Image,
     pub wide: String,
     pub neutral: Option<Image>,
@@ -14,16 +15,47 @@ pub(super) struct Views {
 }
 
 const ONE_PERSON: &str = "Use photos of the same person with one clear foreground subject in each. Crop group photos before adding them.";
-const SELECT: &str = r#"Check every photo. Each must show one clear foreground person and all must show the same person. Ignore indistinct distant bystanders. If two people compete in a photo or identity is uncertain, set ambiguous to true. Otherwise choose the best clear face, the widest useful view for clothing and the clearest relaxed and smiling faces. Number photos from 1. Use 0 for missing expressions. Only JSON {"ambiguous":false,"face":1,"body":1,"neutral":0,"smile":1}."#;
+const SELECT: &str = r#"Check every photo. Each must show one clear foreground person and all must show the same person. Ignore indistinct distant bystanders. If two people compete in a photo or identity is uncertain, set ambiguous to true. Otherwise choose the best clear face, the widest useful view for clothing and the clearest relaxed and smiling faces. Number photos from 1. Use 0 for missing expressions.
+An artist then draws this person anew for a character sheet. Decide what on their head and face belongs to them. What they are known by or always wear stays, such as a covering worn for faith or everyday glasses. What is optional comes off, such as sunglasses, a cap, headphones or a mask. If you aren't sure, it stays.
+taken_off: what comes off, in a few words, or empty. unseen: what it hides in every photo, such as "the hair" or "the eyes", or empty.
+person: one or two sentences for the artist. The length, color and shape of the hair as far as a photo shows it, and what stays on the head and face. Name nothing else that is worn, and nothing that isn't there.
+clothes: empty, unless the user asks for other clothes or another build; then one sentence on that."#;
 const LOCATE: &str = r#"Count prominent foreground people. If there is one, give a tight rectangle around the head including hair and chin but not shoulders. Otherwise use [0,0,0,0] and other. Use coordinates from 0 to 1000 relative to image width and height. Report the visible expression as neutral, smile or other. Only JSON {"people":1,"head":[xmin,ymin,xmax,ymax],"expression":"smile"}."#;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+/// What the drawings are told of the person, so that both sheets show the same: decided once from the photos and what somebody asked for (`cl-1811`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+pub(super) struct Words {
+    pub(super) person: String,
+    pub(super) clothes: String,
+    pub(super) taken_off: String,
+    pub(super) unseen: String,
+}
+
+impl Words {
+    /// For a drawing from a photo. One from a drawing gets only `person`: what comes off is off there already, and named it could come back.
+    pub(super) fn from_a_photo(&self) -> String {
+        match self.taken_off.as_str() {
+            "" => self.person.clone(),
+            off => format!("{} Take off what is worn in the photo: {off}. Show the head and the whole face without it.", self.person),
+        }
+    }
+
+    /// Only what somebody may want otherwise: that something came off, and what had to be guessed.
+    pub(super) fn said(&self) -> Option<String> {
+        let guess = if self.unseen.is_empty() { String::new() } else { format!(" No photo shows {}, so that's a guess.", self.unseen) };
+        (!self.taken_off.is_empty()).then(|| format!("Taken off: {}.{guess}", self.taken_off))
+    }
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
 pub(super) struct Selection {
     pub(super) ambiguous: bool,
     pub(super) face: usize,
     pub(super) body: usize,
     pub(super) neutral: usize,
     pub(super) smile: usize,
+    #[serde(flatten)]
+    pub(super) words: Words,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -49,13 +81,15 @@ fn head_schema() -> Value {
 
 fn selection_schema(count: usize) -> Value {
     let index = json!({"type":"integer","minimum":0,"maximum":count});
+    let words = json!({"type":"string"});
     json!({
         "type":"object",
         "properties":{
             "ambiguous":{"type":"boolean"},
-            "face":index,"body":index,"neutral":index,"smile":index
+            "face":index,"body":index,"neutral":index,"smile":index,
+            "taken_off":words,"unseen":words,"person":words,"clothes":words
         },
-        "required":["ambiguous","face","body","neutral","smile"],"additionalProperties":false
+        "required":["ambiguous","face","body","neutral","smile","taken_off","unseen","person","clothes"],"additionalProperties":false
     })
 }
 
@@ -151,6 +185,7 @@ pub(super) fn crop_rect_for_head(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SelectedViews<C> {
+    pub(super) words: Words,
     pub(super) head: C,
     pub(super) body_index: usize,
     pub(super) neutral: Option<C>,
@@ -176,18 +211,12 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
     if count == 0 {
         return Err(refused(ONE_PERSON));
     }
-    let chosen = if count == 1 {
-        Selection {
-            ambiguous: false,
-            face: 1,
-            body: 1,
-            neutral: 0,
-            smile: 0,
-        }
-    } else {
-        ops.stage("Checking the reference photos");
-        ops.choose().await?
-    };
+    ops.stage("Checking the reference photos");
+    let mut chosen = ops.choose().await?;
+    if count == 1 {
+        // Whether it shows one person is asked with the place of the head.
+        chosen = Selection { ambiguous: false, face: 1, body: 1, neutral: 0, smile: 0, ..chosen };
+    }
     if chosen.ambiguous
         || chosen.face == 0
         || chosen.body == 0
@@ -295,6 +324,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
     }
 
     Ok(SelectedViews {
+        words: chosen.words,
         head,
         body_index: chosen.body,
         neutral,
@@ -305,6 +335,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
 struct RequestPhotoOps<'a, 'r> {
     req: &'a mut Request<'r>,
     sources: &'a [Image],
+    instruction: &'a str,
 }
 
 impl PhotoSelectOps for RequestPhotoOps<'_, '_> {
@@ -333,15 +364,15 @@ impl PhotoSelectOps for RequestPhotoOps<'_, '_> {
             .iter()
             .map(Image::staged_ref)
             .collect::<Vec<_>>();
-        parse(
-            &ask(
-                self.req,
-                &ids,
-                SELECT,
-                Some(selection_schema(self.sources.len())),
-            )
-            .await?,
-        )
+        let question = match self.instruction {
+            "" => SELECT.to_owned(),
+            asked => format!("{SELECT}\nThe user asks for this, and it goes before all of the above, also for which photo to choose: {}", json!(asked)),
+        };
+        let mut chosen: Selection = parse(&ask(self.req, &ids, &question, Some(selection_schema(ids.len()))).await?)?;
+        for part in [&mut chosen.words.taken_off, &mut chosen.words.unseen] {
+            part.truncate(part.trim_end_matches('.').len());
+        }
+        Ok(chosen)
     }
 
     async fn locate(&mut self, index: usize) -> Result<Head> {
@@ -371,7 +402,7 @@ impl PhotoSelectOps for RequestPhotoOps<'_, '_> {
     }
 }
 
-pub(super) async fn select(req: &mut Request<'_>, count: usize) -> Result<Views> {
+pub(super) async fn select(req: &mut Request<'_>, count: usize, instruction: &str) -> Result<Views> {
     if count == 0 {
         return Err(refused(ONE_PERSON));
     }
@@ -381,9 +412,11 @@ pub(super) async fn select(req: &mut Request<'_>, count: usize) -> Result<Views>
     let mut ops = RequestPhotoOps {
         req,
         sources: &sources,
+        instruction,
     };
     let selected = select_with(&mut ops, count).await?;
     Ok(Views {
+        words: selected.words,
         head: selected.head,
         wide: sources[selected.body_index - 1].staged_ref(),
         neutral: selected.neutral,

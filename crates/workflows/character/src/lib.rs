@@ -616,13 +616,16 @@ async fn draw(
 
 #[entrypoint(package = "_/character")]
 async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
-    let photos = photos::select(req, input.images.len()).await?;
+    let photos = photos::select(req, input.images.len(), input.instruction.as_deref().unwrap_or_default().trim()).await?;
+    if let Some(said) = photos.words.said() {
+        req.warn("photos", said);
+    }
     let head = photos.neutral.as_ref().unwrap_or(&photos.head);
     req.stage("Generating the front view");
     let front = draw(
         req,
         &[photos.wide.clone(), head.staged_ref()],
-        FRONT_VIEW,
+        format!("{FRONT_VIEW} {} {}", photos.words.from_a_photo(), photos.words.clothes).trim_end(),
         BODY_PANEL_ASPECT_RATIO,
         input.seed,
         4.0,
@@ -633,7 +636,7 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     let back = draw(
         req,
         &[front.staged_ref()],
-        BACK_VIEW,
+        &format!("{BACK_VIEW} {}", photos.words.person),
         BODY_PANEL_ASPECT_RATIO,
         input.seed.map(|s| s.wrapping_add(1)),
         4.0,
@@ -1180,7 +1183,7 @@ mod tests {
                 self.dims[index - 1]
             }
             async fn choose(&mut self) -> Result<photos::Selection> {
-                Ok(self.selection)
+                Ok(self.selection.clone())
             }
             async fn locate(&mut self, index: usize) -> Result<photos::Head> {
                 self.locate_calls.push(index);
@@ -1204,6 +1207,7 @@ mod tests {
                 body: 4,
                 neutral: 2,
                 smile: 3,
+                ..Default::default()
             },
             locate_results: BTreeMap::from([
                 (
@@ -1252,6 +1256,7 @@ mod tests {
                 body: 2,
                 neutral: 0,
                 smile: 0,
+                ..Default::default()
             },
             locate_results: BTreeMap::from([
                 (
@@ -1277,5 +1282,93 @@ mod tests {
         let group = run_ready_future(photos::select_with(&mut group_body, 2)).err();
         assert!(matches!(&group, Some(AuthorError::Refused(said)) if said.starts_with("Use photos of the same person")), "a group in chosen.body: {group:?}");
         assert_eq!(group_body.locate_calls, vec![1, 2]);
+    }
+
+    /// Runs the whole of `prepare` on that many photos, with what the vision model answers about them. Gives what it was asked about the photos, the
+    /// prompts of the front, the back, the calm and the smiling picture, and what the person is told.
+    fn prepared(photos: usize, instruction: Option<&str>, words: serde_json::Value) -> (String, Vec<String>, Vec<String>) {
+        use std::sync::{Arc, Mutex};
+        use strassen::author::{CancelToken, ChildDispatcher, OperationRegistry, PendingChild};
+        use strassen_model::{HostAuthorSession, LocalRunHarness, PrepareMeta};
+
+        struct Children {
+            words: serde_json::Value,
+            asked: Mutex<String>,
+            drawn: Mutex<Vec<String>>,
+            pictures: Vec<(String, serde_json::Value)>,
+        }
+        impl ChildDispatcher for Children {
+            fn submit(&self, index: u64, _: &str, export: &str, payload: String, cancel: CancelToken) -> Result<PendingChild> {
+                let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                let asked = payload.get("payload").unwrap_or(&payload);
+                let says = |text: &str| Ok(json!({"texts": [text], "finish_reason": "stop"}).to_string());
+                let fields = &asked["schema"]["properties"];
+                let shown = |id: &str| payload.to_string().contains(id);
+                let reply = match export {
+                    "ask" if fields["body"].is_object() => {
+                        *self.asked.lock().unwrap() = asked["prompt"].as_str().unwrap().to_owned();
+                        let mut answer = json!({"ambiguous": false, "face": 1, "body": 1, "neutral": 1, "smile": 2, "person": "", "clothes": "", "taken_off": "", "unseen": ""});
+                        answer.as_object_mut().unwrap().extend(self.words.as_object().unwrap().clone());
+                        says(&answer.to_string())
+                    }
+                    "ask" if fields["head"].is_object() => {
+                        let expression = if shown(&self.pictures[0].0) { "neutral" } else { "smile" };
+                        says(&json!({"people": 1, "head": [100, 100, 900, 900], "expression": expression}).to_string())
+                    }
+                    "ask" => says("A person."),
+                    _ => {
+                        if let Some(text) = asked["prompt"]["text"].as_str() { self.drawn.lock().unwrap().push(text.to_owned()); }
+                        let (_, picture) = self.pictures.iter().find(|(id, _)| shown(id)).unwrap();
+                        Ok(picture.to_string())
+                    }
+                };
+                Ok(PendingChild::ready(index, cancel, reply))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut staged = cozy_plugin_spec::StagedInputs::new();
+        let pictures: Vec<_> = (0..photos).map(|n| {
+            let png = strassen_media::encode_png_rgba(&vec![200 + n as u8; 300 * 300 * 4], 300, 300).unwrap();
+            let id = format!("sha256:{}", cozytensors::sha256::hex_digest(&png));
+            let picture = Image::from_handle(&format!("source-{n}"), "image/png", 300, 300, cozytensors::sha256::digest(&png), png.len() as u64, None).unwrap();
+            let path = dir.path().join(n.to_string());
+            std::fs::write(&path, png).unwrap();
+            staged.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(id.clone(), cozy_plugin_spec::MediaKind::Image, path));
+            (id, serde_json::to_value(picture).unwrap())
+        }).collect();
+        let package = package();
+        let mut operations = OperationRegistry::new();
+        package.entrypoints.iter().for_each(|&entry| operations.register(entry).unwrap());
+        let ask = json!({"images": pictures.iter().map(|(id, _)| id).collect::<Vec<_>>(), "instruction": instruction});
+        let hints = package.prepare_invocation("prepare", ask, &PrepareMeta::default(), Some(&staged)).unwrap();
+        let children = Arc::new(Children { words, asked: Mutex::default(), drawn: Mutex::default(), pictures });
+        let mut harness = LocalRunHarness::new().with_child_dispatcher(Arc::clone(&children) as Arc<dyn ChildDispatcher>);
+        let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), Arc::new(strassen::author::CheckpointWeightStore::new())).unwrap();
+        let ended = host.run_entrypoint(&mut harness.env(), &operations, "_/character", "prepare", None, &hints, Default::default()).unwrap();
+        let told = ended.meta.warnings.iter().filter(|said| said["field"] == "photos").map(|said| said["reason"].as_str().unwrap().to_owned()).collect();
+        let (asked, drawn) = (children.asked.lock().unwrap().clone(), children.drawn.lock().unwrap().clone());
+        (asked, drawn, told)
+    }
+
+    /// One answer about the photos goes into both sheets, and no prompt names what this person doesn't wear: named, it's put on them (`cl-1811`).
+    #[test]
+    fn what_a_person_keeps_is_the_same_in_both_sheets_and_they_can_say_it_themselves() {
+        let person = "Short grey hair. She wears a green headscarf.";
+        for photos in [1, 2] {
+            let (asked, drawn, told) = prepared(photos, None, json!({"person": person}));
+            assert!(!asked.contains("The user asks"), "{asked}");
+            assert_eq!((drawn.len(), drawn.iter().filter(|prompt| prompt.contains(person)).count()), (4, 4), "{drawn:?}");
+            assert!(!drawn.iter().any(|prompt| ["glasses", "cap", "hats", "mask", "Take off"].iter().any(|named| prompt.contains(named))), "{drawn:?}");
+            assert_eq!(told, Vec::<String>::new(), "nothing came off");
+        }
+
+        let (asked, drawn, told) = prepared(1, Some(" As in the first photo, in a red coat. "), json!({
+            "person": "Short grey hair.", "clothes": "She wears a red coat.", "taken_off": "a cap.", "unseen": "the hair"
+        }));
+        assert!(asked.ends_with(r#""As in the first photo, in a red coat.""#), "{asked}");
+        let off = "Take off what is worn in the photo: a cap. Show the head and the whole face without it.";
+        assert_eq!(drawn.iter().map(|prompt| (prompt.contains(off), prompt.contains("red coat"))).collect::<Vec<_>>(), [(true, true), (false, false), (true, false), (true, false)]);
+        assert_eq!(told, ["Taken off: a cap. No photo shows the hair, so that's a guess."]);
     }
 }
