@@ -1,11 +1,11 @@
 name: trial-not-found
 on:
   push:
-    branches: ['claude/trial-not-found-new']
+    branches: ['claude/trial-not-found']
 permissions:
   contents: read
 jobs:
-  picture:
+  drive:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -14,15 +14,13 @@ jobs:
         with: {node-version: 24}
       - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
         with: {package-json-file: web/app/package.json, install: false}
-      - run: cp -r trial /tmp/trial; cp -r web/journeys/tour /tmp/tour; git fetch -q --depth 1 origin d2590b5a8119665446d2543b9df9be96a499918e; git checkout -q FETCH_HEAD; cp -r /tmp/tour web/journeys/tour; sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends strace sqlite3 fuse3 > /dev/null
+      - run: cp -r trial /tmp/trial; cp -r web/journeys/tour /tmp/tour; git fetch -q --depth 1 origin cdf2f37c044c2f4f5abb2d948fb967de753ac0f3; git checkout -q FETCH_HEAD; cp -r /tmp/tour web/journeys/tour; sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends strace sqlite3 fuse3 > /dev/null
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
       - run: |
           pnpm --dir web/app install --frozen-lockfile --silent; pnpm --dir web/app build > /dev/null; cargo build --locked --bin cozy 2>&1 | tail -1
-          timeout 1500 bash /tmp/trial/prove.sh "$PWD/target/debug/cozy" > /tmp/prove.txt; mkdir -p "$RUNNER_TEMP/small"; cp /tmp/prove.txt "$RUNNER_TEMP/small"
-          pnpm --dir web/journeys install --silent; pnpm --dir web/journeys exec playwright install chromium --with-deps > /dev/null
-          OUT=$RUNNER_TEMP/out COZY_BIN=$PWD/target/debug/cozy bash web/journeys/tour/run.sh > "$RUNNER_TEMP/small/tour.txt" 2>&1
-          cp "$RUNNER_TEMP"/out/away/04-*.png "$RUNNER_TEMP"/out/away/words.md "$RUNNER_TEMP/small"; du -sh "$RUNNER_TEMP/small"
+          timeout 1500 bash /tmp/trial/prove.sh "$PWD/target/debug/cozy" | tee /tmp/prove.txt | tail -c 40000
+          mkdir -p "$RUNNER_TEMP/small"; cp /tmp/prove.txt "$RUNNER_TEMP/small"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with: {name: small, path: "${{ runner.temp }}/small"}

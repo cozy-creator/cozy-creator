@@ -43,3 +43,6 @@ three() { home "l-$1"; drive "e-$1"; up; api POST "" "{\"path\":\"$TOP/e-$1/plai
 three a 'sudo umount -l "$TOP/e-a"' 'drive e-a'
 three b 'chmod 000 "$TOP/e-b"' 'chmod 700 "$TOP/e-b"'
 three c 'mv "$TOP/e-c/plain" "$TOP/e-c/gone"' 'mv "$TOP/e-c/gone" "$TOP/e-c/plain"'
+echo "== 3d: another drive in the same place, then the first again"
+is() { stat -c '%d:%i made %W' "$TOP/e-d"; }
+three d 'is; down; sudo umount "$TOP/e-d"; echo "none there: $(is)"; drive other; sudo umount "$TOP/other"; sudo mount -o loop "$TOP/other.img" "$TOP/e-d"; echo "the other: $(is)"; up' 'down; sudo umount "$TOP/e-d"; drive e-d; echo "the first: $(is)"; up'
