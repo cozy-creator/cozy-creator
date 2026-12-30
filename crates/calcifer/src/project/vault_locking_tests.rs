@@ -2811,7 +2811,7 @@ impl Desk {
 /// doesn't stay the same is followed as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rental_that_is_another_machine_gets_nothing() {
-    use engine::in_process::SealedVaultWorkerServer as Server;
+    use runtime::in_process::SealedVaultWorkerServer as Server;
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let api = make_api(temp.path());
@@ -2904,7 +2904,7 @@ async fn a_project_has_one_secret_of_its_own() {
 /// says why, until the secret can be read again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_without_its_key_sends_nothing_to_a_machine_that_keeps_projects() {
-    use engine::in_process::SealedVaultWorkerServer as Server;
+    use runtime::in_process::SealedVaultWorkerServer as Server;
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
@@ -2954,7 +2954,7 @@ async fn a_project_without_its_key_sends_nothing_to_a_machine_that_keeps_project
 /// machine, nor what was made there in the clear, and a copy of the project has another one. It closes as this computer goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rental_keeps_a_project_that_only_the_project_opens() {
-    use engine::in_process::SealedVaultWorkerServer as Server;
+    use runtime::in_process::SealedVaultWorkerServer as Server;
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
@@ -3042,7 +3042,7 @@ async fn a_rental_keeps_a_project_that_only_the_project_opens() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_belongs_to_no_project_is_no_locked_project() {
-    use engine::in_process::SealedVaultWorkerServer as Server;
+    use runtime::in_process::SealedVaultWorkerServer as Server;
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;

@@ -19,12 +19,10 @@ fn main() -> std::process::ExitCode {
     let _exe = raw_args.next();
     let mut peek_args = raw_args.peekable();
     // Incoming upgrade bridge (`xs-301`): all outbound callers invoke `__gpu_worker`, while
-    // accepting incoming `__cozy_runtime` preserves direct upgrades from already-installed
-    // `v0.1.0` binaries. On any GPU host, `v0.1.0` runs
-    // `<candidate> __cozy_runtime --print-kernel-pins` (and `--check-sidecar-abi`) before
-    // swapping (`cozy update`, `cozy machine update`, and RC auto-update) and refuses the swap
-    // with `kernel_pins_probe_failed` without it. Retire this arm once direct upgrades from
-    // `v0.1.0` are no longer supported (e.g., `v0.2.0`).
+    // accepting incoming `__cozy_runtime` is needed for currently installed RC builds and the
+    // GPU worker image, which probe `<candidate> __cozy_runtime --print-kernel-pins`
+    // (`api/src/update.rs:710`) before swapping and refuse without an answer. Remove before
+    // `v0.1.0` once the GPU image and RC-tracking computers run a build with the new name.
     if peek_args.peek().is_some_and(|arg| {
         matches!(
             arg.to_str(),
