@@ -3,7 +3,7 @@
 use api::calcifer::node::plain;
 use serde::Deserialize;
 
-use super::super::{edits::{Merged, anew, merged}, written::text_renamed};
+use super::super::{draft_takes::OF_BOX, edits::{Merged, anew, merged}, written::text_renamed};
 use super::two_tools::{Put, Seen};
 use super::*;
 
@@ -92,6 +92,7 @@ impl Document {
         // The texts that don't stand there, and those that one of them has become since.
         let (mut beside, mut gone): (BTreeMap<Place, (ObjId, BTreeSet<String>)>, BTreeSet<String>) = (BTreeMap::new(), BTreeSet::new());
         let mut seen = Seen { pairs: Pairs::new(), called: BTreeMap::new(), boxes: &boxes, names: &names };
+        let opened = self.opened_apart(&mut seen, &sides)?;
         // More than two go in pairs: each with what's decided of those before it.
         for nth in 1..sides.len() {
             let (before, side) = (&sides[..nth], &sides[nth..=nth]);
@@ -106,6 +107,7 @@ impl Document {
             let called = heads.map(|heads| self.called_at(&boxes, heads, &names));
             for id in both {
                 let mut texts = self.texts_of_both(&boxes, &id, heads)?;
+                texts.retain(|text| !opened.contains(&id) || text.steps[0] != format::DRAFTS && OF_BOX.contains(&text.steps[0].as_str()));
                 for text in &mut texts {
                     // Each side's mentions as it meant them: a sync can have given a box another name.
                     if !by_model(&text.steps) {
@@ -150,7 +152,7 @@ impl Document {
                 }
             }
         }
-        let (settings, apart) = self.settle_settings(&mut seen, &sides)?;
+        let (settings, apart) = self.settle_settings(&mut seen, &sides, &opened)?;
         let mut puts = vec![];
         for ((_, steps), (parent, words)) in stands {
             if self.words_in(&parent, &steps)? != words {
@@ -173,6 +175,7 @@ impl Document {
             })?;
         }
         let parted = self.part_words(&sides)?;
+        let put = self.settle_drafts(&mut seen, &sides, &opened)?;
         // By what the texts say in the end.
         let mut rows = BTreeMap::new();
         for ((id, steps), (parent, texts)) in beside {
@@ -199,7 +202,7 @@ impl Document {
                 held.read_again()
             })?;
         }
-        Ok(parted || !puts.is_empty() || !settings.is_empty() || !gone.is_empty() || !rows.is_empty())
+        Ok(parted || put || !puts.is_empty() || !settings.is_empty() || !gone.is_empty() || !rows.is_empty())
     }
 
     /// Where two sides parted, and the boxes that both changed since.
@@ -254,7 +257,7 @@ impl Document {
     }
 
     /// Where `before` and `side` parted: the heads of all that both have.
-    fn parted(&mut self, before: &[ChangeHash], side: &[ChangeHash]) -> Vec<ChangeHash> {
+    pub(super) fn parted(&mut self, before: &[ChangeHash], side: &[ChangeHash]) -> Vec<ChangeHash> {
         let mut of_one = BTreeMap::new();
         for heads in [before, side] {
             of_one.extend(self.doc.get_changes_meta(heads).into_iter().map(|change| (change.hash, change.deps.to_vec())));

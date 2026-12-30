@@ -448,3 +448,216 @@ async fn drafts_go_to_every_computer() {
         assert!(names::opened(&of.1).conflicts.is_empty());
     }
 }
+
+/// One computer opens another draft while the other types in the one that was open: each draft has its own words, on both, whoever syncs first. The
+/// same if both open one, or both write one anew: then there are two of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_stay_in_the_draft_they_were_typed_in() {
+    for b_first in [false, true] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.boxes[0].set("prompt", Value::Null));
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        let sync = async || {
+            for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } {
+                f.sync_open(&of.1, &of.0).await.unwrap();
+            }
+        };
+        let does = async |of: &Computer, method: &str, draft: &str, body: Value| {
+            let (status, said) = ask(method, of, &format!("assets/one/drafts/{draft}"), body).await;
+            assert_eq!(status, 200, "{said}");
+        };
+        // What the box says, which draft is open, and the words of each draft: the open one's are the box's.
+        let is = |of: &Computer| {
+            let held = names::opened(&of.1).written.get("one").unwrap().map();
+            let open = held["drafts"]["open"].as_str().unwrap_or_default().to_owned();
+            let mut words: Vec<(String, String)> = held["drafts"]["kept"].as_object().unwrap().iter().map(|(id, draft)| (id.clone(), if *id == open { &held["prompt"] } else { &draft["fields"]["prompt"] }.as_str().unwrap().to_owned())).collect();
+            words.sort();
+            (open, words, held.get("aspect_ratio").cloned())
+        };
+        let both = |right: (&str, &[(&str, &str)], Option<Value>)| {
+            let right = (right.0.to_owned(), right.1.iter().map(|(id, words)| ((*id).to_owned(), (*words).to_owned())).collect::<Vec<_>>(), right.2);
+            assert_eq!([is(&a), is(&b)], [right.clone(), right], "B first: {b_first}");
+            assert!([&a, &b].iter().all(|of| names::opened(&of.1).conflicts.is_empty()), "{:?}", names::opened(&a.1).conflicts);
+        };
+        const TOOL: &str = "flux.3-klein/image";
+        does(&a, "PUT", "night", json!({"tool": TOOL, "fields": {"prompt": FOX, "aspect_ratio": "1:1"}})).await;
+        does(&a, "PUT", "noon", json!({"tool": TOOL, "fields": {"prompt": LIGHTHOUSE, "aspect_ratio": "16:9"}})).await;
+        does(&a, "PATCH", "night", json!({"active": true})).await;
+        sync().await;
+        both(("night", &[("night", FOX), ("noon", LIGHTHOUSE)], Some(json!("1:1"))));
+
+        let old_fox = "an old red fox in the snow at dawn, soft light";
+        does(&a, "PATCH", "noon", json!({"active": true})).await;
+        does(&b, "PATCH", "night", json!({"fields": {"prompt": old_fox}})).await;
+        sync().await;
+        both(("noon", &[("night", old_fox), ("noon", LIGHTHOUSE)], Some(json!("16:9"))));
+
+        // Both open the other one, and each changes another word of it.
+        let (dusk, both_words) = ("an old red fox in the snow at dusk, soft light", "a very old red fox in the snow at dusk, soft light");
+        for (of, words) in [(&a, dusk), (&b, "a very old red fox in the snow at dawn, soft light")] {
+            does(of, "PATCH", "night", json!({"active": true})).await;
+            does(of, "PATCH", "night", json!({"fields": {"prompt": words}})).await;
+        }
+        sync().await;
+        let (open, words, _) = is(&a);
+        assert_eq!((open.as_str(), is(&b)), ("night", is(&a)));
+        assert!(words[0].1.contains("dusk") && words[0].1.contains("very old") && words[0].1.len() <= both_words.len() + 2, "{words:?}");
+
+        // Both open one and write it anew: neither text is lost.
+        for (of, words) in [(&a, STORM), (&b, "Two brass lamps on a workbench, warm light from the left")] {
+            does(of, "PATCH", "noon", json!({"active": true, "fields": {"prompt": words}})).await;
+        }
+        sync().await;
+        let (open, words, _) = is(&a);
+        assert_eq!((open.as_str(), words.len(), is(&b)), ("noon", 3, is(&a)));
+        assert!([STORM, "Two brass lamps on a workbench, warm light from the left"].iter().all(|text| words.iter().any(|(_, held)| held == text)), "{words:?}");
+    }
+}
+
+/// The drafts of box `one` on `of`, by their words, the open one marked: its words are the box's. And what the box says.
+fn drafts_on(of: &Computer) -> (BTreeSet<(bool, String)>, Value) {
+    let held = names::opened(&of.1).written.get("one").unwrap().map();
+    let open = held.get("drafts").and_then(|drafts| drafts.get("open")?.as_str().map(str::to_owned));
+    let kept = held.get("drafts").and_then(|drafts| drafts.get("kept")?.as_object().cloned()).unwrap_or_default();
+    let words = |is_open: bool, draft: &Value| if is_open { &held["prompt"] } else { &draft["fields"]["prompt"] }.as_str().unwrap_or_default().to_owned();
+    let drafts = kept.iter().map(|(id, draft)| { let is_open = open.as_ref() == Some(id); (is_open, words(is_open, draft)) }).collect();
+    (drafts, json!([held.get("tool"), held.get("prompt"), held.get("aspect_ratio")]))
+}
+
+async fn does(of: &Computer, method: &str, draft: &str, body: Value) {
+    let (status, said) = ask(method, of, &format!("assets/one/drafts/{draft}"), body).await;
+    assert_eq!(status, 200, "{said}");
+}
+
+const KLEIN: &str = "flux.3-klein/image";
+fn picture(words: &str, shape: &str) -> Value { json!({"tool": KLEIN, "fields": {"prompt": words, "aspect_ratio": shape}}) }
+
+/// One computer opens a draft that the other takes out: it stays, open, and the box has its words, model and settings on both. The same the other way
+/// round, and one that nobody opened goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_that_is_opened_here_and_taken_out_there_stays() {
+    for (b_first, opens) in [(false, true), (true, true), (false, false), (true, false)] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.boxes[0].set("prompt", Value::Null));
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        let sync = async || for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); };
+        does(&a, "PUT", "night", picture(FOX, "1:1")).await;
+        does(&a, "PUT", "noon", picture(LIGHTHOUSE, "16:9")).await;
+        does(&a, "PATCH", "night", json!({"active": true})).await;
+        sync().await;
+        if opens { does(&a, "PATCH", "noon", json!({"active": true})).await } else { save(&a, "one", json!({"description": "The coast"})).await }
+        does(&b, "DELETE", "noon", Value::Null).await;
+        sync().await;
+        let right = match opens {
+            true => ([(false, FOX.to_owned()), (true, LIGHTHOUSE.to_owned())].into(), json!([KLEIN, LIGHTHOUSE, "16:9"])),
+            false => ([(true, FOX.to_owned())].into(), json!([KLEIN, FOX, "1:1"])),
+        };
+        assert_eq!([drafts_on(&a), drafts_on(&b)], [right.clone(), right], "B first: {b_first}, opened: {opens}");
+        // The open one taken out here and the box changed there: it says what it said, with none open.
+        does(&b, "DELETE", if opens { "noon" } else { "night" }, Value::Null).await;
+        save(&a, "one", json!({"description": "The coast at night"})).await;
+        sync().await;
+        assert_eq!(drafts_on(&a), drafts_on(&b));
+        assert_eq!(drafts_on(&a).1, if opens { json!([KLEIN, LIGHTHOUSE, "16:9"]) } else { json!([KLEIN, FOX, "1:1"]) });
+    }
+}
+
+/// A sync has put the drafts together on one computer, and the other, which hasn't heard of it, writes one more and changes another: all are there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_written_while_another_computer_merges_is_kept() {
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| written.boxes[0].set("prompt", Value::Null));
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    does(&a, "PUT", "night", picture(FOX, "1:1")).await;
+    does(&a, "PUT", "noon", picture(LIGHTHOUSE, "16:9")).await;
+    does(&a, "PATCH", "night", json!({"active": true})).await;
+    for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+    // A opens the other one, B types; B hears of A and puts them together. A hasn't heard of that.
+    does(&a, "PATCH", "noon", json!({"active": true})).await;
+    f.sync_open(&a.1, &a.0).await.unwrap();
+    does(&b, "PATCH", "night", json!({"fields": {"prompt": "an old red fox in the snow at dawn, soft light"}})).await;
+    f.sync_open(&b.1, &b.0).await.unwrap();
+    does(&a, "PUT", "storm", picture(STORM, "4:3")).await;
+    does(&a, "PATCH", "night", json!({"fields": {"aspect_ratio": "3:2"}})).await;
+    for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+    let right = ([(false, "an old red fox in the snow at dawn, soft light".to_owned()), (true, LIGHTHOUSE.to_owned()), (false, STORM.to_owned())].into(), json!([KLEIN, LIGHTHOUSE, "16:9"]));
+    assert_eq!([drafts_on(&a), drafts_on(&b)], [right.clone(), right]);
+    let shape = |of: &Computer| field(of, "one", "drafts")["kept"]["night"]["fields"]["aspect_ratio"].clone();
+    assert_eq!([shape(&a), shape(&b)], [json!("3:2"), json!("3:2")]);
+}
+
+/// What an update does: two computers each have old drafts of one box beside the project, both get this version, and then they sync. Every draft of
+/// both is there, on both, whoever syncs first, also where both had the first one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_drafts_of_two_computers_are_all_there_after_an_update() {
+    for (b_first, open) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.boxes[0].set("prompt", json!(FOX)));
+        f.replicas().await;
+        for (dir, own) in [(&f.a, [("a-1", LIGHTHOUSE), ("a-2", "Gulls over a grey sea")]), (&f.b, [("b-1", STORM), ("b-2", "Two brass lamps on a workbench")])] {
+            let folder = crate::project::Folder::at(dir);
+            let held = folder.reading_boxes(|written| crate::project::unseen::id_of(&written.boxes[0])).unwrap();
+            folder.journal_write(|tx| {
+                tx.execute_batch("CREATE TABLE project_drafts (box TEXT NOT NULL, id TEXT NOT NULL, number INTEGER NOT NULL, at_ms INTEGER NOT NULL, active INTEGER NOT NULL, record TEXT NOT NULL, gone_ms INTEGER, PRIMARY KEY (box, id)) STRICT, WITHOUT ROWID;")?;
+                for (n, (id, words)) in own.iter().chain([&("shared", FOX)]).enumerate() {
+                    tx.execute("INSERT INTO project_drafts (box, id, number, at_ms, active, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        rusqlite::params![held, id, n as i64 + 1, 1000 + n as i64, open && *id == "shared", json!([KLEIN, {"prompt": words, "aspect_ratio": "1:1"}]).to_string()])?;
+                }
+                Ok(())
+            }).unwrap();
+            crate::project::draft_takes::move_in(&folder).unwrap();
+        }
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        let all: BTreeSet<(bool, String)> = [LIGHTHOUSE, "Gulls over a grey sea", STORM, "Two brass lamps on a workbench"].map(|words| (false, words.to_owned())).into_iter().chain([(open, FOX.to_owned())]).collect();
+        for of in [&a, &b] {
+            let (drafts, says) = drafts_on(of);
+            assert_eq!((drafts, &says[1]), (all.clone(), &json!(FOX)), "B first: {b_first}, open: {open}");
+        }
+    }
+}
+
+/// With no draft open on B, only a setting is changed there, while A opens a draft with the same words: both are there, as they aren't alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loose_text_with_another_setting_is_kept() {
+    for b_first in [false, true] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| { written.boxes[0].set("prompt", json!(FOX)); written.boxes[0].set("aspect_ratio", json!("1:1")) });
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        does(&a, "PUT", "night", picture(FOX, "1:1")).await;
+        does(&a, "PATCH", "night", json!({"active": true})).await;
+        save(&b, "one", json!({"aspect_ratio": "3:2"})).await;
+        for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        assert_eq!(drafts_on(&a), drafts_on(&b));
+        let held = field(&a, "one", "drafts");
+        let open = held["open"].as_str().unwrap().to_owned();
+        let mut shapes: Vec<Value> = held["kept"].as_object().unwrap().iter().filter(|(id, _)| **id != open).map(|(_, draft)| draft["fields"]["aspect_ratio"].clone()).collect();
+        shapes.push(field(&a, "one", "aspect_ratio"));
+        assert!(shapes.contains(&json!("3:2")) && shapes.contains(&json!("1:1")), "B first: {b_first}: {shapes:?}");
+    }
+}
+
+/// Two computers, neither knowing of the other, each write a box's first draft by the page's route: both are there, open or not, and what the box said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_drafts_of_two_computers_are_both_kept() {
+    for (b_first, open) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.boxes[0].set("prompt", json!(FOX)));
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        for (of, draft, words) in [(&a, "night", LIGHTHOUSE), (&b, "noon", STORM)] {
+            does(of, "PUT", draft, picture(words, "1:1")).await;
+            if open { does(of, "PATCH", draft, json!({"active": true})).await }
+        }
+        for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        assert_eq!(drafts_on(&a), drafts_on(&b));
+        let (drafts, says) = drafts_on(&a);
+        let words: BTreeSet<&str> = drafts.iter().map(|(_, words)| words.as_str()).chain(says[1].as_str()).collect();
+        assert_eq!(words, [FOX, LIGHTHOUSE, STORM].into(), "B first: {b_first}, open: {open}: {drafts:?}");
+        assert_eq!(drafts.iter().filter(|(is_open, _)| *is_open).count(), usize::from(open));
+    }
+}

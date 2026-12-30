@@ -26,6 +26,8 @@ use super::{
     written::{Boxed, Written, rename_field_mentions},
 };
 
+#[path = "two_drafts.rs"]
+mod two_drafts;
 #[path = "two_texts.rs"]
 mod two_texts;
 #[path = "two_tools.rs"]
@@ -2114,7 +2116,7 @@ pub(super) fn spliced(text: &str, splices: &[Splice]) -> String {
 }
 
 /// `theirs` and `splices`, both made on `base`, as one.
-fn merged_words(base: &str, theirs: &str, splices: &[Splice]) -> Result<String, Error> {
+pub(super) fn merged_words(base: &str, theirs: &str, splices: &[Splice]) -> Result<String, Error> {
     let mut ours = AutoCommit::new();
     let text = ours.put_object(ROOT, "words", ObjType::Text).map_err(invalid)?;
     ours.splice_text(&text, 0, 0, base).map_err(invalid)?;
