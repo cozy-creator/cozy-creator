@@ -1343,8 +1343,16 @@ impl<'a> Binder<'a> {
 
     /// `inner`, written at `at`, names nothing.
     fn missing(&mut self, at: &str, inner: &str) {
-        let why = self.call.doc.missing_reason(self.call.own, inner, self.call.reserved, self.call.lock, &self.out(at));
+        let why = match self.in_no_project() {
+            true => format!("There's no {} here, as this run is in no project. {}.", graph::strip_role(inner).1, self.out(at)),
+            false => self.call.doc.missing_reason(self.call.own, inner, self.call.reserved, self.call.lock, &self.out(at)),
+        };
         self.broke(inner, why, None);
+    }
+
+    /// Whether there's no box that a name could mean.
+    fn in_no_project(&self) -> bool {
+        self.call.own.is_none() && self.call.doc.assets.is_empty()
     }
 
     /// How a name is taken out of `at`. A field that its box doesn't show is filled from the words of its prompt (`<Upscale:Clip>`).
@@ -1758,8 +1766,8 @@ impl<'a> Binder<'a> {
             if self.is_a_word(inner) {
                 return PromptAction::Keep;
             }
-            // A run outside a project has no box that it could name.
-            if self.call.own.is_none() && self.call.doc.assets.is_empty() {
+            // Only a word there, as in `cozy run`'s prompt for a book cover, `<title>`.
+            if self.in_no_project() {
                 state.said.push(format!("{}: there's no {} here, so Cozy left it out.", self.call.name, mention.name));
             } else {
                 self.missing(at, inner);
@@ -6266,6 +6274,18 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!((refused.code.as_str(), refused.message.as_str()), (BROKEN, "qwen-image-2/image: There's no Phantom in this project. Take it out of the prompt, or add a box with that name."));
+
+        // The same in a run outside a project: a word in its prompt, and nothing for a slot.
+        let nowhere = Doc::of(&Folder::at(dir.path()), &Written { head: vec![], boxes: vec![] }, &lock).unwrap();
+        let alone = |prompt: &str, callable| {
+            let fields = Map::from_iter([("prompt".to_owned(), json!(prompt))]);
+            bind(&Call {
+                name: "run", tool: "run", package: "_/minimax-h3", title: "MiniMax H3", callable, fields: &fields, reserved: &[], doc: &nowhere, own: None, lock: &lock,
+                stand: &[], gone: &gone, pickup: None, inline: &[], enhanced: None,
+            })
+        };
+        assert_eq!(alone("<Phantom> waves", image_callable).unwrap().warnings, ["run: there's no Phantom here, so Cozy left it out."]);
+        assert_eq!(alone("<first_frame:Phantom> A wave", h3_callable).unwrap_err().message, "run: There's no Phantom here, as this run is in no project. Take it out of the prompt.");
 
         // (c) A deleted version, and one that never was.
         let fields_ver: Map<String, Value> = serde_json::from_value(json!({

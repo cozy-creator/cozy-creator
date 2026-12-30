@@ -129,7 +129,10 @@ pub(super) fn making(project: &Project, walk: &WalkFile) -> std::collections::BT
 
 /// What `broken` a render of its box would be refused for this moment.
 fn refused_now(broken: &[Broken], going: &Going) -> Option<String> {
-    let made = |of: &String| [name_key(of)].iter().any(|key| going.making.contains_key(key) || going.takes.contains_key(key));
+    let made = |of: &String| {
+        let key = name_key(of);
+        going.making.contains_key(&key) || going.takes.contains_key(&key)
+    };
     let now: Vec<Broken> = broken.iter().filter(|one| !one.empty.as_ref().is_some_and(made)).cloned().collect();
     (!now.is_empty()).then(|| Broken::said(&now))
 }

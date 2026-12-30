@@ -4446,6 +4446,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         Box::pin(hear_own(&api, doc.target(i))).await;
     }
     let target = Target { on, hub, any };
+    // Before the takes are read: one that lands meanwhile is in one of the two.
+    let making = model::making(&project, &project.folder.walk_now().map_err(Refusal)?);
     let lock = project.folder.lock().map_err(Refusal)?;
     let stand = doc.stand(&lock);
     if let (Some(told), [name]) = (&asked.video_makes, asked.names.as_slice())
@@ -4527,7 +4529,6 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files, interval]).to_string()))
     };
     let known = known_packages(&api, &doc, &project.folder.dir);
-    let making = model::making(&project, &project.folder.walk_now().map_err(Refusal)?);
     for i in named {
         let asset = &doc.assets[i];
         let name = asset.name.clone();
