@@ -1301,18 +1301,37 @@ impl<'a> Now<'a> {
         written.get(name).or_else(|| written.get(is)).map(|held| held.name.as_str())
     }
 
+    /// Whether a step in `scope` can take `entry`: one of its own, or one of the canvas that also changed what stands in that box, as a Timeline that got a
+    /// new shot. Not the one that made the box: that's taken back on the canvas.
+    fn reaches(&self, scope: Option<&str>, entry: &Entry) -> bool {
+        let Some(scope) = scope else { return true };
+        if entry.scope == scope || entry.scope != SCOPE_CANVAS {
+            return entry.scope == scope;
+        }
+        let since = || after(&self.entries, &entry.uid).iter().filter(|later| later.undone.is_none()).flat_map(|later| &later.changes);
+        entry.changes.iter().any(|change| {
+            let Change::Fields { name, .. } = change else { return false };
+            let is = since().fold(name.as_str(), |is, change| match change {
+                Change::Renamed { from, to } if name_key(from) == name_key(is) => to,
+                _ => is,
+            });
+            self.written.get(is).is_some_and(|held| node_scope(&held.id, &held.name) == scope)
+                && !entry.changes.iter().any(|other| matches!(other, Change::Asset { .. }) && name_key(other.name()) == name_key(name))
+        })
+    }
+
     fn takes(&self, entry: &Entry, way: Way) -> bool {
         !self.left(entry, way).0.changes.is_empty()
     }
 
     /// What a step back takes with nothing named: the newest that stands (in `scope`, if given) and has something left to take back.
-    /// In `"canvas"` scope, a protected box creation stops the walk instead of being silently skipped, until a step was refused for it: then
+    /// With a scope, a protected box creation stops the walk instead of being silently skipped, until a step was refused for it: then
     /// it's told, and what's older has its turn.
     fn undo_head(&self, scope: Option<&str>) -> Option<&Entry> {
         self.entries.iter().rev().find(|entry| {
-            scope.is_none_or(|s| entry.scope == s)
+            self.reaches(scope, entry)
                 && entry.undone.is_none()
-                && match scope == Some(SCOPE_CANVAS) && self.creation_protected(entry).is_some() {
+                && match scope.is_some() && entry.scope == SCOPE_CANVAS && self.creation_protected(entry).is_some() {
                     true => !self.refused.contains(&entry.uid),
                     false => self.takes(entry, Way::Back),
                 }
@@ -1321,7 +1340,7 @@ impl<'a> Now<'a> {
 
     /// What a step forward takes with nothing named: the last undone (in `scope`, if given), unless an edit in the same scope came after it.
     fn redo_head(&self, scope: Option<&str>) -> Option<&Entry> {
-        let in_scope = |entry: &Entry| scope.is_none_or(|s| entry.scope == s);
+        let in_scope = |entry: &Entry| self.reaches(scope, entry);
         let undone_at = |entry: &Entry| entry.undone.as_ref().map_or(0, |undone| undone.at_ms);
         // Of those undone at once, the first: the last a step back took.
         let last = self.entries
@@ -1855,7 +1874,7 @@ pub(super) async fn list(State(api): State<Arc<Api>>, Path(id): Path<String>, Qu
         .entries
         .iter()
         .rev()
-        .filter(|entry| scope.is_none_or(|s| entry.scope == s))
+        .filter(|entry| now.reaches(scope, entry))
         .take(limit)
         .map(Entry::listed)
         .collect();
@@ -1931,7 +1950,8 @@ async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &Hi
         now.as_documented(&mut entry, way)?;
         let entry = &entry;
         if way == Way::Back
-            && scope == Some(SCOPE_CANVAS)
+            && scope.is_some()
+            && entry.scope == SCOPE_CANVAS
             && let Some(reason) = now.creation_protected(entry)
         {
             book.refused.lock().expect("refused lock").insert(entry.uid.clone());
