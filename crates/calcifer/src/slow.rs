@@ -370,9 +370,17 @@ impl Calcifer {
     }
 }
 
+const NO_CAUSE: &str = "Cozy found no cause in its record.";
+
+/// Whether a run's warning is shown to a person: not that it was slow for no known cause, which nobody can act on (cl-1828). Its record
+/// keeps that all the same, so that no later run is held to it, and Calcifer's log says it.
+pub(crate) fn told(warning: &Warning) -> bool {
+    warning.code != SLOW_RUN || !warning.message.ends_with(NO_CAUSE)
+}
+
 fn likely(causes: &[String]) -> String {
     match causes {
-        [] => ". Cozy found no cause in its record.".into(),
+        [] => format!(". {NO_CAUSE}"),
         causes => format!(". Likely cause: {}.", causes.join("; ")),
     }
 }
@@ -400,5 +408,27 @@ mod tests {
         let next = accept_test_run(&calcifer, dir.path(), 4, "k-next");
         let bar = calcifer.bar(&store.run(next.as_str()).unwrap().unwrap(), "pod-test").unwrap();
         assert_eq!(bar.total_ms, 9_734.0);
+    }
+
+    /// Runs six times as long as the one before them. The first two for no known cause: nobody is told, but the record keeps it, so the
+    /// second isn't held to the first. The third ran on two GPUs, and is told so.
+    #[tokio::test]
+    async fn a_slow_run_is_told_only_with_a_cause_and_marked_either_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let store = calcifer.maintenance_store();
+        for (byte, execution_ms, degree, marked, shown) in [(1, 10_000, 1, false, false), (2, 60_000, 1, true, false), (3, 60_000, 1, true, false), (4, 60_000, 2, true, true)] {
+            let id = accept_test_run(&calcifer, dir.path(), byte, &format!("k-{byte}"));
+            let began = v1::RunState { id: id.to_string(), number: 1, state: "running".into(), started_at_ms: store::now_ms() as u64, ..Default::default() };
+            store.accept(id.as_str(), "pod-test", &began).unwrap();
+            calcifer.set_bar(&store.run(id.as_str()).unwrap().unwrap(), "pod-test");
+            let measurements = v1::Json::parse(&json!({ "execution": { "degree": degree } }).to_string()).ok();
+            let outcome = v1::Outcome { status: "succeeded".into(), execution_ms, measurements, ..Default::default() };
+            calcifer.slow_at_end(&id, &outcome);
+            store.settle(id.as_str(), &outcome, 1).unwrap();
+            let row = store.run(id.as_str()).unwrap().unwrap();
+            let slow = |warnings: &[Warning]| warnings.iter().any(|warning| warning.code == SLOW_RUN);
+            assert_eq!((slow(&row.warnings), slow(&calcifer.record(&row).unwrap().warnings)), (marked, shown), "run {byte}: {:?}", row.warnings);
+        }
     }
 }

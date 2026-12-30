@@ -1889,6 +1889,9 @@ video.preview.on {
 .status.runs-line p {
   margin: 0;
 }
+.status.runs-line p[role="alert"] {
+  color: var(--bad);
+}
 .status.slow-notice > p:first-child {
   padding-right: 34px;
   color: var(--ood);

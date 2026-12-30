@@ -545,7 +545,8 @@ export function MentionText({
     return map
   }, [extraOptions])
   // What its tool can't use here, as Calcifer said it: struck through, never sent.
-  const told = useElement(asset)?.asset?.unused
+  const boxed = useElement(asset)?.asset
+  const told = boxed?.unused
   const unused = useMemo(() => (told ?? []).filter((one) => one.at === place), [told, place])
   const warning = !tool && !literal && field?.type === "prompt" && value.includes("<") && targetWarning(store, asset, value)
   // Its box's LoRAs' trigger words, drawn where it says them, typed or appended (cl-968).
@@ -1690,7 +1691,7 @@ export function MentionText({
         }}
       />}
       {warning && <p className="unsupported-note" role="alert">{warning}</p>}
-      {!literal && <UnsupportedNote unused={unused} />}
+      {!literal && !boxed?.runs?.refused && <UnsupportedNote unused={unused} />}
     </>
   )
 }
