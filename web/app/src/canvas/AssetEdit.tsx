@@ -22,7 +22,7 @@ import { MentionText } from "./MentionText"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
 import { useClosesInPlace } from "./RenderOnNew"
 import { RenderTime } from "./RenderTime"
-import { activeTakeOf, makes, makingRun, shownOf, valuesOf, watched } from "./shown"
+import { activeTakeOf, makes, makingRun, shownOf, valuesOf, viewedFailedVersion, watched } from "./shown"
 import { shouldShowRenderButton } from "./takeOrder"
 import { isEditPlate, mentionsIn, type Row, rowsIn } from "./text"
 import { UNSUPPORTED, UnsupportedNote } from "./Unsupported"
@@ -834,7 +834,7 @@ export function RenderButton({ name, view }: { name: string; view: NodeRecord })
   // On a finished take it makes one more. A draft that waits is looked at first: nothing is rendered unseen.
   const again = isFramed(view.asset) && Boolean(view.asset?.tool) && !view.ui.hereWords
   if (!again && !shouldShowRenderButton(view)) return null
-  const looked = again ? shownOf(view)?.number : undefined
+  const looked = again ? (viewedFailedVersion(view)?.number ?? shownOf(view)?.number) : undefined
   const waiting = again ? [...drafts].sort((a, b) => b.number - a.number)[0] : undefined
   return (
     <span className="render-at">

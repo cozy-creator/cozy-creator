@@ -1281,10 +1281,10 @@ export class CanvasStore {
     if (!deepEqualDraftValue(cur, next)) this.notify(rec.localName)
   }
 
-  /** What take `take` of box `name` was asked with in `field`, as it was typed, while it's on its way. */
-  sentIn(name: string, take: string, field: string): unknown {
+  /** What take `take` of box `name` was asked with, model and all, as it was typed, while it's on its way. */
+  sentTake(name: string, take: string): DraftTake | undefined {
     const id = this.idOf(name)
-    return id && this.sentDrafts.get(id)?.find((draft) => draft.id === take)?.fields?.[field]
+    return id && this.sentDrafts.get(id)?.find((draft) => draft.id === take)
   }
 
   private setDrafts(id: NodeId, state: NodeDraftState, sent: readonly DraftTake[]) {
@@ -4371,6 +4371,8 @@ export class CanvasStore {
     const inputs = (await this.fetchVersionInputs(id)).get(number)
     const rec = this.getById(id)
     if (!this.active || !rec?.asset || !canDraftNewTake(rec.asset)) return
+    // Somebody has begun to write meanwhile: that's what they want now.
+    if (rec.ui.hereWords) return
     if (!inputs?.fields) return void this.newDraftTake(rec.localName)
     const { seed: _, ...fields } = inputs.fields
     const source = resolveInheritedVersionState({ ...inputs, fields }, this.liveSeedFor(rec), this.tools.get())

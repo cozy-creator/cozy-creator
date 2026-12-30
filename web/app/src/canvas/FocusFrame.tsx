@@ -269,8 +269,19 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     const measure = () => setBelowHeight(held.firstElementChild?.scrollHeight ?? 0)
     measure()
     const observer = new ResizeObserver(measure)
-    for (const child of [held, ...held.children]) observer.observe(child)
-    return () => observer.disconnect()
+    // What it holds comes and goes, and only its whole height says how much room it wants.
+    const parts = held.firstElementChild
+    const watch = () => {
+      observer.disconnect()
+      for (const part of [held, ...(parts ? [parts, ...parts.children] : [])]) observer.observe(part)
+    }
+    watch()
+    const changes = new MutationObserver(watch)
+    if (parts) changes.observe(parts, { childList: true })
+    return () => {
+      observer.disconnect()
+      changes.disconnect()
+    }
   }, [hangs, full])
   useLayoutEffect(() => {
     if (cropping) reset()

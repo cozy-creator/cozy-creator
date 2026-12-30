@@ -18,7 +18,7 @@ import { ratioWords } from "./ratios"
 import { RunsLine } from "./RunsLine"
 import { ratioOf } from "./shown"
 import type { NodeRecord } from "./state"
-import { TakeDetails } from "./TakeDetails"
+import { TakeWords } from "./TakeWords"
 import { ToolName } from "./ToolLine"
 import "./FocusSettings.css"
 
@@ -111,7 +111,7 @@ export function FocusSettings({ name, view, vm, onToggleCrop }: { name: string; 
   if (!vm.showToolLine)
     return (
       <>
-        {vm.showTakeDetails && <TakeDetails name={name} view={view} versionNumber={vm.inspectedVersion} />}
+        <TakeWords name={name} view={view} number={vm.inspectedVersion} />
         {status}
       </>
     )
