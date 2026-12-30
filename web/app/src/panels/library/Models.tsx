@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useDeferredValue, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router-dom"
+import { accountQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useTo } from "../../app/Shell"
 import type { ModelCheckpoint, ModelDetail, ModelEdit, Submitted } from "../../api/calcifer"
@@ -9,7 +10,7 @@ import { NSFW, Tags, isNsfw, useShowNsfw } from "../../ui/Tags"
 import { Confirm, Failure, Section, useAsk, useDevMode, useSignedIn } from "../common"
 import { bytes, shown, stamp } from "../format"
 import { OnMachine } from "../machines/OnMachine"
-import { LibraryFrame } from "./Library"
+import { LibraryFrame, SeesPublic } from "./Library"
 import { useOffsetList } from "./usePagedList"
 
 const MODELS_PAGE = 50
@@ -43,6 +44,7 @@ export function Models() {
       <div className="row center">
         <input className="field wide" aria-label="Search models" placeholder="Search models, tags, or org/name" spellCheck={false} value={typed} onChange={(event) => setTyped(event.target.value)} />
       </div>
+      <SeesPublic />
       <Failure error={error} lead="Couldn't search models" />
       {pages?.some((page) => page.kept) && <p className="muted">{SEEN_HERE}</p>}
       <ul className={updating ? "list is-updating" : "list"}>
@@ -53,13 +55,14 @@ export function Models() {
               <Link to={to(`models/${encodeURIComponent(found.model)}`)}>
                 <b>{shown(found.model)}</b>
                 <small>
-                  {[found.private ? "private" : found.release, found.family, found.lanes.join(", "), found.author?.name].filter(Boolean).join(" · ")}{" "}
+                  {[found.private && "private", found.family, found.author?.name].filter(Boolean).join(" · ")}{" "}
                   <Tags tags={found.tags} />
                 </small>
               </Link>
             </li>
           ))}
       </ul>
+      {!loaded && !error && <p className="muted">Loading…</p>}
       {loaded && !updating && !models.length && <p className="muted">{q ? `No models match “${q}”.` : "No models to show."}</p>}
       {hasMore && (
         <button type="button" className="tb" disabled={loadingMore} onClick={loadMore}>
@@ -153,13 +156,6 @@ function DeleteCheckpoint({ name, checkpoint, onDone }: { name: string; checkpoi
   )
 }
 
-/** Where a model's family comes from, as a person reads it. */
-function familyLine(detail: ModelDetail): string | undefined {
-  if (!detail.family) return detail.kind === "lora" ? "No family set (a LoRA needs one to run)" : undefined
-  if (detail.family_from === "weights") return `${detail.family} (read from its weights)`
-  return detail.weights_family ? `${detail.family} (set by its owner; its weights say ${detail.weights_family})` : `${detail.family} (set by its owner)`
-}
-
 /** Its owner's family and tags. Picking "from its weights" (or none) clears the label; a checkpoint needs no family, a LoRA one to run. */
 function Labels({ name, detail }: { name: string; detail: ModelDetail }) {
   const { client } = useConnection()
@@ -234,7 +230,6 @@ function Releases({ detail, signedIn, onDone }: { detail: ModelDetail; signedIn:
                 <td className="nm">{at === 0 ? `${release.version}${release.visibility === "private" ? " (private)" : ""}` : ""}</td>
                 <td className="nm">{lane.lane}</td>
                 <td>{bytes(lane.bytes)}</td>
-                <td>{lane.kinds?.join(", ")}</td>
                 <td>{at === 0 && release.created_at ? stamp(release.created_at) : ""}</td>
                 <td className="end">
                   {at === 0 && signedIn && detail.checkpoints.length > 0 && release.visibility === "public" && (
@@ -292,8 +287,13 @@ export function ModelDrawer() {
   const [quantizePackage, setQuantizePackage] = useState("")
   const remove = useAsk()
   const member = Boolean(data?.checkpoints.length)
+  const { data: who } = useQuery(accountQuery(client))
+  // Also with no checkpoint left in it.
+  const mine = member || Boolean(who && [who.account, ...who.orgs].includes(name.split("/")[0]))
   const lanes = [...new Set(data?.releases.flatMap((row) => row.lanes.map((held) => held.lane)))]
   const model = release ? `${name}@${release}` : name
+  const from = data?.source?.replace(/^hf:\/\/([^@]+).*$/, "https://huggingface.co/$1")
+  const page = from?.startsWith("https://") ? from : undefined
 
   return (
     <LibraryFrame on="models" title={shown(name)} back={to("models")}>
@@ -301,9 +301,10 @@ export function ModelDrawer() {
       {data?.kept && <p className="muted">The Hub isn&apos;t answering. This is what this computer has seen of it. There may be newer versions.</p>}
       {data && (
         <p className="muted">
-          {[familyLine(data), data.author && `by ${data.author.name}${data.author.parked ? " (not claimed)" : ""}`, data.triggers?.length && `${data.triggers.length > 1 ? "triggers" : "trigger"}: ${data.triggers.map((trigger) => `“${trigger}”`).join(", ")}`, data.strength !== undefined && data.strength !== null && `strength ${data.strength}`, data.source && `from ${data.source}`]
+          {[data.family ?? (data.kind === "lora" && "No family set, so it can't run"), data.author && `by ${data.author.name}`, data.triggers?.length && `${data.triggers.length > 1 ? "triggers" : "trigger"}: ${data.triggers.map((trigger) => `“${trigger}”`).join(", ")}`, data.strength !== undefined && data.strength !== null && `strength ${data.strength}`]
             .filter(Boolean)
-            .join(" · ")}{" "}
+            .join(" · ")}{page && " · "}
+          {page && <a className="more" href={page} target="_blank" rel="noreferrer noopener">Its page</a>}{" "}
           {!member && <Tags tags={data.tags} />}
         </p>
       )}
@@ -312,11 +313,11 @@ export function ModelDrawer() {
           <Labels name={name} detail={data} />
         </Section>
       )}
-      <Section title="Download">
+      {data && <Section title="Download">
         <div className="row center">
           <select className="field" aria-label="Release" value={release} onChange={(event) => setRelease(event.target.value)}>
             <option value="">Newest release</option>
-            {data?.releases.map((row) => (
+            {data.releases.map((row) => (
               <option key={row.version} value={row.version}>
                 {row.version}
               </option>
@@ -338,8 +339,8 @@ export function ModelDrawer() {
           ask={(body, key) => client.job("cozy/model_download", body, key)}
           onDone={follow}
         />
-      </Section>
-      {!data?.kept && <Section title="Releases">{data && <Releases detail={data} signedIn={signedIn} onDone={again} />}</Section>}
+      </Section>}
+      {data && !data.kept && <Section title="Releases"><Releases detail={data} signedIn={signedIn} onDone={again} /></Section>}
       {signedIn && (
         <>
           {dev && (
@@ -373,7 +374,7 @@ export function ModelDrawer() {
               )}
             </>
           )}
-          <Section title="Delete">
+          {mine && <Section title="Delete">
             <Confirm
               label={`Delete ${shown(name)}`}
               disabled={remove.busy}
@@ -388,7 +389,7 @@ export function ModelDrawer() {
               }
             />
             <Failure error={remove.error} lead="Couldn't delete the model" />
-          </Section>
+          </Section>}
         </>
       )}
     </LibraryFrame>

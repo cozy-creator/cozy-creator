@@ -6,7 +6,7 @@ import { useTo } from "../../app/Shell"
 import { Tags } from "../../ui/Tags"
 import { Failure, Section } from "../common"
 import { bytes, shown, stamp } from "../format"
-import { LibraryFrame } from "./Library"
+import { LibraryFrame, SeesPublic } from "./Library"
 import { useOffsetList } from "./usePagedList"
 
 const DATASETS_PAGE = 50
@@ -36,6 +36,7 @@ export function Datasets() {
           onChange={(event) => setTyped(event.target.value)}
         />
       </div>
+      <SeesPublic />
       <Failure error={error} lead="Couldn't load datasets" />
       <ul className={updating ? "list is-updating" : "list"}>
         {datasets.map((ds) => {
@@ -60,6 +61,7 @@ export function Datasets() {
           )
         })}
       </ul>
+      {!loaded && !error && <p className="muted">Loading…</p>}
       {loaded && !updating && !datasets.length && <p className="muted">{q ? `No datasets match “${q}”.` : "No datasets to show."}</p>}
       {hasMore && (
         <button type="button" className="tb" disabled={loadingMore} onClick={loadMore}>

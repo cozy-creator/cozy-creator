@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useEffect, useState } from "react"
-import { Link } from "react-router-dom"
+import { Link, useNavigate } from "react-router-dom"
 import { projectsQuery } from "../api/queries"
 import { projectPath } from "../app/project"
 import { useByUse } from "../app/projectUse"
@@ -15,6 +15,7 @@ const FINDS = 8
 export function Projects() {
   const { client } = useConnection()
   const queries = useQueryClient()
+  const navigate = useNavigate()
   const { data, error } = useQuery(projectsQuery(client))
   const [find, setFind] = useState("")
 
@@ -41,6 +42,7 @@ export function Projects() {
           autoFocus
           value={find}
           onChange={(event) => setFind(event.target.value)}
+          onKeyDown={(event) => { if (event.key === "Enter" && words && listed.length) navigate(projectPath(listed[0])) }}
         />
       )}
       <ul className="list">

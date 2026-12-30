@@ -156,6 +156,7 @@ export function Confirm({
   onYes: () => void
 }) {
   const [asking, setAsking] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
   return (
     <>
       <button type="button" className={`tb ${danger ? "danger" : ""}`} disabled={disabled} aria-expanded={asking} onClick={() => setAsking(!asking)}>
@@ -165,7 +166,10 @@ export function Confirm({
         {asking && (
           <m.div
             key="confirm"
+            ref={box}
             className="confirm-wrap"
+            // At a drawer's end it opens below what's shown.
+            onAnimationComplete={() => box.current?.scrollIntoView({ block: "nearest" })}
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}

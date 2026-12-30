@@ -67,7 +67,6 @@ import type {
   Open,
   Opened,
   OrgClaim,
-  PackageDetail,
   PackageSearch,
   Play,
   ProjectAddress,
@@ -308,7 +307,6 @@ const machine = (name: string) => `/v1/machines/${encodeURIComponent(name)}`
 // `org/name` on the wire; a first-party name has no owner, and its org is `_`.
 const orgOf = (name: string) => encodeURIComponent(name.includes("/") ? name.slice(0, name.indexOf("/")) : "_")
 const baseOf = (name: string) => encodeURIComponent(name.slice(name.indexOf("/") + 1))
-const pkg = (name: string) => `/v1/packages/${orgOf(name)}/${baseOf(name)}`
 const model = (name: string) => `/v1/models/${orgOf(name)}/${baseOf(name)}`
 const dataset = (name: string) => `/v1/datasets/${orgOf(name)}/${baseOf(name)}`
 
@@ -1210,22 +1208,6 @@ export class Client {
 
   packages(q: string, limit: number, signal?: AbortSignal): Promise<PackageSearch> {
     return this.json(`/v1/packages?limit=${limit}${q ? `&q=${encodeURIComponent(q)}` : ""}`, { signal })
-  }
-
-  package(name: string, signal?: AbortSignal): Promise<PackageDetail> {
-    return this.json(pkg(name), { signal })
-  }
-
-  yank(name: string, release: string): Promise<unknown> {
-    return this.write("POST", `${pkg(name)}/releases/${encodeURIComponent(release)}/yank`, {})
-  }
-
-  unyank(name: string, release: string): Promise<unknown> {
-    return this.json(`${pkg(name)}/releases/${encodeURIComponent(release)}/yank`, { method: "DELETE" })
-  }
-
-  deletePackage(name: string): Promise<unknown> {
-    return this.json(pkg(name), { method: "DELETE" })
   }
 
   // Models
