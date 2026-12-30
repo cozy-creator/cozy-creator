@@ -325,13 +325,19 @@ impl Drop for BusyTimeoutGuard<'_> {
     }
 }
 
-/// Whether another program holds the write lock this moment, asked with no wait: `conn` takes it, and lets it go at once.
+/// Whether another program holds the write lock this moment, asked with no wait: `conn` takes it, and lets it go at once. One that only reads
+/// (`reader`) is refused that lock whoever has it, so it may for the asking.
 pub(crate) fn locked_elsewhere(conn: &Connection) -> bool {
     let busy = |e: rusqlite::Error| matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked));
     let Ok(_guard) = BusyTimeoutGuard::zero(conn) else {
         return false;
     };
-    conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err_and(busy)
+    let reads = conn.pragma_query_value(None, "query_only", |row| row.get(0)).unwrap_or(false);
+    let only = |on: bool| if reads { let _ = conn.pragma_update(None, "query_only", on); };
+    only(false);
+    let locked = conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err_and(busy);
+    only(true);
+    locked
 }
 
 /// Open an existing current-format project. Read-only validation precedes every writable pragma.
