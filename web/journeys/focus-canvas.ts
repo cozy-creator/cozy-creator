@@ -858,6 +858,10 @@ test("one more of an older take is asked for with its own words, a double click 
     await render.dblclick()
     await expect(stop).toBeVisible()
     await expect(focus.locator(".making-words")).toHaveText("A red boat.")
+    // What it's asked with stands below it, where its draft had its settings.
+    const said = focus.getByRole("region", { name: "What it's asked with" })
+    await expect(said.locator(".tw-prompt > p")).toHaveText("A red boat.")
+    await expect(said.locator('[data-fact="Model"]')).toContainText("FLUX.3 Klein")
     await expect.poll(() => runs.length).toBe(1)
     await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/A red boat\./)
     expect(runCozy(["get", "boat"], scratch.projectDir)).not.toMatch(/seed: 7/)
