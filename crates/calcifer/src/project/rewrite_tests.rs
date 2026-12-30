@@ -1514,7 +1514,10 @@ fn a_draft_goes_with_the_take_made_of_it() {
             assert!(answer.status().is_success(), "{path}: {}", answer.text().await.unwrap());
         };
         // A setting changed since is its own: it stays with it. As it was made, it goes once it's left.
+        let made = || project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().find(|draft| draft.id == mine).unwrap().made).unwrap();
+        assert_eq!(made().as_ref(), Some(&take));
         page("", json!({"fields": {"duration_s": 7}})).await;
+        assert_eq!(made(), None, "it says more by now");
         page(&format!("/drafts/{noon}"), json!({"active": true})).await;
         assert_eq!(drafts(), BTreeMap::from([(noon.clone(), true), (mine.clone(), false)]));
         let kept = project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().find(|draft| draft.id == mine).unwrap().fields).unwrap();

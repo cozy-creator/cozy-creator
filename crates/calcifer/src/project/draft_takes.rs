@@ -41,6 +41,8 @@ pub(super) type Revs = BTreeMap<String, u64>;
 pub(super) const OPEN: &str = "open";
 pub(super) const KEPT: &str = "kept";
 /// What a draft said when a take was made of it that is there by now.
+const SAID: &str = "made_said";
+/// That take.
 const MADE: &str = "made";
 /// What a box holds whichever draft is open.
 pub(super) const OF_BOX: [&str; 11] = [NODE_KIND, ASSET_TYPE, "description", "character", VIDEO_TIMELINE, STARRED, "approved", SELECTED_VERSION, SELECTED_VERSION_ID, "face_identity", DRAFTS];
@@ -55,8 +57,13 @@ pub(super) fn rev() -> u64 {
 /// Its drafts, newest first. One that can't be read is left out, and stays kept.
 pub(super) fn list(held: &Boxed) -> Vec<Draft> {
     let open = open_of(held);
-    let read = |(id, said): (&String, &Value)| match serde_json::from_value::<Draft>(said.clone()) {
-        Ok(draft) => Some(Draft { id: id.clone(), active: open == Some(id), ..draft }),
+    let read = |(id, kept): (&String, &Value)| match serde_json::from_value::<Draft>(kept.clone()) {
+        Ok(draft) => {
+            let active = open == Some(id);
+            let still = || if active { let (tool, fields) = said(held); says(tool.as_deref(), &fields) } else { says(draft.tool.as_deref(), &draft.fields) };
+            let made = draft.made.clone().filter(|_| kept.get(SAID).and_then(Value::as_str).is_some_and(|said| said == still()));
+            Some(Draft { id: id.clone(), active, made, ..draft })
+        }
         Err(error) => {
             tracing::warn!(draft = %id, "a box's draft can't be read, so it isn't shown: {}", super::unparsed(&error));
             None
@@ -106,7 +113,7 @@ fn changed(held: &mut Boxed, change: impl FnOnce(&mut Option<String>, &mut Map<S
 fn stored(draft: &Draft) -> Value {
     let mut said = serde_json::to_value(draft).expect("a draft is JSON");
     let fields = said.as_object_mut().expect("a draft's fields");
-    ["id", "active"].map(|field| fields.remove(field));
+    ["id", "active", MADE].map(|field| fields.remove(field));
     fields.retain(|_, value| !value.is_null());
     said
 }
@@ -114,8 +121,8 @@ fn stored(draft: &Draft) -> Value {
 fn put_in(held: &mut Boxed, draft: &Draft) {
     changed(held, |_, drafts| {
         let mut said = stored(draft);
-        if let Some(made) = drafts.get(&draft.id).and_then(|was| was.get(MADE)) {
-            said[MADE] = made.clone();
+        for part in [MADE, SAID] {
+            if let Some(made) = drafts.get(&draft.id).and_then(|was| was.get(part)) { said[part] = made.clone(); }
         }
         drafts.insert(draft.id.clone(), said);
     });
@@ -156,7 +163,8 @@ pub(super) fn landed(folder: &Folder, name: &str, take: &str, drafted: &Drafted)
     folder.edit(|written| {
         if let Ok(held) = written.get_mut(name) {
             changed(held, |_, drafts| if let Some(Value::Object(draft)) = drafts.get_mut(&drafted.id) {
-                draft.insert(MADE.to_owned(), json!(drafted.said));
+                draft.insert(MADE.to_owned(), json!(take));
+                draft.insert(SAID.to_owned(), json!(drafted.said));
             });
         }
         Ok(())
@@ -174,7 +182,7 @@ pub(super) fn settle(folder: &Folder) -> Result<(), Error> {
 fn settled(folder: &Folder, there: Option<&str>) -> Result<(), Error> {
     let done = |held: &Boxed, going: &BTreeSet<String>| -> Vec<String> {
         let made = |(id, draft): (&String, &Value)| {
-            let made = draft.get(MADE)?.as_str()?;
+            let made = draft.get(SAID)?.as_str()?;
             let draft: Draft = serde_json::from_value(draft.clone()).ok()?;
             (!is_open(held, id) && !going.contains(id) && says(draft.tool.as_deref(), &draft.fields) == made).then(|| id.clone())
         };
@@ -207,7 +215,7 @@ fn next_number(held: &Boxed, lock: &Lock) -> u32 {
 fn bare(drafts: &Value) -> Value {
     let mut bare = drafts.clone();
     for draft in bare.get_mut(KEPT).and_then(Value::as_object_mut).into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut) {
-        draft.remove(MADE);
+        [MADE, SAID].map(|part| draft.remove(part));
         draft.get_mut("fields").and_then(Value::as_object_mut).map(|fields| fields.remove(ENHANCED));
     }
     bare
@@ -226,7 +234,7 @@ pub(super) fn taken_back(prose: &Prose, found: &Value, wanted: &Value, now: &Val
             back[KEPT][id] = held.clone();
         } else if let Some(draft) = back.get_mut(KEPT).and_then(|kept| kept.get_mut(id)) {
             if let Some(rewrites) = held.get("fields").and_then(|fields| fields.get(ENHANCED)) { draft["fields"][ENHANCED] = rewrites.clone(); }
-            if let Some(made) = held.get(MADE) { draft[MADE] = made.clone(); }
+            for part in [MADE, SAID] { if let Some(made) = held.get(part) { draft[part] = made.clone(); } }
         }
     }
     // One that comes back has its rewrite with it.
@@ -394,6 +402,7 @@ fn written_in(written: &mut Written, lock: &Lock, write: &DraftWrite) -> Result<
         at_ms: was.as_ref().map_or_else(super::now_ms, |was| was.at_ms),
         active: false,
         from: write.from.clone(),
+        made: None,
         tool: write.tool.clone(),
         fields: write.fields.clone(),
     };
@@ -691,7 +700,7 @@ fn beside(conn: &Connection) -> store::Result<Option<(Vec<(String, String, Draft
         };
         super::video_timeline::upgrade_fields_map(&mut fields);
         let own = if is_id(&id) { id.clone() } else { new_id() };
-        found.push((row.get(0)?, id, Draft { id: own, number: row.get(2)?, at_ms: row.get(3)?, active: row.get(4)?, from: None, tool, fields }));
+        found.push((row.get(0)?, id, Draft { id: own, number: row.get(2)?, at_ms: row.get(3)?, active: row.get(4)?, from: None, made: None, tool, fields }));
     }
     Ok(Some((found, unread)))
 }

@@ -1127,7 +1127,11 @@ at_ms: number, active: boolean,
 /**
  * The assistant's answer that wrote it. None: a person did.
  */
-from?: string | null, tool: string | null, fields: { [key in string]: JsonValue }, };
+from?: string | null,
+/**
+ * The take that was made of it (`Runs::draft`), as long as it says no more than that. Calcifer's to say.
+ */
+made?: string | null, tool: string | null, fields: { [key in string]: JsonValue }, };
 
 /**
  * `PATCH /v1/projects/{id}/assets/{name}/drafts/{draft}`: what it names of this draft, open or not, as `AssetPatch` does of a box.

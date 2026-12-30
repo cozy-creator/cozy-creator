@@ -1563,6 +1563,9 @@ pub struct Draft {
     /// The assistant's answer that wrote it. None: a person did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// The take that was made of it (`Runs::draft`), as long as it says no more than that. Calcifer's to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<String>,
     pub tool: Option<String>,
     #[serde(default)]
     pub fields: Map<String, Value>,
