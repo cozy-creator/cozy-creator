@@ -3616,6 +3616,181 @@ pub(crate) mod tests {
         }
     }
 
+    // TRIAL ONLY (xs-300): two takes of a long shot and another box, asked for together before an update.
+    const TAKES: &str = "/tmp/xs300-takes";
+
+    fn takes_scenes() -> Vec<(String, u32)> { (1..=8).flat_map(|round| ["starting", "dividing"].map(|scene| (format!("{scene}-{round}"), round))).collect() }
+
+    fn takes_machine(api: &std::sync::Arc<crate::api::Api>, dir: &std::path::Path, serves: bool) -> std::sync::Arc<crate::compute_machine::tests::Told> {
+        use crate::compute_machine::tests::FakeMachine;
+        let address = "in-process://rental".to_owned();
+        let machine = FakeMachine::serving(&address);
+        let told = machine.told.clone();
+        if !serves {
+            api.calcifer.maintenance_store().put_machine(&rented(dir, "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+            return told;
+        }
+        let endpoint = crate::store::Endpoint { worker_id: "rental".into(), address, addresses: vec![], pin: [0; 32] };
+        let row = crate::store::MachineRow { endpoint: Some(endpoint), ..rented(dir, "rental", ::api::calcifer::MachineState::Ready) };
+        api.calcifer.put_machine_with_link(&row, crate::link::Link::from_machine(std::sync::Arc::new(machine))).unwrap();
+        api.machines.watch(&api.calcifer.maintenance_store().machine("rental").unwrap().unwrap());
+        told
+    }
+
+    fn takes_runs(api: &crate::api::Api, id: &str) -> Vec<crate::store::RunRow> {
+        use crate::store::RunJournal as _;
+        let mut all = api.calcifer.project_store(id).unwrap().runs(&crate::store::RunFilter { limit: 50, ..Default::default() }).unwrap().0;
+        all.sort_by_key(|run| run.number);
+        all
+    }
+
+    fn takes_said(api: &crate::api::Api, id: &str, when: &str) {
+        for run in takes_runs(api, id) {
+            let goes = api.calcifer.prompt(&run).ok().and_then(|prompt| prompt.goes).map(|goes| (goes.count(), goes.divide, goes.made.len()));
+            eprintln!("SEEN {when}: {} {} {:?} attempt {} goes {goes:?} {:?}", run.number, run.target, run.state, run.attempt, run.reason.as_ref().map(|why| &why.message));
+        }
+    }
+
+    /// `scene`: "starting", its rental isn't up yet and all of it is queued; "dividing", Qwen4 is at the first words.
+    #[test]
+    fn takes_are_asked_for() {
+        deep(async {
+            for scene in takes_scenes() {
+                let (scene, round) = (scene.0.as_str(), scene.1);
+                let dir = std::path::Path::new(TAKES).join(scene);
+                std::fs::create_dir_all(&dir).unwrap();
+                let (api, base, id) = film_of(offline(&dir), &dir).await;
+                takes_machine(&api, &dir, { let _ = round; scene.starts_with("dividing") });
+                let post = async |route: &str, key: &str, body: serde_json::Value| {
+                    let answer = reqwest::Client::new().post(format!("{base}/v1/projects/{id}/{route}")).header("idempotency-key", key).json(&body).send().await.unwrap();
+                    let (status, words) = (answer.status(), answer.text().await.unwrap());
+                    assert!(status.is_success(), "{route}: {words}");
+                };
+                post("assets", "long", serde_json::json!({"name": "Long", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A fox runs through snow.", "duration_s": 30}})).await;
+                post("assets", "boat", serde_json::json!({"name": "Boat", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A boat leaves the quay.", "duration_s": 5}})).await;
+                post("runs", "asked", serde_json::json!({"names": ["Long", "Boat"], "n": 2, "on": ["rental"], "no_enhance": false})).await;
+                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                takes_said(&api, &id, scene);
+                std::fs::write(dir.join("id"), &id).unwrap();
+                api.down().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn takes_go_on() {
+        deep(async {
+            let mut wrong = vec![];
+            for scene in takes_scenes() {
+                let (scene, round) = (scene.0.as_str(), scene.1);
+                let dir = std::path::Path::new(TAKES).join(scene);
+                let id = std::fs::read_to_string(dir.join("id")).unwrap();
+                let api = offline(&dir);
+                let base = served(&api).await;
+                let told = takes_machine(&api, &dir, true);
+                crate::project::resume(&api);
+                let (mut done, mut divided) = (std::collections::BTreeSet::new(), 0);
+                let mut words: std::collections::BTreeMap<u64, Vec<(u32, String)>> = Default::default();
+                let begun = std::time::Instant::now();
+                let mut quiet = std::time::Instant::now();
+                let over = || api.calcifer.project_store(&id).is_ok() && { let all = takes_runs(&api, &id); all.iter().all(|run| run.state == crate::store::State::Settled) && all.iter().filter(|run| run.target.contains("minimax-h3/generate")).count() >= 4 };
+                while begun.elapsed().as_secs() < 150 && quiet.elapsed().as_secs() < if over() { 4 } else { 25 } {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    if api.calcifer.project_store(&id).is_err() { continue }
+                    for run in takes_runs(&api, &id) {
+                        if run.state != crate::store::State::Accepted || !done.insert((run.number, run.attempt)) { continue }
+                        quiet = std::time::Instant::now();
+                        let payload: serde_json::Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+                        if run.target.contains("prompt-enhancer/divide") {
+                            // Others that wait have time to go without theirs.
+                            tokio::time::sleep(std::time::Duration::from_millis([3000, 0, 700, 1500][round as usize % 4])).await;
+                            divided += 1;
+                            let segments: Vec<_> = (1..=payload["segments"].as_array().unwrap().len())
+                                .map(|n| serde_json::json!({"happens": format!("Words {divided} step {n}"), "ends": format!("It stops at {n}"), "in_picture": ["the red fox"], "place_in_picture": true})).collect();
+                            api.calcifer.ended_here(&run.id, Ok(serde_json::json!({"same": {"people": ["A red fox"], "place": "Deep snow"}, "segments": segments, "warnings": []})));
+                            continue;
+                        }
+                        if run.target.contains("prompt-enhancer") {
+                            let of = payload["prompt"].as_str().map(str::to_owned).unwrap_or_else(|| payload["prompt"].to_string());
+                            api.calcifer.ended_here(&run.id, Ok(serde_json::json!({"prompt": format!("Rewritten {}: {of}", run.number), "enhanced_prompt": format!("Rewritten {}: {of}", run.number)})));
+                            continue;
+                        }
+                        words.entry(run.number).or_default().push((run.attempt, sent_prompt(&run)));
+                        let made = ["video", "latents"].map(|output| {
+                            let bytes = format!("{output} of run {} go {}", run.number, run.attempt);
+                            told.made.lock().unwrap().insert((run.sent_id().as_str().to_owned(), output.to_owned()), bytes.clone().into());
+                            let media_type = if output == "video" { "video/mp4" } else { "application/x-safetensors" };
+                            ::api::machine::Product { output: output.into(), rev: 1, length: bytes.len() as u64, digest: Shooting::hash(&bytes), media_type: media_type.into(), ..Default::default() }
+                        });
+                        let goes = api.calcifer.prompt(&run).unwrap().goes;
+                        let ends = goes.as_ref().map_or(120, |_| serde_json::from_value::<Vec<u32>>(serde_json::json!([294, 583, 720])).unwrap()[(words[&run.number].len() - 1).min(2)]);
+                        let result = serde_json::json!({"video": {"num_frames": ends}}).to_string();
+                        use crate::store::RunJournal as _;
+                        let outputs = if goes.is_some() { made.to_vec() } else { made[..1].to_vec() };
+                        let outcome = ::api::machine::Outcome { status: "succeeded".into(), result: ::api::machine::Json::parse(result).ok(), outputs, execution_ms: 100, ..Default::default() };
+                        // Every other round its film is on its way here for a while.
+                        if goes.is_some() && round % 2 == 1 {
+                            let key = (run.sent_id().as_str().to_owned(), "video".to_owned());
+                            told.slow.send_modify(|slow| drop(slow.insert(key.clone())));
+                            let told = told.clone();
+                            tokio::spawn(async move { tokio::time::sleep(std::time::Duration::from_millis(1500)).await; told.slow.send_modify(|slow| drop(slow.remove(&key))) });
+                        }
+                        // Nothing is on its way there as it's noted that this is made: from then on, nobody may ask for it.
+                        let (.., sending) = api.calcifer.machine("rental").unwrap();
+                        let _none_goes = sending.lock().await;
+                        told.sent.lock().unwrap().push(format!("MADE {}", run.sent_id().as_str()));
+                        let events = api.calcifer.project_store(&id).unwrap().settle(run.id.as_str(), &outcome, 1).unwrap();
+                        api.calcifer.publish(&run.id, events);
+                        api.calcifer.wake(&run.id);
+                    }
+                }
+                takes_said(&api, &id, &format!("{scene}, after"));
+                for (run, all) in &words { for (attempt, said) in all { eprintln!("SEEN {scene} words of {run}, go {attempt}: {}", said.replace('\n', " ").chars().take(240).collect::<String>()); } }
+                let sent = told.sent.lock().unwrap().clone();
+                let named: std::collections::BTreeMap<String, String> = takes_runs(&api, &id).iter().map(|run| {
+                    let long = api.calcifer.prompt(run).is_ok_and(|prompt| prompt.goes.is_some());
+                    (run.id.as_str().to_owned(), format!("{}{}", if long { "Long" } else if run.target.contains("generate") { "Boat" } else if run.target.contains("divide") { "divide" } else { "rewrite" }, run.number))
+                }).collect();
+                let (mut order, mut seen, mut over, mut films) = (vec![], std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), std::collections::BTreeMap::new());
+                for one in &sent {
+                    let made = one.strip_prefix("MADE ");
+                    let id = made.unwrap_or(one);
+                    let (run, part) = id.split_once('~').unwrap_or((id, "1"));
+                    let part = format!("{} part {part}", named.get(run).map_or(run, String::as_str));
+                    if made.is_some() { *films.entry(part.clone()).or_insert(0) += 1; over.insert(id); order.push(format!("[made {part}]")); continue }
+                    if over.contains(id) { wrong.push(format!("{scene}: {part} was asked for after it was made")); order.push(format!("{part} AFTER IT WAS MADE")); continue }
+                    order.push(if seen.insert(id) { part } else { format!("{part} (again)") });
+                }
+                eprintln!("ORDER {scene}: {}", order.join(" > "));
+                if films.values().any(|count| *count != 1) || films.keys().filter(|part| part.starts_with("Long")).count() != 6 { wrong.push(format!("{scene}: films {films:?}")); }
+                let http = reqwest::Client::new();
+                for (name, long) in [("Long", true), ("Boat", false)] {
+                    let page: serde_json::Value = http.get(format!("{base}/v1/projects/{id}/assets/{name}")).send().await.unwrap().json().await.unwrap();
+                    let takes = page["asset"]["prefixes"].as_array().cloned().unwrap_or_default();
+                    let films: Vec<String> = takes.iter().filter_map(|take| std::fs::read_to_string(dir.join("film").join(take["main"]["path"].as_str()?)).ok()).collect();
+                    eprintln!("SEEN {scene} {name}: {} takes, films {films:?}", takes.len());
+                    let different: std::collections::BTreeSet<_> = films.iter().collect();
+                    if takes.len() != 2 || different.len() != 2 { wrong.push(format!("{scene} {name}: {} takes, films {films:?}: {page}", takes.len()).chars().take(900).collect()); }
+                    if long {
+                        let mut whose = std::collections::BTreeSet::new();
+                        let longs: Vec<_> = takes_runs(&api, &id).into_iter().filter(|run| run.target.contains("minimax-h3/generate") && api.calcifer.prompt(run).unwrap().goes.is_some()).collect();
+                        if longs.len() != 2 { wrong.push(format!("{scene}: {} long runs", longs.len())); }
+                        for run in longs {
+                            let said = words.get(&run.number).cloned().unwrap_or_default();
+                            let mine = (1..=9).find(|k| said.iter().enumerate().all(|(at, (_, words))| words.contains(&format!("Words {k} step {}.", at + 1)))).filter(|_| !said.is_empty());
+                            let count = api.calcifer.prompt(&run).unwrap().goes.unwrap().count();
+                            match mine { Some(k) if said.len() == count && whose.insert(k) => {} _ => wrong.push(format!("{scene}: run {} of {count} goes had {} with {mine:?}: {said:?}", run.number, said.len()).chars().take(700).collect()) }
+                        }
+                    }
+                }
+                api.down().await.unwrap();
+            }
+            for one in &wrong { eprintln!("WRONG {one}"); }
+            assert!(wrong.is_empty(), "{} things are wrong", wrong.len());
+            eprintln!("ALL OK");
+        });
+    }
+
     fn said_short(run: &::api::calcifer::Run) -> &str {
         run.warnings.iter().find(|warning| warning.code == ::api::calcifer::goes::SHORT).map_or("", |warning| warning.message.as_str())
     }
