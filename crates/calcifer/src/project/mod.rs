@@ -55,6 +55,8 @@ pub(crate) mod files_room_tests;
 #[cfg(test)]
 mod called_models_tests;
 #[cfg(test)]
+mod stuck_tests;
+#[cfg(test)]
 mod owed_tests;
 #[cfg(test)]
 mod picture_size_tests;
@@ -68,6 +70,8 @@ mod video_timeline_tests;
 mod director_tests;
 #[cfg(test)]
 mod old_boxes_tests;
+#[cfg(test)]
+mod broken_names_tests;
 #[cfg(test)]
 mod director_loop_tests;
 #[cfg(test)]
@@ -2969,21 +2973,25 @@ fn known_packages(api: &Arc<Api>, doc: &Doc, dir: &FsPath) -> HeardOf {
         .collect()
 }
 
-/// What asset `i`'s text mentions that its tool can't use, as its binder finds it: none until its package is heard of.
-fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
+/// What asset `i`'s words name that its tool can't use, and all that a render of it is refused for, as its binder finds it (`binder::judged`): nothing
+/// until its package is heard of. A timeline's shots are each bound as they're made.
+fn judged_of(reading: &Reading, i: usize) -> (Vec<Unused>, Vec<binder::Broken>) {
     let Reading { doc, lock, stand, known, .. } = *reading;
     // Its words can't be made at all, which is said by itself (`box_runs`).
     if doc.assets[i].refused.is_some() {
-        return vec![];
+        return Default::default();
     }
     let target = doc.target(i);
     let Some((heard, callable)) = known.get(&target).filter(|_| doc.makes(i) && doc.tool(i).is_none()).and_then(|heard| Some((heard, heard.callable.as_ref()?))) else {
-        return vec![];
+        return Default::default();
     };
-    let fields = doc.inputs_for(i, callable);
+    let plan = doc.assets[i].video_timeline.as_ref();
+    let mut fields = doc.inputs_for(i, callable);
+    video_timeline::shoot_fields(plan, callable, &mut fields);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
     let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None };
-    binder::unused(&call)
+    let (unused, broken) = binder::judged(&call);
+    (unused, if video_timeline::uses_timeline_executor(plan, None) { vec![] } else { broken })
 }
 
 /// The models asset `i`'s tool chose for it by its own rules (cl-1281): each slot of its function whose needs rule holds for the request a
@@ -3051,13 +3059,27 @@ fn heard_of(api: &Arc<Api>, with: &str, dir: &FsPath) -> Option<Arc<Package>> {
                 false => Host::new(&api).published("", &with, &[]).await,
             };
             if let Ok(package) = found {
-                api.projects.heard.lock().expect("heard lock").entry(key).or_default().package = Some(Arc::new(package));
-                api.projects.heard_changes.fetch_add(1, Ordering::Relaxed);
-                api.projects.now_open().iter().for_each(|project| crate::events::project_settled(&project.folder.dir));
+                now_heard(&api, key, package);
             }
         });
     }
     entry.package.clone()
+}
+
+/// Cozy's own package `with` is heard of from here on: before a render is queued, what it takes has to be known.
+async fn hear_own(api: &Arc<Api>, with: String) {
+    let package = with.rsplit_once('/').map_or(with.as_str(), |(package, _)| package);
+    if !api::builtins::is_builtin(package) || api.projects.heard.lock().expect("heard lock").get(&with).is_some_and(|heard| heard.package.is_some()) {
+        return;
+    }
+    if let Ok(package) = Host::new(api).published("", &with, &[]).await {
+        now_heard(api, with, package);
+    }
+}
+
+fn now_heard(api: &Api, key: String, package: Package) {
+    api.projects.heard.lock().expect("heard lock").entry(key).or_default().package = Some(Arc::new(package));
+    package_came(api);
 }
 
 /// The open projects are read again, as a package came: a word that nothing knew may be its.
@@ -3430,7 +3452,7 @@ fn questions(project: &Project, walk: &folder::WalkFile) -> HashMap<String, (api
 }
 
 /// Asset `i` as `GET /v1/projects/{id}` lists it.
-fn row(reading: &Reading, i: usize) -> Row {
+fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
     let Reading { doc, folder, lock, stand, known } = *reading;
     let (asset, standing) = (&doc.assets[i], &stand[i]);
     let noun = noun(doc, lock, i);
@@ -3458,7 +3480,12 @@ fn row(reading: &Reading, i: usize) -> Row {
         Stand::Missing => RowStanding::Missing,
         _ => RowStanding::Current,
     };
-    Row {
+    let (unused, broken) = judged_of(reading, i);
+    let mut missing = tags_now(doc, known, i).map_or_else(|| doc.versions_missing(i, lock), |tags| doc.missing_names(i, tags, lock));
+    if known.get(&doc.target(i)).and_then(|heard| heard.callable.as_ref()).is_some_and(binder::asks_for_words) {
+        missing.retain(|mention| doc.was_named(mention, lock));
+    }
+    let row = Row {
         name: asset.name.clone(),
         id: asset.id.clone(),
         standing: row_standing,
@@ -3559,12 +3586,12 @@ fn row(reading: &Reading, i: usize) -> Row {
         made_by: made.map(|made| made.tool.clone().unwrap_or_else(|| doc.target(i))).filter(|made_by| !made_by.is_empty()),
         status,
         reads: doc.reads_of(i, &standing.reads),
-        unused: unused_of(reading, i),
+        unused,
         chosen: chosen_of(reading, i),
         fields: doc.flat_fields(i),
         etag: None,
         failure,
-        missing: tags_now(doc, known, i).map_or_else(|| doc.versions_missing(i, lock), |tags| doc.missing_names(i, tags, lock)),
+        missing,
         timeline: (doc.tool(i) == Some(Tool::Cut)).then(|| {
             let files = |name: &str| {
                 let read = standing.reads.iter().find(|read| name_key(&read.name) == name_key(name));
@@ -3578,7 +3605,8 @@ fn row(reading: &Reading, i: usize) -> Row {
         drafts: None,
         enhancing: None,
         director: None,
-    }
+    };
+    (row, broken)
 }
 
 /// The assets the lock keeps files of that the project no longer names, deleted boxes whose undo window hasn't ended among them, each
@@ -4430,7 +4458,12 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         }
     };
     let doc = workflows::asked(&api, &project.folder, &written).map_err(Refusal)?;
+    for i in asked.names.iter().filter_map(|name| doc.find(name)) {
+        Box::pin(hear_own(&api, doc.target(i))).await;
+    }
     let target = Target { on, hub, any };
+    // Before the takes are read: one that lands meanwhile is in one of the two.
+    let making = model::making(&project, &project.folder.walk_now().map_err(Refusal)?);
     let lock = project.folder.lock().map_err(Refusal)?;
     let stand = doc.stand(&lock);
     if let (Some(told), [name]) = (&asked.video_makes, asked.names.as_slice())
@@ -4511,6 +4544,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         let interval = asked.target_video_shot().map(|shot| (shot, &doc.assets[i].video_timeline));
         hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files, interval]).to_string()))
     };
+    let known = known_packages(&api, &doc, &project.folder.dir);
     for i in named {
         let asset = &doc.assets[i];
         let name = asset.name.clone();
@@ -4535,7 +4569,13 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             say(doc.nothing_to_make(i));
             continue;
         }
-        if let Some(why) = asset.refusal() {
+        let broken = || {
+            let reading = Reading { doc: &doc, folder: &project.folder, lock: &lock, stand: &stand, known: &known };
+            let mut broken = judged_of(&reading, i).1;
+            broken.retain(|one| one.empty.as_ref().is_none_or(|of| !making.contains(&name_key(of)) && doc.find(of).is_none_or(|j| !asked_of.contains(&j))));
+            binder::refusal(&name, &broken)
+        };
+        if let Some(why) = asset.refusal().or_else(broken) {
             say(why.message.clone());
             first.get_or_insert(why);
             continue;
@@ -4999,15 +5039,30 @@ async fn cancel(
 ) -> Result<Json<Cancelled>, Refusal> {
     let asked: Cancel = parse(&body?)?;
     let project = api.projects.get(&api, &id)?;
+    let told = {
+        let lock = project.folder.lock().map_err(Refusal)?;
+        stop_at_machines(&api, &project, &lock, &wanted(&lock, &asked.names, &asked.takes))
+    };
     // One transaction: what the walk owes dropped, and its answer with its key (cl-885). Its runs are asked to end inside it, before it
     // commits: a resend of one that never committed asks them again, which ends nothing twice.
     let done = project.folder.act(|| {
         project.canceled_ids.lock().expect("canceled lock").add(&asked.takes);
-        let done = cancelled(&api, &project, &asked.names, &asked.takes, &|_| "canceled".to_owned()).map_err(|Refusal(why)| why)?;
+        let mut done = cancelled(&api, &project, &asked.names, &asked.takes, &|_| "canceled".to_owned()).map_err(|Refusal(why)| why)?;
+        // One that ended since was asked to stop too.
+        done.canceled.extend(told.iter().filter(|run| !done.canceled.contains(run)).copied().collect::<Vec<_>>());
         keyed::answering(StatusCode::OK, &done);
         Ok(done)
     });
     Ok(Json(done.map_err(Refusal)?))
+}
+
+/// Whether a job of a box is `names`' or one of `takes`: a box's work, or one take of it by its id (cl-945). With `all` everything is.
+fn wanted(lock: &folder::Lock, names: &[String], takes: &[String]) -> impl Fn(&str, &str) -> bool + use<> {
+    let all = matches!(names, [only] if name_key(only) == name_key(ALL));
+    let keys: BTreeSet<String> = names.iter().map(|name| name_key(name)).collect();
+    // What a chat has asked of itself since, too (`chat_work`).
+    let takes = chat_work::with_next(lock, takes);
+    move |name, take| all || keys.contains(&name_key(name)) || takes.iter().any(|id| id == take)
 }
 
 /// `names`' queued work dropped, its rows saying `why`, and their runs canceled, or with `all` everything's.
@@ -5015,11 +5070,8 @@ fn cancelled(api: &Arc<Api>, project: &Arc<Project>, names: &[String], takes: &[
     let folder = &project.folder;
     let lock = folder.lock().map_err(Refusal)?;
     let all = matches!(names, [only] if name_key(only) == name_key(ALL));
-    let keys: BTreeSet<String> = names.iter().map(|name| name_key(name)).collect();
-    // What a chat has asked of itself since, too (`chat_work`).
+    let wanted = wanted(&lock, names, takes);
     let takes = chat_work::with_next(&lock, takes);
-    // A box's work, or one take of it by its id (cl-945).
-    let wanted = |name: &str, take: &str| all || keys.contains(&name_key(name)) || takes.iter().any(|id| id == take);
     project.join(&lock);
     let (dropped, canceled) = stop_jobs(api, project, &wanted, why).map_err(Refusal)?;
     chat_work::stopped(folder, &lock, &wanted).map_err(Refusal)?;
@@ -5123,16 +5175,18 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
     Ok((dropped.into_iter().map(|job| job.asset).collect(), canceled))
 }
 
-/// Box `name`'s runs not yet ended, each told to stop at its machine now: what deletes it waits for the project's writer, which a
-/// run's own progress or another program may hold, and a held commit never keeps a render going.
-fn stop_at_machines(api: &Arc<Api>, project: &Project, name: &str) {
-    let (Ok(lock), Ok(store)) = (project.folder.lock(), api.calcifer.project_store(&project.id)) else { return };
-    let key = name_key(name);
-    for pending in lock.pending.values().filter(|pending| pending.run > 0 && name_key(&pending.asset) == key) {
+/// The runs of the jobs that `wanted` names, not yet ended, each told to stop at its machine now, and their numbers: what cancels or deletes them
+/// waits for the project's writer, which a run's own progress or another program may hold, or the disk that this very run keeps busy (cl-1906).
+/// None of that keeps a render going.
+fn stop_at_machines(api: &Arc<Api>, project: &Project, lock: &folder::Lock, wanted: &dyn Fn(&str, &str) -> bool) -> Vec<u64> {
+    let (mut told, Ok(store)) = (vec![], api.calcifer.project_store(&project.id)) else { return vec![] };
+    for (_, pending) in lock.pending.iter().filter(|(key, pending)| pending.run > 0 && wanted(&pending.asset, pending.job_of(key))) {
         if let Ok(Some(row)) = store.run_by_number(pending.run) && row.state != crate::store::State::Settled {
             api.calcifer.stop_at_machine(&row.id);
+            told.push(pending.run);
         }
     }
+    told
 }
 
 /// `source` kept as a file of the project, in the lock.
@@ -8604,8 +8658,6 @@ impl Walk {
                 self.project.walker.lock().expect("walker lock").again.insert(key.clone());
                 return Ok(());
             }
-            // Bare `<self>` (no fixed version) remains refused as a cycle guard; missing/deleted assets
-            // and versions warn in the binder and proceed with inference anyway (Owner decision 2026-12-18).
             if let Some(why) = doc.bare_self_error(i, &package.reserved()) {
                 return Err(Error::new(Kind::Validation, "input_missing", why).remedy(format!("Write <self.1> to name a fixed version, or edit {name}'s text.")));
             }
@@ -9597,7 +9649,12 @@ impl Walk {
                         inline: &prep.inline,
                         enhanced: None,
                     };
-                    let mut bound = binder::bind(&call)?;
+                    let mut bound = binder::bind(&call).map_err(|mut why| {
+                        if why.code == binder::BROKEN {
+                            why.message = why.message.replacen(&name_clone, &format!("{name_clone}, {}", shot.called()), 1);
+                        }
+                        why
+                    })?;
                     self.cut(&mut bound, &lock_snap)
                         .await
                         .map_err(|why| cannot(&name_clone, why))?;

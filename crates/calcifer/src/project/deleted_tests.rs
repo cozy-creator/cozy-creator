@@ -10,11 +10,11 @@ use super::{
     now_ms, plain_tests, purge,
 };
 
-struct Page {
+pub(super) struct Page {
     http: reqwest::Client,
     at: String,
-    project: Arc<Project>,
-    api: Arc<crate::api::Api>,
+    pub(super) project: Arc<Project>,
+    pub(super) api: Arc<crate::api::Api>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -26,7 +26,7 @@ impl Drop for Page {
 
 impl Page {
     /// A project with the text Slogan, and Performer with one picture.
-    async fn open(root: &std::path::Path) -> (Self, String) {
+    pub(super) async fn open(root: &std::path::Path) -> (Self, String) {
         let (api, project, face) = plain_tests::stage(root).await;
         // Its picture has a time, as every take that lands: what a step on the canvas may take back goes by it.
         project.folder.update_lock(|lock| lock.asset_mut("Performer", "image").versions[0].created_at_ms = Some(now_ms())).unwrap();
@@ -37,7 +37,7 @@ impl Page {
         (Self { http: reqwest::Client::new(), at, project, api, server }, face)
     }
 
-    async fn ask(&self, method: &str, path: &str, body: Value) -> String {
+    pub(super) async fn ask(&self, method: &str, path: &str, body: Value) -> String {
         let said = self.http.request(method.parse().unwrap(), format!("{}/{path}", self.at)).json(&body).send().await.unwrap();
         let (status, text) = (said.status(), said.text().await.unwrap());
         assert!(status.is_success(), "{method} {path}: {status} {text}");

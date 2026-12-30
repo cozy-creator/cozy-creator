@@ -15,7 +15,7 @@ import { loadSelection, loadToolsShut, loadViewed, loadViewport, saveToolsShut }
 import type { Canvas, Opened } from "../api/calcifer"
 import type { Project } from "../types"
 import { type Ask, asked, giveUp } from "../app/making"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import { AssetMenu } from "./AssetMenu"
 import { TakeActionPanel } from "./TakeActionPanel"
@@ -30,6 +30,7 @@ import { useFocusPrefetcher } from "./hooks/useFocusPrefetcher"
 import { ACCEPT, useProjectDropHandler } from "./hooks/useProjectDropHandler"
 import { useViewportPersistence } from "./hooks/useViewportPersistence"
 import { Placer } from "./place"
+import { seen } from "./room"
 import { Dots, Sheet } from "./Sheet"
 import { bandOf, madeHere } from "./shown"
 import { isControl, pressBeganOutside } from "../ui/press"
@@ -108,7 +109,7 @@ function ProjectSync({ id }: { id: string }) {
     if (stateError instanceof ApiError && stateError.status === 404) void queries.invalidateQueries({ queryKey: ["projects"] })
   }, [stateError, queries])
   useEffect(() => {
-    if (canvasError && !lost(canvasError) && !isProjectRetired(canvasError)) say("Couldn't load where the boxes are", canvasError)
+    if (canvasError && !lost(canvasError) && !isProjectRetired(canvasError)) here("Couldn't load where the boxes are", canvasError)
   }, [canvasError])
   useEffect(() => {
     const controller = new AbortController()
@@ -356,8 +357,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
   // The middle of what's visible: the canvas between whatever floats over it.
   const visibleCentre = useCallback(() => {
     const box = stage.current!.getBoundingClientRect()
-    const left = document.querySelector(".tools")?.getBoundingClientRect().right ?? box.left
-    const right = document.querySelector(".drawer")?.getBoundingClientRect().left ?? box.right
+    const { left, right } = seen()
     return flow.screenToWorld({ x: (left + right) / 2, y: box.top + box.height / 2 })
   }, [flow])
 

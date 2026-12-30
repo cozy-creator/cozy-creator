@@ -7,7 +7,7 @@ import { useReloadHold } from "../../app/reload"
 import { useTo } from "../../app/project"
 import { ApiError } from "../../api/client"
 import type { RentalSku, Rented } from "../../api/calcifer"
-import { say } from "../../ui/notes"
+import { here as told } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import { Failure, Section } from "../common"
 import { usdAnHour } from "../format"
@@ -84,7 +84,7 @@ export function Order({ onRented }: { onRented?: (rented: Rented) => void }) {
   const go = async () => {
     const rented = await place(client)
     if (!rented) return
-    if (rented.replay) say("You already placed this order. Showing it now.")
+    if (rented.replay) told("You already placed this order. Showing it now.")
     void queries.invalidateQueries({ queryKey: ["machines"] })
     if (onRented) return onRented(rented)
     navigate(to(`machines/${encodeURIComponent(stableName(rented.machine))}`))

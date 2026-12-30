@@ -25,7 +25,8 @@ it("a failure is told once, whichever of its take and its box says it first, and
         began: ++began,
         assets: [{ name: "chat", kind: "text", tool: "a/model", standing: "current", takes: [], making: [], prefixes, ...(failure && { failure }) }],
       })
-    const told = () => past.get().map((note) => note.message).filter((message) => message.includes("didn't render")).length
+    const failures = () => past.get().flatMap((note) => note.all).filter((one) => one.what === "failed").map((one) => one.why)
+    const told = () => failures().filter((why) => why.includes("didn't render")).length
     store.attach(any())
     store.applyCanvas({ chat: { x: 0, y: 0, w: 400, h: 400 } })
     read([take(1)])
@@ -45,7 +46,7 @@ it("a failure is told once, whichever of its take and its box says it first, and
     assert.equal(told(), 3, "another failure is another")
 
     // An upscale that failed is its take's to say, once, and no failed take.
-    const upscales = () => past.get().map((note) => note.message).filter((message) => message.includes("Couldn't upscale")).length
+    const upscales = () => failures().filter((why) => why.includes("Couldn't upscale")).length
     const larger = (id) => [{ ...take(1), upscale_failed: { id, error: FAILURE } }]
     read(larger("up-1"))
     read(larger("up-1"))

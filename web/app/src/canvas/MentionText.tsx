@@ -1,7 +1,7 @@
 import { type ClipboardEvent, type KeyboardEvent, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { Tool, ToolField, Unused } from "../api/calcifer"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import type { CanvasStore } from "./CanvasStore"
 import { characterOf, resolveLook } from "./character/model"
@@ -545,7 +545,8 @@ export function MentionText({
     return map
   }, [extraOptions])
   // What its tool can't use here, as Calcifer said it: struck through, never sent.
-  const told = useElement(asset)?.asset?.unused
+  const boxed = useElement(asset)?.asset
+  const told = boxed?.unused
   const unused = useMemo(() => (told ?? []).filter((one) => one.at === place), [told, place])
   const warning = !tool && !literal && field?.type === "prompt" && value.includes("<") && targetWarning(store, asset, value)
   // Its box's LoRAs' trigger words, drawn where it says them, typed or appended (cl-968).
@@ -760,7 +761,7 @@ export function MentionText({
       const editedSlice = beforeText.slice(open.start, open.end)
       for (const name of mentionsIn(editedSlice)) {
         const normalized = normalizeAngleMention(name)
-        if (isSelf(normalized) && !store.nameOf(normalized)) say(NO_BARE_SELF)
+        if (isSelf(normalized) && !store.nameOf(normalized)) here(NO_BARE_SELF)
       }
       openRangeRef.current = null
       paintOpen(el, null)
@@ -1248,7 +1249,7 @@ export function MentionText({
     if (!editingOpen) {
       const closed = before.match(/<([^<>\s]+)>$/)
       const closedName = closed ? normalizeAngleMention(closed[1]) : null
-      if (closedName && isSelf(closedName) && !store.nameOf(closedName)) say(NO_BARE_SELF)
+      if (closedName && isSelf(closedName) && !store.nameOf(closedName)) here(NO_BARE_SELF)
       if (closed && closedName && chipFor(store, closedName, asset, missing, unused, extraByValue)) {
         const range = document.createRange()
         range.setStart(at, selection.anchorOffset - closed[0].length)
@@ -1690,7 +1691,7 @@ export function MentionText({
         }}
       />}
       {warning && <p className="unsupported-note" role="alert">{warning}</p>}
-      {!literal && <UnsupportedNote unused={unused} />}
+      {!literal && !boxed?.runs?.refused && <UnsupportedNote unused={unused} />}
     </>
   )
 }

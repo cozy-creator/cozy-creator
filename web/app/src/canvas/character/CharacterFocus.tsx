@@ -1,6 +1,6 @@
 import { type CSSProperties, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { Icon } from "../../ui/Icon"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import type { NodeRecord } from "../CanvasStore"
 import { Status } from "../card/FocusFooter"
@@ -197,7 +197,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
     setRenaming(undefined)
     if (look.name === value) return
     if (!canName(character.looks, value, look.id)) {
-      say("Choose an unused Look name with at least one letter. Use letters, digits, underscores or hyphens.")
+      here("Choose an unused Look name with at least one letter. Use letters, digits, underscores or hyphens.")
       return
     }
     void change((l) => {

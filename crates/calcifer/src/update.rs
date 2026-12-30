@@ -177,6 +177,9 @@ impl Machines {
                 link.status().await.map_err(|e| Error::new(Kind::Unavailable, "machine_unreachable", format!("Cozy couldn't reach {name}: {e}.")))?
             }
         };
+        if frame.node.has_capability(::api::machine::node_cap::FIXED_BUILD) {
+            return Ok(Before::Nothing);
+        }
         let own = ::api::RELEASE;
         let held = self.held_by_hand(name).is_some();
         if !held && self.follows(name).is_some() && !crate::rc::on_rc(&frame.node.version) {

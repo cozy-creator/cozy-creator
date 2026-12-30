@@ -315,7 +315,7 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vm.plays, false)
     assert.equal(vm.footerRoom, 0)
     assert.equal(vm.showFocusActions, false)
-    assert.equal(vm.showToolLine, true)
+    assert.equal(vm.showToolLine, false)
     assert.equal(vm.showTakeDetails, false)
     assert.equal(vm.showUnder, false)
     assert.ok(classesOf(vm).has("edits"))

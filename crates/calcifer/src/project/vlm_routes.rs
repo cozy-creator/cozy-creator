@@ -811,10 +811,12 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
             inline: &[],
             enhanced: None,
         };
-        let Some((bundle, canonical)) =
-            compile_project_bundle(&call, &effective_pinned).map_err(Refusal)?
-        else {
-            return Ok(json!({ "status": "skipped", "note": "Write a prompt first." }));
+        let (bundle, canonical) = match compile_project_bundle(&call, &effective_pinned) {
+            Ok(Some(compiled)) => compiled,
+            Ok(None) => return Ok(json!({ "status": "skipped", "note": "Write a prompt first." })),
+            // Its box says that already.
+            Err(refused) if refused.code == binder::BROKEN => return Ok(json!({ "status": "skipped", "note": refused.into_message() })),
+            Err(refused) => return Err(Refusal(refused)),
         };
 
         let made = asset.made.clone();

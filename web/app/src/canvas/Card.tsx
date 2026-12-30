@@ -1,6 +1,5 @@
 import { type CSSProperties, type MouseEvent, type ReactNode, memo, useEffect, useState } from "react"
 import { useRewriterSetting } from "../panels/common"
-import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { AssetEdit, InFrame, TextAsset } from "./AssetEdit"
 import { CornerResize } from "./card/CornerResize"
@@ -21,7 +20,7 @@ import {
 import { ChatCard } from "./ChatCard"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { CharacterFocus } from "./character/CharacterFocus"
-import { type CropRect, isOutpaintRect } from "./cropMath"
+import type { CropRect } from "./cropMath"
 import { CropOverlay } from "./CropOverlay"
 import { FailedTakePanel } from "./FailedTakePanel"
 import { FocusFrame } from "./FocusFrame"
@@ -358,14 +357,6 @@ const CardBody = memo(function CardBody({
     if (!view.ui.hereWords && view.asset?.tool) {
       store.openDraft(name)
     }
-    const savedFrame = nextFields.edit_frame as CropRect | undefined
-    say(
-      isOutpaintRect(frame)
-        ? savedFrame?.preserve_interior
-          ? "Outpaint frame saved (interior locked) — click Render to generate"
-          : "Edit frame saved — click Render to generate"
-        : "Crop frame saved — click Render to generate",
-    )
   }
   const clearEditFrame = () => {
     void store.setField(name, "edit_frame", null)

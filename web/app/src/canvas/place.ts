@@ -3,7 +3,7 @@ import { lost } from "../api/outbox"
 import { projectRetired } from "../api/transport"
 import { listed } from "../api/moving"
 import { hashFile, inLine, sendFile } from "../api/upload"
-import { say } from "../ui/notes"
+import { here as told } from "../ui/inPlace"
 import type { Asset, Imported, Card, Tool, Opened } from "../api/calcifer"
 import {
   type Bytes,
@@ -108,7 +108,7 @@ export class Placer {
         async (clear, write, pushes, _, name) => this.client.import(await this.project(), once, { source: digest, name, at: clear, moves: pushes.moves, placed: pushes.placed }, write),
         (error) => {
           // A locked project says so once it's open again (`Outbox.allowProject`).
-          if (!(error instanceof ApiError && error.body.code === "project_locked")) say(file.name, error, { project: this.store.projectId ?? undefined })
+          if (!(error instanceof ApiError && error.body.code === "project_locked")) told(file.name, error, { project: this.store.projectId ?? undefined })
         },
         {
           edit,
@@ -157,13 +157,13 @@ export class Placer {
     const body = { tool: tool ?? "", name: wanted, kind }
     // Made here, it holds none of what its tool's rules choose yet: they're brought in (cl-1281).
     const row: Asset = { name: "", standing: text ? "current" : "missing", kind, noun: kind === "video" ? "take" : "version", tool, versions: 0, last_number: 0, status: "", fields, timeline, chosen: [] }
-    return this.store.place(wanted, { asset: row }, at, async (clear, write, pushes, fields) => this.client.newAsset(await this.project(), key, { ...body, fields, at: clear, moves: pushes.moves, placed: pushes.placed }, write), (error) => say(failed, error, { project: this.store.projectId ?? undefined }), { edit })
+    return this.store.place(wanted, { asset: row }, at, async (clear, write, pushes, fields) => this.client.newAsset(await this.project(), key, { ...body, fields, at: clear, moves: pushes.moves, placed: pushes.placed }, write), (error) => told(failed, error, { project: this.store.projectId ?? undefined }), { edit })
   }
 
   /**
    * Boxes copied, laid out as they were and together clear of what's there: their middle at `point`, else beside where they stood. A box of this project
    * is copied with its versions, all of them by one ask; one from elsewhere, or gone since, is made again. All of them are there at once, in the queue like
-   * anything else, and a note offers Undo. The names they're placed under.
+   * anything else, and one step to undo. The names they're placed under.
    */
   paste(boxes: CopiedBox[], point: { x: number; y: number } | null, verb = "Pasted"): string[] {
     const left = Math.min(...boxes.map(({ at }) => at.x))
@@ -180,7 +180,6 @@ export class Placer {
       if ("file" in box) names.push(this.file(box.file, at(box), edit))
       else if (!here.some(({ from }) => from === box.from)) names.push(this.box(box.made.name, box.made, at(box), `Couldn't paste ${box.made.name}`, edit))
     }
-    this.pasted(names, edit, verb)
     return names
   }
 
@@ -208,7 +207,7 @@ export class Placer {
         const asked = boxes.map(({ from }, i) => ({ from: this.store.servedName(from), at: ats[i] }))
         return this.client.copies(await this.project(), key, { boxes: asked, moves: pushes.moves, placed: pushes.placed }, write)
       },
-      (error) => say(`Couldn't copy ${said}`, error, { project: this.store.projectId ?? undefined }),
+      (error) => told(`Couldn't copy ${said}`, error, { project: this.store.projectId ?? undefined }),
       { edit, copied: boxes.map(({ from }) => this.store.get(from)!.id) },
     )
     const moved = new Map(boxes.map(({ from }, i) => [nameKey(from), names[i]]))
@@ -221,14 +220,10 @@ export class Placer {
     return names
   }
 
-  /** Files from the system's clipboard: each a box near a point, named by what it's called there, and Undo. */
+  /** Files from the system's clipboard: each a box near a point, named by what it's called there, in one step. */
   pasteFiles(files: File[], point: { x: number; y: number }) {
     const edit = this.store.newStep(`Pasted ${files.length === 1 ? files[0].name : `${files.length} files`}`)
-    this.add(files, point, { placed: (names) => this.pasted(names, edit) }, edit)
-  }
-
-  private pasted(names: string[], edit: string, verb = "Pasted") {
-    say(`${verb} ${names.length === 1 ? names[0] : `${names.length} boxes`}`, undefined, { action: { label: "Undo", run: () => this.store.undo({ edit }) }, project: this.store.projectId ?? undefined })
+    this.add(files, point, {}, edit)
   }
 
   /** Files dropped on a box with no tool: each its next version, shown at once. */
@@ -238,7 +233,7 @@ export class Placer {
     if (!rec || !kind) return
     const fits = files.filter((file) => {
       const other = file.type && file.type.split("/")[0] !== kind
-      if (other) say(`${name} is ${indefiniteArticle(kind)} ${kind} box, so it can't take ${file.name}`, undefined, { project: this.store.projectId ?? undefined })
+      if (other) told(`${name} is ${indefiniteArticle(kind)} ${kind} box, so it can't take ${file.name}`, undefined, { project: this.store.projectId ?? undefined })
       return !other
     })
     void Promise.all(fits.map((file) => readDropped(file, kind))).then((reads) =>
@@ -264,7 +259,7 @@ export class Placer {
       { asset: assetOf(file.field as MediaKind, file.sha256, {}) },
       at,
       async (clear, write, pushes) => this.client.import(await this.project(), key, { source: file.sha256, name: file.name, at: clear, description, moves: pushes.moves, placed: pushes.placed }, write),
-      (error) => say(`Couldn't move ${file.name} out onto the canvas`, error, { project: this.store.projectId ?? undefined }),
+      (error) => told(`Couldn't move ${file.name} out onto the canvas`, error, { project: this.store.projectId ?? undefined }),
       {
         edit,
         copied: from === undefined ? [] : [this.store.idOf(from) ?? []].flat(),
@@ -296,7 +291,7 @@ export class Placer {
       ({ id, code, said }) => {
         if (!this.store.active) throw projectRetired()
         this.store.projectId = id
-        for (const line of said ?? []) say(line, undefined, { project: this.store.projectId ?? undefined })
+        if (said?.length) told(said.join(" "), undefined, { project: id })
         this.hooks.adopt(id, code ?? "")
         return id
       },

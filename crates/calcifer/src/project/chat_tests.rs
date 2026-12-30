@@ -413,7 +413,7 @@ async fn a_run_goes_on_from_a_take_whose_rental_is_gone() {
 }
 
 /// `cozy run` inside a project passes the exact same expanded semantic prompt to Qwen-4 as a
-/// project box (`Doc::worded` text-box expansion + `<first_frame:...>` / deleted-box stripping).
+/// project box (`Doc::worded` text-box expansion + `<first_frame:...>` stripping).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cozy_run_in_project_sends_exact_same_expanded_semantic_prompt_as_project_box() {
     use std::collections::{BTreeSet, HashMap};
@@ -451,7 +451,7 @@ async fn cozy_run_in_project_sends_exact_same_expanded_semantic_prompt_as_projec
         .unwrap();
 
     let prompt_str =
-        "<Hero> standing by the harbor, <style_notes> <first_frame:Photo> <DeletedBox>";
+        "<Hero> standing by the harbor, <style_notes> <first_frame:Photo>";
     make(
         &api,
         &project,
@@ -558,7 +558,6 @@ async fn cozy_run_in_project_sends_exact_same_expanded_semantic_prompt_as_projec
     );
     assert!(!run_bundle.human_prompt.contains("<style_notes>"));
     assert!(!run_bundle.human_prompt.contains("<first_frame:Photo>"));
-    assert!(!run_bundle.human_prompt.contains("<DeletedBox>"));
 }
 
 /// Runs `test` on Calcifer's own stack size, which submitting a run and a walk need in a debug build (`serve::runtime`, cl-1069).

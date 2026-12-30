@@ -302,7 +302,7 @@ fn auto_target(
     if let Some(why) = asking.doc.bare_self_error(i, &[]) {
         out.blockers.push(why);
     } else if let Some(why) = asking.doc.missing_inputs(i, &[], &asking.lock) {
-        out.warnings.push(why);
+        out.blockers.push(why);
     }
     let fields = asking.doc.inputs_of(i);
     if super::vlm_routes::original_prompt_of(&fields).is_none() {
@@ -444,7 +444,7 @@ fn local(asking: &Asking, folder: &Folder, i: usize, out: &mut Target, full: boo
     if let Some(why) = doc.bare_self_error(i, &[]) {
         out.blockers.push(why);
     } else if let Some(why) = doc.missing_inputs(i, &[], lock) {
-        out.warnings.push(why);
+        out.blockers.push(why);
     }
     let fields = doc.inputs_of(i);
     out.settings = compact(&fields);
@@ -571,7 +571,7 @@ fn preview(
                 .doc
                 .missing_inputs(i, &package.reserved(), &asking.lock)
         {
-            out.warnings.push(why);
+            out.blockers.push(why);
         }
         return Ok(());
     }
@@ -1210,9 +1210,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_and_deleted_references_warn_without_blocking_render_plan_while_bare_self_blocks() {
-        // Owner decision (2026-12-18): missing/deleted mentions and deleted fixed versions emit
-        // warnings and let render planning & inference proceed; bare `<self>` remains a blocker.
+    fn missing_and_deleted_references_block_a_render_plan_as_bare_self_does() {
         let temp = tempfile::tempdir().unwrap();
         let folder = Folder::at(temp.path());
         let sha1 = format!("sha256:{}", "a".repeat(64));
@@ -1289,34 +1287,14 @@ mod tests {
             offline: true,
         };
 
-        // Explicit tool with missing `<style>` and deleted `<hero.2>`: zero blockers, warnings attached, binds cleanly.
         let exp_i = asking.doc.find("explicit_missing").unwrap();
         let exp_plan = plan_target(&asking, &folder, &catalog, exp_i, &BTreeSet::from([exp_i]), None, true);
-        assert!(exp_plan.blockers.is_empty(), "expected no blockers, got {:?}", exp_plan.blockers);
-        assert!(
-            exp_plan.warnings.iter().any(|w| w.contains("<style>")),
-            "expected <style> warning, got {:?}",
-            exp_plan.warnings
-        );
-        assert!(
-            exp_plan.warnings.iter().any(|w| w.contains("<hero.2>")),
-            "expected <hero.2> warning, got {:?}",
-            exp_plan.warnings
-        );
-        assert_eq!(
-            exp_plan.request.as_ref().unwrap()["prompt"]["text"],
-            json!("Portrait in using")
-        );
+        assert_eq!(exp_plan.blockers, ["explicit_missing: There's no style in this project. Take it out of the prompt, or add a box with that name. hero.2 was deleted. Take it out of the prompt, or bring it back with Undo."]);
+        assert!(exp_plan.request.is_none());
 
-        // `cozy/auto` with missing `<style>`: zero blockers, warning attached.
         let auto_i = asking.doc.find("auto_missing").unwrap();
         let auto_plan = plan_target(&asking, &folder, &catalog, auto_i, &BTreeSet::from([auto_i]), None, false);
-        assert!(auto_plan.blockers.is_empty(), "expected no blockers, got {:?}", auto_plan.blockers);
-        assert!(
-            auto_plan.warnings.iter().any(|w| w.contains("<style>")),
-            "expected <style> warning, got {:?}",
-            auto_plan.warnings
-        );
+        assert_eq!(auto_plan.blockers, ["auto_missing: There's no style in this project. Take it out, or add a box with that name."]);
 
         // Bare `<self>` cycle guard still blocks render plan.
         let self_i = asking.doc.find("self_cycle").unwrap();
