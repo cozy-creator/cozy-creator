@@ -113,6 +113,8 @@ pub(crate) struct Machines {
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
     /// What rewrites prompts (`calcifer.prompt_enhancer`).
     pub(crate) prompt_enhancer: Mutex<api::canonical_prompt::EnhancerMode>,
+    /// The assistant's model (`calcifer.assistant`).
+    pub(crate) assistant: Mutex<Option<String>>,
     /// `machine.models_budget`.
     pub(crate) models_budget: Mutex<Option<u64>>,
     /// `(dev, use_ssh)` from `config.toml`: updated atomically by `PATCH /v1/settings` and read on every rental.
@@ -320,6 +322,7 @@ impl Machines {
             forgetting: Mutex::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             prompt_enhancer: Mutex::new(config.calcifer.prompt_enhancer.clone().unwrap_or_default()),
+            assistant: Mutex::new(config.calcifer.assistant.clone()),
             models_budget: Mutex::new(config.machine.models_budget),
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
             securefs: config.machine.securefs.clone(),

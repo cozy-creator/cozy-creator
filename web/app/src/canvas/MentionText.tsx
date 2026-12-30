@@ -943,6 +943,12 @@ export function MentionText({
         if (after) selection?.collapse(after, 1)
         else if (made.parentNode) selection?.collapse(made.parentNode, [...made.parentNode.childNodes].indexOf(made) + 1)
         caret.current = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null
+      } else {
+        // The next one goes after it, not in its place.
+        const end = document.createRange()
+        if (after) end.setStart(after, 1)
+        else end.setStartAfter(made)
+        caret.current = end
       }
       const nextText = read(el)
       lastTextRef.current = nextText

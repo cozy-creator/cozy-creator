@@ -3,6 +3,7 @@ import { createPortal } from "react-dom"
 import { isControl, isTextInput } from "../ui/press"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
+import { useChatBeside, useGoesThere } from "./FocusColumn"
 import { clampSizeToRoom, type FocusResizeStage } from "./focusResizeMath"
 import { canFull, enterFull, fullElement, fullNow, FullScreenContext, justLeft, leaveFull } from "./FullScreen"
 
@@ -70,6 +71,10 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
   const zoomable = fitted && zooms && !cropping
   const store = useCanvasStore()
   const element = useRef<HTMLDivElement>(null)
+  const stack = useRef<HTMLDivElement>(null)
+  // The assistant's chat takes its place beside it at once, and this gives way.
+  const beside = useChatBeside()
+  useGoesThere(stack, beside)
   const [room, setRoom] = useState({ width: 0, height: 0 })
   const [camera, setCamera] = useState<Camera>({ scale: 1, x: 0, y: 0 })
   const [resizing, setResizing] = useState(false)
@@ -265,7 +270,8 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     const observer = new ResizeObserver(measure)
     observer.observe(held)
     return () => observer.disconnect()
-  }, [])
+  }, [beside])
+  useLayoutEffect(() => { if (hangs && height && !resizing) store.frameHeight.set(Math.round(height)) }, [store, hangs, height, resizing])
   useLayoutEffect(() => {
     const held = belowEl.current
     if (!hangs || !held) return setBelowHeight(0)
@@ -414,7 +420,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
       setCamera(bound({ ...start.from, x: start.from.x + event.clientX - start.x, y: start.from.y + event.clientY - start.y }))
     }
   }} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end}>
-    <div className="focus-stack">
+    <div ref={stack} className="focus-stack">
       <div ref={frame} className="focus-frame" style={{ width: width || "100%", height: height || "100%" }}>
         <div
           className="focus-image-transform"

@@ -31,6 +31,8 @@ export interface ViewportPersistence {
   keepViewport: (id: string, viewport: Viewport) => void
   onMoveEnd: (_: unknown, viewport: Viewport) => void
   selectionChanged: (value: { nodes: readonly ElementNode[] }) => void
+  /** The canvas is where it's first looked at, with its boxes on it. */
+  settled: boolean
 }
 
 export function useViewportPersistence({
@@ -50,6 +52,7 @@ export function useViewportPersistence({
   const [openedOn] = useState(projectId)
   const openedNow = useRef(opened)
   openedNow.current = opened
+  const [settled, setSettled] = useState(false)
   const settling = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   const clearSelectionTimer = useCallback(() => {
@@ -119,6 +122,10 @@ export function useViewportPersistence({
     // A project with no rows has nothing to fit at its first read: its first placing is what to look at.
     let fitted = false
     let disposed = false
+    const settle = () => {
+      fitted = true
+      setSettled(true)
+    }
     const fitOnce = async () => {
       if (disposed || fitted || !store.projectId || store.focusedName.get() || openedNow.current) return
       const nodes = flow.getNodes()
@@ -138,13 +145,12 @@ export function useViewportPersistence({
             padding: fitOver().padding,
           })
         ) {
-          fitted = true
-          return
+          return settle()
         }
       }
       if (openedOn && !(await flow.fitView(fitOver()))) return
       if (disposed) return
-      fitted = true
+      settle()
       if (store.projectId) keepViewport(store.projectId, flow.getViewport())
     }
     const unbindPorts = store.bindPorts({
@@ -171,5 +177,5 @@ export function useViewportPersistence({
     }
   }, [store, flow, saved, openedOn, navigate, to, keepViewport, onFirstDraw])
 
-  return { keepView, keepViewport, onMoveEnd, selectionChanged }
+  return { keepView, keepViewport, onMoveEnd, selectionChanged, settled }
 }

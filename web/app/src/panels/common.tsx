@@ -93,6 +93,9 @@ export const useDevMode = () => Boolean(useSettings()?.dev)
 /** What rewrites a prompt that names no rewriter of its own: `off` for nothing. */
 export const useRewriterSetting = () => useSettings()?.prompt_enhancer || "qwen4"
 
+/** Which model the assistant is, in every project. */
+export const useAssistantSetting = () => useSettings()?.assistant || "qwen4"
+
 /** Whether a prompt is sent as written. `fixed`: it is, by Settings, which only they can change. */
 export function AsWritten({ checked, fixed, onChange }: { checked: boolean; fixed: boolean; onChange: (checked: boolean) => void }) {
   return (
