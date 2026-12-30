@@ -24,6 +24,7 @@ mod enhance;
 mod eta;
 mod events;
 mod files;
+mod hosted;
 mod hub;
 mod health;
 mod kept;
@@ -4102,6 +4103,10 @@ impl Calcifer {
                         scratch_secret,
                     )
                     .map_err(|e| e.to_string())?;
+                    let link = match (&row.rental_id, self.machines()) {
+                        (Some(id), Some(machines)) => link.rented(hosted::Rented { id: id.clone(), home: machines.hubs.home().clone() }),
+                        _ => link,
+                    };
                     entry.link = Some((endpoint.clone(), link.clone()));
                     Some(link)
                 }

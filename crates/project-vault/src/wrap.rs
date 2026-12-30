@@ -429,6 +429,11 @@ impl ScratchVaultSecret {
         }
     }
 
+    /// What runs outside any project have on a machine that keeps projects, as a project of their own.
+    pub fn as_project(&self) -> Result<WorkerProjectRoot> {
+        worker_project_root_from_raw(&*self.0, "no project", 1)
+    }
+
     /// Derives `scratch:<32 hex>` bound to `worker_spki_id`.
     pub fn scope_id(&self, worker_spki_id: &[u8; 32]) -> Result<String> {
         scratch_scope_id(&self.0, worker_spki_id)

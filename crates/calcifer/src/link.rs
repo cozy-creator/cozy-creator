@@ -142,6 +142,16 @@ impl Link {
         Self { machine: self.machine.with_project_scope(scope) }
     }
 
+    /// The link for work of a project, with what it opens its files with on a machine that keeps them.
+    pub(crate) fn with_store(&self, store: Option<crate::hosted::StoreRoot>) -> Self {
+        Self { machine: self.machine.with_store(store) }
+    }
+
+    /// This link to a rental, which has to stay the same machine if it's one that does.
+    pub(crate) fn rented(&self, rented: crate::hosted::Rented) -> Self {
+        Self { machine: self.machine.rented(rented) }
+    }
+
     /// Ends this connection and every copy of it: no call goes out, and its streams end. Answers a last one, signed with the same key.
     pub(crate) fn cut(&self) -> Option<Self> {
         Some(Self { machine: self.machine.cut()? })

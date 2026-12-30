@@ -249,6 +249,7 @@ fn run_machine(
     let layout = grant.layout.clone();
     let told = told.map(|file| crate::machine::own::Own::read(&file)).transpose()?;
     let lifetime = identity::open_as(&layout, told.as_ref())?;
+    let hosted = told.is_some();
     let rental = grant.lifetime == Lifetime::Rental;
     let readiness = receipt::Readiness::open(Some(layout.bootstrap.join("readiness.json")), rental)?;
     if let Some(facts) = readiness.facts() {
@@ -323,6 +324,10 @@ fn run_machine(
         crate::sealed_vault::swap,
     )?;
     service.configure_store_writer(store_writer.clone());
+    if hosted {
+        let needs = || io::Error::new(io::ErrorKind::InvalidInput, "--identity needs encrypted projects (machine.encrypt_objects)");
+        service.engine.sealed_vault().ok_or_else(needs)?.keep();
+    }
     let sealed_boot = service.engine.sealed_vault().is_some();
     if !sealed_boot {
         crate::objects::restore(&service.engine)?;

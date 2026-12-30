@@ -11,6 +11,7 @@ use std::{
 };
 
 use api::{calcifer::project::VaultRenamed, error::{Error, Kind}};
+use project_mount::Zeroizing;
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params, types::Value as Sql};
 use sha2::{Digest as _, Sha256};
 
@@ -524,6 +525,26 @@ pub(crate) fn identity(conn: &Connection) -> Option<(String, String)> {
 pub(crate) fn address(conn: &Connection) -> Option<(String, Option<String>)> {
     let (id, _) = identity(conn)?;
     Some((id, conn.query_row("SELECT value FROM meta WHERE key = 'code'", [], |row| row.get(0)).optional().ok()?))
+}
+
+const STORE_SECRET: &str = "store_secret";
+
+/// The secret of the project `id` for what it has on rentals (`hosted`). It's kept with the id, so that a copy, which has another, has none.
+pub(crate) fn store_secret(conn: &Connection, id: &str) -> Option<Zeroizing<[u8; 32]>> {
+    let kept = Zeroizing::new(meta(conn, STORE_SECRET)?);
+    let raw = Zeroizing::new(hex::decode(kept.strip_prefix(id)?.strip_prefix(' ')?).ok()?);
+    raw.as_slice().try_into().ok().map(Zeroizing::new)
+}
+
+/// [`store_secret`], made if there's none.
+pub(crate) fn make_store_secret(conn: &Connection, id: &str) -> rusqlite::Result<Option<Zeroizing<[u8; 32]>>> {
+    if store_secret(conn, id).is_none() {
+        let mut made = Zeroizing::new([0u8; 32]);
+        if getrandom::fill(&mut *made).is_err() { return Ok(None); }
+        let kept = Zeroizing::new(format!("{id} {}", *Zeroizing::new(hex::encode(&*made))));
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [STORE_SECRET, kept.as_str()])?;
+    }
+    Ok(store_secret(conn, id))
 }
 
 /// Keeps the project's identity and optional public code in one transaction.

@@ -325,6 +325,8 @@ pub(crate) struct Project {
     folder: Folder,
     /// Which file its project.db was as it opened (`db_file`): another there is another project's, or a restored copy, never this one.
     db_file: Option<(u64, u64)>,
+    /// What it opens its files on rentals with that keep them. None if its secret can't be kept: it's no reason not to open.
+    store: Option<crate::hosted::StoreRoot>,
     /// What its files say, as last read.
     model: tokio::sync::Mutex<Option<Arc<model::Model>>>,
     /// What streams were last told of it.
@@ -771,6 +773,9 @@ impl Projects {
             None => {
                 let unseen=unseen::read(&folder,&id)?;
                 let draft_takes = draft_takes::read(&folder)?;
+                let secret = folder.journal_read(|conn| Ok(db::store_secret(conn, &id))).ok().flatten()
+                    .or_else(|| folder.journal_write(|tx| Ok(db::make_store_secret(tx, &id)?)).ok().flatten());
+                let store = secret.and_then(|secret| crate::hosted::StoreRoot::of(&secret, &id));
                 let place = (!vault::encrypted(&root)).then(|| std::fs::File::open(dir).ok()).flatten();
                 let watch = (!vault::encrypted(&root)).then(|| watch(&id, dir)).flatten();
                 let project = Arc::new(Project {
@@ -781,6 +786,7 @@ impl Projects {
                     mount_id,
                     folder,
                     db_file: file,
+                    store,
                     jobs: Jobs::new(id.clone()),
                     model: tokio::sync::Mutex::default(),
                     told: Mutex::default(),
@@ -893,10 +899,12 @@ pub(crate) struct Located {
     pub(crate) id: String,
     pub(crate) root: PathBuf,
     file: Option<(u64, u64)>,
+    /// `Project::store` of one that's open.
+    pub(crate) store: Option<crate::hosted::StoreRoot>,
 }
 
 impl Located {
-    pub(crate) fn named(id: &str, root: &FsPath) -> Self { Self { id: id.to_owned(), root: root.to_owned(), file: None } }
+    pub(crate) fn named(id: &str, root: &FsPath) -> Self { Self { id: id.to_owned(), root: root.to_owned(), file: None, store: None } }
 
     /// Whether the plain project is the one in `view`. Of one that's open, nothing there is opened to tell.
     pub(crate) fn is_in(&self, view: &FsPath) -> bool {
@@ -1945,7 +1953,7 @@ impl Project {
     /// Whether its folder is where it's open: not deleted, nor moved, with a copy of it on its way there or not.
     fn in_place(&self) -> bool { self.root.exists() && (self.place.is_none() || db_file(&self.folder.dir) == self.db_file) }
 
-    fn located(&self) -> Located { Located { id: self.id.clone(), root: self.root.clone(), file: self.place.as_ref().and(self.db_file) } }
+    fn located(&self) -> Located { Located { id: self.id.clone(), root: self.root.clone(), file: self.place.as_ref().and(self.db_file), store: self.store.clone() } }
 
     /// `task` goes on for the project until it ends or the project is stopped (`stop`).
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {

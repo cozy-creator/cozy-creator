@@ -280,6 +280,11 @@ pub(crate) struct Machine {
     private: Option<crate::private_io::Scope>,
     scratch_secret: Option<Arc<project_vault::wrap::ScratchVaultSecret>>,
     project_scope: Option<RemoteProjectScope>,
+    /// For work of a project: what it opens its files with on a machine that keeps them.
+    store: Option<Option<crate::hosted::StoreRoot>>,
+    rented: Option<crate::hosted::Rented>,
+    /// Whether it's a rental that stays the same machine, once that was asked.
+    hosted: Arc<tokio::sync::OnceCell<bool>>,
     /// Shared by every copy of this connection ([`Machine::cut`]).
     cut: CancellationToken,
 }
@@ -341,6 +346,9 @@ impl Machine {
             private: None,
             scratch_secret: None,
             project_scope: None,
+            store: None,
+            rented: None,
+            hosted: Arc::default(),
             cut: CancellationToken::new(),
         })
     }
@@ -371,8 +379,51 @@ impl Machine {
         Self { cut: CancellationToken::new(), ..self.clone() }
     }
 
+    pub(crate) fn with_store(&self, store: Option<crate::hosted::StoreRoot>) -> Self {
+        Self { store: Some(store), ..self.clone() }
+    }
+
+    /// What this handle works in on a machine that keeps projects, whose public key's SHA-256 is `spki`: its name and its key.
+    fn kept(&self, spki: &[u8; 32]) -> Option<(String, project_vault::blob::BlobKey)> {
+        match &self.store {
+            Some(store) => store.as_ref()?.0.derive_scope(spki).ok(),
+            None => self.scratch_secret.as_ref()?.as_project().ok()?.derive_scope(spki).ok(),
+        }
+    }
+
+    pub(crate) fn rented(&self, rented: crate::hosted::Rented) -> Self {
+        Self { rented: Some(rented), ..self.clone() }
+    }
+
+    /// Asked once, before anything else is sent: whether it's a rental that stays the same machine. One that is, is known from then on.
+    async fn is_hosted(&self) -> Result<bool, Error> {
+        let Some(rented) = &self.rented else { return Ok(false) };
+        let refused = |error| Error::Refused { status: 409, error: Box::new(error) };
+        let hosted = self.hosted.get_or_try_init(|| async {
+            let ask = authorized(self.control.get(self.url(path::STATUS, &[])), &self.auth);
+            let frame: StatusFrame = json(self.answer(ask.timeout(STATUS_WAIT).header(header::ACCEPT, "application/json")).await?).await?;
+            if !frame.node.keeps_projects {
+                return Ok(false);
+            }
+            rented.remember(&self.ensure_spki_id().await?).map_err(refused)?;
+            Ok(true)
+        });
+        hosted.await.copied()
+    }
+
+    /// Whether it's the machine that this rental has always been, as far as that's known.
+    async fn is_itself(&self) -> Result<(), Error> {
+        let Some(rented) = &self.rented else { return Ok(()) };
+        let refused = |error| Error::Refused { status: 409, error: Box::new(error) };
+        match rented.known().map_err(refused)? {
+            Some(known) if known != hex::encode(self.ensure_spki_id().await?) => Err(refused(crate::hosted::another())),
+            _ => Ok(()),
+        }
+    }
+
     /// The answer to `request`, unless this connection is cut: broken, as the machine may have got the request.
     async fn answer(&self, request: RequestBuilder) -> Result<Response, Error> {
+        self.is_itself().await?;
         tokio::select! {
             biased;
             () = self.cut.cancelled() => Err(Error::Transport("this computer's sign-in changed".into())),
@@ -466,6 +517,9 @@ impl Machine {
         if self.private.is_some() || !matches!(self.auth, Auth::Key { .. }) {
             return None;
         }
+        if self.hosted.get() == Some(&true) {
+            return self.kept(&self.cached_spki_id()?).map(|(name, _)| name);
+        }
         match &self.project_scope {
             #[cfg(test)]
             Some(RemoteProjectScope::HeaderOnly(id)) => Some(id.clone()),
@@ -551,6 +605,7 @@ impl Machine {
         build: impl Fn() -> RequestBuilder,
     ) -> Result<Response, Error> {
         self.ensure_rental_audience().await;
+        self.is_hosted().await?;
         if need_spki && self.active_scope_needs_spki() && self.cached_spki_id().is_none() {
             self.ensure_spki_id().await?;
         }
@@ -570,8 +625,7 @@ impl Machine {
         }
         if result.is_ok()
             && let Some(RemoteProjectScope::Unlocked(binder)) = &self.project_scope
-            && let Some(spki) = self.cached_spki_id()
-            && let Some(scope_id) = binder.scope_id_for_worker(&spki)
+            && let Some(scope_id) = self.current_scope_header()
         {
             crate::project::vault::note_remote_scope_used(binder, self.pin, &scope_id);
         }
@@ -589,6 +643,7 @@ impl Machine {
             return Ok(false);
         }
         let derived = match &self.project_scope {
+            _ if self.is_hosted().await? => self.kept(&self.ensure_spki_id().await?),
             #[cfg(test)]
             Some(RemoteProjectScope::HeaderOnly(_)) => return Ok(false),
             Some(RemoteProjectScope::Unlocked(binder)) => {
@@ -1368,6 +1423,7 @@ impl Bulk {
         background: bool,
     ) -> Result<Vec<HeldObject>, Error> {
         self.machine.ensure_rental_audience().await;
+        self.machine.is_hosted().await?;
         if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
             self.machine.ensure_spki_id().await?;
         }
@@ -1397,6 +1453,7 @@ impl Bulk {
         background: bool,
     ) -> Result<Ranges, Error> {
         self.machine.ensure_rental_audience().await;
+        self.machine.is_hosted().await?;
         if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
             self.machine.ensure_spki_id().await?;
         }

@@ -930,6 +930,12 @@ impl RunTable {
             .collect()
     }
 
+    pub(crate) fn has_started_in_scope(&self, scope: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runs = inner.runs.iter().filter(|(key, _)| key.scope.as_deref() == Some(scope));
+        runs.any(|(_, live)| !live.record.state.terminal() && live.record.state != State::Queued)
+    }
+
     pub(crate) fn has_nonterminal_in_scope(&self, scope: Option<&str>) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner

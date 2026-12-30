@@ -64,6 +64,12 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
         scope: Option<crate::project::vault::ProjectWorkerScope>,
     ) -> Arc<dyn ComputeMachine>;
 
+    /// The machine for work of a project, with what it opens its files with there, if the machine keeps them.
+    fn with_store(&self, store: Option<crate::hosted::StoreRoot>) -> Arc<dyn ComputeMachine>;
+
+    /// The machine as the rental that it is.
+    fn rented(&self, rented: crate::hosted::Rented) -> Arc<dyn ComputeMachine>;
+
     /// Verifies that the machine can protect private project execution storage.
     fn probe_private(&self) -> BoxFuture<'_, Result<(), MachineError>>;
 
@@ -275,6 +281,14 @@ impl ComputeMachine for RemoteMachine {
             machine: self.machine.with_project_scope(scope),
             lanes: Arc::new(Mutex::new(vec![None; LANES])),
         })
+    }
+
+    fn with_store(&self, store: Option<crate::hosted::StoreRoot>) -> Arc<dyn ComputeMachine> {
+        Arc::new(Self { machine: self.machine.with_store(store), lanes: Arc::new(Mutex::new(vec![None; LANES])) })
+    }
+
+    fn rented(&self, rented: crate::hosted::Rented) -> Arc<dyn ComputeMachine> {
+        Arc::new(Self { machine: self.machine.rented(rented), lanes: Arc::new(Mutex::new(vec![None; LANES])) })
     }
 
     fn probe_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
@@ -659,6 +673,14 @@ impl ComputeMachine for InProcessMachine {
         Arc::new(self.clone())
     }
 
+    fn with_store(&self, _store: Option<crate::hosted::StoreRoot>) -> Arc<dyn ComputeMachine> {
+        Arc::new(self.clone())
+    }
+
+    fn rented(&self, _rented: crate::hosted::Rented) -> Arc<dyn ComputeMachine> {
+        Arc::new(self.clone())
+    }
+
     fn probe_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
         Box::pin(async move { self.inner.probe_private().await.map_err(map_in_process_error) })
     }
@@ -983,6 +1005,14 @@ pub(crate) mod tests {
     fn damaged(digest: &Digest, path: &Path) -> bool { std::fs::read(path).is_ok_and(|bytes| Digest::of(&bytes) != *digest) }
 
     impl ComputeMachine for FakeMachine {
+        fn with_store(&self, _store: Option<crate::hosted::StoreRoot>) -> Arc<dyn ComputeMachine> {
+            Arc::new(Self { id: self.id.clone(), serves: self.serves, told: self.told.clone() })
+        }
+
+        fn rented(&self, _rented: crate::hosted::Rented) -> Arc<dyn ComputeMachine> {
+            Arc::new(Self { id: self.id.clone(), serves: self.serves, told: self.told.clone() })
+        }
+
         fn identity(&self) -> String {
             self.id.clone()
         }

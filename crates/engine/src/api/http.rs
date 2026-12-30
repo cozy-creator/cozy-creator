@@ -4049,6 +4049,43 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::LOCKED);
 
+        // Nor does it get anything of it by any other route, each as it stands in `routes`, with the project named and without. These answer
+        // it, as they say nothing of a project, and a rental has no `PROJECT_GONE`; one that isn't here has to refuse.
+        use v1::path::*;
+        let of_the_machine = [STATUS, PACKAGES, KEEPALIVE, EVICT, SCHEDULER_REPLAY, LOG, UPCOMING, PREPARE, GPUS, PAIR_OFFER, PAIR_LEAVE, HEALTH, VAULT_SCOPE_LOCK,
+            PROJECT_GONE, PROJECT_GONE_AT];
+        let mut got = vec![];
+        let between = |text: &'static str, from: &str, to: &str| text.split_once(from).unwrap().1.split_once(to).unwrap().0;
+        let (served, paths) = (between(include_str!("http.rs"), "fn routes() ->", "fallback("), include_str!("../../../api/src/machine.rs"));
+        for route in served.split(".route(path::").skip(1) {
+            let path = between(paths, &format!("pub const {}: &str = \"", route.split(',').next().unwrap()), "\"");
+            let uri = path.replace("{id}", "run-proj-2").replace("{output}", "image").replace("{digest}", &p2_in_digest)
+                .replace("{scope}", &scope_2).replace("{name}", "engine").replace("{project_id}", "another-project");
+            let methods: Vec<_> = ["get", "head", "post", "put", "delete"].into_iter().filter(|method| route.contains(&format!("{method}("))).collect();
+            assert!(!methods.is_empty(), "{path}");
+            for method in methods {
+                for named in [true, false] {
+                    let mut request = Request::builder().method(method.to_uppercase().as_str()).uri(&uri)
+                        .header(header::AUTHORIZATION, &auth_b).header(header::ACCEPT, "application/json");
+                    if named { request = request.header(v1::PROJECT_SCOPE, scope_2.as_str()); }
+                    let resp = send(&mut app, request.body(Body::from("{}")).unwrap()).await;
+                    if !of_the_machine.contains(&path) && resp.status().is_success() { got.push(format!("{method} {uri}, named: {named}: {}", resp.status())); }
+                    // Some go on for as long as they're read.
+                    let (mut said, mut body) = (vec![], resp.into_body().into_data_stream());
+                    while said.len() < 16 << 20 {
+                        let next = futures_util::StreamExt::next(&mut body);
+                        let Ok(Some(Ok(part))) = tokio::time::timeout(std::time::Duration::from_millis(500), next).await else { break };
+                        said.extend_from_slice(&part);
+                    }
+                    for secret in [p2_prompt.as_bytes(), p2_input, p2_output] {
+                        if said.windows(secret.len()).any(|at| at == secret) { got.push(format!("{method} {uri}, named: {named}: what's in it")); }
+                    }
+                }
+            }
+        }
+
+        assert!(got.is_empty(), "{got:#?}");
+
         // Lock Project 2 -> key zeroized from RAM!
         let resp = send(
             &mut app,

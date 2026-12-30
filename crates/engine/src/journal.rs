@@ -1346,6 +1346,12 @@ impl Journal {
         self.connection.serialize(rusqlite::MAIN_DB).map_err(db_error)
     }
 
+    /// Whether a run is on its way that began, and not only in line.
+    pub(crate) fn has_started_runs(&self) -> io::Result<bool> {
+        let found = "SELECT EXISTS(SELECT 1 FROM executions WHERE state NOT IN ('completed','failed','canceled','queued'))";
+        self.connection.query_row(found, [], |row| row.get(0)).map_err(db_error)
+    }
+
     /// Whether any execution in this journal is still non-terminal (`queued`/`starting`/`running`).
     pub(crate) fn has_nonterminal_runs(&self) -> io::Result<bool> {
         self.connection
