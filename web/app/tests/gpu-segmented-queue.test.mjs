@@ -65,7 +65,7 @@ const { doingGpus, doingOf, gpuLabel, onlyBrings, operationCancelTargets, operat
   "../src/panels/machines/activity.ts"
 )
 
-const { stateWords } = await import("../src/panels/machines/words.ts")
+const { brokenWords, cameBackNew, stateWords, waitsForNew } = await import("../src/panels/machines/words.ts")
 
 function makeGpu(index, overrides = {}) {
   return {
@@ -545,6 +545,21 @@ describe("this computer's own operations (cl-1761)", () => {
     assert.equal(stateWords(starting, 0), "Starting up")
     assert.match(stateWords({ ...starting, operations: [] }, 0), /NVIDIA/)
     assert.match(operationWords(own({ id: "d", kind: "download", project: "harbour", runs: [3], names: ["KEY-3"] })), /for run KEY-3$/)
+  })
+
+  it("finds the work that waits for a rental that came back as a new machine", () => {
+    const message = "ryuk came back as a new machine, probably after a restart. Nothing has been sent to it yet."
+    const back = makeMachine(0, { name: "ryuk", kind: "rental", state: "ready", broken: { code: "machine_changed", message } })
+    assert.deepEqual([stateWords(back, 0), brokenWords(back)], ["Came back as a new machine", ""])
+    const waits = (run) => waitsForNew(run, [makeMachine(0, { name: "keena" }), back])?.name
+    assert.equal(waits({ machine: "ryuk", waiting: message }), "ryuk")
+    // In Cozy's queue it has no machine: its reason says which.
+    assert.equal(waits({ waiting: message }), "ryuk")
+    assert.equal(waits({ machine: "keena", waiting: "waiting for 2 GPUs" }), undefined)
+    assert.equal(waits({ machine: "ryuk", settled_at_ms: 1 }), undefined)
+    // Once it's ending there is nothing left to choose.
+    assert.equal(cameBackNew({ ...back, state: "ending" }), false)
+    assert.equal(cameBackNew({ ...back, broken: { code: "key_lost", message: "" } }), false)
   })
 
   it("says that a rental is ending, and what it waits for", () => {
