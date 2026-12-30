@@ -1346,7 +1346,7 @@ mod cuda_impl {
         ffn_chunk_tokens: usize,
         tier_plan: Option<DitMoeTierPlan>,
         resident_vram_mib: f64,
-        states_dir: Option<PathBuf>,
+        states_dir: Option<std::path::PathBuf>,
     }
 
     #[allow(clippy::too_many_arguments)]
