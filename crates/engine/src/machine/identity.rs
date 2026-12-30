@@ -116,6 +116,11 @@ fn waited(lock: &LockFile, layout: &Layout, stuck: &[super::stuck::Stuck]) -> io
 
 /// Mints or reopens this root's lifetime.
 pub(crate) fn open(layout: &Layout) -> io::Result<Lifetime> {
+    open_as(layout, None)
+}
+
+/// `open`, as the machine that `own` says where it's told.
+pub(crate) fn open_as(layout: &Layout, own: Option<&super::own::Own>) -> io::Result<Lifetime> {
     for dir in [&layout.bootstrap, &layout.state] {
         fs::create_dir_all(dir)?;
     }
@@ -135,17 +140,10 @@ pub(crate) fn open(layout: &Layout) -> io::Result<Lifetime> {
             "the persisted boot id is not unpadded base64url for 32 bytes",
         ));
     }
-    let (cert_path, key_path) = (
-        layout.bootstrap.join("tls.crt"),
-        layout.bootstrap.join("tls.key"),
-    );
-    if !cert_path.exists() {
-        let (cert_pem, key_pem) = mint_leaf()?;
-        write_atomic(&key_path, key_pem.as_bytes(), 0o400)?;
-        write_atomic(&cert_path, cert_pem.as_bytes(), 0o444)?;
-    }
-    let cert_pem = fs::read_to_string(&cert_path)?;
-    let key_pem = fs::read_to_string(&key_path)?;
+    let (cert_pem, key_pem) = match own {
+        Some(own) => own.leaf(&layout.bootstrap)?,
+        None => leaf_in(&layout.bootstrap)?,
+    };
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<_, _>>()
@@ -160,6 +158,17 @@ pub(crate) fn open(layout: &Layout) -> io::Result<Lifetime> {
         cert_pem,
         key_pem,
     })
+}
+
+/// The certificate kept in `dir`, made there if there's none, and its key.
+fn leaf_in(dir: &Path) -> io::Result<(String, String)> {
+    let (cert_path, key_path) = (dir.join("tls.crt"), dir.join("tls.key"));
+    if !cert_path.exists() {
+        let (cert_pem, key_pem) = mint_leaf()?;
+        write_atomic(&key_path, key_pem.as_bytes(), 0o400)?;
+        write_atomic(&cert_path, cert_pem.as_bytes(), 0o444)?;
+    }
+    Ok((fs::read_to_string(&cert_path)?, fs::read_to_string(&key_path)?))
 }
 
 /// What signs this machine's worker requests to its Hub: the leaf's own FIPS 204 `ML-DSA-65`
