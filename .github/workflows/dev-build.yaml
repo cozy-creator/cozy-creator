@@ -110,6 +110,16 @@ jobs:
         env:
           RUNNER: ${{ inputs.billed_runner }}
         run: echo "::warning::billed runner $RUNNER, never free; the budget is about \$10/day per org, and October passed it on 10-17 and 10-22 with these runs"
+      # rc-dev.yaml counts these: so many may begin in a day.
+      - if: ${{ inputs.billed_runner != '' }}
+        run: date -u > "$RUNNER_TEMP/billed-build"
+      - if: ${{ inputs.billed_runner != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: billed-build
+          path: ${{ runner.temp }}/billed-build
+          retention-days: 1
+          overwrite: true
       # Both take as long as the steps before the build, so they load beside them; `Build cozy` asks for both again and so waits for them.
       - name: Start loading the build image and Rust
         run: |

@@ -26,8 +26,9 @@ on:
         type: boolean
         default: false
 
-# What it costs: the build runs on linux-x64-16core, $0.042 a minute begun, so $0.25 to $0.30 a build; all else is free. `runner` goes over to a free one
-# when none comes. Beside it and before it: `changed`, `kernels` and `page` run at once, and `build` starts with what they made.
+# What it costs: a build on linux-x64-16core is $0.25 to $0.30 ($0.042 a minute begun), and BILLED_A_DAY of them may begin in a UTC day. On a free
+# runner, in about twice the time, go those after that, what only changes web/ (a dev home has its page from Vite) and any second try of a run.
+# `runner` goes over to a free one when no 16-core one comes. All else is free.
 
 # Job-level concurrency (xs-259): a newer push cancels a `changed`, but a running `build` finishes and only the last push to arrive waits for
 # it (cl-1593). Dev homes install these builds instead of compiling: with each push canceling the build before it, a busy evening left
@@ -42,6 +43,7 @@ env:
   REPO: ${{ github.repository }}
   SHA: ${{ github.sha }}
   BRANCH: ${{ github.ref_name }}
+  BILLED_A_DAY: 12
 
 jobs:
   changed:
@@ -55,6 +57,7 @@ jobs:
       actions: read
     outputs:
       build: ${{ steps.changed.outputs.build }}
+      runner: ${{ steps.changed.outputs.runner }}
       rc_number: ${{ steps.changed.outputs.rc_number }}
       release: ${{ steps.changed.outputs.release }}
     steps:
@@ -64,6 +67,8 @@ jobs:
       # Each kind is built again when its crates (and their workspace dependencies), the lock or the toolchain changed
       # since the commit its file on the prerelease says (`+g<sha8>`, `+dev.g<sha8>`); with none there, it is built.
       - id: changed
+        env:
+          FREE: ${{ inputs.free }}
         run: |
           set -euo pipefail
           case $BRANCH in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
@@ -149,9 +154,22 @@ jobs:
             [ -n "$from" ] && git rev-parse -q --verify "$from^{commit}" >/dev/null || return 0
             ! git diff --quiet "$from" HEAD -- "$@" Cargo.lock Cargo.toml rust-toolchain.toml
           }
-          build=
+          build= runner=
           deps=$(closure cozy)
-          if moved cozy $deps crates/cozy-runtime crates/strassen crates/strassen-kernels crates/models crates/calcifer crates/engine web; then build=cozy; fi
+          if moved cozy $deps crates/cozy-runtime crates/strassen crates/strassen-kernels crates/models crates/calcifer crates/engine; then
+            build=cozy runner=linux-x64-16core
+          elif moved cozy web; then
+            build=cozy
+          fi
+          [ "$FREE" != true ] || runner=
+          if [ -n "$runner" ]; then
+            # dev-build.yaml leaves `billed-build` as such a build begins. Each other run that hasn't ended may still begin one, so it counts too:
+            # there are never more than BILLED_A_DAY. What can't be counted is built on a free runner.
+            begun=$(gh api "repos/$REPO/actions/artifacts?name=billed-build&per_page=100" --jq "[.artifacts[] | select(.created_at >= \"$(date -u +%F)\")] | length") || begun=$BILLED_A_DAY
+            open=$(gh api "repos/$REPO/actions/workflows/rc-dev.yaml/runs?per_page=100" --jq "[.workflow_runs[] | select(.status != \"completed\" and .id != $GITHUB_RUN_ID)] | length") || open=$BILLED_A_DAY
+            echo "16-core builds today: $begun begun, $open other runs open, $BILLED_A_DAY allowed" | tee -a "$GITHUB_STEP_SUMMARY"
+            [ $((begun + open)) -lt "$BILLED_A_DAY" ] || runner=
+          fi
           ver_re="${VER//./\\.}"
           tag_re="^v${ver_re}-rc\\.([0-9]+)$"
 
@@ -215,11 +233,12 @@ jobs:
           fi
           {
             echo "build=$build"
+            echo "runner=$runner"
             echo "rc_number=$rc_number"
             echo "release=rc-$VER"
           } >> "$GITHUB_OUTPUT"
           if [ -n "$build" ]; then
-            echo "builds: ${build} (rc_number=${rc_number}, reserved v${VER}-rc.${rc_number})" >> "$GITHUB_STEP_SUMMARY"
+            echo "builds: ${build} on ${runner:-a free runner} (rc_number=${rc_number}, reserved v${VER}-rc.${rc_number})" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "builds: none (nothing in the unified cozy binary changed)" >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -269,7 +288,7 @@ jobs:
     needs: [changed, kernels, page]
     if: needs.changed.outputs.build != ''
     concurrency:
-      group: rc-dev-build-${{ github.ref_name }}
+      group: rc-dev-build-${{ github.ref_name }}-${{ needs.changed.outputs.runner || 'free' }}
       cancel-in-progress: false
     uses: ./.github/workflows/dev-build.yaml
     with:
@@ -277,7 +296,7 @@ jobs:
       build: ${{ needs.changed.outputs.build }}
       features: strict-kernel-pins-linux-x86_64
       profile: rc-dev
-      billed_runner: ${{ !inputs.free && 'linux-x64-16core' || '' }}
+      billed_runner: ${{ github.run_attempt == 1 && needs.changed.outputs.runner || '' }}
       page_artifact: page
       kernel_pins_artifact: ${{ needs.kernels.outputs.pins_artifact_name }}
       rc_number: ${{ needs.changed.outputs.rc_number }}
@@ -285,7 +304,7 @@ jobs:
   # A 16-core runner is there within seconds. Where none comes (all in use, the budget spent), the branch's head is built on a free one instead.
   runner:
     needs: [changed, kernels, page]
-    if: needs.changed.outputs.build != '' && !inputs.free
+    if: needs.changed.outputs.runner != '' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
