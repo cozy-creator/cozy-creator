@@ -72,6 +72,16 @@ pub fn pq_crypto_provider() -> Arc<CryptoProvider> {
 pub fn mint_mldsa65_leaf(dns_name: &str) -> io::Result<(String, String)> {
     let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
         .map_err(|_| io::Error::other("could not generate ML-DSA-65 key"))?;
+    leaf_of(&key, dns_name)
+}
+
+/// [`mint_mldsa65_leaf`] with the key that `seed` always gives.
+pub fn mldsa65_leaf_from(seed: &[u8; 32], dns_name: &str) -> io::Result<(String, String)> {
+    let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed).map_err(|_| io::Error::other("could not make the ML-DSA-65 key"))?;
+    leaf_of(&key, dns_name)
+}
+
+fn leaf_of(key: &PqdsaKeyPair, dns_name: &str) -> io::Result<(String, String)> {
     let pkcs8 = Zeroizing::new(
         key.to_pkcs8v1()
             .map_err(|_| io::Error::other("could not encode ML-DSA-65 PKCS#8 key"))?

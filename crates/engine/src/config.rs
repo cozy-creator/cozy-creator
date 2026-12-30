@@ -43,6 +43,9 @@ pub struct Flags {
     /// build, and serves no SSH.
     #[arg(long = "fixed-build")]
     pub fixed_build: bool,
+    /// Be the machine that FILE says (JSON, in memory).
+    #[arg(long = "identity", value_name = "FILE", requires_all = ["rental", "fixed_build"])]
+    pub identity: Option<PathBuf>,
 }
 
 impl Flags {
@@ -100,6 +103,8 @@ pub(crate) struct Config {
     pub idle_exit_secs: Option<u64>,
     /// It runs only the program it was started as (`--fixed-build`).
     pub fixed_build: bool,
+    /// Who it's told it is (`--identity`).
+    pub identity: Option<PathBuf>,
 }
 
 /// The three settings of a GPU that another program hands out.
@@ -154,6 +159,7 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         idle_vram_release_secs: None,
         idle_exit_secs: None,
         fixed_build: false,
+        identity: None,
     })
 }
 
@@ -240,6 +246,7 @@ fn from_loaded(
         idle_vram_release_secs: None,
         idle_exit_secs: None,
         fixed_build: false,
+        identity: None,
     })
 }
 
