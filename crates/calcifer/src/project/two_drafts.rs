@@ -163,8 +163,8 @@ impl Document {
                         let parted = self.parted(&sides[..nth], &sides[nth..=nth]);
                         let was = self.drafts_at(seen, id, &parted)?.unwrap_or_default();
                         let open_then = self.open_at(seen.boxes, id, &parted);
-                        // The same of the open one that a side has deleted: its words are still the box's there.
-                        if now.contains_key(NONE) != mine.contains_key(NONE) { left.extend([Some(NONE), open_then.as_deref()].into_iter().flatten().filter_map(|id| was.get(id).cloned())); }
+                        // The same of the open one that a side has deleted, if that stays: its words are still the box's there.
+                        if now.contains_key(NONE) != mine.contains_key(NONE) { left.extend([Some(NONE), open_then.as_deref()].into_iter().flatten().filter_map(|id| Some((id.to_owned(), was.get(id)?.clone())))); }
                         let opened = sides[..=nth].iter().filter_map(|side| self.open_at(seen.boxes, id, std::slice::from_ref(side))).filter(|open| Some(open) != open_then.as_ref()).collect();
                         newly = newly.max(BTreeSet::last(&opened).cloned());
                         // Or written on where it's open.
@@ -188,7 +188,7 @@ impl Document {
             };
             let says = open.as_ref().map(|open| its[open].clone()).or_else(|| none.clone()).unwrap_or_else(as_it_is);
             // Written while none was open, where another computer has one open now.
-            if let Some(none) = none.filter(|none| open.is_some() && !left.iter().any(|left| alike(left, none)) && !words(none).is_empty()) {
+            if let Some(none) = none.filter(|none| open.is_some() && !left.iter().any(|(id, left)| (id == NONE || its.contains_key(id)) && alike(left, none)) && !words(none).is_empty()) {
                 apart(&mut its, none);
             }
             let mut fields: Map<String, Value> = is.iter().filter(|(field, _)| OF_BOX.contains(&field.as_str()) && *field != format::DRAFTS).map(|(field, value)| (field.clone(), value.clone())).collect();

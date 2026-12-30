@@ -252,6 +252,29 @@ async fn undo_of_opening_a_draft_thats_deleted_since_loses_no_words() {
     assert_eq!(words, ["a red fox", "a lighthouse"]);
 }
 
+/// A draft is closed, and then the box or the draft is written on: Undo of the closing doesn't cover what the draft says with what the box does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_of_closing_a_draft_covers_none_of_its_words() {
+    for of_box in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let page = Page::of(&api, &project.id).await;
+        page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "a red fox" } })).await;
+        page.put("Performer", "a", 1, true, "a red fox").await;
+        page.patch("assets/Performer/drafts/a", json!({ "active": false })).await;
+        let read: Value = page.http.get(format!("{}/history?limit=1", page.at)).send().await.unwrap().json().await.unwrap();
+        let (path, words) = if of_box { ("assets/Performer", "a brass lamp") } else { ("assets/Performer/drafts/a", "a red fox at dusk") };
+        page.patch(path, json!({ "fields": { "prompt": words } })).await;
+        page.http.post(format!("{}/history/undo", page.at)).json(&json!({ "entry": read["entries"][0]["id"] })).send().await.unwrap();
+        let (says, draft) = project.folder.reading_boxes(|written| {
+            let held = written.get("Performer").unwrap();
+            (held.get("prompt").cloned(), list(held).remove(0))
+        }).unwrap();
+        let right = if of_box { ("a brass lamp", "a red fox") } else { ("a red fox", "a red fox at dusk") };
+        assert_eq!((says, &draft.fields["prompt"], draft.active), (Some(json!(right.0)), &json!(right.1), false));
+    }
+}
+
 /// Several drafts of several boxes are one act and one Undo, or none if one is refused. What a person was writing stays, open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn several_drafts_are_one_step() {

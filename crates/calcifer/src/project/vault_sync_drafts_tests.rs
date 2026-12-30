@@ -42,6 +42,8 @@ struct Run<'a> {
     gone: Vec<BTreeSet<String>>,
     /// The marks of a text that didn't stand and that a person was told of (cl-1574). The note goes once the text that stood is changed.
     noted: BTreeSet<String>,
+    /// The boxes that have had a draft. What becomes of a text where there's none is another test's (`three_computers_rewrite_one_text_in_any_order`).
+    with_drafts: BTreeSet<usize>,
     /// For each step in the history, the marks it brought and those it took out: Undo and Redo of it may take out no others.
     steps: BTreeMap<String, [BTreeSet<String>; 2]>,
     wrong: Vec<String>,
@@ -127,6 +129,7 @@ impl Run<'_> {
             }
         }
         let is = self.here(of, at);
+        if is.open.is_some() || !is.closed.is_empty() { self.with_drafts.insert(at); }
         let (had, has) = (was.marks(), is.marks());
         let out: BTreeSet<String> = &had - &has;
         match &went {
@@ -170,7 +173,7 @@ async fn any_steps(seed: u64) -> Vec<String> {
         for at in 0..BOXES { written.added(&format!("s{at}"), TOOL, json!({"node_kind": "image", "prompt": format!("m0of{at} m1of{at} m2of{at} m3of{at}")}).as_object().unwrap()).unwrap(); }
     });
     f.replicas().await;
-    let mut run = Run { dice: Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), typed: 0, trails: vec![vec![]; BOXES], gone: vec![BTreeSet::new(); BOXES], noted: BTreeSet::new(), steps: BTreeMap::new(), wrong: vec![], f: &f };
+    let mut run = Run { dice: Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), typed: 0, trails: vec![vec![]; BOXES], gone: vec![BTreeSet::new(); BOXES], noted: BTreeSet::new(), with_drafts: BTreeSet::new(), steps: BTreeMap::new(), wrong: vec![], f: &f };
     let mut computers = vec![calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await];
     let joins = 2 + run.dice.roll(ROUNDS - 3);
     let mut typed = vec![BTreeSet::<String>::new(); BOXES];
@@ -208,7 +211,7 @@ async fn any_steps(seed: u64) -> Vec<String> {
         let is = run.here(&computers[0], at);
         let there: BTreeSet<String> = &is.marks() | &run.noted;
         let lost: Vec<_> = typed[at].iter().filter(|mark| !there.contains(*mark) && !run.gone[at].contains(*mark)).collect();
-        if !lost.is_empty() { says(format!("{lost:?} are nowhere, and nobody took them out")); }
+        if !lost.is_empty() && run.with_drafts.contains(&at) { says(format!("{lost:?} are nowhere, and nobody took them out")); }
         if is.says.trim().is_empty() { says("the box is blank".into()); }
         let open = &ends[0][at]["drafts"]["open"];
         if open.is_string() && is.open.as_deref() != open.as_str() { says(format!("{open} is open, and isn't there")); }
