@@ -113,7 +113,7 @@ fn only_files_with_a_hash_in_their_name_are_kept() {
 }
 
 /// Non-`/v1` GET/HEAD routes outside `/assets/*` serve the SPA shell (`index.html`), so the page's router is the
-/// single source of client routes (including `/datasets` and `/datasets/<org>/<name>`). In dev mode, Vite resource
+/// single source of client routes. In dev mode, Vite resource
 /// paths still forward to the configured Vite backend. Every API path stays local.
 pub(crate) async fn fallback(State(api): State<Arc<Api>>, request: Request) -> Response {
     let is_page = !request.uri().path().starts_with("/v1")

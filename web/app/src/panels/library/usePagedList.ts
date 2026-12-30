@@ -13,7 +13,7 @@ export interface OffsetListOptions<TPage, TItem> {
   staleTime?: number
 }
 
-/** Shared offset-based paged list hook for Hub-backed library drawers (`Models`, `Datasets`, `Packages`). */
+/** Shared offset-based paged list hook for Hub-backed library drawers (`Models`, `Packages`). */
 export function useOffsetList<TPage, TItem>({
   queryKey,
   pageSize,

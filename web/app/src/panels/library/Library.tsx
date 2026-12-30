@@ -6,7 +6,7 @@ import { useSignedIn } from "../common"
 import { DrawerFrame } from "../Drawer"
 
 /** The wide drawer's frame, Models: those installed, more to install, and LoRAs and checkpoints. */
-export function LibraryFrame({ on, title, back, children }: { on: "packages" | "models" | "datasets"; title?: string; back?: string; children: ReactNode }) {
+export function LibraryFrame({ on, title, back, children }: { on: "packages" | "models"; title?: string; back?: string; children: ReactNode }) {
   const to = useTo()
   const [params] = useSearchParams()
   const browsing = params.get("tab") === "browse"
@@ -21,9 +21,6 @@ export function LibraryFrame({ on, title, back, children }: { on: "packages" | "
         </Link>
         <Link className={`tab ${on === "models" ? "on" : ""}`} to={to("models")}>
           LoRAs and checkpoints
-        </Link>
-        <Link className={`tab ${on === "datasets" ? "on" : ""}`} to={to("datasets")}>
-          Datasets
         </Link>
       </div>
       {children}
