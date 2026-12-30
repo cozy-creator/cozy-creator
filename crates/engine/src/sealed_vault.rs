@@ -461,7 +461,8 @@ impl UnlockedScope {
             create_private_dir(sub)?;
         }
         let journal_path = dir.join(JOURNAL_FILE);
-        let existed = journal_path.is_file();
+        // One that can't be read is an error: only where there's none is a new one written.
+        let existed = journal_path.try_exists()?;
         let mut journal = if existed {
             let jkey = derive_subkey(key.as_bytes(), &scope_id, SUB_JOURNAL)?;
             let file = File::open(&journal_path)?;
@@ -2008,7 +2009,7 @@ impl SealedVaultManager {
                     let dir = self.vault_root.join(scope_dir_hash(scope_id));
                     create_private_dir(&dir).map_err(UnlockError::Io)?;
                     let bag_path = dir.join(KEYBAG_FILE);
-                    let keybag = if bag_path.is_file() {
+                    let keybag = if bag_path.try_exists().map_err(UnlockError::Io)? {
                         WorkerKeybag::load(&bag_path)
                             .map_err(|e| UnlockError::Io(vault_io_error(e)))?
                     } else {
@@ -2480,6 +2481,32 @@ mod tests {
             .unwrap();
         assert!(has_run, "persisted run record must survive restart in journal.czvb1");
         assert!(is_saved, "saved output mark must survive restart in journal.czvb1");
+    }
+
+    /// A key file or a journal that can't be read is no reason for a new one in its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_scope_whose_files_cannot_be_read_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("engine");
+        let (secret, worker_spki) = ([0x51u8; 32], [0x34u8; 32]);
+        let scope_id = scratch_scope_id(&secret, &worker_spki).unwrap();
+        let key = scratch_vault_key(&secret, &scope_id, &worker_spki).unwrap();
+        let unlock = || {
+            let manager = SealedVaultManager::open(&root, false, no_swap).unwrap();
+            manager.unlock_scope(&scope_id, *key.as_bytes(), "actor").map(drop)
+        };
+        assert!(unlock().is_ok());
+        let scope = root.join("vault-scopes").join(scope_dir_hash(&scope_id));
+        for name in [KEYBAG_FILE, JOURNAL_FILE] {
+            let (file, kept) = (scope.join(name), dir.path().join(name));
+            fs::rename(&file, &kept).unwrap();
+            std::os::unix::fs::symlink(&file, &file).unwrap();
+            assert!(unlock().is_err(), "{name}");
+            assert!(fs::symlink_metadata(&file).unwrap().is_symlink(), "{name} was replaced");
+            fs::rename(&kept, &file).unwrap();
+            assert!(unlock().is_ok(), "{name}");
+        }
     }
 
     #[test]
