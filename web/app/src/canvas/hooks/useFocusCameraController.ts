@@ -155,31 +155,34 @@ export function useFocusCameraController({
     store.view(name, rec && !rec.ui.newer ? viewedTake(rec)?.number : undefined)
   }, [store])
 
+  /** Focus is off box `name`: on the canvas again, or on another box. */
+  const closed = useCallback((name: string) => {
+    store.snapshotActiveDraft(name)
+    void store.save(name)
+    store.patchUi(name, {
+      here: undefined,
+      hereWords: undefined,
+      focusTab: undefined,
+      newTimeline: undefined,
+      tabBadge: undefined,
+      focusedShotId: undefined,
+      backTo: undefined,
+      characterLook: undefined,
+      characterDraft: undefined,
+      characterPreview: undefined,
+      characterSheet: undefined,
+    })
+    stays(name)
+  }, [store, stays])
+
   const releaseStoreFocus = useCallback(() => {
     travelRef.current = null
     const held = store.inPlace
     store.inPlace = null
-    if (held) {
-      store.snapshotActiveDraft(held.name)
-      void store.save(held.name)
-      store.patchUi(held.name, {
-        here: undefined,
-        hereWords: undefined,
-        focusTab: undefined,
-        newTimeline: undefined,
-        tabBadge: undefined,
-        focusedShotId: undefined,
-        backTo: undefined,
-        characterLook: undefined,
-        characterDraft: undefined,
-        characterPreview: undefined,
-        characterSheet: undefined,
-      })
-      stays(held.name)
-    }
+    if (held) closed(held.name)
     store.focusEntering.set(false)
     store.focusedName.set(null)
-  }, [store, stays])
+  }, [store, closed])
 
   const dispatchRef = useRef<(event: FocusCameraEvent) => void>(() => {})
 
@@ -191,23 +194,7 @@ export function useFocusCameraController({
           return
 
         case "commit_previous":
-          if (store.inPlace?.name === cmd.name) {
-            store.snapshotActiveDraft(cmd.name)
-            void store.save(cmd.name)
-            store.patchUi(cmd.name, {
-              here: undefined,
-              hereWords: undefined,
-              focusTab: undefined,
-              newTimeline: undefined,
-              tabBadge: undefined,
-              focusedShotId: undefined,
-              backTo: undefined,
-              characterLook: undefined,
-              characterDraft: undefined,
-              characterPreview: undefined,
-              characterSheet: undefined,
-            })
-          }
+          if (store.inPlace?.name === cmd.name) closed(cmd.name)
           return
 
         case "set_rest_zoom":
@@ -332,7 +319,7 @@ export function useFocusCameraController({
           return
       }
     },
-    [store, flow, setShut, clearFallback, releaseStoreFocus, glide, stays],
+    [store, flow, setShut, clearFallback, releaseStoreFocus, glide, stays, closed],
   )
 
   const dispatch = useCallback(
