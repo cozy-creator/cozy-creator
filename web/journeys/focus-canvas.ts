@@ -394,6 +394,40 @@ test("a Timeline opens its shots' boxes and leads back, and a shot that isn't ma
   }
 })
 
+test("a clip's frames, zoomed in and straight out again, are never drawn from an address that's given up", async ({ page }) => {
+  test.setTimeout(180_000)
+  const health = new PageHealthGuard(page)
+  const scratch = createScratchProject("timeline_zoomed")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Harbor", "video", "testsrc2=size=832x480:rate=24")}film:\n  kind: edit\n  cozy/edit:\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<Harbor>"\n`)
+    await page.goto(`${scratch.url}/nodes/film`)
+    const frames = page.locator(".tl-frames img")
+    const drawn = () => frames.evaluateAll((all) => all.map((one) => (one as HTMLImageElement).naturalWidth > 0))
+    // Calcifer makes them first, and on a busy computer that takes a while.
+    await expect.poll(drawn, { timeout: 90_000 }).toEqual([true])
+    const zoom = (value: number) =>
+      page.getByLabel("Timeline zoom").evaluate((slider: HTMLInputElement, value) => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider, String(value))
+        slider.dispatchEvent(new Event("input", { bubbles: true }))
+      }, value)
+    // The other frames are asked for, and on their way for longer than they're wanted.
+    await page.route(/strip=/, async (route) => {
+      await new Promise((done) => setTimeout(done, 2000))
+      await route.continue().catch(() => {})
+    })
+    const others = page.waitForRequest(/strip=/)
+    await zoom(2.2)
+    await others
+    await zoom(0)
+    await page.waitForTimeout(3000)
+    await expect.poll(drawn).toEqual([true])
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 test("a Timeline takes the project's assets by a drag and by a click, and its film is what it plays", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("timeline-assets", info)
