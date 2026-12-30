@@ -5147,7 +5147,7 @@ mod tests {
         let store = storage::open(&dir.path().join("store")).unwrap();
         let service = Service::open(&dir.path().join("service"), &dir.path().join("gens"), 1, store.clone()).unwrap();
         let publisher = Publisher::new(Machine::new(store, None).unwrap());
-        let runtime = crate::gpu_service::test_helpers::write_mock_gpu_worker(dir.path(), "cozy-runtime", 1);
+        let runtime = crate::gpu_service::test_helpers::write_mock_gpu_worker(dir.path(), "gpu-worker", 1);
         let native = || NativeExecutor::Strassen(runtime.clone());
         let request = |release: &str, card: Option<Value>| Request {
             run: String::new(), source: None, package: "_/flux.3-klein".into(), release: release.into(), digest: "sha256:of-its-controller".into(),

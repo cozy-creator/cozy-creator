@@ -18,10 +18,17 @@ fn main() -> std::process::ExitCode {
     let mut raw_args = std::env::args_os();
     let _exe = raw_args.next();
     let mut peek_args = raw_args.peekable();
-    if peek_args
-        .peek()
-        .is_some_and(|arg| arg.to_str() == Some(gpu_worker::MULTI_CALL_SUBCOMMAND))
-    {
+    // Temporary 1-release incoming rolling-upgrade bridge (`xs-301`): all outbound callers invoke
+    // `__gpu_worker`, while accepting incoming `__cozy_runtime` lets existing `0.30.0-rc.*`
+    // binaries running `cozy update` / `cozy machine update --engine` / `rc_autoupdate` probe
+    // `--print-kernel-pins` and `--check-sidecar-abi` on the new binary without failing closed.
+    // Remove in Phase 2 / before the v0.1.0 cut.
+    if peek_args.peek().is_some_and(|arg| {
+        matches!(
+            arg.to_str(),
+            Some(gpu_worker::MULTI_CALL_SUBCOMMAND | "__cozy_runtime")
+        )
+    }) {
         let _ = peek_args.next();
         return gpu_worker::run_from_args(peek_args);
     }

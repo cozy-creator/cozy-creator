@@ -48,7 +48,7 @@ pub struct KernelPin {
     pub url: &'static str,
 }
 
-/// Owned version of [`KernelPin`] for JSON serialization/deserialization (e.g. when `engine`
+/// Owned version of [`KernelPin`] for JSON serialization/deserialization (e.g. when `runtime`
 /// inspects `<candidate_cozy> __gpu_worker --print-kernel-pins`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedKernelPin {

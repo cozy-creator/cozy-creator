@@ -1621,25 +1621,34 @@ fn estimate_load_ms(model_bytes: u64, bytes_per_sec: u64) -> u64 {
     ((u128::from(model_bytes) * 1000) / u128::from(bytes_per_sec)).min(u128::from(u64::MAX)) as u64
 }
 
-/// Whether `pid`, as this machine sees it, is a Cozy executor of an earlier run of THIS machine:
-/// a native `cozy-runtime` worker that doesn't descend from this run AND belongs
-/// to this machine's containment namespace or root directory (`cl-1416` / RB-9), so starting one
-/// Cozy engine never SIGKILLs another same-UID Cozy engine's live executors.
-fn earlier_executor(pid: u32, roots: &[&Path], namespace: &str) -> bool {
-    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+/// Whether a Linux `/proc/<pid>/cmdline` payload belongs to a Cozy GPU worker process.
+///
+/// Matches `__gpu_worker` (and transitional `__cozy_runtime` so a newly upgraded runtime can reap
+/// an orphaned pre-upgrade worker during a rolling restart instead of quarantining the GPU as
+/// foreign VRAM; remove in Phase 2 / before the v0.1.0 cut), `__cozy_wasm_gpu_worker`, and
+/// standalone `gpu-worker` / `cozy-runtime` `--connect` workers.
+fn cmdline_is_executor(cmdline: &[u8]) -> bool {
     let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
     let has_connect = args.iter().any(|arg| *arg == b"--connect");
     let exe_name = args
         .first()
         .and_then(|a| a.rsplit(|b| *b == b'/').next())
         .unwrap_or(&[]);
-    let executor = args
-        .iter()
-        .any(|arg| *arg == b"__gpu_worker" || *arg == b"__cozy_wasm_gpu_worker")
-        || (has_connect && exe_name == b"gpu-worker");
-    if !executor {
+    args.iter().any(|arg| {
+        *arg == b"__gpu_worker" || *arg == b"__cozy_runtime" || *arg == b"__cozy_wasm_gpu_worker"
+    }) || (has_connect && matches!(exe_name, b"gpu-worker" | b"cozy-runtime"))
+}
+
+/// Whether `pid`, as this machine sees it, is a Cozy executor of an earlier run of THIS machine:
+/// a native `gpu-worker` (or pre-upgrade `cozy-runtime`) worker that doesn't descend from this run
+/// AND belongs to this machine's containment namespace or root directory (`cl-1416` / RB-9), so
+/// starting one Cozy engine never SIGKILLs another same-UID Cozy engine's live executors.
+fn earlier_executor(pid: u32, roots: &[&Path], namespace: &str) -> bool {
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    if !cmdline_is_executor(&cmdline) {
         return false;
     }
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
     let (own, mut at) = (std::process::id(), pid);
     for _ in 0..64 {
         if at == own {
@@ -13695,6 +13704,27 @@ mod option_b_pool_tests {
         pool.set_members("x", vec![offline_member]);
         pool.keep(&engine, "x");
         assert_eq!((pool.members("x"), pool.level(&offline_plan.construction)), (vec![(Level::Gpu, "")], Some(Level::Gpu)));
+    }
+
+    #[test]
+    fn earlier_executor_recognizes_gpu_worker_and_transitional_cozy_runtime_cmdlines() {
+        assert!(cmdline_is_executor(
+            b"/usr/local/bin/cozy\0__gpu_worker\0--connect\0/tmp/exec.sock\0"
+        ));
+        assert!(cmdline_is_executor(
+            b"/usr/local/bin/cozy\0__cozy_runtime\0--connect\0/tmp/exec.sock\0"
+        ));
+        assert!(cmdline_is_executor(
+            b"/usr/local/bin/cozy\0__cozy_wasm_gpu_worker\0--connect\0/tmp/exec.sock\0"
+        ));
+        assert!(cmdline_is_executor(
+            b"/opt/cozy/bin/gpu-worker\0--connect\0/tmp/exec.sock\0"
+        ));
+        assert!(cmdline_is_executor(
+            b"/opt/cozy/bin/cozy-runtime\0--connect\0/tmp/exec.sock\0"
+        ));
+        assert!(!cmdline_is_executor(b"/usr/bin/python3\0train.py\0"));
+        assert!(!cmdline_is_executor(b"/opt/cozy/bin/gpu-worker\0--describe\0"));
     }
 
 }
