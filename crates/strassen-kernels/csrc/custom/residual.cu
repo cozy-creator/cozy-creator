@@ -29,6 +29,110 @@ __global__ void __launch_bounds__(256) attention_head_gate_kernel(
     attn_out[idx] = store_f32<T>(load_f32<T>(attn_out[idx]) * gate);
 }
 
+__device__ __forceinline__ float load_gate_f32(
+    const void* gate_opt,
+    int gate_is_f32,
+    int64_t idx) {
+    if (gate_is_f32 != 0) {
+        return static_cast<const float*>(gate_opt)[idx];
+    }
+    return bf16_to_f32(static_cast<const __nv_bfloat16*>(gate_opt)[idx]);
+}
+
+// Fused learned zero-value softmax sinks (`sigmoid(lse - sink_h)`) + sigmoid output gate
+// (`sigmoid(g)`) epilogue applied in-place to BF16 attention output `[B, S, H, D]`.
+__global__ void __launch_bounds__(256) attention_apply_sinks_gate_kernel(
+    __nv_bfloat16* __restrict__ attn_out,
+    const float* __restrict__ lse_opt,
+    const float* __restrict__ sinks_opt,
+    const void* __restrict__ gate_opt,
+    int gate_is_f32,
+    int gate_per_head,
+    int lse_layout_bhs,
+    int batch,
+    int seq_q,
+    int heads,
+    int head_dim,
+    int64_t o_seq_stride) {
+    const int64_t hd = static_cast<int64_t>(heads) * head_dim;
+    const int64_t total = static_cast<int64_t>(batch) * seq_q * hd;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t bs = idx / hd;
+        const int64_t rem = idx % hd;
+        const int h = static_cast<int>(rem / head_dim);
+        const int b = static_cast<int>(bs / seq_q);
+        const int s = static_cast<int>(bs % seq_q);
+
+        float factor = 1.0f;
+        if (lse_opt != nullptr && sinks_opt != nullptr) {
+            const int64_t lse_idx = (lse_layout_bhs != 0)
+                ? ((static_cast<int64_t>(b) * heads + h) * seq_q + s)
+                : (bs * heads + h);
+            factor *= exact_sigmoid_f32(lse_opt[lse_idx] - sinks_opt[h]);
+        }
+        if (gate_opt != nullptr) {
+            const int64_t g_idx = (gate_per_head != 0) ? (bs * heads + h) : idx;
+            factor *= exact_sigmoid_f32(load_gate_f32(gate_opt, gate_is_f32, g_idx));
+        }
+        const int64_t o_idx = bs * o_seq_stride + rem;
+        attn_out[o_idx] = f32_to_bf16(bf16_to_f32(attn_out[o_idx]) * factor);
+    }
+}
+
+__global__ void __launch_bounds__(256) attention_apply_sinks_gate_vec2_kernel(
+    __nv_bfloat162* __restrict__ attn_out,
+    const float* __restrict__ lse_opt,
+    const float* __restrict__ sinks_opt,
+    const void* __restrict__ gate_opt,
+    int gate_is_f32,
+    int gate_per_head,
+    int lse_layout_bhs,
+    int batch,
+    int seq_q,
+    int heads,
+    int head_dim2,
+    int64_t o_seq_stride2) {
+    const int64_t hd2 = static_cast<int64_t>(heads) * head_dim2;
+    const int64_t total = static_cast<int64_t>(batch) * seq_q * hd2;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t bs = idx / hd2;
+        const int64_t rem2 = idx % hd2;
+        const int h = static_cast<int>(rem2 / head_dim2);
+        const int b = static_cast<int>(bs / seq_q);
+        const int s = static_cast<int>(bs % seq_q);
+
+        float sink_factor = 1.0f;
+        if (lse_opt != nullptr && sinks_opt != nullptr) {
+            const int64_t lse_idx = (lse_layout_bhs != 0)
+                ? ((static_cast<int64_t>(b) * heads + h) * seq_q + s)
+                : (bs * heads + h);
+            sink_factor = exact_sigmoid_f32(lse_opt[lse_idx] - sinks_opt[h]);
+        }
+        float f0 = sink_factor;
+        float f1 = sink_factor;
+        if (gate_opt != nullptr) {
+            if (gate_per_head != 0) {
+                const float gf = exact_sigmoid_f32(load_gate_f32(gate_opt, gate_is_f32, bs * heads + h));
+                f0 *= gf;
+                f1 *= gf;
+            } else {
+                const int64_t elem0 = idx * 2;
+                f0 *= exact_sigmoid_f32(load_gate_f32(gate_opt, gate_is_f32, elem0));
+                f1 *= exact_sigmoid_f32(load_gate_f32(gate_opt, gate_is_f32, elem0 + 1));
+            }
+        }
+        const int64_t o_idx2 = bs * o_seq_stride2 + rem2;
+        const __nv_bfloat162 v2 = attn_out[o_idx2];
+        attn_out[o_idx2] = __floats2bfloat162_rn(__low2float(v2) * f0, __high2float(v2) * f1);
+    }
+}
+
 template <typename T>
 __global__ void __launch_bounds__(256) gated_residual_vec_kernel(
     T* out,
@@ -192,6 +296,80 @@ STRASSEN_EXPORT int attention_head_gate_f16(
         tokens,
         heads,
         head_dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int attention_apply_sinks_gate(
+    void* attn_out,
+    const float* lse_opt,
+    const float* sinks_opt,
+    const void* gate_opt,
+    int gate_is_f32,
+    int gate_per_head,
+    int lse_layout_bhs,
+    int batch,
+    int seq_q,
+    int heads,
+    int head_dim,
+    int64_t o_seq_stride,
+    cudaStream_t stream) {
+    if (batch < 0 || seq_q < 0 || heads < 0 || head_dim < 0 || o_seq_stride < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (batch == 0 || seq_q == 0 || heads == 0 || head_dim == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (attn_out == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if ((lse_opt == nullptr) != (sinks_opt == nullptr)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t min_stride = static_cast<int64_t>(heads) * head_dim;
+    const int64_t eff_stride = (o_seq_stride > 0) ? o_seq_stride : min_stride;
+    if (eff_stride < min_stride) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (sinks_opt == nullptr && gate_opt == nullptr) {
+        return static_cast<int>(cudaSuccess);
+    }
+
+    constexpr int kThreads = 256;
+    if ((head_dim & 1) == 0 && (eff_stride & 1) == 0 &&
+        (reinterpret_cast<uintptr_t>(attn_out) & 3u) == 0u) {
+        const int head_dim2 = head_dim >> 1;
+        const int64_t total2 = static_cast<int64_t>(batch) * seq_q * heads * head_dim2;
+        const unsigned int blocks = grid_1d(total2, kThreads);
+        attention_apply_sinks_gate_vec2_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<__nv_bfloat162*>(attn_out),
+            lse_opt,
+            sinks_opt,
+            gate_opt,
+            gate_is_f32,
+            gate_per_head,
+            lse_layout_bhs,
+            batch,
+            seq_q,
+            heads,
+            head_dim2,
+            eff_stride >> 1);
+    } else {
+        const int64_t total = static_cast<int64_t>(batch) * seq_q * min_stride;
+        const unsigned int blocks = grid_1d(total, kThreads);
+        attention_apply_sinks_gate_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(attn_out),
+            lse_opt,
+            sinks_opt,
+            gate_opt,
+            gate_is_f32,
+            gate_per_head,
+            lse_layout_bhs,
+            batch,
+            seq_q,
+            heads,
+            head_dim,
+            eff_stride);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 

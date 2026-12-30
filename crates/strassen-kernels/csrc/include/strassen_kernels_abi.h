@@ -451,7 +451,7 @@ typedef struct StrassenQsaSparseAttnDesc {
 } StrassenQsaSparseAttnDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (225 slots)
+ * C-ABI kernel prototypes (235 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
@@ -496,6 +496,9 @@ STRASSEN_EXPORT CuResult add_f16(void* dst, const void* a, const void* b, int64_
 
 STRASSEN_KERNEL(fn_type = "FnStrassenAddF32Inplace", unit = "custom/elementwise.cu", group = "audio_f32", precision = "ieee", sm = "all", os = "all", domain = "f32")
 STRASSEN_EXPORT CuResult add_f32(float* x, const float* y, int64_t count, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenAttnApplySinksGateBf16", unit = "custom/residual.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16,f32", max_spill_bytes = 0, required_symbol = true)
+STRASSEN_EXPORT CuResult attention_apply_sinks_gate(void* attn_out, const float* lse_opt, const float* sinks_opt, const void* gate_opt, int gate_is_f32, int gate_per_head, int lse_layout_bhs, int batch, int seq_q, int heads, int head_dim, int64_t o_seq_stride, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenAttnFwd", unit = "custom/attention_int8_mma.cu", group = "attn_sol", precision = "ieee", sm = "all", os = "all", head_dims = "64,128,256")
 STRASSEN_EXPORT CuResult attention_forward(const StrassenAttnDesc* desc, void* workspace, size_t workspace_bytes, cudaStream_t stream);
@@ -686,6 +689,9 @@ STRASSEN_EXPORT CuResult deformable_im2col_f32(const void* input, const void* of
 STRASSEN_KERNEL(fn_type = "FnStrassenFlashSdpaBf16", unit = "custom/flash_attention.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16")
 STRASSEN_EXPORT CuResult flash_attention_bf16(const void* q, const void* k, const void* v, void* out, int batch, int heads, int seq_q, int seq_k, int head_dim, int64_t q_seq_stride, int64_t k_seq_stride, int64_t v_seq_stride, int64_t o_seq_stride, float scale, cudaStream_t stream);
 
+STRASSEN_KERNEL(fn_type = "FnStrassenFlashSdpaBf16Lse", unit = "custom/flash_attention.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16,f32", max_spill_bytes = 0, required_symbol = true)
+STRASSEN_EXPORT CuResult flash_attention_bf16_lse(const void* q, const void* k, const void* v, void* out, float* lse_out, int batch, int heads_q, int heads_kv, int seq_q, int seq_k, int head_dim, int64_t q_seq_stride, int64_t k_seq_stride, int64_t v_seq_stride, int64_t o_seq_stride, float scale, int causal, cudaStream_t stream);
+
 STRASSEN_KERNEL(fn_type = "FnStrassenFlashSdpaBf16", unit = "custom/flash_attention.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "head_dim_128")
 STRASSEN_EXPORT CuResult flash_attention_d128(const void* q, const void* k, const void* v, void* out, int batch, int heads, int seq_q, int seq_k, int head_dim, int64_t q_seq_stride, int64_t k_seq_stride, int64_t v_seq_stride, int64_t o_seq_stride, float scale, cudaStream_t stream);
 
@@ -770,6 +776,9 @@ STRASSEN_EXPORT CuResult im2col_bf16(const void* x, void* col, int batch, int c_
 STRASSEN_KERNEL(fn_type = "FnStrassenIm2ColNchwStripF32", unit = "custom/conv2d.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "f32")
 STRASSEN_EXPORT CuResult im2col_f32(const void* x, void* col, int batch, int c_in, int h_in, int w_in, int k_h, int k_w, int pad_h, int pad_w, int stride_h, int stride_w, int dil_h, int dil_w, int h_out_start, int strip_h, cudaStream_t stream);
 
+STRASSEN_KERNEL(fn_type = "FnStrassenInt4ConvrotUnpackToInt8", unit = "custom/w4a8_unpack.cu", group = "quant", precision = "ieee", sm = "sm80,sm86,sm89,sm90,sm100,sm120,sm121", os = "all", domain = "int4_convrot,int8", max_spill_bytes = 0, optional = true, guard = "W4A8_UNPACK", required_symbol = true)
+STRASSEN_EXPORT CuResult int4_convrot_unpack_to_int8(const uint8_t* packed_s4, int8_t* out_i8, int n, int k, int sms, cudaStream_t stream);
+
 STRASSEN_KERNEL(fn_type = "FnStrassenBilinearInterpolateNchw", unit = "custom/resample.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "bf16")
 STRASSEN_EXPORT CuResult interpolate_bicubic_bf16(const void* src, void* dst, int batch, int channels, int in_h, int in_w, int out_h, int out_w, int align_corners, cudaStream_t stream);
 
@@ -827,11 +836,23 @@ STRASSEN_EXPORT CuResult lora_bake_nvfp4(const uint8_t* src_weight, const uint8_
 STRASSEN_KERNEL(fn_type = "FnStrassenLoraBakeW4a8", unit = "custom/lora_bake.cu", group = "quant", precision = "ieee", sm = "all", os = "all", domain = "w4a8_group16")
 STRASSEN_EXPORT CuResult lora_bake_w4a8(const uint8_t* src_weight, const uint8_t* src_groups, const float* src_scale, const float* codebook, uint8_t* dst_weight, uint8_t* dst_groups, float* dst_scale, int32_t rows, int32_t cols, const StrassenLoraBakeDelta* delta, cudaStream_t stream);
 
+STRASSEN_KERNEL(fn_type = "FnStrassenMhcPostUpdate4Bf16", unit = "custom/mhc.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16,f32", max_spill_bytes = 0, required_symbol = true)
+STRASSEN_EXPORT CuResult mhc_post_update4(const void* x, const void* branch_out, const float* h_res, const float* h_post, void* out, int64_t num_tokens, int channels, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenMhcPreMix4Bf16", unit = "custom/mhc.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16,f32", max_spill_bytes = 0, required_symbol = true)
+STRASSEN_EXPORT CuResult mhc_pre_mix4(const void* x, const float* h_pre, void* out, int64_t num_tokens, int channels, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenMhcSinkhorn20F32", unit = "custom/mhc.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "f32", max_spill_bytes = 0, required_symbol = true)
+STRASSEN_EXPORT CuResult mhc_sinkhorn20_4x4(const float* logits, float* out, int64_t num_tokens, int row_softmax_init, cudaStream_t stream);
+
 STRASSEN_KERNEL(fn_type = "FnStrassenAffineModulateBf16", unit = "custom/adaln.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "f16")
 STRASSEN_EXPORT CuResult modulate_f16(const void* x, const void* shift, const void* scale, void* out, int64_t rows, int dim, int64_t rows_per_frame, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenMoeCombineBf16", unit = "custom/moe.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all")
 STRASSEN_EXPORT CuResult moe_combine(const void* expert_out, const int32_t* tok_pos, const float* tok_weight, void* out, int64_t num_tokens, int top_k, int cols, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenMoeGatherBf16", unit = "custom/moe.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16,i32", max_spill_bytes = 0, required_symbol = true)
+STRASSEN_EXPORT CuResult moe_gather_bf16(const void* x, const int32_t* sorted_token_indices, void* x_sorted, int64_t total_tokens, int num_tokens, int cols, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenMoeGroupedGemmBf16", unit = "custom/moe.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all")
 STRASSEN_EXPORT CuResult moe_grouped_gemm(const void* x_sorted, const void* weights_stacked, const void* const* weight_ptrs, const void* biases_stacked, const void* const* bias_ptrs, const int32_t* expert_offsets, void* y_sorted, int num_experts, int total_tokens, int n_out, int k_in, cudaStream_t stream);
@@ -841,6 +862,9 @@ STRASSEN_EXPORT CuResult moe_grouped_gemm_swiglu(const void* x_sorted, const voi
 
 STRASSEN_KERNEL(fn_type = "FnStrassenMoePermuteIndicesI32", unit = "custom/moe.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all")
 STRASSEN_EXPORT CuResult moe_permute(const int32_t* topk_indices, const float* topk_weights, const int32_t* expert_counts, int32_t* expert_offsets, int32_t* sorted_token_indices, float* sorted_weights, int32_t* inv_pos, int num_tokens, int num_experts, int top_k, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenMoeRouteTopkSigmoidBiasedF32", unit = "custom/moe.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "f32,i32", max_spill_bytes = 0, required_symbol = true)
+STRASSEN_EXPORT CuResult moe_topk_sigmoid_biased(const float* logits, const float* expert_bias_opt, int32_t* topk_indices, float* topk_weights, int32_t* expert_counts_opt, int num_tokens, int num_experts, int top_k, float route_scale, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenMoeRouteTopkF32", unit = "custom/moe.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all")
 STRASSEN_EXPORT CuResult moe_topk_softmax(const float* logits, int32_t* topk_indices, float* topk_weights, int32_t* expert_counts, int num_tokens, int num_experts, int top_k, cudaStream_t stream);
@@ -1085,6 +1109,12 @@ STRASSEN_EXPORT CuResult svdquant_gemm(const void* act, const void* ascales, con
 STRASSEN_KERNEL(fn_type = "FnCozySvdqQuantize", unit = "custom/svdquant.cu", group = "quant", precision = "ieee", sm = "sm120,sm121", os = "all", domain = "nvfp4_e2m1", optional = true, guard = "SVDQUANT", required_symbol = true)
 STRASSEN_EXPORT CuResult svdquant_quantize(const void* x, bool x_half, const float* p, const float* g, const void* down, void* act, void* ascales, void* la, int m, int k, int r, cudaStream_t stream);
 
+STRASSEN_KERNEL(fn_type = "FnStrassenSwiglu7Bf16", unit = "custom/activation.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16", max_spill_bytes = 0, required_symbol = true)
+STRASSEN_EXPORT CuResult swiglu7_bf16(const void* gate_up, const void* up, void* out, int64_t rows, int inner_dim, int64_t in_row_stride, int64_t out_row_stride, int gate_first, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenSwiglu7Convrot256QuantInt8", unit = "custom/quantize_activations.cu", group = "quant", precision = "ieee", sm = "all", os = "all", domain = "bf16,f16,int8", max_spill_bytes = 0, required_symbol = true)
+STRASSEN_EXPORT CuResult swiglu7_convrot256_quantize_int8(const void* gate_up, const void* up_opt, bool x_half, int8_t* q_out, float* scales_out, int m, int k, int gate_first, cudaStream_t stream);
+
 STRASSEN_KERNEL(fn_type = "FnStrassenSiluMulBf16", unit = "custom/activation.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16")
 STRASSEN_EXPORT CuResult swiglu_bf16(const void* gate_up, const void* up, void* out, int64_t rows, int inner_dim, int64_t in_row_stride, int64_t out_row_stride, int gate_first, cudaStream_t stream);
 
@@ -1264,6 +1294,14 @@ STRASSEN_BUNDLE_FIELD(ple_gate_value_f32, strassen_ple_gate_value_f32, false)
 STRASSEN_BUNDLE_FIELD(dilated_causal_conv1d_silu_f32, strassen_dilated_causal_conv1d_silu_f32, false)
 STRASSEN_BUNDLE_FIELD(argmax_f32, strassen_argmax_f32, false)
 STRASSEN_BUNDLE_FIELD(qsa_sparse_attention, strassen_qsa_sparse_attention, false)
+STRASSEN_BUNDLE_FIELD(moe_topk_sigmoid_biased, moe_topk_sigmoid_biased, false)
+STRASSEN_BUNDLE_FIELD(mhc_sinkhorn20_4x4, mhc_sinkhorn20_4x4, false)
+STRASSEN_BUNDLE_FIELD(mhc_pre_mix4, mhc_pre_mix4, false)
+STRASSEN_BUNDLE_FIELD(mhc_post_update4, mhc_post_update4, false)
+STRASSEN_BUNDLE_FIELD(swiglu7_bf16, swiglu7_bf16, false)
+STRASSEN_BUNDLE_FIELD(attention_apply_sinks_gate, attention_apply_sinks_gate, false)
+STRASSEN_BUNDLE_FIELD(flash_sdpa_bf16_lse, flash_attention_bf16_lse, false)
+STRASSEN_BUNDLE_FIELD(moe_gather_bf16, moe_gather_bf16, false)
 STRASSEN_BUNDLE_END()
 
 STRASSEN_BUNDLE(name = "StrassenCudnnBundle", all_optional = false)
@@ -1326,6 +1364,8 @@ STRASSEN_BUNDLE_FIELD(ck_int8_gemm, ck_gemm_int8_mma, false)
 STRASSEN_BUNDLE_FIELD(ck_group_norm_pad3d_workspace_bytes, group_norm_silu_pad3d_workspace_bytes, false)
 STRASSEN_BUNDLE_FIELD(ck_group_norm_stats3d, group_norm_stats_3d, false)
 STRASSEN_BUNDLE_FIELD(ck_group_norm_pad3d, group_norm_silu_pad3d, false)
+STRASSEN_BUNDLE_FIELD(swiglu7_convrot256_quantize_int8, swiglu7_convrot256_quantize_int8, false)
+STRASSEN_BUNDLE_FIELD(int4_convrot_unpack_to_int8, int4_convrot_unpack_to_int8, false)
 STRASSEN_BUNDLE_END()
 
 STRASSEN_BUNDLE(name = "StrassenAttnSolBundle", all_optional = true)

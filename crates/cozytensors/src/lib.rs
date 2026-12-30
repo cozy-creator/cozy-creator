@@ -21,10 +21,10 @@ pub use exec_layout::{
 };
 pub use format::{
     is_valid_arch, Body, ClassRef, Component, ComponentV2, Config, ConfigValue, Dtype, Encoding,
-    GlobalScale, GroupDescriptor, GroupKind, GroupMeta, Header, HeaderVersion, Location, Metadata,
-    Model, NibbleOrder, ObjectRef, Part, PartBytes, Pipeline, Provenance, Release,
-    ReleaseVisibility, ScaleLayout, Span, TableEntry, TableIndex, Tensor, Tree, Value,
-    GROUP_ADAPTER_STAGE_BASE, GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE, HEADER_FORMAT_V2,
+    GlobalScale, GroupDescriptor, GroupKind, GroupMeta, GroupSlabSpan, Header, HeaderVersion,
+    Location, Metadata, Model, NibbleOrder, ObjectRef, Part, PartBytes, Pipeline, Provenance,
+    Release, ReleaseVisibility, ScaleLayout, Span, TableEntry, TableIndex, Tensor, Tree, Value,
+    ALIGN, GROUP_ADAPTER_STAGE_BASE, GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE, HEADER_FORMAT_V2,
     SLAB_ALIGN,
 };
 pub use store::{OpenedCheckpoint, ReadOnlyStore, Selection};

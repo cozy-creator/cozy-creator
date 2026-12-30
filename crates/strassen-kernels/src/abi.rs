@@ -252,8 +252,8 @@ include!(concat!(env!("OUT_DIR"), "/abi_generated.rs"));
 const _: () = assert!(SIDECAR_ABI_VERSION == 4);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0x62b371fdd186e5fc);
-const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 225);
-const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 225);
+const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 235);
+const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 235);
 const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT as usize == KERNEL_TABLE_SLOT_COUNT);
 
 /// Safe owned capability record for one kernel entry parsed from a loaded sidecar's
@@ -1162,6 +1162,25 @@ impl KernelSidecarBundle {
     }
 
     #[inline]
+    pub fn has_int4_convrot_unpack(&self) -> bool {
+        self.quant.int4_convrot_unpack_to_int8.is_some()
+    }
+
+    #[inline]
+    pub fn has_flash_sdpa_bf16_lse(&self) -> bool {
+        self.elementwise
+            .as_ref()
+            .is_some_and(|e| e.flash_sdpa_bf16_lse.is_some())
+    }
+
+    #[inline]
+    pub fn has_moe_gather_bf16(&self) -> bool {
+        self.elementwise
+            .as_ref()
+            .is_some_and(|e| e.moe_gather_bf16.is_some())
+    }
+
+    #[inline]
     pub fn has_nvfp4(&self) -> bool {
         self.quant.nvfp4_gemv.is_some() && self.quant.nvfp4_quantize.is_some()
     }
@@ -1622,7 +1641,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
     fn generated_kernel_table_and_abi_structs_match_v4_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 4);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 225);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 235);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + size_of::<*const StrassenKernelManifest>()

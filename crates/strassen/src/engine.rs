@@ -39,6 +39,12 @@ use crate::dist::gpu::UlyssesRankWorkspace;
 use crate::nccl_ffi::{NcclDataType, NcclRankComm};
 #[cfg(feature = "cuda")]
 pub use crate::nccl_ffi::{NcclProcessRankComm, NcclUniqueId};
+
+/// Generate a fresh NCCL clique identifier via dynamically loaded `libnccl.so.2`.
+#[cfg(feature = "cuda")]
+pub fn nccl_generate_unique_id() -> Result<NcclUniqueId> {
+    crate::nccl_ffi::NcclLib::load()?.get_unique_id()
+}
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalContext, map_metal_err};
 #[cfg(feature = "metal")]
@@ -1441,6 +1447,18 @@ impl CudaEngineInner {
         rt.launch_block_graph(slot)?;
         self.graph_slots.lock().unwrap_or_else(|e| e.into_inner()).touch(slot);
         Ok(())
+    }
+
+    /// Run a short closure with shared access to the engine's [`CudaBlockGraphRuntime`]
+    /// (used for `UlyssesRankWorkspace` allocation and NCCL All-to-All dispatch without `unsafe`).
+    pub(crate) fn with_runtime<T>(
+        &self,
+        f: impl FnOnce(&CudaBlockGraphRuntime) -> Result<T>,
+    ) -> Result<T> {
+        let rt = self.runtime.try_lock().map_err(|_| {
+            Error::Schedule("cannot access CUDA runtime while capture holds runtime lock".into())
+        })?;
+        f(&rt)
     }
 }
 

@@ -14,6 +14,8 @@ pub mod cost_profile;
 pub mod cuda_backend;
 mod cuda_bind;
 pub mod delta_net;
+pub mod dit_moe_gpu;
+pub mod dit_moe_kernels;
 pub mod dma_stage;
 pub mod executor;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -63,6 +65,24 @@ pub use delta_net::{
     DeltaNetSpec, DeltaNetState, RowMask, causal_depthwise_conv1d_f32,
     delta_net_forward_f32, delta_net_step_f32, gdn_decay_gate_f32, l2_norm_per_head_f32,
     sigmoid_f32, silu_f32, stable_softplus_f32,
+};
+#[cfg(feature = "cuda")]
+pub use dit_moe_gpu::{DitGpuBuf, DitMoeGpuExecutor, QuantLinearWeight, ThreeTierWeightBank};
+pub use dit_moe_gpu::{
+    DitAttentionBackend, DitAttentionConfig, DitQuantFormat, DitStepMetrics, KernelParityEntry,
+    KernelParityReport, MoeExpertSlabBatch, MoeExpertSlabLayout, MoeHeadConfig,
+    QuantMatrixSlabLayout, SlabTier, SlabWeightHandle,
+};
+pub use dit_moe_kernels::{
+    CONVROT_BLOCK_SIZE, MHC_NUM_STREAMS, MHC_SINKHORN_ITERS, MOE_SIGMOID_MAX_TOP_K,
+    MoeSigmoidTopKOutput, QuantizedInt8Rows, attention_apply_sinks_gate_bf16,
+    attention_apply_sinks_gate_f32, bf16_to_f32, exact_sigmoid_f32, f32_to_bf16_rn,
+    flash_attention_bf16_lse_ref, int4_convrot_unpack_to_int8_ref, kron_regular_h4_256_f32,
+    mhc_post_update4_bf16, mhc_post_update4_f32, mhc_pre_mix4_bf16, mhc_pre_mix4_f32,
+    mhc_sinkhorn20_4x4_f32, mhc_sinkhorn20_4x4_with_mode_f32, moe_gather_bf16_ref,
+    moe_topk_sigmoid_biased_f32, swiglu7_bf16,
+    swiglu7_convrot256_quantize_int8_bf16, swiglu7_convrot256_quantize_int8_f32, swiglu7_f32,
+    swiglu7_scalar_f32,
 };
 pub use dma_stage::{DEFAULT_PINNED_DMA_SLOT_BYTES, MAX_PINNED_DMA_STAGE_BYTES, PinnedDmaConfig};
 pub use executor::{

@@ -19,13 +19,15 @@ constexpr int kFlashMaxPerLane = kFlashMaxHeadDim / kWarpSize;
 // Block: (kFlashWarps * 32, 1, 1)
 // Shared memory: 2 * kFlashBc * head_dim * sizeof(__nv_bfloat16)
 // (16 KiB for head_dim=128 -> high occupancy on SM89/RTX 4090).
-template <typename T>
+template <typename T, bool CAUSAL = false, bool WRITE_LSE = false>
 __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_attention_kernel(
     const T* __restrict__ q,
     const T* __restrict__ k,
     const T* __restrict__ v,
     T* __restrict__ out,
-    int heads,
+    float* __restrict__ lse_out,
+    int heads_q,
+    int heads_kv,
     int seq_q,
     int seq_k,
     int head_dim,
@@ -43,6 +45,7 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_attention_kerne
     const int warp = tid >> 5;
     const int q_idx = blockIdx.x * kFlashWarps + warp;
     const int head = blockIdx.y;
+    const int kv_head = head / (heads_q / heads_kv);
     const int b = blockIdx.z;
 
     const int elems_per_lane = (head_dim + kWarpSize - 1) / kWarpSize;
@@ -72,12 +75,18 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_attention_kerne
     float l_i = 0.0f;
 
     const int64_t kv_batch_k = static_cast<int64_t>(b) * seq_k * k_seq_stride
-                               + static_cast<int64_t>(head) * head_dim;
+                               + static_cast<int64_t>(kv_head) * head_dim;
     const int64_t kv_batch_v = static_cast<int64_t>(b) * seq_k * v_seq_stride
-                               + static_cast<int64_t>(head) * head_dim;
+                               + static_cast<int64_t>(kv_head) * head_dim;
     const int tile_elems = kFlashBc * head_dim;
 
-    for (int k_start = 0; k_start < seq_k; k_start += kFlashBc) {
+    int effective_seq_k = seq_k;
+    if constexpr (CAUSAL) {
+        const int causal_limit = (blockIdx.x * kFlashWarps + kFlashWarps) + (seq_k - seq_q);
+        effective_seq_k = causal_limit <= 0 ? 0 : (causal_limit < seq_k ? causal_limit : seq_k);
+    }
+
+    for (int k_start = 0; k_start < effective_seq_k; k_start += kFlashBc) {
         const int rem = seq_k - k_start;
         const int tile_len = rem < kFlashBc ? rem : kFlashBc;
 
@@ -97,9 +106,15 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_attention_kerne
         __syncthreads();
 
         if (q_valid) {
-            // Compute Q_i . K_j for j = 0..tile_len-1; lane j retains score s_j in `my_score`.
+            int row_tile_len = tile_len;
+            if constexpr (CAUSAL) {
+                const int allowed = (q_idx + (seq_k - seq_q) + 1) - k_start;
+                row_tile_len = allowed <= 0 ? 0 : (allowed < tile_len ? allowed : tile_len);
+            }
+
+            // Compute Q_i . K_j for j = 0..row_tile_len-1; lane j retains score s_j in `my_score`.
             float my_score = -INFINITY;
-            for (int j = 0; j < tile_len; ++j) {
+            for (int j = 0; j < row_tile_len; ++j) {
                 const T* k_row = k_tile + j * head_dim;
                 float dot = 0.0f;
                 for (int r = 0; r < elems_per_lane; ++r) {
@@ -119,13 +134,13 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_attention_kerne
             const float m_new = fmaxf(m_i, m_tile);
             const float alpha = (m_i == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_i - m_new);
             const float p_lane =
-                (lane < tile_len && m_new > -INFINITY) ? expf(my_score - m_new) : 0.0f;
+                (lane < row_tile_len && m_new > -INFINITY) ? expf(my_score - m_new) : 0.0f;
             const float l_tile = warp_reduce_sum(p_lane);
 
             for (int r = 0; r < elems_per_lane; ++r) {
                 acc[r] *= alpha;
             }
-            for (int j = 0; j < tile_len; ++j) {
+            for (int j = 0; j < row_tile_len; ++j) {
                 const float pj = __shfl_sync(0xffffffffu, p_lane, j);
                 const T* v_row = v_tile + j * head_dim;
                 for (int r = 0; r < elems_per_lane; ++r) {
@@ -152,6 +167,14 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_attention_kerne
             if (d < head_dim) {
                 o_row[d] = store_f32<T>(acc[r] * inv_l);
             }
+        }
+        if constexpr (WRITE_LSE) {
+            if (lse_out != nullptr && lane == 0) {
+                lse_out[(static_cast<int64_t>(b) * heads_q + head) * seq_q + q_idx] =
+                    (l_i > 0.0f) ? (m_i + logf(l_i)) : -INFINITY;
+            }
+        } else {
+            (void)lse_out;
         }
     }
 }
@@ -239,13 +262,15 @@ __device__ __forceinline__ void fa_cp_async_tile_64x128(
 
 #endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-template <bool CAUSAL>
+template <bool CAUSAL, bool WRITE_LSE = false>
 __global__ void __launch_bounds__(kFaWarps * kWarpSize, 2) flash_attention_d128_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v,
     __nv_bfloat16* __restrict__ out,
-    int heads,
+    float* __restrict__ lse_out,
+    int heads_q,
+    int heads_kv,
     int seq_q,
     int seq_k,
     int64_t q_seq_stride,
@@ -266,14 +291,15 @@ __global__ void __launch_bounds__(kFaWarps * kWarpSize, 2) flash_attention_d128_
 
     const int q_block_start = blockIdx.x * kFaBr;
     const int head = blockIdx.y;
+    const int kv_head = head / (heads_q / heads_kv);
     const int b = blockIdx.z;
 
     const __nv_bfloat16* q_head =
         q + static_cast<int64_t>(b) * seq_q * q_seq_stride + static_cast<int64_t>(head) * kFaD;
     const __nv_bfloat16* k_head =
-        k + static_cast<int64_t>(b) * seq_k * k_seq_stride + static_cast<int64_t>(head) * kFaD;
+        k + static_cast<int64_t>(b) * seq_k * k_seq_stride + static_cast<int64_t>(kv_head) * kFaD;
     const __nv_bfloat16* v_head =
-        v + static_cast<int64_t>(b) * seq_k * v_seq_stride + static_cast<int64_t>(head) * kFaD;
+        v + static_cast<int64_t>(b) * seq_k * v_seq_stride + static_cast<int64_t>(kv_head) * kFaD;
     __nv_bfloat16* o_head =
         out + static_cast<int64_t>(b) * seq_q * o_seq_stride + static_cast<int64_t>(head) * kFaD;
 
@@ -553,6 +579,20 @@ __global__ void __launch_bounds__(kFaWarps * kWarpSize, 2) flash_attention_d128_
                 __floats2bfloat162_rn(o_acc[dt][2] * inv_l1, o_acc[dt][3] * inv_l1);
         }
     }
+    if constexpr (WRITE_LSE) {
+        if (lse_out != nullptr && tid_in_group == 0) {
+            const int64_t lse_head_base =
+                (static_cast<int64_t>(b) * heads_q + head) * seq_q;
+            if (row0 < seq_q) {
+                lse_out[lse_head_base + row0] = (l0 > 0.0f) ? (m0 + logf(l0)) : -INFINITY;
+            }
+            if (row1 < seq_q) {
+                lse_out[lse_head_base + row1] = (l1 > 0.0f) ? (m1 + logf(l1)) : -INFINITY;
+            }
+        }
+    } else {
+        (void)lse_out;
+    }
 #endif
 }
 
@@ -731,11 +771,13 @@ STRASSEN_EXPORT int flash_attention_bf16(
         2 * static_cast<size_t>(kFlashBc) * static_cast<size_t>(head_dim)
         * sizeof(__nv_bfloat16);
 
-    flash_attention_kernel<__nv_bfloat16><<<grid, block, smem_bytes, stream>>>(
+    flash_attention_kernel<__nv_bfloat16, false, false><<<grid, block, smem_bytes, stream>>>(
         static_cast<const __nv_bfloat16*>(q),
         static_cast<const __nv_bfloat16*>(k),
         static_cast<const __nv_bfloat16*>(v),
         static_cast<__nv_bfloat16*>(out),
+        nullptr,
+        heads,
         heads,
         seq_q,
         seq_k,
@@ -745,6 +787,143 @@ STRASSEN_EXPORT int flash_attention_bf16(
         eff_v,
         eff_o,
         eff_scale);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int flash_attention_bf16_lse(
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    float* lse_out,
+    int batch,
+    int heads_q,
+    int heads_kv,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale,
+    int causal,
+    cudaStream_t stream) {
+    if (batch <= 0 || heads_q <= 0 || heads_kv <= 0 || (heads_q % heads_kv) != 0
+        || seq_q <= 0 || seq_k <= 0 || head_dim <= 0 || head_dim > kFlashMaxHeadDim) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (q == nullptr || k == nullptr || v == nullptr || out == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (causal != 0 && seq_q > seq_k) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const int64_t default_q_stride = static_cast<int64_t>(heads_q) * head_dim;
+    const int64_t default_kv_stride = static_cast<int64_t>(heads_kv) * head_dim;
+    const int64_t eff_q = q_seq_stride > 0 ? q_seq_stride : default_q_stride;
+    const int64_t eff_k = k_seq_stride > 0 ? k_seq_stride : default_kv_stride;
+    const int64_t eff_v = v_seq_stride > 0 ? v_seq_stride : default_kv_stride;
+    const int64_t eff_o = o_seq_stride > 0 ? o_seq_stride : default_q_stride;
+    const float eff_scale = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+
+    const uintptr_t ptr_align =
+        reinterpret_cast<uintptr_t>(q)
+        | reinterpret_cast<uintptr_t>(k)
+        | reinterpret_cast<uintptr_t>(v)
+        | reinterpret_cast<uintptr_t>(out);
+    const bool aligned_16b =
+        (ptr_align & 15u) == 0u
+        && (eff_q & 7) == 0
+        && (eff_k & 7) == 0
+        && (eff_v & 7) == 0
+        && (eff_o & 7) == 0;
+
+    if (head_dim == kFaD && aligned_16b) {
+        const dim3 grid(
+            static_cast<unsigned int>((seq_q + kFaBr - 1) / kFaBr),
+            static_cast<unsigned int>(heads_q),
+            static_cast<unsigned int>(batch));
+        const dim3 block(kFaWarps * kWarpSize, 1, 1);
+        if (causal != 0) {
+            flash_attention_d128_kernel<true, true><<<grid, block, kFaSmemBytes, stream>>>(
+                static_cast<const __nv_bfloat16*>(q),
+                static_cast<const __nv_bfloat16*>(k),
+                static_cast<const __nv_bfloat16*>(v),
+                static_cast<__nv_bfloat16*>(out),
+                lse_out,
+                heads_q,
+                heads_kv,
+                seq_q,
+                seq_k,
+                eff_q,
+                eff_k,
+                eff_v,
+                eff_o,
+                eff_scale);
+        } else {
+            flash_attention_d128_kernel<false, true><<<grid, block, kFaSmemBytes, stream>>>(
+                static_cast<const __nv_bfloat16*>(q),
+                static_cast<const __nv_bfloat16*>(k),
+                static_cast<const __nv_bfloat16*>(v),
+                static_cast<__nv_bfloat16*>(out),
+                lse_out,
+                heads_q,
+                heads_kv,
+                seq_q,
+                seq_k,
+                eff_q,
+                eff_k,
+                eff_v,
+                eff_o,
+                eff_scale);
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    const dim3 grid(
+        static_cast<unsigned int>((seq_q + kFlashWarps - 1) / kFlashWarps),
+        static_cast<unsigned int>(heads_q),
+        static_cast<unsigned int>(batch));
+    const dim3 block(kFlashWarps * kWarpSize, 1, 1);
+    const size_t smem_bytes =
+        2 * static_cast<size_t>(kFlashBc) * static_cast<size_t>(head_dim)
+        * sizeof(__nv_bfloat16);
+    if (causal != 0) {
+        flash_attention_kernel<__nv_bfloat16, true, true><<<grid, block, smem_bytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(q),
+            static_cast<const __nv_bfloat16*>(k),
+            static_cast<const __nv_bfloat16*>(v),
+            static_cast<__nv_bfloat16*>(out),
+            lse_out,
+            heads_q,
+            heads_kv,
+            seq_q,
+            seq_k,
+            head_dim,
+            eff_q,
+            eff_k,
+            eff_v,
+            eff_o,
+            eff_scale);
+    } else {
+        flash_attention_kernel<__nv_bfloat16, false, true><<<grid, block, smem_bytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(q),
+            static_cast<const __nv_bfloat16*>(k),
+            static_cast<const __nv_bfloat16*>(v),
+            static_cast<__nv_bfloat16*>(out),
+            lse_out,
+            heads_q,
+            heads_kv,
+            seq_q,
+            seq_k,
+            head_dim,
+            eff_q,
+            eff_k,
+            eff_v,
+            eff_o,
+            eff_scale);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -784,11 +963,13 @@ STRASSEN_EXPORT int flash_attention_f16(
         2 * static_cast<size_t>(kFlashBc) * static_cast<size_t>(head_dim)
         * sizeof(__half);
 
-    flash_attention_kernel<__half><<<grid, block, smem_bytes, stream>>>(
+    flash_attention_kernel<__half, false, false><<<grid, block, smem_bytes, stream>>>(
         static_cast<const __half*>(q),
         static_cast<const __half*>(k),
         static_cast<const __half*>(v),
         static_cast<__half*>(out),
+        nullptr,
+        heads,
         heads,
         seq_q,
         seq_k,
@@ -846,11 +1027,13 @@ STRASSEN_EXPORT int flash_attention_d128(
             static_cast<unsigned int>(heads),
             static_cast<unsigned int>(batch));
         const dim3 block(kFaWarps * kWarpSize, 1, 1);
-        flash_attention_d128_kernel<false><<<grid, block, kFaSmemBytes, stream>>>(
+        flash_attention_d128_kernel<false, false><<<grid, block, kFaSmemBytes, stream>>>(
             static_cast<const __nv_bfloat16*>(q),
             static_cast<const __nv_bfloat16*>(k),
             static_cast<const __nv_bfloat16*>(v),
             static_cast<__nv_bfloat16*>(out),
+            nullptr,
+            heads,
             heads,
             seq_q,
             seq_k,
@@ -928,11 +1111,13 @@ STRASSEN_EXPORT int flash_attention_d128_causal(
             static_cast<unsigned int>(heads),
             static_cast<unsigned int>(batch));
         const dim3 block(kFaWarps * kWarpSize, 1, 1);
-        flash_attention_d128_kernel<true><<<grid, block, kFaSmemBytes, stream>>>(
+        flash_attention_d128_kernel<true, false><<<grid, block, kFaSmemBytes, stream>>>(
             static_cast<const __nv_bfloat16*>(q),
             static_cast<const __nv_bfloat16*>(k),
             static_cast<const __nv_bfloat16*>(v),
             static_cast<__nv_bfloat16*>(out),
+            nullptr,
+            heads,
             heads,
             seq_q,
             seq_k,

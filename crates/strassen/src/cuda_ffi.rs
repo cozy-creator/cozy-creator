@@ -3657,6 +3657,22 @@ impl CudaBlockGraphRuntime {
         Ok(())
     }
 
+    /// Capture a closure of compute-stream kernel launches into `block_graphs[block]` for
+    /// zero-overhead replay via [`Self::launch_block_graph`].
+    pub fn capture_block_graph<F>(&mut self, block: usize, record: F) -> Result<()>
+    where
+        F: FnOnce(&Self) -> Result<()>,
+    {
+        self.begin_stream_capture_classified()
+            .map_err(|(err, _)| err)?;
+        if let Err(err) = record(self) {
+            self.abort_stream_capture();
+            return Err(err);
+        }
+        self.end_and_store_block_graph_classified(block)
+            .map_err(|(err, _)| err)
+    }
+
     /// Abort an active stream capture on `compute_stream` and destroy the discarded `CUgraph`.
     /// Must ONLY be called when a segment is actively open (`segment_open == true`).
     pub fn abort_stream_capture(&self) {
@@ -5966,6 +5982,35 @@ impl StrassenKernelOps {
         })
     }
 
+    /// Whether the loaded sidecar exports `int4_convrot_unpack_to_int8` alongside `int8.convrot` GEMM.
+    #[inline]
+    pub fn has_int4_convrot_unpack(&self) -> bool {
+        self.sidecar.has_int4_convrot_unpack() && self.has_int8_convrot()
+    }
+
+    /// Unpack signed 4-bit low-first nibbles `[n, k/2]` into exact two's-complement `int8_t`
+    /// values `[-8, +7]` `[n, k]` (`int4_convrot_unpack_to_int8`) for direct `gemm_int8_mma`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn int4_convrot_unpack_to_int8(
+        &self,
+        packed_s4: CuDevicePtr,
+        out_i8: CuDevicePtr,
+        n: i32,
+        k: i32,
+        sms: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().int4_convrot_unpack_to_int8.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export int4_convrot_unpack_to_int8; rebuild sidecar".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid device pointers matching `(n, k)` with even `k` on `stream`.
+        check_cu("int4_convrot_unpack_to_int8", unsafe {
+            func(packed_s4 as *const u8, out_i8 as *mut i8, n, k, sms, stream.raw())
+        })
+    }
+
     /// Whether the kernel library has what an NVFP4 linear needs besides cuBLASLt.
     #[inline]
     pub fn has_nvfp4(&self) -> bool {
@@ -7359,6 +7404,71 @@ impl StrassenKernelOps {
                 v_seq_stride,
                 o_seq_stride,
                 scale,
+                stream.raw(),
+            )
+        })?;
+        crate::telemetry::inc_attn_fa2_mma();
+        Ok(())
+    }
+
+    /// Whether the loaded sidecar exports `flash_attention_bf16_lse` (exact BF16 FlashAttention
+    /// with native GQA `heads_q`/`heads_kv` and natural-log `[batch, heads_q, seq_q]` LSE output).
+    #[inline]
+    pub fn has_flash_sdpa_bf16_lse(&self) -> bool {
+        self.sidecar.has_flash_sdpa_bf16_lse()
+    }
+
+    /// Exact BF16 FlashAttention supporting GQA (`heads_q % heads_kv == 0`), optional bottom-right
+    /// causal masking, and optional `[batch, heads_q, seq_q]` FP32 natural-log LSE output
+    /// (`m_i + logf(l_i)`) for exact learned softmax sinks (`flash_attention_bf16_lse`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sdpa_bf16_lse(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        lse_out: Option<CuDevicePtr>,
+        batch: i32,
+        heads_q: i32,
+        heads_kv: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        causal: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if causal {
+            validate_causal_sdpa_dims("flash_attention_bf16_lse", batch, heads_q, seq_q, seq_k, head_dim)?;
+        }
+        let func = self.ew().flash_sdpa_bf16_lse.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing flash_attention_bf16_lse; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid Q/K/V/O (BF16) and optional F32 LSE `[B, H_q, S_q]` device buffers.
+        check_cu("flash_attention_bf16_lse", unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                lse_out.map_or(std::ptr::null_mut(), |p| p as *mut f32),
+                batch,
+                heads_q,
+                heads_kv,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                i32::from(causal),
                 stream.raw(),
             )
         })?;
@@ -9857,6 +9967,347 @@ impl StrassenKernelOps {
         // `out`, and optional Split-K `workspace`) matching `StrassenQsaSparseAttnDesc`.
         check_cu("strassen_qsa_sparse_attention", unsafe {
             func(&desc, stream.raw())
+        })
+    }
+
+    /// MAGI-2 / DiT MoE sigmoid + bias top-K router (`moe_topk_sigmoid_biased`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_sigmoid_biased(
+        &self,
+        logits: CuDevicePtr,
+        expert_bias: Option<CuDevicePtr>,
+        topk_indices: CuDevicePtr,
+        topk_weights: CuDevicePtr,
+        expert_counts: Option<CuDevicePtr>,
+        num_tokens: i32,
+        num_experts: i32,
+        top_k: i32,
+        route_scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().moe_topk_sigmoid_biased.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing moe_topk_sigmoid_biased; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid device buffers matching `(num_tokens, num_experts, top_k)`.
+        check_cu("moe_topk_sigmoid_biased", unsafe {
+            func(
+                logits as *const f32,
+                expert_bias.map_or(std::ptr::null(), |p| p as *const f32),
+                topk_indices as *mut i32,
+                topk_weights as *mut f32,
+                expert_counts.map_or(std::ptr::null_mut(), |p| p as *mut i32),
+                num_tokens,
+                num_experts,
+                top_k,
+                route_scale,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Exclusive prefix sum `expert_offsets[E+1]` + stable expert-grouped token permutation
+    /// (`moe_permute`): produces `sorted_token_indices`, `sorted_weights`, and `inv_pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_permute(
+        &self,
+        topk_indices: CuDevicePtr,
+        topk_weights: CuDevicePtr,
+        expert_counts: CuDevicePtr,
+        expert_offsets: CuDevicePtr,
+        sorted_token_indices: CuDevicePtr,
+        sorted_weights: CuDevicePtr,
+        inv_pos: CuDevicePtr,
+        num_tokens: i32,
+        num_experts: i32,
+        top_k: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().moe_permute_indices_i32.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing moe_permute; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid device buffers sized for `(num_tokens, num_experts, top_k)`.
+        check_cu("moe_permute", unsafe {
+            func(
+                topk_indices as *const i32,
+                topk_weights as *const f32,
+                expert_counts as *const i32,
+                expert_offsets as *mut i32,
+                sorted_token_indices as *mut i32,
+                sorted_weights as *mut f32,
+                inv_pos as *mut i32,
+                num_tokens,
+                num_experts,
+                top_k,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Whether the loaded sidecar exports `moe_gather_bf16`.
+    #[inline]
+    pub fn has_moe_gather_bf16(&self) -> bool {
+        self.sidecar.has_moe_gather_bf16()
+    }
+
+    /// Gather BF16 rows `x[num_tokens, cols]` into `x_sorted[total_tokens, cols]` via
+    /// `sorted_token_indices[total_tokens]` (`moe_gather_bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gather_bf16(
+        &self,
+        x: CuDevicePtr,
+        sorted_token_indices: CuDevicePtr,
+        x_sorted: CuDevicePtr,
+        total_tokens: i64,
+        num_tokens: i32,
+        cols: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().moe_gather_bf16.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing moe_gather_bf16; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid BF16 `[num_tokens, cols]` / `[total_tokens, cols]` and I32 indices.
+        check_cu("moe_gather_bf16", unsafe {
+            func(
+                x as *const c_void,
+                sorted_token_indices as *const i32,
+                x_sorted as *mut c_void,
+                total_tokens,
+                num_tokens,
+                cols,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Weighted scatter-combine of expert outputs `[S*top_k, cols]` into `[S, cols]` BF16
+    /// using `tok_pos = inv_pos[S, top_k]` and `tok_weight = topk_weights[S, top_k]` (`moe_combine`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine_bf16(
+        &self,
+        expert_out: CuDevicePtr,
+        tok_pos: CuDevicePtr,
+        tok_weight: CuDevicePtr,
+        out: CuDevicePtr,
+        num_tokens: i64,
+        top_k: i32,
+        cols: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().moe_combine_bf16.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing moe_combine; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid BF16 `expert_out`/`out` and `[num_tokens, top_k]` pos/weight buffers.
+        check_cu("moe_combine", unsafe {
+            func(
+                expert_out as *const c_void,
+                tok_pos as *const i32,
+                tok_weight as *const f32,
+                out as *mut c_void,
+                num_tokens,
+                top_k,
+                cols,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Manifold-constrained Hyper-Connections 20-iter Sinkhorn-Knopp 4x4 projection (`mhc_sinkhorn20_4x4`).
+    pub fn mhc_sinkhorn20_4x4(
+        &self,
+        logits: CuDevicePtr,
+        out: CuDevicePtr,
+        num_tokens: i64,
+        row_softmax_init: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().mhc_sinkhorn20_4x4.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing mhc_sinkhorn20_4x4; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid FP32 device buffers `[num_tokens, 4, 4]`.
+        check_cu("mhc_sinkhorn20_4x4", unsafe {
+            func(
+                logits as *const f32,
+                out as *mut f32,
+                num_tokens,
+                i32::from(row_softmax_init),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Manifold-constrained Hyper-Connections pre-mix `[S, 4, C] x [S, 4] -> [S, C]` (`mhc_pre_mix4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mhc_pre_mix4(
+        &self,
+        x: CuDevicePtr,
+        h_pre: CuDevicePtr,
+        out: CuDevicePtr,
+        num_tokens: i64,
+        channels: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().mhc_pre_mix4.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing mhc_pre_mix4; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid BF16 `[S, 4, C]`/`[S, C]` and FP32 `[S, 4]` device buffers.
+        check_cu("mhc_pre_mix4", unsafe {
+            func(
+                x as *const c_void,
+                h_pre as *const f32,
+                out as *mut c_void,
+                num_tokens,
+                channels,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Manifold-constrained Hyper-Connections post-update `[S, 4, C]` (`mhc_post_update4`, safe in-place).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mhc_post_update4(
+        &self,
+        x: CuDevicePtr,
+        branch_out: CuDevicePtr,
+        h_res: CuDevicePtr,
+        h_post: CuDevicePtr,
+        out: CuDevicePtr,
+        num_tokens: i64,
+        channels: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().mhc_post_update4.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing mhc_post_update4; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid BF16 `[S, 4, C]`/`[S, C]` and FP32 `[S, 4, 4]`/`[S, 4]` buffers.
+        check_cu("mhc_post_update4", unsafe {
+            func(
+                x as *const c_void,
+                branch_out as *const c_void,
+                h_res as *const f32,
+                h_post as *const f32,
+                out as *mut c_void,
+                num_tokens,
+                channels,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Clamped FP32 SwiGLU7 (`swiglu7_bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu7_bf16(
+        &self,
+        gate_up: CuDevicePtr,
+        up: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        inner_dim: i32,
+        in_row_stride: i64,
+        out_row_stride: i64,
+        gate_first: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().swiglu7_bf16.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing swiglu7_bf16; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid BF16 device buffers matching row count and strides.
+        check_cu("swiglu7_bf16", unsafe {
+            func(
+                gate_up as *const c_void,
+                up.map_or(std::ptr::null(), |p| p as *const c_void),
+                out as *mut c_void,
+                rows,
+                inner_dim,
+                in_row_stride,
+                out_row_stride,
+                i32::from(gate_first),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Fused Clamped SwiGLU7 + ConvRot-256 (`kron_regular_h4`) + INT8 rowwise quantizer
+    /// (`swiglu7_convrot256_quantize_int8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu7_convrot256_quantize_int8(
+        &self,
+        gate_up: CuDevicePtr,
+        up: Option<CuDevicePtr>,
+        x_half: bool,
+        q_out: CuDevicePtr,
+        scales_out: CuDevicePtr,
+        m: i32,
+        k: i32,
+        gate_first: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .quant()
+            .swiglu7_convrot256_quantize_int8
+            .ok_or_else(|| {
+                Error::Kernel(
+                    "loaded sidecar is missing swiglu7_convrot256_quantize_int8; rebuild sidecar"
+                        .into(),
+                )
+            })?;
+        // SAFETY: Caller supplies valid BF16/FP16 inputs and INT8/FP32 output device buffers matching `(m, k)`.
+        check_cu("swiglu7_convrot256_quantize_int8", unsafe {
+            func(
+                gate_up as *const c_void,
+                up.map_or(std::ptr::null(), |p| p as *const c_void),
+                x_half,
+                q_out as *mut i8,
+                scales_out as *mut f32,
+                m,
+                k,
+                i32::from(gate_first),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Fused learned zero-value softmax sinks (`sigmoid(lse - sink_h)`) + sigmoid output gate
+    /// (`sigmoid(g)`) applied in-place to BF16 attention output (`attention_apply_sinks_gate`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_apply_sinks_gate(
+        &self,
+        attn_out: CuDevicePtr,
+        lse: Option<CuDevicePtr>,
+        sinks: Option<CuDevicePtr>,
+        gate: Option<CuDevicePtr>,
+        gate_is_f32: bool,
+        gate_per_head: bool,
+        lse_layout_bhs: bool,
+        batch: i32,
+        seq_q: i32,
+        heads: i32,
+        head_dim: i32,
+        o_seq_stride: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().attention_apply_sinks_gate.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar is missing attention_apply_sinks_gate; rebuild sidecar".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid device buffers matching `(batch, seq_q, heads, head_dim)`.
+        check_cu("attention_apply_sinks_gate", unsafe {
+            func(
+                attn_out as *mut c_void,
+                lse.map_or(std::ptr::null(), |p| p as *const f32),
+                sinks.map_or(std::ptr::null(), |p| p as *const f32),
+                gate.map_or(std::ptr::null(), |p| p as *const c_void),
+                i32::from(gate_is_f32),
+                i32::from(gate_per_head),
+                i32::from(lse_layout_bhs),
+                batch,
+                seq_q,
+                heads,
+                head_dim,
+                o_seq_stride,
+                stream.raw(),
+            )
         })
     }
 
