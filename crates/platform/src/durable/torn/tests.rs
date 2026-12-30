@@ -1434,39 +1434,42 @@ fn a_page_that_a_lost_save_took_back_is_no_sign_of_it() {
     assert_eq!((up, kept(&to)[0].saves), (0, Some(1)));
 }
 
-/// A lost save wrote a page as it was, and all that would show that nothing was copied is lost too. It's left out only if the database's owner
-/// finds nothing of it in what is left.
+/// A lost save wrote two pages as they were, and what it changed in the ones before them is lost, as with an edit of a project: nothing in the
+/// log shows whether a checkpoint copied it so far. It's left out only if the database's owner finds nothing of it in what is left.
 #[test]
 fn a_save_that_may_be_there_in_part_is_left_out_if_the_owner_agrees() {
     let _one = encrypted();
     let dir = tempfile::tempdir().unwrap();
     let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
     let writer = create_ours(&from);
-    for table in ["a", "b", "c"] {
+    let tables = ["a", "b", "c", "d", "e"];
+    for table in tables {
         let create = format!("CREATE TABLE {table}(n INTEGER PRIMARY KEY, up INT); INSERT INTO {table} VALUES (1, 0)");
         writer.execute_batch(&create).unwrap();
     }
     copy_all(&writer, "RESTART").unwrap();
-    let b: u32 = writer.query_row("SELECT rootpage FROM sqlite_schema WHERE name = 'b'", [], |row| row.get(0)).unwrap();
-    writer.execute_batch("BEGIN; UPDATE a SET up = 1; UPDATE b SET up = 1; UPDATE b SET up = 0; UPDATE c SET up = 1; COMMIT").unwrap();
+    let root = |table: &str| -> u32 { writer.query_row("SELECT rootpage FROM sqlite_schema WHERE name = ?1", [table], |row| row.get(0)).unwrap() };
+    let as_they_were = [root("c"), root("d")];
+    let edit = tables.map(|table| format!("UPDATE {table} SET up = 1;")).concat();
+    writer.execute_batch(&format!("BEGIN; {edit} UPDATE c SET up = 0; UPDATE d SET up = 0; COMMIT")).unwrap();
     let was = Was::of(&from);
     let ups = |database: &Connection| -> i64 {
         assert_eq!(found(database).unwrap(), 0);
-        database.query_row("SELECT a.up + b.up + c.up FROM a, b, c", [], |row| row.get(0)).unwrap()
+        database.query_row("SELECT a.up + b.up + c.up + d.up + e.up FROM a, b, c, d, e", [], |row| row.get(0)).unwrap()
     };
     let open_if = |agrees: bool| {
         sealed::open_if(&to, OpenFlags::default(), Duration::from_secs(5), Some(&|left, pages| {
-            assert_eq!((ups(left), pages), (0, &[b][..]));
+            assert_eq!((ups(left), pages), (0, &as_they_were[..]));
             agrees
         }))
     };
     was.put(&to);
-    tear(&to, 0);
+    tear(&to, 1);
     was.stays(&to, HAS);
     assert!(open_if(false).unwrap_err().to_string().contains(HAS));
     was.is(&to);
     let database = open_if(true).unwrap();
-    assert_eq!((ups(&database), was.is_kept(&to, 0).saves), (0, Some(1)));
+    assert_eq!((ups(&database), was.is_kept(&to, 1).saves), (0, Some(1)));
 }
 
 /// A checkpoint copied two saves, and a third came behind it, which changed a lower page. That the database doesn't have that one says nothing of
