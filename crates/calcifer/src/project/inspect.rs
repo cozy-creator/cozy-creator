@@ -448,7 +448,7 @@ impl Review {
     }
 
     // Match the digest prefix used by purge::forget_derived. Render a new artifact in the same
-    // vault and atomically replace it only after ffmpeg succeeds. Paths are never caller supplied.
+    // vault and put it in place only after ffmpeg succeeds. Paths are never caller supplied.
     fn artifact(&self, key: &str, filter: &str, audio: bool) -> Result<PathBuf, Error> {
         let mut hasher = Sha256::new();
         hasher.update(format!(
@@ -502,7 +502,7 @@ impl Review {
                 "The decoder did not produce the requested picture.",
             ));
         }
-        temp.persist(&dest).map_err(|e| failed(e.error))?;
+        crate::private_io::put_once(temp, &dest).map_err(failed)?;
         Ok(dest)
     }
 

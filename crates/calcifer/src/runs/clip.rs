@@ -238,8 +238,7 @@ fn encode(ffmpeg: &crate::tools::Ffmpeg, source: &Path, range: Range, fps: f64, 
     if part.as_file().metadata().map_err(failed)?.len() == 0 {
         return Err(invalid(format!("{range} of {} has no frames.", source.display())));
     }
-    part.persist(clip).map_err(|e| failed(e.error))?;
-    Ok(())
+    crate::private_io::put_once(part.into_temp_path(), clip).map_err(failed)
 }
 
 /// The container's duration, in seconds.
@@ -361,4 +360,30 @@ fn decimal(seconds: f64) -> String {
 
 fn invalid(message: String) -> Error {
     Error::new(Kind::Validation, "input_segment_invalid", message)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt as _;
+
+    /// Two runs that cut the same frame at once use one file: the second leaves the first's in place, which a run may be reading (cl-1939).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clip_cut_twice_at_once_stays_the_first() {
+        let root = tempfile::tempdir().unwrap();
+        let clips = Clips { dir: root.path().join("clips"), home: platform::paths::Home::under(root.path()) };
+        let film = root.path().join("film.mkv");
+        let ffmpeg = clips.ffmpeg().await.unwrap();
+        let made = std::process::Command::new(&ffmpeg.ffmpeg).args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=8:duration=1"]).arg(&film).status();
+        assert!(made.unwrap().success());
+        let cut = async || {
+            let (ffmpeg, access) = (clips.ffmpeg().await.unwrap(), crate::project::vault::admit_root(root.path()).await.unwrap());
+            let mut notes = vec![];
+            let clip = clips.cut("start", &film, Range::Frame(3), 8.0, &mut notes, ffmpeg, access).await.unwrap().clip;
+            (fs::metadata(clip).unwrap().ino(), notes.iter().any(|note| note.message.contains("cutting")))
+        };
+        let ((first, cut_first), (second, cut_second)) = tokio::join!(cut(), cut());
+        assert!(cut_first && cut_second, "they weren't cut at once");
+        assert_eq!(first, second, "the first one's file was replaced");
+    }
 }

@@ -835,11 +835,7 @@ pub(super) fn extract_frame_ref(
     let png_bytes = extract_single_frame_png(video_path, frame_idx).map_err(bad)?;
     let mut temp = tempfile::NamedTempFile::new_in(&cache_dir).map_err(bad)?;
     std::io::Write::write_all(&mut temp, &png_bytes).map_err(bad)?;
-    match temp.persist_noclobber(&cached) {
-        Ok(_) => {}
-        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists && cached.is_file() => {}
-        Err(err) => return Err(bad(err.error)),
-    }
+    crate::private_io::put_once(temp.into_temp_path(), &cached).map_err(bad)?;
     let digest = folder::hash(&cached)?;
     Ok((digest, cached))
 }
