@@ -281,7 +281,7 @@ jobs:
     uses: ./.github/workflows/_build-kernels.yaml
     with:
       platform_set: ${{ inputs.platform_set || 'linux-x86_64' }}
-      release: ${{ github.ref_name }}
+      release: ${{ startsWith(github.ref, 'refs/heads/rc/') && github.ref_name || 'none' }}
       sha: ${{ github.sha }}
 
   build:
@@ -315,7 +315,7 @@ jobs:
           queued=0
           while :; do
             # While an earlier push's build runs, this one waits for it and isn't `queued`; a later push's takes its place, and it's `cancelled`.
-            job=$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name == "build" or .name == "build / rust") | "\(.status) \(.conclusion) \(.runner_id // 0)"')
+            job=$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name == "build" or .name == "build / rust") | "\(.status) \(.conclusion) \(.runner_id // 0)"') || job=
             case $job in
               "queued "*) queued=$((queued + 1)); [ "$queued" -lt 6 ] || break ;;
               "completed failure 0") break ;;
@@ -323,9 +323,13 @@ jobs:
             esac
             sleep 10
           done
-          echo "::warning::no 16-core runner came ($job): $BRANCH is built on a free one"
-          gh workflow run rc-dev.yaml -R "$REPO" --ref "$BRANCH" -f free=true
-          gh run cancel "$GITHUB_RUN_ID" -R "$REPO"
+          echo "::warning::no 16-core runner came ($job)"
+          # A later push has a run of its own, which builds this one's changes too.
+          until head=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq .object.sha); do sleep 10; done
+          if [ "$head" = "$SHA" ]; then
+            until gh workflow run rc-dev.yaml -R "$REPO" --ref "$BRANCH" -f free=true; do sleep 10; done
+          fi
+          until gh run cancel "$GITHUB_RUN_ID" -R "$REPO"; do sleep 10; done
 
   publish:
     needs: [changed, kernels, build]
