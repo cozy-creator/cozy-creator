@@ -578,7 +578,7 @@ paths:
     post:
       summary: >-
         The caller has an encrypted worker vault scope open no more. With nobody else who uses it, it's locked, now or when what
-        goes on in it is over: flushes `journal.czvb1`, drops SQLite and zeroizes RAM keys.
+        goes on in it is over: flushes `journal.sealed`, drops SQLite and zeroizes RAM keys.
       operationId: lock_vault_scope
       responses:
         '200':
