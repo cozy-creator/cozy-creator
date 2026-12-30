@@ -14,7 +14,7 @@ const IMAGE: &str = "qwen-image-2/image";
 
 /// All of Cozy's functions by name.
 fn all() -> Vec<&'static str> {
-    vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "delete_box", "undo", "render"]
+    vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "plan_timeline", "delete_box", "undo", "render"]
 }
 
 /// A project open over its own routes, whose runs wait for a rental, with a chat, and two shots.
@@ -481,6 +481,44 @@ fn who_has_said_which_one_isnt_asked_again() {
         chat.does("Never mind", &[read("Ferry")]).await;
         let did = chat.does("Delete the ferry", &[read("Ferry"), ("delete_box", json!({"name": "Ferry"}))]).await;
         assert_eq!((did[1].asks.len(), heard(&chat).len()), (3, 2), "{did:?}");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A film loses nothing by the way: what a person typed in a shot stays in a plan too, and a box that a film uses goes only once they were told so.
+#[test]
+fn a_film_loses_nothing_by_the_way() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let shots = [shot("Quay", "Rain on a quay near <shot_1>.", 6.0), shot("Crane", "A crane falls.", 6.0)];
+        chat.does("A storm", &[("plan_timeline", json!({"name": "Storm", "shots": shots}))]).await;
+        chat.edits("Crane", json!({"fields": {"prompt": "A crane falls. Bells ring."}})).await;
+        let read = |name: &str| ("read_box", json!({"name": name}));
+        let night = |words: &str| ("plan_timeline", json!({"name": "Storm", "shots": [shot("Crane", words, 6.0)]}));
+        let did = chat.does("The last shot at night", &[read("Storm"), night("A crane falls at night.")]).await;
+        assert!(did[1].failed && did[1].output.contains("The person has typed \"Bells ring.\" in prompt of Crane"), "{}", did[1].output);
+        let did = chat.does("", &[night("A crane falls at night. Bells ring.")]).await;
+        assert_eq!((did[0].failed, chat.field("Crane", "prompt")), (false, json!("A crane falls at night. Bells ring.")), "{did:?}");
+
+        let deletes = |name: &str| [("read_box", json!({"name": name})), ("delete_box", json!({"name": name}))];
+        let did = chat.does("Delete Crane", &deletes("Crane")).await;
+        assert!(did[1].failed && did[1].output.contains("It's clip 2 of 2 in the film Storm, which would have a gap there."), "{}", did[1].output);
+        assert_eq!((&*did[1].said, &did[1].asks[..], chat.field("Crane", "tool").is_string()), ("Asks first: a film uses Crane", &["Crane".to_owned()][..], true));
+        // Calling it again is no answer of theirs.
+        assert!(chat.does("", &deletes("Crane")).await[1].failed);
+        let did = chat.does("Leave it then. Delete shot_1", &deletes("shot_1")).await;
+        assert!(did[1].failed && did[1].output.contains("the shot Quay uses what it shows"), "{}", did[1].output);
+        let did = chat.does("Yes, all the same", &deletes("shot_1")).await;
+        assert_eq!((did[1].failed, chat.field("shot_1", "tool").is_string()), (false, false), "{did:?}");
+        assert!(chat.judge.heard.lock().unwrap().last().unwrap().to_string().contains("Told the person that a film uses the box shot_1, and asked whether it's to go all the same"));
+        // One yes is enough for two.
+        let both = [&deletes("Quay")[..], &deletes("Crane")[..]].concat();
+        let did = chat.does("Delete Quay and Crane", &both).await;
+        assert!(did[1].failed && did[3].failed, "{did:?}");
+        let did = chat.does("Yes, both", &both).await;
+        assert_eq!((did[1].failed, did[3].failed), (false, false), "{did:?}");
+        // What no film uses goes as before.
+        assert!(!chat.does("Delete shot_2", &deletes("shot_2")).await[1].failed);
         chat.api.down().await.unwrap();
     });
 }
@@ -2637,6 +2675,209 @@ fn a_chat_goes_on_from_its_calls_without_words() {
         let failed = |chat: &Chat| chat.project.folder.lock().unwrap().asset("chat").unwrap().versions.iter().find_map(|version| version.failure.clone());
         chat.till(|chat| sent(chat).is_some() || failed(chat).is_some()).await;
         assert_eq!(failed(&chat).map(|why| why.message.clone()), None);
+        chat.api.down().await.unwrap();
+    });
+}
+
+fn shot(name: &str, prompt: &str, seconds: f64) -> Value {
+    json!({"shot": name, "prompt": prompt, "seconds": seconds})
+}
+
+/// A chat plans a film: its shots are boxes of their own, it's as long as was asked for to the frame, and one step of Undo takes back all of it.
+#[test]
+fn a_chat_plans_a_film() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let two = [shot("Quay", "Rain on a quay.", 17.0), shot("Crane at dawn", "A crane falls, seen from <Quay:last>.", 40.0)];
+        let three = [&two[..], &[shot("Ship", "A ship leaves.", 3.0)]].concat();
+        let did = chat.does("A storm in a harbor, 60 seconds long, upright", &[
+            ("plan_timeline", json!({"name": "Storm", "length_s": 60, "aspect_ratio": "9:16", "shots": two})),
+            ("plan_timeline", json!({"name": "Storm", "length_s": 60, "aspect_ratio": "9:16", "shots": three})),
+        ]).await;
+        assert!(did[0].failed && did[0].output.starts_with("Not done") && did[0].output.contains("57.0 seconds"), "{did:?}");
+        assert_eq!((did[1].failed, &*did[1].said), (false, "Made Storm: made Quay, Crane_at_dawn and Ship"), "{did:?}");
+        let film = json!([{"video": "<Quay>", "out": 408}, {"video": "<Crane_at_dawn>", "out": 960}, {"video": "<Ship>", "out": 72}]);
+        assert_eq!(chat.field("Storm", "tracks")[0]["clips"], film);
+        assert_eq!(chat.field("Crane_at_dawn", "prompt"), "A crane falls, seen from <Quay:last>.");
+        assert_eq!(["Crane_at_dawn", "Ship"].map(|name| chat.field(name, "duration_s").as_f64()), [Some(40.0), Some(5.0)], "shorter than its model makes, one is cut in the film");
+        assert_eq!(["Ship", "Storm"].map(|name| chat.field(name, "aspect_ratio")), [json!("9:16"), json!("9:16")]);
+
+        let undo = json!({"edit": format!("chat:{}", id_of(1))});
+        let boxes = ["Storm", "Quay", "Crane_at_dawn", "Ship"];
+        for (way, there) in [("undo", false), ("redo", true)] {
+            assert_eq!(chat.asks(reqwest::Method::POST, &format!("history/{way}"), undo.clone()).await.0, 200);
+            assert_eq!(boxes.map(|name| chat.field(name, "tool").is_string()), [there; 4], "{way}");
+        }
+        assert_eq!(chat.field("Storm", "tracks")[0]["clips"], film);
+
+        // Read, it says what each shot does.
+        let did = chat.does("What happens at dawn?", &[("read_box", json!({"name": "Storm"}))]).await;
+        let read: Value = serde_json::from_str(&did[0].output).unwrap();
+        assert_eq!((&read["length_s"], &read["film"][2], &read["shots"][0]["fields"]["prompt"]), (&json!(60.0), &json!({"clip": "Ship", "to_s": 3.0}), &json!("Rain on a quay.")), "{read}");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Nothing of a wrong plan is written, and all that's wrong with it is said at once.
+#[test]
+fn a_wrong_plan_does_nothing_and_every_fault_is_named() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        make(&chat.api, &chat.project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "Late"}})).await;
+        let before = chat.boxes();
+        let did = chat.does("Two shots of a harbor", &[
+            ("plan_timeline", json!({"name": "Storm", "shots": [
+                shot("Quay", "Rain, as in <Crane:last>, and <Mara> waits.", 6.0),
+                shot("Crane", "A crane, as in <Quay:last>.", 6.0),
+                {"shot": "shot_1", "seconds": 6},
+                {"shot": "Ship", "seconds": 5000},
+                {"name": "Pier"},
+            ]})),
+            ("plan_timeline", json!({"name": "Storm", "shots": [
+                shot("Quay", "Rain, as in <Crane:last>, and <Mara> waits.", 6.0),
+                shot("Crane", "A crane, as in <Quay:last>.", 6.0),
+                {"shot": "shot_1", "seconds": 6},
+                {"shot": "Ship", "seconds": 5000},
+            ], "film": [{"clip": "Quay"}, {"clip": "note"}, {"clip": "Nobody"}, {"clip": "Quay", "from_s": 3, "to_s": 2}]})),
+            ("plan_timeline", json!({"name": "shot_1", "film": []})),
+        ]).await;
+        assert!(did.iter().all(|did| did.failed), "{did:?}");
+        assert!(did[0].output.contains("shots[4]: unknown field `name`"), "{}", did[0].output);
+        for part in ["<Mara> names no box", "need each other", "shot_1 is another box, and no shot", "Ship is a new shot, so it needs its words", "MiniMax H3 makes at most", "note is no video", "There's no Nobody", "It has to end after it begins"] {
+            assert!(did[1].output.contains(part), "{part}: {}", did[1].output);
+        }
+        assert!(did[2].output.contains("shot_1 is no Timeline"), "{}", did[2].output);
+        assert_eq!(chat.boxes(), before);
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A plan is taken as it's meant: a new shot with a name that's taken is refused with a free one, a clip's length is its shot's, longer than before too, and a film made for
+/// this very message is the chat's own to change. A shot that the film doesn't show isn't made in silence.
+#[test]
+fn a_plan_is_taken_as_it_is_meant() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        make(&chat.api, &chat.project, json!({"name": "Kite", "exact": true, "kind": "video"})).await;
+        let film = |clips: Value, length: u32| ("plan_timeline", json!({"name": "Walk", "film": clips, "length_s": length}));
+        let did = chat.does("A walk to the gate, 10 seconds", &[
+            ("plan_timeline", json!({"name": "Walk", "length_s": 10, "shots": [{"shot": "Walk", "prompt": "A walk."}, {"shot": "shot_1", "prompt": "A gate."}],
+                "film": [{"clip": "Walk", "seconds": 6}, {"clip": "shot_1", "seconds": 4}]})),
+            ("plan_timeline", json!({"name": "Walk", "length_s": 10, "shots": [{"shot": "Walk_2", "prompt": "A walk."}, {"shot": "shot_3", "prompt": "A gate."}],
+                "film": [{"clip": "Walk_2", "seconds": 6}, {"clip": "shot_3", "seconds": 4}]})),
+            film(json!([{"clip": "Walk_2", "seconds": 12}, {"clip": "shot_3"}]), 12),
+            film(json!([{"clip": "Walk_2", "seconds": 12}, {"clip": "shot_3"}]), 16),
+            film(json!([{"clip": "Walk_2"}]), 12),
+            ("plan_timeline", json!({"name": "Walk", "shots": [shot("Door", "A door.", 5.0)], "film": [{"clip": "Walk_2"}]})),
+            // What the person brought in isn't made anew under another name.
+            ("plan_timeline", json!({"name": "Sky", "shots": [shot("Kite", "A kite.", 5.0)], "film": [{"clip": "Kite"}]})),
+        ]).await;
+        let refused = ["Walk is the Timeline itself. Give the shot another name, such as Walk_2.", "shot_1 is another box, and no shot: nothing makes a video of its words. A new shot needs another name, such as shot_3."];
+        assert!(did[0].failed && refused.iter().all(|why| did[0].output.contains(why)), "{}", did[0].output);
+        let did = &did[1..];
+        assert_eq!((did[0].failed, &*did[0].said), (false, "Made Walk: made Walk_2 and shot_3"), "{did:?}");
+        assert!(did[1].failed && did[1].output.contains("16.0 seconds and not 12: Walk_2 12.0, shot_3 4.0. That's 4.0 too long"), "{}", did[1].output);
+        assert_eq!((did[2].failed, did[3].failed), (false, false), "{did:?}");
+        assert_eq!(chat.field("Walk_2", "duration_s").as_f64(), Some(12.0));
+        assert_eq!(chat.field("Walk", "tracks")[0]["clips"], json!([{"video": "<Walk_2>", "out": 288}]));
+        assert!(chat.judge.heard.lock().unwrap().is_empty(), "nothing in it is the person's");
+        assert!(did[5].failed && did[5].output.contains("Kite was brought in by the person"), "{}", did[5].output);
+        assert!(did[4].failed && did[4].output.contains("It doesn't show Door") && chat.field("Door", "tool") == Value::Null, "{}", did[4].output);
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// What a call doesn't speak of stays as it is: how long a picture stands and how it lies in the frame, and the take a clip is of. Words that the
+/// person typed in a shot since it was read aren't written over.
+#[test]
+fn a_film_changed_in_part_keeps_the_rest() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let film = json!([{"clip": "Crane"}, {"clip": "shot_1", "seconds": 10}, {"clip": "Quay"}]);
+        let did = chat.does("Rain and wind", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0), shot("Crane", "Wind.", 6.0)], "film": film}))]).await;
+        assert_eq!(did[0].made.iter().map(|made| &*made.name).collect::<Vec<_>>(), ["Storm"], "{did:?}");
+        let clips = |chat: &Chat| chat.field("Storm", "tracks")[0]["clips"].clone();
+        chat.project.folder.edit(|written| {
+            let held = written.boxes.iter_mut().find(|held| held.name == "Storm").unwrap();
+            let mut tracks = held.get("tracks").unwrap().clone();
+            tracks[0]["clips"][1]["framing"] = json!("fit");
+            held.set("tracks", tracks);
+            Ok(())
+        }).unwrap();
+        Walk::new(&chat.api, &chat.project).record(None, "shot_1", "image", Version { id: id_of(8), number: 2, files: BTreeMap::from([("image".into(), format!("sha256:{}", "a".repeat(64)))]), ..Default::default() }, "take", false, |_, _, _| {}).unwrap();
+
+        let (quay, crane) = (json!({"video": "<Quay>", "out": 144}), json!({"video": "<Crane>", "out": 144}));
+        let plan = |film: Value| ("plan_timeline", json!({"name": "Storm", "film": film}));
+        let did = chat.does("Put the quay first, and show take 2 of the fox", &[
+            ("read_box", json!({"name": "Storm"})),
+            plan(json!([{"clip": "Quay"}, {"clip": "Crane"}, {"clip": "shot_1"}])),
+            plan(json!([{"clip": "Quay"}, {"clip": "Crane"}, {"clip": "shot_1.2"}])),
+        ]).await;
+        assert!(did.iter().all(|did| !did.failed), "{did:?}");
+        assert_eq!(clips(&chat), json!([quay, crane, {"image": "<shot_1.2>", "frames": 240, "framing": "fit"}]));
+
+        chat.edits("Quay", json!({"fields": {"prompt": "Snow."}})).await;
+        let did = chat.does("Sun on the quay", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Sun.", 6.0)]}))]).await;
+        assert!(did[0].failed && did[0].output.contains("Quay changed since you read it") && chat.field("Quay", "prompt") == json!("Snow."), "{did:?}");
+        assert!(did[0].output.contains("Snow.") && did[0].output.contains(r#""in_films":{"Storm":["Quay","Crane","shot_1.2"]}"#), "it's told how it is now: {}", did[0].output);
+        let did = chat.does("Snow and wind on the quay", &[("write_box", json!({"name": "Quay", "fields": {"prompt": "Snow and wind."}}))]).await;
+        assert!(did[0].output.contains("In the film Storm, whose clips are in this order: Quay, Crane, shot_1.2."), "{}", did[0].output);
+        // Whether they asked for that is judged knowing which shot it is.
+        assert!(chat.judge.heard.lock().unwrap().last().unwrap().to_string().contains("(video, clip 1 of 3 in "));
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// What the person did on a Timeline stays until their own words ask for something else, and a chat reads it before it changes it.
+#[test]
+fn a_persons_film_changes_only_as_they_ask() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let film = json!([{"clip": "Crane"}, {"clip": "shot_1", "seconds": 2}, {"clip": "Quay"}]);
+        chat.does("Rain and wind", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0), shot("Crane", "Wind.", 6.0)], "film": film}))]).await;
+        let clips = |chat: &Chat| chat.field("Storm", "tracks")[0]["clips"].clone();
+        assert_eq!(clips(&chat), json!([{"video": "<Crane>", "out": 144}, {"image": "<shot_1>", "frames": 48}, {"video": "<Quay>", "out": 144}]));
+        chat.edits("Quay", json!({"fields": {"prompt": "Snow."}})).await;
+        chat.edits("Storm", json!({"fields": {"aspect_ratio": "16:9"}})).await;
+        let (was, plan) = (clips(&chat), json!({"name": "Storm", "shots": [shot("Quay", "Sun.", 8.0)], "film": [{"clip": "shot_1", "seconds": 2}, {"clip": "Quay"}]}));
+
+        let did = chat.does("How long is it?", &[("plan_timeline", plan.clone())]).await;
+        assert!(did[0].output.contains("Storm changed since you read it"), "{did:?}");
+        *chat.judge.says.lock().unwrap() = Some(json!([]));
+        let read = ("read_box", json!({"name": "Storm"}));
+        let did = chat.does("How long is it?", &[read.clone(), ("plan_timeline", plan.clone())]).await;
+        assert!(did[1].failed, "{did:?}");
+        let asked = chat.judge.heard.lock().unwrap().last().unwrap().to_string();
+        assert!(asked.contains("write over the words of Quay, and take out of the film Crane, on"), "{asked}");
+        assert_eq!((chat.field("Quay", "prompt"), clips(&chat)), (json!("Snow."), was));
+
+        *chat.judge.says.lock().unwrap() = None;
+        let did = chat.does("Sun on the quay for 8 seconds, and drop the crane", &[read, ("plan_timeline", plan)]).await;
+        assert!(!did[1].failed, "{did:?}");
+        assert_eq!((chat.field("Quay", "prompt"), chat.field("Crane", "prompt")), (json!("Sun."), json!("Wind.")), "what leaves the film stays a box");
+        assert_eq!(clips(&chat), json!([{"image": "<shot_1>", "frames": 48}, {"video": "<Quay>", "out": 192}]));
+
+        // `The second shot` tells which of two ferries it is.
+        for shot in ["Quay", "Crane"] {
+            chat.edits(shot, json!({"fields": {"prompt": "The red ferry."}})).await;
+        }
+        let blue = |name: &str| [("read_box", json!({"name": name})), ("write_box", json!({"name": name, "fields": {"prompt": "The blue ferry."}}))];
+        let did = chat.does("In the second shot, make the ferry blue", &blue("Crane")).await;
+        assert_eq!(did[1].asks, ["Crane", "Quay"], "{did:?}");
+        chat.does("Never mind", &[("read_box", json!({"name": "Quay"}))]).await;
+        let did = chat.does("In the second shot, make the ferry blue", &blue("Quay")).await;
+        assert_eq!((did[1].failed, chat.field("Quay", "prompt")), (false, json!("The blue ferry.")), "{did:?}");
+        assert!(chat.judge.heard.lock().unwrap().last().unwrap().to_string().contains("so it's this one only if the place they name is its own"));
+
+        // Not if another film has one there too.
+        chat.edits("Quay", json!({"fields": {"prompt": "The red ferry."}})).await;
+        let calm = json!({"name": "Calm", "shots": [shot("Dawn", "Mist.", 6.0)], "film": [{"clip": "Dawn"}, {"clip": "Crane"}]});
+        chat.does("Now a calm film", &[("plan_timeline", calm)]).await;
+        let did = chat.does("In the second shot, make the ferry blue", &blue("Quay")).await;
+        assert_eq!(did[1].asks, ["Quay", "Crane"], "{did:?}");
+        chat.does("Never mind", &[("read_box", json!({"name": "Quay"}))]).await;
+        let did = chat.does("Delete the ferry in the second shot", &[("read_box", json!({"name": "Quay"})), ("delete_box", json!({"name": "Quay"}))]).await;
+        assert_eq!((did[1].asks.len(), chat.field("Quay", "tool").is_string()), (2, true), "{did:?}");
         chat.api.down().await.unwrap();
     });
 }

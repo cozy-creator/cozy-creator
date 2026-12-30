@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use super::{
-    chat, folder::NodeSnapshot, format, graph::{self, name_key},
+    chat, folder::{NodeSnapshot, Version}, format, graph::{self, name_key},
+    timeline_plan,
     written::Boxed,
 };
 
@@ -49,6 +50,13 @@ pub(super) fn dropped(left: &str, now: &str, new: &str) -> Vec<String> {
     added.into_iter().filter(|sentence| !new.contains(sentence) && (telling(sentence).is_empty() || !telling(sentence).is_subset(&has))).map(str::to_owned).collect()
 }
 
+/// The number that `word` stands for: 2 for `second`, `2nd`, `2` and `zweite`.
+fn place(word: &str) -> Option<usize> {
+    const PLACES: [(&str, &str); 6] = [("first", "erste"), ("second", "zweite"), ("third", "dritte"), ("fourth", "vierte"), ("fifth", "fünfte"), ("sixth", "sechste")];
+    let digits = word.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    digits.parse().ok().or_else(|| PLACES.iter().position(|(english, german)| word == *english || word.starts_with(german)).map(|at| at + 1))
+}
+
 /// `text` without what stands in `< >`.
 fn unbracketed(text: &str) -> String {
     graph::bracketed(text).into_iter().fold(text.to_owned(), |text, inner| text.replace(&format!("<{inner}>"), " "))
@@ -76,6 +84,8 @@ pub(super) enum Tells {
     Nothing,
     /// They were asked just before, so this is their answer.
     Asked,
+    /// They say which clip of a film they mean, and it alone plays there.
+    Place,
     /// It's the one of them that was last made, changed or rendered in this conversation.
     Last,
 }
@@ -113,8 +123,7 @@ pub(super) fn rivals(read: &NodeSnapshot, chat: &str, question: &str, held: &Box
         return none;
     }
     let line = chat::line(asset, version).0;
-    let before = line.iter().skip(1).scan(false, |over, (_, turn)| (!std::mem::replace(over, turn.asks())).then_some(turn));
-    let asked = before.flat_map(|turn| turn.did.values()).any(|did| !did.asks.is_empty());
+    let asked = asked_before(&line).any(|did| !did.asks.is_empty());
     // Those of them that the newest message which came to anything with one of them was about.
     let mut about = BTreeSet::new();
     for (_, turn) in line.iter().skip(1) {
@@ -124,12 +133,30 @@ pub(super) fn rivals(read: &NodeSnapshot, chat: &str, question: &str, held: &Box
             break;
         }
     }
+    // Whether it plays at a place they name, in any film.
+    let said = |n: usize, of: usize| spoken.iter().any(|word| place(word) == Some(n) || n == of && (word == "last" || word.starts_with("letzte")));
+    let plays = |held: &Boxed| timeline_plan::places_of(&read.written, &held.name).into_iter().any(|(_, n, of)| said(n, of));
     let tells = match about.len() == 1 && about.contains(&name_key(&held.name)) {
         _ if asked => Tells::Asked,
+        // With another one there, or another one alone, which was changed last tells nothing either.
+        _ if others.iter().any(|other| plays(other)) => Tells::Nothing,
+        _ if plays(held) => Tells::Place,
         true => Tells::Last,
         false => Tells::Nothing,
     };
     Rivals { like: others.into_iter().map(|other| other.name.clone()).collect(), by: its.into_iter().collect(), tells }
+}
+
+/// What the calls for the message before the one that `line` begins with did.
+fn asked_before<'a>(line: &'a [(&Version, &chat::Turn)]) -> impl Iterator<Item = &'a chat::Did> {
+    let before = line.iter().skip(1).scan(false, |over, (_, turn)| (!std::mem::replace(over, turn.asks())).then_some(turn));
+    before.flat_map(|turn| turn.did.values())
+}
+
+/// Whether the person of chat `chat` was asked just before message `question` whether box `name` is to go although a film uses it.
+pub(super) fn asked_about(read: &NodeSnapshot, chat: &str, question: &str, name: &str) -> bool {
+    let line = read.lock.asset(chat).and_then(|held| Some(chat::line(held, held.by_id(question)?).0)).unwrap_or_default();
+    asked_before(&line).any(|did| matches!(&did.asks[..], [one] if name_key(one) == name_key(name)))
 }
 
 /// The box, with its newest take, whose words `words`, for a new box, mostly repeat without mentioning it: who wants its picture otherwise gets another.

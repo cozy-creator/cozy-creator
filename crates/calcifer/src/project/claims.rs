@@ -1,6 +1,8 @@
 //! What an assistant says it did, against what Cozy did for it. A model told every result still said now and then that a picture was rendered that
 //! wasn't, or gave another length than the one it had just been told (cl-1928). Such an answer gets a line of Cozy's below it, taken from what was
 //! done alone: so where the answer didn't mean it that way, the line is true all the same.
+use serde_json::Value;
+
 use super::{chat::{self, Did, Turn}, folder::Lock, meant};
 
 /// Words that make a sentence say something else than that it's done.
@@ -24,19 +26,23 @@ struct Done {
     undone: bool,
     /// The boxes it wrote last without a character the person had named, and who that is.
     without: Vec<(String, Vec<String>)>,
+    /// The film planned last, and how long it is.
+    film: Option<(String, f64)>,
 }
 
 impl Done {
     fn of(turns: &[&Turn]) -> Self {
         let calls: Vec<(&str, &Did)> = turns.iter().flat_map(|turn| turn.own().filter_map(|call| Some((call.name.as_str(), turn.did.get(&call.id)?)))).collect();
         let did = |name: &str| calls.iter().any(|(called, did)| *called == name && !did.failed);
-        let acted = calls.iter().any(|(called, _)| ["write_box", "delete_box", "render", "undo"].contains(called));
+        let acted = calls.iter().any(|(called, _)| ["write_box", "plan_timeline", "delete_box", "render", "undo"].contains(called));
         // The newest answer is first, and only the last that was written in a box counts.
         let mut seen = vec![];
         let wrote = turns.iter().flat_map(|turn| turn.own().filter_map(|call| turn.did.get(&call.id)).collect::<Vec<_>>().into_iter().rev()).filter(|did| !did.failed && did.saw.is_some());
         let wrote = wrote.filter_map(|did| Some((&did.made.first()?.name, &did.without))).filter(|(name, _)| !seen.contains(name) && { seen.push(*name); true });
         let without = wrote.filter(|(_, without)| !without.is_empty()).map(|(name, without)| (name.clone(), without.clone())).collect();
-        Self { without, acted, wrote: calls.iter().any(|(_, did)| !did.failed && did.saw.is_some() && !did.made.is_empty()), rendered: did("render"), deleted: did("delete_box") || did("undo"), undone: did("undo") }
+        let planned = turns.iter().find_map(|turn| turn.own().filter(|call| call.name == "plan_timeline").filter_map(|call| turn.did.get(&call.id).filter(|did| !did.failed)).last());
+        let film = planned.and_then(|did| serde_json::from_str::<Value>(did.output.lines().next()?).ok()).and_then(|said| Some((said["timeline"].as_str()?.to_owned(), said["length_s"].as_f64()?)));
+        Self { film, without, acted, wrote: calls.iter().any(|(_, did)| !did.failed && did.saw.is_some() && !did.made.is_empty()), rendered: did("render"), deleted: did("delete_box") || did("undo"), undone: did("undo") }
     }
 }
 
@@ -52,6 +58,16 @@ fn put_right(text: String, turns: &[&Turn]) -> String {
     let done = Done::of(turns);
     let parts = meant::sentences(&text).into_iter().flat_map(|sentence| sentence.split(['—', '–', ';'])).filter(|part| !part.ends_with('?'));
     let says: Vec<Vec<String>> = parts.map(words).filter(|words| !words.iter().any(|word| OPEN.contains(&&**word) || word.ends_with("n't"))).collect();
+    // A film's length, if a sentence on all of it gives another.
+    let long = done.film.as_ref().filter(|(_, long)| {
+        let of_all = meant::sentences(&text).into_iter().filter(|sentence| {
+            let words = words(sentence);
+            let film = words.windows(2).any(|two| ["film", "timeline"].contains(&&*two[0]) && ["is", "runs", "lasts", "now", "ist", "dauert", "läuft"].contains(&&*two[1]));
+            film || has(&words, &["total", "totals", "totaling", "totalling", "altogether", "insgesamt", "gesamt"])
+        });
+        let said: Vec<f64> = of_all.flat_map(seconds).collect();
+        !said.is_empty() && said.iter().all(|said| (said - long).abs() > 0.5)
+    });
     let mut wrong: Vec<(&str, &str)> = vec![];
     if !done.rendered && says.iter().any(|words| claims(words, &["rendered", "gerendert"], done.acted) || has(words, &["rendering"]) && has(words, &["now", "started", "i'm", "am"])) {
         wrong.push(("rendered", "gerendert"));
@@ -70,6 +86,9 @@ fn put_right(text: String, turns: &[&Turn]) -> String {
         let (english, german): (Vec<&str>, Vec<&str>) = wrong.into_iter().unzip();
         lines.push(either(format!("nothing was {} for this message", english.join(" or ")), format!("für diese Nachricht wurde nichts {}", german.join(" oder "))));
     }
+    if let Some((film, long)) = long {
+        lines.push(either(format!("the film {film} lasts {long} seconds"), format!("der Film {film} dauert {long} Sekunden")));
+    }
     // A short sentence that isn't so and is all it says goes.
     let alone = !lines.is_empty() && meant::sentences(&text).len() == 1 && words(&text).len() <= 6;
     for (name, missing) in &done.without {
@@ -86,6 +105,18 @@ fn put_right(text: String, turns: &[&Turn]) -> String {
         _ if alone => format!("(Cozy: {}.)", lines.join("; ")),
         _ => format!("{}\n\n(Cozy: {}.)", text.trim_end(), lines.join("; ")),
     }
+}
+
+/// The lengths in seconds that `sentence` gives: `52 seconds`, `16s`, `40-second`.
+fn seconds(sentence: &str) -> Vec<f64> {
+    let number = |c: char| c.is_ascii_digit() || c == '.';
+    let numbers = sentence.char_indices().filter(|(at, c)| c.is_ascii_digit() && !sentence[..*at].ends_with(number));
+    numbers.filter_map(|(at, _)| {
+        let rest = &sentence[at..];
+        let (value, after) = rest.split_at(rest.find(|c| !number(c)).unwrap_or(rest.len()));
+        let unit: String = after.trim_start_matches([' ', '-', '\u{a0}']).chars().take_while(|c| c.is_alphabetic()).collect::<String>().to_lowercase();
+        (matches!(&*unit, "s" | "sec" | "secs" | "second" | "seconds" | "sekunde" | "sekunden")).then(|| value.trim_end_matches('.').parse().ok()).flatten()
+    }).collect()
 }
 
 fn words(sentence: &str) -> Vec<String> {
@@ -147,6 +178,19 @@ mod tests {
         let own = "Made <Jetty>. It's empty: Mara isn't in it.";
         assert_eq!(put_right(own.into(), &[&wrote(&["Mara"])]), own);
         assert_eq!(put_right("Made <Jetty>.".into(), &[&wrote(&[]), &wrote(&["Mara"])]), "Made <Jetty>.", "it was mentioned after that");
+    }
+
+    #[test]
+    fn a_films_length_is_the_one_it_has() {
+        let mut planned = turn(&[("plan_timeline", false)]);
+        planned.did.get_mut("0").unwrap().output = r#"{"timeline":"Storm_harbor","length_s":60.0,"made":[],"changed":["Sky_darkens"],"notes":[]}"#.into();
+        let said = |text: &str| put_right(text.to_owned(), &[&planned]).strip_prefix(text).unwrap().trim().to_owned();
+        // The fourth run's own words.
+        let text = "**Sky_darkens** is now 16 seconds and **Storm_peak** is out of the film. The timeline runs: Calm_harbor → Sky_darkens (16s) → Shelter, totaling 52 seconds.";
+        assert_eq!(said(text), "(Cozy: the film Storm_harbor lasts 60 seconds.)");
+        assert_eq!(said("Sky_darkens is now 16 seconds, so the film lasts 60 seconds in all."), "");
+        assert_eq!(said("Sky_darkens is now 16 seconds, and Storm_peak is out of the film."), "");
+        assert_eq!(said("The film is now 50-seconds long."), "(Cozy: the film Storm_harbor lasts 60 seconds.)");
     }
 
     #[test]

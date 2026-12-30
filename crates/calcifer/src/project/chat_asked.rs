@@ -118,6 +118,9 @@ impl<'a> Names<'a> {
 
     /// `did`'s call, done for a message, in Cozy's words. None: it changed nothing.
     fn did(&self, call: &Called, did: &Did) -> Option<String> {
+        if let [one] = &did.asks[..] {
+            return Some(format!("Told the person that a film uses {}, and asked whether it's to go all the same", self.of(one)));
+        }
         if !did.asks.is_empty() {
             return Some(format!("Asked the person which one they mean: {}", did.asks.iter().enumerate().map(|(n, name)| format!("{}. {}", n + 1, self.of(name))).collect::<Vec<_>>().join(", ")));
         }
@@ -324,12 +327,14 @@ impl Walk {
             let others = takes.like.iter().map(|name| called.of(name)).collect::<Vec<_>>().join(", ");
             let (by, this) = (takes.by.join("\" and \""), called.of(&takes.name));
             match takes.tells {
+                Tells::Place => format!(". \"{by}\" fits {others} as well, so it's this one only if the place they name is its own"),
                 Tells::Last => format!(". \"{by}\" fits {others} as well, but {this} is the one that was changed last. So it's that one, unless something they wrote tells that they mean another"),
                 _ => format!(". Careful: \"{by}\" fits {others} as well, so that alone doesn't count. Leave this out unless something else they wrote tells that it's {this} they mean"),
             }
         } };
         let drops = |takes: &Takes| if takes.drops.is_empty() { String::new() } else { format!(". It takes out what they typed there themselves, \"{}\": count it only if what they ask for changes that, or if they want all of it written anew", takes.drops.join(" ")) };
-        let takes: Vec<String> = takes.iter().map(|takes| format!("{} {} ({}){}{}", takes.does, called.of(&takes.name), takes.kind, like(takes), drops(takes))).collect();
+        let place = |takes: &Takes| takes.places.iter().map(|(film, n, of)| format!(", clip {n} of {of} in {}", called.of(film))).collect::<String>();
+        let takes: Vec<String> = takes.iter().map(|takes| format!("{} {} ({}{}){}{}", takes.does, called.of(&takes.name), takes.kind, place(takes), like(takes), drops(takes))).collect();
         // The machine that answered kept what it read before the conversation, if it's still there.
         let made = last.run.and_then(|run| self.host.numbered(run)?.machine).map(|machine| On::Machine(machine.to_string()));
         let on = if target.on.is_empty() { self.wider(&Target { any: true, ..target.clone() })? } else { target.on.clone() };

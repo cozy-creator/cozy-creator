@@ -110,6 +110,9 @@ pub(crate) struct Did {
     pub file: Option<Looked>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saw: Option<Saw>,
+    /// With a Timeline, its shots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Saw>,
     /// The same call said the same since a person last spoke, and its model is told so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,

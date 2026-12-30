@@ -41,7 +41,7 @@ use super::{
     graph::{self, name_key},
     history, keyed, meant::{self, Tells},
     nodes::{self, Shown},
-    planned, render_scoped, vault,
+    planned, render_scoped, timeline_plan, vault,
     written::Boxed,
 };
 use crate::{
@@ -146,7 +146,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "write_box",
-            description: "Changes a box you have read, or makes a new one if no box has that name. Only what you give changes. When the person wants a box with a tool different, change its prompt or settings: its takes stay. A picture or clip without a tool was brought in: to change what it shows, its clothes, shape, size or background, make a new box, and mention the old one as <its_name>, in the prompt or in the tool's field for it. The same goes for anybody or anything another box shows: a tool sees only what is mentioned, and from words alone somebody else comes out. <Ines.2> is her take 2, to keep that one and change one thing. Give only the fields the person's words ask for: length, shape, size, sound and seed are worked out when you leave them out. In a prompt, <name> stands for the picture, video or words of the box of that name; nothing else goes in < >. It renders nothing.",
+            description: "Changes a box you have read, or makes a new one if no box has that name. For a film or several shots use plan_timeline. Only what you give changes. When the person wants a box with a tool different, change its prompt or settings: its takes stay. A picture or clip without a tool was brought in: to change what it shows, its clothes, shape, size or background, make a new box, and mention the old one as <its_name>, in the prompt or in the tool's field for it. The same goes for anybody or anything another box shows: a tool sees only what is mentioned, and from words alone somebody else comes out. <Ines.2> is her take 2, to keep that one and change one thing. Give only the fields the person's words ask for: length, shape, size, sound and seed are worked out when you leave them out. In a prompt, <name> stands for the picture, video or words of the box of that name; nothing else goes in < >. It renders nothing.",
             parameters: takes(
                 json!({
                     "name": {"type": "string", "description": "The box's name: letters, digits, _ and -"},
@@ -163,6 +163,15 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             does: "change {}",
             tells: None,
             run: |at, args| Box::pin(write_box(at, args)),
+        },
+        Function {
+            name: "plan_timeline",
+            description: timeline_plan::ABOUT,
+            parameters: timeline_plan::parameters(),
+            asks: false,
+            does: "plan {}",
+            tells: None,
+            run: |at, args| Box::pin(plan_timeline(at, args)),
         },
         Function {
             name: "delete_box",
@@ -310,7 +319,7 @@ pub(super) struct Known(HashMap<String, Seen>, pub Vec<String>);
 impl Known {
     /// After `did`, a call's.
     pub(super) fn learns(&mut self, did: &Did) {
-        did.saw.iter().for_each(|saw| Seen::after(&mut self.0, saw));
+        did.saw.iter().chain(&did.also).for_each(|saw| Seen::after(&mut self.0, saw));
     }
 }
 
@@ -368,6 +377,8 @@ enum Then {
     Write { name: String, worked: Box<Worked>, unsure: Option<Vec<String>> },
     /// What was done for an earlier message, whose edits this names, taken back.
     Undo { chat: String, edit: String },
+    /// A film planned on a Timeline, with its shots.
+    Plan(Box<timeline_plan::Work>),
     /// This box gone, while it's still what was read.
     Delete { name: String, id: String, etag: String },
     /// New takes of `names`, `n` each: `takes` in all, of `boxes`, and `said` of them.
@@ -444,6 +455,8 @@ pub(super) struct Takes {
     pub tells: Tells,
     /// What the person typed there since a chat last wrote it, and this leaves out.
     pub drops: Vec<String>,
+    /// Its places in films: the film, which clip it is there, and of how many. "The second shot" says that and no name.
+    pub places: Vec<(String, usize, usize)>,
 }
 
 impl Takes {
@@ -469,7 +482,7 @@ impl Takes {
 /// What a model reads of call `name` that failed by `error`: first that nothing came of it, if it was to change something.
 pub(super) fn failed(name: &str, error: &Error) -> String {
     match name {
-        "write_box" | "delete_box" => format!("Not done: this call changed nothing. {}", error.message),
+        "write_box" | "delete_box" | "plan_timeline" => format!("Not done: this call changed nothing. {}", error.message),
         _ => error.message.to_string(),
     }
 }
@@ -496,8 +509,11 @@ pub(super) fn still_there(project: &Project, named: impl Iterator<Item = String>
 /// What a call of `name` with `arguments` by a chat would take from a person, for its model to judge: a box deleted, or words in one written
 /// over, unless the chat made or wrote just that for the message it's answering, which `edit` names.
 /// `chat`: the chat's box.
-pub(super) fn takes(project: &Project, chat: &str, edit: &str, name: &str, arguments: &Value) -> Result<Option<Takes>, Error> {
+pub(super) fn takes(api: &Api, project: &Project, chat: &str, edit: &str, name: &str, arguments: &Value) -> Result<Option<Takes>, Error> {
     let Ok(args) = function(name).and_then(|function| Args::of(function, arguments)) else { return Ok(None) };
+    if name == "plan_timeline" {
+        return timeline_plan::takes(api, project, edit, &args.given);
+    }
     let (folder, read) = (&project.folder, project.folder.node_snapshot()?);
     let Some(held) = args.named("name").and_then(|named| read.written.get(named)) else { return Ok(None) };
     let its = |field| history::is_chats(folder, edit, held, field);
@@ -523,7 +539,7 @@ pub(super) fn takes(project: &Project, chat: &str, edit: &str, name: &str, argum
         _ => return Ok(None),
     };
     let meant::Rivals { like, by, tells } = meant::rivals(&read, chat, edit.trim_start_matches("chat:"), held);
-    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string(), like, by, tells, drops }))
+    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string(), like, by, tells, drops, places: timeline_plan::places_of(&read.written, &held.name) }))
 }
 
 /// What the person of chat `chat` wrote in message `question`.
@@ -532,19 +548,34 @@ fn own_words(read: &NodeSnapshot, chat: &str, question: &str) -> String {
 }
 
 /// The sentences the person typed in `field` of `held` since a chat last wrote it that `new` leaves out.
-fn dropped(folder: &folder::Folder, held: &Boxed, field: &str, new: &str) -> Vec<String> {
+pub(super) fn dropped(folder: &folder::Folder, held: &Boxed, field: &str, new: &str) -> Vec<String> {
     let (left, now) = (history::left_by_chats(folder, held, field), held.get(field).and_then(Value::as_str));
     left.as_ref().and_then(Value::as_str).zip(now).map(|(left, now)| meant::dropped(left, now, new)).unwrap_or_default()
 }
 
 /// What a chat's model is told in place of a call of `name`, which is done if it's called so once more: the person's own words it would lose, or a
-/// character they named that it doesn't mention. `question`: their message, in the chat's box `chat`.
-pub(super) fn told_first(project: &Project, chat: &str, question: &str, name: &str, arguments: &Value) -> Result<Option<Did>, Error> {
+/// character they named that it doesn't mention. Of a box to delete, that a film uses it, which the person is asked about. `question`: their message, in the chat's box `chat`.
+pub(super) fn told_first(api: &Api, project: &Project, chat: &str, question: &str, name: &str, arguments: &Value) -> Result<Option<Did>, Error> {
     let Ok(args) = function(name).and_then(|function| Args::of(function, arguments)) else { return Ok(None) };
     let (folder, read) = (&project.folder, project.folder.node_snapshot()?);
     let own = own_words(&read, chat, question);
-    if name != "write_box" {
-        return Ok(None);
+    match name {
+        "write_box" => {}
+        "plan_timeline" => {
+            let shots = timeline_plan::prompts(api, &read.written, &args.given);
+            let writes: Vec<(&Boxed, &str, &str)> = shots.iter().filter_map(|(held, words)| held.as_ref().map(|(held, field)| (*held, field.as_str(), *words))).collect();
+            return Ok(told_of(folder, &writes).or_else(|| told_who(&read, &own, &shots.iter().map(|(_, words)| *words).collect::<Vec<_>>(), &writes.iter().map(|(held, ..)| held.name.as_str()).collect::<Vec<_>>())));
+        }
+        "delete_box" => {
+            let Some(held) = args.named("name").and_then(|named| read.written.get(named)) else { return Ok(None) };
+            let uses = timeline_plan::uses(&read.written, &held.name);
+            if uses.is_empty() || history::is_chats(folder, &format!("chat:{question}"), held, None) || meant::asked_about(&read, chat, question, &held.name) {
+                return Ok(None);
+            }
+            let output = format!("Not deleted: the box {} is still there. {} Tell the person that, ask whether it's to go all the same, and wait for their answer.", held.name, uses.join(" "));
+            return Ok(Some(Did { asks: vec![held.name.clone()], ..Did::failed(output, format!("Asks first: a film uses {}", held.name)) }));
+        }
+        _ => return Ok(None),
     }
     let held = args.named("name").and_then(|named| read.written.get(named));
     let tool = args.named("tool").map(Value::from).or_else(|| held?.get("tool").cloned());
@@ -953,6 +984,13 @@ impl Doing {
                     did.made = vec![Made { box_id: id.clone(), name: name.clone(), takes: vec![] }];
                     did.saw = Some(Saw { name: name.clone(), id, etag: if unsure.is_some() { etag } else { String::new() }, rev: None, only: None, left });
                 }
+                Then::Plan(work) => {
+                    work.write(project)?;
+                    let saw = |held: &Boxed| Saw { name: held.name.clone(), id: held.id.clone(), etag: held.etag(), rev: None, only: None, left: vec![] };
+                    (did.saw, did.also) = folder.reading_boxes(|written| (written.get(&work.name).map(saw), work.shots.iter().filter_map(|name| written.get(name)).map(saw).collect()))?;
+                    // The film is what a person looks at; its shots are in it.
+                    did.made = did.saw.iter().map(|film| Made { box_id: film.id.clone(), name: film.name.clone(), takes: vec![] }).collect();
+                }
                 Then::Delete { name, id, etag } => {
                     let still = folder.reading_boxes(|written| written.get(name).is_some_and(|held| held.id == *id && held.etag() == *etag))?;
                     if !still {
@@ -963,9 +1001,12 @@ impl Doing {
             }
             (kept.came)(Came::Did(did.clone()))
         })?;
-        if let Then::Write { worked, .. } = then
-            && let Err(error) = worked.done(api, project).await
-        {
+        let followed = match then {
+            Then::Write { worked, .. } => worked.done(api, project).await.map(drop),
+            Then::Plan(work) => work.done(api, project).await,
+            _ => Ok(()),
+        };
+        if let Err(error) = followed {
             warn!("after a function's edit: {}", error.code);
         }
         Ok(())
@@ -1129,6 +1170,7 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
             let (least, most) = (schema["minimum"].as_i64().unwrap_or(0), schema["maximum"].as_i64().unwrap_or(u32::MAX.into()));
             (!whole(given).is_some_and(|count| (least..=most).contains(&count))).then(|| format!("a whole number, {least} to {most}"))
         }
+        ("number", Value::Number(_)) => None,
         ("array", Value::Array(each)) => match each.is_empty() && schema["minItems"].as_u64().is_some_and(|least| least > 0) {
             true => Some("a list of one or more".into()),
             false => each.iter().find_map(|one| unfit(&schema["items"], one)).map(|what| format!("a list, each {what}")),
@@ -1136,6 +1178,7 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
         ("object", Value::Object(_)) => None,
         ("string", _) => Some("words".into()),
         ("integer", _) => Some("a whole number".into()),
+        ("number", _) => Some("a number".into()),
         ("array", _) => Some("a list".into()),
         _ => Some("an object".into()),
     }
@@ -1346,10 +1389,21 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     // A default read as one of its fields is copied into the next box, where it stands against whatever that one's prompt says.
     let set = at.project.folder.reading_boxes(|written| written.get(&name).map(|held| held.map()))?.unwrap_or_default();
     let named = |field: &String| set.get("models").is_some_and(|models| models.get(field).is_some());
+    // A film is read with the words of its shots, and not as the list it's kept as.
+    let mut also = vec![];
+    if let Some((film, shots)) = timeline_plan::state(&at.project.folder, &name)? {
+        fields.remove("timeline");
+        said.extend(film);
+        also = shots;
+    }
+    let films = at.project.folder.reading_boxes(|written| timeline_plan::films_of(written, &name))?;
+    if !films.is_empty() {
+        said.insert("in_films".into(), films.into_iter().map(|(film, clips)| (film, json!(clips))).collect::<Map<_, _>>().into());
+    }
     fields.retain(|field, value| ABOUT.contains(&field.as_str()) || set.contains_key(field) || named(field) || (field == node::LORAS && *value != json!([])));
     let (output, left) = cut(said, "fields", fields, "read_box with its name and one of these as `field`.");
     saw.left = left;
-    Ok(Doing { did: Did { output, said: format!("Read {name}"), saw: Some(saw), ..Did::default() }, asks: None, then: Then::Read })
+    Ok(Doing { did: Did { output, said: format!("Read {name}"), saw: Some(saw), also, ..Did::default() }, asks: None, then: Then::Read })
 }
 
 /// A take as a chat reads of it: nothing of where its file is.
@@ -1662,6 +1716,9 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     if !pictures.is_empty() {
         notes += &format!("\n{}", meant::may_mean(&pictures));
     }
+    for (film, clips) in at.project.folder.reading_boxes(|written| timeline_plan::films_of(written, &name))? {
+        notes += &format!("\nIn the film {film}, whose clips are in this order: {}.", clips.join(", "));
+    }
     if let Some((name, take)) = repeats {
         notes += &format!("\n{}", meant::repeated(&name, take));
     }
@@ -1687,6 +1744,30 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     };
     let output = if merges { format!("{output}\nSomeone else changed {name} too since you read it. Read it again before you change more of it.") } else { output };
     Ok(Doing { did: Did { output, said, ..Did::default() }, asks: None, then: Then::Write { name, worked: Box::new(worked), unsure } })
+}
+
+/// Makes and changes the shots of a film, and lays them on its Timeline (`timeline_plan`).
+async fn plan_timeline(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let named = args.name("name")?;
+    let held = at.project.folder.reading_boxes(|written| written.get(named).filter(|held| timeline_plan::is_timeline(held)).map(|held| (held.name.clone(), held.id.clone(), held.etag())))?;
+    if let (Some((name, id, etag)), By::Chat(_, known)) = (held, &at.by) {
+        let seen = known.0.get(&name_key(&name)).filter(|seen| seen.id == id).ok_or_else(|| stale(&name, format!("Read {name} first, then change it.")))?;
+        if seen.etag != etag {
+            return Err(changed(&name));
+        }
+    }
+    // What the person has typed in a shot since the chat read it isn't written over.
+    let knows = |held: &Boxed| match at.by {
+        By::Client(_) => Ok(()),
+        By::Chat(_, known) => match known.0.get(&name_key(&held.name)).filter(|seen| seen.id == held.id) {
+            None => Err(stale(&held.name, format!("Read {} first, then change it.", held.name))),
+            Some(seen) if seen.etag != held.etag() => Err(changed(&held.name)),
+            Some(_) => Ok(()),
+        },
+    };
+    let work = timeline_plan::work(at.api, at.project, &args.given, &knows).await?;
+    let did = Did { output: work.output.clone(), said: work.said.clone(), ..Did::default() };
+    Ok(Doing { did, asks: None, then: Then::Plan(Box::new(work)) })
 }
 
 fn changed(name: &str) -> Error {

@@ -66,6 +66,7 @@ fn turn() -> chat::Turn {
     let did = chat::Did {
         output: "Read it.".into(), said: "Read pier".into(), failed: true, file: Some(chat::Looked { name: "pier".into(), kind: "image".into(), sha256: sha('2') }),
         saw: Some(chat::Saw { name: "pier".into(), id: "box-2".into(), etag: "\"e\"".into(), rev: Some("4".into()), only: Some("text".into()), left: vec!["prompt".into()] }),
+        also: vec![chat::Saw { name: "quay".into(), id: "box-3".into(), etag: "\"q\"".into(), rev: Some("4".into()), only: Some("prompt".into()), left: vec!["seed".into()] }],
         again: true, refused: vec!["pier".into()], asks: vec!["quay".into()], without: vec!["Mara".into()], made: vec![Made { box_id: "box-2".into(), name: "pier".into(), takes: vec!["take-1".into()] }],
     };
     chat::Turn {

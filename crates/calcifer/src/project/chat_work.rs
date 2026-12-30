@@ -331,17 +331,17 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         return Ok(true);
     }
     let edit = edit_of(project, name, answer)?;
-    let takes = functions::takes(project, name, &edit, &call.name, &arguments)?;
+    let takes = functions::takes(api, project, name, &edit, &call.name, &arguments)?;
     // Which one of theirs to delete or to change is never guessed. Once they were asked, their model says whether they answered it.
     if let Some(what) = takes.as_ref().filter(|what| what.open()) {
         return keep(project, answer, &call.id, did(Asked::No.not_done(what, &[]))).map(|_| true);
     }
     let mut without = vec![];
-    // Said once: called so again after its model has read it, it's done.
-    if let Some(first) = functions::told_first(project, name, edit.trim_start_matches("chat:"), &call.name, &arguments)? {
+    // Said once: called so again after its model has read it, it's done. What asks its person waits for their next message.
+    if let Some(first) = functions::told_first(api, project, name, edit.trim_start_matches("chat:"), &call.name, &arguments)? {
         // Its first line says of which box and what, whatever words the call gives.
         let same = |output: &str| output.lines().next() == first.output.lines().next();
-        if now.turn.did.values().any(|did| same(&did.output)) || !now.done.iter().any(|(.., output)| same(output)) {
+        if !first.asks.is_empty() || now.turn.did.values().any(|did| same(&did.output)) || !now.done.iter().any(|(.., output)| same(output)) {
             return keep(project, answer, &call.id, did(first)).map(|_| true);
         }
         without = first.without;
@@ -380,7 +380,7 @@ async fn judged(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now)
     let name = &now.work.name;
     let (edit, mut takes) = (edit_of(project, name, answer)?, vec![]);
     for call in now.turn.own().filter(|call| !now.turn.did.contains_key(&call.id)) {
-        if let Some(what) = functions::takes(project, name, &edit, &call.name, &Value::String(call.arguments.clone()))? {
+        if let Some(what) = functions::takes(api, project, name, &edit, &call.name, &Value::String(call.arguments.clone()))? {
             // One that they're asked about first isn't the model's to judge.
             if !what.open() {
                 takes.push((call.id.clone(), what));
