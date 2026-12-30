@@ -35,13 +35,15 @@ export function KV({ rows }: { rows: [string, ReactNode][] }) {
   )
 }
 
-export function Section({ title, children, actions }: { title: string; children: ReactNode; actions?: ReactNode }) {
+export function Section({ title, children, actions }: { title?: string; children: ReactNode; actions?: ReactNode }) {
   return (
     <section className="sect">
-      <h3>
-        <span>{title}</span>
-        {actions}
-      </h3>
+      {title && (
+        <h3>
+          <span>{title}</span>
+          {actions}
+        </h3>
+      )}
       {children}
     </section>
   )

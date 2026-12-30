@@ -119,20 +119,31 @@ export function isMachineBusy(machine: Machine): boolean {
   return false
 }
 
-/** When an idle machine ends itself; omitted while actively running user jobs (Owner decision 2026-12-18). */
+/** Its runs, every computer's: Calcifer counts one it sent as running, but only the machine says which of those run and which wait (cl-1193). */
+export function runCounts(machine: Machine): { running: number; queued: number } {
+  const runs = machine.status?.runs
+  const others = machine.status?.others ?? []
+  const theirs = others.filter((other) => other.running).length
+  const total = machine.running + machine.queued
+  const running = (runs ? Math.min(total - others.length, runs.filter((held) => held.state === "running" && (!held.run || held.run.kind === "call")).length) : machine.running - theirs) + theirs
+  return { running, queued: total - running }
+}
+
+/** When an idle machine ends itself; omitted while actively running user jobs (Owner decision 2026-12-18), and once it ends or is broken,
+ *  which say themselves what becomes of it. */
 export function endsWords(machine: Machine, now: number): string {
-  if (machine.state !== "ending" && isMachineBusy(machine)) return ""
+  if (machine.state !== "ready" || machine.broken || isMachineBusy(machine)) return ""
   const deadline = machine.status?.idle_deadline_ms
   if (deadline != null) return deadline > now ? `Ends in ${span((deadline - now) / 1000)} if it stays idle` : "Ending now"
   return machine.status && machine.kind === "rental" ? "Ends 15 minutes after its last run" : ""
 }
 
-/** What keeps it up that is no job, as it says (cl-1193): `An SSH session is open`, `Kept up by a keepalive 2m ago`. */
+/** What keeps it up that is no job, as it says (cl-1193): `An SSH session is open`, `Kept running 2m ago`. */
 export function holdWords(machine: Machine, now: number): string[] {
   const status = machine.status
   if (!status || machine.state === "ended") return []
   const ssh = status.ssh_sessions ? [status.ssh_sessions === 1 ? "An SSH session is open" : `${status.ssh_sessions} SSH sessions are open`] : []
-  const kept = status.kept_alive_ms != null ? [`Kept up by a keepalive ${span((now - status.kept_alive_ms) / 1000)} ago`] : []
+  const kept = status.kept_alive_ms != null ? [`Kept running ${span((now - status.kept_alive_ms) / 1000)} ago`] : []
   return [...ssh, ...kept]
 }
 

@@ -541,7 +541,7 @@ describe("this computer's own operations (cl-1761)", () => {
     const libraries = own({ id: "download 1", kind: "download", display_label: "NVIDIA's libraries", stage: "needed once so that this computer's graphics card can be used", bytes_done: 312e6, bytes_total: 858e6 })
     assert.match(operationWords(libraries), /312.*858.*Needed once so that this computer's graphics card can be used$/)
     const starting = makeMachine(0, { kind: "local", state: "booting", boot: "downloading NVIDIA's libraries, 312 of 858 MB, because they aren't here yet", operations: [libraries] })
-    assert.deepEqual(doingOf(starting, null).map((one) => [one.kind, one.words]), [["boot", ""], ["operation", undefined]])
+    assert.deepEqual(doingOf(starting, null).map((one) => [one.kind, one.words]), [["operation", undefined]])
     assert.equal(stateWords(starting, 0), "Starting up")
     assert.match(stateWords({ ...starting, operations: [] }, 0), /NVIDIA/)
     assert.match(operationWords(own({ id: "d", kind: "download", project: "harbour", runs: [3], names: ["KEY-3"] })), /for run KEY-3$/)

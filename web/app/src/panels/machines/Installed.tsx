@@ -8,7 +8,8 @@ const LEVEL: Record<string, string> = { downloaded: "downloaded, not installed",
 
 const byName = (a: Environment, b: Environment) => a.package.localeCompare(b.package) || b.release.localeCompare(a.release)
 
-/** The packages it holds installed, each release once, live from its Status: whoever's run put them there (Paul, 11-13). */
+/** The packages it holds installed, each release once, live from its Status: whoever's run put them there (Paul, 11-13). Cozy's own come
+ *  with it, so they've no release of theirs. */
 export function Packages({ status }: { status: MachineStatus }) {
   const packages = [...(status.environments ?? [])].sort(byName)
   if (!packages.length) return null
@@ -18,7 +19,7 @@ export function Packages({ status }: { status: MachineStatus }) {
         {packages.map((held) => (
           <li className="heldrow" key={held.installation || `${held.package}@${held.release}`} data-package={held.package}>
             <span className="nm">{packageWords(shown(held.package))}</span>
-            <span className="what">{[held.release, LEVEL[held.level], held.hub ? "" : "local code"].filter(Boolean).join(" · ")}</span>
+            <span className="what">{(held.package.startsWith("_/") ? [LEVEL[held.level]] : [held.release, LEVEL[held.level], held.hub ? "" : "local code"]).filter(Boolean).join(" · ")}</span>
           </li>
         ))}
       </ul>
@@ -55,7 +56,6 @@ export function Models({ status }: { status: MachineStatus }) {
       ) : (
         <p className="muted">No models downloaded yet. A model downloads here the first time a run needs it.</p>
       )}
-      {models.length > 1 && <p className="muted">Files that models share are counted once in the total.</p>}
     </Section>
   )
 }

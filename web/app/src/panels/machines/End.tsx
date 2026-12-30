@@ -55,7 +55,7 @@ export function End({ machine }: { machine: Machine }) {
           says={
             order
               ? `Cancel ${machine.placeholder ? "this order" : `the order for ${machine.name}`}? Nothing more will be rented, and anything it already rented will be ended.`
-              : `End ${it}? This shuts it down immediately and deletes its temporary pod files.${hourly ? ` It costs ${hourly}/h until the Hub confirms it has ended.` : ""}`
+              : `End ${it}? What it's working on stops. Results already on this computer stay, anything else on it is deleted.`
           }
           yes={order ? "Cancel order" : "End rental"}
           onYes={() => end(false)}
@@ -65,7 +65,7 @@ export function End({ machine }: { machine: Machine }) {
         <p>Ending once this finishes: {machine.ending}</p>
       )}
       {machine.state === "ending" && !machine.ending && (
-        <p>Shutting down.{order ? " Nothing more will be rented, and it leaves this list once the Hub confirms." : ` It costs money${hourly ? ` (${hourly}/h)` : ""} until the Hub confirms it has ended. This page shows when it does.`}</p>
+        <p>Shutting down.{order ? " Nothing more will be rented, and it leaves this list once the Hub confirms." : ` It costs money${hourly ? ` (${hourly}/h)` : ""} until the Hub confirms it has ended.`}</p>
       )}
       {machine.end_failed && (
         <div className="failure" role="alert">

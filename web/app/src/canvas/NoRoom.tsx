@@ -131,6 +131,24 @@ export function AsksNotice({ name, asks, chat = false }: { name: string; asks: A
   )
 }
 
+/** A render none of its machines can run (cl-1279, cl-1585): why, and a machine rented for it. */
+export function NoMachineNotice({ name, line }: { name: string; line: string }) {
+  const [renting, setRenting] = useState(false)
+  if (renting) return <RentInstead name={name} why={line} onDone={() => setRenting(false)} />
+  return (
+    <div className="status no-room canvas-control" role="group" aria-label="Waiting for a machine">
+      <div>
+        <p>{line}</p>
+        <div className="ways">
+          <button type="button" className="tb primary canvas-control" onClick={() => setRenting(true)}>
+            Render on a new rental
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 /** The other way for a render that waits: a machine rented for it. */
 function RentInstead({ name, missed, why, onDone }: { name: string; missed?: MissedRental | null; why: string; onDone: () => void }) {
   return (

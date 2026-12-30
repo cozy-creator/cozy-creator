@@ -18,7 +18,7 @@ import { MachineLogs } from "./MachineLogs"
 import { Queue } from "./Queue"
 import { RenderCheck, Spec, useRenderMachines } from "./RenderHere"
 import { settled, statusWord, target, waitWords, workWords } from "../runs/words"
-import { brokenWords, called, endsWords, holdWords, isMachineBusy, kindWords, named, spentWords } from "./words"
+import { brokenWords, called, endsWords, holdWords, isMachineBusy, kindWords, named, runCounts, spentWords } from "./words"
 import "./MachineDrawer.css"
 
 /** Its idle clock renewed (`cozy machine keepalive`), which only a person asks for: a rental ends 15 minutes after its last job. */
@@ -159,22 +159,16 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
   )
 }
 
-/** What it's doing, in jobs, its GPUs' work (cl-889), every computer's, what it's cost so far, and when it ends. Calcifer counts a job it
- *  sent as running; the machine says which of those it runs now and which wait there, as its queue does, and another computer's
- *  (cl-1193). */
+/** What it's doing, in runs, every computer's, what it's cost so far, and when it ends. */
 function Doing({ machine, now }: { machine: Machine; now: number }) {
-  const runs = machine.status?.runs
-  const others = machine.status?.others ?? []
-  const theirs = others.filter((other) => other.running).length
-  const total = machine.running + machine.queued
-  const own = total - others.length
-  const running = (runs ? Math.min(own, runs.filter((held) => held.state === "running" && (!held.run || held.run.kind === "call")).length) : machine.running - theirs) + theirs
-  const jobs = total ? `${running} running, ${total - running} queued` : "No jobs running"
+  const { running, queued } = runCounts(machine)
+  const jobs = running + queued ? `${running} running, ${queued} queued` : machine.state === "ready" ? "Nothing running" : ""
   const ends = [endsWords(machine, now), ...holdWords(machine, now)].filter(Boolean).join(" · ")
-  const spent = spentWords(machine)
+  const spent = machine.state === "booting" ? "" : spentWords(machine)
+  if (!jobs && !spent && !ends) return null
   return (
     <p className="doing-now">
-      <span>{jobs}</span>
+      {jobs && <span>{jobs}</span>}
       {spent && <span className="muted">{spent}</span>}
       {ends && <span className={machine.status?.idle_deadline_ms && !isMachineBusy(machine) ? "warn" : "muted"}>{ends}</span>}
     </p>
@@ -215,7 +209,7 @@ export function MachineDrawer() {
       <div className={`machine-head ${here ? "render-here" : ""}`}>
         <Spec machine={machine} now={now} name={false} />
         <div className="checks">
-          {(!ended || here) && <RenderCheck name={machine.name} called={called(machine)} />}
+          {((!ended && machine.state !== "ending") || here) && <RenderCheck name={machine.name} called={called(machine)} />}
           <button type="button" className="more" aria-expanded={details} onClick={() => setDetails(!details)}>
             Details
           </button>
@@ -224,8 +218,8 @@ export function MachineDrawer() {
       {ended && <p className="muted">Ended. It costs nothing more, and results already downloaded stay on this computer.</p>}
       {machine.state === "booting" && machine.kind === "rental" && (
         <p className="muted">
-          Starting up{machine.attempt ? ` (attempt ${machine.attempt.number})` : ""}. You pay only once it's ready, and it keeps going if you close this page.
-          {machine.attempt?.replaced && ` The last attempt failed: ${machine.attempt.replaced.failure}.`}
+          You pay only once it's ready, and it keeps starting if you close this page.
+          {machine.attempt?.replaced && ` The last one didn't start, so this is attempt ${machine.attempt.number}.`}
         </p>
       )}
       {machine.state === "ending" && machine.reason && (
@@ -258,7 +252,6 @@ export function MachineDrawer() {
         </>
       )}
       {!ended && !machine.status && Boolean(machine.operations?.length) && <Queue machine={machine} />}
-      {!ended && !machine.status && <p className="muted">Its GPUs, disk, queue, packages and models show here once it reports in.</p>}
     </DrawerFrame>
   )
 }

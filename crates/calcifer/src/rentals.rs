@@ -1990,8 +1990,8 @@ fn quote_of(quote: &types::RentalQuote) -> Quote {
 /// A Hub's failure as the API answers it, naming the Hub.
 pub(crate) fn hub_refusal(origin: &str, e: ::api::hub::Error) -> Error {
     let mut error = e.refusal(|| login(origin));
-    // What it says to the person renting, as it says it.
-    if !matches!(error.code.as_str(), "rental.paused" | "rental.sku_paused") {
+    // What it says to the person renting, as it says it; an answer that never came names its Hub.
+    if matches!(error.kind, Kind::Unavailable | Kind::Internal) && !matches!(error.code.as_str(), "rental.paused" | "rental.sku_paused") {
         error.message = format!("{origin}: {}", error.message);
     }
     error
@@ -2214,6 +2214,7 @@ fn boot_phase(rental: &types::Rental) -> Option<String> {
             Some(pull) => ("its provider is loading Cozy:", Some(pull)),
             None => ("its provider is starting it", None),
         },
+        (None, "ready") => ("connecting to it", None),
         (None, state) => (state, None),
     };
     // A boot that stands still is shown standing, by the Hub's clock: its renter decides.
@@ -2533,6 +2534,7 @@ pub(crate) mod tests {
             (boot_phase(&rental).unwrap(), attempt(&rental).unwrap().phase.unwrap())
         };
         assert_eq!(said("booting", "container", None, false), ("its provider is starting it".into(), "container".into()));
+        assert_eq!(said("ready", "runtime", None, false).0, "connecting to it");
         assert_eq!(said("booting", "container", None, true).0, "its provider is loading Cozy: 1GB of 3GB, 2 of 9 layers");
         assert_eq!(said("booting", "host", None, true), ("Cozy is starting on it".into(), "host".into()));
         assert_eq!(said("booting", "runtime", Some("machine: rc-autoupdate"), false), ("Cozy is starting on it".into(), "runtime: machine: rc-autoupdate".into()));

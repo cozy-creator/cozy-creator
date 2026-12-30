@@ -27,13 +27,15 @@ function boxesOf(project: Project | undefined): Map<number, string> {
 function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
   const to = useTo()
   const live = !settled(run)
-  const line = run.status === "failed"
+  const said = run.status === "failed"
     ? run.reason?.message
     : run.status === "canceled"
       ? run.reason?.message || "Canceled"
       : live
-        ? progressWords(run, { now })
+        ? progressWords(run)
         : ""
+  // Its state and its time stand beside its name.
+  const line = said === statusWord(run) ? "" : said
   return (
     <li className={`runrow ${run.stalled ? "stalled" : ""}`}>
       <Link to={to(`runs/${run.number}`)}>
@@ -44,7 +46,7 @@ function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
           {box ? <span className="nm">{box}</span> : <span className="nm">{target(run)}</span>}
           <span className="sp" />
           <small>{statusWord(run)}</small>
-          {run.gpu_width != null && run.gpu_width > 0 && (
+          {run.gpu_width != null && run.gpu_width > 1 && (
             <span className="gpu-tag" title={run.gpu ?? undefined}>
               {run.gpu_width}× GPU
             </span>
@@ -52,7 +54,7 @@ function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
           {run.machine && <small>{run.machine}</small>}
           <small>{runTime(run, now)}</small>
         </span>
-        {box && <small className="under fn">{target(run)}</small>}
+        {box && <small className="under fn" title={run.target}>{target(run)}</small>}
         {line && <small className="under">{line}</small>}
         {run.stalled && <small className="under warn">{stalledWords(run.stalled, now)}</small>}
         {live && !run.cancel_requested && <Bar fraction={run.progress?.done_fraction} />}
