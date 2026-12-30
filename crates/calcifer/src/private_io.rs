@@ -178,14 +178,13 @@ async fn execution_link_inner(
     // Encrypted projects execute inside their isolated `Cozy-Project-Scope` remote vault derived
     // from the unlocked `ProjectSecret` in RAM (never falling back to a scratch scope).
     if machine != "local" {
-        let base = base.with_store(project.store.clone());
         let logical = crate::project::vault::logical(&project.root);
         if crate::project::vault::encrypted(&logical) {
             let worker_scope = crate::project::vault::worker_scope_for_project(&logical)
                 .ok_or_else(crate::project::vault::reauth_required_for_remote)?;
             return Ok(base.with_project_scope(Some(worker_scope)));
         }
-        return Ok(base);
+        return Ok(base.with_store(project.store.clone()));
     }
     // Proved once for this worker and this proof, not before each call: every protected request is checked there anyway, and an export
     // that waited on two more round trips landed after its take was listed.

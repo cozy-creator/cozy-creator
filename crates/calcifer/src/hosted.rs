@@ -7,7 +7,7 @@ use api::error::{Error, Kind};
 use platform::paths::Home;
 use project_vault::wrap::{WorkerProjectRoot, worker_project_root_from_raw};
 
-/// Made from a project's own secret and its id.
+/// Made from the secret and the id of a project that isn't encrypted here.
 #[derive(Clone, Debug)]
 pub(crate) struct StoreRoot(pub(crate) Arc<WorkerProjectRoot>);
 

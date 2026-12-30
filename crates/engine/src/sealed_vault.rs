@@ -1945,7 +1945,12 @@ impl SealedVaultManager {
             return None;
         }
         state.requests += 1;
+        let returns = state.unused && state.requests == 1 && self.keeps();
         drop(state);
+        // What's in line may go again (`left_alone`).
+        if let Some(hooks) = self.lock_hooks.get().filter(|_| returns) {
+            (hooks.after_unlock)();
+        }
         Some(ScopeUse { vault: Arc::clone(self), entry })
     }
 
@@ -2192,7 +2197,7 @@ impl SealedVaultManager {
         self.keeps()
             && self.scopes.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(scope).is_some_and(|entry| {
                 let state = entry.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.unused && !self.connected(&state)
+                state.unused && state.requests == 0 && !self.connected(&state)
             })
     }
 

@@ -445,8 +445,8 @@ impl Host {
         matches!(tokio::time::timeout(CONNECT, tokio::net::TcpStream::connect((host, port))).await, Ok(Ok(_)))
     }
 
-    /// The machine among `on` that already holds these bytes for this computer.
-    pub(crate) async fn holding(&self, sha256: &str, length: u64, on: &[On]) -> Option<On> {
+    /// The machine among `on` that already holds these bytes for this project.
+    pub(crate) async fn holding(&self, project: &super::Located, sha256: &str, length: u64, on: &[On]) -> Option<On> {
         let digest: Digest = sha256.parse().ok()?;
         for machine in on {
             let On::Machine(text) = machine else { continue };
@@ -455,6 +455,7 @@ impl Host {
                 continue;
             }
             let Ok((_, link)) = machines.linked(text) else { continue };
+            let Ok(link) = crate::private_io::existing_run_link(project, text, &link).await else { continue };
             if length > 0 && link.held(&digest, length).await.is_ok_and(|held| held >= length) {
                 return Some(machine.clone());
             }

@@ -4057,7 +4057,7 @@ mod tests {
         let mut got = vec![];
         let between = |text: &'static str, from: &str, to: &str| text.split_once(from).unwrap().1.split_once(to).unwrap().0;
         let (served, paths) = (between(include_str!("http.rs"), "fn routes() ->", "fallback("), include_str!("../../../api/src/machine.rs"));
-        for route in served.split(".route(path::").skip(1) {
+        for route in served.split(concat!(".route", "(path::")).skip(1) {
             let path = between(paths, &format!("pub const {}: &str = \"", route.split(',').next().unwrap()), "\"");
             let uri = path.replace("{id}", "run-proj-2").replace("{output}", "image").replace("{digest}", &p2_in_digest)
                 .replace("{scope}", &scope_2).replace("{name}", "engine").replace("{project_id}", "another-project");

@@ -2731,7 +2731,7 @@ async fn a_rental_that_is_another_machine_gets_nothing() {
     let mine = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5e; 32]).unwrap();
     let key_path = temp.path().join("rented-key.pem");
     crate::machines::write_key(&key_path, &mine).unwrap();
-    let folders: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let folders: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
     let is_now = |name: &str, server: &Server| {
         api.calcifer.store().put_machine(&rental(name, server.address(), server, key_path.clone())).unwrap();
         api.calcifer.link(name).unwrap().unwrap()
@@ -2758,6 +2758,16 @@ async fn a_rental_that_is_another_machine_gets_nothing() {
     let again = tempfile::tempdir().unwrap();
     let again = Server::start(again.path(), vec![mine.verifying_key()]).await.unwrap();
     asks(is_now("elsewhere", &again)).await.unwrap();
+
+    // One that is met while it starts is known all the same.
+    let starting = Server::start_hosted(folders[4].path(), [4; 32], vec![mine.verifying_key()]).await.unwrap();
+    let (address, booting) = Server::booting(folders[4].path(), [4; 32]).unwrap();
+    api.calcifer.store().put_machine(&rental("starting", &address, &starting, key_path.clone())).unwrap();
+    let link = api.calcifer.link("starting").unwrap().unwrap();
+    assert!(link.status().await.unwrap().booting.is_some());
+    let rented = crate::hosted::Rented { id: "r-starting".into(), home: api.machines.hubs.home().clone() };
+    assert_eq!(rented.known().unwrap(), Some(hex::encode(starting.spki_id())));
+    booting.abort();
     api.machines.close();
 }
 
@@ -2842,6 +2852,9 @@ async fn a_rental_keeps_a_project_that_only_the_project_opens() {
     let link = is_now(&server, "moved").await;
     opens(&link, &project).await.unwrap();
     assert_eq!(server.open_scopes(), [scope]);
+    // What was made is there still.
+    let link = crate::private_io::existing_run_link(&project.located(), "moved", &link).await.unwrap();
+    assert_eq!(link.held(&api::ids::Digest::of(made), made.len() as u64).await.unwrap(), made.len() as u64);
     api.machines.close();
 }
 

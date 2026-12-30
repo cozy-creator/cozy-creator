@@ -279,7 +279,7 @@ fn run_machine(
     };
     let boot = crate::api::Boot::new();
     api.set_nonblocking(true)?;
-    let booting = runtime.spawn(crate::api::booting(api.try_clone()?, &identity, boot.clone())?);
+    let booting = runtime.spawn(crate::api::booting(api.try_clone()?, &identity, boot.clone(), hosted)?);
     boot.at("store");
     let lifecycle = crate::machine::lifecycle::Lifecycle::open(
         layout.state.join("idle.json"),

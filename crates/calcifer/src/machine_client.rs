@@ -383,7 +383,8 @@ impl Machine {
         Self { store: Some(store), ..self.clone() }
     }
 
-    /// What this handle works in on a machine that keeps projects, whose public key's SHA-256 is `spki`: its name and its key.
+    /// What this handle works in on a machine that keeps projects, whose public key's SHA-256 is `spki`: its name and its key. An encrypted
+    /// project has its own for every machine already (`ProjectWorkerScope`).
     fn kept(&self, spki: &[u8; 32]) -> Option<(String, project_vault::blob::BlobKey)> {
         match &self.store {
             Some(store) => store.as_ref()?.0.derive_scope(spki).ok(),
@@ -395,11 +396,14 @@ impl Machine {
         Self { rented: Some(rented), ..self.clone() }
     }
 
-    /// Asked once, before anything else is sent: whether it's a rental that stays the same machine. One that is, is known from then on.
+    /// Whether it's a rental that stays the same machine: asked once, before anything else is sent, and known from then on.
     async fn is_hosted(&self) -> Result<bool, Error> {
         let Some(rented) = &self.rented else { return Ok(false) };
         let refused = |error| Error::Refused { status: 409, error: Box::new(error) };
         let hosted = self.hosted.get_or_try_init(|| async {
+            if rented.known().map_err(refused)?.is_some() {
+                return Ok(true);
+            }
             let ask = authorized(self.control.get(self.url(path::STATUS, &[])), &self.auth);
             let frame: StatusFrame = json(self.answer(ask.timeout(STATUS_WAIT).header(header::ACCEPT, "application/json")).await?).await?;
             if !frame.node.keeps_projects {
@@ -517,9 +521,6 @@ impl Machine {
         if self.private.is_some() || !matches!(self.auth, Auth::Key { .. }) {
             return None;
         }
-        if self.hosted.get() == Some(&true) {
-            return self.kept(&self.cached_spki_id()?).map(|(name, _)| name);
-        }
         match &self.project_scope {
             #[cfg(test)]
             Some(RemoteProjectScope::HeaderOnly(id)) => Some(id.clone()),
@@ -527,6 +528,7 @@ impl Machine {
                 let spki = self.cached_spki_id()?;
                 binder.scope_id_for_worker(&spki)
             }
+            None if self.hosted.get() == Some(&true) => self.kept(&self.cached_spki_id()?).map(|(name, _)| name),
             None => {
                 let secret = self.scratch_secret.as_ref()?;
                 let spki = self.cached_spki_id()?;
@@ -643,13 +645,13 @@ impl Machine {
             return Ok(false);
         }
         let derived = match &self.project_scope {
-            _ if self.is_hosted().await? => self.kept(&self.ensure_spki_id().await?),
             #[cfg(test)]
             Some(RemoteProjectScope::HeaderOnly(_)) => return Ok(false),
             Some(RemoteProjectScope::Unlocked(binder)) => {
                 let spki = self.ensure_spki_id().await?;
                 binder.for_worker(&spki)
             }
+            None if self.is_hosted().await? => self.kept(&self.ensure_spki_id().await?),
             None => match &self.scratch_secret {
                 Some(secret) => {
                     let spki = self.ensure_spki_id().await?;

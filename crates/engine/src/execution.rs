@@ -3334,7 +3334,7 @@ impl Engine {
         let _ = self.held.set(Box::new(held));
     }
     /// `SealedVaultManager::left_alone` of the scope this is asked in.
-    fn left_alone(&self) -> bool {
+    pub(crate) fn left_alone(&self) -> bool {
         let scope = self.current_vault_scope();
         scope.is_some_and(|scope| self.backend.sealed_vault.as_ref().is_some_and(|vault| vault.left_alone(&scope)))
     }

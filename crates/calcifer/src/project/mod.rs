@@ -773,8 +773,9 @@ impl Projects {
             None => {
                 let unseen=unseen::read(&folder,&id)?;
                 let draft_takes = draft_takes::read(&folder)?;
-                let secret = folder.journal_read(|conn| Ok(db::store_secret(conn, &id))).ok().flatten()
-                    .or_else(|| folder.journal_write(|tx| Ok(db::make_store_secret(tx, &id)?)).ok().flatten());
+                // An encrypted project has its key for this already (`vault::ProjectWorkerScope`).
+                let secret = if vault::encrypted(&root) { None } else { folder.journal_read(|conn| Ok(db::store_secret(conn, &id))).ok().flatten()
+                    .or_else(|| folder.journal_write(|tx| Ok(db::make_store_secret(tx, &id)?)).ok().flatten()) };
                 let store = secret.and_then(|secret| crate::hosted::StoreRoot::of(&secret, &id));
                 let place = (!vault::encrypted(&root)).then(|| std::fs::File::open(dir).ok()).flatten();
                 let watch = (!vault::encrypted(&root)).then(|| watch(&id, dir)).flatten();
@@ -9340,7 +9341,7 @@ impl Walk {
         if !file.stays() || self.folder().file_exists(&file.path) {
             return Reach::Here;
         }
-        if let Some(machine) = self.host.holding(&file.sha256, file.length, on).await {
+        if let Some(machine) = self.host.holding(&self.project.located(), &file.sha256, file.length, on).await {
             return Reach::There(machine);
         }
         match self.host.fetchable(&self.folder().dir, &file.sha256, &file.machine).await {
