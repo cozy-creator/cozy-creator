@@ -3838,6 +3838,40 @@ const QUANT_BIAS_ALIGN: CuDevicePtr = 16;
 const CUBLAS_STATUS_INVALID_VALUE: c_int = 7;
 const CUBLAS_STATUS_NOT_SUPPORTED: c_int = 15;
 const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+const CUBLASLT_ALGO_CONFIG_TILE_ID: c_int = 1;
+const CUBLASLT_ALGO_CONFIG_SPLITK_NUM: c_int = 3;
+/// How many of its algorithms cuBLASLt is asked for where [`larger_tile`] picks among them.
+const NVFP4_CANDIDATES: usize = 8;
+
+/// Rows of the weight and rows of the input that one block of a `cublasLtMatmulTile_t` computes, for the tiles with 128 of each or more.
+fn cublaslt_tile(id: u32) -> Option<[usize; 2]> {
+    match id {
+        20 => Some([128, 128]),
+        23 => Some([128, 256]),
+        24 => Some([256, 128]),
+        _ => None,
+    }
+}
+
+/// Which of cuBLASLt's candidates (tile, parts the inner side is split into: 1 for whole, below that its own choice), in its own order, multiplies an NVFP4 input of `m` rows
+/// with a weight of `n`. cuBLASLt puts the algorithm with twice the tile behind its usual one, though it needs about 8 % less time where
+/// the card is full to the end (cr-769). So the larger tile is taken if its waves of blocks on `sms` units compute no more than the first's.
+fn larger_tile(candidates: &[(u32, i32)], [m, n]: [usize; 2], sms: usize) -> usize {
+    let cost = |tile: u32| {
+        let [rows, columns] = cublaslt_tile(tile)?;
+        let waves = (n.div_ceil(rows) * m.div_ceil(columns)).div_ceil(sms);
+        let area = rows * columns;
+        Some(waves * area * if area > 128 * 128 { 100 } else { 108 })
+    };
+    let Some(mut least) = candidates.first().filter(|(_, parts)| *parts <= 1).and_then(|&(tile, _)| cost(tile)) else { return 0 };
+    let mut best = 0;
+    for (i, &(tile, parts)) in candidates.iter().enumerate().skip(1) {
+        if let Some(cost) = cost(tile).filter(|cost| parts == 1 && *cost < least) {
+            (best, least) = (i, cost);
+        }
+    }
+    best
+}
 
 /// Exact C-ABI layout of `cublasLtMatmulAlgo_t` (64 bytes).
 #[repr(C)]
@@ -3896,6 +3930,8 @@ type FnCublasLtMatmulAlgoGetHeuristic = unsafe extern "C" fn(
     *mut CublasLtMatmulHeuristicResult,
     *mut c_int,
 ) -> c_int;
+type FnCublasLtMatmulAlgoConfigGetAttribute =
+    unsafe extern "C" fn(*const CublasLtMatmulAlgo, c_int, *mut c_void, usize, *mut usize) -> c_int;
 type FnCublasLtMatmul = unsafe extern "C" fn(
     CublasLtHandle,
     CublasLtMatmulDesc,
@@ -4038,7 +4074,9 @@ pub struct CublasLt {
     pref_destroy: FnCublasLtMatmulPreferenceDestroy,
     pref_set_attr: FnCublasLtMatmulPreferenceSetAttribute,
     algo_get_heuristic: FnCublasLtMatmulAlgoGetHeuristic,
+    algo_config_get: FnCublasLtMatmulAlgoConfigGetAttribute,
     matmul: FnCublasLtMatmul,
+    sms: usize,
     plan_cache: Mutex<
         crate::kernels::BoundedLruPlanCache<CublasLtPlanKey, Arc<CachedCublasLtPlan>>,
     >,
@@ -4092,13 +4130,13 @@ impl CublasLt {
     /// `libcublasLt.so.13`/`libcublasLt.so.12`/`libcublasLt.so` on Linux), searching Cozy's
     /// sidecar library directories first before standard OS loader paths, and eagerly initialize
     /// its handle.
-    pub fn load() -> Result<Self> {
-        Self::load_with_sidecar_dir(None)
+    pub fn load(sm_count: i32) -> Result<Self> {
+        Self::load_with_sidecar_dir(None, sm_count)
     }
 
     /// Load `cuBLASLt` dynamically, probing `sidecar_dir` (if provided) and Cozy's sidecar
-    /// library directories before standard OS loader paths.
-    pub fn load_with_sidecar_dir(sidecar_dir: Option<&std::path::Path>) -> Result<Self> {
+    /// library directories before standard OS loader paths. `sm_count` is the card's.
+    pub fn load_with_sidecar_dir(sidecar_dir: Option<&std::path::Path>, sm_count: i32) -> Result<Self> {
         let candidates = crate::kernels::cuda_runtime_library_candidates(
             crate::kernels::cublaslt_library_candidates(),
             sidecar_dir,
@@ -4158,6 +4196,10 @@ impl CublasLt {
             b"cublasLtMatmulAlgoGetHeuristic\0",
             FnCublasLtMatmulAlgoGetHeuristic
         );
+        let algo_config_get = sym!(
+            b"cublasLtMatmulAlgoConfigGetAttribute\0",
+            FnCublasLtMatmulAlgoConfigGetAttribute
+        );
         let matmul = sym!(b"cublasLtMatmul\0", FnCublasLtMatmul);
 
         let mut handle = std::ptr::null_mut();
@@ -4176,7 +4218,9 @@ impl CublasLt {
             pref_destroy,
             pref_set_attr,
             algo_get_heuristic,
+            algo_config_get,
             matmul,
+            sms: usize::try_from(sm_count).unwrap_or(0).max(1),
             plan_cache: Mutex::new(crate::kernels::BoundedLruPlanCache::new(
                 DEFAULT_CUBLASLT_PLAN_CACHE_MAX_ENTRIES,
                 DEFAULT_CUBLASLT_PLAN_CACHE_MAX_BYTES,
@@ -5205,6 +5249,19 @@ impl CublasLt {
         Ok(built)
     }
 
+    /// The tile's id and the parts that the inner side is split into; an answer that isn't there counts as a tile nobody takes.
+    fn tile_and_split(&self, candidate: &CublasLtMatmulHeuristicResult) -> (u32, i32) {
+        let read = |attribute: c_int| {
+            let (mut value, mut written) = (0u32, 0usize);
+            // SAFETY: both attributes are 32 bits, and `candidate.algo` is one that the heuristic wrote.
+            let status = unsafe {
+                (self.algo_config_get)(&candidate.algo, attribute, (&mut value as *mut u32).cast(), std::mem::size_of::<u32>(), &mut written)
+            };
+            if status == 0 { value } else { u32::MAX }
+        };
+        (if candidate.state == 0 { read(CUBLASLT_ALGO_CONFIG_TILE_ID) } else { u32::MAX }, read(CUBLASLT_ALGO_CONFIG_SPLITK_NUM) as i32)
+    }
+
     fn build_cached_plan(
         &self,
         key: CublasLtPlanKey,
@@ -5399,7 +5456,9 @@ impl CublasLt {
         }
 
         let mut pref: CublasLtMatmulPreference = std::ptr::null_mut();
-        let mut heuristic = CublasLtMatmulHeuristicResult::default();
+        let mut found = [CublasLtMatmulHeuristicResult::default(); NVFP4_CANDIDATES];
+        // In the other formats cuBLASLt's own first choice stands.
+        let asked = if key.a_type == CublasDataType::Fp4E2M1 { NVFP4_CANDIDATES } else { 1 };
         let mut returned_count: c_int = 0;
         let heur_res = (|| {
             // SAFETY: Valid preference out-pointer.
@@ -5426,8 +5485,8 @@ impl CublasLt {
                     c_layout,
                     c_layout,
                     pref,
-                    1,
-                    &mut heuristic,
+                    asked as c_int,
+                    found.as_mut_ptr(),
                     &mut returned_count,
                 )
             };
@@ -5451,8 +5510,14 @@ impl CublasLt {
             return Err(err);
         }
 
+        let offered = &found[..usize::try_from(returned_count).unwrap_or(0).min(asked)];
+        let heuristic = match offered {
+            [first] => *first,
+            [] => CublasLtMatmulHeuristicResult::default(),
+            _ => offered[larger_tile(&offered.iter().map(|c| self.tile_and_split(c)).collect::<Vec<_>>(), [key.m, key.n], self.sms)],
+        };
         let algo = if !plan_unsupported
-            && returned_count > 0
+            && !offered.is_empty()
             && heuristic.state == 0
             && heuristic.workspace_size <= key.max_workspace_bytes
         {
@@ -14595,6 +14660,23 @@ mod perf_fuse_ffi_tests {
         assert_eq!(cudnn_sdpa_bias_required_alignment(8, false), 16);
         assert_eq!(cudnn_sdpa_bias_required_alignment(3, true), 4);
         assert_eq!(cudnn_sdpa_bias_required_alignment(3, false), 2);
+    }
+
+    /// What cuBLASLt 13.11 offers on an RTX 5090 (cr-769), and the fastest measured of it.
+    #[test]
+    fn the_larger_tile_is_taken_where_it_fills_the_card() {
+        let klein_qkv = [(20, 1), (23, 1), (20, -2), (24, 1), (22, 1), (20, 1), (20, 1), (77, 1)];
+        let klein_mlp_in = [(20, 1), (23, 1), (24, 1), (20, 1), (22, 1), (20, 1), (20, 1), (77, 1)];
+        let klein_mlp_out = [(20, -2), (20, 1), (24, 1), (23, 1), (23, 5), (23, 6), (24, 7), (20, 16)];
+        assert_eq!(larger_tile(&klein_qkv, [4608, 3072], 170), 1);
+        assert_eq!(larger_tile(&klein_mlp_in, [4608, 18432], 170), 1);
+        assert_eq!(larger_tile(&klein_mlp_out, [4608, 3072], 170), 2);
+        // One wave of the small tile is less work than one of the large.
+        assert_eq!(larger_tile(&klein_qkv, [512, 3072], 170), 0);
+        // Split along the inner side it takes several times as long; an unknown first choice stands, and so does a split one.
+        assert_eq!(larger_tile(&[(20, 1), (23, 5), (24, 7)], [4608, 3072], 170), 0);
+        assert_eq!(larger_tile(&[(u32::MAX, 1), (24, 1)], [4608, 3072], 170), 0);
+        assert_eq!(larger_tile(&[(20, 16), (24, 1)], [4608, 3072], 170), 0);
     }
 
     #[test]

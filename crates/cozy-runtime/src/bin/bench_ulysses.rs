@@ -535,7 +535,7 @@ mod cuda_bench {
                         CudaBlockGraphRuntime::new_on_device(dev, 0).map_err(|e| e.to_string())?;
                     runtime.make_current().map_err(|e| e.to_string())?;
                     let stream = runtime.compute_stream_handle();
-                    let cublas = CublasLt::load().map_err(|e| e.to_string())?;
+                    let cublas = CublasLt::load(runtime.sm_count().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
                     let rank_comm = match nccl_uid {
                         Some(uid) => {
                             let c = NcclProcessRankComm::init_rank_with_physical_ranks(

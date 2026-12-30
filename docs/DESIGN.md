@@ -395,7 +395,7 @@ To let another kernel start early: launch it with `strassen::launch`, call `let_
 | `sm_121a` | DGX Spark | `TmaSm120` | `MmaSyncSm120` | Yes | Linux x64 / arm64 |
 | `apple7–9+` | M1–M4+ Metal | MSL `simdgroup` | Native / RNE | MSL | macOS arm64 (`metallib`) |
 
-NVFP4 runs on `sm_100a` to `sm_121a`: the input is quantized once by comfy-kitchen's `quantize_nvfp4` for all products that read it, and cuBLASLt multiplies (`cublaslt_matmul_nvfp4`). A weight's and an input's E4M3 scales lie on the card in cuBLASLt's order (`nvfp4_scale_at`); a weight's are put into it while it is read from the file. Up to 8 rows go through `gemv_nvfp4`, with a BF16 input (`cr-751`).
+NVFP4 runs on `sm_100a` to `sm_121a`: the input is quantized once by comfy-kitchen's `quantize_nvfp4` for all products that read it, and cuBLASLt multiplies (`cublaslt_matmul_nvfp4`). Of the algorithms that cuBLASLt offers, `larger_tile` takes the one with the larger tile where that fills the card (`cr-769`). A weight's and an input's E4M3 scales lie on the card in cuBLASLt's order (`nvfp4_scale_at`); a weight's are put into it while it is read from the file. Up to 8 rows go through `gemv_nvfp4`, with a BF16 input (`cr-751`).
 
 ### 3.4 Single-Shipped-Unit Digest-Pinned Delivery (D2, `cr-404`, `cl-1446`)
 
