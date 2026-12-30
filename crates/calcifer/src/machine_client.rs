@@ -667,14 +667,16 @@ impl Machine {
         if !open_here() {
             return Ok(false);
         }
-        let first = self.answer(
+        // The scope of no project is opened for Cozy's own requests too, with a key that says nothing of its person.
+        let to = if self.project_scope.is_none() { self.untold() } else { self.clone() };
+        let first = to.answer(
             self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[&scope_id])
                 .json(&body),
         )
         .await;
         match first {
             Err(Error::Refused { status: 401, error }) if error.code == "capability_expired" => {
-                self.answer(
+                to.answer(
                     self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[&scope_id])
                         .json(&body),
                 )
@@ -1050,9 +1052,14 @@ impl Machine {
     /// This connection for a list of `items`: one that says no more than every rental is told isn't the first that says anything.
     fn lists(&self, items: &[api::machine::Predicted]) -> Self {
         match crate::prefetch::told_to_every_rental(items) {
-            true => Self { first: None, ..self.clone() },
+            true => self.untold(),
             false => self.clone(),
         }
+    }
+
+    /// This connection for what tells a machine nothing (`First`).
+    fn untold(&self) -> Self {
+        Self { first: None, ..self.clone() }
     }
 
     /// The runs this key reads, newest first, before the run numbered `before` (0: the newest).
