@@ -148,6 +148,20 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     rental.start()?;
     until("the run that woke it", || row(&woken).map(|run| run["status"] == "completed" && run["machine"] == RENTAL))?;
 
+    // Its engine crashes under a run, and it's put to sleep. That run wakes it too, and starts again there. One that's cancelled meanwhile ends.
+    let (crashed, given_up) = (user.send(&spin, &given, &[])?, user.send(&spin, &given, &[])?);
+    until("a run that goes", || goes(&crashed, 1))?;
+    rental.kill();
+    sleeps();
+    until("the crashed run's word that it wakes the rental", || waits_for_it(&crashed))?;
+    user.cozy(&["run", "cancel", &given_up])?;
+    until("the end of the cancelled run while the rental sleeps", || row(&given_up).map(|run| run["status"] == "canceled"))?;
+    rental.start()?;
+    is("ready");
+    until("the crashed run, started again there", || Ok(goes(&crashed, 2)? && row(&crashed)?["machine"] == RENTAL))?;
+    user.cozy(&["run", "cancel", &crashed])?;
+    until("its end", || row(&crashed).map(|run| run["status"] == "canceled"))?;
+
     // Its Hub moves it to another host for that. The first order there comes to nothing, so it's asked for again.
     rental.kill();
     sleeps();
@@ -177,5 +191,5 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     is("released");
     until("the end of the run with its rental", || fails(&last, RENTAL))?;
     project.mark_succeeded();
-    Ok(json!({"started_again": [asked, any], "waited": waits, "woke": woken, "moved": moves, "ended": last}))
+    Ok(json!({"started_again": [asked, any], "waited": waits, "woke": woken, "crashed": crashed, "moved": moves, "ended": last}))
 }

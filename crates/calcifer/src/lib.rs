@@ -3789,7 +3789,11 @@ impl Calcifer {
             }
             // Asked on a rental that doesn't answer, it waits: that may be starting again (cl-1921). The Hub is asked once here; the rental's
             // own follower goes on asking, and says when it answers or has ended.
-            let silent = self.machines().filter(|machines| run.state == State::Queued && (machines.asleep(&name) || run.pinned && machines.no_answer(&name)));
+            let silent = self.machines().filter(|machines| match machines.asleep(&name) {
+                // Also what it had taken when its engine crashed: it's told what became of that once it's awake.
+                true => run.state == State::Queued || self.asked_for(&run),
+                false => run.state == State::Queued && run.pinned && machines.no_answer(&name),
+            });
             looked &= silent.is_some();
             if let Some(machines) = silent {
                 looked = looked || Box::pin(machines.reach(&name)).await.is_err_and(|e| self.stays_there(&run, &e));
@@ -3797,6 +3801,14 @@ impl Calcifer {
                 if machines.asleep(&name) {
                     if !self.asked_for(&run) {
                         self.left_unsent(&run, &format!("{name} is asleep"), machines::UNREACHABLE);
+                        continue;
+                    }
+                    if run.cancel_requested && run.state != State::Queued {
+                        let why = format!("{name} is asleep, so nothing runs there");
+                        match self.with_run_store(id.as_str(), |store| store.cancel_unanswered(id.as_str(), &name, machines::UNREACHABLE, &why, &|id| self.unkept(id))) {
+                            Ok(events) => self.publish(id, events),
+                            Err(e) => warn!(run = %id, "{e}"),
+                        }
                         continue;
                     }
                     machines.wake(&name);
