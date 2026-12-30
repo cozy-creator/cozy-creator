@@ -45,8 +45,7 @@ test("UI-9: the menu shows kinds of boxes, and a finished take has its own butto
     await page.mouse.click(more.x, more.y)
     await expect(menu(page).getByRole("menuitem").first()).toBeFocused()
     const items = await menu(page).getByRole("menuitem").allTextContents()
-    expect(items.slice(0, 3)).toEqual(["Remove background", "Caption", "Orbit"])
-    expect(items).not.toContain("Upscale")
+    expect(items.slice(0, 3)).toEqual(["Remove background", "Upscale", "Caption"])
     await shots.snap(page, "the_menu")
     await page.keyboard.press("Escape")
     await expect(menu(page)).toBeHidden()
@@ -100,6 +99,150 @@ test("UI-9: the menu shows kinds of boxes, and a finished take has its own butto
     expect(said(scratch, "lamp")).toBe(before)
     await shots.snap(page, "a_kind_dropped_on_a_box")
     health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("UI-9: an upscale asks for its size alone and stands beside its take, not among the takes", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("ui-9-upscale", info)
+  const scratch = createScratchProject("ui9_upscale")
+  try {
+    await opens(page, scratch)
+    const body = await point(page, "body")
+    await page.mouse.dblclick(body.x, body.y)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="lamp"]')
+    await expect(focus).toBeVisible()
+    const sign = focus.locator(".focus-heading .upscale-sign")
+    await expect(sign, "a take without one shows nothing of it").toHaveCount(0)
+    await focus.getByRole("button", { name: "What can be done with this take" }).click()
+    await page.getByRole("menuitem", { name: "Upscale" }).click()
+    const panel = page.getByRole("dialog", { name: "Upscale: lamp v1" })
+    await expect(panel).toBeVisible()
+    await expect(panel.locator("input, select, [contenteditable]")).toHaveCount(1)
+    await shots.snap(page, "size_alone")
+    const asked = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/runs"))
+    await panel.getByRole("button", { name: "Render" }).click()
+    const { with: made } = (await asked).postDataJSON()
+    expect(made.of, "its take, by its id").toBeTruthy()
+    await expect(sign).toHaveText("Upscaling")
+    await expect(focus.locator(".take")).toHaveCount(1)
+    await sign.click()
+    const sizes = page.getByRole("menu", { name: "Sizes of lamp v1" })
+    await expect(sizes.getByRole("menuitem", { name: "Original" })).toHaveAttribute("aria-current", "true")
+    await page.waitForTimeout(400)
+    await shots.snap(page, "on_its_way")
+    await sizes.getByRole("menuitem", { name: "Cancel this upscale" }).click()
+    await expect(sign).toHaveCount(0)
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("UI-9: with no machine, an upscale and a removed background each go to a new rental at its price an hour", async ({ page }, info) => {
+  const shots = new StepScreenshots("ui-9-new-rental", info)
+  const scratch = createScratchProject("ui9_new_rental")
+  try {
+    // Signed in, no machine and one card for rent are the browser's alone: nothing asked here reaches Calcifer, so nothing is rented.
+    const width = { accelerator_count: 1, price_usd_micros_per_hour: 790_000, container_disk_gb: 100, expected_price: { hours: 1, download_gb: 0, gpu_usd_micros: 790_000, disk_usd_micros: 0, download_usd_micros: 0, total_usd_micros: 790_000 } }
+    const card = { name: "rtx-5090", accelerator_model: "RTX 5090", base_worker_profile: "cuda", compute_capability: "12.0", vram_gb: 32, widths: [width] }
+    const line = "This computer has no GPU. On a rented RTX 5090 at $0.79/h, about 40 s a render."
+    const asked: { route: string; body: Record<string, unknown> }[] = []
+    await page.addInitScript(() => {
+      const own = window.fetch
+      window.fetch = async (...asked) => {
+        const answer = await own(...asked)
+        if (!answer.ok || new URL(answer.url).pathname !== "/v1/status") return answer
+        return new Response(JSON.stringify({ ...(await answer.json()), signed_in: true, local_usable: false }), answer)
+      }
+    })
+    await page.route(/\/v1\/machines(\?.*)?$/, (route) => (route.request().method() === "GET" ? route.fulfill({ json: { machines: [], hubs: [], unanswered: [], signed_out: [], rentals: { count: 0, usd_micros_per_hour: 0 } } }) : route.abort()))
+    await page.route("**/v1/rental-skus*", (route) => route.fulfill({ json: { rental_skus: [card] } }))
+    const caught = (name: string, answer: unknown) =>
+      page.route(`**/v1/projects/*/${name}`, (route) => {
+        if (route.request().method() !== "POST") return route.fallback()
+        asked.push({ route: name, body: route.request().postDataJSON() })
+        return route.fulfill({ json: answer })
+      })
+    await caught("render-quotes", { sku: "rtx-5090", quote: { usd_micros_per_hour: 790_000, disk_gb: 100, expected_hours: 1, expected_download_gb: 0, expected_total_usd_micros: 790_000, agreed: { usd_micros_per_hour: 790_000 } } })
+    await caught("fit", { tools: [], estimates: [{ name: "lamp", machine: "local", card: "", run_ms: null, basis: "none", faster: { run_ms: 40_000, line } }] })
+    await caught("runs", { id: "ask", path: "", added: 1, queued: [] })
+    await opens(page, scratch)
+    const before = said(scratch, "lamp")
+    await page.goto(`${scratch.url}/nodes/lamp`)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="lamp"]')
+    await expect(focus).toBeVisible()
+    for (const action of ["Upscale", "Remove background"]) {
+      await focus.getByRole("button", { name: "What can be done with this take" }).click()
+      await page.getByRole("menuitem", { name: action }).click()
+      await page.getByRole("dialog", { name: `${action}: lamp v1` }).getByRole("button", { name: "Render" }).click()
+      const rental = page.getByRole("button", { name: "Render on a new rental" })
+      await expect(page).toHaveURL(/\/machines$/)
+      await page.goBack()
+      await rental.click()
+      const notice = page.getByRole("group", { name: "Render on a new rental" })
+      await expect(notice).toContainText(line)
+      asked.length = 0
+      await notice.getByRole("combobox", { name: "New rental" }).selectOption("new:rtx-5090")
+      const agree = notice.getByRole("button", { name: /^Render on a new .*5090 at \$0\.79\/h$/ })
+      await expect(agree).toBeEnabled()
+      await expect(agree, "its price is in sight without scrolling").toBeInViewport({ ratio: 1 })
+      await shots.snap(page, action === "Upscale" ? "upscale" : "remove_background")
+      await agree.click()
+      await expect.poll(() => asked.map(({ route }) => route).filter((route) => route !== "fit")).toEqual(["render-quotes", "runs"])
+      const [quote, run] = asked.filter(({ route }) => route !== "fit").map(({ body }) => body)
+      expect(quote).toMatchObject({ names: ["lamp"], on: ["new:rtx-5090"], with: run.with })
+      expect(run).toMatchObject({ names: ["lamp"], on: ["new:rtx-5090"], agreed: { usd_micros_per_hour: 790_000 } })
+      expect(Boolean((run.with as { of?: string }).of), "an upscale names its take").toBe(action === "Upscale")
+      await expect(notice).toBeHidden()
+    }
+    expect(said(scratch, "lamp"), "the box stays as it is").toBe(before)
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" })
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("UI-9: a take says why its upscale failed, in its list of sizes", async ({ page }, info) => {
+  const shots = new StepScreenshots("ui-9-upscale-failed", info)
+  const scratch = createScratchProject("ui9_upscale_failed")
+  try {
+    // No runner upscales anything, so what Calcifer would say of a failed one is put on what it answers.
+    const failed = { id: "project-0123456789abcdef0123456789abcdef", run: 7, error: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory while it upscaled this picture to 4 megapixels." } }
+    await page.addInitScript((failed) => {
+      const marked = (value: unknown): unknown => {
+        if (Array.isArray(value)) return value.map(marked)
+        if (!value || typeof value !== "object") return value
+        const held = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, marked(inner)])) as Record<string, unknown>
+        if (held.name === "lamp" && Array.isArray(held.prefixes)) held.prefixes = held.prefixes.map((take) => ({ ...(take as object), upscale_failed: failed }))
+        return held
+      }
+      const own = window.fetch
+      window.fetch = async (...asked) => {
+        const answer = await own(...asked)
+        if (!answer.ok || !answer.url.includes("/v1/projects/") || !answer.headers.get("Content-Type")?.includes("application/json")) return answer
+        const body = await answer.text()
+        return new Response(body.includes('"prefixes"') ? JSON.stringify(marked(JSON.parse(body))) : body || null, answer)
+      }
+    }, failed)
+    await opens(page, scratch)
+    await page.goto(`${scratch.url}/nodes/lamp`)
+    const sign = page.locator(".focus-heading .upscale-sign")
+    await expect(sign).toHaveText("Upscale failed")
+    await sign.click()
+    const sizes = page.getByRole("menu", { name: "Sizes of lamp v1" })
+    await expect(sizes).toContainText("ran out of memory")
+    await expect(sizes.getByRole("menuitem", { name: "Retry" })).toBeVisible()
+    const fits = await sizes.evaluate((menu) => [...menu.querySelectorAll("span, button")].every((el) => el.scrollWidth <= el.clientWidth + 1))
+    expect(fits, "every line is whole").toBe(true)
+    await page.waitForTimeout(400)
+    await shots.snap(page, "failed")
+    await expect(page.locator(".failed-take-panel"), "the take itself didn't fail").toHaveCount(0)
   } finally {
     await page.close()
     scratch.cleanup()

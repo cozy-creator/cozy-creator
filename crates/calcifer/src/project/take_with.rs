@@ -19,6 +19,9 @@ pub(super) async fn put(api: &Arc<Api>, folder: &Folder, names: &[String], with:
     let doc = Doc::asked(folder, written)?;
     let asset = &doc.assets[find(&doc, name)?];
     let (name, kind) = (asset.name.clone(), asset.kind.clone());
+    if let Some(of) = &with.of {
+        folder.reading_lock(|lock| super::upscales::upscalable(lock, &name, of))??;
+    }
     if asset.character().is_some() || kind == format::TEXT {
         return Err(Error::new(Kind::Usage, "take_with", format!("{name} takes no other tool for one take: only a picture, video or audio box does.")));
     }
@@ -28,7 +31,10 @@ pub(super) async fn put(api: &Arc<Api>, folder: &Folder, names: &[String], with:
     }
     let held = written.get_mut(&name)?;
     held.fields.retain(|(field, _)| STAYS.contains(&field.as_str()));
-    written.set(&name, &with.fields)?;
+    let mut fields = with.fields.clone();
+    // Each is another run of it, so never the seed of one before.
+    if with.of.is_some() { fields.remove("seed"); }
+    written.set(&name, &fields)?;
     written.get_mut(&name)?.set(TOOL, json!(with.tool));
     Ok(())
 }

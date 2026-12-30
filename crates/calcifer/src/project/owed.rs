@@ -5,6 +5,8 @@ use std::{collections::BTreeMap, ops::{Deref, DerefMut}};
 
 use serde::{Deserialize, Serialize};
 
+use api::calcifer::project::UpscaleFailed;
+
 use super::{folder::{Ask, Failed, Lock, Owed, Pending, Take, WalkFile}, graph::name_key};
 
 /// How a take leaves the walk with nothing to say on its box. One that can't be made fails instead (`Lock::fails`).
@@ -93,11 +95,22 @@ impl Lock {
     /// Take `key` can't be made: its box says why from this write on. `there`: whether its box is still in the project; a deleted one gets no row,
     /// which would stand in the way of its undo. False: the walk had no such take.
     pub(crate) fn fails(&mut self, key: &str, kind: &str, failed: Failed, there: impl Fn(&str) -> bool) -> bool {
+        let asked = self.walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| take.key == key).and_then(|take| take.upscales().map(str::to_owned));
+        let upscales = asked.or_else(|| Some(self.pending.get(key)?.version.upscale_of.as_ref()?.take.clone()));
         let (Some(name), _) = out(&mut self.pending, &mut self.walk, key) else { return false };
         if there(&name) {
-            self.asset_mut(&name, kind).failed = Some(failed);
+            self.failed(&name, kind, upscales.map(|take| (take, key)), failed);
         }
         true
+    }
+
+    /// Box `name` says why, or with `upscale`, its take's id and its own, that take does: the take is there, and nothing of the box failed.
+    pub(crate) fn failed(&mut self, name: &str, kind: &str, upscale: Option<(String, &str)>, failed: Failed) {
+        let held = self.asset_mut(name, kind);
+        match upscale {
+            Some((take, id)) => drop(held.upscales_failed.insert(take, UpscaleFailed { id: id.to_owned(), error: failed.error, run: failed.run })),
+            None => held.failed = Some(failed),
+        }
     }
 
     /// Render `id` is done. A take of it that nobody ended stays, and is its caller's to end first (`fails`).

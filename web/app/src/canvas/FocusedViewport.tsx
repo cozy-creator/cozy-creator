@@ -3,7 +3,9 @@ import { type HTMLAttributes, useEffect, useLayoutEffect, useRef, useState } fro
 import { useConnection } from "../app/Connection"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { FocusedCard } from "./Card"
+import { UpscaleSign } from "./card/UpscaleSign"
 import { CompareButton } from "./CompareTakes"
+import { versionIn } from "./versions"
 import { Icon } from "../ui/Icon"
 import { ACCORDION_TRANSITION } from "../ui/motion"
 import { LET_GO, type LetGo } from "./carry"
@@ -161,6 +163,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   const videoBadge = focusTab === "chat" ? (view.ui.tabBadge?.video ?? (view.asset?.standing === "making" || view.ui.queued ? "working" : undefined)) : undefined
   const chatBadge = focusTab === "video" ? (view.ui.tabBadge?.chat ?? (view.asset?.director === "asks" ? "asks" : undefined)) : undefined
   const version = viewedFile?.number ?? failedTake?.number
+  const viewedTake = version === undefined ? undefined : versionIn(view.asset, version)
   // An Edit is never written as a take: what it shows is its cut, its versions joined from it (cl-957).
   const writing = isDraftMode(view) && !watched(view) && !view.asset?.timeline
   const canDownload = Boolean(!writing && !failedTake && viewedFile && downloadable(viewedFile) && store.projectId)
@@ -237,6 +240,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
               </span>
             ) : null
           })()}
+          {!writing && !failedTake && viewedTake && <UpscaleSign name={name} take={viewedTake} />}
           {warnings.length > 0 && (
             <span className="focus-warning-wrap">
               <button
