@@ -1,9 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { useEffect, useMemo } from "react"
-import { Link } from "react-router-dom"
 import { toolsQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
-import { useTo } from "../app/Shell"
 import type { Tool } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import { useCanvasStore } from "./context"
@@ -14,7 +12,7 @@ import "./ToolPanel.css"
 /** A kind of box to drag out, or to click or press to place, holding the model the project's last such box has. */
 function KindRow({ entry, place }: { entry: PaletteEntry; place(): void }) {
   const none = !entry.models.length
-  const title = none ? `Nothing here makes ${entry.makes === "text" ? "text" : `${entry.makes}s`} yet: see More models` : `A new ${entry.label} box`
+  const title = none ? `Nothing here makes ${entry.makes === "text" ? "text" : `${entry.makes}s`} yet` : `A new ${entry.label} box`
   return (
     <li
       className="tool"
@@ -42,7 +40,6 @@ let lastSharedTools: Tool[] | undefined
 /** The kinds of boxes: dragged onto the canvas, or placed at its middle by a click, Enter or Space. */
 export function ToolPanel({ project, shut, setShut, onPlace }: { project: string | null; shut: boolean; setShut: (shut: boolean) => void; onPlace?: (tool: Tool) => void }) {
   const { client } = useConnection()
-  const to = useTo()
   const store = useCanvasStore()
   const { data, error, isPlaceholderData } = useQuery(toolsQuery(client, "", project))
   useEffect(() => {
@@ -85,11 +82,6 @@ export function ToolPanel({ project, shut, setShut, onPlace }: { project: string
             {error ? <p className="warn">{error instanceof Error ? error.message : String(error)}</p> : null}
             <ul>{entries.map((entry) => <KindRow key={entry.key} entry={entry} place={() => { const tool = toolOf(entry); if (tool) onPlace?.(tool) }} />)}</ul>
           </section>
-        </div>
-        <div className="tool-panel-footer">
-          <Link className="tool-install-link" to={`${to("packages")}?tab=browse`}>
-            More models
-          </Link>
         </div>
       </div>
     </aside>
