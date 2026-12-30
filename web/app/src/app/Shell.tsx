@@ -456,7 +456,7 @@ function MainMenu({ id, readable, canLock, locking, onLock }: { id: string | nul
               Machines
             </Link>
             <Link className="tb" role="menuitem" to={to("packages")} onClick={shut}>
-              Models
+              Installations
             </Link>
             {id && (
               <Link className="tb" role="menuitem" to={to("assets")} onClick={shut}>

@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useDeferredValue, useMemo, useState } from "react"
 import { useSearchParams } from "react-router-dom"
 import type { BrowsedPackage, InstalledPackage } from "../../api/calcifer"
-import { installedPackagesQuery } from "../../api/queries"
+import { installedPackagesQuery, moreModelsQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
@@ -13,6 +13,8 @@ import { ended, follow, updating as cozyUpdating, updatingWords } from "./updati
 import { useOffsetList } from "./usePagedList"
 
 const BROWSE_PAGE = 50
+
+type PackagesTab = "installed" | "browse"
 
 /** What it's called and does; its package, version and functions only for who makes packages. */
 function InstalledWords({ pkg, dev }: { pkg: InstalledPackage; dev: boolean }) {
@@ -291,6 +293,44 @@ function BrowseInstallTab() {
 }
 
 export function Packages() {
-  const [params] = useSearchParams()
-  return <LibraryFrame on="packages">{params.get("tab") === "browse" ? <BrowseInstallTab /> : <InstalledTab />}</LibraryFrame>
+  const { client } = useConnection()
+  // A package of one's own is installed there too.
+  const dev = useDevMode()
+  const { data: more } = useQuery(moreModelsQuery(client))
+  const [params, setParams] = useSearchParams()
+  const tab: PackagesTab = params.get("tab") === "browse" ? "browse" : "installed"
+  const selectTab = (next: PackagesTab) => {
+    const updated = new URLSearchParams(params)
+    if (next === "installed") updated.delete("tab")
+    else updated.set("tab", next)
+    setParams(updated, { replace: true })
+  }
+
+  return (
+    <LibraryFrame on="packages">
+      <div className="row tabs" role="tablist" aria-label="Package views">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "installed"}
+          className={`tab ${tab === "installed" ? "on" : ""}`}
+          onClick={() => selectTab("installed")}
+        >
+          Installed
+        </button>
+        {(more || dev || tab === "browse") && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "browse"}
+            className={`tab ${tab === "browse" ? "on" : ""}`}
+            onClick={() => selectTab("browse")}
+          >
+            More models
+          </button>
+        )}
+      </div>
+      {tab === "installed" ? <InstalledTab /> : <BrowseInstallTab />}
+    </LibraryFrame>
+  )
 }

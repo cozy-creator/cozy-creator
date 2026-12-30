@@ -1,34 +1,21 @@
-import { useQuery } from "@tanstack/react-query"
 import type { ReactNode } from "react"
-import { Link, useSearchParams } from "react-router-dom"
-import { moreModelsQuery } from "../../api/queries"
+import { Link } from "react-router-dom"
 import { useConnection } from "../../app/Connection"
 import { useTo } from "../../app/Shell"
-import { useDevMode, useSignedIn } from "../common"
+import { useSignedIn } from "../common"
 import { DrawerFrame } from "../Drawer"
 
-/** The wide drawer's frame, Models: those installed, more to install, and LoRAs and checkpoints. */
+/** The wide drawer's frame, Installations (Paul, 11-16): Packages and Models. */
 export function LibraryFrame({ on, title, back, children }: { on: "packages" | "models"; title?: string; back?: string; children: ReactNode }) {
   const to = useTo()
-  const [params] = useSearchParams()
-  const browsing = params.get("tab") === "browse"
-  const { client } = useConnection()
-  // A package of one's own is installed there too.
-  const dev = useDevMode()
-  const { data: more } = useQuery(moreModelsQuery(client))
   return (
-    <DrawerFrame title={title ?? "Models"} back={back}>
+    <DrawerFrame title={title ?? "Installations"} back={back}>
       <div className="row tabs">
-        <Link className={`tab ${on === "packages" && !browsing ? "on" : ""}`} to={to("packages")}>
-          Installed
+        <Link className={`tab ${on === "packages" ? "on" : ""}`} to={to("packages")}>
+          Packages
         </Link>
-        {(more || dev || browsing) && (
-          <Link className={`tab ${browsing ? "on" : ""}`} to={`${to("packages")}?tab=browse`}>
-            More models
-          </Link>
-        )}
         <Link className={`tab ${on === "models" ? "on" : ""}`} to={to("models")}>
-          LoRAs and checkpoints
+          Models
         </Link>
       </div>
       {children}
