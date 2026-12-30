@@ -878,3 +878,26 @@ describe("While a dropped file is on its way to Calcifer", () => {
     await settled()
   })
 })
+
+describe("The assets beside a Timeline", () => {
+  const one = (name, field, words, more) => ({ name, shown: { field }, words: `${name} ${words}`.toLowerCase(), at: 0, x: 0, y: 0, used: 0, ...more })
+  const all = [
+    one("Ferry", "video", "A small blue boat comes in", { at: 1, y: 300, used: 2 }),
+    one("Pier 10", "image", "Wood and rope", { at: 3, y: 0, x: 50 }),
+    one("Pier 9", "image", "", { at: 2, y: 0, x: 0 }),
+  ]
+  const every = { order: "newest", noVideos: false, noPictures: false, unused: false, width: 268 }
+  const names = async (typed, view) => (await vite.ssrLoadModule("/src/canvas/timeline/AssetsPanel.tsx")).listed(all, typed, { ...every, ...view }).map(({ name }) => name)
+  it("are found by their names and by the words they were made from", async () => {
+    assert.deepEqual(await names("boat"), ["Ferry"])
+    assert.deepEqual(await names("rope pier"), ["Pier 10"])
+    assert.deepEqual(await names("castle"), [])
+  })
+  it("are listed newest first, by name or as on the canvas, without what's left out", async () => {
+    assert.deepEqual(await names(""), ["Pier 10", "Pier 9", "Ferry"])
+    assert.deepEqual(await names("", { order: "name" }), ["Ferry", "Pier 9", "Pier 10"])
+    assert.deepEqual(await names("", { order: "canvas" }), ["Pier 9", "Pier 10", "Ferry"])
+    assert.deepEqual(await names("", { noPictures: true }), ["Ferry"])
+    assert.deepEqual(await names("", { unused: true }), ["Pier 10", "Pier 9"])
+  })
+})

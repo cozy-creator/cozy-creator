@@ -968,19 +968,6 @@ export function MentionText({
     if (!literal) return store.openCaret(asset, place, (name) => putExternal(name, caret.current))
   }, [store, asset, place, putExternal, literal])
 
-  useEffect(() => {
-    const el = box.current
-    if (!el || literal) return
-    store.dropTargets.set(el, {
-      over: () => {},
-      drop: (names) => {
-        for (const name of names) if (name !== asset) putExternal(name, caret.current)
-        onSave()
-      },
-    })
-    return () => void store.dropTargets.delete(el)
-  }, [store, asset, putExternal, onSave, literal])
-
   // A take carried out of a box and let go in this text: that version, where it was let go.
   useEffect(() => {
     const el = box.current

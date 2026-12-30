@@ -24,26 +24,11 @@ export function FocusActions({
   onToggleCrop?: () => void
   actionsSlot?: HTMLDivElement | null
 }) {
-  const store = useCanvasStore()
   const hasTool = Boolean(view.asset?.tool)
-  const attachedTo = view.ui.attachedTo
-  if (!hasTool && !canCrop && !attachedTo) return null
+  if (!hasTool && !canCrop) return null
   if (!actionsSlot) return null
   const content = (
     <div className="focus-actions canvas-control">
-      {attachedTo && (
-        <span className="focus-attach-pill">
-          Attached to {attachedTo}
-          <button
-            type="button"
-            className="focus-detach"
-            title={`Detach from ${attachedTo}`}
-            onClick={() => store.detachNote(name)}
-          >
-            Detach
-          </button>
-        </span>
-      )}
       {canCrop && onToggleCrop && (
         <button
           type="button"

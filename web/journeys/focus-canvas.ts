@@ -1,5 +1,7 @@
+import { execFileSync } from "node:child_process"
+import path from "node:path"
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, waitForCanvasReady } from "./harness"
+import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_TOOL, waitForCanvasReady } from "./harness"
 import { AS_WRITTEN } from "./video-verify"
 
 const OTHER_IMAGE_MODEL = "qwen-image-2"
@@ -309,6 +311,182 @@ test("a pasted copy of a box with takes goes with Ctrl+Z, and what was done befo
     await shots.snap(page, "pasted")
     await goesAndComesBack(page, shots, scratch, move, (await names(page)).find((name) => name !== "shore")!)
     health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("a Timeline opens its shots' boxes and leads back, and a shot that isn't made yet has its length", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("timeline-shots", info)
+  const scratch = createScratchProject("timeline_shots")
+  try {
+    const clip = filed(scratch, "Harbor", "video", "testsrc2=size=832x480:rate=24")
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}Pier:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: "A pier in the fog."\n    duration_s: 8\nfilm:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<Harbor>"\n            - clip: "<Pier>"\n`)
+    const focus = (name: string) => page.locator(`section.focus-viewport[data-focused-asset="${name}"]`)
+    const film = focus("film")
+    const placed = (name: string) => film.locator(`.tl-clip[data-name="${name}"]`)
+    const clips = () => film.locator(".tl-clip").evaluateAll((all) => all.map((one) => (one as HTMLElement).dataset.name))
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(placed("Pier")).toHaveAttribute("data-frames", "192")
+    await placed("Pier").click()
+    await expect(film.getByText("Pier isn't made yet")).toBeVisible()
+    await shots.snap(page, "planned")
+
+    // To the shot's box, and back to where the timeline was.
+    await placed("Pier").dblclick()
+    await expect(focus("Pier").locator('[contenteditable][data-field="prompt"]')).toHaveText("A pier in the fog.")
+    await shots.snap(page, "shot")
+    await focus("Pier").getByRole("button", { name: "film", exact: true }).click()
+    await expect(placed("Pier")).toHaveClass(/\bon\b/)
+
+    // A new shot goes behind the selected one, and Enter opens it on its words.
+    await placed("Harbor").click()
+    await film.getByRole("button", { name: "New shot" }).click()
+    await expect.poll(clips).toEqual(["Harbor", "Shot", "Pier"])
+    await shots.snap(page, "added")
+    await film.locator(".tl").press("Enter")
+    await expect(focus("Shot").locator('[contenteditable][data-field="prompt"]')).toBeFocused()
+    await expect(focus("Shot").getByRole("button", { name: "film", exact: true })).toBeVisible()
+    await expect(focus("Shot").getByRole("button", { name: "Put on a timeline" })).toHaveCount(0)
+    await shots.snap(page, "shot-of-film")
+    await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toMatch(/<Harbor>[^]*<Shot>[^]*<Pier>/)
+
+    // Opened from the canvas, a box leads to no timeline.
+    await page.goto(`${scratch.url}/nodes/Pier`)
+    await expect(focus("Pier").getByRole("button", { name: "Back to canvas" })).toBeVisible()
+    await expect(focus("Pier").getByRole("button", { name: "film", exact: true })).toHaveCount(0)
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("a Timeline takes the project's assets by a drag and by a click, and its film is what it plays", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("timeline-assets", info)
+  const scratch = createScratchProject("timeline_assets")
+  try {
+    const colors = { Brick: "0xb03020", Lagoon: "0x208080", Plum: "0x703060" }
+    const made = Object.entries(colors).map(([name, color]) => filed(scratch, name, name === "Plum" ? "image" : "video", `color=c=${color}:size=640x360:rate=24`))
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${made.join("")}film:\n  kind: edit\n  cozy/edit:\n    timeline:\n      tracks: []\n`)
+    const film = page.locator('section.focus-viewport[data-focused-asset="film"]')
+    const assets = film.getByRole("region", { name: "Assets" })
+    const one = (name: string) => assets.locator(`.tl-one[data-name="${name}"]`)
+    const clips = () => film.locator(".tl-clip").evaluateAll((all) => all.map((clip) => (clip as HTMLElement).dataset.name))
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(assets.locator(".tl-one")).toHaveCount(3)
+    await expect(film.locator(".tl-slot")).toHaveCount(3)
+    await expect(film.locator(".tl-ruler")).toContainText("0:14")
+    await shots.snap(page, "empty")
+
+    // A slot says both ways to fill it, and the first leads to the assets by the keys alone.
+    await film.locator(".tl-slot").first().click()
+    await expect(page.getByRole("menuitem", { name: "Make a new shot, 5 s" })).toBeVisible()
+    await shots.snap(page, "slot")
+    await page.getByRole("menuitem", { name: "Choose an asset" }).click()
+    await expect(assets.locator(".tl-one").first()).toBeFocused()
+
+    const drag = async (name: string, x: number) => {
+      const from = (await one(name).boundingBox())!
+      const track = (await film.locator(".tl-clips").boundingBox())!
+      await page.mouse.move(from.x + from.width / 2, from.y + 20)
+      await page.mouse.down()
+      await page.mouse.move(from.x + from.width / 2 + 12, from.y + 40, { steps: 3 })
+      await page.mouse.move(x, track.y + 40, { steps: 12 })
+      await expect(film.locator(".tl-caret")).toBeVisible()
+      await shots.snap(page, `carrying_${name}`)
+      await page.mouse.up()
+    }
+    await drag("Brick", (await film.locator(".tl-clips").boundingBox())!.x + 200)
+    await expect.poll(clips).toEqual(["Brick"])
+    await one("Lagoon").focus()
+    await page.keyboard.press("Enter")
+    await expect.poll(clips).toEqual(["Brick", "Lagoon"])
+    await drag("Plum", (await film.locator('.tl-clip[data-name="Lagoon"]').boundingBox())!.x + 6)
+    await expect.poll(clips).toEqual(["Brick", "Plum", "Lagoon"])
+    await expect(film.locator(".tl-slot")).toHaveCount(1)
+    await expect(one("Plum").locator(".tl-used")).toHaveText("1×")
+    await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toMatch(/<Brick>[^]*<Plum>[^]*<Lagoon>/)
+    await shots.snap(page, "filled")
+
+    // The search reads names, the switches leave out what isn't wanted.
+    await assets.getByRole("searchbox", { name: "Search assets" }).fill("lag")
+    await expect(assets.locator(".tl-one")).toHaveCount(1)
+    await assets.getByRole("searchbox", { name: "Search assets" }).fill("")
+    await assets.getByRole("button", { name: "Pictures" }).click()
+    await expect(assets.locator(".tl-one")).toHaveCount(2)
+    await assets.getByRole("button", { name: "Pictures" }).click()
+
+    // The film it made is what the player shows, clip by clip.
+    type Take = { file?: string }
+    const takes = () => (JSON.parse(runCozy(["get", "film", "--json"], scratch.projectDir)) as { nodes: { film: { takes?: Take[] } } }).nodes.film.takes ?? []
+    await expect.poll(() => Boolean(takes().at(0)?.file), { timeout: 60_000 }).toBe(true)
+    const middles = await film.locator(".tl-clip").evaluateAll((all) => {
+      let at = 0
+      return all.map((clip) => {
+        const frames = Number((clip as HTMLElement).dataset.frames)
+        at += frames
+        return at - Math.round(frames / 2)
+      })
+    })
+    const inFilm = (frame: number) => [...execFileSync("ffmpeg", ["-v", "error", "-i", takes()[0].file!, "-vf", `select=eq(n\\,${frame}),crop=2:2`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])].slice(0, 3)
+    const order = ["Brick", "Plum", "Lagoon"]
+    for (const [n, color] of Object.values(colors).entries()) {
+      const name = Object.keys(colors)[n]
+      const clip = (await film.locator(`.tl-clip[data-name="${name}"]`).boundingBox())!
+      await page.mouse.click(clip.x + clip.width / 2, clip.y + 80)
+      const want = [0, 2, 4].map((at) => Number.parseInt(color.slice(2 + at, 4 + at), 16))
+      const off = (seen: number[]) => Math.max(...seen.map((value, i) => Math.abs(value - want[i])))
+      expect(off(inFilm(middles[order.indexOf(name)])), `${name} in the film`).toBeLessThan(16)
+      await expect
+        .poll(async () => {
+          const at = (await film.locator(".tl-monitor").boundingBox())!
+          const shot = await page.screenshot({ clip: { x: at.x + at.width / 2, y: at.y + at.height / 2, width: 2, height: 2 } })
+          return off([...execFileSync("ffmpeg", ["-v", "error", "-f", "image2pipe", "-i", "-", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], { input: shot })].slice(0, 3))
+        }, { message: `${name} in the player` })
+        .toBeLessThan(16)
+    }
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("a thousand assets scroll beside a Timeline, and only those in view are drawn", async ({ page }, info) => {
+  test.setTimeout(240_000)
+  const shots = new StepScreenshots("timeline-many-assets", info)
+  const scratch = createScratchProject("timeline_many")
+  try {
+    execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25", "-frames:v", "1000", path.join(scratch.supportDir, "p%04d.png")])
+    const boxes = Array.from({ length: 1000 }, (_, n) => `Asset_${n + 1}:\n  kind: image\n  takes:\n    - file: ${path.join(scratch.supportDir, `p${String(n + 1).padStart(4, "0")}.png`)}\n`)
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${boxes.join("")}film:\n  kind: edit\n  cozy/edit:\n    timeline:\n      tracks: []\n`)
+    await page.goto(`${scratch.url}/nodes/film`)
+    const assets = page.locator('section.focus-viewport[data-focused-asset="film"]').getByRole("region", { name: "Assets" })
+    const list = assets.locator(".tl-assets-list")
+    await expect(assets.locator(".tl-one img").first()).toBeVisible({ timeout: 60_000 })
+    expect(await assets.locator(".tl-one").count()).toBeLessThan(40)
+    await shots.snap(page, "top")
+    const frames = await list.evaluate(async (held) => {
+      const gaps: number[] = []
+      let last = performance.now()
+      for (let n = 0; n < 120; n++) {
+        held.scrollTop += 300
+        await new Promise((next) => requestAnimationFrame(next))
+        const now = performance.now()
+        gaps.push(now - last)
+        last = now
+      }
+      return gaps.sort((a, b) => a - b)
+    })
+    console.log(`1000 assets, 120 frames of scrolling: middle ${frames[60].toFixed(1)} ms, slowest ${frames.at(-1)!.toFixed(1)} ms`)
+    expect(await assets.locator(".tl-one").count()).toBeLessThan(40)
+    await assets.getByRole("searchbox", { name: "Search assets" }).fill("asset_777")
+    await expect(assets.locator(".tl-one")).toHaveCount(1)
+    await shots.snap(page, "found")
   } finally {
     await page.close()
     scratch.cleanup()

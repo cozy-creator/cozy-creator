@@ -429,13 +429,6 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
       window.removeEventListener("scroll", update, true)
     }
   }, [pickerOpen, held.length])
-  useEffect(() => {
-    const el = slot.current
-    if (!el) return
-    store.dropTargets.set(el, { over: () => {}, whyNot: (names) => names.map(refusal).find(Boolean) ?? null, drop: take })
-    return () => void store.dropTargets.delete(el)
-  })
-  const refusing = useSignal(store.refusing)
   const [carried, setCarried] = useState(false)
   // A take carried over it says whether it takes it, and let go on it, it's that take.
   useEffect(
@@ -461,7 +454,7 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
     return () => el.removeEventListener(LET_GO, heard)
   })
   const version = carried ? store.carriedVersion(name) : null
-  const why = (refusing && refusing.el === slot.current ? refusing.why : null) ?? (version ? refusal(version) : null)
+  const why = version ? refusal(version) : null
   const candidates = projectMediaCandidates({
     names: store.namesLike("", name),
     kindOf: (mention) => {

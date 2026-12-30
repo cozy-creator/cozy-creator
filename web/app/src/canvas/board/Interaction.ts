@@ -98,7 +98,6 @@ export function createInteraction(o: InteractionOptions): Interaction {
     modified,
     remove: (names) => store.remove(names),
     toggleCollapsed: (id) => store.toggleCollapsed(id),
-    detachNote: (id) => store.detachNote(id),
     openMenu: (id) => store.menu.set({ name: id, ...at }),
     showWaited: (id) => { const leads = scene.leadsOf(id); if (leads) store.ports.showWaited(leads.machine, leads.on) },
     cancelNode: (id) => {
@@ -121,7 +120,6 @@ export function createInteraction(o: InteractionOptions): Interaction {
       lastPaneTap,
       selectedIds: () => new Set(board.getNodes().filter((node) => node.selected).map((node) => node.id)),
       nodesForIds: (ids) => board.getNodes().filter((node) => ids.has(node.id)),
-      followersOf: (nodes) => store.attachedNodesOf([...nodes]),
       nodeById: (id) => board.getNode(id),
       getViewport: () => camera.getViewport(),
       screenToWorld: (point) => camera.screenToWorld(point),

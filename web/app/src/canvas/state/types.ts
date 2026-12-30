@@ -94,12 +94,11 @@ export interface PendingWriteState {
   readonly acked?: MutationSeq
 }
 
-/** Snapshot captured on delete so refusal or Undo restores the exact record and detached notes. */
+/** Snapshot captured on delete so refusal or Undo restores the exact record. */
 export interface GoneSnapshot {
   readonly localName: string
   readonly serverName: string
   readonly record: NodeRecord
-  readonly detachedNotes: ReadonlyArray<{ readonly noteId: NodeId; readonly prevCard: Card }>
 }
 
 /**
@@ -228,6 +227,10 @@ export interface NodeUiState {
   readonly directorDraftPasted?: Pasted
   /** Target shot ID requested when jumping from a `Chat` diff chip back to the `Video` tab. */
   readonly focusedShotId?: string
+  /** The Timeline it was opened from, until Focus leaves it. */
+  readonly backTo?: NodeId
+  /** A Timeline's: where it was as one of its shots was opened. */
+  readonly leftAt?: { readonly clip: number; readonly frame: number }
   readonly preview?: { readonly url: string; readonly sha256?: string }
   readonly draftName?: string
   readonly aspect?: number
@@ -249,11 +252,8 @@ export interface NodeUiState {
   readonly autoUnread?: boolean
   readonly warned?: boolean
   readonly hot?: boolean
-  readonly refused?: string
   readonly landing?: boolean
   readonly slid?: number
-  readonly attachedHostId?: NodeId
-  readonly attachedTo?: string
   readonly collapsed?: boolean
 }
 

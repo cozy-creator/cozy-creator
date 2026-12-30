@@ -15,7 +15,7 @@ export const DEFAULT_MIN_WIDTH = 160
 export const DEFAULT_MAX_WIDTH = 1600
 
 /** Parts whose tap performs a direct card action and neither drags the card nor opens Focus on double-tap. */
-const ACTION_PARTS: ReadonlySet<Part> = new Set(["delete", "cancel", "waits", "collapse", "detach", "more"])
+const ACTION_PARTS: ReadonlySet<Part> = new Set(["delete", "cancel", "waits", "collapse", "more"])
 
 export type PanSource = "space" | "middle" | "background" | "touch_card"
 export interface TapRecord { readonly name?: string; readonly at: number; readonly x: number; readonly y: number }
@@ -24,8 +24,8 @@ export type GestureState =
   | { readonly kind: "idle" }
   | { readonly kind: "panning"; readonly pointerId: number; readonly origin: Point; readonly startCamera: Viewport; readonly source: PanSource; readonly leftField?: boolean; readonly touchCard?: { readonly hit: Hit; readonly nodeId: string } }
   | { readonly kind: "marquee_selecting"; readonly pointerId: number; readonly origin: Point; readonly worldStart: Point; readonly additive: ReadonlySet<string>; readonly box: Box }
-  | { readonly kind: "card_pressed"; readonly pointerId: number; readonly hit: Hit; readonly node: ElementNode; readonly origin: Point; readonly worldStart: Point; readonly nodes: readonly ElementNode[]; readonly followers: readonly ElementNode[]; readonly draggable: boolean }
-  | { readonly kind: "dragging_nodes"; readonly pointerId: number; readonly origin: Point; readonly worldStart: Point; readonly nodes: readonly ElementNode[]; readonly followers: readonly ElementNode[] }
+  | { readonly kind: "card_pressed"; readonly pointerId: number; readonly hit: Hit; readonly node: ElementNode; readonly origin: Point; readonly worldStart: Point; readonly nodes: readonly ElementNode[]; readonly draggable: boolean }
+  | { readonly kind: "dragging_nodes"; readonly pointerId: number; readonly origin: Point; readonly worldStart: Point; readonly nodes: readonly ElementNode[] }
   | { readonly kind: "resizing_node"; readonly pointerId: number; readonly name: string; readonly origin: Point; readonly zoom: number; readonly startW: number; readonly startBodyW: number; readonly startH: number; readonly currentW?: number }
   | { readonly kind: "cropping"; readonly name: string }
 
@@ -76,7 +76,6 @@ export interface GestureEnv {
   readonly lastPaneTap: TapRecord | null
   readonly selectedIds: () => ReadonlySet<string>
   readonly nodesForIds: (ids: ReadonlySet<string>) => readonly ElementNode[]
-  readonly followersOf: (nodes: readonly ElementNode[]) => readonly ElementNode[]
   readonly nodeById: (id: string) => ElementNode | undefined
   readonly getViewport: () => Viewport
   readonly screenToWorld: (point: Point) => Point
@@ -94,7 +93,6 @@ export interface TapContext {
   readonly modified: boolean
   readonly remove: (names: string[]) => void
   readonly toggleCollapsed: (name: string) => void
-  readonly detachNote: (name: string) => void
   readonly openMenu: (name: string) => void
   readonly showWaited: (name: string) => void
   readonly cancelNode: (name: string) => void
@@ -108,7 +106,6 @@ export type PartTapHandler = (ctx: TapContext) => boolean
 export const PART_TAP_HANDLERS: Record<Part, PartTapHandler> = {
   delete: (ctx) => { ctx.remove([ctx.name]); return true },
   collapse: (ctx) => { ctx.toggleCollapsed(ctx.name); return true },
-  detach: (ctx) => { ctx.detachNote(ctx.name); return true },
   more: (ctx) => { ctx.openMenu(ctx.name); return true },
   waits: (ctx) => { ctx.showWaited(ctx.name); return true },
   cancel: (ctx) => { ctx.cancelNode(ctx.name); return true },
@@ -135,7 +132,7 @@ export const activePointerId = (state: GestureState): number | null =>
 export const isCameraHeld = (state: GestureState): boolean =>
   state.kind !== "idle" && (state.kind !== "panning" || state.source === "space" || state.source === "middle")
 
-/** Clamp a group drag delta so every dragged node and attached follower stays within world bounds. */
+/** Clamp a group drag delta so every dragged node stays within world bounds. */
 export function clampDragDelta(nodes: readonly ElementNode[], dx: number, dy: number): Point {
   let minDx = Number.NEGATIVE_INFINITY, maxDx = Number.POSITIVE_INFINITY
   let minDy = Number.NEGATIVE_INFINITY, maxDy = Number.POSITIVE_INFINITY
@@ -175,13 +172,13 @@ export function readingOrder(nodes: readonly ElementNode[]): ElementNode[] {
 }
 
 function buildDragMove(
-  nodes: readonly ElementNode[], followers: readonly ElementNode[], worldStart: Point,
+  nodes: readonly ElementNode[], worldStart: Point,
   client: Point, altCopy: boolean, env: GestureEnv,
 ): Extract<GestureCommand, { type: "drag_move" }> | null {
   const worldAt = env.screenToWorld(client)
   const dx = worldAt.x - worldStart.x, dy = worldAt.y - worldStart.y
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return null
-  const all = [...nodes, ...followers]
+  const all = nodes
   const delta = clampDragDelta(all, dx, dy)
   const movedAll = all.map((node) => ({
     ...node,
@@ -256,7 +253,7 @@ function stepPointerDown(
     const draggable = !mod && !ACTION_PARTS.has(event.hit.part)
     if (draggable) commands.push({ type: "capture_pointer" })
     return {
-      next: { kind: "card_pressed", pointerId: event.pointerId, hit: event.hit, node: event.node, origin: event.client, worldStart: env.screenToWorld(event.client), nodes: cloneNodes(picked, nextSelected), followers: cloneNodes(env.followersOf(picked), nextSelected), draggable },
+      next: { kind: "card_pressed", pointerId: event.pointerId, hit: event.hit, node: event.node, origin: event.client, worldStart: env.screenToWorld(event.client), nodes: cloneNodes(picked, nextSelected), draggable },
       commands,
     }
   }
@@ -314,15 +311,15 @@ function stepPointerMove(
       const clearTap = dist >= TAP_PX
       const commands: GestureCommand[] = clearTap ? [{ type: "record_card_tap", tap: null }] : []
       if (!state.draggable || env.activeTouchCount > 1 || dist < DRAG_PX) return { next: state, commands }
-      const moveCmd = buildDragMove(state.nodes, state.followers, state.worldStart, event.client, event.altKey, env)
+      const moveCmd = buildDragMove(state.nodes, state.worldStart, event.client, event.altKey, env)
       if (!moveCmd) return { next: state, commands }
       if (!clearTap) commands.push({ type: "record_card_tap", tap: null })
       commands.push({ type: "drag_start", nodes: state.nodes }, moveCmd, { type: "invalidate" })
-      return { next: { kind: "dragging_nodes", pointerId: state.pointerId, origin: state.origin, worldStart: state.worldStart, nodes: state.nodes, followers: state.followers }, commands }
+      return { next: { kind: "dragging_nodes", pointerId: state.pointerId, origin: state.origin, worldStart: state.worldStart, nodes: state.nodes }, commands }
     }
     case "dragging_nodes": {
       if (env.activeTouchCount > 1) return { next: state, commands: [] }
-      const moveCmd = buildDragMove(state.nodes, state.followers, state.worldStart, event.client, event.altKey, env)
+      const moveCmd = buildDragMove(state.nodes, state.worldStart, event.client, event.altKey, env)
       return moveCmd ? { next: state, commands: [moveCmd, { type: "invalidate" }] } : { next: state, commands: [] }
     }
     case "idle":

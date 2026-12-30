@@ -8,7 +8,6 @@ import { useConnection } from "../../app/Connection"
 import { tabShown, useSignal } from "../../ui/signal"
 import { theme } from "../../ui/theme"
 import type { CanvasStore, ElementNode } from "../CanvasStore"
-import { carried } from "../checkpoints"
 import { NameField } from "../NameField"
 import { HEAD, watched } from "../shown"
 import type { Viewport } from "./Camera"
@@ -144,7 +143,6 @@ export function Stage(props: StageProps) {
           theme: theme.get() === "dark" ? "dark" : "paper",
           now: performance.now(),
           hidden,
-          offering: element.closest(".stage")?.hasAttribute("data-offering") ?? false,
         })
         domBridge.fadeWorld()
         return result
@@ -301,10 +299,8 @@ export function Stage(props: StageProps) {
       store.sceneRevision.subscribe(() => { domBridge.scheduleOverlays(); domBridge.scheduleCards(); invalidate() }),
       store.tools.subscribe(invalidate),
       store.names.subscribe(invalidate),
-      store.snapPreview.subscribe(invalidate),
       store.focusedName.subscribe(() => domBridge.publishOverlays()),
       theme.subscribe(invalidate),
-      carried.subscribe(invalidate),
       tabShown.subscribe(() => { enable(); invalidate() }),
       onFontsLoaded(() => { scene?.redrawAll(); invalidate() }),
     )

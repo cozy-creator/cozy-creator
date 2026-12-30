@@ -1,7 +1,6 @@
 import { playsOf } from "./versions"
 import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix, With } from "../api/calcifer"
 import { characterOf } from "./character/model"
-import { COLLAPSED_BODY_HEIGHT } from "./attach"
 import { isAutoTool, namesItsPackage, toolName } from "./autoRoute"
 import type { Box } from "./graph"
 import {
@@ -177,13 +176,13 @@ const NAME_MOST = 36.8
 export const nameZoomOf = (zoom: number) =>
   Math.min(2 ** Math.max(0, Math.ceil(-Math.log2(zoom || 1) * 4) / 4), NAME_MOST / BODY)
 
-export const UNDER = { gap: 6, line: SMALL * 1.35 + 2, machine: SMALL * 1.35 + 4, cancel: 28 }
+/** Compact body height of a collapsed text on the canvas. */
+export const COLLAPSED_BODY_HEIGHT = 36
+/** Under a box while it renders: where, how long, and Cancel. */
+export const UNDER = { gap: 6, machine: SMALL * 1.35 + 4, cancel: 28 }
 
 function hangOf(node: NodeRecord): number {
-  if (makes(node)) return UNDER.gap + UNDER.line + UNDER.machine + UNDER.cancel
-  if (node.asset?.tool) return UNDER.gap + SMALL * 1.35
-  const kind = node.asset?.kind
-  return kind && kind !== "text" ? UNDER.gap + SMALL * 1.35 : 0
+  return makes(node) ? UNDER.gap + UNDER.machine + UNDER.cancel : 0
 }
 
 export const GAP = 16

@@ -105,18 +105,6 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
       {download}
       {asset && asset.kind === "text" && (
         <>
-          {view?.ui.attachedTo && (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                store.detachNote(name)
-                close()
-              }}
-            >
-              Detach from {view.ui.attachedTo}
-            </button>
-          )}
           <button
             type="button"
             role="menuitem"

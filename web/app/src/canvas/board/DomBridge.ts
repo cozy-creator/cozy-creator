@@ -37,7 +37,7 @@ export const dotsSaid = (view: NodeRecord): string => {
 /** Browser tooltip text for a hovered card part (truncated title, note controls, or state dots). */
 export function hoverTitleOf(hit: Hit | null, store: CanvasStore): string {
   if (!hit) return ""
-  if (hit.part !== "title" && hit.part !== "dot" && hit.part !== "collapse" && hit.part !== "detach" && hit.part !== "more") return ""
+  if (hit.part !== "title" && hit.part !== "dot" && hit.part !== "collapse" && hit.part !== "more") return ""
   const view = store.get(hit.name)
   if (!view) return ""
   switch (hit.part) {
@@ -47,8 +47,6 @@ export function hoverTitleOf(hit: Hit | null, store: CanvasStore): string {
       return view.ui.collapsed ? "Expand note" : "Collapse note"
     case "more":
       return "What can be done with it"
-    case "detach":
-      return view.ui.attachedTo ? `Detach from ${view.ui.attachedTo}` : "Detach note"
     case "dot":
       return dotsSaid(view)
   }
