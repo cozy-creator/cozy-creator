@@ -744,7 +744,7 @@ mod tests {
         fs::write(&fake_bin, b"stub").unwrap();
         let native = crate::native_executor::NativeExecutor::StrassenMultiCall(fake_bin);
         let hello = executor_api::Hello {
-            runtime_version: format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION")),
+            runtime_version: format!("gpu-worker/{}", env!("CARGO_PKG_VERSION")),
             option_b_worker: 1,
             sidecar_schema_hash: Some(expected.clone()),
             sidecar_sha256: Some(expected_sha.clone()),

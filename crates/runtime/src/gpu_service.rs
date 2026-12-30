@@ -1,5 +1,5 @@
 //! Option B permanent 1-worker-per-GPU pool supervised by `Engine::NodeScheduler` (`cl-1443`,
-//! `cl-1444`). Every healthy GPU (`0..N-1`) hosts one permanent `cozy-runtime` OS process sealed
+//! `cl-1444`). Every healthy GPU (`0..N-1`) hosts one permanent `gpu-worker` OS process sealed
 //! to its NVML UUID; multi-GPU Ulysses gangs rendezvous over lazy per-gang NCCL communicators.
 //! Isolated custom-GPU-kernel `.wasm` workers execute under exclusive 1-GPU + `HostRamBudget`
 //! leases from `NodeScheduler`. Engine owns acceptance,
@@ -247,12 +247,12 @@ pub(crate) struct Plan {
     #[serde(skip)]
     pub construction: String,
     /// Its executors' key: unified by canonical native Strassen binary + degree for built-in
-    /// `cozy-runtime` packages (so every built-in model family shares ONE process & CUDA context
+    /// `gpu-worker` packages (so every built-in model family shares ONE process & CUDA context
     /// per GPU lane), or by environment's App and degree (`environment`) for isolated executors
     /// (sandboxed `.wasm` plugins). Never journaled either.
     #[serde(skip)]
     pub executor: String,
-    /// Canonical native Strassen binary path when this plan targets the unified `cozy-runtime`
+    /// Canonical native Strassen binary path when this plan targets the unified `gpu-worker`
     /// pool (`#4301`). `None` for sandboxed `.wasm` plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor_binary: Option<String>,
@@ -773,7 +773,7 @@ impl Member {
 }
 
 /// Lightweight retained executor for deviceless CPU calls (`degree == 0`), isolated `.wasm` GPU
-/// workers, and unit-test fallback when no embedded `cozy-runtime` binary is booted.
+/// workers, and unit-test fallback when no embedded `gpu-worker` binary is booted.
 struct StandaloneWorker {
     env: String,
     generation: String,
@@ -866,7 +866,7 @@ impl Drop for Live {
     }
 }
 
-/// Scoped refcount guard marking GPUs with an active permanent-worker (`cozy-runtime`) execution
+/// Scoped refcount guard marking GPUs with an active permanent-worker (`gpu-worker`) execution
 /// so Tier-1 co-resident or Tier-2 borrowed standalone grants never issue `Command::Release`.
 struct PermanentGpuGuard {
     active: Arc<Mutex<BTreeMap<PhysicalGpuId, usize>>>,
@@ -1382,7 +1382,7 @@ fn unified_strassen_environment(binary: &str, degree: u32) -> io::Result<String>
     Ok(format!(
         "env-strassen-{}",
         canonical_digest(serde_json::json!({
-            "runtime": "cozy-runtime",
+            "runtime": "gpu-worker",
             "binary": binary,
             "degree": degree,
         }))?
@@ -1461,7 +1461,7 @@ pub(crate) struct Pool {
     worker_incarnations: Arc<Mutex<BTreeMap<String, u64>>>,
     /// Authoritative single-threaded Option B `Engine::NodeScheduler` reactor (`cl-1443`, `cl-1444`).
     scheduler: Arc<NodeScheduler>,
-    /// Per-GPU refcount of active permanent-worker (`cozy-runtime`) calls; prevents standalone
+    /// Per-GPU refcount of active permanent-worker (`gpu-worker`) calls; prevents standalone
     /// grants from issuing `Command::Release` to a Tier-1 co-resident or Tier-2 suspended worker.
     active_permanent_gpus: Arc<Mutex<BTreeMap<PhysicalGpuId, usize>>>,
     /// Canonical per-ordinal physical GPU identifiers matching `devices` (`0..N-1`).
@@ -1621,34 +1621,25 @@ fn estimate_load_ms(model_bytes: u64, bytes_per_sec: u64) -> u64 {
     ((u128::from(model_bytes) * 1000) / u128::from(bytes_per_sec)).min(u128::from(u64::MAX)) as u64
 }
 
-/// Whether a Linux `/proc/<pid>/cmdline` payload belongs to a Cozy GPU worker process.
-///
-/// Matches `__gpu_worker` (and transitional `__cozy_runtime` so a newly upgraded runtime can reap
-/// an orphaned pre-upgrade worker during a rolling restart instead of quarantining the GPU as
-/// foreign VRAM; remove in Phase 2 / before the v0.1.0 cut), `__cozy_wasm_gpu_worker`, and
-/// standalone `gpu-worker` / `cozy-runtime` `--connect` workers.
-fn cmdline_is_executor(cmdline: &[u8]) -> bool {
+/// Whether `pid`, as this machine sees it, is a Cozy executor of an earlier run of THIS machine:
+/// a native `gpu-worker` worker that doesn't descend from this run AND belongs to this machine's
+/// containment namespace or root directory (`cl-1416` / RB-9), so starting one Cozy engine never
+/// SIGKILLs another same-UID Cozy engine's live executors.
+fn earlier_executor(pid: u32, roots: &[&Path], namespace: &str) -> bool {
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
     let has_connect = args.iter().any(|arg| *arg == b"--connect");
     let exe_name = args
         .first()
         .and_then(|a| a.rsplit(|b| *b == b'/').next())
         .unwrap_or(&[]);
-    args.iter().any(|arg| {
-        *arg == b"__gpu_worker" || *arg == b"__cozy_runtime" || *arg == b"__cozy_wasm_gpu_worker"
-    }) || (has_connect && matches!(exe_name, b"gpu-worker" | b"cozy-runtime"))
-}
-
-/// Whether `pid`, as this machine sees it, is a Cozy executor of an earlier run of THIS machine:
-/// a native `gpu-worker` (or pre-upgrade `cozy-runtime`) worker that doesn't descend from this run
-/// AND belongs to this machine's containment namespace or root directory (`cl-1416` / RB-9), so
-/// starting one Cozy engine never SIGKILLs another same-UID Cozy engine's live executors.
-fn earlier_executor(pid: u32, roots: &[&Path], namespace: &str) -> bool {
-    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    if !cmdline_is_executor(&cmdline) {
+    let executor = args
+        .iter()
+        .any(|arg| *arg == b"__gpu_worker" || *arg == b"__cozy_wasm_gpu_worker")
+        || (has_connect && exe_name == b"gpu-worker");
+    if !executor {
         return false;
     }
-    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
     let (own, mut at) = (std::process::id(), pid);
     for _ in 0..64 {
         if at == own {
@@ -3755,8 +3746,8 @@ impl Pool {
     /// A call's degree as its declaration, this machine, and `generation`'s executor set it:
     /// 0 for `accelerator=False` or a machine with no GPU, else its constructed slots' group,
     /// or the GPUs a call that constructs nothing asks for (one by default), up to what the
-    /// machine and executor support. Legacy single-GPU-process native Strassen (`cozy-runtime`)
-    /// binaries cap their scheduled degree to `1`; multi-lane `cozy-runtime` daemons advertising
+    /// machine and executor support. Legacy single-GPU-process native Strassen (`gpu-worker`)
+    /// binaries cap their scheduled degree to `1`; multi-lane `gpu-worker` daemons advertising
     /// `Hello::multi_lane > 0` unlock multi-GPU Ulysses degrees (`2/4/7/8`) on Run #1 via lazy
     /// `Hello` probing.
     pub(crate) fn degree_for(
@@ -4002,7 +3993,7 @@ impl Pool {
                     binary = %canonical_path.display(),
                     multi_call,
                     error = %err,
-                    "Option B cozy-runtime Hello capability probe failed; capping to degree=1"
+                    "Option B gpu-worker Hello capability probe failed; capping to degree=1"
                 );
                 self.strassen_capabilities.lock().unwrap().insert(
                     key,
@@ -4135,7 +4126,7 @@ impl Pool {
     }
 
     /// True when `generation` can schedule multi-GPU groups (`degree > 1`) on this pool: this
-    /// pool has negotiated `Hello::multi_lane > 0` with a node-wide `cozy-runtime` daemon for
+    /// pool has negotiated `Hello::multi_lane > 0` with a node-wide `gpu-worker` daemon for
     /// `generation`'s Strassen binary.
     pub(crate) fn supports_multi_gpu_for(&self, generation: &crate::catalog::Generation) -> bool {
         self.supports_multi_gpu_for_with_probe(generation, true)
@@ -6426,7 +6417,7 @@ impl Pool {
                 .executor
                 .command(&Command::Start(desired_start.clone()), &mut callbacks)
                 .and_then(command_ok);
-            // `cozy-runtime::ExecutorSession::on_start` unconditionally clears `wasm_constructions`
+            // `gpu_worker::ExecutorSession::on_start` unconditionally clears `wasm_constructions`
             // (even on later Start errors or actor/package switches) while keeping native constructions.
             if wasm.is_some()
                 || worker
@@ -8435,7 +8426,7 @@ mod pool_tests {
     #[test]
     fn unified_strassen_executor_key_shares_one_process_across_apps_while_isolating_non_strassen() {
         let dir = tempfile::tempdir().unwrap();
-        let strassen_bin = dir.path().join("cozy-runtime");
+        let strassen_bin = dir.path().join("gpu-worker");
         fs::write(&strassen_bin, b"bin").unwrap();
 
         let make_plan = |generation: &str, app: &str| Plan {
@@ -8602,24 +8593,24 @@ pub(crate) mod test_helpers {
     ) -> PathBuf {
         let path = dir.join(name);
         let config_path = dir.join(format!(".{name}.mock-runtime.json"));
-        let config_bytes = serde_json::to_vec(config).expect("serialize mock cozy-runtime config");
-        fs::write(&config_path, &config_bytes).expect("write mock cozy-runtime config");
+        let config_bytes = serde_json::to_vec(config).expect("serialize mock gpu-worker config");
+        fs::write(&config_path, &config_bytes).expect("write mock gpu-worker config");
         let config_path_abs =
             fs::canonicalize(&config_path).unwrap_or_else(|_| absolutize(&config_path));
         let config_digest = tensorfs::sha256::hex_digest(&config_bytes);
-        let exe = std::env::current_exe().expect("current_exe for mock cozy-runtime");
+        let exe = std::env::current_exe().expect("current_exe for mock gpu-worker");
         let exe = fs::canonicalize(&exe).unwrap_or(exe);
         let script = format!(
             "#!/bin/sh\n# config: {config_digest}\nexec {} --exact --nocapture --test-threads=1 -- {MOCK_RUNTIME_ENTRYPOINT_TEST} {MOCK_RUNTIME_CONFIG_ARG} {} \"$@\"\n",
             shell_single_quote(&exe.to_string_lossy()),
             shell_single_quote(&config_path_abs.to_string_lossy()),
         );
-        fs::write(&path, script).expect("write mock cozy-runtime launcher");
+        fs::write(&path, script).expect("write mock gpu-worker launcher");
         #[cfg(unix)]
         {
             let mut perms = fs::metadata(&path).unwrap().permissions();
             perms.set_mode(0o755);
-            fs::set_permissions(&path, perms).expect("chmod +x mock cozy-runtime launcher");
+            fs::set_permissions(&path, perms).expect("chmod +x mock gpu-worker launcher");
         }
         path
     }
@@ -8705,7 +8696,7 @@ pub(crate) mod test_helpers {
                             pid,
                             ppid,
                             pgid,
-                            runtime_version: "cozy-runtime/0.29.0-test".into(),
+                            runtime_version: "gpu-worker/0.29.0-test".into(),
                             tensorfs_version: "0.28.0".into(),
                             sealed,
                             previews: 1,
@@ -8750,10 +8741,10 @@ pub(crate) mod test_helpers {
 
     fn run_mock_gpu_worker(config_path: &Path, forwarded_args: &[String]) -> Result<(), String> {
         let config_bytes = fs::read(config_path).map_err(|err| {
-            format!("mock cozy-runtime failed to read config {}: {err}", config_path.display())
+            format!("mock gpu-worker failed to read config {}: {err}", config_path.display())
         })?;
         let config: MockRuntimeConfig = serde_json::from_slice(&config_bytes).map_err(|err| {
-            format!("mock cozy-runtime failed to parse config {}: {err}", config_path.display())
+            format!("mock gpu-worker failed to parse config {}: {err}", config_path.display())
         })?;
         if config.emit_stderr_marker {
             let _ = writeln!(io::stderr(), "mock-node-daemon-stderr-marker");
@@ -8765,12 +8756,12 @@ pub(crate) mod test_helpers {
                 .append(true)
                 .open(argv_log)
                 .map_err(|err| {
-                    format!("mock cozy-runtime failed to open argv log {}: {err}", argv_log.display())
+                    format!("mock gpu-worker failed to open argv log {}: {err}", argv_log.display())
                 })?;
             let line = serde_json::to_string(forwarded_args)
-                .map_err(|err| format!("mock cozy-runtime failed to serialize argv: {err}"))?;
+                .map_err(|err| format!("mock gpu-worker failed to serialize argv: {err}"))?;
             writeln!(fh, "{line}").and_then(|()| fh.flush()).map_err(|err| {
-                format!("mock cozy-runtime failed to write argv log {}: {err}", argv_log.display())
+                format!("mock gpu-worker failed to write argv log {}: {err}", argv_log.display())
             })?;
         }
 
@@ -8796,7 +8787,7 @@ pub(crate) mod test_helpers {
         }
 
         let mut stream = platform::ipc::LocalStream::connect(Path::new(endpoint))
-            .map_err(|err| format!("mock cozy-runtime connect({endpoint}) failed: {err}"))?;
+            .map_err(|err| format!("mock gpu-worker connect({endpoint}) failed: {err}"))?;
         serve_mock_runtime_conn(&mut stream, &config, worker_inc);
         Ok(())
     }
@@ -9517,7 +9508,7 @@ mod option_b_pool_tests {
             api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
 
         // Cold-pool `degree_for` and `widths` must both resolve `upscale` directly to 2 GPUs
-        // (matching `cozy-runtime`'s `#[entrypoint(ranks = [...])]` `Hello::parallel_capabilities`).
+        // (matching `gpu-worker`'s `#[entrypoint(ranks = [...])]` `Hello::parallel_capabilities`).
         assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 2);
         assert_eq!(pool.widths(upscale_entry, &held.record, 0), vec![1, 2]);
         assert_eq!(pool.widths_cached(upscale_entry, &held.record, 0), vec![1, 2]);
@@ -10698,7 +10689,7 @@ mod option_b_pool_tests {
                         let _ = platform::shm::recv_slab_fd(&peer_read);
                     }
                     match cmd {
-                        // Mirror `cozy-runtime`'s `mark_cancelled` (`cl-1385`): only mark ids already registered by `PrepareRequest`/`Invoke`.
+                        // Mirror `gpu-worker`'s `mark_cancelled` (`cl-1385`): only mark ids already registered by `PrepareRequest`/`Invoke`.
                         executor_api::Command::Cancel(cancel) => {
                             cancels.lock().unwrap().push(cancel.request_id.clone());
                             let (lock, cv) = &*cancel_state_rx;
@@ -13073,7 +13064,7 @@ mod option_b_pool_tests {
         pool.stop().expect("stop pool");
     }
 
-    /// A worker that takes two calls at once and keeps what it holds of each by the id it was given, as `cozy-runtime` does.
+    /// A worker that takes two calls at once and keeps what it holds of each by the id it was given, as `gpu-worker` does.
     #[cfg(unix)]
     struct TwoCallsSpawner {
         inc: std::sync::atomic::AtomicU64,
@@ -13704,27 +13695,6 @@ mod option_b_pool_tests {
         pool.set_members("x", vec![offline_member]);
         pool.keep(&engine, "x");
         assert_eq!((pool.members("x"), pool.level(&offline_plan.construction)), (vec![(Level::Gpu, "")], Some(Level::Gpu)));
-    }
-
-    #[test]
-    fn earlier_executor_recognizes_gpu_worker_and_transitional_cozy_runtime_cmdlines() {
-        assert!(cmdline_is_executor(
-            b"/usr/local/bin/cozy\0__gpu_worker\0--connect\0/tmp/exec.sock\0"
-        ));
-        assert!(cmdline_is_executor(
-            b"/usr/local/bin/cozy\0__cozy_runtime\0--connect\0/tmp/exec.sock\0"
-        ));
-        assert!(cmdline_is_executor(
-            b"/usr/local/bin/cozy\0__cozy_wasm_gpu_worker\0--connect\0/tmp/exec.sock\0"
-        ));
-        assert!(cmdline_is_executor(
-            b"/opt/cozy/bin/gpu-worker\0--connect\0/tmp/exec.sock\0"
-        ));
-        assert!(cmdline_is_executor(
-            b"/opt/cozy/bin/cozy-runtime\0--connect\0/tmp/exec.sock\0"
-        ));
-        assert!(!cmdline_is_executor(b"/usr/bin/python3\0train.py\0"));
-        assert!(!cmdline_is_executor(b"/opt/cozy/bin/gpu-worker\0--describe\0"));
     }
 
 }

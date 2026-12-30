@@ -5069,7 +5069,7 @@ mod tests {
         // 1. Bind an initial unified Strassen preparation (`executor_binary: Some(...)`).
         let initial_plan = make_plan(
             "env-strassen-unified-1",
-            Some("/usr/local/bin/cozy-runtime"),
+            Some("/usr/local/bin/gpu-worker"),
             "remove_background",
             "sha256:birefnet-weights",
         );
@@ -5088,7 +5088,7 @@ mod tests {
         // 2. Subsequent `cozy machine update --strassen` binary swap succeeds cleanly.
         let swapped_plan = make_plan(
             "env-strassen-unified-2",
-            Some("/opt/cozy/bin/cozy-runtime"),
+            Some("/opt/cozy/bin/gpu-worker"),
             "remove_background",
             "sha256:birefnet-weights",
         );
@@ -5102,7 +5102,7 @@ mod tests {
         let restored_swapped = Plan::of(&bound_swapped).unwrap();
         assert_eq!(
             restored_swapped.executor_binary.as_deref(),
-            Some("/opt/cozy/bin/cozy-runtime")
+            Some("/opt/cozy/bin/gpu-worker")
         );
 
         // 3. Switching between `executor_binary: Some(...)` and `None` (and updating host/resolution

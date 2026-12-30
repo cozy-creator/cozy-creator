@@ -787,7 +787,7 @@ pub fn looks_like_kandinsky6_component(component: &Component) -> bool {
         && has("visual_transformer_blocks.0.av_cross_attention.to_query.weight")
 }
 
-/// High-level model descriptor implementing [`DitArchitecture`] for `cozy-runtime` dispatch.
+/// High-level model descriptor implementing [`DitArchitecture`] for `gpu-worker` dispatch.
 #[derive(Debug, Clone)]
 pub struct Kandinsky6Model {
     pub config: Kandinsky6Config,

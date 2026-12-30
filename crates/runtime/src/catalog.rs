@@ -21,7 +21,7 @@ pub(crate) struct Generation {
     pub package: String,
     pub version: String,
     pub application: String,
-    /// Native Rust executor (`cozy-runtime`) when this generation runs with zero
+    /// Native Rust executor (`gpu-worker`) when this generation runs with zero
     /// Python and zero `uv` (`xs-235`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_executor: Option<crate::native_executor::NativeExecutor>,
@@ -69,7 +69,7 @@ impl Generation {
     }
 
     /// The GPU groups the constructing entrypoints of this generation run on `available` GPUs,
-    /// smallest first (unlocked to `N` when a live node-wide `cozy-runtime` daemon advertises
+    /// smallest first (unlocked to `N` when a live node-wide `gpu-worker` daemon advertises
     /// `Hello::multi_lane > 0`). None: no GPU.
     pub(crate) fn groups_for_available(&self, available: usize) -> Vec<u32> {
         let mut groups: Vec<u32> = api::interface::entrypoints(&self.interface)

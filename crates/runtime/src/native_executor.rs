@@ -187,6 +187,12 @@ impl NativeExecutor {
     }
 
     /// Stable machine-readable identifier for this executor kind.
+    ///
+    /// Frozen persisted schema strings (`"cozy-runtime"`, `"cozy-runtime-wasm"`,
+    /// `"cozy-wasm-gpu-worker"`, `"engine-wasm-in-process"`): hashed into on-disk generation
+    /// identities, journaled `native-v1:` installation aliases, and `generation.json`
+    /// `dependencies[].name` (read by `runs/read.rs`), so they stay unchanged across crate
+    /// renames (`xs-301`) to avoid invalidating installed generations on upgrade.
     pub(crate) fn kind_str(&self) -> &'static str {
         match self {
             Self::Strassen(_) | Self::StrassenMultiCall(_) => "cozy-runtime",
@@ -479,7 +485,7 @@ mod tests {
     fn spawn_args_matches_strassen_cli_contracts() {
         let socket = Path::new("/tmp/cozy-test/executor.sock");
 
-        let strassen = NativeExecutor::Strassen(PathBuf::from("/usr/local/bin/cozy-runtime"));
+        let strassen = NativeExecutor::Strassen(PathBuf::from("/usr/local/bin/gpu-worker"));
         assert!(!strassen.is_multi_call());
         assert_eq!(
             strassen.spawn_args(socket),
@@ -502,7 +508,7 @@ mod tests {
         );
 
         let wasm_standalone = NativeExecutor::StrassenWasm {
-            binary: PathBuf::from("/usr/local/bin/cozy-runtime"),
+            binary: PathBuf::from("/usr/local/bin/gpu-worker"),
             multi_call: false,
             wasm_module: PathBuf::from("/tmp/module.wasm"),
             wasm_sha256: "a".repeat(64),
@@ -556,7 +562,7 @@ mod tests {
         );
 
         let wasm_custom_standalone = NativeExecutor::StrassenWasm {
-            binary: PathBuf::from("/usr/local/bin/cozy-runtime"),
+            binary: PathBuf::from("/usr/local/bin/gpu-worker"),
             multi_call: false,
             wasm_module: PathBuf::from("/tmp/custom.wasm"),
             wasm_sha256: "b".repeat(64),
@@ -670,13 +676,13 @@ mod tests {
         let decoded_unified: NativeExecutor = serde_json::from_str(&unified_json).unwrap();
         assert_eq!(decoded_unified, exec);
 
-        let legacy_wasm_json = r#"{"kind":"strassen_wasm","binary":{"binary":"/opt/cozy-runtime","wasm_module":"/tmp/m.wasm","wasm_sha256":"abcd"}}"#;
+        let legacy_wasm_json = r#"{"kind":"strassen_wasm","binary":{"binary":"/opt/gpu-worker","wasm_module":"/tmp/m.wasm","wasm_sha256":"abcd"}}"#;
         assert!(
             serde_json::from_str::<NativeExecutor>(legacy_wasm_json).is_err(),
             "StrassenWasm JSON missing multi_call must be rejected"
         );
         let wasm_exec = NativeExecutor::StrassenWasm {
-            binary: PathBuf::from("/opt/cozy-runtime"),
+            binary: PathBuf::from("/opt/gpu-worker"),
             multi_call: false,
             wasm_module: PathBuf::from("/tmp/m.wasm"),
             wasm_sha256: "abcd".into(),
@@ -843,7 +849,7 @@ mod tests {
 
         // Catalog::resolve must reject a native generation whose binary is missing or non-executable.
         let missing_identity = "fedcba9876543210fedcba9876543210";
-        let missing_native = NativeExecutor::Strassen(dir.path().join("absent-cozy-runtime"));
+        let missing_native = NativeExecutor::Strassen(dir.path().join("absent-gpu-worker"));
         publish_native_generation(
             &generations_root,
             missing_identity,
@@ -905,7 +911,7 @@ mod tests {
                                 pid: std::process::id(),
                                 ppid: std::process::id(),
                                 pgid: std::process::id(),
-                                runtime_version: format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION")),
+                                runtime_version: format!("gpu-worker/{}", env!("CARGO_PKG_VERSION")),
                                 tensorfs_version: tensorfs::VERSION.to_owned(),
                                 sealed,
                                 previews: 1,
@@ -984,7 +990,7 @@ mod tests {
         assert!(hello.ok);
         assert_eq!(
             hello.hello.runtime_version,
-            format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION"))
+            format!("gpu-worker/{}", env!("CARGO_PKG_VERSION"))
         );
 
         let start = exchange(&Command::Start(Start {
@@ -1266,9 +1272,9 @@ mod tests {
             saw_birth = true;
             Ok(())
         })
-        .expect("spawn real cozy-runtime and complete Hello + SEALED_ENV_NAMES verification");
+        .expect("spawn real gpu-worker and complete Hello + SEALED_ENV_NAMES verification");
         assert!(saw_birth);
-        assert!(executor.hello.runtime_version.starts_with("cozy-runtime/"));
+        assert!(executor.hello.runtime_version.starts_with("gpu-worker/"));
         assert_eq!(executor.hello.releases, 1);
         // cr-356: hello advertises previews only when frames are actually emitted.
         assert_eq!(executor.hello.previews, 0);
@@ -1530,7 +1536,7 @@ mod tests {
 
         // Verify `publish_native_generation` applies promotion automatically for Strassen.
         let dir = tempfile::tempdir().unwrap();
-        let fake_bin = dir.path().join("cozy-runtime");
+        let fake_bin = dir.path().join("gpu-worker");
         make_fake_exec(&fake_bin);
         let gen_id = "0123456789abcdef0123456789abcdef";
         publish_native_generation(
@@ -1665,7 +1671,7 @@ mod tests {
         let pool = crate::gpu_service::Pool::new(&dir.path().join("pool"), gpu_cfg, store)
             .expect("2-GPU pool init");
 
-        let fake_runtime = dir.path().join("cozy-runtime");
+        let fake_runtime = dir.path().join("gpu-worker");
         make_fake_exec(&fake_runtime);
 
         // Publish real `_/minimax-h3` under `NativeExecutor::Strassen`.

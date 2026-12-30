@@ -2,7 +2,7 @@
 //!
 //! Write custom orchestration or tool logic once against [`CozyCtx`] and run it either:
 //! 1. **Natively** over HTTP/2 (`reqwest` + `tokio`) against Calcifer / Engine (`/v1/runs`), OR
-//! 2. **Sandboxed on Engine / `cozy-runtime`** compiled to `wasm32-wasip2` targeting
+//! 2. **Sandboxed on Engine / `gpu-worker`** compiled to `wasm32-wasip2` targeting
 //!    `cozy:package@0.3.0` (`crates/cozy-wasm-host/wit/cozy.wit`) at 0ms hop latency.
 //!
 //! ## Host-Owned Lifecycle Invariant (`cr-405` / Codex #28)

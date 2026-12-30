@@ -1,7 +1,7 @@
 //! Single node-wide host-RAM budget ledger (`HostRamBudget`).
 //!
 //! Coordinates concurrent multi-GPU standalone LLM host-RAM leases (`residency.rs`) and
-//! `Invoke.host_ram_credit_bytes` credits (`gpu_service.rs`, enforced in `cozy-runtime` /
+//! `Invoke.host_ram_credit_bytes` credits (`gpu_service.rs`, enforced in `gpu-worker` /
 //! `varena::PinnedHostBudget`) under a single mutex with zero SQLite or CUDA state.
 
 use std::collections::{BTreeMap, HashMap};

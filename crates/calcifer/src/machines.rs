@@ -1449,7 +1449,7 @@ impl Machines {
         })
     }
 
-    /// Pauses speculative prewarm and evicts idle GPU residency (idle `cozy-runtime`
+    /// Pauses speculative prewarm and evicts idle GPU residency (idle `gpu-worker`
     /// executors/daemons) on `text` without restarting the machine, or resumes
     /// speculative prewarm when `resume_prewarm` is true (`ev-025`).
     pub(crate) async fn evict(

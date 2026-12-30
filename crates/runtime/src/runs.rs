@@ -4232,7 +4232,7 @@ mod model_need_tests {
         for (name, rank) in [("look", 2), ("grain", 4)] {
             hold(name, &[("transformer", &[("blocks.0.to_q.lora_A.weight", rank, 8), ("blocks.0.to_q.lora_B.weight", 8, rank)])]);
         }
-        let runtime = dir.join("cozy-runtime");
+        let runtime = dir.join("gpu-worker");
         std::fs::write(&runtime, b"#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&runtime, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -4515,7 +4515,7 @@ mod model_need_tests {
             {"name": "make", "models": [{"path": "make.models.first", "class": "Model", "components": ["transformer"]}], "calls": [{"package": "acme/two", "function": "draw"}]},
             {"name": "draw", "internal": true, "models": [{"path": "draw.models.second", "class": "Model", "default": "author/second@0.1.0"}]},
         ]});
-        let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime")));
+        let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.path().join("gpu-worker")));
         crate::published::publish_native_generation(&dir.path().join("gens"), &generation, "acme/two", "0.1.0", &card, "", &native).unwrap();
         let engine = runs.service.engine.clone();
         let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
@@ -4589,7 +4589,7 @@ mod model_need_tests {
         let engine = runs.service.engine.clone();
         let slots = ["first", "second"].map(|name| json!({"path": format!("make.models.{name}"), "class": "Model", "components": ["transformer"]}));
         let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [{"name": "make", "models": slots}]});
-        let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.join("cozy-runtime")));
+        let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.join("gpu-worker")));
         crate::published::publish_native_generation(&dir.join("gens"), &generation, "acme/two", "0.1.0", &card, "", &native).unwrap();
         let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
         engine.bind_installation(Installation {
@@ -4876,7 +4876,7 @@ mod model_need_tests {
         let slot = quantize["models"].as_array_mut().unwrap().iter_mut().find(|slot| slot["path"] == "quantize.models.source").unwrap();
         slot["default"] = "local/base".into();
         let generation = "b".repeat(32);
-        let native = crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime"));
+        let native = crate::native_executor::NativeExecutor::Strassen(dir.path().join("gpu-worker"));
         crate::published::publish_native_generation(&dir.path().join("gens"), &generation, "_/minimax-h3", "0.1.0", &card, "", &native).unwrap();
         let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
         runs.service.engine.bind_installation(Installation {

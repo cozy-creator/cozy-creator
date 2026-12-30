@@ -863,7 +863,7 @@ mod tests {
         let digest = "a".repeat(64);
         let spec = v1::RunSpec {
             kind: v1::RunKind::Update,
-            payload: Some(v1::Json::parse(r#"{"strassen":"cozy-runtime"}"#).unwrap()),
+            payload: Some(v1::Json::parse(r#"{"strassen":"gpu-worker"}"#).unwrap()),
             inputs: vec![v1::InputFile {
                 field: "strassen".into(),
                 digest: format!("sha256:{digest}"),

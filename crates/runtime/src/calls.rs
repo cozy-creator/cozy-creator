@@ -2739,7 +2739,7 @@ mod wasm_invocable_tests {
             version: "0.1.0".into(),
             application: "wasm:app".into(),
             native_executor: Some(crate::native_executor::NativeExecutor::StrassenWasm {
-                binary: PathBuf::from("/usr/bin/cozy-runtime"),
+                binary: PathBuf::from("/usr/bin/gpu-worker"),
                 multi_call: false,
                 wasm_module: PathBuf::from("/tmp/module.wasm"),
                 wasm_sha256: "a".repeat(64),

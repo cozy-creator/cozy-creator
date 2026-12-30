@@ -1129,6 +1129,7 @@ impl Runs {
                 package: installed.package,
                 release,
                 entrypoints,
+                // Frozen persisted dependency name written by `NativeExecutor::kind_str` (`published.rs`).
                 runtime: (record.dependencies.into_iter())
                     .find(|d| d.name == "cozy-runtime")
                     .map(|d| d.version)

@@ -86,7 +86,7 @@ pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 pub type BuiltinHandler =
     Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>;
 
-/// Configuration for the `cozy-runtime` executor server process.
+/// Configuration for the `gpu-worker` executor server process.
 #[derive(Clone)]
 pub struct ServerConfig {
     /// Fallback planning VRAM budget used when no explicit cap is supplied and live CUDA
@@ -382,7 +382,7 @@ struct LlmTe {
 
 struct LoadedConstruction {
     /// Package application name bound to this construction (`Binding::application`), allowing one
-    /// unified `cozy-runtime` process per GPU lane to serve multiple distinct apps concurrently.
+    /// unified `gpu-worker` process per GPU lane to serve multiple distinct apps concurrently.
     application: String,
     /// Parsed `cozy.package/1` document for this construction's package (if supplied on `Load` or
     /// matched via `describe::interface_for_application`).
@@ -933,7 +933,7 @@ impl PreparedState {
 }
 
 /// Metadata for a loaded weightless construction (e.g. `cozy model quantize` recipes or CPU-only
-/// `#[entrypoint]` workflow packages) inside a unified multi-package `cozy-runtime` process.
+/// `#[entrypoint]` workflow packages) inside a unified multi-package `gpu-worker` process.
 struct WeightlessConstruction {
     application: String,
     package_interface: Option<Value>,
@@ -996,7 +996,7 @@ fn foreign_weights_detail(
     ))
 }
 
-/// Stateful `executor-api` session hosted by `cozy-runtime`.
+/// Stateful `executor-api` session hosted by `gpu-worker`.
 pub struct ExecutorSession {
     config: ServerConfig,
     started: bool,
@@ -2095,7 +2095,7 @@ impl ExecutorSession {
         let runtime_version = if self.config.isolated_custom_gpu_kernel_worker {
             format!("cozy-wasm-gpu-worker/{}", env!("CARGO_PKG_VERSION"))
         } else {
-            format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION"))
+            format!("gpu-worker/{}", env!("CARGO_PKG_VERSION"))
         };
         let parallel_capabilities = if self.config.isolated_custom_gpu_kernel_worker
             || self.active_wasm_sha256.is_some()
@@ -2422,7 +2422,7 @@ impl ExecutorSession {
             if cfg!(any(feature = "cuda", feature = "metal")) || self.active_wasm_sha256.is_some() {
                 String::new()
             } else {
-                "cozy-runtime built without `--features cuda` or `--features metal`; offline planning and IPC contract active"
+                "gpu-worker built without `--features cuda` or `--features metal`; offline planning and IPC contract active"
                     .to_owned()
             };
         let reg = KernelRegistry::native_inventory();
@@ -2431,9 +2431,9 @@ impl ExecutorSession {
             executor: if self.config.isolated_custom_gpu_kernel_worker {
                 "cozy-wasm-gpu-worker"
             } else if self.active_wasm_sha256.is_some() {
-                "cozy-runtime-wasm"
+                "gpu-worker-wasm"
             } else {
-                "cozy-runtime"
+                "gpu-worker"
             },
             target_arch: self.config.target_arch,
             vram_budget_bytes: self.vram_budget_bytes,
@@ -8267,7 +8267,7 @@ fn probe_cuda_runtime_ready(
     let verified_peak = loaded.verified_peak_vram();
     if devices.trim().is_empty() {
         return Err(InvokeError::CudaUnavailable(format!(
-            "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires a CUDA device (Start.devices was empty)",
+            "gpu-worker GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires a CUDA device (Start.devices was empty)",
         )));
     }
     let device_ordinal = parse_first_cuda_device(devices);
@@ -8277,19 +8277,19 @@ fn probe_cuda_runtime_ready(
         Ok(code) => code,
         Err(err) => {
             return Err(InvokeError::CudaUnavailable(format!(
-                "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires live CUDA device {device_ordinal}: {err}",
+                "gpu-worker GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires live CUDA device {device_ordinal}: {err}",
             )));
         }
     };
     let live_arch = resolve_live_sm_arch(live_sm_code, target_arch, target_arch_explicit)
         .map_err(|detail| {
             InvokeError::CudaUnavailable(format!(
-                "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) on CUDA device {device_ordinal}: {detail}",
+                "gpu-worker GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) on CUDA device {device_ordinal}: {detail}",
             ))
         })?;
     let Some(sidecar_path) = discover_sidecar_path(sidecar_override, live_arch) else {
         return Err(InvokeError::CudaUnavailable(format!(
-            "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires precompiled sidecar `{}` for sm_{} (checked --sidecar, COZY_STRASSEN_SIDECAR, STRASSEN_SIDECAR_PATH, executable dir, /usr/local/lib/cozy/strassen, ~/.cozy/runtime/strassen, COZY_KERNEL_CACHE)",
+            "gpu-worker GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires precompiled sidecar `{}` for sm_{} (checked --sidecar, COZY_STRASSEN_SIDECAR, STRASSEN_SIDECAR_PATH, executable dir, /usr/local/lib/cozy/strassen, ~/.cozy/runtime/strassen, COZY_KERNEL_CACHE)",
             live_arch.sidecar_filename(),
             live_arch.sm_code(),
         )));
@@ -9267,7 +9267,7 @@ fn probe_plugin_device(
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     {
         Err(InvokeError::CudaUnavailable(format!(
-            "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
+            "gpu-worker was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
             loaded.variant_name(),
         )))
     }
@@ -10810,7 +10810,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let _tells = yield_sink.clone().map(TellsSlower::through);
     let _copies = yield_sink.clone().map(|sink| TellsCopies::through(sink, session.worker_state(), device, places.clone()));
     let reader_handle = std::thread::Builder::new()
-        .name("cozy-runtime-ipc-reader".into())
+        .name("gpu-worker-ipc-reader".into())
         .spawn(move || {
             loop {
                 match read_frame(&mut reader) {
@@ -15781,7 +15781,7 @@ mod tests {
         assert!(!start_no_wasm.ok);
         assert_eq!(start_no_wasm.code, "wasm_module_required");
 
-        // 2. Shared non-isolated `cozy-runtime` refuses packages declaring
+        // 2. Shared non-isolated `gpu-worker` refuses packages declaring
         //    `uses_custom_gpu_kernels: true` fail-closed.
         let mut shared = ExecutorSession::new(ServerConfig {
             ..ServerConfig::default()
@@ -15795,7 +15795,7 @@ mod tests {
         assert!(!refused.ok);
         assert_eq!(refused.code, "custom_gpu_kernel_isolation_required");
 
-        // 3. Shared non-isolated `cozy-runtime` fails closed on unreadable/invalid
+        // 3. Shared non-isolated `gpu-worker` fails closed on unreadable/invalid
         //    `Start.package_interface` and refuses custom-GPU-kernel `Binding.package_interface`
         //    in `on_load`.
         let bad_iface = shared.on_start(executor_api::Start {

@@ -1,7 +1,7 @@
 //! Lean invocation environment (`InvocationEnv<'a>`) and direct execution outcome
 //! (`ExecOutcome<T>`) for host `#[entrypoint]` execution (`HostAuthorSession`).
 //!
-//! Strictly `#![forbid(unsafe_code)]`, zero `cozy-runtime` dependency.
+//! Strictly `#![forbid(unsafe_code)]`, zero `gpu-worker` dependency.
 
 #![forbid(unsafe_code)]
 

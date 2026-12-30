@@ -18,7 +18,7 @@ use crate::entrypoint_pkg::PrepareMeta;
 use crate::error::{ModelError, Result};
 use crate::prepare::{normalize_request_for_spec, take_wire_field};
 
-/// Declarative runtime-boundary wire options handled ONCE by `cozy-runtime` / `strassen-model`
+/// Declarative runtime-boundary wire options handled ONCE by `gpu-worker` / `strassen-model`
 /// before decoding the entrypoint's typed `ModelInputs` struct — keeping 100% of request JSON
 /// parsing out of model crates while preserving exact published `ModelSpec` / `WireSchema` hashes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

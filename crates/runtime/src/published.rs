@@ -1,7 +1,7 @@
 //! Published packages and their models, prepared from a Hub by name (th-245) and reused:
 //! held installations and anonymous model resolutions avoid Hub reads. Capability-backed model
 //! reads verify their current root authority before reusing local bytes. Every package runs
-//! natively via Strassen (`cozy-runtime`) with zero Python and zero `uv`.
+//! natively via Strassen (`gpu-worker`) with zero Python and zero `uv`.
 use crate::{
     stored,
     gpu_service::{Plan, Pool, ModelGrant},
@@ -1396,7 +1396,7 @@ impl Publisher {
             .find(|dir| dir.join(CARD).is_file())
     }
 
-    /// The installation alias of `release` when executed by a native Rust binary (`cozy-runtime`):
+    /// The installation alias of `release` when executed by a native Rust binary (`gpu-worker`):
     /// keyed by native executor binary. A built-in's has no release: a newer Cozy goes on with it.
     fn native_release_alias(
         &self,
@@ -1834,7 +1834,7 @@ impl Publisher {
     }
 
     /// Zero-`uv`, zero-Python installation fast path for packages served by native Rust executors
-    /// (`cozy-runtime`). Skips PyTorch base installation, wheel downloads, `uv venv`,
+    /// (`gpu-worker`). Skips PyTorch base installation, wheel downloads, `uv venv`,
     /// `uv sync`, and Python runtime description completely.
     #[allow(clippy::too_many_arguments)]
     fn install_native(
@@ -2559,7 +2559,7 @@ fn stale(read_ms: i64) -> bool {
 
 /// The machine's GPUs as a held resolution is keyed by: how many, what they run, and whether
 /// multi-GPU gang scheduling is active for this plan (separating legacy single-lane cached
-/// `degree=1` plans from multi-lane `cozy-runtime` Ulysses gang plans).
+/// `degree=1` plans from multi-lane `gpu-worker` Ulysses gang plans).
 fn machine_row(gpu: &Pool, multi_gpu_group: bool) -> String {
     if multi_gpu_group {
         format!("{}x{:?}:mg=1", gpu.width(), gpu.gpus(gpu.width() as u32))
@@ -2936,10 +2936,10 @@ fn combine_needs_rules(existing: Option<&str>, incoming: Option<&str>) -> Option
 /// (`accelerator: false` with non-empty `calls` to internal GPU tasks — e.g.
 /// `_/moss-image/generate` / `image` -> `text_to_image`, `_/minimax-h3/upscale` -> `regenerate_shot`,
 /// `_/minimax-h3/generate` / `edit` -> `fl2va_segment` / `ref2va_segment`) when publishing a native
-/// Strassen (`cozy-runtime`) generation.
+/// Strassen (`gpu-worker`) generation.
 ///
 /// In Python, these CPU parents ran Python orchestration code that invoked internal GPU children
-/// via `ChildCall` RPC. In Strassen zero-Python, `cozy-runtime` executes the full pipeline
+/// via `ChildCall` RPC. In Strassen zero-Python, `gpu-worker` executes the full pipeline
 /// directly on GPU, so Engine must resolve and bind the child GPU models onto the parent's `Load`
 /// command and allocate a GPU for it.
 ///
@@ -3550,7 +3550,7 @@ pub(crate) fn publish_generation(dir: &Path, record: &Value) -> Result<(), Failu
 }
 
 /// Write an atomic zero-`uv`, zero-Python generation directory for a native Rust executor
-/// (`cozy-runtime`). Only the atomic `generation.json` rename makes it resolvable by
+/// (`gpu-worker`). Only the atomic `generation.json` rename makes it resolvable by
 /// [`crate::catalog::Catalog::resolve`].
 pub(crate) fn publish_native_generation(
     generations: &Path,
@@ -4164,7 +4164,7 @@ fn fits_this_cozy(package: &str, release: &str, interface: &Value) -> Result<(),
     }
 }
 
-/// Installation alias for a native Rust executor (`cozy-runtime`) at `(origin, package, release)`.
+/// Installation alias for a native Rust executor (`gpu-worker`) at `(origin, package, release)`.
 /// Versioned as `native-v1:` so stale cached native installations are invalidated for both pinned
 /// and unpinned requests.
 fn is_weightless_wasm_interface(interface: &Value) -> bool {
@@ -4316,7 +4316,7 @@ mod tests {
     #[test]
     fn unpinned_native_lookup_ignores_stale_aliases_and_matches_native_v1() {
         let dir = tempfile::tempdir().unwrap();
-        let fake_bin = dir.path().join("cozy-runtime");
+        let fake_bin = dir.path().join("gpu-worker");
         fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {
@@ -4459,7 +4459,7 @@ mod tests {
         assert_eq!(card_wasm_sha256(&card_bytes).as_deref(), Some(wasm_sha.as_str()));
 
         // StrassenWasm alias changes when wasm_sha256 changes, and Catalog::resolve verifies module.wasm.
-        let bin = dir.path().join("cozy-runtime");
+        let bin = dir.path().join("gpu-worker");
         fs::write(&bin, b"#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {
@@ -4589,7 +4589,7 @@ mod tests {
     fn minimax_h3_keeps_its_application_after_engine_promotes_real_child_models() {
         let package = "_/minimax-h3";
         let doc = api::builtins::find(package).unwrap().interface_value();
-        let native = NativeExecutor::Strassen("cozy-runtime".into());
+        let native = NativeExecutor::Strassen("gpu-worker".into());
         assert_eq!(api::interface::application(&doc), Some("h3:app"));
         let promoted = execution_interface(package, &doc, Some(&native)).unwrap();
         for function in ["generate", "edit"] {

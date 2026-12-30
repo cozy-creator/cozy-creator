@@ -265,7 +265,7 @@ impl Pool {
     /// staging and runtime heap (`MG-1`, D2).
     const MIN_HOST_OVERHEAD_BYTES: u64 = 2 * (1 << 30);
 
-    /// Maximum optional per-rank host-RAM credit ceiling (bytes) for a Strassen (`cozy-runtime`)
+    /// Maximum optional per-rank host-RAM credit ceiling (bytes) for a Strassen (`gpu-worker`)
     /// job (`Invoke.host_ram_credit_bytes`). Workers may cache evictable pinned host weights up
     /// to this ceiling when uncontended and trim back toward their committed floor under sharing.
     pub(super) fn plan_strassen_host_ram_credit_bytes(&self, plan: &Plan) -> u64 {

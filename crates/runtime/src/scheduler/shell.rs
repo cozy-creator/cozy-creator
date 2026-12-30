@@ -457,10 +457,10 @@ impl SpawnedWorker {
     }
 }
 
-/// Pluggable worker spawner separating real OS `cozy-runtime` spawns from deterministic mock tests.
+/// Pluggable worker spawner separating real OS `gpu-worker` spawns from deterministic mock tests.
 pub(crate) trait WorkerSpawner: Send + Sync + 'static {
     /// Whether an embedded/configured Strassen runtime binary is available to spawn permanent
-    /// workers. Returns `false` in unit tests without `cozy-runtime` so GPUs register immediately
+    /// workers. Returns `false` in unit tests without `gpu-worker` so GPUs register immediately
     /// without mutating `worker-incarnations.json`.
     fn has_runtime(&self) -> bool {
         true
@@ -470,7 +470,7 @@ pub(crate) trait WorkerSpawner: Send + Sync + 'static {
     /// Spawn one permanent 1-GPU worker sealed to `gpu` (`CUDA_VISIBLE_DEVICES=<gpu_uuid>`,
     /// `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `NCCL_*=0`, `--worker-incarnation <incarnation>`).
     /// Return `Ok(None)` ONLY when no Strassen runtime binary is available (unit tests without
-    /// embedded `cozy-runtime`), keeping the GPU available for exclusive-lease jobs.
+    /// embedded `gpu-worker`), keeping the GPU available for exclusive-lease jobs.
     fn spawn_worker(
         &self,
         gpu: &PhysicalGpuId,
@@ -588,9 +588,9 @@ struct WorkerClient {
     started_context: Arc<Mutex<Option<Start>>>,
     /// True once at least one call has begun on this worker incarnation (`P1-1`).
     reused: Arc<AtomicBool>,
-    /// Native constructions currently loaded in `cozy-runtime` (`constructions`/`weightless_constructions`; preserved across `Start`).
+    /// Native constructions currently loaded in `gpu-worker` (`constructions`/`weightless_constructions`; preserved across `Start`).
     loaded: Arc<Mutex<BTreeSet<String>>>,
-    /// `.wasm` constructions currently loaded in `cozy-runtime` (`wasm_constructions`; preserved
+    /// `.wasm` constructions currently loaded in `gpu-worker` (`wasm_constructions`; preserved
     /// across `Start` switches and pruned on `Release` or worker-reported cache eviction).
     wasm_loaded: Arc<Mutex<BTreeSet<String>>>,
     /// Constructions with an in-flight or unconfirmed `Release`; cleared once a FIFO `Hello`
@@ -5323,7 +5323,7 @@ mod tests {
             };
 
             let hello = Hello {
-                runtime_version: "cozy-runtime/0.29.0-mock".into(),
+                runtime_version: "gpu-worker/0.29.0-mock".into(),
                 sealed: imposed,
                 option_b_worker: 1,
                 gpu_uuid: override_uuid.unwrap_or_else(|| gpu.as_str().to_owned()),
@@ -5351,7 +5351,7 @@ mod tests {
             let (ans_tx, ans_rx) = mpsc::channel::<Answer>();
             let live_comms = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
 
-            // Serial worker command thread (models `cozy-runtime/server.rs`).
+            // Serial worker command thread (models `gpu-worker/server.rs`).
             let (g_cmd, pw_cmd, inits_cmd, invokes_cmd, gate_cmd, live_cmd, req_gates_cmd) = (
                 g_clone.clone(), Arc::clone(&peer_write), Arc::clone(&inits_seen),
                 Arc::clone(&invokes_seen), Arc::clone(&gate), Arc::clone(&live_comms),
@@ -5571,7 +5571,7 @@ mod tests {
                 }
             });
 
-            // Out-of-band IPC reader thread (models `cozy-runtime/server.rs`).
+            // Out-of-band IPC reader thread (models `gpu-worker/server.rs`).
             std::thread::spawn(move || {
                 let mut reader = seam::FrameReader::default();
                 let send_frame = |f: &Frame| serde_json::to_vec(f).ok().is_some_and(|b| seam::write_body(&mut peer_write.lock().unwrap(), &b).is_ok());

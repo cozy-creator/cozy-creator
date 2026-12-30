@@ -3422,7 +3422,7 @@ mod tests {
             crate::held_models::Pulled { model: "author/held".into(), release: "0.1.0".into(), lane: "bf16".into(), tree }.record(store, &origin, true).unwrap();
             let card = serde_json::json!({"format": "cozy.package.interface/1", "application": "held:app", "entrypoints": [
                 {"name": "run", "accelerator": false, "models": [{"path": "run.models.model", "class": "Model", "components": ["transformer"]}]}]});
-            let (generation, runtime) = ("b".repeat(32), dir.path().join("cozy-runtime"));
+            let (generation, runtime) = ("b".repeat(32), dir.path().join("gpu-worker"));
             std::fs::write(&runtime, b"#!/bin/sh\n").unwrap();
             #[cfg(unix)]
             std::fs::set_permissions(&runtime, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -3579,7 +3579,7 @@ mod tests {
         let (header, tree) = held("author/private");
         let card = serde_json::json!({"format": "cozy.package.interface/1", "application": "held:app", "entrypoints": [
             {"name": "run", "accelerator": false, "models": [{"path": "run.models.model", "class": "Model", "components": ["transformer"]}]}]});
-        let (generation, runtime) = ("b".repeat(32), dir.path().join("cozy-runtime"));
+        let (generation, runtime) = ("b".repeat(32), dir.path().join("gpu-worker"));
         std::fs::write(&runtime, b"#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&runtime, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();

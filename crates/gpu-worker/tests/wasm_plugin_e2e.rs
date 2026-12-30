@@ -365,7 +365,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
     let start_reply: Frame =
         serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
     assert!(start_reply.ok, "start failed: {start_reply:?}");
-    assert_eq!(start_reply.fields["executor"], "cozy-runtime-wasm");
+    assert_eq!(start_reply.fields["executor"], "gpu-worker-wasm");
     assert_eq!(start_reply.fields["wasm_sha256"], wasm_sha);
     assert_eq!(start_reply.fields["wasm_wit"], WIT_PACKAGE_CONTRACT_VERSION);
     assert_eq!(start_reply.fields["wasm_cache_hit"], false);

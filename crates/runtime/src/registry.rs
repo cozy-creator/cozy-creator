@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn builtins_rejects_single_invalid_sibling_without_caching_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("cozy-runtime");
+        let bin = dir.path().join("gpu-worker");
         let counter = dir.path().join("count");
 
         let bad_doc = json!({

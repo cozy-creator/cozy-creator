@@ -18,11 +18,13 @@ fn main() -> std::process::ExitCode {
     let mut raw_args = std::env::args_os();
     let _exe = raw_args.next();
     let mut peek_args = raw_args.peekable();
-    // Temporary 1-release incoming rolling-upgrade bridge (`xs-301`): all outbound callers invoke
-    // `__gpu_worker`, while accepting incoming `__cozy_runtime` lets existing `0.30.0-rc.*`
-    // binaries running `cozy update` / `cozy machine update --engine` / `rc_autoupdate` probe
-    // `--print-kernel-pins` and `--check-sidecar-abi` on the new binary without failing closed.
-    // Remove in Phase 2 / before the v0.1.0 cut.
+    // Incoming upgrade bridge (`xs-301`): all outbound callers invoke `__gpu_worker`, while
+    // accepting incoming `__cozy_runtime` preserves direct upgrades from already-installed
+    // `v0.1.0` binaries. On any GPU host, `v0.1.0` runs
+    // `<candidate> __cozy_runtime --print-kernel-pins` (and `--check-sidecar-abi`) before
+    // swapping (`cozy update`, `cozy machine update`, and RC auto-update) and refuses the swap
+    // with `kernel_pins_probe_failed` without it. Retire this arm once direct upgrades from
+    // `v0.1.0` are no longer supported (e.g., `v0.2.0`).
     if peek_args.peek().is_some_and(|arg| {
         matches!(
             arg.to_str(),

@@ -115,7 +115,7 @@ struct Cli {
     #[arg(long = "describe", hide = true)]
     describe: bool,
 
-    /// Print the native CUDA kernel inventory for `--arch` (reused from `cozy-runtime/kernels/csrc/`).
+    /// Print the native CUDA kernel inventory for `--arch` (built from `crates/strassen-kernels/csrc/`).
     #[arg(long)]
     kernels: bool,
 
