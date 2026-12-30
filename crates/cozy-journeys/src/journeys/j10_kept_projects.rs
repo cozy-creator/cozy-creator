@@ -444,7 +444,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let (state, facts) = (at.join("root/var/lib/cozy/machine/idle.json"), at.join("root/run/cozy/bootstrap/readiness.json"));
     std::fs::write(&state, json!({"idle_since_ms": 1, "last_job_ended_ms": 1, "released": true}).to_string())?;
     let mut said: Value = serde_json::from_slice(&std::fs::read(&facts)?).map_err(|e| failed(format!("{}: {e}", facts.display())))?;
-    *said.pointer_mut("/runtime_gpus/0/device_uuid").ok_or_else(|| failed(format!("no card in {said}")))? = "GPU-of-another-host".into();
+    *said.pointer_mut("/runtime_gpus/0/device_uuid").ok_or_else(|| failed("no card in the readiness facts"))? = "GPU-of-another-host".into();
     std::fs::remove_file(&facts)?;
     std::fs::write(&facts, said.to_string())?;
     rental.start()?;
