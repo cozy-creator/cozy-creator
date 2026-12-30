@@ -8448,14 +8448,14 @@ impl Walk {
         }
         tools::past_end(&mut pieces, canvas.fps);
         let project = self.project.clone();
-        let (cut, fps) = (name.to_owned(), canvas.fps);
+        let cut = name.to_owned();
         let written = async {
             let (_, ffprobe) = self.host.ffmpeg().await?;
             let access = vault::admit_work(&project).await?;
             tokio::task::spawn_blocking(move || {
                 // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
                 let _access = access.here();
-                tools::timeline(&ffprobe, &project.folder, &pieces, fps, &cut)
+                tools::timeline(&ffprobe, &project.folder, &pieces, &canvas, &cut)
             }).await.map_err(|e| unfinished(&e, "edit_cut"))?
         }.await;
         if let Err(error) = written {

@@ -140,7 +140,7 @@ import {
 } from "./draftTakes"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
 import { indefiniteArticle, isEditPlate, mentionsIn, mentionsMoved, mentionsSaid, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
-import { clipOf, wire } from "./timeline/model"
+import { clipOf, cutFields, cutShape } from "./timeline/model"
 import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
@@ -1168,6 +1168,7 @@ export class CanvasStore {
     const fields = asset && makes(rec) ? fieldsOf(asset, tools) : []
     const control = fields.find((held) => held.type === "shape")
     if (!asset || !control) return {}
+    if (isEdit(asset)) return { ratio: ratioOf(cutShape(asset.timeline?.tracks[0]?.clips ?? [])) }
     if (!control.auto) return { ratio: heldTo(control, ratioOf(control.default) ?? 1) }
     const kind = lookupTool(tools, asset.tool, asset.kind)?.makes ?? asset.kind
     const shapeOf = (mention: string, media: string[]) => {
@@ -6151,7 +6152,7 @@ export class CanvasStore {
       const taken = given.flatMap((name) => clipOf(this, name, asset.timeline?.fps ?? 24) ?? [])
       if (taken.length < given.length) this.here("Only videos and images can go on a Timeline")
       if (!taken.length) return
-      void this.setFields(target, { timeline: wire([...clips, ...taken]) })
+      void this.setFields(target, cutFields(clips, [...clips, ...taken], this.valueOf(target, "aspect_ratio")))
       this.join(target)
       return
     }

@@ -4,12 +4,13 @@ import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
 import { autoWords, shapeFallback, shortAutoWords } from "../cardViewModel"
 import { useCanvasStore } from "../context"
-import { fieldsOf, shapeNear } from "../controls"
+import { fieldsOf, isEdit, shapeNear } from "../controls"
 import { type FocusResizeStage, useFocusResize } from "../FocusFrame"
 import { computeCenterFitResize, ratioBoundsOf } from "../focusResizeMath"
 import { ratioWords } from "../ratios"
 import { isRatio, reshapes } from "../shown"
 import type { NodeRecord } from "../state"
+import { cutShape } from "../timeline/model"
 
 /** The corner changes output shape smoothly around Focus's center within its tool's bounds, committing once on release. */
 export function CornerResize({ name, view, width }: { name: string; view: NodeRecord; width: number }) {
@@ -18,7 +19,9 @@ export function CornerResize({ name, view, width }: { name: string; view: NodeRe
   const focusResizeRef = useRef(focusResize)
   focusResizeRef.current = focusResize
   const tools = useSignal(store.tools)
-  const control = view.asset && reshapes(view) ? fieldsOf(view.asset, tools).find((held) => held.type === "shape") : undefined
+  // A Timeline's film is made again in whatever shape it's given, and it always says which.
+  const cut = isEdit(view.asset)
+  const control = view.asset && (cut || reshapes(view)) ? fieldsOf(view.asset, tools).find((held) => held.type === "shape") : undefined
   const ratios = (control?.ratios ?? []).filter(isRatio)
   const resizable = Boolean(control && ratios.length !== 1)
   const dynamic = Boolean(control?.auto) && ratios.length !== 1
@@ -26,7 +29,7 @@ export function CornerResize({ name, view, width }: { name: string; view: NodeRe
   const held = control ? store.valueOf(name, control.field) : undefined
   const override = isRatio(held) ? held : null
   const hasOverride = held !== undefined && held !== null && held !== ""
-  const badge = Boolean(control && view.ui.hereWords && (view.asset?.kind === "image" || view.asset?.kind === "video"))
+  const badge = Boolean(control && (cut || (view.ui.hereWords && (view.asset?.kind === "image" || view.asset?.kind === "video"))))
 
   type ActiveDrag = {
     pointerId: number
@@ -45,7 +48,7 @@ export function CornerResize({ name, view, width }: { name: string; view: NodeRe
 
   const drag = useRef<ActiveDrag | null>(null)
   const [nearest, setNearest] = useState<string | null>(null)
-  const said = nearest ?? override
+  const said = nearest ?? override ?? (cut ? cutShape(view.asset?.timeline?.tracks[0]?.clips ?? []) : null)
   const label = said ? ratioWords(said) : dynamic ? shortAutoWords(view) : ratioWords(defaultShape)
 
   const beginDrag = (active: ActiveDrag): boolean => {
@@ -179,7 +182,7 @@ export function CornerResize({ name, view, width }: { name: string; view: NodeRe
           }
         >
           {label}
-          {hasOverride && (
+          {hasOverride && !cut && (
             <button
               type="button"
               className="ratio-clear canvas-control"

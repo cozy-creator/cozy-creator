@@ -857,6 +857,10 @@ out?: number | null,
  */
 frames?: number | null,
 /**
+ * None: as its Edit's `framing`.
+ */
+framing?: Framing | null,
+/**
  * On a version's clip: the file it cut.
  */
 sha256?: string | null, };
@@ -893,6 +897,10 @@ out?: number | null,
  * A still's duration. None: 3 s.
  */
 frames?: number | null,
+/**
+ * None: as its Edit's `framing`.
+ */
+framing?: Framing | null,
 /**
  * On a version's clip: the file it cut.
  */
@@ -1346,6 +1354,11 @@ export type FoundPackage = { package: string, latest_release: string | null, cre
  * Authoritative update time when the Hub provides it.
  */
 updated_at?: string | null, };
+
+/**
+ * How a clip of another shape lies in its Edit's frame: over all of it, cropped at the middle, or whole, with black beside it.
+ */
+export type Framing = "fill" | "fit";
 
 /**
  * `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). The model of every chat box

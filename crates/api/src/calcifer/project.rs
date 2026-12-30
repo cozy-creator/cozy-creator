@@ -996,6 +996,16 @@ pub struct Track {
     pub clips: Vec<Clip>,
 }
 
+/// How a clip of another shape lies in its Edit's frame: over all of it, cropped at the middle, or whole, with black beside it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "lowercase")]
+pub enum Framing {
+    #[default]
+    Fill,
+    Fit,
+}
+
 /// A clip: an asset, and the part of it. Its place in the list is its place on the track, with no gaps. Points are frames at the Edit's rate.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1011,6 +1021,9 @@ pub struct Clip {
     /// A still's duration. None: 3 s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames: Option<u64>,
+    /// None: as its Edit's `framing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<Framing>,
     /// On a version's clip: the file it cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,

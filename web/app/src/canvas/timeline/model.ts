@@ -1,9 +1,10 @@
 // An Edit as the box holds it: clips end to end on one track, every point a whole frame at the edit's rate. No gaps and no overlaps
 // can be written, since a clip has no place of its own: where it sits is the sum of what's before it. Time runs left to right at one scale.
-import type { Asset, Clip, ClipNow } from "../../api/calcifer"
+import type { Asset, Clip, ClipNow, Framing } from "../../api/calcifer"
 import type { CanvasStore } from "../CanvasStore"
 import { baseOf, frameParts, frameRate, framesIn } from "../ranges"
-import { shownOf, valueIn } from "../shown"
+import { ratioWords } from "../ratios"
+import { isRatio, ratioOf, shownOf, valueIn } from "../shown"
 
 /** How long a still lasts until a handle says otherwise, as Calcifer reads one with no `frames`. */
 export const STILL_S = 3
@@ -35,6 +36,38 @@ export interface Placed {
   x: number
   w: number
 }
+
+/** The first clip whose size is known: what a cut's own size is read from. */
+const measured = (clips: ClipNow[]) => clips.find((clip) => clip.width && clip.height)
+
+/** An Edit's shape while it has none of its own: the standard ratio nearest its first clip's, 16:9 with none. */
+export function cutShape(clips: ClipNow[]): string {
+  const first = measured(clips)
+  return first ? ratioWords(first.width! / first.height!) : "16:9"
+}
+
+/** What's written as a cut goes from `before` to `after`. With no shape of its own yet (`shape`), its first clip gives it one, once:
+ *  from then on clips come and go in it, and only the person changes it. */
+export function cutFields(before: ClipNow[], after: ClipNow[], shape: unknown): { timeline: ReturnType<typeof wire>; aspect_ratio?: string } {
+  const gives = isRatio(shape) ? undefined : [before, after].find(measured)
+  return { timeline: wire(after), ...(gives ? { aspect_ratio: cutShape(gives) } : {}) }
+}
+
+/** How far a clip's shape may be from its frame's and still be it, as models round their sizes (Calcifer's `ROUNDED`). */
+const ROUNDED = 0.03
+const roundsTo = (clip: ClipNow, aspect: number) => Boolean(clip.width && clip.height && Math.abs(clip.width / clip.height / aspect - 1) <= ROUNDED)
+
+/** The film's own shape: its frame's, or its first clip's where that is of this shape and sets the size (Calcifer's `Canvas::edit_size`). */
+export function filmAspect(shape: string, clips: ClipNow[], resolution: unknown): number {
+  const aspect = ratioOf(shape) ?? 16 / 9
+  const first = measured(clips)
+  if (!first || resolution || !roundsTo(first, aspect) || first.width! % 2 || first.height! % 2) return aspect
+  return first.width! / first.height!
+}
+
+/** How `clip` lies in a frame of `aspect`: one of its shape fills it either way. */
+export const liesIn = (clip: ClipNow | undefined, framing: Framing, aspect: number): Framing =>
+  clip && !roundsTo(clip, aspect) ? (clip.framing ?? framing) : "fill"
 
 export interface Layout {
   placed: Placed[]
@@ -125,8 +158,9 @@ export const wire = (clips: ClipNow[]) => ({
   tracks: [
     {
       clips: clips.map((clip): Clip => {
-        if (isStill(clip)) return { clip: clip.clip, ...(clip.frames == null ? {} : { frames: clip.frames }) }
-        return { clip: clip.clip, ...(clip.in ? { in: clip.in } : {}), ...(clip.out == null ? {} : { out: clip.out }) }
+        const framing = clip.framing ? { framing: clip.framing } : {}
+        if (isStill(clip)) return { clip: clip.clip, ...(clip.frames == null ? {} : { frames: clip.frames }), ...framing }
+        return { clip: clip.clip, ...(clip.in ? { in: clip.in } : {}), ...(clip.out == null ? {} : { out: clip.out }), ...framing }
       }),
     },
   ],

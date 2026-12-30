@@ -502,6 +502,7 @@ fn compact(fields: &Map<String, Value>) -> Map<String, Value> {
         "height",
         "resolution",
         "aspect_ratio",
+        "framing",
         "megapixels",
         "frames",
         "num_frames",
