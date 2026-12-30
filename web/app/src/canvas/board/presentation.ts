@@ -20,6 +20,7 @@ import { shortFailureSummary } from "../FailedTakePanel"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
 import type { Installing } from "../../panels/machines/activity"
+import { machineInWords } from "../../panels/machines/words"
 import { settled } from "../../panels/runs/words"
 import { type NodeState, viewState } from "../StateDot"
 import { aspectOf, displayAspect, HEAD, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf, whyFailed } from "../shown"
@@ -239,7 +240,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const continued = pickup && store.mentionOf(pickup.take.replace(/^<|>$/g, ""), name)
   const from = continued && continued.name !== name ? `from ${continued.name}` : ""
   let note = ""
-  if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
+  if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${machineInWords(shown.machine)}` : "Stored on another computer"
   else if (coming) note = "Uploading the file"
   else if (!output && asset?.fields?.character) {
     const count = characterOf(valueIn(view, "character"))?.raws.length

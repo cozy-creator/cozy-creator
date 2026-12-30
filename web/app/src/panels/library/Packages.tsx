@@ -10,6 +10,7 @@ import { useSignal } from "../../ui/signal"
 import { Confirm, Failure, Section, useAsk, useDevMode, useSignedIn } from "../common"
 import { shown, stamp } from "../format"
 import { OnMachine } from "../machines/OnMachine"
+import { called } from "../machines/words"
 import { LibraryFrame } from "./Library"
 import { ended, follow, updating as cozyUpdating, updatingWords } from "./updating"
 import { useOffsetList } from "./usePagedList"
@@ -379,7 +380,7 @@ function Remove({ name, onHub }: { name: string; onHub: boolean }) {
         <select className="field" aria-label="Machine to remove it from" value={on} onChange={(event) => setChosen(event.target.value)}>
           {machines.map((machine) => (
             <option key={machine.name} value={machine.name}>
-              {machine.name}
+              {called(machine)}
             </option>
           ))}
         </select>
@@ -414,6 +415,7 @@ export function PackageDrawer() {
   const navigate = useNavigate()
   const to = useTo()
   const id = useProjectId()
+  const dev = useDevMode()
   const signedIn = useSignedIn()
   const name = useParams().name ?? ""
   const { data, error } = useQuery({ queryKey: ["package", name], queryFn: ({ signal }) => client.package(name, signal) })
@@ -437,7 +439,7 @@ export function PackageDrawer() {
         <Section title="Functions">
           <ul className="rows choose">
             {target?.functions?.map((choice) => {
-              const runnable = id ? `${to("new")}?target=${encodeURIComponent(`${name}/${choice.function}`)}` : null
+              const runnable = dev && id ? `${to("new")}?target=${encodeURIComponent(`${name}/${choice.function}`)}` : null
               return (
                 <li className="heldrow" key={choice.function}>
                   <span className="nm">{choice.function}</span>

@@ -19,8 +19,9 @@ import { Checks, Spec } from "./RenderHere"
 import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingGpus, doingOf, fetchesWords, fractionOf, gpuLabel, type GpuSegment, isTargetCanceling, KINDS, namedOf, onlyBrings, operationCancelTargets, operationName, operationWords, runCancelTarget, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitingWords, waits, working, withFiles } from "./activity"
 import type { MachinesAsk } from "./Machines"
 import { useMachinesTold } from "./told"
+import { EndButton } from "./End"
 import { Stop } from "./Stop"
-import { called, endsWords, gpusWords, isMachineBusy, slowWords, stableName, stateWords } from "./words"
+import { called, endsWords, gpusWords, isMachineBusy, machineInWords, slowWords, stableName, stateWords } from "./words"
 import "./MachineTabs.css"
 
 type Mark = "broken" | "slow" | "up" | "download" | "upload" | "install" | "work" | "idle" | "preload"
@@ -262,7 +263,7 @@ function SpeculativeRow({ item }: { item: SpeculativePreload }) {
 }
 
 /** What a machine is working on, under its chip, as Chrome's downloads under its button (Paul 11-16): each thing a line with how far it
- *  is, then its Render here and Details. On a project that isn't read, no Render here: a locked one says how to get it (cl-1099). Open
+ *  is, then its Render here, Details and a rental's End. On a project that isn't read, no Render here: a locked one says how to get it (cl-1099). Open
  *  until a press elsewhere or Escape. */
 function Activity({
   machine,
@@ -331,9 +332,12 @@ function Activity({
   const showSegmentHead = (segment: GpuSegment<Doing>) =>
     segment.kind === "gpu" || hasGpuSegments || segment.items.some((item) => item.kind !== "boot" && item.kind !== "hold")
   const details = (
-    <Link className="more" to={to(`machines/${encodeURIComponent(stableName(machine))}`)} onClick={close}>
-      Details
-    </Link>
+    <>
+      <Link className="more" to={to(`machines/${encodeURIComponent(stableName(machine))}`)} onClick={close}>
+        Details
+      </Link>
+      {machine.kind === "rental" && <EndButton machine={machine} />}
+    </>
   )
   return (
     <m.div
@@ -341,7 +345,7 @@ function Activity({
       data-exiting={isPresent ? undefined : ""}
       ref={held}
       role="dialog"
-      aria-label={`What ${called(machine)} is doing`}
+      aria-label={`What ${machineInWords(called(machine))} is doing`}
       initial={{ opacity: 0, y: -6, scale: 0.97 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, y: -4, scale: 0.97 }}

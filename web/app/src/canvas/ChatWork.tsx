@@ -4,7 +4,7 @@ import type { Agreed, Called, WorkAsks } from "../api/calcifer"
 import { machinesQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { usdAnHour } from "../panels/format"
-import { called } from "../panels/machines/words"
+import { called, machineInWords } from "../panels/machines/words"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
 import { type Card, NewRental } from "./RenderOnNew"
@@ -59,7 +59,7 @@ export function Asks({ name, answer, asks, saying, changed }: { name: string; an
   const where = machines.map((machine) => {
     const held = data?.machines.find((other) => other.name === machine)
     const price = held?.rental ? ` (rented, ${usdAnHour(held.rental.usd_micros_per_hour)}/h)` : ""
-    return `${machine === "local" ? "this computer" : held ? called(held) : machine}${price}`
+    return `${machineInWords(held ? called(held) : machine)}${price}`
   })
   const homeless = renders.length > 0 && !where.length
   return (

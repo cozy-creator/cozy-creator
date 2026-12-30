@@ -1,4 +1,4 @@
-/* A machine's drawer (cl-1100): its GPUs, disk, queue, packages and models, each a section. */
+/* A machine's drawer (cl-1100): its queue, GPUs, disk, packages and models, each a section. */
 .drawer-body {
   --dpart-models: var(--mak);
   --dpart-environments: #a8661c;

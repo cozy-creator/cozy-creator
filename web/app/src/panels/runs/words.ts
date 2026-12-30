@@ -1,8 +1,28 @@
-import type { Progress, Retry, Run, Stalled } from "../../api/calcifer"
+import type { Progress, Queued, Retry, Run, Stalled } from "../../api/calcifer"
+import type { Project } from "../../types"
 import { ordinal, percentOf, shown, span } from "../format"
+import { machineInWords } from "../machines/words"
 import stages from "./stages.json"
 
 export const settled = (run: Run) => run.status === "completed" || run.status === "failed" || run.status === "canceled"
+
+/** Each run by the box it makes, as the open project lists it: what's making now, its takes asked for, and the run behind each version. */
+export function boxesOf(project: Project | undefined): Map<number, string> {
+  const boxes = new Map<number, string>()
+  for (const asset of project?.assets ?? []) {
+    for (const version of asset.prefixes ?? []) if (version.run != null) boxes.set(version.run, asset.name)
+    for (const take of asset.takes ?? []) if (take.run != null) boxes.set(take.run, asset.name)
+    for (const number of asset.making ?? []) boxes.set(number, asset.name)
+  }
+  return boxes
+}
+
+/** The renders `project` still has to send, in their order: no run names them yet, so no list of runs has them. */
+export const unsent = (project: Pick<Project, "queue"> | undefined): Queued[] => (project?.queue ?? []).filter((item) => item.run == null)
+
+/** Why one of them waits, as far as it's known. */
+export const unsentWords = (item: Queued): string =>
+  item.no_machine?.line ?? item.no_room?.why ?? item.asks?.line ?? (item.fetching ? `Downloading ${item.fetching}` : item.rewriting ? "Its prompt is rewritten first" : "")
 
 /** What names it anywhere (cl-987): `SE-5`, its project's key and its number there. */
 export const runName = (run: Run) => run.name || String(run.number)
@@ -28,7 +48,7 @@ export const statusClass = (run: Run) =>
 /** How long it stopped, and where: by the minute. */
 export function stalledWords(stalled: Stalled, now: number): string {
   const minutes = Math.floor(Math.max(0, now - stalled.since_ms) / 60_000)
-  return `No progress for ${span(minutes * 60)} on ${stalled.machine}`
+  return `No progress for ${span(minutes * 60)} on ${machineInWords(stalled.machine)}`
 }
 
 /** The positive seconds the run has left, as Calcifer estimates them for every client. */

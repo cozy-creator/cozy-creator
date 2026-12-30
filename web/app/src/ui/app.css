@@ -4811,6 +4811,10 @@ p.warn.slow {
   gap: 6px;
   cursor: pointer;
 }
+/* A rental's End, away from them. */
+.checks > .tb.danger {
+  margin-left: auto;
+}
 .checks button.more {
   padding: 0;
   border: 0;

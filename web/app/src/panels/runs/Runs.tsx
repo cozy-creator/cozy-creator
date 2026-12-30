@@ -4,25 +4,15 @@ import { Link, useSearchParams } from "react-router-dom"
 import { machinesQuery, projectQuery, runsInfiniteQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useTo } from "../../app/Shell"
-import type { Run } from "../../api/calcifer"
-import type { Project } from "../../types"
-import { Bar, Failure, useNow } from "../common"
+import type { Queued, Run } from "../../api/calcifer"
+import { focusedAssetPath } from "../../canvas/focusedRename"
+import { Bar, Failure, useDevMode, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
-import { progressWords, runName, runTime, settled, stalledWords, statusClass, statusWord, target } from "./words"
+import { shownMachine } from "../machines/words"
+import { boxesOf, progressWords, runName, runTime, settled, stalledWords, statusClass, statusWord, target, unsent, unsentWords } from "./words"
 
 const STATUSES = ["queued", "in_progress", "completed", "failed", "canceled"]
 const PAGE = 50
-
-/** Each run by the box it makes, as the open project lists it: what's making now, its takes asked for, and the run behind each version. */
-function boxesOf(project: Project | undefined): Map<number, string> {
-  const boxes = new Map<number, string>()
-  for (const asset of project?.assets ?? []) {
-    for (const version of asset.prefixes ?? []) if (version.run != null) boxes.set(version.run, asset.name)
-    for (const take of asset.takes ?? []) if (take.run != null) boxes.set(take.run, asset.name)
-    for (const number of asset.making ?? []) boxes.set(number, asset.name)
-  }
-  return boxes
-}
 
 function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
   const to = useTo()
@@ -51,13 +41,32 @@ function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
               {run.gpu_width}× GPU
             </span>
           )}
-          {run.machine && <small>{run.machine}</small>}
+          {run.machine && <small>{shownMachine(run.machine)}</small>}
           <small>{runTime(run, now)}</small>
         </span>
         {box && <small className="under fn" title={run.target}>{target(run)}</small>}
         {line && <small className="under">{line}</small>}
         {run.stalled && <small className="under warn">{stalledWords(run.stalled, now)}</small>}
         {live && !run.cancel_requested && <Bar fraction={run.progress?.done_fraction} />}
+      </Link>
+    </li>
+  )
+}
+
+/** A render that has no run yet: why, and its box, where it's canceled or helped on. */
+function UnsentRow({ item }: { item: Queued }) {
+  const to = useTo()
+  const why = unsentWords(item)
+  return (
+    <li className="runrow" data-unsent={item.name}>
+      <Link to={to(focusedAssetPath(item.name))}>
+        <span className="line">
+          <span className="dot s-queued" />
+          <b>{item.name}</b>
+          <span className="sp" />
+          <small>{item.running ? "Starting" : "Waiting"}</small>
+        </span>
+        {why && <small className="under">{why}</small>}
       </Link>
     </li>
   )
@@ -70,9 +79,12 @@ export function Runs() {
   const id = useProjectId()
   const { data: project } = useQuery({ ...projectQuery(client, stream, id ?? ""), enabled: Boolean(id) })
   const boxes = boxesOf(project)
+  const dev = useDevMode()
   const [params, setParams] = useSearchParams()
   const status = params.get("status") ?? ""
   const machine = params.get("machine") ?? ""
+  // They're on no machine yet.
+  const waiting = !machine && (!status || status === "queued") ? unsent(project) : []
   const { data, error, hasNextPage, isFetchingNextPage, isPlaceholderData, fetchNextPage } = useInfiniteQuery({
     ...runsInfiniteQuery(client, id ?? "", { status, machine }, PAGE),
     enabled: Boolean(id),
@@ -137,21 +149,24 @@ export function Runs() {
           <option value="">Any machine</option>
           {[...names].map((name) => (
             <option key={name} value={name}>
-              {name}
+              {shownMachine(name)}
             </option>
           ))}
         </select>
       </div>
       <Failure error={error} lead="Couldn't load runs" />
       <ul className={isPlaceholderData ? "rows is-updating" : "rows"}>
+        {waiting.map((item, at) => (
+          <UnsentRow key={`${item.name} ${at}`} item={item} />
+        ))}
         {runs.map((run) => (
           <RunRow key={run.id} run={run} now={now} box={run.project_id === id ? boxes.get(run.number) : undefined} />
         ))}
       </ul>
-      {data && !isPlaceholderData && !runs.length && (
+      {data && !isPlaceholderData && !runs.length && !waiting.length && (
         <p className="muted">
           {status || machine ? "No runs match these filters." : "No runs in this project yet."}
-          {!status && !machine && (
+          {dev && !status && !machine && (
             <>
               {" "}
               <Link className="more" to={to("new")}>

@@ -1,4 +1,5 @@
 import { useRef } from "react"
+import { machineInWords } from "../../panels/machines/words"
 import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
 import { AssetEdit } from "../AssetEdit"
@@ -135,7 +136,7 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
     const since = took(Math.max(0, Date.now() - stalled.since_ms))
     return (
       <div className="status bad">
-        Stalled {since} on {stalled.machine}{" "}
+        Stalled {since} on {machineInWords(stalled.machine)}{" "}
         <Act
           label="Cancel"
           onClick={() => {

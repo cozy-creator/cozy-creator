@@ -4,6 +4,7 @@ import type { BoxEstimate, With } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { about } from "../panels/format"
+import { machineInWords } from "../panels/machines/words"
 import { POPOVER_TRANSITION } from "../ui/motion"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
@@ -22,7 +23,7 @@ export const SETTLE_MS = 600
 /** An estimate's time, from 15 s, where one is known. `length`: for a video of how many seconds, where that isn't chosen yet. */
 export function TimeNote({ estimate, length }: { estimate?: BoxEstimate; length?: number }) {
   if (!estimate) return null
-  const machine = estimate.machine === "local" ? "this computer" : estimate.machine
+  const machine = machineInWords(estimate.machine)
   const where = estimate.card ? `${machine}'s ${estimate.card}` : machine
   if (estimate.run_ms == null || estimate.run_ms < SHOWN_MS) return null
   return (
