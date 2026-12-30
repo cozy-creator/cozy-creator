@@ -484,7 +484,6 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
     <div
       className={`slot-control ${held.length ? "filled" : ""} ${why ? "refuses" : ""}`}
       ref={slot}
-      data-drop-target=""
       data-field={place}
       data-accept={field.accept}
       role="group"

@@ -44,7 +44,6 @@ export interface StageProps {
   onPaneDoubleClick(event: MouseEvent, at: { x: number; y: number }): void
   onNodeContextMenu(event: MouseEvent, node: ElementNode): void
   onDragStart(event: Pointer, node: ElementNode, nodes: ElementNode[]): void
-  onDrag(event: Pointer, node: ElementNode, nodes: ElementNode[]): void
   onDragStop(event: Pointer, node: ElementNode, nodes: ElementNode[]): void
   onDragCancel(nodes: ElementNode[]): void
 }

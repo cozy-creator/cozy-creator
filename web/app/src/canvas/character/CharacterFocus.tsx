@@ -1,5 +1,6 @@
 import { type CSSProperties, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { Icon } from "../../ui/Icon"
+import { Menu } from "../../ui/Menu"
 import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import type { NodeRecord } from "../CanvasStore"
@@ -10,12 +11,13 @@ import { FocusReferences } from "../FocusReferences"
 import { TakesRail } from "../card/TakesRail"
 import { BufferedImage } from "../BufferedImage"
 import { FocusFrame } from "../FocusFrame"
+import { Thumb } from "../Media"
 import { useAssetVersions } from "../useAssetVersions"
 import { nameKey } from "../names"
 import type { FocusReferenceItem } from "../referenceColumn"
 import { failureInView, newTakeId, shownOf, takeScope, valueIn, watched } from "../shown"
 import { projectNodeTakes } from "../takeOrder"
-import { editLook, importRaws, removeRaw, update } from "./edit"
+import { addPhotos, editLook, importRaws, removeRaw, update } from "./edit"
 import { characterReferences, rawTargetNames } from "./references"
 import { canName, characterOf, type Character, type Look } from "./model"
 import "./CharacterFocus.css"
@@ -46,11 +48,32 @@ function useWatchNames(names: string[]) {
 function References({ view, refs }: { view: NodeRecord; refs: FocusReferenceItem[] }) {
   const store = useCanvasStore()
   const pick = useRef<HTMLInputElement>(null)
+  const [at, setAt] = useState<{ x: number; y: number } | null>(null)
+  const shut = useCallback(() => setAt(null), [])
+  // The project's own pictures, but for those that are there.
+  const pictures = at ? store.pictures().filter((name) => name !== view.localName && !refs.some(({ targetName }) => targetName === name)) : []
   return (
     <FocusReferences refs={refs} remove={(mention) => removeRaw(store, view.id, `<${mention}>`)}>
       <button type="button" className="tb" onClick={() => pick.current?.click()}>
         <Icon name="plus" /> Add photos
       </button>
+      <button type="button" className="tb" aria-haspopup="menu" onClick={(event) => {
+        const { left, bottom } = event.currentTarget.getBoundingClientRect()
+        setAt({ x: left, y: bottom + 4 })
+      }}>
+        <Icon name="plus" /> From this project
+      </button>
+      {at && (
+        <Menu x={at.x} y={at.y} label="Pictures of this project" close={shut}>
+          {pictures.map((name) => (
+            <button key={name} type="button" role="menuitem" onClick={() => { shut(); addPhotos(store, view.id, [name]) }}>
+              <span className="menu-picture"><Thumb sha256={shownOf(store.get(name)!)!.sha256} cardWidth={64} /></span>
+              {name}
+            </button>
+          ))}
+          {!pictures.length && <p className="muted">There's no other picture in this project.</p>}
+        </Menu>
+      )}
       <input hidden ref={pick} aria-label="Character files" type="file" multiple accept="image/*"
         onChange={(event) => {
           const files = Array.from(event.currentTarget.files ?? [])
@@ -296,7 +319,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
         ) : (
           <div className="character-draft">
             <h2>{isBase ? "Prepare Character" : look.name}</h2>
-            {isBase ? <p>Drop photos here to create both sheets. Use one clear foreground person per photo.</p> : (
+            {isBase ? <p>Add photos to create both sheets. Use one clear foreground person per photo.</p> : (
               <textarea key={look.id} aria-label="Look instructions" rows={3}
                 placeholder="Describe the new Look…" value={look.prompt} onBlur={save}
                 onKeyDown={(e) => {

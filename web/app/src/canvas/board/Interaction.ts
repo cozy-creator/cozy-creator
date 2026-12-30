@@ -3,7 +3,7 @@
 import type { Container, FederatedPointerEvent } from "pixi.js"
 import type { Viewport as PixiViewport } from "pixi-viewport"
 import { takesKeys } from "../../ui/press"
-import type { CanvasStore, ElementNode } from "../CanvasStore"
+import type { CanvasStore } from "../CanvasStore"
 import type { Box } from "../graph"
 import { aspectOf, bodyBox, bodyWidth, NARROWEST, watched, WIDEST } from "../shown"
 import type { Board } from "./Board"
@@ -149,12 +149,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
     commit_resize: (cmd) => { if (cmd.width !== undefined) store.setWidth(cmd.name, cmd.width); scene.setResize(null); refit() },
     cancel_resize: (cmd) => { store.cancelPull(cmd.name, cmd.restoreWidth); scene.setResize(null); refit() },
     drag_start: (cmd, io) => { if (io.pointer) o.props().onDragStart(io.pointer, cmd.nodes[0], [...cmd.nodes]) },
-    drag_move: (cmd, io) => {
-      board.upsertNodes(cmd.all)
-      if (!io.pointer) return
-      const now = cmd.nodes.map((node) => board.getNode(node.id)).filter((node): node is ElementNode => Boolean(node))
-      o.props().onDrag(io.pointer, now[0], now)
-    },
+    drag_move: (cmd) => board.upsertNodes(cmd.all),
     drag_stop: (cmd, io) => {
       if (!io.federated) return
       const live = cmd.nodes.map((one) => board.getNode(one.id) ?? one)

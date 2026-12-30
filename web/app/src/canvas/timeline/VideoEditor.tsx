@@ -580,7 +580,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       over()
       held.removeEventListener(LET_GO, heard)
     }
-  }, [store, target, putIn, xAt])
+  }, [putIn, xAt])
   // Files from the computer: each a box of its own on the canvas, and a clip where they were let go.
   const dropFiles = (event: DragEvent) => {
     if (!event.dataTransfer.types.includes("Files")) return
@@ -678,7 +678,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
           )}
         </div>
       </FocusFrame>
-      <div ref={box} className="tl canvas-control" data-drop-target="" tabIndex={0} aria-label="Timeline" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
+      <div ref={box} className="tl canvas-control" tabIndex={0} aria-label="Timeline" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
         <div className="tl-bar" role="toolbar" aria-label="Timeline tools">
           <button type="button" className="tb" title="Opens this clip's box (Enter, or double-click the clip)" disabled={selected === null || !clips[selected] || !store.get(boxOf(clips[selected]))} onClick={() => selected !== null && open(selected)}>
             Open

@@ -1591,7 +1591,6 @@ export function MentionText({
         role="textbox"
         aria-multiline="true"
         aria-label={label}
-        data-drop-target={literal ? undefined : ""}
         data-field={place}
         data-placeholder={placeholder || undefined}
         contentEditable="plaintext-only"

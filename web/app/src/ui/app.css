@@ -557,13 +557,6 @@ code {
   white-space: nowrap;
 }
 /* Something's being dragged over it: it's ready to take it. */
-.card.hot .media,
-.card.hot .tl {
-  outline: 2px solid var(--ember);
-  outline-offset: 2px;
-  box-shadow: 0 0 0 6px color-mix(in srgb, var(--ember) 22%, transparent);
-  transition: box-shadow 90ms ease-out;
-}
 .dot {
   width: 7px;
   height: 7px;
@@ -705,9 +698,6 @@ code {
 .card:hover > .media.blank {
   --box-mark: var(--mark2);
   outline: none;
-}
-.stage[data-carrying] .media.blank {
-  --mark: var(--ember);
 }
 .blank-glyph {
   color: var(--faint);
@@ -1397,9 +1387,6 @@ video.preview.on {
   background: var(--note-bg);
   border: 1px solid var(--note-edge);
   border-radius: var(--round);
-}
-.card.here[data-kind="text"][data-attached="true"] .in-frame {
-  border-left: 3px solid var(--note-latch);
 }
 .card.here .media {
   user-select: text;
@@ -3527,21 +3514,6 @@ a.tab:hover {
   background-color: color-mix(in srgb, var(--ember) 14%, transparent);
 }
 /* What's dragged over a box that can't take it, and why. */
-.card.hot:has(> .refused-line) .media {
-  outline-color: var(--bad);
-}
-.refused-line {
-  position: absolute;
-  inset: auto 0 calc(100% + 4px) auto;
-  max-width: 100%;
-  padding: 0.2em 0.5em;
-  border-radius: 0.3em;
-  background: var(--bad);
-  color: #fff;
-  font-size: calc(var(--t-small) * var(--ui));
-  pointer-events: none;
-  z-index: 6;
-}
 .chip.missing {
   background: color-mix(in srgb, var(--bad) 13%, transparent);
   color: var(--bad);
@@ -3756,9 +3728,6 @@ input[type="checkbox"][role="switch"]:focus-visible {
 }
 .slot-control .slot-type::placeholder {
   color: var(--hint);
-}
-.card.here [data-drop-target]:hover {
-  border-color: var(--ember);
 }
 .slot-control.refuses {
   border-color: var(--bad);

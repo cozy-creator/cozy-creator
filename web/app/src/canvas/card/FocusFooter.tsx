@@ -240,7 +240,6 @@ export function FocusControlsRow({
       {vm.showToolLine && <ToolLine name={name} view={view} width={width} />}
       {vm.showTakeDetails && <TakeDetails name={name} view={view} versionNumber={vm.inspectedVersion} />}
       {vm.showShapeLine && <ShapeLine name={name} view={view} />}
-      {vm.refusedMessage && <div className="refused-line">{vm.refusedMessage}</div>}
     </>
   )
 }

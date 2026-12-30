@@ -5926,6 +5926,11 @@ export class CanvasStore {
 
   // ─── Drag Drop Targets ────────────────────────────────────────────────────
 
+  /** The boxes that show a picture, by name. */
+  pictures(): string[] {
+    return [...this.activeRecords()].filter((rec) => rec.asset?.kind === "image" && !rec.asset.fields?.character && shownOf(rec)?.field === "image").map((rec) => rec.localName).sort()
+  }
+
   takeInto(target: string, names: string[]) {
     const rec = this.get(target)
     const asset = rec?.asset

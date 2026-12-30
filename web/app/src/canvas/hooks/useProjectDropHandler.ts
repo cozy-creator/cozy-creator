@@ -9,7 +9,6 @@ import {
   useRef,
   useState,
 } from "react"
-import { here } from "../../ui/inPlace"
 import { importRaws } from "../character/edit"
 import type { Board } from "../board/Board"
 import type { CanvasStore, ElementNode } from "../CanvasStore"

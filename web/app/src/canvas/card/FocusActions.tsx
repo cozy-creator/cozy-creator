@@ -1,7 +1,6 @@
 import { createPortal } from "react-dom"
 import { Icon } from "../../ui/Icon"
 import { RenderButton } from "../AssetEdit"
-import { useCanvasStore } from "../context"
 import type { NodeRecord } from "../state"
 
 /** In Focus, on the title row's flex layout, the same for every tool: Crop / Edit Frame and Render, never hidden while a take renders. */

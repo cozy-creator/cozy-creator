@@ -882,32 +882,6 @@ button.focus-ref-card:focus-visible {
   width: 16px;
   height: 16px;
 }
-.focus-actions .focus-attach-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 40px;
-  padding: 0 10px 0 12px;
-  border: 1px solid var(--note-edge);
-  border-radius: var(--round);
-  background: var(--note-bg);
-  color: var(--ink);
-  font: 500 var(--body) / 1 var(--sans);
-  white-space: nowrap;
-}
-.focus-actions .focus-attach-pill .focus-detach {
-  min-height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--line2);
-  border-radius: 5px;
-  background: var(--float);
-  color: var(--ink);
-  font: 600 var(--small) / 1 var(--sans);
-  cursor: pointer;
-}
-.focus-actions .focus-attach-pill .focus-detach:hover {
-  border-color: var(--ember);
-}
 @media (max-width: 760px) {
   .focus-actions { gap: 6px; }
   .focus-actions .focus-crop { padding: 6px 10px; font-size: var(--body); }

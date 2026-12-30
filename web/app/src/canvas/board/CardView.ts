@@ -19,7 +19,7 @@ export interface Palette {
   queued: number; paused: number; running: number; unseen: number; failed: number; ember: number; ember2: number; slot: number; check: string; check2: string
   box: number; edge: number; edgeAlpha: number; shade: number; shadeAlpha: number
   line2: number; mark: number; markAlpha: number; mark2: number; mark2Alpha: number
-  noteBg: number; noteEdge: number; noteEdgeAlpha: number; noteLatch: number; noteLatchAlpha: number
+  noteBg: number; noteEdge: number; noteEdgeAlpha: number
 }
 export interface CardState { hover: Part | null; dragging: boolean; resizing: string | null; broken: boolean }
 export interface CardEnv {

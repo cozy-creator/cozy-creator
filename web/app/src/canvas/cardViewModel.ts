@@ -149,7 +149,6 @@ export interface CardViewModel {
   readonly showTakeDetails: boolean
   readonly inspectedVersion?: number
   readonly showShapeLine: boolean
-  readonly refusedMessage?: string
   readonly showTakesRail: boolean
   readonly showStandaloneSlowNotice: boolean
   readonly showUnder: boolean

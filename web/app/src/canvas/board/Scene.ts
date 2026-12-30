@@ -242,7 +242,6 @@ export class Scene {
     const due = held.show?.progress?.settles != null && Date.now() >= held.show.progress.settles
     const usesNames = Boolean(
       held.show?.entity
-      || held.show?.from
       || held.show?.progress
       || held.show?.words.includes("<")
       || view.asset?.prefixes?.some((p) => p.pickup)
@@ -260,7 +259,6 @@ export class Scene {
       held.show = present(store, scene)
       const nowUsesNames = Boolean(
         held.show.entity
-        || held.show.from
         || held.show.progress
         || held.show.words.includes("<")
         || view.asset?.prefixes?.some((p) => p.pickup)
@@ -397,7 +395,7 @@ function paletteOf(): Palette {
   const num = (name: string, fallback: string) => read(name, fallback).toNumber()
   const edge = read("--box-edge", "#ffffff40"), shade = read("--box-shade", "#0000008c")
   const mark = read("--mark", "#ffffff38"), mark2 = read("--mark2", "#ffffff70")
-  const noteEdge = read("--note-edge", "#756b5699"), noteLatch = read("--note-latch", "#a1927399")
+  const noteEdge = read("--note-edge", "#756b5699")
   return {
     card: num("--card", "#17181b"), well: num("--well", "#0a0a0b"), line: num("--line", "#2b2d32"), ink: num("--ink", "#e8e6e1"), mute: num("--mute", "#a3a5ac"),
     select: num("--select", "#0d99ff"),
@@ -405,7 +403,7 @@ function paletteOf(): Palette {
     ember: num("--ember", "#ff8a3d"), ember2: num("--ember2", "#ffb37d"), slot: num("--ood", "#e6c14b"),
     line2: num("--line2", "#3a3d44"), mark: mark.toNumber(), markAlpha: mark.alpha, mark2: mark2.toNumber(), mark2Alpha: mark2.alpha,
     box: num("--box", "#202226"), edge: edge.toNumber(), edgeAlpha: edge.alpha, shade: shade.toNumber(), shadeAlpha: shade.alpha,
-    noteBg: num("--note-bg", "#23221d"), noteEdge: noteEdge.toNumber(), noteEdgeAlpha: noteEdge.alpha, noteLatch: noteLatch.toNumber(), noteLatchAlpha: noteLatch.alpha,
+    noteBg: num("--note-bg", "#23221d"), noteEdge: noteEdge.toNumber(), noteEdgeAlpha: noteEdge.alpha,
     check: css.getPropertyValue("--check").trim() || "#fbfbfb", check2: css.getPropertyValue("--check2").trim() || "#e8e8e8",
   }
 }
