@@ -8,9 +8,9 @@ use super::{
 };
 
 /// Words that say what's to be done or what kind of thing it is, never which one.
-const NO_NAME: [&str; 44] = [
+const NO_NAME: [&str; 42] = [
     "the", "and", "but", "with", "from", "for", "this", "that", "its", "make", "made", "take", "change", "delete", "remove", "render", "put", "give", "show", "please", "can", "you", "new", "more", "again", "box",
-    "picture", "pictures", "image", "photo", "video", "clip", "film", "shot", "sound", "text", "one", "ones", "both", "all", "not", "are", "was", "has",
+    "picture", "pictures", "image", "photo", "video", "clip", "film", "shot", "sound", "text", "both", "all", "not", "are", "was", "has",
 ];
 
 /// Words that ask for all that fits.
@@ -34,10 +34,20 @@ fn says(text: &str, name: &str) -> bool {
     [name.to_owned(), name.replace('_', " ")].iter().any(|name| text.match_indices(name.as_str()).any(|(at, _)| !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word)))
 }
 
+/// The other boxes a person's words fit.
+#[derive(Default)]
+pub(super) struct Rivals {
+    pub like: Vec<String>,
+    /// The words that fit all of them.
+    pub by: Vec<String>,
+    /// The person was asked which one just before, so this is their answer.
+    pub asked: bool,
+}
+
 /// The other boxes that what the person of chat `chat` wrote in message `question` fits as well as box `held`, by their names and words. None if it says
-/// which one or asks for all of them, or if they have it in sight or chosen. And whether they were asked that just before, so that this is their answer.
-pub(super) fn rivals(read: &NodeSnapshot, chat: &str, question: &str, held: &Boxed) -> (Vec<String>, bool) {
-    let none = (vec![], false);
+/// which one or asks for all of them, or if they have it in sight or chosen.
+pub(super) fn rivals(read: &NodeSnapshot, chat: &str, question: &str, held: &Boxed) -> Rivals {
+    let none = Rivals::default();
     let Some((asset, version)) = read.lock.asset(chat).and_then(|asked| Some((asked, asked.by_id(question)?))) else { return none };
     let Some(own) = chat::own_words(version) else { return none };
     let sees = |held: &Boxed| version.turn.as_ref().and_then(|turn| turn.at.as_ref()).is_some_and(|at| at.box_id.as_ref() == Some(&held.id) || at.selected.contains(&held.id));
@@ -58,11 +68,34 @@ pub(super) fn rivals(read: &NodeSnapshot, chat: &str, question: &str, held: &Box
     if (0..spoken.len()).any(|at| ALL_OF.contains(&spoken[at].as_str()) && of(&spoken[at + 1..])) {
         return none;
     }
-    let others = read.written.boxes.iter().filter(|other| other.id != held.id && name_key(&other.name) != name_key(chat) && !its.is_empty() && fits(other).is_superset(&its));
+    let others: Vec<&Boxed> = read.written.boxes.iter().filter(|other| other.id != held.id && name_key(&other.name) != name_key(chat) && !its.is_empty() && fits(other).is_superset(&its)).collect();
+    // `The other ferry` is the one they don't look at.
+    if matches!(&others[..], [one] if sees(one)) && spoken.iter().any(|word| ["other", "andere", "anderen"].contains(&word.as_str())) {
+        return none;
+    }
     let line = chat::line(asset, version).0;
     let before = line.iter().skip(1).scan(false, |over, (_, turn)| (!std::mem::replace(over, turn.asks())).then_some(turn));
     let asked = before.flat_map(|turn| turn.did.values()).any(|did| !did.asks.is_empty());
-    (others.map(|other| other.name.clone()).collect(), asked)
+    Rivals { like: others.into_iter().map(|other| other.name.clone()).collect(), by: its.into_iter().collect(), asked }
+}
+
+/// The box, with its newest take, whose words `words`, for a new box, mostly repeat without mentioning it: who wants its picture otherwise gets another.
+pub(super) fn repeats(read: &NodeSnapshot, words: &str) -> Option<(String, u32)> {
+    let mentions: BTreeSet<String> = graph::bracketed(words).into_iter().filter_map(graph::mention).map(|read| name_key(read.name)).collect();
+    let said = telling(words);
+    let alike = read.written.boxes.iter().filter(|held| !mentions.contains(&name_key(&held.name))).filter_map(|held| {
+        let theirs = telling(held.get("prompt")?.as_str()?);
+        let same = theirs.intersection(&said).count();
+        let take = shown(read, held)?;
+        (same >= 8 && same * 10 >= theirs.len() * 6).then(|| (same, held.name.clone(), take))
+    });
+    alike.max_by_key(|(same, ..)| *same).map(|(_, name, take)| (name, take))
+}
+
+/// The newest take of `held` if that's a picture or a video.
+fn shown(read: &NodeSnapshot, held: &Boxed) -> Option<u32> {
+    let take = read.lock.asset(&held.name)?.latest_succeeded()?;
+    matches!(read.lock.files.get(take.main()?)?.field(), "image" | "video").then_some(take.number)
 }
 
 /// The boxes whose names `words`, for another box, say without mentioning them: the project's characters, and its other pictures and videos.
@@ -72,7 +105,7 @@ pub(super) fn unmentioned(read: &NodeSnapshot, words: &str, but: &str) -> (Vec<S
     let named = read.written.boxes.iter().filter(|held| name_key(&held.name) != name_key(but) && !mentions.contains(&name_key(&held.name)) && says(&plain, &held.name));
     let shows = |held: &&Boxed| held.get("character").is_some_and(|character| !character.is_null()) || held.get(format::ASSET_TYPE).and_then(|kind| kind.as_str()) == Some("character");
     let (characters, others): (Vec<&Boxed>, Vec<&Boxed>) = named.partition(shows);
-    let seen = |held: &&Boxed| read.lock.asset(&held.name).and_then(super::folder::Asset::latest_succeeded).and_then(super::folder::Version::main).and_then(|sha256| read.lock.files.get(sha256)).is_some_and(|file| matches!(file.field(), "image" | "video"));
+    let seen = |held: &&Boxed| shown(read, held).is_some();
     let names = |of: Vec<&Boxed>| of.into_iter().map(|held| held.name.clone()).collect();
     (names(characters), names(others.into_iter().filter(seen).collect()))
 }
@@ -84,6 +117,11 @@ pub(super) fn mention(characters: &[String]) -> String {
         [one] => format!("{one} is a character of this project, so write {each} for them: from the bare name somebody else comes out."),
         _ => format!("{} are characters of this project, so write {each} for them: from the bare names other people come out.", super::history::listing(&characters.iter().map(String::as_str).collect::<Vec<_>>())),
     }
+}
+
+/// What it's told of a new box whose words are nearly those of box `name`.
+pub(super) fn repeated(name: &str, take: u32) -> String {
+    format!("These are nearly the words of {name}, so it comes out as another picture, with somebody else in it. If it's to go on from what {name} shows, mention <{name}.{take}> and say only what's different.")
 }
 
 /// The same of `pictures`, which a word can be the name of by chance.

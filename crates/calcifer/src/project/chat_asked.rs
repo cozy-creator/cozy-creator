@@ -56,7 +56,7 @@ impl Asked {
 fn question(said: &[String], takes: &[String]) -> String {
     let does = takes.iter().enumerate().map(|(n, what)| format!("{}: {what}", n + 1)).collect::<Vec<_>>().join("\n");
     format!(
-        "Check one thing before the project is changed, and do nothing else: did the person ask for it?\n\nAll that the person wrote in this conversation, in order. [pasted] stands for a text they pasted and didn't write. Lines in brackets are Cozy's notes on what the chat did in between:\n{}\n\nWhat is about to be done:\n{does}\n\nGive the numbers of what the person asks for, after a short reason. It counts in whatever words they ask, also if they want something that can't be had without it, or say yes to what the chat offered for that box, and as long as they haven't taken it back. It doesn't count if it's done already, or if they only ask a question, speak of other boxes, or want something new beside what is there. Where it says that their words may mean another box as well, it counts only if something they wrote tells which one. In doubt, leave it out.",
+        "Check one thing before the project is changed, and do nothing else: did the person ask for it?\n\nAll that the person wrote in this conversation, in order. [pasted] stands for a text they pasted and didn't write. Lines in brackets are Cozy's notes on what the chat did in between:\n{}\n\nWhat is about to be done:\n{does}\n\nGive the numbers of what the person asks for, after a short reason. It counts in whatever words they ask, also if they want something that can't be had without it, or say yes to what the chat offered for that box, and as long as they haven't taken it back. It doesn't count if it's done already, or if they only ask a question, speak of other boxes, or want something new beside what is there. In doubt, leave it out.",
         said.join("\n"),
     )
 }
@@ -316,7 +316,10 @@ impl Walk {
         let called = Names::new(&own, &line, history::named_by_chats(self.folder()), &boxes);
         let goes: Vec<&str> = takes.iter().map(|takes| takes.name.as_str()).collect();
         let said = shown(self.folder(), &lock, &line, &boxes, &goes, &called);
-        let like = |takes: &Takes| if takes.like.is_empty() { String::new() } else { format!(". Their words may mean another as well: {}", takes.like.iter().map(|name| called.of(name)).collect::<Vec<_>>().join(", ")) };
+        let like = |takes: &Takes| if takes.like.is_empty() { String::new() } else { {
+            let others = takes.like.iter().map(|name| called.of(name)).collect::<Vec<_>>().join(", ");
+            format!(". Careful: \"{}\" fits {others} as well, so that alone doesn't count. Leave this out unless something else they wrote tells that it's {} they mean", takes.by.join("\" and \""), called.of(&takes.name))
+        } };
         let takes: Vec<String> = takes.iter().map(|takes| format!("{} {} ({}){}", takes.does, called.of(&takes.name), takes.kind, like(takes))).collect();
         // The machine that answered kept what it read before the conversation, if it's still there.
         let made = last.run.and_then(|run| self.host.numbered(run)?.machine).map(|machine| On::Machine(machine.to_string()));

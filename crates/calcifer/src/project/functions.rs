@@ -71,6 +71,8 @@ pub(super) const BOXES_NOW: &str = "[The project's boxes now";
 /// The most new takes of each box one call makes.
 const TAKES: u32 = 8;
 const ABOUT: [&str; 2] = ["description", TEXT];
+/// A call went by an older state of a box.
+const STALE: &str = "function_stale";
 /// A render would make other takes by now than the ones a person agreed to.
 pub(super) const CHANGED: &str = "function_changed";
 
@@ -436,6 +438,8 @@ pub(super) struct Takes {
     pub kind: String,
     /// The other boxes that what the person wrote fits as well.
     pub like: Vec<String>,
+    /// The words of theirs that fit all of these.
+    pub by: Vec<String>,
     /// They were asked which one just before, so what they wrote is the answer to that.
     pub asked: bool,
 }
@@ -508,8 +512,8 @@ pub(super) fn takes(project: &Project, chat: &str, edit: &str, name: &str, argum
         }
         _ => return Ok(None),
     };
-    let (like, asked) = meant::rivals(&read, chat, edit.trim_start_matches("chat:"), held);
-    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string(), like, asked }))
+    let meant::Rivals { like, by, asked } = meant::rivals(&read, chat, edit.trim_start_matches("chat:"), held);
+    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string(), like, by, asked }))
 }
 
 /// What a call of `edit_video_timeline` on `box_name` would take from a person: deleting existing
@@ -1011,6 +1015,21 @@ pub(super) async fn call(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
 
 fn wrong(said: impl Into<String>) -> Error {
     Error::new(Kind::Validation, "function_call", said.into())
+}
+
+/// A call that goes by an older state of box `name` than the one there is, or by none.
+fn stale(name: &str, said: String) -> Error {
+    Error::new(Kind::Validation, STALE, said).with_metadata(Some(json!({ "box": name })))
+}
+
+/// `failed`, what a chat is told of its call, refused with `error`: with the box as it is now, if it went by an older state, so that it needs no other call
+/// to know it.
+pub(super) async fn refused(at: &At<'_>, error: &Error, failed: Did) -> Did {
+    let Some(name) = error.metadata.as_ref().filter(|_| error.code == STALE).and_then(|of| of["box"].as_str()) else { return failed };
+    match doing(at, "read_box", &json!({ "name": name })).await {
+        Ok(Doing { did: read, .. }) => Did { output: format!("{}\nIt was read for you just now: {}\nCall it again if it still fits.", failed.output, read.output), said: failed.said, failed: true, ..read },
+        Err(_) => failed,
+    }
 }
 
 /// A call's arguments, those left null left out.
@@ -1527,7 +1546,7 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
         let rev = match at.by {
             By::Client(rev) => rev.map_or(now, str::to_owned),
             By::Chat(_, known) => {
-                let seen = known.0.get(&name_key(&name)).filter(|seen| seen.id == held.id).ok_or_else(|| wrong(format!("Read {name} first, then change it.")))?;
+                let seen = known.0.get(&name_key(&name)).filter(|seen| seen.id == held.id).ok_or_else(|| stale(&name, format!("Read {name} first, then change it.")))?;
                 if let Some(field) = touched.iter().find(|field| !seen.knows(field)) {
                     return Err(wrong(format!("You haven't read {field} of {name} as it is. Read this field first: read_box with name {name} and field {field}.")));
                 }
@@ -1545,7 +1564,9 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
         let prose = folder.prose(Some(&tool));
         fields.iter().filter(|(field, _)| prose.has(field)).filter_map(|(_, words)| words.as_str()).collect::<Vec<_>>().join("\n")
     });
-    let (characters, pictures) = words.filter(|_| at.chat().is_some()).map(|words| meant::unmentioned(&read, &words, &name)).unwrap_or_default();
+    let words = words.filter(|_| at.chat().is_some());
+    let repeats = words.as_ref().filter(|_| held.is_none()).and_then(|words| meant::repeats(&read, words));
+    let (characters, pictures) = words.map(|words| meant::unmentioned(&read, &words, &name)).unwrap_or_default();
     if !characters.is_empty() {
         return Err(wrong(meant::mention(&characters)));
     }
@@ -1561,7 +1582,7 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     let (merges, made) = (on.zip(knew).is_some_and(|(on, knew)| on.etag() != knew), on.is_none());
     if !answer.conflicts.is_empty() {
         let paths = answer.conflicts.iter().map(|conflict| conflict.path.as_str()).collect::<Vec<_>>().join(", ");
-        return Err(wrong(format!("Someone changed {paths} since you read it, so nothing was written. Read {name} again.")));
+        return Err(stale(&name, format!("Someone changed {paths} since you read it, so nothing was written. Read {name} again.")));
     }
     if !answer.errors.is_empty() && merges {
         return Err(changed(&name));
@@ -1577,6 +1598,9 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     notes += &unnamed;
     if !pictures.is_empty() {
         notes += &format!("\n{}", meant::may_mean(&pictures));
+    }
+    if let Some((name, take)) = repeats {
+        notes += &format!("\n{}", meant::repeated(&name, take));
     }
     // Words a model copies can be cut short on the way here: it's told how far they came.
     for about in ABOUT {
@@ -1600,7 +1624,7 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
 }
 
 fn changed(name: &str) -> Error {
-    wrong(format!("{name} changed since you read it. Read it again first."))
+    stale(name, format!("{name} changed since you read it. Read it again first."))
 }
 
 async fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
@@ -1613,7 +1637,7 @@ async fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     }
     not_own(at, &name, "delete")?;
     let read = match at.by {
-        By::Chat(_, known) => known.0.get(&name_key(&name)).filter(|seen| seen.id == id).ok_or_else(|| wrong(format!("Read {name} first, then delete it.")))?.etag == etag,
+        By::Chat(_, known) => known.0.get(&name_key(&name)).filter(|seen| seen.id == id).ok_or_else(|| stale(&name, format!("Read {name} first, then delete it.")))?.etag == etag,
         By::Client(None) => true,
         By::Client(Some(rev)) => {
             let document = at.project.folder.document()?;

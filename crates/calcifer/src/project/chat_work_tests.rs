@@ -398,7 +398,7 @@ fn what_fits_two_boxes_is_asked_first() {
         *chat.judge.says.lock().unwrap() = Some(json!([]));
         let did = chat.does("Paint the ferry green", &[read("Ferry"), green.clone()]).await;
         assert_eq!(did[1].said, "Asks first: it could be Ferry or Ferry_night");
-        assert!(chat.judge.heard.lock().unwrap()[0].to_string().contains("(image). Their words may mean another as well: the box Ferry_night"));
+        assert!(chat.judge.heard.lock().unwrap()[0].to_string().contains("fits the box Ferry_night as well, so that alone doesn't count"));
         assert_eq!(chat.boxes(), before);
 
         *chat.judge.says.lock().unwrap() = None;
@@ -441,14 +441,39 @@ fn the_answer_to_which_one_is_taken() {
             assert_eq!(there(&chat), [true, true]);
         }
         let heard = chat.judge.heard.lock().unwrap().iter().map(Value::to_string).collect::<Vec<_>>();
-        assert!(heard.len() == 2 && !heard[0].contains("Their words may mean another"), "{heard:?}");
-        assert!(heard[1].contains("Asked the person which one they mean: 1. the box Ferry, 2. the box Ferry_2") && heard[1].contains("Their words may mean another as well: the box Ferry"), "{}", heard[1]);
+        assert!(heard.len() == 2 && !heard[0].contains("as well, so that alone"), "{heard:?}");
+        assert!(heard[1].contains("Asked the person which one they mean: 1. the box Ferry, 2. the box Ferry_2") && heard[1].contains("fits the box Ferry as well, so that alone"), "{}", heard[1]);
 
+        // `One` tells them apart too.
+        make(&chat.api, &chat.project, json!({"name": "One_cup", "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": "A cup"}})).await;
+        make(&chat.api, &chat.project, json!({"name": "Table", "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": "Two cups"}})).await;
+        let did = chat.does("Delete the picture with the one cup", &[read("One_cup"), deletes("One_cup")]).await;
+        assert_eq!(did[1].said, "Deleted One_cup, an image box");
         let did = chat.does("Delete the ferry, keep all the others", &[read("Ferry"), deletes("Ferry")]).await;
         assert_eq!((did[1].asks.len(), there(&chat)), (2, [true, true]), "{did:?}");
         chat.does("Never mind", &[read("Ferry")]).await;
         let did = chat.does("Delete both ferries", &[read("Ferry"), read("Ferry_2"), deletes("Ferry"), deletes("Ferry_2")]).await;
         assert_eq!((did.iter().any(|did| did.failed), there(&chat)), (false, [false, false]), "{did:?}");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A new box with nearly the words of another shows somebody else, and its model is told how to go on from that one's picture.
+#[test]
+fn a_box_written_from_anothers_words_is_pointed_to_its_picture() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let keeper = "A lighthouse keeper with a weathered face and grey stubble stands on narrow spiral stairs, holding an old brass lamp";
+        make(&chat.api, &chat.project, json!({"name": "Keeper", "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": keeper}})).await;
+        let (sha, path) = (format!("sha256:{}", "a".repeat(64)), format!("files/{}.png", "a".repeat(64)));
+        std::fs::create_dir_all(chat.project.folder.dir.join("files")).unwrap();
+        std::fs::write(chat.project.folder.dir.join(&path), b"png").unwrap();
+        chat.project.folder.update_lock(|lock| drop(lock.files.insert(sha.clone(), super::folder::File { sha256: sha.clone(), path, here: true, ..Default::default() }))).unwrap();
+        Walk::new(&chat.api, &chat.project).record(None, "Keeper", "image", Version { id: id_of(8), number: 1, files: BTreeMap::from([("image".into(), sha)]), ..Default::default() }, "take", false, |_, _, _| {}).unwrap();
+        let write = |name: &str, prompt: &str| ("write_box", json!({"name": name, "tool": IMAGE, "fields": {"prompt": prompt}}));
+        let did = chat.does("Two more", &[write("Keeper_night", &format!("{keeper} at night")), write("Keeper_fog", "<Keeper.1>, in fog"), write("Harbor", "A harbor with old boats")]).await;
+        let told: Vec<bool> = did.iter().map(|did| did.output.contains("mention <Keeper.1> and say only what's different")).collect();
+        assert_eq!((told, did.iter().any(|did| did.failed)), (vec![true, false, false], false), "{did:?}");
         chat.api.down().await.unwrap();
     });
 }
@@ -1074,6 +1099,24 @@ fn a_persons_change_is_never_written_over() {
         let did = chat.does("", &[("read_box", json!({"name": "shot_2"})), ("write_box", json!({"name": "shot_2", "description": "Shot two"})), ("write_box", json!({"name": "shot_2", "description": "Shot 2"}))]).await;
         assert!(did.iter().all(|did| !did.failed), "{did:?}");
         assert_eq!(chat.field("shot_2", "description"), "Shot 2");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A call that goes by an older state of a box, or by none, is refused with the box as it is, and made again it's done without another read.
+#[test]
+fn a_refusal_brings_the_box_as_it_is() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let dark = ("write_box", json!({"name": "shot_2", "fields": {"prompt": "Dark"}}));
+        for (question, before) in [("Darker", "The fox sleeps"), ("Darker again", "A wolf howls")] {
+            let did = chat.does(question, &[dark.clone()]).await;
+            assert!(did[0].failed && did[0].output.contains("Not done") && did[0].output.contains(before), "{}", did[0].output);
+            assert_eq!(chat.field("shot_2", "prompt"), before);
+            let did = chat.does("", &[dark.clone()]).await;
+            assert_eq!((did[0].failed, chat.field("shot_2", "prompt")), (false, json!("Dark")), "{did:?}");
+            chat.edits("shot_2", json!({"fields": {"prompt": "A wolf howls"}})).await;
+        }
         chat.api.down().await.unwrap();
     });
 }

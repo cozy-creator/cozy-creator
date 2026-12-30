@@ -287,22 +287,23 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         let again = now.done.iter().any(|(name, was, output)| *name == call.name && *output == did.output && *was == given(call));
         Did { again, ..did }
     };
-    let failed = |error: &Error| {
+    let failed = async |error: &Error| {
         let said = format!("Couldn't {}", functions::meant(&call.name, &arguments));
-        keep(project, answer, &call.id, did(Did::failed(functions::failed(&call.name, error), said))).map(|_| true)
+        let failed = functions::refused(&at, error, Did::failed(functions::failed(&call.name, error), said)).await;
+        keep(project, answer, &call.id, did(failed)).map(|_| true)
     };
     let doing = match functions::doing(&at, &call.name, &arguments).await {
         Err(error) if passes(&error) => return Err(error),
         // Not the call's fault: the project was locked under it.
         Err(_) if vault::closes(project).await => return Ok(false),
-        Err(error) => return failed(&error),
+        Err(error) => return failed(&error).await,
         Ok(doing) => doing,
     };
     if let Some(shows) = doing.shows()
         && !sees(api, project, name, shows).await?
     {
         let said = format!("{} is {} {}, which your model can't take.", shows.name, if matches!(&*shows.kind, "image" | "audio") { "an" } else { "a" }, shows.kind);
-        return failed(&Error::new(Kind::Validation, "function_call", said));
+        return failed(&Error::new(Kind::Validation, "function_call", said)).await;
     }
     if functions::asks(&call.name) {
         let wants = doing.asks.clone().unwrap_or_else(|| Wants { what: functions::meant(&call.name, &arguments), ..Wants::default() });
@@ -318,7 +319,7 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
                 Err(error) if matches!(&*error.code, functions::CHANGED | super::PLAN_CHANGED) => Err(Error::new(Kind::Conflict, RACED, error.message.clone())),
                 Err(error) if error.code == GONE => Ok(true),
                 Err(error) if passes(&error) => Err(error),
-                Err(error) => failed(&error),
+                Err(error) => failed(&error).await,
                 Ok(()) => Ok(true),
             };
         }
@@ -347,7 +348,7 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
     match done(api, project, name, answer, call, doing, None, &did).await {
         Err(error) if error.code == GONE => {}
         Err(error) if passes(&error) => return Err(error),
-        Err(error) => return failed(&error),
+        Err(error) => return failed(&error).await,
         Ok(()) => {}
     }
     Ok(true)
@@ -428,12 +429,13 @@ fn learned(project: &Project, name: &str, answer: &str) -> Result<(Known, BTreeS
         known.1 = line.iter().filter(|(_, turn)| turn.asks()).skip(1).map(|(version, _)| format!("chat:{}", version.id)).collect();
         // It has read a box as long as it's still sent that.
         let summed = line.len() - chat::sent(&line, None).0.len();
-        for (at, (_, turn)) in line.iter().rev().enumerate() {
+        for (at, (version, turn)) in line.iter().rev().enumerate() {
             if turn.asks() {
                 refused.clear();
             }
             for (call, did) in turn.own().filter_map(|call| Some((call, turn.did.get(&call.id)?))) {
-                if at >= summed {
+                // What comes with a refusal it reads only once the answer's calls are all done.
+                if at >= summed && !(did.failed && version.id == answer) {
                     known.learns(did);
                 }
                 refused.extend(did.refused.iter().map(|name| (call.name.clone(), name_key(name))));
