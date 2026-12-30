@@ -2192,6 +2192,8 @@ struct Walker {
     placeless: Vec<(String, String)>,
     /// Jobs whose sending found out what their package makes: they have their turn again, read knowing that.
     again: HashSet<String>,
+    /// Those of them that had it for what their package declares: once each, as two releases of one package may each find the other's kept.
+    declared: HashSet<String>,
     /// Jobs behind the nearest, which the last plan didn't look at, by id: they have no turn yet, and nothing is fetched ahead for them (cl-1791).
     past: HashSet<usize>,
     /// The assets the project names now, as of its stamp.
@@ -3059,8 +3061,9 @@ pub(crate) fn package_came(api: &Api) {
     api.projects.now_open().iter().for_each(|project| crate::events::project_settled(&project.folder.dir));
 }
 
-/// Keeps `package`'s tags, and what its function outputs, in the lock for what reads the project. Whether that says what asset `i` is for the first time.
-fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Package, installed: bool) -> bool {
+/// Keeps `package`'s tags, what its function outputs and what it declares, in the lock for what reads the project. Whether asset `i` has to be read
+/// again knowing it: for what it declares only where `first` says so.
+fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Package, installed: bool, first: impl FnOnce() -> bool) -> bool {
     let (key, tags, makes) = (doc.assets[i].tool.clone().unwrap_or_default(), package.reserved(), package.named_kind());
     let same = lock.reserved.get(&key) == Some(&tags) && (makes.is_none() || lock.makes.get(&key) == makes.as_ref());
     if !same
@@ -3080,7 +3083,7 @@ fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Packag
     let reads = package.named.is_none() || lock.workflows.contains_key(&key);
     let flows = (reads && !installed && ::api::builtins::find(&package.name).is_none()).then(|| ::api::workflow::Workflows::of(&package.interface()));
     let learned = flows.filter(|flows| lock.workflows.get(&key) != Some(flows)).is_some_and(|flows| folder.update_lock(|lock| drop(lock.workflows.insert(key.clone(), flows.clone()))).is_ok());
-    learned || !doc.assets[i].tool_makes && makes.is_some()
+    learned && first() || !doc.assets[i].tool_makes && makes.is_some()
 }
 
 /// The line that says an asset's tool names a package and no function.
@@ -8575,7 +8578,8 @@ impl Walk {
             }
             // What it outputs says what `defaults` fill, and so its key: planned again knowing that.
             // Never record a concrete routed tool's tags/makes under multi-kind `cozy/auto`.
-            if !is_auto && read_tags(doc, self.folder(), lock, i, &package, self.host.installed(&package.name)) {
+            let first = || self.project.walker.lock().expect("walker lock").declared.insert(key.clone());
+            if !is_auto && read_tags(doc, self.folder(), lock, i, &package, self.host.installed(&package.name), first) {
                 self.project.walker.lock().expect("walker lock").again.insert(key.clone());
                 return Ok(());
             }
