@@ -171,7 +171,7 @@ fn full(dir: &Path) {
         runs: vec![RunFile { id: "row-1".into(), run_id: Some(run_id()), run: 4, function: "painter/image".into(), output: "image".into(), sha256: sha('1') }],
         reserved: BTreeMap::from([("painter".into(), vec!["glow".into()])]), makes: BTreeMap::from([("painter/image".into(), "image".into())]), releases: BTreeMap::from([("painter@1 hub".into(), "digest".into())]), workflows: BTreeMap::from([("painter".into(), api::workflow::Workflows { ordinary: BTreeMap::from([("image".into(), "image".into())]), flows: vec![], files: vec!["first_frame".into()], slots: BTreeMap::new() })]), ..Lock::default()
     };
-    let card = Card { x: 1.0, y: 2.0, w: Some(3.0), attached_to: Some("pier".into()), collapsed: true };
+    let card = Card { x: 1.0, y: 2.0, w: Some(3.0), collapsed: true };
     let written = Written { head: vec![("defaults".into(), json!({"image": {"tone-1": "warm"}}))], boxes: boxes() };
     let undone = json!({"at_ms": 5, "by": By { via: "page".into(), client: Some("tab".into()) }, "except": ["pier"]});
     let op = |id: u64, changes: Value, undone: Option<Value>| db::OpRow {

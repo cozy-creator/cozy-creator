@@ -68,7 +68,7 @@ const SCHEMA: &str = "
         value TEXT NOT NULL,
         PRIMARY KEY (box, field)
     ) STRICT, WITHOUT ROWID;
-    CREATE TABLE canvas (key TEXT PRIMARY KEY, name TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL, seq INTEGER NOT NULL, by TEXT NOT NULL, attached_to TEXT, collapsed INTEGER NOT NULL DEFAULT 0) STRICT;
+    CREATE TABLE canvas (key TEXT PRIMARY KEY, name TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL, seq INTEGER NOT NULL, by TEXT NOT NULL, collapsed INTEGER NOT NULL DEFAULT 0) STRICT;
     CREATE TABLE lock_assets (key TEXT PRIMARY KEY, record TEXT NOT NULL) STRICT;
     CREATE TABLE versions (
         key TEXT NOT NULL,
@@ -460,7 +460,6 @@ fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
     }
     if valid_schema {
         valid_schema = has_column(conn, "boxes", "id").map_err(|error| sql(path, error))?
-            && has_column(conn, "canvas", "attached_to").map_err(|error| sql(path, error))?
             && has_column(conn, "canvas", "collapsed").map_err(|error| sql(path, error))?
             && has_column(conn, "crdt_document", "format").map_err(|error| sql(path, error))?;
     }
@@ -763,7 +762,6 @@ struct Digest([u8; 32]);
 
 impl Digest {
     fn flip(&mut self, table: &str, row: &[Sql]) {
-        let row = digest_slice(table, row);
         let mut hash = Sha256::new();
         hash.update(table.as_bytes());
         for value in row {
@@ -794,15 +792,6 @@ impl Digest {
 
     fn hex(&self) -> String {
         hex::encode(self.0)
-    }
-}
-
-/// Canvas rows with default attachment/collapse hash identically to 7-column legacy rows so existing schema-7 digests stay valid.
-fn digest_slice<'a>(table: &str, row: &'a [Sql]) -> &'a [Sql] {
-    if table == CANVAS && row.len() == 9 && matches!((&row[7], &row[8]), (Sql::Null, Sql::Integer(0))) {
-        &row[..7]
-    } else {
-        row
     }
 }
 
@@ -913,9 +902,9 @@ fn all_rows(tx: &Transaction, at: &Path, stored: &Stored) -> Result<Digest, Erro
     Ok(digest)
 }
 
-const CANVAS_IN: &str = "INSERT INTO canvas (key, name, x, y, w, seq, by, attached_to, collapsed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+const CANVAS_IN: &str = "INSERT INTO canvas (key, name, x, y, w, seq, by, collapsed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 
-fn canvas_row(key: &str, row: &CardRow) -> [Sql; 9] {
+fn canvas_row(key: &str, row: &CardRow) -> [Sql; 8] {
     [
         Sql::Text(key.to_owned()),
         Sql::Text(row.name.clone()),
@@ -924,7 +913,6 @@ fn canvas_row(key: &str, row: &CardRow) -> [Sql; 9] {
         row.card.w.map_or(Sql::Null, Sql::Real),
         Sql::Integer(row.seq as i64),
         Sql::Text(row.by.clone()),
-        row.card.attached_to.clone().map_or(Sql::Null, Sql::Text),
         Sql::Integer(i64::from(row.card.collapsed)),
     ]
 }
@@ -983,15 +971,11 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
         Sql::Real(x) => Ok(*x),
         other => Err(err(at, format!("a canvas row has {other:?} where a number belongs"))),
     };
-    for row in read(CANVAS, "SELECT key, name, x, y, w, seq, by, attached_to, collapsed FROM canvas")? {
+    for row in read(CANVAS, "SELECT key, name, x, y, w, seq, by, collapsed FROM canvas")? {
         let w = match &row[4] { Sql::Null => None, w => Some(number(w)?) };
         let seq = match row[5] { Sql::Integer(seq) => seq as u64, _ => 0 };
-        let attached_to = match row.get(7) {
-            None | Some(Sql::Null) => None,
-            Some(value) => Some(text(value)?),
-        };
-        let collapsed = matches!(row.get(8), Some(Sql::Integer(flag)) if *flag != 0);
-        let card = api::calcifer::project::Card { x: number(&row[2])?, y: number(&row[3])?, w, attached_to, collapsed };
+        let collapsed = matches!(row.get(7), Some(Sql::Integer(flag)) if *flag != 0);
+        let card = api::calcifer::project::Card { x: number(&row[2])?, y: number(&row[3])?, w, collapsed };
         canvas.insert(text(&row[0])?, CardRow { name: text(&row[1])?, card, seq, by: text(&row[6])? });
     }
     let kept = meta(conn, CONFLICTS);
@@ -1413,7 +1397,7 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
         written_rows(tx, &before.written, &after.written, digest)?;
     }
     if !Arc::ptr_eq(&before.canvas, &after.canvas) {
-        const OUT: &str = "DELETE FROM canvas WHERE key = ?1 RETURNING key, name, x, y, w, seq, by, attached_to, collapsed";
+        const OUT: &str = "DELETE FROM canvas WHERE key = ?1 RETURNING key, name, x, y, w, seq, by, collapsed";
         for key in before.canvas.keys().filter(|key| !after.canvas.contains_key(*key)) {
             gone(tx, digest, CANVAS, OUT, params![key])?;
         }

@@ -142,8 +142,6 @@ pub struct Card {
     pub y: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub w: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attached_to: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collapsed: bool,
 }
