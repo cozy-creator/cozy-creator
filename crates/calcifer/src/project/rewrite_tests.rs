@@ -1543,6 +1543,13 @@ fn a_draft_is_rewritten_ahead_and_keeps_it() {
         write(Some(&noon), "The same platform at noon, in the rain.");
         until("asked for anew", || of("The same platform at noon, in the rain.").is_some()).await;
         assert_eq!(kept(&noon), None);
+
+        // One word changed in what was rewritten: Qwen4 is told of the wording before and what it made of that, and of nothing else.
+        let before = |run: &RunRow| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap().get("before").cloned();
+        assert_eq!(before(&of("The same platform at night.").unwrap()), None);
+        write(Some(&night), "The same platform at dawn.");
+        until("asked for anew", || of("The same platform at dawn.").is_some()).await;
+        assert_eq!(before(&of("The same platform at dawn.").unwrap()), Some(json!({"human_prompt": "The same platform at night.", "prompt": REWRITTEN})));
         api.down().await.unwrap();
     });
 }

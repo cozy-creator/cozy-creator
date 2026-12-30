@@ -487,8 +487,17 @@ fn with_settings(mut bundle: PromptBundle, chosen: &BTreeMap<String, Value>) -> 
 
 /// Assemble the Qwen-4 system prompt: concise director preamble + model's `PROMPT_GUIDE.md`. Does NOT duplicate the raw JSON Schema
 /// (because `strassen_model::llm_entrypoint` already appends the schema automatically when `schema` is set).
-fn build_qwen4_system_prompt(guide: &str) -> String {
-    format!("{DIRECTOR_PREAMBLE}\n\n{}", guide.trim())
+/// Said where there is an earlier wording. After the guide, so that what stands before it is the same for every prompt.
+const LITTLE_CHANGE: &str = "\
+## An earlier wording
+`before` holds an earlier `human_prompt` and the `prompt` that was made of it. The person has changed their words since, or a setting, or a picture they name. Compare the two wordings, and change only what that asks for:
+- Keep every other sentence and field of `before.prompt` as it stands there, word for word, with all that was made up for it: people, clothes, places, light, camera.
+- What the new words contradict or no longer mention goes. The new words, and the settings given with them, always win.
+- If they ask for something else altogether, write the prompt anew.";
+
+fn build_qwen4_system_prompt(guide: &str, goes_on: bool) -> String {
+    let system = format!("{DIRECTOR_PREAMBLE}\n\n{}", guide.trim());
+    if goes_on { format!("{system}\n\n{LITTLE_CHANGE}") } else { system }
 }
 
 /// Build the Qwen-4 user turn with explicit 1:1 inline `<__media__>` vision anchoring ahead of the
@@ -496,6 +505,7 @@ fn build_qwen4_system_prompt(guide: &str) -> String {
 fn build_qwen4_user_prompt(
     bundle: &PromptBundle,
     attached_image_indices: &HashSet<usize>,
+    before: Option<&Value>,
 ) -> String {
     let mut out = String::new();
     if !bundle.available_assets.is_empty() {
@@ -592,6 +602,9 @@ fn build_qwen4_user_prompt(
     }
     if let Some(hear_source_audio) = bundle.hear_source_audio {
         req_obj.insert("hear_source_audio".into(), json!(hear_source_audio));
+    }
+    if let Some(before) = before {
+        req_obj.insert("before".into(), before.clone());
     }
     let req_json = serde_json::to_string_pretty(&Value::Object(req_obj))
         .unwrap_or_else(|_| bundle.human_prompt.clone())
@@ -1283,7 +1296,8 @@ pub mod ops {
                 hear_source_audio: canonical.hear_source_audio,
             };
             let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
-            let system = build_qwen4_system_prompt(&guide);
+            let before = input.before.as_ref().filter(|before| before.get("prompt").is_some());
+            let system = build_qwen4_system_prompt(&guide, before.is_some());
             let checkpoint = input
                 .checkpoint
                 .as_deref()
@@ -1342,7 +1356,7 @@ pub mod ops {
             let mut params = BTreeMap::new();
             if !bundle.inferable_params.is_empty() {
                 let mut question = payload.clone();
-                question.insert("prompt".into(), Value::String(build_qwen4_user_prompt(&bundle, &attached_image_indices)));
+                question.insert("prompt".into(), Value::String(build_qwen4_user_prompt(&bundle, &attached_image_indices, before)));
                 question.insert("system".into(), Value::String(ask_for_settings(&system, &bundle.inferable_params)));
                 question.insert("schema".into(), schema::build_params_schema(&bundle.inferable_params));
                 question.insert("max_tokens".into(), json!(200));
@@ -1369,7 +1383,7 @@ pub mod ops {
             }
             let settings = bundle.inferable_params.clone();
             let bundle = with_settings(bundle, &params);
-            payload.insert("prompt".into(), Value::String(build_qwen4_user_prompt(&bundle, &attached_image_indices)));
+            payload.insert("prompt".into(), Value::String(build_qwen4_user_prompt(&bundle, &attached_image_indices, before)));
             payload.insert("schema".into(), build_invocation_plan_schema(&bundle, form));
 
             let mut unused = Unused::from("");

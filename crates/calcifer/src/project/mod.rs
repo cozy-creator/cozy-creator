@@ -8918,7 +8918,13 @@ impl Walk {
                                 }),
                                 ..Default::default()
                             };
-                            let mut rewrite = Box::pin(api.enhancer.enhance(&api, prompt(), place, false, false));
+                            let before = doc.before(i, &model_key);
+                            let mut rewrite = Box::pin(async {
+                                match prompt().rewriting() {
+                                    Some(rewriting) => api.enhancer.rewritten(&api, rewriting.going_on(before), place, false, false).await,
+                                    None => Ok(crate::enhance::EnhanceOutcome::Off),
+                                }
+                            });
                             let outcome = tokio::select! {
                                 biased;
                                 made_before = &mut rewrite => made_before,
@@ -8933,7 +8939,7 @@ impl Walk {
                             };
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
-                                    let ep = res.to_crdt_entry(standing.basis.clone());
+                                    let ep = format::EnhancedPrompt { words: Some(bundle.human_prompt.clone()), ..res.to_crdt_entry(standing.basis.clone()) };
                                     if !pickup_adds_inferable && next.take.as_ref().is_none_or(|take| take.with.is_none()) {
                                         let _ = match next.take.as_ref().and_then(|take| take.draft.as_ref()) {
                                             Some(drafted) => draft_takes::keep_rewrite(self.folder(), &name, drafted, &model_key, standing.basis.as_deref(), ep.clone()),

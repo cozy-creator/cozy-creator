@@ -799,6 +799,7 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
             asked.pinned_references.as_deref(),
         );
         let pins_changed = effective_pinned != existing_pinned;
+        let before = doc.before(i, &model_key);
 
         if !asked.force
             && !pins_changed
@@ -879,6 +880,7 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
             fields,
             explicit_fields,
             drafted,
+            before,
         )
     };
     let (
@@ -898,6 +900,7 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
         fields,
         explicit_fields,
         drafted,
+        before,
     ) = prepared;
     let callable = iface
         .callables
@@ -925,7 +928,7 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
     let Some(rewriting) = prompt.rewriting() else {
         return Ok(json!({ "status": "off" }));
     };
-    let rewriting = if asked.force { rewriting.anew() } else { rewriting };
+    let rewriting = if asked.force { rewriting.anew() } else { rewriting.going_on(before) };
     let cache_key = rewriting.cache_key().to_owned();
 
     let (outcome, _speculative_guard) = if asked.speculative {
@@ -1082,7 +1085,7 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
         })),
         EnhanceOutcome::Enhanced(res) => {
             if let Ok(_access) = vault::admit_root(project.folder_root()).await {
-                let entry = res.to_crdt_entry(current_basis.clone());
+                let entry = format::EnhancedPrompt { words: Some(bundle.human_prompt.clone()), ..res.to_crdt_entry(current_basis.clone()) };
                 let _ = match &drafted {
                     Some(drafted) => draft_takes::keep_rewrite(&project.folder, &canonical_name, drafted, &model_key, current_basis.as_deref(), entry),
                     None => persist_enhanced_prompt(

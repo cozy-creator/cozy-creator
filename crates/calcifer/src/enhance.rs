@@ -88,6 +88,7 @@ impl EnhancedResult {
             negative_prompt: None,
             active: true,
             basis,
+            words: None,
             rewriter: Some(self.rewriter.clone()),
             rewriter_label: Some(self.rewriter_label.clone()),
             checkpoint: (!self.checkpoint.is_empty()).then(|| self.checkpoint.clone()),
@@ -263,6 +264,15 @@ impl Rewriting {
     /// Stable cache key for this exact compiled prompt/media/model/rewriter request.
     pub(crate) fn cache_key(&self) -> &str {
         &self.cache_key
+    }
+
+    /// It goes on from `before`, what was made of an earlier wording (`EnhancedPrompt::before`): only what the new one asks for changes.
+    pub(crate) fn going_on(mut self, before: Option<Value>) -> Self {
+        if let Some(before) = before.filter(|_| self.mode == EnhancerMode::Qwen4 && self.bundle.is_some()) {
+            self.cache_key = guide_sha256(&format!("{}|{before}", self.cache_key));
+            self.input.insert("before".into(), before);
+        }
+        self
     }
 
     /// The same words written another way: they take the place of those written before (`cache_key`).
@@ -1476,6 +1486,7 @@ impl EnhancerService {
     }
 
     /// Has `prompt` rewritten in a run at `place`, or by one that's under way for the same words, or as it was rewritten before.
+    #[cfg(test)]
     pub(crate) async fn enhance(
         &self,
         api: &Arc<Api>,

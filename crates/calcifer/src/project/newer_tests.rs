@@ -108,7 +108,7 @@ fn upscale() -> Version {
 
 fn boxes() -> Vec<Boxed> {
     let rewrite = EnhancedPrompt {
-        prompt: Some("A brass lamp glows in sea fog.".into()), negative_prompt: Some("rain".into()), active: true, basis: Some("0123".into()), rewriter: Some("qwen4".into()),
+        prompt: Some("A brass lamp glows in sea fog.".into()), negative_prompt: Some("rain".into()), active: true, basis: Some("0123".into()), words: Some("A lamp in the fog".into()), rewriter: Some("qwen4".into()),
         rewriter_label: Some("Qwen-4".into()), checkpoint: Some("qwen4".into()), reused: Some(true), timing_ms: Some(7), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()], pinned_references: vec!["pier".into()],
         workflow: Some(api::workflow::WorkflowChoice { keyword: "Edit".into(), on: Some("pier".into()) }),
     };

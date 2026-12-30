@@ -424,6 +424,8 @@ fn rewrites_renamed(value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>)
                 if let Some(is) = moved(said) { *id = Value::String(is); }
             }
         }
+        // The person's own, which it was made of.
+        if let Some(words) = rewrite.get_mut("words") { mentions_renamed(words, renamed); }
         for field in ["prompt", "negative_prompt"] {
             let Some(Value::String(words)) = rewrite.get_mut(field) else { continue };
             let mut parts = words.split('<');

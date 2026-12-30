@@ -400,6 +400,12 @@ fn written_in(written: &mut Written, lock: &Lock, write: &DraftWrite) -> Result<
     if !was.as_ref().is_some_and(|was| was.active) {
         leave(held, lock);
     }
+    // What its prompt was rewritten to goes on from there: the open one's is its box's.
+    let mut fields = write.fields.clone();
+    let rewrites = was.as_ref().and_then(|was| if was.active { held.get(ENHANCED) } else { was.fields.get(ENHANCED) });
+    if let Some(rewrites) = rewrites {
+        fields.entry(ENHANCED).or_insert_with(|| rewrites.clone());
+    }
     let draft = Draft {
         id: write.id.clone().unwrap_or_else(new_id),
         number: was.as_ref().map_or_else(|| next_number(held, lock), |was| was.number),
@@ -407,7 +413,7 @@ fn written_in(written: &mut Written, lock: &Lock, write: &DraftWrite) -> Result<
         active: false,
         from: write.from.clone(),
         tool: write.tool.clone(),
-        fields: write.fields.clone(),
+        fields,
     };
     put_in(held, &draft);
     if write.open || is_open(held, &draft.id) {

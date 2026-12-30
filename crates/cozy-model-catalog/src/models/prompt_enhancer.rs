@@ -84,6 +84,9 @@ pub struct EnhanceInput {
     /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
     #[cozy(default, max_length = 32)]
     pub inferable_params: Vec<Value>,
+    /// What was made of an earlier wording of this prompt (`{ human_prompt, prompt, params? }`): what the new wording doesn't ask to change stays as it is there.
+    #[cozy(type_json = OPT_JSON_MAP_TYPE_JSON)]
+    pub before: Option<Value>,
     /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).
     pub seed: Option<u64>,
 }

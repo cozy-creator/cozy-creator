@@ -66,6 +66,8 @@ pub(crate) struct EnhancedPrompt {
     pub active: bool,
     /// The `Doc::basis` of the Original and references it was written from.
     pub basis: Option<String>,
+    /// The words it was made of, as its rewriter read them.
+    pub words: Option<String>,
     /// Resolved enhancer id (`"native"`, `"qwen4"`, or explicit model ref; `cl-1425`).
     pub rewriter: Option<String>,
     /// Human-readable enhancer label (`"MiniMax-H3-Image PE"`, `"Qwen-4"`, ...; `cl-1425`).
@@ -89,6 +91,17 @@ pub(crate) struct EnhancedPrompt {
 }
 
 impl EnhancedPrompt {
+    /// What a rewriter is told of it when its words, or what they mention, have changed: Qwen4 keeps the rest of it.
+    fn before(&self) -> Option<Value> {
+        let (words, prompt) = (self.words.as_ref()?, self.prompt_non_empty()?);
+        let prompt = serde_json::from_str::<Map<String, Value>>(prompt).map_or_else(|_| json!(prompt), Value::Object);
+        let mut before = json!({ "human_prompt": words, "prompt": prompt });
+        if !self.inferred_params.is_empty() {
+            before["params"] = json!(self.inferred_params);
+        }
+        (self.rewriter.as_deref() == Some(EnhancerMode::Qwen4.as_str())).then_some(before)
+    }
+
     pub(crate) fn prompt_non_empty(&self) -> Option<&str> {
         self.prompt.as_deref().filter(|s| !s.trim().is_empty())
     }
@@ -114,6 +127,9 @@ impl EnhancedPrompt {
         }
         if let Some(basis) = &self.basis {
             map.insert(BASIS.to_owned(), json!(basis));
+        }
+        if let Some(words) = &self.words {
+            map.insert(WORDS.to_owned(), json!(words));
         }
         if let Some(rewriter) = self.rewriter.as_deref().filter(|s| !s.trim().is_empty()) {
             map.insert("rewriter".to_owned(), json!(rewriter));
@@ -153,6 +169,8 @@ impl EnhancedPrompt {
 const ACTIVE: &str = "active";
 /// `enhanced[model_key].basis`: what the draft was written from (`Doc::basis`).
 const BASIS: &str = "basis";
+/// `enhanced[model_key].words`.
+const WORDS: &str = "words";
 
 /// Ends the basis of a box whose megapixels are set by hand. Nobody read those from its words, so given back to Auto it needs another rewrite.
 /// One written before they were set stands: no words differ for them (cl-1806).
@@ -266,6 +284,11 @@ fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Resu
                 Value::Null => {}
                 Value::Bool(on) => ep.active = *on,
                 _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.active must be true, false or null."))),
+            },
+            WORDS => match v {
+                Value::Null => {}
+                Value::String(words) => ep.words = Some(words.clone()),
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.words must be a string or null."))),
             },
             BASIS => match v {
                 Value::Null => {}
@@ -1775,10 +1798,18 @@ impl Doc {
             return true;
         }
         let mentioned: BTreeSet<usize> = self.effective_mentions_of(i).iter().filter_map(|mention| self.mentioned(i, mention)).map(|(j, _)| j).collect();
-        rewrite.selected_references.iter().all(|id| {
-            let mut names = id.match_indices(['.', ':']).map(|(at, _)| at).chain([id.len()]).map(|end| &id[..end]);
-            names.any(|name| self.find(name).is_some_and(|j| mentioned.contains(&j)))
-        })
+        rewrite.selected_references.iter().all(|id| self.goes_by(id).any(|j| mentioned.contains(&j)))
+    }
+
+    /// The assets that a reference `id` can be of: `Ann`, or `Ann.2` and `Ann:face` by what's before the dot or colon.
+    fn goes_by<'a>(&'a self, id: &'a str) -> impl Iterator<Item = usize> + 'a {
+        id.match_indices(['.', ':']).map(|(at, _)| at).chain([id.len()]).filter_map(move |end| self.find(&id[..end]))
+    }
+
+    /// What asset `i`'s rewriter is told of its rewrite before (`EnhancedPrompt::before`). Nothing if that chose what isn't here any more.
+    pub(super) fn before(&self, i: usize, model_key: &str) -> Option<Value> {
+        let rewrite = self.assets[i].enhanced.get(model_key)?;
+        rewrite.selected_references.iter().all(|id| self.goes_by(id).next().is_some()).then(|| rewrite.before())?
     }
 
     /// What asset `i` reads now: what each it reads stands on. None while one has nothing; a tool skips what has nothing, and with nothing
