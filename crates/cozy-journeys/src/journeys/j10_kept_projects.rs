@@ -410,21 +410,28 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     std::fs::remove_file(control)?;
     clean("after the first pictures")?;
 
-    // Each project does something there, so that it's open.
-    let opens = || -> Result<(), JourneyError> {
-        for user in &users {
-            if !user.run(&format!("./echo-{}/echo", user.package), &format!("input={} {}", user.marker, random_hex(4)), &[])? {
-                return Err(failed("a package's run failed on the rental"));
+    // Each project does something there, so that it's open: how often that took. What was opened before the computer's status stream began closes
+    // with that, and its next use opens it again.
+    let opens = || -> Result<u32, JourneyError> {
+        let mut uses = 0;
+        within(Duration::from_secs(60), "the projects, open there", || {
+            uses += 1;
+            for user in &users {
+                if !user.run(&format!("./echo-{}/echo", user.package), &format!("input={} {}", user.marker, random_hex(4)), &[])? {
+                    return Err(failed("a package's run failed on the rental"));
+                }
             }
-        }
-        within(Duration::from_secs(60), "the projects, open there", || Ok(closed()? == 0)).map(drop)
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(closed()? == 0)
+        })?;
+        Ok(uses)
     };
 
     // The computer is cut off while pictures are made. The one that's made is finished, the projects close, and the line waits.
     turn(config)?;
     rental.kill();
     rental.start()?;
-    opens()?;
+    let mut uses = vec![opens()?];
     // A package's picture is made at once, so without a card there's no line.
     let line: Vec<_> = (0..if has_card() { 4 } else { 0 }).map(|n| {
         let user = &users[n % users.len()];
@@ -450,7 +457,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let (meanwhile, afterwards) = (started.iter().filter(|at| (cut_at + 1000..back_at).contains(*at)).count(), started.iter().filter(|at| **at >= back_at).count());
 
     // The computer vanishes without a word.
-    opens()?;
+    uses.push(opens()?);
     let closes_after_silence = match vanishes(true) {
         true => {
             let took = within(Duration::from_secs(300), "the projects closed after a silence", || Ok(closed()? == all));
@@ -506,7 +513,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     secret.mark_succeeded();
     plain.mark_succeeded();
     Ok(json!({
-        "card": its_card, "volume_runs_programs": runs_programs, "searched": searched, "first": began, "after_a_new_start": again, "projects": all, "line": line.len(), "unfinished_at_the_cut": before,
+        "card": its_card, "volume_runs_programs": runs_programs, "searched": searched, "first": began, "after_a_new_start": again, "projects": all, "line": line.len(), "uses_until_open": uses, "unfinished_at_the_cut": before,
         "began_while_cut_off": meanwhile, "began_afterwards": afterwards, "closed_after_a_cut_s": closes_after_a_cut, "closed_after_silence_s": closes_after_silence,
         "sent_to_another_machine": way.sent() - sent, "files_with_the_ordinary_projects_package": packages,
     }))
