@@ -1281,6 +1281,12 @@ export class CanvasStore {
     if (!deepEqualDraftValue(cur, next)) this.notify(rec.localName)
   }
 
+  /** What take `take` of box `name` was asked with in `field`, as it was typed, while it's on its way. */
+  sentIn(name: string, take: string, field: string): unknown {
+    const id = this.idOf(name)
+    return id && this.sentDrafts.get(id)?.find((draft) => draft.id === take)?.fields?.[field]
+  }
+
   private setDrafts(id: NodeId, state: NodeDraftState, sent: readonly DraftTake[]) {
     if (state.drafts.length) this.draftTakes.set(id, state)
     else this.draftTakes.delete(id)

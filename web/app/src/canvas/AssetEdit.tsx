@@ -22,7 +22,7 @@ import { MentionText } from "./MentionText"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
 import { useClosesInPlace } from "./RenderOnNew"
 import { RenderTime } from "./RenderTime"
-import { makes, makingRun, valuesOf, watched } from "./shown"
+import { activeTakeOf, makes, makingRun, valuesOf, watched } from "./shown"
 import { shouldShowRenderButton } from "./takeOrder"
 import { isEditPlate, mentionsIn, type Row, rowsIn } from "./text"
 import { UNSUPPORTED, UnsupportedNote } from "./Unsupported"
@@ -820,6 +820,17 @@ export function TextAsset({ name, view }: { name: string; view: NodeRecord }) {
 export function RenderButton({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const { drafts } = useDraftTakes(name)
+  // A take on its way that's looked at is stopped where it was started.
+  const target = isFramed(view.asset) && watched(view) ? activeTakeOf(view) : undefined
+  if (target)
+    return (
+      <span className="render-at">
+        <button type="button" className="run stops canvas-control" aria-label="Stop" title="Stop this take" onClick={() => store.cancelTake(name, target)}>
+          <Icon name="stop" />
+          Stop
+        </button>
+      </span>
+    )
   // On a finished take it makes one more. A draft that waits is looked at first: nothing is rendered unseen.
   const again = isFramed(view.asset) && Boolean(view.asset?.tool) && !view.ui.hereWords
   if (!again && !shouldShowRenderButton(view)) return null

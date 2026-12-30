@@ -727,6 +727,10 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
     await expect(words).toBeVisible()
     expect(((await words.textContent()) ?? "").match(/Edit|Self|shore/g)).toEqual(["Edit"])
     await expect(focus.locator(".focus-below .enhanced-drawer")).toBeVisible()
+    // What the words mention is in the list, what's edited first and with its sign.
+    await expect(focus.locator(".focus-ref-name")).toHaveText(["shore.1", "Dusk"])
+    await expect(focus.locator(".focus-ref-row").first().locator(".focus-ref-sign")).toBeVisible()
+    await expect(focus.locator(".focus-ref-row").last().locator(".focus-ref-sign")).toHaveCount(0)
     for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
       await apart(size)
       await shots.snap(page, `draft_${size.width}`)

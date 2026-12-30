@@ -73,7 +73,7 @@ export function TakeSigns({ name, view, crop }: { name: string; view: NodeRecord
         ref={more}
         type="button"
         className="more"
-        aria-label="More to do with it"
+        aria-label="What can be done with this take"
         title="More"
         aria-haspopup="menu"
         onClick={() => {

@@ -324,7 +324,6 @@ const CardBody = memo(function CardBody({
               tool: inspectedTake.data.routed?.tool ?? inspectedTake.data.tool,
               fields: inspectedTake.data.fields ?? null,
               omittedReferences: inspectedTake.data.omitted_references ?? null,
-              includeEditTargets: true,
             }
       : undefined
   const focusRefs =

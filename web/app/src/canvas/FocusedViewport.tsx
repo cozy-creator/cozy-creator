@@ -205,6 +205,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     store.cancelName(name)
     requestAnimationFrame(() => nameButton.current?.focus({ preventScroll: true }))
   }
+  const runFace = !store.chatOf(name) && view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)
   return (
     <section ref={element} {...dropping} className={`focus-viewport ${framed ? "framed" : ""}`} aria-label="Focused asset" data-focused-asset={name} data-entering={entering || undefined}
       onContextMenu={(event) => {
@@ -416,9 +417,10 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
           </button>
         )}
         {!framed && !writing && !failedTake && version !== undefined && view.asset && !view.asset.timeline && <CompareButton view={view} number={version} />}
+        {framed && <div className="focus-run">{runFace}</div>}
         <div className="focus-heading-actions" ref={setActionsSlot} />
       </header>
-      {!store.chatOf(name) && view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)}
+      {!framed && runFace}
       <AnimatePresence initial={false}>
         {view.ui.warned && warnings.length > 0 && (
           <m.div

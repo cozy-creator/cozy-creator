@@ -304,3 +304,76 @@
     line-height: 1.5;
   }
 }
+/* How a render goes stands in the title row, so that nothing below it moves when it starts or ends. */
+.focus-run {
+  flex: none;
+  max-width: 46%;
+}
+.focus-run:empty {
+  display: none;
+}
+.focus-run .run-face.above {
+  position: static;
+  width: auto;
+  height: 44px;
+  padding: 0;
+  font-size: 15px;
+  text-align: right;
+  text-shadow: var(--halo);
+}
+.focus-run .run-face.above :is(.face-machine, .face-state) {
+  justify-content: flex-end;
+}
+.focus-run .run-face.above .face-state b {
+  flex: 0 1 auto;
+}
+.focus-run .run-face.above .face-cancel {
+  min-height: 24px;
+  padding: 0 10px;
+  text-shadow: none;
+}
+.framed .here-side .take.making .state-dot {
+  display: none;
+}
+.focus-heading:has(.run.stops) .face-cancel {
+  display: none;
+}
+.focus-heading-actions .run.stops {
+  border: 1.5px solid var(--ember);
+  background: var(--panel);
+  color: var(--ember);
+}
+/* A picture on its way is the sheet it was as a draft. */
+.framed .focus-frame .media:has(> .making) {
+  box-sizing: border-box;
+  border: 2px dashed var(--line2);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.framed .focus-frame .making-pictures {
+  border-radius: 10px;
+  background: var(--panel);
+}
+.framed .focus-frame .making-pictures .spread {
+  opacity: 0.27;
+  filter: saturate(0.65);
+}
+.framed .focus-frame .making-words {
+  --veil: color-mix(in srgb, var(--panel) 52%, transparent);
+  display: block;
+  inset: 18px 26px auto;
+  max-height: calc(100% - 36px);
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--veil);
+  box-shadow: 0 0 22px 18px var(--veil);
+  backdrop-filter: blur(7px);
+  font-size: 20px;
+  line-height: 1.62;
+}
+@media (max-width: 1399px) {
+  .framed .focus-frame .making-words {
+    font-size: 18px;
+  }
+}

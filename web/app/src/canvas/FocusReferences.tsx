@@ -12,6 +12,14 @@ const KIND_ICON: Record<ReferenceMediaKind, IconName> = {
   file: "package",
 }
 
+/** A use of its own, as a sign: an ordinary reference has none. */
+function signOf(item: FocusReferenceItem): IconName | null {
+  if (item.role === "edit") return "edit"
+  if (!item.roleLabel || item.roleLabel === "Ref") return null
+  if (item.role === "slot") return /style/i.test(item.roleLabel) ? "brush" : "touch"
+  return item.roleLabel === "Clip" ? "split" : "orbit"
+}
+
 const FocusReferenceRow = memo(function FocusReferenceRow({ item, signs, remove }: { item: FocusReferenceItem; signs?: boolean; remove?: (mention: string) => void }) {
   const store = useCanvasStore()
   // Subscribe to target element updates so live renders/renames refresh the reference tile immediately.
@@ -56,9 +64,9 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item, signs, remove 
             <Icon name="play" />
           </span>
         )}
-        {signs && item.roleLabel && (
+        {signs && signOf(item) && (
           <span className="focus-ref-sign">
-            <Icon name={item.role === "edit" ? "edit" : "brush"} />
+            <Icon name={signOf(item)!} />
           </span>
         )}
       </span>
