@@ -166,6 +166,41 @@ test("a box is never an empty page in Focus: its model picked, undone and back, 
   }
 })
 
+test("the bell stands in the header, and its list covers neither the list of boxes nor Render", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("bell", info)
+  const scratch = createScratchProject("bell")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, box("shore"))
+    const bell = page.locator("header.top .notes-bell")
+    const list = page.getByRole("dialog", { name: "Notifications" })
+    await page.setViewportSize({ width: 1280, height: 720 })
+    for (const [at, besides] of [["", ".tools"], ["/nodes/shore", ".focus-heading-actions .run"]] as const) {
+      await page.goto(`${scratch.url}${at}`)
+      const [other, own, menu] = [page.locator(besides).first(), bell, page.getByRole("button", { name: "Menu", exact: true })]
+      await expect(other).toBeVisible()
+      const [bellAt, menuAt] = [(await own.boundingBox())!, (await menu.boundingBox())!]
+      expect(bellAt.x + bellAt.width).toBeLessThanOrEqual(menuAt.x)
+      expect([bellAt.y, bellAt.height]).toEqual([menuAt.y, menuAt.height])
+      await bell.click()
+      await expect(list).toBeVisible()
+      const [listAt, otherAt] = [(await list.boundingBox())!, (await other.boundingBox())!]
+      expect(listAt.y).toBeGreaterThan(bellAt.y + bellAt.height)
+      expect(listAt.x + listAt.width).toBeLessThanOrEqual(otherAt.x)
+      await shots.snap(page, at ? "focus" : "canvas")
+      await page.keyboard.press("Escape")
+      await expect(list).toHaveCount(0)
+      await bell.click()
+      await page.mouse.click(300, 690)
+      await expect(list).toHaveCount(0)
+    }
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 test("each draft keeps its own words, after a reload too", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("drafts", info)

@@ -91,12 +91,6 @@
   gap: 6px 8px;
   padding-top: 2px;
 }
-/* A narrow window: the messages' bell is at the corner the bar comes down to. */
-@media (max-width: 900px) {
-  .take-details-bar-controls {
-    padding-inline-start: calc(var(--zoom-h) + 4px);
-  }
-}
 .take-details-bar-controls > .take-details-info-toggle {
   margin-inline-start: auto;
 }

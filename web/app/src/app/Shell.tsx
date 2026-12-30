@@ -772,6 +772,7 @@ export function Shell() {
           <Connectivity />
         </ProjectTabs>
         <MachineTabs to={to} projectId={id} readable={readable} locked={revoked} />
+        {readable && <Notes />}
         <MainMenu id={id} readable={readable} canLock={canLock} locking={locking} onLock={() => void lockProject()} />
       </header>
       {host && (
@@ -804,7 +805,6 @@ export function Shell() {
         )}
       </AnimatePresence>
       {!handle?.drawer && readable && outlet}
-      {readable && <Notes />}
       {readable && <Here project={id} />}
     </div>
     </ProjectReadableProvider>

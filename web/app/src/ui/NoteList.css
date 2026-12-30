@@ -1,21 +1,26 @@
-/* Against the window's bottom left edge (Paul, 11-16), over the bell, on everything else. None reaches an open drawer. */
 .notes {
-  position: fixed;
-  left: calc(var(--assistant) + 8px);
-  bottom: calc(8px * var(--ui));
+  position: relative;
+  flex: none;
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  z-index: 60;
-  pointer-events: none;
 }
+/* Below the header, left of what stands at a page's right: Render and how it goes, a box's takes, the list of boxes. */
 .note-stack,
 .notes-log {
+  position: fixed;
+  top: calc(var(--top) + 6px);
+  right: min(272px, max(8px, 100vw - 440px));
+  z-index: 60;
   width: min(420px, calc(100vw - 16px));
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.note-stack {
+  pointer-events: none;
+}
+/* Beside an open drawer, not over it. */
+.shell[data-drawer="normal"] :is(.note-stack, .notes-log) {
+  right: min(566px, max(8px, 100vw - 440px));
 }
 .note-stack:empty {
   display: none;
@@ -74,7 +79,7 @@
   object-fit: cover;
 }
 .notes-log {
-  max-height: min(60vh, calc(100vh - var(--top) - var(--zoom-h) - 32px));
+  max-height: min(60vh, calc(100vh - var(--top) - 24px));
   overflow-y: auto;
   box-sizing: border-box;
   padding: 6px;
@@ -119,52 +124,33 @@
   color: var(--mute);
 }
 
-/* The history's button, as the zoom control is at the other corner: unviewed notifications counted on it. */
-.notes-bell {
+/* As large as the menu's button beside it. */
+.top .notes-bell.tb {
   position: relative;
-  flex: none;
-  width: var(--zoom-h);
-  height: var(--zoom-h);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--line);
-  border-radius: calc(var(--round) * var(--ui));
+  padding: 0 7px;
   background: var(--float);
-  color: var(--ink);
-  pointer-events: auto;
 }
-.notes-bell:hover,
 .notes-bell[aria-expanded="true"] {
   color: var(--ember);
 }
-.notes-bell .icon {
-  width: calc(14px * var(--ui));
-  height: calc(14px * var(--ui));
-}
 .notes-count {
   position: absolute;
-  top: -8px;
-  right: -10px;
-  min-width: 22px;
-  height: 22px;
-  padding: 0 6px;
+  top: -6px;
+  right: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
   box-sizing: border-box;
-  border-radius: 11px;
+  border-radius: 9px;
   background: var(--ember);
   color: var(--on-ember);
-  font: 700 var(--body) / 22px var(--sans);
+  font: 700 12px / 18px var(--sans);
   text-align: center;
   pointer-events: none;
 }
 
-/* Paper's drawn edges (paper.css): the button as the zoom control, what opens above it as the zoom's menu. */
+/* Paper's drawn edges (paper.css), as the menu's. */
 :root:not([data-theme="dark"]) {
-  .notes-bell {
-    background: none;
-    border-color: transparent;
-    border-image: var(--frame-control) 12 fill / 12px / 4px stretch;
-  }
   .notes-log {
     background: linear-gradient(#f6ebd0, #f6ebd0) center / calc(100% - 10px) calc(100% - 10px) no-repeat;
     border-color: transparent;
