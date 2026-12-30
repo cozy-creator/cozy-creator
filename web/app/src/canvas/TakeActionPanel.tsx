@@ -1,6 +1,6 @@
 import { m } from "framer-motion"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
-import type { BoxEstimate, ToolField } from "../api/calcifer"
+import type { BoxEstimate, ToolField, With } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
@@ -8,7 +8,7 @@ import { useSignal } from "../ui/signal"
 import { type Bound, FieldControl } from "./AssetEdit"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
-import { type Acting, takeIn } from "./finished"
+import { type Acting, takeIn, upscales } from "./finished"
 import { isFieldRelevant } from "./fieldOptions"
 import { FPS } from "./ranges"
 import { CloseInPlace, useClosesInPlace } from "./RenderOnNew"
@@ -16,7 +16,8 @@ import { SETTLE_MS, TimeNote } from "./RenderTime"
 import { versionIn } from "./versions"
 import "./TakeActionPanel.css"
 
-const DRAWN = ["prompt", "words", "number", "choice", "toggle", "slot"]
+const TEXT = ["prompt", "words"]
+const DRAWN = [...TEXT, "number", "choice", "toggle", "slot"]
 const NOTHING: Record<string, unknown> = {}
 /** A part of a clip, which is picked on the clip itself. */
 const PART = ["start_s", "end_s"]
@@ -39,14 +40,18 @@ function Panel({ name, number, action, x, y }: Acting) {
   const [estimate, setEstimate] = useState<BoxEstimate>()
   const [at, setAt] = useState({ left: x, top: y })
   const { tool, field: takes } = action
-  const main = versionIn(view?.asset, number)?.main
+  const version = versionIn(view?.asset, number)
+  const main = version?.main
+  // An upscale asks for its size alone.
+  const larger = upscales(tool)
   const frames = Math.round(((main?.duration_ms ?? 0) / 1000) * FPS)
   const part = frames > 0 && PART.every((name) => tool.fields.some((field) => field.field === name))
   const fields = takeIn(tool, takes, `<self.${number}>`, { ...(part && { start_s: 0, end_s: frames / FPS }), ...action.sets, ...typed })
   const drawn = tool.fields.filter((field) =>
-    DRAWN.includes(field.type) && !field.hidden && field.field !== "seed" && !(part && PART.includes(field.field)) &&
+    DRAWN.includes(field.type) && !(larger && TEXT.includes(field.type) && !field.required) && !field.hidden && field.field !== "seed" && !(part && PART.includes(field.field)) &&
     (field.field !== takes || field.type === "prompt") && isFieldRelevant(field, tool.fields, fields))
     .map((field) => (field.field in action.sets ? { ...field, default: action.sets[field.field] as ToolField["default"] } : field))
+  const made: With = { tool: tool.id, fields, ...(larger && { of: version?.id }) }
   const missing = tool.fields.find((field) => field.required && field.default == null && fields[field.field] == null)
   const close = () => store.acting.set(null)
   useClosesInPlace(true, (element) => Boolean(own.current?.contains(element) || element.closest(".name-menu, .slot-picker-menu")), close)
@@ -68,7 +73,7 @@ function Panel({ name, number, action, x, y }: Acting) {
     const later = setTimeout(() => {
       const box = store.get(name)
       if (!store.projectId || !box) return
-      void client.fit(store.projectId, [box.serverName ?? box.localName], { tool: tool.id, fields }).then((fit) => !over && setEstimate(fit.estimates?.[0]), () => {})
+      void client.fit(store.projectId, [box.serverName ?? box.localName], made).then((fit) => !over && setEstimate(fit.estimates?.[0]), () => {})
     }, estimate ? SETTLE_MS : 0)
     return () => {
       over = true
@@ -79,7 +84,7 @@ function Panel({ name, number, action, x, y }: Acting) {
   const render = () => {
     if (missing) return
     close()
-    store.run(name, { with: { tool: tool.id, fields }, asking: kept })
+    store.run(name, { with: made, asking: kept })
   }
   const bound = (field: ToolField): Bound => {
     const write = (next: unknown) => setTyped((now) => ({ ...now, [field.field]: next }))

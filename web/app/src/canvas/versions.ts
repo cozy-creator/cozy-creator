@@ -1,4 +1,4 @@
-import type { Asset, VersionPrefix } from "../api/calcifer"
+import type { Asset, Upscale, VersionPrefix } from "../api/calcifer"
 import { nameKey } from "./names"
 import { stripRolePrefix } from "./ranges"
 
@@ -23,6 +23,15 @@ export function numbersOf(asset: Asset | undefined): number[] {
   const held = (asset?.prefixes ?? []).filter((version) => !version.failure).map((version) => version.number)
   return held.length || !asset?.sha256 ? held : [1]
 }
+
+/** The upscale that stands for a take, once its file is here. */
+export const pickedUpscale = (take: VersionPrefix | undefined) => take?.upscales?.find((upscale) => upscale.picked && upscale.main && !upscale.main.absent)
+
+/** What a take plays and downloads. */
+export const playsOf = (take: VersionPrefix | undefined) => pickedUpscale(take)?.main ?? take?.main
+
+/** `2K · 1`: a size and which run of it. */
+export const upscaleName = (upscale: Upscale) => `${upscale.size || "Upscale"} · ${upscale.nth}`
 
 /** The version `number` of a box, as its row holds it. */
 export const versionIn = (asset: Asset | undefined, number: number): VersionPrefix | undefined => asset?.prefixes?.find((held) => held.number === number)

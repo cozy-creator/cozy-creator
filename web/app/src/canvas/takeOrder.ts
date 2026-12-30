@@ -49,7 +49,9 @@ export function projectNodeTakes<D extends TakeDraftLike = TakeDraftLike>(
   const allPending = takingOf(view)
   const pending = look ? allPending.filter((take) => (take.characterLook ?? "default") === look.id) : allPending
   const making = (asset.making ?? []).filter((run) => !allPending.some((take) => take.run === run))
-  const waiting = !allPending.length && !making.length && Boolean(view.ui.queued || isRenderAsked(view))
+  // A box whose upscale alone is on its way has no take coming: the upscale is said on its take.
+  const upscaling = view.asset?.prefixes?.some((take) => take.upscaling?.length)
+  const waiting = !allPending.length && !making.length && (Boolean(view.ui.queued) && !upscaling || isRenderAsked(view))
   const items = orderTakes({ waiting, pending, making, versions, lastNumber: asset.last_number, drafts: look ? [] : drafts })
   const highestNumber = Math.max(asset.last_number, ...items.map((item) => item.number))
   const hasTakes = Boolean(

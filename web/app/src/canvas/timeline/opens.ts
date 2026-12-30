@@ -2,7 +2,7 @@
 import type { Asset } from "../../api/calcifer"
 import { canonicalToolId } from "../autoRoute"
 import { onlyHere } from "../pageFiles"
-import { orbitOf, shownOf, valueIn, valuesOf, viewedFailedVersion } from "../shown"
+import { orbitOf, selectedOf, shownOf, valueIn, valuesOf, viewedFailedVersion } from "../shown"
 import type { NodeRecord } from "../state"
 import { addShotAndClip, initialPlanV2, MAX_SHOT_FRAMES, maxKeyframeSeconds, rateOf, type ShotKeyframe, type VideoPlanV2 } from "./videoPlan"
 
@@ -78,3 +78,6 @@ function planFromWords(view: NodeRecord, chosen: Readonly<Record<string, unknown
     clips: made.clips.map((clip) => ({ ...clip, out: frames })),
   }
 }
+
+/** The file that a box let go on a timeline puts into its plan: the take itself, as its mention reads it. A picked upscale is only what it plays. */
+export const droppedFile = (dropped: NodeRecord) => selectedOf(dropped)

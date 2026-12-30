@@ -238,8 +238,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
                             .iter()
                             .any(|read| read.files.values().any(|sha| changed_files.contains(sha.as_str())));
                     let versions_hit = lock.asset(&doc.assets[i].name).is_some_and(|held| {
-                        held.versions
-                            .iter()
+                        held.on_record()
                             .any(|v| v.files.values().any(|sha| changed_files.contains(sha.as_str())))
                     });
                     stand_hit || versions_hit
@@ -308,7 +307,11 @@ fn overlaid(row: &mut Row, key: &str, going: &Going, ids: &HashMap<String, Strin
     }
     // Sent and its run not numbered yet, as while it binds, installs or fetches weights, it's being made all the same (cl-945).
     if let Some(takes) = going.takes.get(&name_key(&row.name)) {
-        row.takes.clone_from(takes);
+        let (upscales, takes): (Vec<TakeNow>, Vec<TakeNow>) = takes.iter().cloned().partition(|take| take.upscale_of.is_some());
+        for take in &mut row.prefixes {
+            take.upscaling = upscales.iter().filter(|upscale| upscale.upscale_of.as_ref() == Some(&take.id)).cloned().collect();
+        }
+        row.takes.clone_from(&takes);
         if takes.iter().any(|take| !take.queued) {
             row.standing = RowStanding::Making;
         }
