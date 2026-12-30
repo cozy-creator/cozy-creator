@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     collections::BTreeMap,
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
 };
 
@@ -136,12 +136,37 @@ pub(crate) enum Unopened {
 /// The driver's inventory (NVML) and each GPU's memory class (CUDA's device attributes), which a process of its own reads
 /// (`probe_gpus`): Engine never initializes CUDA itself, so its own exit never waits in the driver (cl-977). With `contexts`
 /// that process also opens each GPU as an executor does and must exit, within `OPENING_S`: whether a fresh process can still
-/// use them, the last answer an error saying why not. No NVIDIA driver is a CPU machine.
-pub(crate) fn gpus(visible: Option<&str>, contexts: bool) -> (Vec<Gpu>, Vec<String>, Result<(), Unopened>) {
+/// use them, the last answer an error saying why not. When `arbiter_managed` is true (`--gpu-arbiter-socket`), skip eager
+/// startup CUDA probing and fall back to `/proc/driver/nvidia/gpus/*/information` if NVML reports zero GPUs under
+/// cgroup device gating. No NVIDIA driver is a CPU machine.
+pub(crate) fn gpus(
+    visible: Option<&str>,
+    contexts: bool,
+    arbiter_managed: bool,
+) -> (Vec<Gpu>, Vec<String>, Result<(), Unopened>) {
     let (mut probed, mut problems) = platform::gpu::probe(visible);
-    let opened = match probed.is_empty() {
+    if arbiter_managed
+        && probed.is_empty()
+        && !visible.is_some_and(|v| v.trim().is_empty())
+    {
+        let proc_gpus = probe_proc_nvidia_gpus(
+            Path::new("/proc/driver/nvidia/gpus"),
+            Path::new("/proc/driver/nvidia/version"),
+            visible,
+        );
+        if !proc_gpus.is_empty() {
+            problems.clear();
+            return (proc_gpus, problems, Ok(()));
+        }
+    }
+    let opened = match probed.is_empty() || arbiter_managed {
         true => Ok(()),
-        false => opened(&probed, contexts).map(|classes| probed.iter_mut().zip(classes).for_each(|(gpu, class)| gpu.memory_class = class)),
+        false => opened(&probed, contexts).map(|classes| {
+            probed
+                .iter_mut()
+                .zip(classes)
+                .for_each(|(gpu, class)| gpu.memory_class = class)
+        }),
     };
     if let (Err(Unopened::Refused(why)), false) = (&opened, contexts) {
         tracing::warn!("the GPUs' memory classes are unread: {why}");
@@ -156,6 +181,124 @@ pub(crate) fn gpus(visible: Option<&str>, contexts: bool) -> (Vec<Gpu>, Vec<Stri
         })
         .collect();
     (gpus, problems, opened)
+}
+
+/// Convert `ServerMsg::Welcome.gpus` advertised by an external GPU arbiter into [`Gpu`] inventory
+/// rows, applying the same `CUDA_VISIBLE_DEVICES` filter semantics as [`platform::gpu::probe`].
+pub(crate) fn gpus_from_arbiter_welcome(
+    welcome_gpus: &[crate::arbiter_client::WelcomeGpuInfo],
+    visible: Option<&str>,
+) -> Vec<Gpu> {
+    if visible.is_some_and(|v| v.trim().is_empty()) {
+        return Vec::new();
+    }
+    let mut gpus: Vec<Gpu> = welcome_gpus
+        .iter()
+        .map(|g| Gpu {
+            device_index: g.index,
+            device_name: g.model_name.clone(),
+            device_uuid: g.uuid.clone(),
+            driver_version: g.driver_version.clone(),
+            memory_bytes: g.total_vram_bytes >> 20 << 20,
+            pci_bus_id: g.pci_bus_id.clone(),
+            compute_cap: g.compute_cap.clone(),
+            memory_class: String::new(),
+        })
+        .collect();
+    filter_and_sort_visible(&mut gpus, visible);
+    gpus
+}
+
+fn filter_and_sort_visible(gpus: &mut Vec<Gpu>, visible: Option<&str>) {
+    if let Some(visible) = visible {
+        let named: Vec<&str> = visible.split(',').map(str::trim).collect();
+        gpus.retain(|gpu| {
+            named.contains(&gpu.device_index.to_string().as_str())
+                || named.contains(&gpu.device_uuid.as_str())
+        });
+    }
+    gpus.sort_by_key(|gpu| gpu.device_index);
+}
+
+fn parse_proc_nvidia_driver_version(text: &str) -> String {
+    text.lines()
+        .find(|line| line.starts_with("NVRM version:"))
+        .and_then(|line| {
+            line.split_whitespace().find(|tok| {
+                let mut parts = tok.split('.');
+                let count = parts.clone().count();
+                (2..=3).contains(&count)
+                    && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Fallback GPU inventory reader over `/proc/driver/nvidia/gpus/*/information` when NVML reports
+/// zero devices at boot because `/dev/nvidia<minor>` is cgroup-gated until a lease is granted.
+fn probe_proc_nvidia_gpus(gpus_dir: &Path, version_path: &Path, visible: Option<&str>) -> Vec<Gpu> {
+    if visible.is_some_and(|v| v.trim().is_empty()) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(gpus_dir) else {
+        return Vec::new();
+    };
+    let driver_version = std::fs::read_to_string(version_path)
+        .map(|text| parse_proc_nvidia_driver_version(&text))
+        .unwrap_or_default();
+    let mut gpus = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(info) = std::fs::read_to_string(entry.path().join("information")) else {
+            continue;
+        };
+        let (mut name, mut uuid, mut bus_id, mut minor, mut firmware, mut excluded) =
+            (String::new(), String::new(), String::new(), None, String::new(), false);
+        for line in info.lines() {
+            let Some((key, val)) = line.split_once(':') else {
+                continue;
+            };
+            let (key, val) = (key.trim(), val.trim());
+            match key {
+                "Model" => name = val.to_owned(),
+                "GPU UUID" => uuid = val.to_owned(),
+                "Bus Location" => bus_id = val.to_owned(),
+                "Device Minor" => minor = val.parse::<u32>().ok(),
+                "GPU Firmware" => firmware = val.to_owned(),
+                "GPU Excluded" => excluded = val.eq_ignore_ascii_case("yes"),
+                _ => {}
+            }
+        }
+        if excluded {
+            continue;
+        }
+        let Some(device_index) = minor else {
+            continue;
+        };
+        if uuid.is_empty() {
+            continue;
+        }
+        if bus_id.is_empty() {
+            bus_id = entry.file_name().to_string_lossy().into_owned();
+        }
+        let driver = if !driver_version.is_empty() {
+            driver_version.clone()
+        } else {
+            firmware
+        };
+        gpus.push(Gpu {
+            device_index,
+            device_name: name,
+            device_uuid: uuid,
+            driver_version: driver,
+            memory_bytes: 0,
+            pci_bus_id: bus_id,
+            compute_cap: String::new(),
+            memory_class: String::new(),
+        });
+    }
+    filter_and_sort_visible(&mut gpus, visible);
+    gpus
 }
 
 /// `<this binary> probe-gpus`'s answer for `gpus`, in their order; an error when it refused, or didn't answer (and with
@@ -393,4 +536,71 @@ pub(crate) fn boot_id(payload: &[u8]) -> Option<String> {
 
 fn invalid(detail: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arbiter_client::WelcomeGpuInfo;
+
+    #[test]
+    fn proc_nvidia_fallback_and_welcome_gpus_parse_and_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpus_dir = dir.path().join("gpus");
+        let version_path = dir.path().join("version");
+        std::fs::write(
+            &version_path,
+            "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  615.71.10  Release Build\n",
+        )
+        .unwrap();
+        for (bus, minor, uuid, excluded) in [
+            ("0000:01:00.0", 2, "GPU-aaaa", "No"),
+            ("0000:02:00.0", 0, "GPU-bbbb", "No"),
+            ("0000:03:00.0", 1, "GPU-cccc", "Yes"),
+        ] {
+            let d = gpus_dir.join(bus);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join("information"),
+                format!(
+                    "Model:\t\t NVIDIA RTX PRO 6000\nGPU UUID:\t {uuid}\nBus Location:\t {bus}\nDevice Minor:\t {minor}\nGPU Excluded:\t {excluded}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let all = probe_proc_nvidia_gpus(&gpus_dir, &version_path, None);
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].device_index, all[0].device_uuid.as_str(), all[0].driver_version.as_str()), (0, "GPU-bbbb", "615.71.10"));
+        assert_eq!((all[1].device_index, all[1].device_uuid.as_str()), (2, "GPU-aaaa"));
+        assert!(probe_proc_nvidia_gpus(&gpus_dir, &version_path, Some("")).is_empty());
+        assert_eq!(probe_proc_nvidia_gpus(&gpus_dir, &version_path, Some("2")).len(), 1);
+
+        let welcome = vec![
+            WelcomeGpuInfo {
+                index: 1,
+                uuid: "GPU-w1".into(),
+                model_name: "RTX PRO 6000".into(),
+                total_vram_bytes: (96u64 << 30) + 123,
+                pci_bus_id: "0000:02:00.0".into(),
+                compute_cap: "12.0".into(),
+                driver_version: "615.71.10".into(),
+            },
+            WelcomeGpuInfo {
+                index: 0,
+                uuid: "GPU-w0".into(),
+                model_name: "RTX PRO 6000".into(),
+                total_vram_bytes: 96u64 << 30,
+                pci_bus_id: "0000:01:00.0".into(),
+                compute_cap: "12.0".into(),
+                driver_version: "615.71.10".into(),
+            },
+        ];
+        let rows = gpus_from_arbiter_welcome(&welcome, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].device_index, rows[0].compute_cap.as_str()), (0, "12.0"));
+        assert_eq!((rows[1].device_index, rows[1].memory_bytes), (1, 96u64 << 30));
+        assert!(gpus_from_arbiter_welcome(&welcome, Some("")).is_empty());
+        assert_eq!(gpus_from_arbiter_welcome(&welcome, Some("GPU-w1"))[0].device_index, 1);
+    }
 }

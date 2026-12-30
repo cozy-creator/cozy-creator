@@ -400,7 +400,51 @@ fn run_machine(
     // the pod proofs used.
     boot.at("gpus");
     // After an engine that can't exit, a fresh process must still open the GPUs as an executor does (cl-977).
-    let (mut gpus, mut gpu_problems, opened) = receipt::gpus(visible_devices.as_deref(), !stuck.is_empty());
+    // When `--gpu-arbiter-socket` manages GPU leases, skip boot-time CUDA device probing because
+    // device access is granted only while a lease is held.
+    let (mut gpus, mut gpu_problems, opened) = receipt::gpus(
+        visible_devices.as_deref(),
+        !stuck.is_empty(),
+        gpu_arbiter_socket.is_some(),
+    );
+    // Under cgroup device gating (`initial_mask = 0`), NVML may see 0 devices and `/proc` lacks
+    // VRAM size and compute capability: fetch authoritative GPU inventory from `Welcome.gpus`.
+    if let Some(socket_path) = gpu_arbiter_socket.as_ref() {
+        if !visible_devices.as_deref().is_some_and(|v| v.trim().is_empty())
+            && (gpus.is_empty()
+                || gpus
+                    .iter()
+                    .any(|g| g.memory_bytes == 0 || g.compute_cap.is_empty()))
+        {
+            match crate::arbiter_client::probe_welcome(
+                &crate::arbiter_client::ArbiterClientConfig::new(socket_path),
+            ) {
+                Ok(welcome) => {
+                    let from_welcome = receipt::gpus_from_arbiter_welcome(
+                        &welcome.gpus,
+                        visible_devices.as_deref(),
+                    );
+                    if !from_welcome.is_empty() {
+                        gpus = from_welcome;
+                        gpu_problems.clear();
+                    } else if let Some(share) = welcome.vram_share_bytes.filter(|&b| b > 0) {
+                        for gpu in &mut gpus {
+                            if gpu.memory_bytes == 0 {
+                                gpu.memory_bytes = share >> 20 << 20;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: crate::config::MACHINE,
+                        socket = %socket_path.display(),
+                        "arbiter Welcome GPU inventory probe failed: {err}"
+                    );
+                }
+            }
+        }
+    }
     // A driver below CUDA 13.0's floor serves no GPU; the machine stays for CPU work.
     if let Some(why) = gpus.first().and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version)) {
         gpu_problems.push(why);

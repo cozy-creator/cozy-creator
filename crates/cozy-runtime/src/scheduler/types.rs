@@ -331,6 +331,10 @@ pub enum Event {
         gpus: Vec<GpuDeviceInfo>,
         topology: PairwiseTopology,
         host_budget_limit_bytes: u64,
+        /// When true (`--gpu-arbiter-socket`), GPUs boot unleased with zero permanent workers
+        /// spawned until an external lease is granted.
+        #[serde(default)]
+        external_lease_required: bool,
     },
     WorkerRegistered {
         gpu: PhysicalGpuId,

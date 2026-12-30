@@ -90,6 +90,25 @@ pub enum ClientMsg {
     },
 }
 
+/// Host GPU metadata optionally advertised in `ServerMsg::Welcome.gpus` so an arbiter-managed
+/// engine booting under cgroup device gating (`initial_mask = 0`, where NVML sees 0 devices)
+/// still discovers full GPU inventory without opening `/dev/nvidia<minor>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WelcomeGpuInfo {
+    pub index: u32,
+    pub uuid: String,
+    #[serde(default)]
+    pub model_name: String,
+    #[serde(default)]
+    pub total_vram_bytes: u64,
+    #[serde(default)]
+    pub pci_bus_id: String,
+    #[serde(default)]
+    pub compute_cap: String,
+    #[serde(default)]
+    pub driver_version: String,
+}
+
 /// Arbiter -> Engine wire message (`cozy-arbiter/1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -102,6 +121,10 @@ pub enum ServerMsg {
         /// Omitted by arbiters that do not partition cards into fixed fractional shares.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vram_share_bytes: Option<u64>,
+        /// Optional host GPU inventory advertised by arbiters that gate `/dev/nvidia<minor>`
+        /// access until a lease is granted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gpus: Vec<WelcomeGpuInfo>,
     },
     Grant {
         request_id: String,
@@ -281,6 +304,7 @@ pub struct WelcomeInfo {
     pub server_version: String,
     pub heartbeat_interval_ms: u64,
     pub vram_share_bytes: Option<u64>,
+    pub gpus: Vec<WelcomeGpuInfo>,
 }
 
 /// Errors returned by [`ArbiterClient::acquire_lease`].
@@ -375,15 +399,19 @@ pub struct ArbiterRuntimeStatus {
     pub has_active_or_waiting_work: bool,
 }
 
-/// Outcome of handling a `ServerMsg::Yield` via scheduler `Resize(W -> 0)` + weight drop.
+/// Outcome of handling a `ServerMsg::Yield` via scheduler `Resize(W -> 0)` + worker teardown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct YieldReleaseOutcome {
-    /// True if `lease_id` matched our currently held lease (so `ClientMsg::Released` is sent).
+    /// True if `lease_id` matched our currently held lease.
     pub active_matched: bool,
     /// True when yielded GPU run(s) paused cleanly with resumable step-boundary checkpoints.
     pub resumable: bool,
-    /// Observed VRAM bytes remaining after resident weights were dropped / scrubbed.
+    /// Observed VRAM bytes remaining after worker retirement.
     pub vram_bytes_remaining: u64,
+    /// True ONLY when every retired GPU worker process proved OS exit. If false (e.g. a worker
+    /// stuck in uninterruptible kernel D-state), `ArbiterClient` MUST NOT report the lease
+    /// released so the host watchdog keeps the GPU quarantined.
+    pub all_workers_exited: bool,
 }
 
 /// Runtime hooks connecting [`ArbiterClient`] to `Engine::NodeScheduler` and process shutdown.
@@ -528,6 +556,7 @@ mod imp {
                 server_version,
                 heartbeat_interval_ms,
                 vram_share_bytes,
+                gpus,
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(io::Error::new(
@@ -542,6 +571,7 @@ mod imp {
                     server_version,
                     heartbeat_interval_ms,
                     vram_share_bytes: vram_share_bytes.filter(|&b| b > 0),
+                    gpus,
                 }
             }
             ServerMsg::Error { message } => {
@@ -856,7 +886,7 @@ mod imp {
             let status = self.hooks.runtime_status();
             if let Some(lease_id) = status.active_lease_id {
                 let outcome = self.hooks.on_yield(&lease_id, DEFAULT_PARK_DRAIN_MS, reason);
-                if outcome.active_matched {
+                if outcome.active_matched && outcome.all_workers_exited {
                     let _ = self.send_msg(&ClientMsg::Release {
                         lease_id,
                         vram_bytes_remaining: outcome.vram_bytes_remaining,
@@ -872,6 +902,13 @@ mod imp {
             }
             self.notify_park_once(reason);
         }
+    }
+
+    /// Perform a standalone `Hello` / `Welcome` handshake against the arbiter socket to inspect
+    /// `WelcomeInfo` (e.g. advertised `gpus` and `vram_share_bytes`) before booting the GPU pool.
+    pub fn probe_welcome(config: &ArbiterClientConfig) -> io::Result<WelcomeInfo> {
+        let (_stream, welcome) = connect_and_handshake(config, |_| Ok(()))?;
+        Ok(welcome)
     }
 
     /// Live `cozy-arbiter/1` Unix-socket client.
@@ -1550,7 +1587,10 @@ mod imp {
                         continue;
                     }
                     let outcome = shared.hooks.on_yield(&lease_id, deadline_ms, &reason);
-                    if outcome.active_matched && shared.is_gen_connected(conn_gen) {
+                    if outcome.active_matched
+                        && outcome.all_workers_exited
+                        && shared.is_gen_connected(conn_gen)
+                    {
                         match shared.send_msg_for_gen(
                             conn_gen,
                             &ClientMsg::Released {
@@ -1592,7 +1632,10 @@ mod imp {
                         shared
                             .hooks
                             .on_yield(&lease_id, DEFAULT_PARK_DRAIN_MS, "lease_upgrade");
-                    if outcome.active_matched && shared.is_gen_connected(conn_gen) {
+                    if outcome.active_matched
+                        && outcome.all_workers_exited
+                        && shared.is_gen_connected(conn_gen)
+                    {
                         match shared.send_msg_for_gen(
                             conn_gen,
                             &ClientMsg::Release {
@@ -1912,9 +1955,16 @@ mod imp {
 
         pub fn stop(&self) {}
     }
+
+    pub fn probe_welcome(_config: &ArbiterClientConfig) -> io::Result<WelcomeInfo> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "--gpu-arbiter-socket is only supported on Unix platforms",
+        ))
+    }
 }
 
-pub use imp::ArbiterClient;
+pub use imp::{ArbiterClient, probe_welcome};
 
 #[cfg(test)]
 mod tests {
@@ -2007,6 +2057,7 @@ mod tests {
                     server_version: "arbiter/1.0".into(),
                     heartbeat_interval_ms: 2500,
                     vram_share_bytes: None,
+                    gpus: vec![],
                 },
             ),
             (
@@ -2016,6 +2067,25 @@ mod tests {
                     server_version: "arbiter/1.1".into(),
                     heartbeat_interval_ms: 2500,
                     vram_share_bytes: Some(24 << 30),
+                    gpus: vec![],
+                },
+            ),
+            (
+                r#"{"type":"welcome","protocol_version":1,"server_version":"arbiter/1.2","heartbeat_interval_ms":2500,"gpus":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","model_name":"RTX PRO 6000","total_vram_bytes":103079215104,"pci_bus_id":"0000:01:00.0","compute_cap":"12.0","driver_version":"615.71.10"}]}"#,
+                ServerMsg::Welcome {
+                    protocol_version: 1,
+                    server_version: "arbiter/1.2".into(),
+                    heartbeat_interval_ms: 2500,
+                    vram_share_bytes: None,
+                    gpus: vec![WelcomeGpuInfo {
+                        index: 0,
+                        uuid: "GPU-00000000-0000-0000-0000-000000000000".into(),
+                        model_name: "RTX PRO 6000".into(),
+                        total_vram_bytes: 96 << 30,
+                        pci_bus_id: "0000:01:00.0".into(),
+                        compute_cap: "12.0".into(),
+                        driver_version: "615.71.10".into(),
+                    }],
                 },
             ),
             (
@@ -2158,6 +2228,7 @@ mod tests {
                     active_matched,
                     resumable: true,
                     vram_bytes_remaining: 0,
+                    all_workers_exited: true,
                 }
             }
 
@@ -2203,6 +2274,7 @@ mod tests {
                         server_version: "future-arbiter/99".into(),
                         heartbeat_interval_ms: 1000,
                         vram_share_bytes: None,
+                        gpus: vec![],
                     },
                 )
                 .unwrap();
@@ -2233,6 +2305,7 @@ mod tests {
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 60_000,
                         vram_share_bytes: None,
+                        gpus: vec![],
                     },
                 )
                 .unwrap();
@@ -2362,6 +2435,7 @@ mod tests {
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 40,
                         vram_share_bytes: None,
+                        gpus: vec![],
                     },
                 )
                 .unwrap();
@@ -2434,6 +2508,7 @@ mod tests {
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 500,
                         vram_share_bytes: None,
+                        gpus: vec![],
                     },
                 )
                 .unwrap();
@@ -2496,6 +2571,7 @@ mod tests {
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 60_000,
                         vram_share_bytes: None,
+                        gpus: vec![],
                     },
                 )
                 .unwrap();
@@ -2682,6 +2758,7 @@ mod tests {
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 5_000,
                         vram_share_bytes: None,
+                        gpus: vec![],
                     },
                 )
                 .unwrap();
@@ -2814,6 +2891,7 @@ mod tests {
                             server_version: "mock/1".into(),
                             heartbeat_interval_ms: 30,
                             vram_share_bytes: Some(24 << 30),
+                            gpus: vec![],
                         },
                     )
                     .unwrap();
@@ -2835,6 +2913,7 @@ mod tests {
                         server_version: "mock/2".into(),
                         heartbeat_interval_ms: 30,
                         vram_share_bytes: Some(48 << 30),
+                        gpus: vec![],
                     },
                 )
                 .unwrap();
@@ -2971,6 +3050,7 @@ mod tests {
                             server_version: "mock/gen1".into(),
                             heartbeat_interval_ms: 60_000,
                             vram_share_bytes: None,
+                            gpus: vec![],
                         },
                     )
                     .unwrap();
@@ -3015,6 +3095,7 @@ mod tests {
                         server_version: "mock/gen2".into(),
                         heartbeat_interval_ms: 60_000,
                         vram_share_bytes: None,
+                        gpus: vec![],
                     },
                 )
                 .unwrap();
@@ -3069,6 +3150,7 @@ mod tests {
                         active_matched: true,
                         resumable: true,
                         vram_bytes_remaining: 0,
+                        all_workers_exited: true,
                     }
                 }
                 fn after_lease_released(&self) {

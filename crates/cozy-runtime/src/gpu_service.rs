@@ -159,8 +159,10 @@ pub(crate) struct GpuConfig {
     pub programs_root: Option<PathBuf>,
     /// True when `--gpu-arbiter-socket` manages cross-tenant GPU sharing on this host:
     /// delegates cross-container VRAM isolation to the external arbiter (skipping startup
-    /// foreign-VRAM quarantine for non-owned processes) and sizes quantization VRAM from the
-    /// arbiter's stable share rather than raw unshared `cuMemGetInfo()`.
+    /// foreign-VRAM quarantine for non-owned processes), sizes quantization VRAM from the
+    /// arbiter's stable share rather than raw unshared `cuMemGetInfo()`, boots GPUs unleased
+    /// without spawning workers until `ExternalLeaseGranted`, and retires workers before
+    /// releasing each lease.
     #[serde(default)]
     pub arbiter_managed: bool,
 }
@@ -904,17 +906,59 @@ struct ExecutorModels {
     live: BTreeMap<String, usize>,
 }
 
-/// Executor `pid`'s entry in `Pool::models`, gone when its process exits.
+/// Executor `pid`'s entry in `Pool::models`, `Pool::tenants`, `Pool::levels`, and
+/// `Pool::resident_accounting`, purged cleanly when its process exits so lease-scoped worker
+/// retirement never leaks pidfds or leaves stale warm-residency cache entries.
 struct ModelsEntry {
     models: Weak<Mutex<BTreeMap<u32, ExecutorModels>>>,
+    tenants: Weak<memory::Registry>,
+    levels: Weak<Mutex<BTreeMap<ConstructionLaneKey, ResidentLevel>>>,
+    resident_accounting: Weak<Mutex<BTreeMap<ConstructionLaneKey, ResidentAccounting>>>,
     pid: u32,
+    birth: Birth,
     owner: WorkerLeaseOwner,
     leases: Arc<WorkerLeaseTable>,
 }
 impl Drop for ModelsEntry {
     fn drop(&mut self) {
         if let Some(models) = self.models.upgrade() {
-            models.lock().unwrap().remove(&self.pid);
+            models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.pid);
+        }
+        if let Some(tenants) = self.tenants.upgrade() {
+            let mut guard = tenants.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&self.pid)
+                .is_some_and(|t| *t.exact.birth() == self.birth)
+            {
+                guard.remove(&self.pid);
+            }
+        }
+        let mut removed_level_keys = Vec::new();
+        if let Some(levels) = self.levels.upgrade() {
+            let mut guard = levels.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|key, entry| {
+                if entry.owner == self.birth {
+                    removed_level_keys.push(key.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if let Some(acct) = self.resident_accounting.upgrade() {
+            let mut guard = acct.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|key, entry| {
+                if entry.pid == Some(self.pid) {
+                    return false;
+                }
+                if entry.pid.is_none() && removed_level_keys.contains(key) {
+                    return false;
+                }
+                true
+            });
         }
         self.leases.release_owner(&self.owner);
     }
@@ -1052,6 +1096,8 @@ struct SpawnerCtx {
     sidecar_healer: Arc<Mutex<Option<Arc<crate::machine::local_sidecars::SidecarHealer>>>>,
     strassen_capabilities: Arc<Mutex<BTreeMap<(PathBuf, bool), CachedStrassenCapabilities>>>,
     models: Arc<Mutex<BTreeMap<u32, ExecutorModels>>>,
+    levels: Arc<Mutex<BTreeMap<ConstructionLaneKey, ResidentLevel>>>,
+    resident_accounting: Arc<Mutex<BTreeMap<ConstructionLaneKey, ResidentAccounting>>>,
     tenants: memory::Tenants,
     serving: Arc<Serving>,
     worker_leases: Arc<WorkerLeaseTable>,
@@ -1241,7 +1287,11 @@ impl WorkerSpawner for PoolWorkerSpawner {
         );
         executor.retain_until_exit(ModelsEntry {
             models: Arc::downgrade(&self.ctx.models),
+            tenants: Arc::downgrade(&self.ctx.tenants),
+            levels: Arc::downgrade(&self.ctx.levels),
+            resident_accounting: Arc::downgrade(&self.ctx.resident_accounting),
             pid: executor.birth.pid,
+            birth: executor.birth.clone(),
             owner: WorkerLeaseOwner::Permanent {
                 gpu: gpu.clone(),
                 incarnation,
@@ -1553,9 +1603,9 @@ pub(crate) struct Pool {
     /// One pass over the warm sets at a time.
     keeping: Mutex<()>,
     /// Each construction a live GPU worker holds, by [`ConstructionLaneKey`].
-    levels: Mutex<BTreeMap<ConstructionLaneKey, ResidentLevel>>,
+    levels: Arc<Mutex<BTreeMap<ConstructionLaneKey, ResidentLevel>>>,
     /// Per-(ordinal, construction) LRU order & estimated VRAM bytes for surgical eviction (`#5158`).
-    resident_accounting: Mutex<BTreeMap<ConstructionLaneKey, ResidentAccounting>>,
+    resident_accounting: Arc<Mutex<BTreeMap<ConstructionLaneKey, ResidentAccounting>>>,
     resident_use_seq: std::sync::atomic::AtomicU64,
     /// Each envelope GPU and its measurement book, in envelope order.
     devices: Vec<Device>,
@@ -2045,6 +2095,8 @@ impl Pool {
         let active_sidecar_cache =
             Arc::new(crate::machine::local_sidecars::ActiveSidecarCache::default());
         let models = Arc::new(Mutex::new(BTreeMap::new()));
+        let levels = Arc::new(Mutex::new(BTreeMap::new()));
+        let resident_accounting = Arc::new(Mutex::new(BTreeMap::new()));
         let worker_leases = Arc::new(WorkerLeaseTable::default());
 
         let spawner_ctx = Arc::new(SpawnerCtx {
@@ -2057,6 +2109,8 @@ impl Pool {
             sidecar_healer: Arc::clone(&sidecar_healer),
             strassen_capabilities: Arc::clone(&strassen_capabilities),
             models: Arc::clone(&models),
+            levels: Arc::clone(&levels),
+            resident_accounting: Arc::clone(&resident_accounting),
             tenants: tenants.clone(),
             serving: Arc::clone(&serving),
             worker_leases: Arc::clone(&worker_leases),
@@ -2077,6 +2131,7 @@ impl Pool {
             wal_path,
             config.zero_trace,
             Arc::clone(&worker_leases),
+            config.arbiter_managed,
         )?;
         let files_room = config.memory_root.as_deref().and_then(|root| crate::reclaim::measure(root).ok()).map_or(0, |memory| memory.available);
         scheduler.files_room(files_room);
@@ -2126,8 +2181,8 @@ impl Pool {
                 tenants,
                 members: Mutex::new(BTreeMap::new()),
                 keeping: Mutex::new(()),
-                levels: Mutex::new(BTreeMap::new()),
-                resident_accounting: Mutex::new(BTreeMap::new()),
+                levels,
+                resident_accounting,
                 resident_use_seq: std::sync::atomic::AtomicU64::new(0),
                 memo,
                 private_memos: Mutex::default(),
@@ -6530,7 +6585,11 @@ impl Pool {
         let lease_incarnation = self.worker_leases.next_standalone_incarnation();
         executor.retain_until_exit(ModelsEntry {
             models: Arc::downgrade(&self.models),
+            tenants: Arc::downgrade(&self.tenants),
+            levels: Arc::downgrade(&self.levels),
+            resident_accounting: Arc::downgrade(&self.resident_accounting),
             pid: executor.birth.pid,
+            birth: executor.birth.clone(),
             owner: WorkerLeaseOwner::Standalone {
                 pid: executor.birth.pid,
                 incarnation: lease_incarnation,
@@ -10056,7 +10115,7 @@ mod option_b_pool_tests {
         //    (`Command::YieldWorkerJob` on rank 0), while same-tier Normal queues FIFO without churn!
         let mut core = Core::new();
         let gids: Vec<_> = (0..4).map(|i| PhysicalGpuId::new(format!("GPU-prod-{i}"))).collect();
-        let _ = core.apply(Tick(0), Event::BootTopology { gpus: (0..4).map(|i| GpuDeviceInfo { gpu: gids[i as usize].clone(), ordinal: i, total_vram_bytes: 48 * GIB }).collect(), topology: PairwiseTopology::NvSwitchFull, host_budget_limit_bytes: 128 * GIB });
+        let _ = core.apply(Tick(0), Event::BootTopology { gpus: (0..4).map(|i| GpuDeviceInfo { gpu: gids[i as usize].clone(), ordinal: i, total_vram_bytes: 48 * GIB }).collect(), topology: PairwiseTopology::NvSwitchFull, host_budget_limit_bytes: 128 * GIB, external_lease_required: false });
         for g in &gids { let _ = core.apply(Tick(1), Event::WorkerRegistered { gpu: g.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203 }); }
 
         let m = core.apply(Tick(10), Event::SubmitJob(gang_spec.clone()));
@@ -10083,7 +10142,7 @@ mod option_b_pool_tests {
         //    FIFO while Interactive yields the running Normal job cleanly on the same worker!
         let mut s_core = Core::new();
         let g0 = gids[0].clone();
-        let _ = s_core.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 128 * GIB });
+        let _ = s_core.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 128 * GIB, external_lease_required: false });
         let _ = s_core.apply(Tick(1), Event::WorkerRegistered { gpu: g0.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203 });
         let mut single_victim = pool.build_job_spec(&engine, &accept("r-single-bg", 1, api::machine::Priority::Normal), &held_h3, &make_plan(&held_h3, 1, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
         single_victim.per_rank_host_ram_bytes = 64 * GIB;
@@ -13522,7 +13581,7 @@ mod option_b_pool_tests {
         h3_rec.size = Some(api::machine::JobSize { refs: Some(2), ..Default::default() });
         assert_eq!(pool.build_job_spec(&engine, &h3_rec, &held, &ltx_plan).workload_tokens, h3_no_refs + 2048);
         let mut core = crate::scheduler::Core::new();
-        let _ = core.apply(Tick(0), crate::scheduler::types::Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: g1.clone(), ordinal: 1, total_vram_bytes: 24 * GIB }], topology: PairwiseTopology::PcieOnly, host_budget_limit_bytes: 128 * GIB });
+        let _ = core.apply(Tick(0), crate::scheduler::types::Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: g1.clone(), ordinal: 1, total_vram_bytes: 24 * GIB }], topology: PairwiseTopology::PcieOnly, host_budget_limit_bytes: 128 * GIB, external_lease_required: false });
         for g in [&g0, &g1] { let _ = core.apply(Tick(1), crate::scheduler::types::Event::WorkerRegistered { gpu: g.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203 }); }
         let cmds = core.apply(Tick(2), crate::scheduler::types::Event::SubmitJob(ltx_spec));
         assert!(cmds.iter().any(|c| matches!(c, crate::scheduler::types::Command::MintNcclUniqueId { gang_gpus, .. } if gang_gpus.len() == 2)));
@@ -13673,6 +13732,166 @@ mod option_b_pool_tests {
         let recovered = &pool.scheduler().gpu_occupancy()[0];
         assert!(!recovered.out_of_service, "GPU must recover after signal death respawn: {recovered:?}");
         assert!(spawns.load(Ordering::Acquire) >= 2, "expected retry spawn after SIGKILL");
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn pool_arbiter_managed_boots_unleased_with_zero_spawns_and_healthy_occupancy() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        struct CountingSpawner {
+            inc: AtomicU64,
+            spawns: Arc<AtomicUsize>,
+        }
+        impl WorkerSpawner for CountingSpawner {
+            fn next_incarnation(&self, _gpu: &PhysicalGpuId, min: u64) -> io::Result<u64> {
+                Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min))
+            }
+            fn spawn_worker(
+                &self,
+                _gpu: &PhysicalGpuId,
+                _ordinal: u32,
+                _incarnation: u64,
+                _multi_gpu: bool,
+            ) -> io::Result<Option<crate::scheduler::shell::SpawnedWorker>> {
+                self.spawns.fetch_add(1, Ordering::AcqRel);
+                Ok(None)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0,1,2,3",
+            "arbiter_managed": true,
+        }))
+        .unwrap();
+        cfg.inventory = (0..4)
+            .map(|i| crate::machine::receipt::Gpu {
+                device_index: i,
+                device_name: format!("Mock GPU {i}"),
+                device_uuid: format!("GPU-arb-{i}"),
+                driver_version: "580.65.06".into(),
+                memory_bytes: 24 << 30,
+                pci_bus_id: format!("0000:0{}:00.0", i + 1),
+                compute_cap: "8.9".into(),
+                memory_class: String::new(),
+            })
+            .collect();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawner = Arc::new(CountingSpawner {
+            inc: AtomicU64::new(0),
+            spawns: Arc::clone(&spawns),
+        });
+        let pool = Pool::new_with_spawner(
+            &dir.path().join("pool"),
+            cfg,
+            store,
+            Some(spawner as Arc<dyn WorkerSpawner>),
+        )
+        .expect("arbiter-managed pool must boot immediately without waiting for workers");
+        pool.scheduler().caught_up();
+
+        assert_eq!(spawns.load(Ordering::Acquire), 0, "arbiter-managed Pool::new must spawn 0 workers");
+        assert_eq!(pool.serving_width(), 4);
+        assert!(pool.out_reasons().is_empty());
+        assert!(pool.unservable(None, 4).is_none());
+        assert!(pool.worker_init_failure(4).is_none());
+        let (states, active) = pool.physical_device_occupancy();
+        assert_eq!(states.len(), 4);
+        assert!(states.iter().all(|(out, busy, root)| !out && !busy && root.is_none()));
+        assert!(active.is_empty());
+        assert!(
+            pool.scheduler()
+                .gpu_occupancy()
+                .iter()
+                .all(|o| !o.out_of_service && o.worker_incarnation == 0)
+        );
+        pool.stop().expect("stop pool");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn models_entry_drop_cleans_tenants_levels_and_resident_accounting_across_lease_cycles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "arbiter_managed": true,
+        }))
+        .unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "Mock GPU 0".into(),
+            device_uuid: "GPU-cleanup-0".into(),
+            driver_version: "580.65.06".into(),
+            memory_bytes: 24 << 30,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "8.9".into(),
+            memory_class: String::new(),
+        }];
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
+
+        // Spawn two real child processes representing worker lease cycle 1 (retiring) and cycle 2 (live).
+        let mut child1 = std::process::Command::new("sleep").arg("60").spawn().expect("child1");
+        let mut child2 = std::process::Command::new("sleep").arg("60").spawn().expect("child2");
+        let pid1 = child1.id();
+        let pid2 = child2.id();
+        let birth1 = Birth::of(pid1).expect("birth1");
+        let birth2 = Birth::of(pid2).expect("birth2");
+        let exact1 = Exact::open(&birth1).expect("open1").expect("exact1");
+        let exact2 = Exact::open(&birth2).expect("open2").expect("exact2");
+
+        pool.models.lock().unwrap().insert(pid1, ExecutorModels::default());
+        pool.models.lock().unwrap().insert(pid2, ExecutorModels::default());
+        pool.tenants.lock().unwrap().insert(
+            pid1,
+            Tenant { plan: "node-worker-0".into(), start: 0, width: 1, exact: exact1 },
+        );
+        pool.tenants.lock().unwrap().insert(
+            pid2,
+            Tenant { plan: "node-worker-0".into(), start: 0, width: 1, exact: exact2 },
+        );
+        let app: App = ("gen-1".into(), "app-1".into());
+        pool.record_active_gpu_level(0, 1, "model-cycle1", app.clone(), birth1.clone(), vec!["m1".into()]);
+        pool.record_active_gpu_level(0, 1, "model-cycle1-nopid", app.clone(), birth1.clone(), vec!["m1b".into()]);
+        pool.record_active_gpu_level(0, 1, "model-cycle2", app, birth2.clone(), vec!["m2".into()]);
+        pool.note_resident_vram(0, Some(pid1), "model-cycle1", 4 << 30);
+        pool.ensure_resident_vram(0, None, "model-cycle1-nopid", 2 << 30);
+        pool.note_resident_vram(0, Some(pid2), "model-cycle2", 6 << 30);
+
+        let entry1 = ModelsEntry {
+            models: Arc::downgrade(&pool.models),
+            tenants: Arc::downgrade(&pool.tenants),
+            levels: Arc::downgrade(&pool.levels),
+            resident_accounting: Arc::downgrade(&pool.resident_accounting),
+            pid: pid1,
+            birth: birth1,
+            owner: WorkerLeaseOwner::Permanent {
+                gpu: PhysicalGpuId::new("GPU-cleanup-0"),
+                incarnation: 1,
+            },
+            leases: Arc::clone(&pool.worker_leases),
+        };
+        drop(entry1);
+
+        // Retired cycle 1 worker must leave zero entries in models, tenants (pidfd), levels, or resident_accounting!
+        assert!(!pool.models.lock().unwrap().contains_key(&pid1));
+        assert!(!pool.tenants.lock().unwrap().contains_key(&pid1));
+        assert!(!pool.levels.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle1", 0)));
+        assert!(!pool.levels.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle1-nopid", 0)));
+        assert!(!pool.resident_accounting.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle1", 0)));
+        assert!(!pool.resident_accounting.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle1-nopid", 0)));
+
+        // Newer cycle 2 worker on the same ordinal must remain untouched!
+        assert!(pool.models.lock().unwrap().contains_key(&pid2));
+        assert!(pool.tenants.lock().unwrap().contains_key(&pid2));
+        assert!(pool.levels.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle2", 0)));
+        assert!(pool.resident_accounting.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle2", 0)));
+
+        let _ = child1.kill();
+        let _ = child1.wait();
+        let _ = child2.kill();
+        let _ = child2.wait();
         pool.stop().expect("stop pool");
     }
 

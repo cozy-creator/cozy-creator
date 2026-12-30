@@ -54,7 +54,7 @@ impl Machine {
     fn boot(&mut self) {
         self.c = Core::new();
         let gpus = self.totals.iter().enumerate().map(|(n, total)| GpuDeviceInfo { gpu: gpu(n), ordinal: n as u32, total_vram_bytes: self.limit.unwrap_or(*total).min(*total) }).collect();
-        self.apply(Event::BootTopology { gpus, topology: self.topology.clone(), host_budget_limit_bytes: 1024 * GIB });
+        self.apply(Event::BootTopology { gpus, topology: self.topology.clone(), host_budget_limit_bytes: 1024 * GIB, external_lease_required: false });
         for n in 0..self.totals.len() { self.apply(Event::WorkerRegistered { gpu: gpu(n), worker_incarnation: 1, step_yield: true, nccl_version: 1 }); }
         self.read();
     }

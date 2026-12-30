@@ -444,7 +444,7 @@ impl InProcessHost {
             }
 
             let (mut gpus, mut gpu_problems, opened) =
-                crate::machine::receipt::gpus(visible_devices.as_deref(), !stuck.is_empty());
+                crate::machine::receipt::gpus(visible_devices.as_deref(), !stuck.is_empty(), false);
             if let Some(why) = gpus
                 .first()
                 .and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version))
