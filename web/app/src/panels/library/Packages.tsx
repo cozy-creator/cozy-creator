@@ -414,6 +414,7 @@ export function PackageDrawer() {
   const navigate = useNavigate()
   const to = useTo()
   const id = useProjectId()
+  const dev = useDevMode()
   const signedIn = useSignedIn()
   const name = useParams().name ?? ""
   const { data, error } = useQuery({ queryKey: ["package", name], queryFn: ({ signal }) => client.package(name, signal) })
@@ -437,7 +438,7 @@ export function PackageDrawer() {
         <Section title="Functions">
           <ul className="rows choose">
             {target?.functions?.map((choice) => {
-              const runnable = id ? `${to("new")}?target=${encodeURIComponent(`${name}/${choice.function}`)}` : null
+              const runnable = dev && id ? `${to("new")}?target=${encodeURIComponent(`${name}/${choice.function}`)}` : null
               return (
                 <li className="heldrow" key={choice.function}>
                   <span className="nm">{choice.function}</span>

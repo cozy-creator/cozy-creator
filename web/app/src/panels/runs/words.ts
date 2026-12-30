@@ -1,8 +1,20 @@
 import type { Progress, Retry, Run, Stalled } from "../../api/calcifer"
+import type { Project } from "../../types"
 import { ordinal, percentOf, shown, span } from "../format"
 import stages from "./stages.json"
 
 export const settled = (run: Run) => run.status === "completed" || run.status === "failed" || run.status === "canceled"
+
+/** Each run by the box it makes, as the open project lists it: what's making now, its takes asked for, and the run behind each version. */
+export function boxesOf(project: Project | undefined): Map<number, string> {
+  const boxes = new Map<number, string>()
+  for (const asset of project?.assets ?? []) {
+    for (const version of asset.prefixes ?? []) if (version.run != null) boxes.set(version.run, asset.name)
+    for (const take of asset.takes ?? []) if (take.run != null) boxes.set(take.run, asset.name)
+    for (const number of asset.making ?? []) boxes.set(number, asset.name)
+  }
+  return boxes
+}
 
 /** What names it anywhere (cl-987): `SE-5`, its project's key and its number there. */
 export const runName = (run: Run) => run.name || String(run.number)

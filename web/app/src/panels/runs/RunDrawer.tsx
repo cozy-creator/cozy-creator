@@ -2,18 +2,19 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import type { Run } from "../../api/calcifer"
 import { CopyError, runText } from "../../ui/CopyError"
 import { Link, Navigate, useParams } from "react-router-dom"
-import { applyRunsToLists, newerRun, runFullQuery, runQuery } from "../../api/queries"
+import { applyRunsToLists, newerRun, projectQuery, runFullQuery, runQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useTo } from "../../app/Shell"
 import { useProjectHref, useProjectId } from "../../app/project"
-import { Bar, Failure, KV, useAsk, useNow } from "../common"
+import { Bar, Failure, KV, useAsk, useDevMode, useNow } from "../common"
+import { focusedAssetPath } from "../../canvas/focusedRename"
 import { DrawerFrame } from "../Drawer"
 import { textOf, typedInput } from "../newrun/fields"
 import { masked, when } from "../format"
 import { Outputs } from "./Outputs"
 import { Report } from "./Report"
 import { RunLog } from "./RunLog"
-import { attemptWords, eta, progressWords, runName, runTime, settled, stalledWords, statusClass, statusWord, target } from "./words"
+import { attemptWords, boxesOf, eta, progressWords, runName, runTime, settled, stalledWords, statusClass, statusWord, target } from "./words"
 
 /** A run's name, `SE-5` (cl-987): a link from anywhere. */
 const NAMED = /^[A-Za-z][A-Za-z0-9]{1,9}-\d+$/
@@ -38,9 +39,9 @@ function NamedRun({ name }: { name: string }) {
   )
 }
 
-/** One run: its state, progress, log, outputs, report, cancel, and running it again. */
+/** One run: its state, progress, log, outputs, report, cancel, its box, and in dev mode running it again. */
 function NumberedRun() {
-  const { client } = useConnection()
+  const { client, stream } = useConnection()
   const queries = useQueryClient()
   const to = useTo()
   const number = Number(useParams().number)
@@ -49,6 +50,9 @@ function NumberedRun() {
   const { data: run, error } = useQuery({ ...runQuery(client, project ?? "", number), enabled: Boolean(project) && Number.isSafeInteger(number) })
   const { data: full } = useQuery({ ...runFullQuery(client, project ?? "", number, run?.settled_at_ms ?? (run?.status === "queued" ? 0 : 1)), enabled: Boolean(project && run) })
   const again = useProjectHref(run?.project_id, `new?again=${number}`)
+  const dev = useDevMode()
+  const { data: opened } = useQuery({ ...projectQuery(client, stream, project ?? ""), enabled: Boolean(project) })
+  const box = run && boxesOf(opened).get(run.number)
   const live = Boolean(run && !settled(run))
   const now = useNow(live)
   const cancel = useAsk()
@@ -88,7 +92,12 @@ function NumberedRun() {
               {canceling ? "Canceling…" : "Cancel"}
             </button>
           )}
-          {again && asked && (
+          {box && (
+            <Link className="tb" to={to(focusedAssetPath(box))}>
+              Open {box}
+            </Link>
+          )}
+          {dev && again && asked && (
             <Link className="tb" to={again}>
               Run again
             </Link>

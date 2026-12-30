@@ -5,24 +5,12 @@ import { machinesQuery, projectQuery, runsInfiniteQuery } from "../../api/querie
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useTo } from "../../app/Shell"
 import type { Run } from "../../api/calcifer"
-import type { Project } from "../../types"
-import { Bar, Failure, useNow } from "../common"
+import { Bar, Failure, useDevMode, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
-import { progressWords, runName, runTime, settled, stalledWords, statusClass, statusWord, target } from "./words"
+import { boxesOf, progressWords, runName, runTime, settled, stalledWords, statusClass, statusWord, target } from "./words"
 
 const STATUSES = ["queued", "in_progress", "completed", "failed", "canceled"]
 const PAGE = 50
-
-/** Each run by the box it makes, as the open project lists it: what's making now, its takes asked for, and the run behind each version. */
-function boxesOf(project: Project | undefined): Map<number, string> {
-  const boxes = new Map<number, string>()
-  for (const asset of project?.assets ?? []) {
-    for (const version of asset.prefixes ?? []) if (version.run != null) boxes.set(version.run, asset.name)
-    for (const take of asset.takes ?? []) if (take.run != null) boxes.set(take.run, asset.name)
-    for (const number of asset.making ?? []) boxes.set(number, asset.name)
-  }
-  return boxes
-}
 
 function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
   const to = useTo()
@@ -70,6 +58,7 @@ export function Runs() {
   const id = useProjectId()
   const { data: project } = useQuery({ ...projectQuery(client, stream, id ?? ""), enabled: Boolean(id) })
   const boxes = boxesOf(project)
+  const dev = useDevMode()
   const [params, setParams] = useSearchParams()
   const status = params.get("status") ?? ""
   const machine = params.get("machine") ?? ""
@@ -151,7 +140,7 @@ export function Runs() {
       {data && !isPlaceholderData && !runs.length && (
         <p className="muted">
           {status || machine ? "No runs match these filters." : "No runs in this project yet."}
-          {!status && !machine && (
+          {dev && !status && !machine && (
             <>
               {" "}
               <Link className="more" to={to("new")}>
