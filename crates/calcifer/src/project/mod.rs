@@ -387,7 +387,7 @@ pub(crate) struct Project {
     /// The versions this person hasn't looked at, by box id (cl-928): `state.db`'s, held here.
     unseen: Mutex<unseen::Unseen>,
     /// The drafts of its boxes, by box id.
-    draft_takes: Mutex<draft_takes::Kept>,
+    draft_revs: Arc<Mutex<draft_takes::Revs>>,
     /// Its folder watched while it's open, a plain one's (`Projects::look`).
     _watch: Option<platform::watch::Watcher>,
     /// What its boxes would run is guessed while it's open (`guess::keep`), since a page first showed it.
@@ -488,7 +488,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/versions/{number}/seen", post(unseen::seen))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}/upscale", post(upscales::pick))
         .route("/v1/projects/{id}/assets/{name}/upscales/{upscale}", delete(upscales::discard).post(upscales::bring_back))
-        .route("/v1/projects/{id}/assets/{name}/drafts/{draft}", put(draft_takes::put).delete(draft_takes::delete))
+        .route("/v1/projects/{id}/assets/{name}/drafts/{draft}", put(draft_takes::put).patch(draft_takes::patch).delete(draft_takes::delete))
         .route("/v1/projects/{id}/files/{file}", get(file))
         .route("/v1/projects/{id}/cuts/{cut}", get(cut))
         .route("/v1/projects/{id}/nodes", get(nodes::read))
@@ -772,7 +772,6 @@ impl Projects {
             }
             None => {
                 let unseen=unseen::read(&folder,&id)?;
-                let draft_takes = draft_takes::read(&folder)?;
                 // An encrypted project has its key for this already (`vault::ProjectWorkerScope`).
                 let store = (!vault::encrypted(&root)).then(std::sync::OnceLock::new);
                 if let Some(kept) = &store {
@@ -821,7 +820,7 @@ impl Projects {
                     said: Mutex::default(),
                     unsent: Mutex::default(),
                     unseen: Mutex::new(unseen),
-                    draft_takes: Mutex::new(draft_takes),
+                    draft_revs: Arc::default(),
                     _watch: watch,
                     guessing: Default::default(),
                     drafts: Mutex::default(),
@@ -842,6 +841,9 @@ impl Projects {
         api.calcifer.note_open(RunOwner::of(&project, &api.calcifer));
         // Its deleted boxes looked at as it opens, if it has any.
         purge::opened(&project.id, &project.folder);
+        if let Err(error) = crate::store::blocking(|| draft_takes::move_in(&project.folder)) {
+            warn!(code = %error.code, "a project's drafts from an earlier Cozy wait for its next open");
+        }
         // One-shot, undoable project-open migrations: legacy prompt fields (`instructions`, H3 beats), Diffusers request words.
         match crate::store::blocking(|| migrate::on_open(&project.folder)) {
             Ok(warnings) if !warnings.is_empty() => {

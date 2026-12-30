@@ -667,7 +667,6 @@ pub(super) fn named_beside<'a>(folder: &Folder, gone: &[(String, String)], takes
     let written = folder.written()?;
     let Some(mut named) = named_in(folder.ops()?, &written, gone) else { return Ok(None) };
     written.boxes.iter().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value));
-    super::draft_takes::stored(folder, gone)?.into_iter().for_each(|draft| named.add("", &draft.into()));
     takes.for_each(|take| named.add("", &serde_json::to_string(take).unwrap_or_default().into()));
     Ok(Some(named))
 }
@@ -1091,13 +1090,20 @@ impl<'a> Now<'a> {
                     let prose = self.folder.prose(now.and_then(|now| now.get("tool")));
                     let id = now.filter(|_| way == Way::Back).map(|now| &now.id);
                     let mut stayed = vec![];
+                    if now.is_some_and(|now| super::draft_takes::typed_on(now, fields, way == Way::Back)) {
+                        stays(format!("somebody wrote on in a draft of {name}"));
+                        fields.retain(|field, _| super::draft_takes::OF_BOX.contains(&field.as_str()) && field != super::format::DRAFTS);
+                    }
                     // What came with another tool was moved there from another field, and goes back to it.
                     let moved = fields.contains_key("tool");
                     fields.retain(|field, (before, after)| {
                         let now = now.and_then(|now| now.get(field)).cloned().unwrap_or_default();
                         let (found, wanted) = way.ends(before, after);
                         if now != *found {
-                            let is = super::crdt::taken_back(&prose, field, found, wanted, &now);
+                            let is = match field == super::format::DRAFTS {
+                                true => super::draft_takes::taken_back(&prose, found, wanted, &now),
+                                false => super::crdt::taken_back(&prose, field, found, wanted, &now),
+                            };
                             if is == now {
                                 stayed.push(field.clone());
                                 return false;
@@ -1129,11 +1135,11 @@ impl<'a> Now<'a> {
                     if wanted.is_some() {
                         return same_fields(was, now) || stays(format!("{name} changed since"));
                     }
-                    if !same_fields(was, now) {
-                        if entry.is_chats() {
-                            return stays(format!("{name} changed since"));
-                        }
-                        // Going the other way it comes back as it is now.
+                    if entry.is_chats() && !same_fields(was, now) {
+                        return stays(format!("{name} changed since"));
+                    }
+                    if was.fields != now.fields || was.name != now.name {
+                        // Going the other way it comes back as it is now, with its drafts.
                         *was = Boxed { at: self.written.find(&name).or(now.at), ..now.clone() };
                     }
                     true
@@ -1506,6 +1512,18 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
         Change::Fields { name, fields } => Some((name.as_str(), fields)),
         _ => None,
     }).collect();
+    let drafts: Vec<(&str, &(Value, Value))> = fields.iter().filter_map(|(name, fields)| Some((*name, fields.get(super::format::DRAFTS)?))).collect();
+    if let Some((name, (before, after))) = drafts.first() {
+        let count = |drafts: &Value| drafts.get("kept").and_then(Value::as_object).map_or(0, Map::len);
+        let names: Vec<&str> = drafts.iter().map(|(name, _)| *name).collect();
+        if drafts.iter().any(|(_, (before, after))| count(after) > count(before)) {
+            return format!("Wrote a draft of {}", listing(&names));
+        }
+        if before.get("open") != after.get("open") {
+            return format!("Opened another draft of {name}");
+        }
+        return format!("Changed a draft of {name}");
+    }
     if let Some((name, (before, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get(super::written::TOOL)?))) {
         return match (before.is_null(), after.is_null()) {
             (true, _) => format!("Put {} on {name}", tool_word(after)),
@@ -1645,6 +1663,11 @@ pub(super) fn cards(folder: &Folder, rows: Vec<(String, Option<Card>, Option<Car
     }
 }
 
+/// `work` of Cozy's own, whoever's request it's done in: no edit, so no step of Undo.
+pub(super) fn unnoted<R>(work: impl FnOnce() -> R) -> R {
+    EDITING.sync_scope(RefCell::new(Editing { quiet: true, ..Editing::default() }), work)
+}
+
 /// This request only arranges the page's own boxes.
 pub(super) fn quiet() {
     let _ = EDITING.try_with(|editing| editing.borrow_mut().quiet = true);
@@ -1700,7 +1723,7 @@ fn kept(method: &Method, path: &str) -> bool {
         ("POST", ["assets", _, "versions" | "caption" | "crop"]) => true,
         ("POST", ["functions", _]) => true,
         ("PATCH" | "DELETE", ["assets", _]) => true,
-        ("PATCH" | "DELETE", ["assets", _, "versions", _]) => true,
+        ("PATCH" | "DELETE", ["assets", _, "versions", _]) | ("PATCH", ["assets", _, "drafts", _]) => true,
         ("DELETE", ["assets", _, "films", _]) => true,
         ("POST" | "DELETE", ["assets", _, "upscales", _]) | ("POST", ["assets", _, "versions", _, "upscale"]) => true,
         ("PATCH", ["canvas"]) => true,
@@ -2008,7 +2031,6 @@ async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &Hi
     for name in &moved_names {
         project.walker.lock().expect("walker lock").moved(name);
     }
-    super::draft_takes::boxes_moved(project);
     project.asked.notify_one();
     Ok((answer, films))
 }
@@ -2149,7 +2171,12 @@ fn lapsed(folder: &Folder, lock: &Lock, back: &Boxed) -> bool {
 }
 
 fn same_fields(a: &Boxed, b: &Boxed) -> bool {
-    (a.name == b.name && a.fields == b.fields) || super::format::canonical(&Value::Object(a.map())) == super::format::canonical(&Value::Object(b.map()))
+    let said = |held: &Boxed| {
+        let mut fields = held.map();
+        fields.remove(super::format::DRAFTS);
+        super::format::canonical(&Value::Object(fields))
+    };
+    (a.name == b.name && a.fields == b.fields) || said(a) == said(b)
 }
 
 /// What take `id` of `name` is, and the number it has now: `number` where it has no id.

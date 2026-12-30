@@ -952,7 +952,6 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
     api.enhancer.cancel_box(&project.id, &cancel_id);
     project.walker.lock().expect("walker lock").readings.values_mut().for_each(|reading| reading.moved(&gone.name));
     project.asked.notify_one();
-    super::draft_takes::boxes_moved(project);
     super::purge::deleted(&project.id, super::now_ms() + super::purge::window_ms());
     Ok(gone)
 }

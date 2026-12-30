@@ -37,15 +37,27 @@ impl Page {
         assert!(answer.status().is_success(), "{path}: {}", answer.text().await.unwrap());
     }
 
+    async fn drafts_or_none(&self, name: &str) -> Option<usize> {
+        let read: Value = self.http.post(format!("{}/read", self.at)).json(&json!({ "names": [name] })).send().await.unwrap().json().await.unwrap();
+        read["found"][0]["drafts"]["takes"].as_array().map(Vec::len)
+    }
+
+    async fn patch(&self, path: &str, body: Value) -> Value {
+        let answer = self.http.patch(format!("{}/{path}", self.at)).json(&body).send().await.unwrap();
+        let (status, said) = (answer.status(), answer.text().await.unwrap());
+        assert!(status.is_success(), "{path}: {said}");
+        serde_json::from_str(&said).unwrap()
+    }
+
     /// Its drafts as a page reads them with the box: each one's id, whether it's active, and its words.
     async fn drafts(&self, name: &str) -> (u64, Vec<(String, bool, String)>) {
         let read: Value = self.http.post(format!("{}/read", self.at)).json(&json!({ "names": [name] })).send().await.unwrap().json().await.unwrap();
-        let drafts: Drafts = serde_json::from_value(read["found"][0]["drafts"].clone()).unwrap();
+        let drafts: Drafts = serde_json::from_value(read["found"][0]["drafts"].clone()).unwrap_or_default();
         (drafts.rev, drafts.takes.into_iter().map(|draft| (draft.id, draft.active, draft.fields["prompt"].as_str().unwrap().to_owned())).collect())
     }
 }
 
-fn said(id: &str, active: bool, words: &str) -> (String, bool, String) {
+fn said_by(id: &str, active: bool, words: &str) -> (String, bool, String) {
     (id.into(), active, words.into())
 }
 
@@ -59,8 +71,9 @@ async fn drafts_stay_with_their_box() {
     let first: Drafts = page.put("Performer", "a", 2, true, "Red").await.json().await.unwrap();
     let second: Drafts = page.put("Performer", "b", 3, true, "Blue").await.json().await.unwrap();
     assert!(second.rev > first.rev);
-    let both = vec![said("b", true, "Blue"), said("a", false, "Red")];
-    assert_eq!(page.drafts("Performer").await, (second.rev, both.clone()), "one is active");
+    let both = vec![said_by("b", true, "Blue"), said_by("a", false, "Red")];
+    let (rev, takes) = page.drafts("Performer").await;
+    assert_eq!((takes, rev >= second.rev), (both.clone(), true), "one is active, and what's read is no earlier than what was written");
     let again: Drafts = page.put("Performer", "b", 3, true, "Blue").await.json().await.unwrap();
     assert_eq!(again.takes, second.takes, "said twice is said once");
 
@@ -75,38 +88,230 @@ async fn drafts_stay_with_their_box() {
     assert!(rev > again.rev, "what's read after a restart is later than anything before it");
 
     assert!(page.delete("assets/Singer").await.status().is_success());
-    let window = purge::window_ms();
-    let gone = || project.folder.journal_read(|conn| Ok(conn.query_row("SELECT count(*) FROM project_drafts WHERE gone_ms IS NOT NULL", [], |row| row.get::<_, u32>(0))?)).unwrap();
-    assert_eq!(gone(), 2);
-    assert!(settle(&project.folder, super::super::now_ms()).unwrap().is_some(), "due once Undo is over");
     page.post("history/undo", json!({})).await;
-    assert_eq!(gone(), 0, "a later delete starts its own time");
     assert_eq!(page.drafts("Singer").await.1, both, "back with its box");
-    assert_eq!(settle(&project.folder, super::super::now_ms() + 2 * window).unwrap(), None, "and no longer due");
-    forget(&project);
-    assert_eq!(page.drafts("Singer").await.1, both);
 
     assert!(page.delete("assets/Singer/drafts/a").await.status().is_success());
     assert!(page.delete("assets/Singer/drafts/a").await.status().is_success(), "gone already");
-    assert_eq!(page.drafts("Singer").await.1, [said("b", true, "Blue")]);
+    assert_eq!(page.drafts("Singer").await.1, [said_by("b", true, "Blue")]);
 
     assert!(page.delete("assets/Singer").await.status().is_success());
-    assert_eq!(settle(&project.folder, super::super::now_ms() + window + 1000).unwrap(), None);
-    assert!(read(&project.folder).unwrap().is_empty(), "forgotten with what Undo no longer brings back");
-    forget(&project);
-    assert!(project.draft_takes.lock().unwrap().is_empty());
 
     assert_eq!(page.put("Singer", "c", 4, true, "Green").await.status(), 404);
-    assert!(page.put("Slogan", "c", 0, true, "Green").await.status().is_client_error());
+    assert!(page.put("Slogan", "a.b", 1, true, "Green").await.status().is_client_error());
 
     // Creation chronology (`at_ms DESC`) governs draft ordering even when an older draft carries a higher speculative number (cl-1854).
     let _: Drafts = page.put_at("Slogan", "older-high", 9, 2000, false, "Older").await.json().await.unwrap();
     let latest: Drafts = page.put_at("Slogan", "newer-low", 2, 5000, true, "Newer").await.json().await.unwrap();
-    let expected = vec![said("newer-low", true, "Newer"), said("older-high", false, "Older")];
+    let expected = vec![said_by("newer-low", true, "Newer"), said_by("older-high", false, "Older")];
     assert_eq!(latest.takes.iter().map(|d| (d.id.clone(), d.active, d.fields["prompt"].as_str().unwrap().to_owned())).collect::<Vec<_>>(), expected);
     assert_eq!(page.drafts("Slogan").await.1, expected);
     drop(project);
     api.projects.close_all_open(Instant::now() + std::time::Duration::from_secs(10));
     let _reopened = api.projects.open(&api, &dir).unwrap();
     assert_eq!(page.drafts("Slogan").await.1, expected, "creation order survives restart");
+}
+
+/// What box `name` says itself.
+fn says(project: &Project, name: &str) -> (Option<String>, Map<String, Value>) {
+    project.folder.reading_boxes(|written| said(written.get(name).unwrap())).unwrap()
+}
+
+fn picture(words: &str, shape: &str) -> Value {
+    json!({ "prompt": words, "aspect_ratio": shape })
+}
+
+/// Another draft opened: the box says it whole, what it said stays, and one Undo takes that back. Its other fields stay whichever is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_a_draft_keeps_what_the_box_said() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "Red", "steps": 4, "description": "The singer" } })).await;
+    let drafts: Drafts = page.http.put(format!("{}/assets/Performer/drafts/b", page.at)).json(&json!({ "tool": "fixture/other", "fields": picture("Blue", "1:1") })).send().await.unwrap().json().await.unwrap();
+    assert_eq!((drafts.takes[0].number, drafts.takes[0].at_ms > 0), (2, true), "after its take, and now");
+
+    let answer: DraftPatched = serde_json::from_value(page.patch("assets/Performer/drafts/b", json!({ "active": true })).await).unwrap();
+    let [blue, red] = &answer.drafts.takes[..] else { panic!("{:?}", answer.drafts) };
+    let (red, blue) = if blue.active { (red, blue) } else { (blue, red) };
+    assert_eq!((red.tool.as_deref(), &red.fields["prompt"], &red.fields["steps"], red.active), (Some("fixture/image"), &json!("Red"), &json!(4), false), "what it said is a draft");
+    assert!(!red.fields.contains_key("description"));
+    assert_eq!(says(&project, "Performer"), (Some("fixture/other".into()), picture("Blue", "1:1").as_object().unwrap().clone()));
+    let described = || project.folder.reading_boxes(|written| written.get("Performer").unwrap().get("description").cloned()).unwrap();
+    assert_eq!(described(), Some(json!("The singer")));
+
+    // Typed in the open one, it's the box's; left, it's in the draft.
+    page.patch(&format!("assets/Performer/drafts/{}", blue.id), json!({ "fields": { "prompt": "Sky blue" } })).await;
+    assert_eq!(says(&project, "Performer").1["prompt"], "Sky blue");
+    let back: DraftPatched = serde_json::from_value(page.patch(&format!("assets/Performer/drafts/{}", red.id), json!({ "active": true })).await).unwrap();
+    assert_eq!(back.drafts.takes.iter().map(|draft| (draft.active, draft.fields["prompt"].as_str().unwrap())).collect::<std::collections::BTreeSet<_>>(), [(true, "Red"), (false, "Sky blue")].into());
+    let (tool, fields) = says(&project, "Performer");
+    assert_eq!((tool.as_deref(), &fields["prompt"], &fields["steps"], fields.contains_key("aspect_ratio")), (Some("fixture/image"), &json!("Red"), &json!(4), false));
+
+    page.post("history/undo", json!({})).await;
+    assert_eq!(says(&project, "Performer").1["prompt"], "Sky blue", "one step");
+    assert_eq!(described(), Some(json!("The singer")));
+    let open = page.drafts("Performer").await.1.into_iter().find(|(_, active, _)| *active).unwrap();
+    assert_eq!(open.0, "b");
+
+    assert_eq!(page.http.patch(format!("{}/assets/Performer/drafts/none", page.at)).json(&json!({ "active": true })).send().await.unwrap().status(), 404);
+    let whole = page.http.patch(format!("{}/assets/Performer", page.at)).json(&json!({ "fields": { "drafts": {} } })).send().await.unwrap();
+    assert!(whole.status().is_client_error(), "nobody writes them past their routes");
+}
+
+/// Typed in a draft that isn't open, on a project that went on since: it lands there and merges, and the box says what it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typing_lands_in_the_draft_it_names() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    page.put("Performer", "a", 2, true, "Red").await;
+    page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "Red" } })).await;
+    page.put("Performer", "b", 3, false, "a fox in the snow").await;
+    let heads = project.folder.reading_document(|_, heads| heads).unwrap();
+    let typed = |at: u32, insert: &str| json!({ "typed": { "heads": heads, "fields": { "prompt": [{ "at": at, "delete": 0, "insert": insert }] } } });
+    page.patch("assets/Performer/drafts/b", typed(2, "red ")).await;
+    let answer = page.patch("assets/Performer/drafts/b", typed(17, " at dusk")).await;
+    assert_eq!(answer["fields"]["prompt"], "a red fox in the snow at dusk");
+    assert_eq!(page.drafts("Performer").await.1, [said_by("b", false, "a red fox in the snow at dusk"), said_by("a", true, "Red")]);
+    assert_eq!(says(&project, "Performer").1["prompt"], "Red");
+
+    // A mention in one follows a rename, as the box's own does.
+    page.patch("assets/Performer/drafts/b", json!({ "fields": { "prompt": "<Slogan> on a wall" } })).await;
+    page.post("rename", json!({ "from": "Slogan", "to": "Motto" })).await;
+    assert_eq!(page.drafts("Performer").await.1[0].2, "<Motto> on a wall");
+}
+
+/// Several drafts of several boxes are one act and one Undo, or none if one is refused. What a person was writing stays, open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn several_drafts_are_one_step() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    page.post("assets", json!({ "name": "Ferry", "exact": true, "kind": "image" })).await;
+    page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "Mine, half wr" } })).await;
+    let one = |name: &str, words: &str, open| DraftWrite { name: name.into(), tool: Some("fixture/image".into()), fields: Map::from_iter([("prompt".into(), json!(words))]), from: Some("answer-1".into()), open, ..Default::default() };
+    let by_chat = |writes: Vec<DraftWrite>| {
+        let project = project.clone();
+        async move { super::super::history::as_chat("Assistant", "chat:1".into(), async { write(&project, &writes) }).await }
+    };
+
+    assert!(by_chat(vec![one("Ferry", "A ferry", true), one("Nowhere", "x", false)]).await.is_err());
+    assert_eq!(page.drafts_or_none("Ferry").await, None, "none of them");
+    let written = by_chat(vec![one("Performer", "At night", false), one("Performer", "At noon", false), one("Ferry", "A ferry", true)]).await.unwrap();
+    assert_eq!(written.iter().map(|(_, number)| *number).collect::<Vec<_>>(), [3, 4, 1], "the person's own was the 2nd");
+    let words = |drafts: Vec<(String, bool, String)>| drafts.into_iter().map(|(_, active, words)| (active, words)).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(words(page.drafts("Performer").await.1), [(true, "Mine, half wr".to_owned()), (false, "At night".to_owned()), (false, "At noon".to_owned())].into());
+    assert_eq!(says(&project, "Performer").1["prompt"], "Mine, half wr");
+    assert_eq!(says(&project, "Ferry").1["prompt"], "A ferry");
+    let from = project.folder.reading_boxes(|written| list(written.get("Ferry").unwrap())[0].from.clone()).unwrap();
+    assert_eq!(from.as_deref(), Some("answer-1"));
+
+    page.post("history/undo", json!({})).await;
+    assert_eq!(says(&project, "Ferry").1, Map::new());
+    assert_eq!(page.drafts("Performer").await.1, [], "both boxes, in one step");
+    assert_eq!(says(&project, "Performer").1["prompt"], "Mine, half wr");
+}
+
+/// Undo of what the assistant wrote takes its drafts whole: with what they were rewritten to since. One that a person wrote on in stays, whole too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_takes_a_draft_whole_or_leaves_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    let one = |words: &str| DraftWrite { name: "Performer".into(), tool: Some("fixture/image".into()), fields: Map::from_iter([("prompt".into(), json!(words))]), ..Default::default() };
+    let writes = [one("At night"), one("At noon")];
+    let ids = super::super::history::as_chat("Assistant", "chat:1".into(), async { write(&project, &writes) }).await.unwrap();
+    let put = async |id: &str, words: &str, more: Value| {
+        let mut fields = json!({ "prompt": words });
+        fields.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let answer = page.http.put(format!("{}/assets/Performer/drafts/{id}", page.at)).json(&json!({ "tool": "fixture/image", "fields": fields })).send().await.unwrap();
+        assert!(answer.status().is_success());
+    };
+    put(&ids[0].0, "At night", json!({ "enhanced": { "fixture/image": { "prompt": "A dark stage." } } })).await;
+    put(&ids[1].0, "At noon, in the rain", json!({})).await;
+    page.post("history/undo", json!({})).await;
+    let left = project.folder.reading_boxes(|written| list(written.get("Performer").unwrap())).unwrap();
+    let [noon] = &left[..] else { panic!("{left:?}") };
+    assert_eq!((&noon.id, noon.number, noon.tool.as_deref(), &noon.fields["prompt"]), (&ids[1].0, ids[1].1, Some("fixture/image"), &json!("At noon, in the rain")));
+}
+
+/// The same with a draft that the assistant opened: written on in, it stays open and so does what the box said before. Untouched, all of it goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_mixes_no_open_draft_with_the_one_before() {
+    for typed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let page = Page::of(&api, &project.id).await;
+        page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "Mine", "steps": 4 } })).await;
+        let write_one = DraftWrite { name: "Performer".into(), tool: Some("fixture/image".into()), fields: Map::from_iter([("prompt".into(), json!("A ferry at night"))]), open: true, ..Default::default() };
+        super::super::history::as_chat("Assistant", "chat:1".into(), async { write(&project, &[write_one]) }).await.unwrap();
+        let chats = {
+            let said: Value = page.http.get(format!("{}/history?limit=5", page.at)).send().await.unwrap().json().await.unwrap();
+            said["entries"].as_array().unwrap().iter().find(|entry| entry["words"].as_str().unwrap().contains("draft")).unwrap_or_else(|| panic!("{said}"))["id"].clone()
+        };
+        if typed {
+            page.patch("assets/Performer", json!({ "fields": { "prompt": "A ferry at night, in the rain" } })).await;
+        }
+        let undone = page.http.post(format!("{}/history/undo", page.at)).json(&json!({ "entry": chats })).send().await.unwrap();
+        assert!(typed || undone.status().is_success(), "{}", undone.text().await.unwrap());
+        let (says, drafts) = (says(&project, "Performer").1, page.drafts("Performer").await.1);
+        let words = drafts.iter().map(|(_, active, words)| (*active, words.as_str())).collect::<std::collections::BTreeSet<_>>();
+        match typed {
+            false => assert_eq!((&says["prompt"], &says["steps"], drafts.len()), (&json!("Mine"), &json!(4), 0)),
+            true => {
+                assert_eq!((&says["prompt"], says.get("steps")), (&json!("A ferry at night, in the rain"), None));
+                assert_eq!(words, [(true, "A ferry at night"), (false, "Mine")].into(), "the open one's words are the box's");
+            }
+        }
+    }
+}
+
+/// Undone past its creation and back again, a box has the drafts that were written meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_comes_back_with_its_drafts() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    page.post("assets", json!({ "name": "Ferry", "exact": true, "kind": "image" })).await;
+    page.put("Ferry", "a", 1, false, "A ferry").await;
+    page.post("history/undo", json!({})).await;
+    assert!(project.folder.reading_boxes(|written| written.get("Ferry").is_none()).unwrap());
+    page.post("history/redo", json!({})).await;
+    assert_eq!(page.drafts("Ferry").await.1, [said_by("a", false, "A ferry")]);
+}
+
+/// What an earlier Cozy kept beside the project is in its boxes once it's opened, and nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drafts_kept_beside_the_project_move_into_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let (id, dir) = (project.id.clone(), project.folder.dir.clone());
+    let held = project.folder.reading_boxes(|written| id_of(written.get("Performer").unwrap())).unwrap();
+    project.folder.journal_write(|tx| {
+        tx.execute_batch("CREATE TABLE project_drafts (box TEXT NOT NULL, id TEXT NOT NULL, number INTEGER NOT NULL, at_ms INTEGER NOT NULL, active INTEGER NOT NULL, record TEXT NOT NULL, gone_ms INTEGER, PRIMARY KEY (box, id)) STRICT, WITHOUT ROWID;")?;
+        for (box_id, id, active, words) in [(held.as_str(), "a", 0, "Red"), (held.as_str(), "b", 1, "Blue"), ("a-deleted-box", "c", 1, "Gone")] {
+            tx.execute("INSERT INTO project_drafts (box, id, number, at_ms, active, record) VALUES (?1, ?2, 2, ?3, ?4, ?5)", params![box_id, id, 1000 + active, active, json!(["fixture/image", { "prompt": words }]).to_string()])?;
+        }
+        // The same opening gives it its secret for what it has on rentals.
+        tx.execute("DELETE FROM meta WHERE key = 'store_secret'", [])?;
+        Ok(())
+    }).unwrap();
+    let mut secrets = vec![];
+    drop(project);
+    api.projects.close_all_open(Instant::now() + std::time::Duration::from_secs(10));
+    // Opened by somebody's edit: that one's Undo takes back only itself.
+    let page = Page::of(&api, &id).await;
+    page.patch("assets/Slogan", json!({ "fields": { "text": "Closed" } })).await;
+    page.post("history/undo", json!({})).await;
+    for _ in 0..2 {
+        let project = api.projects.open(&api, &dir).unwrap();
+        assert_eq!(page.drafts("Performer").await.1, [said_by("b", true, "Blue"), said_by("a", false, "Red")]);
+        assert!(project.folder.journal_read(beside).unwrap().is_none());
+        secrets.push(project.folder.journal_read(|conn| crate::project::db::store_secret(conn, &id)).unwrap().expect("a secret"));
+        assert_eq!(project.folder.reading_boxes(|written| written.get("Slogan").unwrap().get("text").cloned()).unwrap(), Some(json!("Open late")));
+        drop(project);
+        api.projects.close_all_open(Instant::now() + std::time::Duration::from_secs(10));
+    }
+    assert!(*secrets[0] == *secrets[1], "it keeps its secret");
 }

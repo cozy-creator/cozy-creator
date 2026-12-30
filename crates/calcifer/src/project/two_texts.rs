@@ -61,10 +61,13 @@ struct Both {
     gone: Option<bool>,
 }
 
+/// It's in an enhanced prompt, the box's or one of its drafts'.
+fn by_model(steps: &[String]) -> bool { steps.iter().any(|step| step == format::ENHANCED) }
+
 impl Both {
     /// A person wrote it. An enhanced prompt and a chat's thoughts are a model's.
     fn written(&self) -> bool {
-        self.steps[0] != format::ENHANCED && self.steps.last().is_some_and(|key| key != "thinking")
+        !by_model(&self.steps) && self.steps.last().is_some_and(|key| key != "thinking")
     }
 
     fn becomes(&self) -> Merged {
@@ -105,7 +108,7 @@ impl Document {
                 let mut texts = self.texts_of_both(&boxes, &id, heads)?;
                 for text in &mut texts {
                     // Each side's mentions as it meant them: a sync can have given a box another name.
-                    if text.steps[0] != format::ENHANCED {
+                    if !by_model(&text.steps) {
                         for (words, called) in [&mut text.was, &mut text.one, &mut text.other].into_iter().zip(&called) {
                             *words = text_renamed(words, &|said| called.now(said));
                         }
