@@ -4293,7 +4293,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
         video_progress: None,
         arriving: None,
         report: None,
-        warnings: row.warnings.clone(),
+        warnings: row.warnings.iter().filter(|warning| crate::slow::told(warning)).cloned().collect(),
         adjustments: row.outcome.iter().flat_map(|outcome| outcome.adjustments.iter().cloned()).collect(),
         result: row
             .outcome
