@@ -116,6 +116,7 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
         ["Reachability", reachability],
         ["Pairing", pairingOpen],
         ["Location", rental?.placement_note],
+        ["Last attempt failed", machine.attempt?.replaced?.failure],
         ["Why it failed", rental?.failure],
         ["Why it ended", machine.reason],
         ["Couldn't end", machine.end_failed],

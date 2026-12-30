@@ -549,7 +549,7 @@ describe("this computer's own operations (cl-1761)", () => {
 
   it("says that a rental is ending, and what it waits for", () => {
     const ending = (more) => doingOf(makeMachine(0, { kind: "rental", state: "ending", ...more }), null).map((one) => [one.kind, one.name, one.words])
-    assert.deepEqual(ending({}), [["boot", "Ending", "Costs money until the Hub confirms it has ended"]])
+    assert.deepEqual(ending({}), [["boot", "Ending", "Costs nothing more once TensorHub has the request to end it"]])
     assert.deepEqual(ending({ ending: "run KEY-3" }), [["boot", "Ending", "Ending once this finishes: run KEY-3"]])
   })
 

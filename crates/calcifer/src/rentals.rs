@@ -1853,7 +1853,7 @@ impl Machines {
                 if !noted && at.elapsed() >= END_UNCONFIRMED {
                     noted = true;
                     let minutes = END_UNCONFIRMED.as_secs() / 60;
-                    let said = format!("The Hub accepted the end {minutes}m ago but hasn't confirmed the rental is gone, so it may still be billing. Cozy keeps checking.");
+                    let said = format!("The Hub took the request to end it {minutes}m ago, so it costs nothing more, but hasn't said yet that it's gone. Cozy keeps checking.");
                     match self.store().note_ask(&ask.key, &said) {
                         Ok(()) => self.calcifer.machine_changed(),
                         Err(e) => warn!(ask = ask.key, "{e}"),

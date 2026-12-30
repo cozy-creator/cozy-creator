@@ -45,7 +45,7 @@ export function useRenderMachines() {
 }
 
 /** A machine's checkbox, beside it wherever it's listed (Paul 11-12: "Just make it a checkbox"): checked, the open project's renders
- *  go only to the machines checked, and it's green; none is automatic. */
+ *  go to the machines checked, and it's green; none is automatic. */
 export function RenderCheck({ name, called = name }: { name: string; called?: string }) {
   const { project, known, chosen, toggle } = useRenderMachines()
   const on = chosen.includes(name)
@@ -55,7 +55,7 @@ export function RenderCheck({ name, called = name }: { name: string; called?: st
   if (press && press.from !== on) setPress(null)
   if (!project) return null
   return (
-    <label className="render-prefer" title="This project renders only on the machines ticked, each time on the one that finishes first. With none ticked, Cozy picks.">
+    <label className="render-prefer" title="This project renders on the machines ticked, each time on the one that finishes first. With none ticked, or none of them working, Cozy picks.">
       <input
         type="checkbox"
         className="render-check"

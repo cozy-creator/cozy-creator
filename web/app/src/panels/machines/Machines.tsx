@@ -13,7 +13,7 @@ import { nearlyFull } from "./Disk"
 import { End } from "./End"
 import { GpuStrip } from "./GpuGauges"
 import { Rent } from "./Rent"
-import { Checks, RenderCheck, Spec, useRenderMachines } from "./RenderHere"
+import { Checks, Spec, useRenderMachines } from "./RenderHere"
 import { byRelation, clientFrom, clientFunction, clientWords, speculativeOf, speculativeSummary } from "./activity"
 import { endingWords, endsWords, holdWords, runCounts, stableName } from "./words"
 
@@ -158,8 +158,6 @@ export function Machines() {
   const hourly = rentals.reduce((sum, machine) => sum + (machine.rental?.usd_micros_per_hour ?? 0), 0)
   const signedIn = useCanRent()
   const renting = !client.transport.channel
-  // The project's machines that aren't up are listed too, so each can be taken off.
-  const gone = chosen.filter((name) => !machines.some((machine) => machine.name === name))
 
   return (
     <DrawerFrame title="Machines">
@@ -177,21 +175,6 @@ export function Machines() {
       <ul className="rows">
         {listed.map((machine, at) => (
           <MachineRow key={machine.name} machine={machine} now={now} here={chosen.includes(machine.name)} project={project ?? null} tabbed={at > 0 && first.has(listed[at - 1].name) && !first.has(machine.name)} />
-        ))}
-        {gone.map((name) => (
-          <li key={name} className="runrow machine render-here" data-machine={name}>
-            <div className="spec">
-              <b>{name}</b>
-              <span>Not running</span>
-            </div>
-            <small className="under warn">This project renders only on the machines ticked, so its renders wait. Untick this one, or tick another.</small>
-            <div className="checks">
-              <RenderCheck name={name} />
-              <Link className="more" to={to(`machines/${encodeURIComponent(name)}`)}>
-                Details
-              </Link>
-            </div>
-          </li>
         ))}
       </ul>
       {data && !machines.length && (

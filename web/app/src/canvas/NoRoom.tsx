@@ -134,7 +134,10 @@ export function AsksNotice({ name, asks, chat = false }: { name: string; asks: A
 /** A render none of its machines can run (cl-1279, cl-1585): why, and a machine rented for it. */
 export function NoMachineNotice({ name, line }: { name: string; line: string }) {
   const [renting, setRenting] = useState(false)
-  if (renting) return <RentInstead name={name} why={line} onDone={() => setRenting(false)} />
+  // Until Calcifer counts the new one in, which takes this notice away.
+  const [rented, setRented] = useState(false)
+  if (rented) return <div className="status mak">It renders on the new rental once that's up.</div>
+  if (renting) return <RentInstead name={name} why={line} onDone={() => setRenting(false)} onRented={() => setRented(true)} />
   return (
     <div className="status no-room canvas-control" role="group" aria-label="Waiting for a machine">
       <div>
@@ -150,13 +153,13 @@ export function NoMachineNotice({ name, line }: { name: string; line: string }) 
 }
 
 /** The other way for a render that waits: a machine rented for it. */
-function RentInstead({ name, missed, why, onDone }: { name: string; missed?: MissedRental | null; why: string; onDone: () => void }) {
+function RentInstead({ name, missed, why, onDone, onRented = onDone }: { name: string; missed?: MissedRental | null; why: string; onDone: () => void; onRented?: () => void }) {
   return (
     <div className="status no-room canvas-control" role="group" aria-label="Render on a new rental">
       <div>
         {missed && <p role="alert">{missed.line}</p>}
         <p>{why}</p>
-        <RentFor name={name} again={missed?.sku ? { on: `new:${missed.sku}`, gpus: missed.gpus ?? undefined } : undefined} onRented={onDone} />
+        <RentFor name={name} again={missed?.sku ? { on: `new:${missed.sku}`, gpus: missed.gpus ?? undefined } : undefined} onRented={onRented} />
         <button type="button" className="act canvas-control" onClick={onDone}>
           Back
         </button>

@@ -3,8 +3,7 @@ import { useConnection } from "../../app/Connection"
 import type { Machine, MachineList } from "../../api/calcifer"
 import { say } from "../../ui/notes"
 import { Confirm, Failure, useAsk } from "../common"
-import { usdAnHour } from "../format"
-import { called, stableName } from "./words"
+import { called, endingWords, stableName } from "./words"
 
 /** Puts what an ask answered into the list at once; the stream says the same a moment later. */
 function useKeepInList() {
@@ -19,7 +18,6 @@ export function End({ machine }: { machine: Machine }) {
   const keep = useKeepInList()
   const ask = useAsk()
   const id = stableName(machine)
-  const hourly = machine.rental && usdAnHour(machine.rental.usd_micros_per_hour)
   // A rental its Hub hasn't named a host for is said as what it rents, which a question can't name.
   const it = machine.placeholder ? "this rental" : machine.name
 
@@ -64,9 +62,10 @@ export function End({ machine }: { machine: Machine }) {
       {machine.state === "ending" && machine.ending && (
         <p>Ending once this finishes: {machine.ending}</p>
       )}
-      {machine.state === "ending" && !machine.ending && (
-        <p>Shutting down.{order ? " Nothing more will be rented, and it leaves this list once the Hub confirms." : ` It costs money${hourly ? ` (${hourly}/h)` : ""} until the Hub confirms it has ended.`}</p>
+      {machine.state === "ending" && !machine.ending && !machine.end_unconfirmed && (
+        <p>Shutting down.{order ? " Nothing more will be rented, and it leaves this list once the Hub confirms." : " It costs nothing more once TensorHub has the request to end it."}</p>
       )}
+      {machine.end_unconfirmed && <p>{endingWords(machine)}</p>}
       {machine.end_failed && (
         <div className="failure" role="alert">
           <span>{called(machine)} didn't shut down: {machine.end_failed}</span>
