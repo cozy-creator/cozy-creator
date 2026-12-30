@@ -639,8 +639,8 @@ pub(crate) fn adjustments(id: &str, reply: &Frame) -> Vec<executor_api::Adjustme
                 }
                 Some(row)
             }
-            Err(error) => {
-                tracing::warn!("run {id}: adjustment row skipped: {}", crate::triage::ends(&error, 300));
+            Err(_) => {
+                tracing::warn!("run {id}: an adjustment row that can't be read is skipped");
                 None
             }
         })
