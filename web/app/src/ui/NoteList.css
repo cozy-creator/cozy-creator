@@ -3,7 +3,7 @@
 .notes {
   --notes-w: min(560px, calc(100vw - 16px), max(320px, calc(100vw - var(--drawn) - 24px)));
   position: fixed;
-  left: 8px;
+  left: calc(var(--assistant) + 8px);
   bottom: calc(8px * var(--ui));
   display: flex;
   flex-direction: column;

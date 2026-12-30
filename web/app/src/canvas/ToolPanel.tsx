@@ -67,7 +67,7 @@ export function ToolPanel({ project, shut, setShut, onPlace }: { project: string
     return (
       <aside className="tools shut" aria-label="Tools">
         <button type="button" className="iconb" aria-label="Show the tools" title="Show the tools" onClick={() => setShut(false)}>
-          <Icon name="forward" />
+          <Icon name="back" />
         </button>
       </aside>
     )
@@ -76,7 +76,7 @@ export function ToolPanel({ project, shut, setShut, onPlace }: { project: string
     <aside className="tools" aria-label="Tools">
       <div className="row center">
         <button type="button" className="iconb" aria-label="Hide the tools" title="Hide the tools" onClick={() => setShut(true)}>
-          <Icon name="back" />
+          <Icon name="forward" />
         </button>
       </div>
       <div className="tool-shelf">

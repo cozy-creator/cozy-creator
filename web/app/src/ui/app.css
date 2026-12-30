@@ -2239,18 +2239,15 @@ input.budget {
   height: 18px;
 }
 
-/* Drawers, and what floats over the canvas keeps clear of the rest by: the tools' width, the zoom's height, an open drawer's width as drawn,
-   and where what sits beside the tools starts. */
+/* Drawers, and what floats over the canvas keeps clear of the rest by: the tools' width, the zoom's height, an open drawer's width as drawn. */
 .shell {
   --drawer: 0px;
   --drawn: var(--drawer);
   --tools-w: calc(188px * var(--ui));
   --zoom-h: calc(28px * var(--ui));
-  --beside-tools: calc(24px + var(--tools-w));
+  /* The assistant's bar at the left edge, which the bell keeps clear of. */
+  --assistant: 0px;
   height: 100%;
-}
-.shell:has(> .tools.shut) {
-  --beside-tools: 8px;
 }
 .shell[data-drawer="normal"] {
   --drawer: 470px;
@@ -3066,10 +3063,10 @@ a.tab:hover {
   margin-top: 4px;
 }
 
-/* The tools, floating on the left: what you can make. */
+/* The tools, floating on the right, over the zoom: what you can make. */
 .tools {
   position: fixed;
-  left: 8px;
+  right: calc(8px * var(--ui));
   top: var(--top);
   max-height: calc(100vh - var(--top) - var(--zoom-h) - 20px);
   padding: 8px;
@@ -3081,6 +3078,7 @@ a.tab:hover {
   border-radius: var(--round2);
   overflow: hidden;
   z-index: 20;
+  transition: right 210ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .tools.shut {
   width: auto;
@@ -4767,7 +4765,7 @@ p.warn.slow {
 
 /* Clear of an open drawer, where there's room beside it. */
 @media (min-width: 760px) {
-  .shell:not([data-drawer="none"]) .zoom {
+  .shell:not([data-drawer="none"]) :is(.zoom, .tools) {
     right: calc(var(--drawn) + 16px);
   }
   .shell:not([data-drawer="none"]) .back-to-content {
