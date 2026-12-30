@@ -13,7 +13,7 @@ import type { CarriedFile } from "./CanvasStore"
 import { actionsOn } from "./finished"
 import { downloadable } from "./Media"
 import { lookupTool } from "./autoRoute"
-import { fieldsOf, optionWord } from "./controls"
+import { isEdit, fieldsOf, optionWord } from "./controls"
 import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
 import { characterOf } from "./character/model"
@@ -137,7 +137,8 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   const going = view?.asset && (view.asset.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)) ? makingRun(view) : arriving
   // On the timeline no words of the box itself are written. As Undo or another model takes the timeline away, the box's own page is back as it opens.
   const timeline = onTimeline(view)
-  const framed = isFramed(view?.asset) && !store.chatOf(name)
+  const edits = isEdit(view?.asset)
+  const framed = (isFramed(view?.asset) || edits) && !store.chatOf(name)
   const planned = hasTimeline(view)
   const before = useRef({ name, timeline })
   useLayoutEffect(() => {
@@ -212,7 +213,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
         if ((event.target as Element).closest("input, textarea, [contenteditable]")) return
         event.preventDefault()
         // On a finished take it's the take's menu; what's done with the box is on the canvas.
-        store.menu.set({ name, number: framed && !writing && !failedTake ? version : undefined, x: event.clientX, y: event.clientY })
+        store.menu.set({ name, number: framed && !edits && !writing && !failedTake ? version : undefined, x: event.clientX, y: event.clientY })
       }}>
       <header className="focus-heading">
         <button type="button" className="tb" aria-label="Back to canvas" onClick={onClose}><Icon name="back" />{framed ? "Canvas" : "Back to canvas"}</button>

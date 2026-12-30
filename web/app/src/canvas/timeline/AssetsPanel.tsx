@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type PointerEvent, type RefObject, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import type { ClipNow, Tool } from "../../api/calcifer"
 import { type AssetsView, loadAssetsView, saveAssetsView } from "../../app/view"
 import { Icon } from "../../ui/Icon"
@@ -13,7 +13,7 @@ import { nameKey } from "../names"
 import { onlyHere } from "../pageFiles"
 import { shownOf, type Shown, valueIn } from "../shown"
 import { clock } from "../text"
-import { boxOf } from "./model"
+import { boxOf, filmMs } from "./model"
 
 const GAP = 8
 /** An asset's name under its picture. */
@@ -25,6 +25,7 @@ const [NARROWEST, WIDEST] = [240, 640]
 export interface Held {
   name: string
   shown: Shown
+  lasts?: number
   /** What it's found by: its name and the words it was made from. */
   words: string
   at: number
@@ -49,6 +50,7 @@ export function heldOf(store: CanvasStore, name: string, tools: Map<string, Tool
     return [{
       name: view.localName,
       shown,
+      lasts: view.asset.timeline ? filmMs(store, view.asset) : (shown.duration_ms ?? undefined),
       words: words.toLowerCase(),
       at: Math.max(0, ...(view.asset.prefixes ?? []).map((take) => take.created_at_ms ?? 0)),
       x: pose?.x ?? 0,
@@ -86,14 +88,16 @@ export function listed(all: Held[], typed: string, view: AssetsView): Held[] {
 /** `pointed`: by a click, not by the keys. */
 type Add = (name: string, pointed: boolean) => void
 
-/** What the project has for the Timeline `name`: dragged onto it, or put behind the selected clip by a click. Files from the computer come in here
+/** `cuts`: the film as it was cut before, on a tab of its own.
+ *  What the project has for the Timeline `name`: dragged onto it, or put behind the selected clip by a click. Files from the computer come in here
  *  too, each a box of its own. */
-export function AssetsPanel({ name, clips, open, toggle, panel, onKeyDown, onAdd, onNewShot }: { name: string; clips: ClipNow[]; open: boolean; toggle(): void; panel: RefObject<HTMLElement | null>; onKeyDown(event: KeyboardEvent): void; onAdd: Add; onNewShot(): void }) {
+export function AssetsPanel({ name, clips, cuts, open, toggle, panel, onKeyDown, onAdd, onNewShot }: { name: string; clips: ClipNow[]; cuts?: ReactNode; open: boolean; toggle(): void; panel: RefObject<HTMLElement | null>; onKeyDown(event: KeyboardEvent): void; onAdd: Add; onNewShot(): void }) {
   const store = useCanvasStore()
   const landed = useSignal(store.filesChanged)
   const state = useSyncExternalStore(store.sceneRevision.subscribe, () => (open ? stateOf(store, name) : ""))
   const tools = useSignal(store.tools)
   const [typed, setTyped] = useState("")
+  const [onCuts, setOnCuts] = useState(false)
   const [view, setView] = useState(() => loadAssetsView(store.projectId))
   const files = useRef<HTMLInputElement>(null)
   // biome-ignore lint/correctness/useExhaustiveDependencies: `state` and `landed` say that boxes or their files changed
@@ -113,7 +117,7 @@ export function AssetsPanel({ name, clips, open, toggle, panel, onKeyDown, onAdd
     const handle = event.currentTarget
     handle.setPointerCapture(event.pointerId)
     let width = was
-    handle.onpointermove = (moved) => setView((now) => ({ ...now, width: (width = Math.max(NARROWEST, Math.min(WIDEST, was + moved.clientX - from))) }))
+    handle.onpointermove = (moved) => setView((now) => ({ ...now, width: (width = Math.max(NARROWEST, Math.min(WIDEST, was + from - moved.clientX))) }))
     handle.onpointerup = handle.onpointercancel = () => {
       handle.onpointermove = handle.onpointerup = handle.onpointercancel = null
       change({ width })
@@ -135,49 +139,67 @@ export function AssetsPanel({ name, clips, open, toggle, panel, onKeyDown, onAdd
   return (
     <section ref={panel} className="tl-assets canvas-control" aria-label="Assets" style={{ width: view.width }} onKeyDown={onKeyDown}>
       <header>
-        <b>Assets</b>
-        <select aria-label="Sort assets" value={view.order} onChange={(event) => change({ order: event.target.value as AssetsView["order"] })}>
-          {Object.entries(ORDERS).map(([order, { said }]) => (
-            <option key={order} value={order}>
-              {said}
-            </option>
-          ))}
-        </select>
+        {cuts ? (
+          <span className="segments" role="tablist" aria-label="Assets or cuts">
+            {["Assets", "Cuts"].map((said, at) => (
+              <button key={said} type="button" role="tab" aria-selected={onCuts === Boolean(at)} title={at ? "The film as it was cut before" : undefined} className={`seg canvas-control ${onCuts === Boolean(at) ? "on" : ""}`} onClick={() => setOnCuts(Boolean(at))}>
+                {said}
+              </button>
+            ))}
+          </span>
+        ) : (
+          <b>Assets</b>
+        )}
         <button type="button" className="tb" aria-expanded aria-label="Hide assets" title="Hide" onClick={toggle}>
-          <Icon name="back" />
+          <Icon name="forward" />
         </button>
       </header>
-      <div className="tl-new">
-        <button type="button" onClick={onNewShot}>
-          <Icon name="plus" />
-          New shot
-        </button>
-        <button type="button" onClick={() => files.current?.click()}>
-          <Icon name="upload" />
-          Files
-        </button>
-        <input
-          ref={files}
-          type="file"
-          accept="video/*,image/*"
-          multiple
-          hidden
-          aria-label="Files from this computer"
-          onChange={(event) => {
-            store.ports.placeFiles([...(event.target.files ?? [])], {}, name)
-            event.target.value = ""
-          }}
-        />
-      </div>
-      <input className="field" type="search" aria-label="Search assets" placeholder="Search" value={typed} onChange={(event) => setTyped(event.target.value)} />
-      <div className="tl-kinds">
-        {kind("Videos", "noVideos")}
-        {kind("Pictures", "noPictures")}
-        <button type="button" className="tl-kind" aria-pressed={view.unused} onClick={() => change({ unused: !view.unused })}>
-          Not used
-        </button>
-      </div>
-      <List shown={shown} onAdd={onAdd} none={all.length ? "Nothing found" : "Nothing here yet"} />
+      {cuts && onCuts ? (
+        <div className="tl-cuts">{cuts}</div>
+      ) : (
+        <>
+          <div className="tl-new">
+            <button type="button" onClick={onNewShot}>
+              <Icon name="plus" />
+              New shot
+            </button>
+            <button type="button" onClick={() => files.current?.click()}>
+              <Icon name="upload" />
+              Files
+            </button>
+            <input
+              ref={files}
+              type="file"
+              accept="video/*,image/*"
+              multiple
+              hidden
+              aria-label="Files from this computer"
+              onChange={(event) => {
+                store.ports.placeFiles([...(event.target.files ?? [])], {}, name)
+                event.target.value = ""
+              }}
+            />
+          </div>
+          <div className="tl-find">
+            <input className="field" type="search" aria-label="Search assets" placeholder="Search" value={typed} onChange={(event) => setTyped(event.target.value)} />
+            <select aria-label="Sort assets" value={view.order} onChange={(event) => change({ order: event.target.value as AssetsView["order"] })}>
+              {Object.entries(ORDERS).map(([order, { said }]) => (
+                <option key={order} value={order}>
+                  {said}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="tl-kinds">
+            {kind("Videos", "noVideos")}
+            {kind("Pictures", "noPictures")}
+            <button type="button" className="tl-kind" aria-pressed={view.unused} onClick={() => change({ unused: !view.unused })}>
+              Not used
+            </button>
+          </div>
+          <List shown={shown} onAdd={onAdd} none={all.length ? "Nothing found" : "Nothing here yet"} />
+        </>
+      )}
       <i className="tl-widen" onPointerDown={widen} />
     </section>
   )
@@ -218,7 +240,7 @@ function List({ shown, onAdd, none }: { shown: Held[]; onAdd: Add; none: string 
   )
 }
 
-function One({ name, shown, used, onAdd, style }: Held & { onAdd: Add; style: { width: number; transform: string } }) {
+function One({ name, shown, lasts, used, onAdd, style }: Held & { onAdd: Add; style: { width: number; transform: string } }) {
   const { on, hover } = usePreview(shown.field === "video" && !onlyHere(shown.sha256))
   return (
     <button type="button" className="tl-one" data-name={name} title={name} style={style} onPointerDownCapture={(event) => carryOnMove(event.nativeEvent, { name }, event.currentTarget)} onClick={(event) => onAdd(name, event.detail > 0)}>
@@ -226,7 +248,7 @@ function One({ name, shown, used, onAdd, style }: Held & { onAdd: Add; style: { 
         <Thumb sha256={shown.sha256} cardWidth={128} />
         {on && <Preview sha256={shown.sha256} />}
         {used > 0 && <span className="tl-used" title={`On the timeline ${used === 1 ? "once" : `${used} times`}`}>{used}×</span>}
-        {shown.duration_ms ? <span className="tl-lasts">{clock(shown.duration_ms)}</span> : null}
+        {lasts ? <span className="tl-lasts">{clock(lasts)}</span> : null}
       </span>
       <span className="tl-one-name">{name}</span>
     </button>

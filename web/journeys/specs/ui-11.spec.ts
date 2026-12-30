@@ -9,7 +9,7 @@ const [ACROSS, DOWN] = [16, 9]
 const greys = (args: string[]) =>
   [...execFileSync("ffmpeg", ["-v", "error", ...args, "-vf", `scale=${ACROSS}:${DOWN}:flags=area,format=gray`, "-frames:v", "1", "-f", "rawvideo", "-"])]
 
-/** Where `on` is once it has stood still for three looks: a clip that lands rescales the strip, and the film that begins to render moves the player. */
+/** Where `on` is once it has stood still for three looks: a clip that lands rescales the strip, and the first one shapes the player. */
 async function still(on: Locator) {
   let was = "", looks = 0
   await expect.poll(async () => {
@@ -63,10 +63,7 @@ test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill
     await page.waitForTimeout(400)
     await shots.snap(page, "first_clip_gives_it")
 
-    // The film's first cut brings the column of its takes, and the player shrinks for it, also under a hand that holds its corner.
-    await expect.poll(() => (JSON.parse(runCozy(["get", "film", "--takes", "--full", "--json"], scratch.projectDir)).nodes.film.takes ?? []).length, { timeout: 40_000 }).toBeGreaterThan(0)
-
-    // Dragged by its corner, it snaps.
+    // Dragged by its corner, it snaps. The film's first cut comes about now, and mustn't move the player under the hand.
     const player = page.locator(".tl-player")
     const dragTo = async (across: number, down: number, live?: string) => {
       const corner = await still(player.locator(".corner")), frame = (await player.boundingBox())!
@@ -86,7 +83,7 @@ test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill
     await expect.poll(() => said().aspect_ratio).toBe("16:9")
 
     // What the player shows is what the film is, whichever way each clip lies in it.
-    const newest = path.join(JSON.parse(runCozy(["vault", "status", "--json"], scratch.projectDir)).view, "film.mp4")
+    const newest = path.join(JSON.parse(runCozy(["vault", "status", "--json"], scratch.projectDir)).view ?? scratch.projectDir, "film.mp4")
     const clips = page.locator(".tl-clip")
     const looks = async (n: number, film = newest) => {
       await clips.nth(n).click()
@@ -97,7 +94,7 @@ test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill
         try {
           const seen = path.join(scratch.supportDir, "player.png")
           // The page takes no style from outside, so what lies on the film is hidden from within.
-          const over = (visibility: string) => player.evaluate((el, visibility) => el.querySelectorAll<HTMLElement>(".tl-shape, .tl-joining").forEach((one) => { one.style.visibility = visibility }), visibility)
+          const over = (visibility: string) => player.evaluate((el, visibility) => el.querySelectorAll<HTMLElement>(".tl-shape, .tl-joining, .tl-older").forEach((one) => { one.style.visibility = visibility }), visibility)
           await over("hidden")
           await player.screenshot({ path: seen })
           await over("")
@@ -142,6 +139,7 @@ test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill
     await expect.poll(() => said().timeline.tracks[0].clips.map((clip) => clip.framing ?? null)).toEqual([null, null, null])
 
     // A version looked at is in its own film's shape, and an edit carries on from it as it was cut.
+    await page.getByRole("tab", { name: "Cuts" }).click()
     await page.locator('.takes .take[data-take="1"]').click()
     await expect(shape).toHaveText("9:16")
     await expect(ways.getByRole("radio", { name: "Fill" })).toHaveAttribute("aria-checked", "true")

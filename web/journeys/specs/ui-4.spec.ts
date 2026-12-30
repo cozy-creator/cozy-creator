@@ -92,16 +92,15 @@ test("@gpu UI-4: Video Content, VLM Visual Judge (+ Neg Control), Audio, Motion 
     })
     for (const kf of shotFrames.keyframes) await testInfo.attach(`shot_keyframe_${kf.label}`, { path: kf.pngPath, contentType: "image/png" })
 
-    // 4. Open `cut` in VideoEditor, scrub to its middle, split there and delete the rest. The editor joins the cut by itself: verify the composed MP4 + live playback motion.
+    // 4. Open `cut` in VideoEditor, pick its clip at the middle, split there and delete the rest. The editor joins the cut by itself: verify the composed MP4 + live playback motion.
     await page.goto(`${proj.url}/nodes/cut`)
     await expect(focusView).toBeVisible({ timeout: 25_000 })
-    const scrub = focusView.locator("input.tl-scrub")
-    await expect(scrub).toBeVisible({ timeout: 20_000 })
-    const scrubBox = await scrub.boundingBox()
-    if (!scrubBox) throw new Error("Missing .tl-scrub bounding box")
-    await page.mouse.click(scrubBox.x + scrubBox.width * 0.5, scrubBox.y + scrubBox.height / 2)
-    await expect.poll(async () => Number(await scrub.inputValue()), { timeout: 10_000 }).toBeGreaterThan(0)
-    const cutFramesKept = Number(await scrub.inputValue())
+    const clip = focusView.locator(".tl-clip").first()
+    const playhead = async () => Number(await focusView.locator(".tl-playhead").getAttribute("data-frame"))
+    await expect(clip).toBeVisible({ timeout: 20_000 })
+    await clip.click()
+    await expect.poll(playhead, { timeout: 10_000 }).toBeGreaterThan(0)
+    const cutFramesKept = await playhead()
     await shots.snap(page, "timeline_scrubbed")
 
     await focusView.getByRole("button", { name: "Split at playhead" }).click()
@@ -125,11 +124,8 @@ test("@gpu UI-4: Video Content, VLM Visual Judge (+ Neg Control), Audio, Motion 
     const cutSheet = copyArtifactIfPresent(cutInspect.sheet, path.join(evidenceDir, "cut_contact_sheet.png"))
     const cutWave = copyArtifactIfPresent(cutInspect.audio?.waveform, path.join(evidenceDir, "cut_audio_waveform.png"))
 
-    const scrubAfterBox = await scrub.boundingBox()
-    if (scrubAfterBox && Number(await scrub.inputValue()) > 10) {
-      await page.mouse.click(scrubAfterBox.x + Math.max(4, scrubAfterBox.width * 0.05), scrubAfterBox.y + scrubAfterBox.height / 2)
-      await page.waitForTimeout(150)
-    }
+    await clip.click({ position: { x: 40, y: 80 } })
+    await page.waitForTimeout(150)
     const cutPlay = focusView.locator('button.tl-go[aria-label="Play"]')
     await expect(cutPlay).toBeVisible({ timeout: 10_000 })
     await cutPlay.click()

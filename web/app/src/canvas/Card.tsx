@@ -57,6 +57,8 @@ interface CardSurfaceRenderContext {
   readonly closeCrop: () => void
   readonly applyEditFrame: (frame: CropRect, srcW: number, srcH: number, targetVersion?: number) => void
   readonly clearEditFrame: () => void
+  /** At the title's right end. */
+  readonly actionsSlot?: HTMLElement | null
   /** The panel below the frame (cl-1927). */
   readonly below?: ReactNode
 }
@@ -135,6 +137,7 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
     <VideoEditor
       name={ctx.name}
       settings={mode.showSettings && <AssetEdit name={ctx.name} view={ctx.view} editing />}
+      actions={ctx.actionsSlot}
     />
   ),
   failed_take: (mode, ctx) => (
@@ -388,6 +391,7 @@ const CardBody = memo(function CardBody({
     closeCrop: () => setCropping(false),
     applyEditFrame,
     clearEditFrame,
+    actionsSlot,
     below: vm.framed && !vm.isCropping ? <FocusSettings name={name} view={view} vm={vm} onToggleCrop={toggleCrop} /> : undefined,
   }
 
