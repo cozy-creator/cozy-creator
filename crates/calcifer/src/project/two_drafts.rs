@@ -40,8 +40,9 @@ impl Document {
         self.open_at(&boxes, id, &heads)
     }
 
-    /// Whether a draft that box `id` had at `then` is gone at one of `sides`: what another has written in it since is gone from the merge with it.
-    fn taken_out(&self, boxes: &ObjId, id: &str, then: &[ChangeHash], sides: [&[ChangeHash]; 2]) -> bool {
+    /// Whether a draft that box `id` had at `then` is gone at one of `sides`: what another has written in it since is gone from the merge with it. Or each
+    /// has made one by the same id since: the merge has one of them.
+    fn out_or_twice(&self, boxes: &ObjId, id: &str, then: &[ChangeHash], sides: [&[ChangeHash]; 2]) -> bool {
         let its = |heads: &[ChangeHash]| -> BTreeSet<String> {
             let kept = || {
                 let (_, drafts) = self.doc.get_at(self.fields_at_heads(boxes, id, heads)?, format::DRAFTS, heads).ok()??;
@@ -50,7 +51,8 @@ impl Document {
             kept().map(|kept| self.doc.keys_at(&kept, heads).map(|id| id.to_string()).collect()).unwrap_or_default()
         };
         let was = its(then);
-        !was.is_empty() && sides.into_iter().any(|side| !was.is_subset(&its(side)))
+        let [one, other] = sides.map(its);
+        !was.is_subset(&one) || !was.is_subset(&other) || one.intersection(&other).any(|id| !was.contains(id))
     }
 
     /// Whether the drafts of box `id` lie in one and the same map at `one` and `other`, as far as both have any.
@@ -66,8 +68,8 @@ impl Document {
         }
     }
 
-    /// The boxes in which one of `sides` opened another draft since they parted, or took one out, and another changed something. And those whose drafts
-    /// lie in two maps.
+    /// The boxes in which one of `sides` opened another draft since they parted, or took one out, and another changed something. And those that have
+    /// a draft twice, or in two maps.
     pub(super) fn opened_apart(&mut self, seen: &mut Seen<'_>, sides: &[ChangeHash]) -> Result<BTreeSet<String>, Error> {
         let mut found = BTreeSet::new();
         for nth in 1..sides.len() {
@@ -76,7 +78,7 @@ impl Document {
             found.extend(both.into_iter().filter(|id| {
                 let was = self.open_at(seen.boxes, id, &parted);
                 was != self.open_at(seen.boxes, id, before) || was != self.open_at(seen.boxes, id, side) || !self.one_map(seen.boxes, id, before, side)
-                    || self.taken_out(seen.boxes, id, &parted, [before, side])
+                    || self.out_or_twice(seen.boxes, id, &parted, [before, side])
             }));
         }
         Ok(found)
