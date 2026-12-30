@@ -5025,7 +5025,7 @@ pub(super) fn recover_conversion(root: &FsPath) -> Result<(), Error> {
 }
 
 pub(super) fn recover_opening(root: &FsPath) -> Result<(), Error> {
-    if !exists(&receipt_path(root))? && !stray_parts(root).iter().any(|part| holds_files(part).unwrap_or(false)) { return Ok(()); }
+    if !exists(&receipt_path(root))? && !stray_parts(root).iter().any(|part| holds_files(part).unwrap_or(true)) { return Ok(()); }
     recover(root, true)
 }
 
@@ -5075,13 +5075,17 @@ fn recover_under_guards(root: &FsPath, opening: bool) -> Result<(), Error> {
 /// Moves the [`stray_parts`] out beside the project. One that can't be moved stays, and the project's status names it.
 fn parts_out(root: &FsPath) -> Result<(), Error> {
     for part in stray_parts(root) {
-        if !holds_files(&part).unwrap_or(true) { continue; }
-        match put_aside(root, &part, &[], true) {
-            Err(why) if ["vault_runtime", "vault_cleanup_pending"].contains(&&*why.code) => once(root, "part", &why.code, || format!("a project: a part of it stays in its folder: {}", why.code)),
-            moved => moved?,
-        }
+        if holds_files(&part).unwrap_or(true) { part_out(root, &part, &[])?; }
     }
     Ok(())
+}
+
+/// [`put_aside`] of a part that the project is whole without: it stays if it can't be moved, and keeps nobody out.
+fn part_out(root: &FsPath, part: &FsPath, files: &[(PathBuf, [u8; 32])]) -> Result<(), Error> {
+    match put_aside(root, part, files, true) {
+        Err(why) if ["vault_runtime", "vault_cleanup_pending", "vault_io", "vault_provider"].contains(&&*why.code) => { once(root, "part", &why.code, || format!("a project: a part of it stays in its folder: {}", why.code)); Ok(()) }
+        moved => moved,
+    }
 }
 
 fn finish_conversion(root: &FsPath) -> Result<(), Error> {
@@ -5235,7 +5239,7 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
     }
     record.settled = Some(side);
     save_conversion(&record)?;
-    move_children(&homes[side], &root, &[homes[side].join(RUNTIME_DIR), homes[side].join(TWICE)])?;
+    move_children(&homes[side], &root, &[vec![homes[side].join(RUNTIME_DIR), homes[side].join(TWICE)], leaving(&homes[side])?].concat())?;
     platform::durable::sync_dir(&root).map_err(provider)?;
     put_aside(&root, &homes[side], &[], true)?;
     if side == 1 && (checked || !decrypts) {
@@ -5252,7 +5256,7 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
         // Empty if this was stopped once that was out.
         if holds_files(&homes[0])? { set_aside(&root, &homes[0], |path, id| KeptCopy { older: true, ..KeptCopy::new(path, id, false, false) })?; }
         else { remove_folders(&homes[0])?; }
-    } else if side == 0 && checked && !switched { remove_stage(&homes[1])?; } else { put_aside(&root, &homes[1 - side], &lists[1 - side], true)?; }
+    } else if side == 0 && checked && !switched { remove_stage(&homes[1])?; } else { part_out(&root, &homes[1 - side], &lists[1 - side])?; }
     if let Some(plain) = record.plain.as_ref().filter(|_| side == 1) { crate::private_io::descriptor_for_mounted(&root, &plain.project_id, plain.generation)?; }
     clear_conversion(&record)?;
     Ok(None)
@@ -5529,7 +5533,10 @@ fn holds_files(at: &FsPath) -> Result<bool, Error> {
 /// was copied with go on their own.
 fn put_aside(root: &FsPath, from: &FsPath, files: &[(PathBuf, [u8; 32])], part: bool) -> Result<(), Error> {
     if !exists(from)? { return Ok(()); }
+    // Unseen it isn't called encrypted: it stays, and the status names it.
+    let views = leaving(from).or_else(|_| { directory_id(from)?; platform::durable::set_mode(from, 0o700).map_err(provider)?; leaving(from) }).map_err(|why| error("vault_cleanup_pending", format!("Cozy can't look into {}: {}", from.display(), why.message)))?;
     retire_views(from, |view| set_aside(root, view, KeptCopy::opened))?;
+    for view in views { set_aside(root, &view, KeptCopy::opened)?; }
     if let Some(base) = runtime_base(from)? {
         fs::remove_file(base.join("owner")).map_err(io)?;
         // A view still served, or one that's owed, keeps it.
@@ -5545,7 +5552,8 @@ fn put_aside(root: &FsPath, from: &FsPath, files: &[(PathBuf, [u8; 32])], part: 
 fn set_aside(root: &FsPath, from: &FsPath, copy: impl Fn(PathBuf, [u64; 2]) -> KeptCopy) -> Result<(), Error> {
     let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else { return Err(error("vault_root", "project has no parent")) };
     let mut copy = copy(PathBuf::new(), directory_id(from)?);
-    platform::durable::protect_own_dir(from).map_err(provider)?;
+    // One of a view goes out all the same: inside, nobody would be told of it.
+    platform::durable::protect_own_dir(from).map_err(provider).or_else(|why| if copy.opened { Ok(()) } else { Err(why) })?;
     // As a lock leaves it.
     if copy.opened && fs::symlink_metadata(from.join(REMOTE_SCOPE_DIR)).is_ok_and(|meta| meta.is_dir()) { remove_remote_scope(from); }
     let kind = if copy.unencrypted { "unencrypted" } else if copy.part || copy.older { "encrypted" } else { "old-keys" };
@@ -5727,7 +5735,7 @@ fn stay_open(root: &FsPath) {
 /// without what can't go in, and the lock's answer names that ([`readable_beside`]).
 fn take_in_before_lock(api: &Api, root: &FsPath, progress: &mut Progress) {
     let took = copied_open(root).iter().try_for_each(|view| set_aside(root, view, KeptCopy::opened))
-        .and_then(|()| stray_parts(root).iter().filter(|part| readable_part(part)).try_for_each(|part| put_aside(root, part, &[], true)))
+        .and_then(|()| stray_parts(root).iter().filter(|part| readable_part(part)).try_for_each(|part| part_out(root, part, &[])))
         .and_then(|()| take_in(api, root, progress));
     if let Err(why) = took { not_in_yet(root, &why); }
 }
@@ -5897,9 +5905,14 @@ fn sealed(part: &FsPath) -> bool { part.join(BACKING).exists() || part.join(KEYB
 /// What was copied of a view, on its way out with its stage ([`take_down`]).
 const LEAVING: &str = ".vault-view-";
 
+/// The folders of that in `part`, but for empty ones.
+fn leaving(part: &FsPath) -> Result<Vec<PathBuf>, Error> {
+    let entries = fs::read_dir(part).and_then(Iterator::collect::<std::io::Result<Vec<_>>>).map_err(io)?;
+    Ok(entries.into_iter().filter(|entry| entry.file_name().to_string_lossy().starts_with(LEAVING) && entry.file_type().is_ok_and(|kind| kind.is_dir()) && !emptied(&entry.path()).unwrap_or(false)).map(|entry| entry.path()).collect())
+}
+
 fn readable_part(part: &FsPath) -> bool {
-    let leaving = || fs::read_dir(part).into_iter().flatten().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(LEAVING) && !emptied(&entry.path()).unwrap_or(false));
-    (!sealed(part) || !copied_open(part).is_empty() || leaving()) && holds_files(part).unwrap_or(true)
+    (!sealed(part) || !copied_open(part).is_empty() || leaving(part).map_or(true, |views| !views.is_empty())) && holds_files(part).unwrap_or(true)
 }
 
 /// What in the project's folder came with a copy of it and needs no keys, and what it is.
