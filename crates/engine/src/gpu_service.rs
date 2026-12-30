@@ -9903,7 +9903,7 @@ mod option_b_pool_tests {
             binary: bin.clone(),
             multi_call: true,
             wasm_module: wasm_file,
-            wasm_sha256: "sha256:wasm-demo".into(),
+            wasm_sha256: "d".repeat(64),
             uses_custom_gpu_kernels: false,
         };
         let wasm_iface = serde_json::json!({
@@ -9911,7 +9911,7 @@ mod option_b_pool_tests {
             "package": "thirdparty/wasm-demo",
             "module": {
                 "path": "demo.wasm",
-                "sha256": "sha256:wasm-demo"
+                "sha256": "d".repeat(64)
             },
             "functions": [{
                 "name": "generate",
@@ -10333,7 +10333,7 @@ mod option_b_pool_tests {
             binary: custom_bin,
             multi_call: false,
             wasm_module: dir.path().join("custom.wasm"),
-            wasm_sha256: "cccc".into(),
+            wasm_sha256: "c".repeat(64),
             uses_custom_gpu_kernels: true,
         };
         crate::published::publish_native_generation(&gens_dir, "55555555555555555555555555555555", "_/custom-kernels", "0.30.0", &iface, "sha256:custom", &custom_gpu).unwrap();
