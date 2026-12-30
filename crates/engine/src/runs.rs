@@ -3429,8 +3429,9 @@ impl Runs {
         let matched_declared_call = match own && unlisted {
             true => None,
             false => {
+                // The caller names a function alone: `target.release` is of what's installed (`calls::invocables`).
                 let caller = (caller.as_str(), installed_parent.release.as_str());
-                listed_call(&parent_interface, caller, function, &requested_pkg, target.release.as_deref(), entrypoint)?
+                listed_call(&parent_interface, caller, function, &requested_pkg, None, entrypoint)?
             }
         };
         // Nor does a package name a model that it wasn't given: it hands on its own by their checkpoints.
@@ -6157,10 +6158,13 @@ mod model_need_tests {
         for (package, release, function) in words {
             let refused = runs.child_package_call(&root_a, "a-request", "an-intent", package, release, function, json!({}), vec![]).err().unwrap();
             assert_eq!(refused.code, "child_undeclared", "{package}/{function}");
-            let target = ChildTarget { package: package.into(), release: release.map(str::to_owned), ..Default::default() };
-            let refused = runs.child_spec("alice", &root_a.id, &target, function, json!({}), vec![], "d-words", &[]).err().unwrap();
-            assert_eq!(refused.code, "child_undeclared", "{package}/{function}");
         }
+        // From what's installed to the call: a package that's listed without a release is found, whichever release of it is here.
+        let held = runs.service.catalog.resolve(&gen_parent).unwrap();
+        let target = crate::calls::target_of(&held.record, "orchestrate", &runs.service.engine.installations("alice").unwrap(), "acme/child-filter", "apply").unwrap();
+        assert_eq!(target.release.as_deref(), Some("0.2.0"));
+        let spec = runs.child_spec("alice", &root_a.id, &target, "apply", json!({}), vec![], "d-found", &[]).unwrap();
+        assert!(matches!(spec.source, Source::Installation(ref alias) if alias == "inst-child"));
 
         // What's installed serves a call that pins a digest only if it's that release.
         let child = runs.service.engine.installation("alice", "inst-child").unwrap().unwrap();
