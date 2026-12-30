@@ -40,8 +40,18 @@ pub(super) struct Rivals {
     pub like: Vec<String>,
     /// The words that fit all of them.
     pub by: Vec<String>,
-    /// The person was asked which one just before, so this is their answer.
-    pub asked: bool,
+    pub tells: Tells,
+}
+
+/// What else tells which of the boxes that a person's words fit they mean. Enough for their model to judge it, and not to ask them again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Tells {
+    #[default]
+    Nothing,
+    /// They were asked just before, so this is their answer.
+    Asked,
+    /// It's the one of them that was last made, changed or rendered in this conversation.
+    Last,
 }
 
 /// The other boxes that what the person of chat `chat` wrote in message `question` fits as well as box `held`, by their names and words. None if it says
@@ -52,7 +62,10 @@ pub(super) fn rivals(read: &NodeSnapshot, chat: &str, question: &str, held: &Box
     let Some(own) = chat::own_words(version) else { return none };
     let sees = |held: &Boxed| version.turn.as_ref().and_then(|turn| turn.at.as_ref()).is_some_and(|at| at.box_id.as_ref() == Some(&held.id) || at.selected.contains(&held.id));
     let mentioned = graph::bracketed(&own).into_iter().filter_map(graph::mention).any(|read| name_key(read.name) == name_key(&held.name));
-    if mentioned || sees(held) || says(&own, &held.name) {
+    // `The ferry` is the box Ferry, unless another one has that in its name too.
+    let name = |held: &Boxed| telling(&held.name.replace('_', " "));
+    let named = || says(&own.to_lowercase(), &held.name.to_lowercase()) && !read.written.boxes.iter().any(|other| other.id != held.id && name(other).is_superset(&name(held)));
+    if mentioned || sees(held) || says(&own, &held.name) || named() {
         return none;
     }
     let asked = telling(&own);
@@ -76,7 +89,21 @@ pub(super) fn rivals(read: &NodeSnapshot, chat: &str, question: &str, held: &Box
     let line = chat::line(asset, version).0;
     let before = line.iter().skip(1).scan(false, |over, (_, turn)| (!std::mem::replace(over, turn.asks())).then_some(turn));
     let asked = before.flat_map(|turn| turn.did.values()).any(|did| !did.asks.is_empty());
-    Rivals { like: others.into_iter().map(|other| other.name.clone()).collect(), by: its.into_iter().collect(), asked }
+    // Those of them that the newest message which came to anything with one of them was about.
+    let mut about = BTreeSet::new();
+    for (_, turn) in line.iter().skip(1) {
+        let made = turn.did.values().filter(|did| !did.failed).flat_map(|did| &did.made).map(|made| name_key(&made.name));
+        about.extend(made.filter(|key| *key == name_key(&held.name) || others.iter().any(|other| name_key(&other.name) == *key)));
+        if turn.asks() && !about.is_empty() {
+            break;
+        }
+    }
+    let tells = match about.len() == 1 && about.contains(&name_key(&held.name)) {
+        _ if asked => Tells::Asked,
+        true => Tells::Last,
+        false => Tells::Nothing,
+    };
+    Rivals { like: others.into_iter().map(|other| other.name.clone()).collect(), by: its.into_iter().collect(), tells }
 }
 
 /// The box, with its newest take, whose words `words`, for a new box, mostly repeat without mentioning it: who wants its picture otherwise gets another.

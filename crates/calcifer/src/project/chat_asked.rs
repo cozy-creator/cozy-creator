@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Walk, functions::{self, Takes}, graph::name_key, history,
+    Walk, functions::{self, Takes}, graph::name_key, history, meant::Tells,
     chat::{self, Did, Turn},
     chat_fit::{Asking, How, Model},
     folder::{self, Folder, Lock, Owed, Target, Version},
@@ -318,7 +318,11 @@ impl Walk {
         let said = shown(self.folder(), &lock, &line, &boxes, &goes, &called);
         let like = |takes: &Takes| if takes.like.is_empty() { String::new() } else { {
             let others = takes.like.iter().map(|name| called.of(name)).collect::<Vec<_>>().join(", ");
-            format!(". Careful: \"{}\" fits {others} as well, so that alone doesn't count. Leave this out unless something else they wrote tells that it's {} they mean", takes.by.join("\" and \""), called.of(&takes.name))
+            let (by, this) = (takes.by.join("\" and \""), called.of(&takes.name));
+            match takes.tells {
+                Tells::Last => format!(". \"{by}\" fits {others} as well, but {this} is the one that was changed last. So it's that one, unless something they wrote tells that they mean another"),
+                _ => format!(". Careful: \"{by}\" fits {others} as well, so that alone doesn't count. Leave this out unless something else they wrote tells that it's {this} they mean"),
+            }
         } };
         let takes: Vec<String> = takes.iter().map(|takes| format!("{} {} ({}){}", takes.does, called.of(&takes.name), takes.kind, like(takes))).collect();
         // The machine that answered kept what it read before the conversation, if it's still there.

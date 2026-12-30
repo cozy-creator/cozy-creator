@@ -39,7 +39,7 @@ use super::{
     folder::{self, Ask, NodeSnapshot},
     format::{self, TEXT},
     graph::{self, name_key},
-    history, keyed, meant,
+    history, keyed, meant::{self, Tells},
     nodes::{self, Shown},
     planned, render_scoped, vault,
     written::Boxed,
@@ -440,14 +440,15 @@ pub(super) struct Takes {
     pub like: Vec<String>,
     /// The words of theirs that fit all of these.
     pub by: Vec<String>,
-    /// They were asked which one just before, so what they wrote is the answer to that.
-    pub asked: bool,
+    /// What else tells that it's this one.
+    pub tells: Tells,
 }
 
 impl Takes {
-    /// Whether what the person wrote fits other boxes as well and they weren't asked yet which one they mean.
+    /// Whether they're asked first: what they wrote fits other boxes as well, and nothing else tells which one they mean. Which one was changed last
+    /// isn't enough to delete it.
     pub(super) fn open(&self) -> bool {
-        !self.like.is_empty() && !self.asked
+        !self.like.is_empty() && (self.tells == Tells::Nothing || self.tells == Tells::Last && self.does == "delete")
     }
 
     pub(super) fn said(&self) -> String {
@@ -517,8 +518,8 @@ pub(super) fn takes(project: &Project, chat: &str, edit: &str, name: &str, argum
         }
         _ => return Ok(None),
     };
-    let meant::Rivals { like, by, asked } = meant::rivals(&read, chat, edit.trim_start_matches("chat:"), held);
-    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string(), like, by, asked }))
+    let meant::Rivals { like, by, tells } = meant::rivals(&read, chat, edit.trim_start_matches("chat:"), held);
+    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string(), like, by, tells }))
 }
 
 /// What a call of `edit_video_timeline` on `box_name` would take from a person: deleting existing

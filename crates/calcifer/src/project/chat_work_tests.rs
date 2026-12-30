@@ -455,6 +455,35 @@ fn the_answer_to_which_one_is_taken() {
     });
 }
 
+/// Whoever names a box, or goes on about the one they just had changed, isn't asked which one. Deleting, they are.
+#[test]
+fn who_has_said_which_one_isnt_asked_again() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let of = |name: &str, prompt: &str| json!({"name": name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": prompt}});
+        for (name, prompt) in [("Ferry", "A white ferry in fog"), ("Harbor_night", "The harbor at night, a ferry leaves")] {
+            make(&chat.api, &chat.project, of(name, prompt)).await;
+        }
+        let read = |name: &str| ("read_box", json!({"name": name}));
+        let writes = |name: &str, prompt: &str| ("write_box", json!({"name": name, "fields": {"prompt": prompt}}));
+        let heard = |chat: &Chat| chat.judge.heard.lock().unwrap().iter().map(Value::to_string).collect::<Vec<_>>();
+        let did = chat.does("Make the ferry brighter", &[read("Ferry"), writes("Ferry", "A bright ferry")]).await;
+        assert_eq!(did[1].said, "Changed Ferry: prompt");
+        assert!(heard(&chat).len() == 1 && !heard(&chat)[0].contains("as well"), "{:?}", heard(&chat));
+
+        make(&chat.api, &chat.project, of("Ferry_2", "Another ferry")).await;
+        let did = chat.does("Now make the ferry red", &[read("Ferry"), writes("Ferry", "A bright red ferry")]).await;
+        assert_eq!(did[1].said, "Changed Ferry: prompt");
+        assert!(heard(&chat)[1].contains("the box Ferry is the one that was changed last"), "{:?}", heard(&chat));
+        let did = chat.does("And the ferry a bit smaller", &[read("Ferry_2"), writes("Ferry_2", "A small ferry")]).await;
+        assert_eq!((did[1].asks.len(), heard(&chat).len()), (3, 2), "{did:?}");
+        chat.does("Never mind", &[read("Ferry")]).await;
+        let did = chat.does("Delete the ferry", &[read("Ferry"), ("delete_box", json!({"name": "Ferry"}))]).await;
+        assert_eq!((did[1].asks.len(), heard(&chat).len()), (3, 2), "{did:?}");
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// A new box with nearly the words of another shows somebody else, and its model is told how to go on from that one's picture.
 #[test]
 fn a_box_written_from_anothers_words_is_pointed_to_its_picture() {
