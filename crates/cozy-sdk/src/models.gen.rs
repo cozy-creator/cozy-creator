@@ -1778,34 +1778,18 @@ impl ModelRequest for Qwen4AskRequest {
     const TARGET: &'static str = "qwen4/ask";
 }
 
-/// Structured field payload for `Qwen4CaptionPromptsItem`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Qwen4CaptionPromptsItem {
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub images: Option<Vec<MediaInput>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub videos: Option<Vec<MediaInput>>,
-}
-
-/// Request payload for `qwen4/caption`: What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask.
+/// Request payload for `qwen4/caption`: A detailed, literal description of the pictures and videos the box mentions: this package's question, then the box's own words. Its box and sampling are Write's.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen4CaptionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub images: Option<Vec<MediaInput>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub videos: Option<Vec<MediaInput>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompts: Option<Vec<Qwen4CaptionPromptsItem>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system: Option<String>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
     /// How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1813,21 +1797,11 @@ pub struct Qwen4CaptionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<i64>,
+    pub top_k: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fps: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_frames: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_frames: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_edge: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video_end: Option<f64>,
+    pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }

@@ -721,7 +721,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen4",
         "function": "caption",
         "title": "Qwen4",
-        "summary": "What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask.",
+        "summary": "A detailed, literal description of the pictures and videos the box mentions: this package's question, then the box's own words. Its box and sampling are Write's.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -1692,33 +1692,19 @@ class Qwen4AskRequest(TypedDict, total=False):
     draft_policy: str | None
 
 
-class Qwen4CaptionPromptsItem(TypedDict, total=False):
-    text: str
-    images: Sequence[MediaInput]
-    videos: Sequence[MediaInput]
-
-
 class Qwen4CaptionRequest(TypedDict, total=False):
-    """Request payload for `qwen4/caption`: What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask."""
+    """Request payload for `qwen4/caption`: A detailed, literal description of the pictures and videos the box mentions: this package's question, then the box's own words. Its box and sampling are Write's."""
 
-    prompt: str
-    images: Sequence[MediaInput]
-    videos: Sequence[MediaInput]
-    prompts: Sequence[Qwen4CaptionPromptsItem]
-    system: str
+    prompt: PromptInput
     thinking: bool
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
-    max_tokens: int
-    temperature: float
-    top_p: float
-    seed: int
-    presence_penalty: float
-    stop: Sequence[str]
-    fps: float | None
-    min_frames: int | None
-    max_frames: int | None
-    max_edge: int | None
-    video_end: float | None
+    system: str
+    max_tokens: int | None
+    temperature: float | None
+    top_p: float | None
+    top_k: int | None
+    presence_penalty: float | None
+    seed: int | None
     draft_policy: str | None
 
 
@@ -3855,7 +3841,6 @@ __all__: list[str] = [
     "Qwen4AskMessagesItemCallsItem",
     "Qwen4AskPromptsItem",
     "Qwen4AskRequest",
-    "Qwen4CaptionPromptsItem",
     "Qwen4CaptionRequest",
     "Qwen4Models",
     "Qwen4QuantizeRequest",

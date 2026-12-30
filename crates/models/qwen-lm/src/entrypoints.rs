@@ -90,7 +90,7 @@ qwen_adapters! {
     caption_turn_top_k qwen3_caption_req(qwen3::CaptionInput);
     write_top_k qwen3_write_req(qwen3::WriteInput);
     ask qwen4_ask_req(qwen4::AskInput);
-    caption_ask qwen4_caption_req(qwen4::CaptionInput);
+    caption_turn_top_k qwen4_caption_req(qwen4::CaptionInput);
     write qwen4_write_req(qwen4::WriteInput);
 }
 
@@ -163,8 +163,8 @@ pub mod qwen4_ops {
     }
 
     #[entrypoint(package = "_/qwen4")]
-    async fn caption(req: &mut Request<'_>, input: qwen4::CaptionInput) -> Result<TextBatchOutput> {
-        run_ask(req, "qwen4::caption", &qwen4_caption_req(&input)).await
+    async fn caption(req: &mut Request<'_>, input: qwen4::CaptionInput) -> Result<TextOutput> {
+        run_turn(req, "qwen4::caption", &qwen4_caption_req(&input)).await
     }
 
     #[entrypoint(package = "_/qwen4")]
@@ -220,7 +220,7 @@ pub fn qwen4_package() -> TypedEntrypointPackage {
         })
         .with_entrypoint(
             &qwen4_ops::CAPTION_REGISTRATION,
-            |i: &qwen4::CaptionInput, ctx| prepare_llm_ask_hints(&qwen4_caption_req(i), ctx),
+            |i: &qwen4::CaptionInput, ctx| prepare_llm_prompt_turn_hints(&qwen4_caption_req(i), ctx),
         )
         .with_entrypoint(
             &qwen4_ops::WRITE_REGISTRATION,
@@ -280,7 +280,7 @@ mod tests {
             .prepare_invocation("caption", json!({ "prompt": "Describe." }), &meta, None)
             .expect("qwen4 caption prepares");
         assert_eq!(cap_q4.target_package, Some("_/qwen4"));
-        assert_eq!(cap_q4.output_meta.text_output_field.as_deref(), Some("texts"));
+        assert_eq!(cap_q4.output_meta.text_output_field.as_deref(), Some("text"));
         let write_q4 = pkg4
             .prepare_invocation("write", json!({ "prompt": "Draft a tagline." }), &meta, None)
             .expect("qwen4 write prepares");
@@ -436,8 +436,10 @@ mod tests {
                 ["c.png", "Compare ", "b.png", " with ", "a.png"]
             );
         }
-        let words = read(&pkg3, "caption", "", &["a", "b"]);
-        assert_eq!(words, ["a.png", "b.png", DEFAULT_CAPTION_PROMPT]);
+        for pkg in [&pkg3, &qwen4_package()] {
+            let words = read(pkg, "caption", "", &["a", "b"]);
+            assert_eq!(words, ["a.png", "b.png", DEFAULT_CAPTION_PROMPT]);
+        }
 
         // Said again as an earlier turn, a question reads as it did when asked, or the model would
         // read the whole conversation anew at each turn.

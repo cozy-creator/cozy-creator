@@ -2,12 +2,11 @@
 
 use cozy_plugin_spec::{
     EntrypointSpec, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind, SlotSpec,
-    entrypoint_spec,
+    WorkflowSpec, entrypoint_spec,
 };
 
-pub use super::qwen3_5::{
-    AskInput, AskInputFields, CaptionInput, CaptionInputFields, WriteInput, WriteInputFields,
-};
+pub use super::qwen3::{CaptionInput, CaptionInputFields};
+pub use super::qwen3_5::{AskInput, AskInputFields, WriteInput, WriteInputFields};
 use crate::shared::{
     LANGUAGE_MODELS, Q4K_Q80_WEIGHTS_OUTPUTS, RETIRED_INSTRUCTIONS, TEXT_RESULT_JSON,
     TEXTS_RESULT_JSON, quantize_entrypoint,
@@ -39,10 +38,13 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<CaptionInput>(OutputKind::Text)
         .with_slots(SLOTS)
         .with_module("qwen4")
-        .with_memoize(true, &[])
+        .with_memoize(true, &["seed"])
         .with_ephemeral_outputs(true)
         .with_no_enhance(true)
-        .with_result_json(TEXTS_RESULT_JSON),
+        .with_tool("Caption", "caption")
+        .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Caption", "prompt", &["image", "video"], "Says in words what it shows") }])
+        .with_hidden_in_palette(true)
+        .with_result_json(TEXT_RESULT_JSON),
     quantize_entrypoint(Q4K_Q80_WEIGHTS_OUTPUTS),
     entrypoint_spec::<WriteInput>(OutputKind::Text)
         .with_slots(SLOTS)

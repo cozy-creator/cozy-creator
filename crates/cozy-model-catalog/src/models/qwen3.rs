@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{
     EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec,
-    QuantizePlanSpec, RecipeSpec, RuntimeKind, SlotKind, SlotSpec, WorkflowSpec, entrypoint_spec,
+    QuantizePlanSpec, RecipeSpec, RuntimeKind, SlotKind, SlotSpec, entrypoint_spec,
 };
 use serde_json::Value;
 
@@ -110,8 +110,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_ephemeral_outputs(true)
         .with_no_enhance(true)
         .with_tool("Caption", "caption")
-        .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Caption", "prompt", &["image", "video"], "Says in words what it shows") }])
-        // A chat describes a picture when it's asked to. A box that is one already goes on.
+        // Qwen4 captions now, so a caption needs no other model than the chat. A box that is one already goes on.
         .with_hidden_in_palette(true)
         .with_result_json(TEXT_RESULT_JSON),
     quantize_entrypoint(Q4K_Q80_WEIGHTS_OUTPUTS),
@@ -121,6 +120,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_no_enhance(true)
         .with_tool("Chat", "chat")
+        .with_ordinary()
         .with_result_json(TEXT_RESULT_JSON),
 ];
 
