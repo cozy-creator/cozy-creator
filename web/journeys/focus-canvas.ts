@@ -445,13 +445,7 @@ test("a Timeline takes the project's assets by a drag and by a click, and its fi
         .poll(async () => {
           const at = (await film.locator(".tl-monitor").boundingBox())!
           const shot = await page.screenshot({ clip: { x: at.x + at.width / 2, y: at.y + at.height / 2, width: 2, height: 2 } })
-          const seen = await page.evaluate(async (data) => {
-            const picture = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob())
-            const canvas = new OffscreenCanvas(1, 1).getContext("2d")!
-            canvas.drawImage(picture, 0, 0)
-            return [...canvas.getImageData(0, 0, 1, 1).data].slice(0, 3)
-          }, shot.toString("base64")).catch(() => [0, 0, 0])
-          return off(seen)
+          return off([...execFileSync("ffmpeg", ["-v", "error", "-f", "image2pipe", "-i", "-", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], { input: shot })].slice(0, 3))
         }, { message: `${name} in the player` })
         .toBeLessThan(16)
     }
