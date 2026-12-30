@@ -451,7 +451,9 @@ fn run_machine(
         };
         std::fs::create_dir_all(&home)?;
         crate::private_io::keep_births_in(engine.join("private-executors"))?;
-        let mut executor_env = crate::launch_identity::default_executor_environment(&home, &grant.home.tools());
+        // Of a machine that runs as it was started, an ffmpeg in the home isn't: it's the system's, or one that came with Cozy.
+        let tools = if fixed_build { "/usr/local/lib/cozy/tools".into() } else { grant.home.tools() };
+        let mut executor_env = crate::launch_identity::default_executor_environment(&home, &tools);
         if let Some(ref provisioned) = sidecar_env {
             crate::machine::local_sidecars::apply_executor_env(&mut executor_env, provisioned);
         }
