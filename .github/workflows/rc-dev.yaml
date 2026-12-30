@@ -21,6 +21,13 @@ on:
           - linux-x86_64
           - all
         default: linux-x86_64
+      free:
+        description: "Build on a free runner, which takes about twice as long"
+        type: boolean
+        default: false
+
+# What it costs: the build runs on linux-x64-16core, $0.042 a minute begun, so $0.25 to $0.30 a build; all else is free. `runner` goes over to a free one
+# when none comes. Beside it and before it: `changed`, `kernels` and `page` run at once, and `build` starts with what they made.
 
 # Job-level concurrency (xs-259): a newer push cancels a `changed`, but a running `build` finishes and only the last push to arrive waits for
 # it (cl-1593). Dev homes install these builds instead of compiling: with each push canceling the build before it, a busy evening left
@@ -145,16 +152,6 @@ jobs:
           build=
           deps=$(closure cozy)
           if moved cozy $deps crates/cozy-runtime crates/strassen crates/strassen-kernels crates/models crates/calcifer crates/engine web; then build=cozy; fi
-          sidecar_abi_version="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --spec crates/strassen-kernels/csrc/include/strassen_kernels_abi.h --print-abi-version)"
-          if [ -z "$sidecar_abi_version" ]; then
-            echo "::error::failed to extract abi_version from crates/strassen-kernels/csrc/include/strassen_kernels_abi.h"
-            exit 1
-          fi
-          header_abi_version="$(sed -nE 's/^[[:space:]]*#define[[:space:]]+SIDECAR_ABI_VERSION[[:space:]]+([0-9]+)u?.*$/\1/p' crates/strassen-kernels/csrc/include/export.h | head -1)"
-          if [ "$header_abi_version" != "$sidecar_abi_version" ]; then
-            echo "::error::SIDECAR_ABI_VERSION mismatch: strassen_kernels_abi.h=${sidecar_abi_version} vs export.h=${header_abi_version}"
-            exit 1
-          fi
           ver_re="${VER//./\\.}"
           tag_re="^v${ver_re}-rc\\.([0-9]+)$"
 
@@ -227,10 +224,36 @@ jobs:
             echo "builds: none (nothing in the unified cozy binary changed)" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+  # The page that Calcifer embeds, with the notices of all that Cozy ships.
+  page:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
+        with:
+          package-json-file: web/app/package.json
+          install: false
+      - run: |
+          cargo fetch --locked &
+          web/build.sh
+          wait $!
+          scripts/notices.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: page
+          path: web/app/dist/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
   # The kernels, in this RC's release before the `cozy` that names them (`cr-404`).
   kernels:
-    needs: changed
-    if: needs.changed.outputs.build != '' || inputs.platform_set == 'all'
     permissions:
       contents: write
       attestations: write
@@ -239,11 +262,11 @@ jobs:
     uses: ./.github/workflows/_build-kernels.yaml
     with:
       platform_set: ${{ inputs.platform_set || 'linux-x86_64' }}
-      release: ${{ needs.changed.outputs.release }}
+      release: ${{ github.ref_name }}
       sha: ${{ github.sha }}
 
   build:
-    needs: [changed, kernels]
+    needs: [changed, kernels, page]
     if: needs.changed.outputs.build != ''
     concurrency:
       group: rc-dev-build-${{ github.ref_name }}
@@ -254,8 +277,36 @@ jobs:
       build: ${{ needs.changed.outputs.build }}
       features: strict-kernel-pins-linux-x86_64
       profile: rc-dev
+      billed_runner: ${{ !inputs.free && 'linux-x64-16core' || '' }}
+      page_artifact: page
       kernel_pins_artifact: ${{ needs.kernels.outputs.pins_artifact_name }}
       rc_number: ${{ needs.changed.outputs.rc_number }}
+
+  # A 16-core runner is there within seconds. Where none comes (all in use, the budget spent), the branch's head is built on a free one instead.
+  runner:
+    needs: [changed, kernels, page]
+    if: needs.changed.outputs.build != '' && !inputs.free
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: write
+    steps:
+      - run: |
+          set -euo pipefail
+          queued=0
+          while :; do
+            # While an earlier push's build runs, this one waits for it and isn't `queued`; a later push's takes its place, and it's `cancelled`.
+            job=$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name == "build" or .name == "build / rust") | "\(.status) \(.conclusion) \(.runner_id // 0)"')
+            case $job in
+              "queued "*) queued=$((queued + 1)); [ "$queued" -lt 6 ] || break ;;
+              "completed failure 0") break ;;
+              "in_progress "* | "completed "*) exit 0 ;;
+            esac
+            sleep 10
+          done
+          echo "::warning::no 16-core runner came ($job): $BRANCH is built on a free one"
+          gh workflow run rc-dev.yaml -R "$REPO" --ref "$BRANCH" -f free=true
+          gh run cancel "$GITHUB_RUN_ID" -R "$REPO"
 
   publish:
     needs: [changed, kernels, build]
@@ -352,7 +403,6 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           path: src
-          fetch-depth: 0
       # Prepare new unique RC binary + SHA256SUMS first, attest BOTH with Sigstore (xs-248), then
       # upload the binary + its bundle (no --clobber) and atomically swap SHA256SUMS.sigstore.jsonl
       # BEFORE SHA256SUMS so every reader (cozy update --rc, Calcifer rc.rs, pod-boot rc_autoupdate)
@@ -547,7 +597,7 @@ jobs:
           listed=" $(printf '%s\n' "$kept_files" | tr '\n' ' ') $(printf '%s\n' "$kept_files" | awk 'NF {print $1 ".sigstore.jsonl"}' | tr '\n' ' ') SHA256SUMS SHA256SUMS.old SHA256SUMS.new SHA256SUMS.sigstore.jsonl SHA256SUMS.sigstore.jsonl.old SHA256SUMS.sigstore.jsonl.new "
           # Kernels stay while a kept build names them, or a commit since this one may be building with them.
           builds=$(sed -n 's/.*+g\([0-9a-f]\{8\}\)-.*/\1/p' <<< "$kept_files" | sort -u)
-          git -C ../src fetch -q origin "$BRANCH"
+          git -C ../src fetch -q --unshallow origin "$BRANCH"
           since=$(git -C ../src rev-list "$SHA..FETCH_HEAD")
           # shellcheck disable=SC2086  # a word each
           kernels=$(../src/scripts/ci/kernel-release.sh hash12 ../src "$SHA" $builds $since) \

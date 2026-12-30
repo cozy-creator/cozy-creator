@@ -22,7 +22,7 @@ on:
         required: false
         default: linux-x86_64
       release:
-        description: "The release the kernels are for: rc-<x.y.z> or v<x.y.z>. Empty: any that holds them"
+        description: "The release the kernels are for: rc-<x.y.z> (or its branch rc/<x.y.z>) or v<x.y.z>. Empty: any that holds them"
         type: string
         required: false
         default: ''
@@ -109,6 +109,7 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
+          RELEASE=${RELEASE/#rc\//rc-}
 
           case "$PLATFORM_SET" in
             linux-x86_64 | all) ;;
@@ -159,6 +160,11 @@ jobs:
 
           schema_hash="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --print-hash)"
           abi_version="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --print-abi-version)"
+          header_abi_version="$(sed -nE 's/^[[:space:]]*#define[[:space:]]+SIDECAR_ABI_VERSION[[:space:]]+([0-9]+)u?.*$/\1/p' crates/strassen-kernels/csrc/include/export.h | head -1)"
+          if [ "$header_abi_version" != "$abi_version" ]; then
+            echo "::error::SIDECAR_ABI_VERSION mismatch: strassen_kernels_abi.h=${abi_version} vs export.h=${header_abi_version}"
+            exit 1
+          fi
 
           linux_cuda_image="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cuda_container_image)"
           windows_runner="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml windows runner)"
