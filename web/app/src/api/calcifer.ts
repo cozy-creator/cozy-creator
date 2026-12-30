@@ -604,7 +604,7 @@ by?: DecidedBy | null, keyword?: string | null,
  */
 on?: string | null,
 /**
- * Why its words can't be made, and what to do.
+ * Why a render of its words is refused, and what helps.
  */
 refused?: string | null, };
 
@@ -4880,7 +4880,7 @@ export type Unseen = {
 name?: string, kind: string, sha256: string, };
 
 /**
- * A mention a box's tool can't use where it's written, and why (cl-944): never sent, never refused.
+ * A mention a box's tool can't use where it's written, and why (cl-944): never sent.
  */
 export type Unused = {
 /**

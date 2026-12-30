@@ -5,7 +5,7 @@ import type { BrowsedPackage, InstalledPackage } from "../../api/calcifer"
 import { installedPackagesQuery, machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useTo } from "../../app/Shell"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import { Confirm, Failure, Section, useAsk, useDevMode, useSignedIn } from "../common"
 import { shown, stamp } from "../format"
@@ -47,7 +47,6 @@ function InstalledTab() {
   const uninstall = (pkg: InstalledPackage) =>
     void ask.run(async () => {
       await client.uninstallPackage(pkg.package)
-      say(`Uninstalled ${pkg.name}.`)
       refresh()
     })
 
@@ -166,7 +165,7 @@ function BrowseInstallTab() {
       // The newest that this Cozy meets, which may not be the newest there is.
       const installed = await client.installPackage({ package: pkg.package })
       if ("run" in installed) return follow({ package: pkg.package, cozy: installed.cozy, run: installed.run.id })
-      say(`Installed ${shown(pkg.package)}${installed.note ? ` ${installed.version}: ${installed.note}` : ""}.`)
+      if (installed.note) here(`Installed ${installed.version}: ${installed.note}.`)
       refresh()
     })
 
@@ -176,13 +175,12 @@ function BrowseInstallTab() {
     const wasmPath = localWasmPath.trim()
     if (!pkgName || !wasmPath) return
     void ask.run(async () => {
-      const installed = await client.installPackage({
+      await client.installPackage({
         package: pkgName,
         path: wasmPath,
         ...(localInterfacePath.trim() ? { interface_path: localInterfacePath.trim() } : {}),
         ...(localVersion.trim() ? { version: localVersion.trim() } : {}),
       })
-      if ("name" in installed) say(`Installed ${installed.name}.`)
       setLocalPackage("")
       setLocalWasmPath("")
       setLocalInterfacePath("")
@@ -518,7 +516,6 @@ export function PackageDrawer() {
             onYes={() =>
               void ask.run(async () => {
                 await client.deletePackage(name)
-                say(`Deleted ${shown(name)}.`)
                 void queries.invalidateQueries({ queryKey: ["packages"] })
                 navigate(to("packages"))
                 queries.removeQueries({ queryKey: ["package", name] })

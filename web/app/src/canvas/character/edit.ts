@@ -1,4 +1,4 @@
-import { say } from "../../ui/notes"
+import { here } from "../../ui/inPlace"
 import type { CanvasStore, NodeRecord } from "../CanvasStore"
 import { selectedOf, valueIn } from "../shown"
 import { listed } from "../words"
@@ -44,20 +44,20 @@ export function addPhotos(store: CanvasStore, id: NodeRecord["id"], sources: str
       const mention = store.mentionOf(source, target.localName)
       const node = mention && store.get(mention.name)
       if (!mention || !node || node.id === target.id || node.asset?.fields?.character) {
-        say("Choose a saved photo of one person.")
+        here("Choose a saved photo of one person.")
         return c
       }
       if (mention.number !== undefined) {
         const raw = `<${node.localName}.${mention.number}>`
         const pin = rawPin(store, target.localName, raw)
         if (!pin) {
-          say("Choose a saved photo of one person.")
+          here("Choose a saved photo of one person.")
           return c
         }
         const key = rawMentionKey(raw)
         if (seen.has(key)) continue
         if (raws.length >= 16) {
-          say("Use up to 16 photos per Character.")
+          here("Use up to 16 photos per Character.")
           return c
         }
         seen.add(key)
@@ -67,14 +67,14 @@ export function addPhotos(store: CanvasStore, id: NodeRecord["id"], sources: str
         const shown = selectedOf(node)
         const hasPhoto = Boolean(shown && shown.field === "image" && !shown.absent)
         if (node.asset?.kind !== "image" || (!hasPhoto && !node.asset.tool)) {
-          say("Choose a saved photo of one person.")
+          here("Choose a saved photo of one person.")
           return c
         }
         const raw = `<${node.localName}>`
         const key = rawMentionKey(raw)
         if (seen.has(key)) continue
         if (raws.length >= 16) {
-          say("Use up to 16 photos per Character.")
+          here("Use up to 16 photos per Character.")
           return c
         }
         seen.add(key)
@@ -97,10 +97,10 @@ export function removeRaw(store: CanvasStore, id: NodeRecord["id"], ref: string)
 
 export function importRaws(store: CanvasStore, view: NodeRecord, files: File[]) {
   const valid = files.filter((f) => f.type.startsWith("image/"))
-  if (valid.length !== files.length) say("Only images can be added. Use one clear foreground person per photo.")
+  if (valid.length !== files.length) here("Only images can be added. Use one clear foreground person per photo.")
   if (!valid.length) return
   const room = 16 - (characterOf(valueIn(view, "character"))?.raws.length ?? 0)
-  if (valid.length > room) return say("Use up to 16 photos per Character.")
+  if (valid.length > room) return here("Use up to 16 photos per Character.")
   // Placer imports each file as a new project node whose first take is the imported file.
   store.ports.placeFiles(valid, { saved: (name) => addPhotos(store, view.id, [`${name}.1`]) }, view.localName)
 }

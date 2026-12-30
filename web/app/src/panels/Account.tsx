@@ -9,7 +9,7 @@ import { useReloadHold } from "../app/reload"
 import { useTo } from "../app/Shell"
 import type { Account as Who, Code, OrgClaim } from "../api/calcifer"
 import { Copyable } from "../ui/Copyable"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import { theme } from "../ui/theme"
 import { Confirm, Failure, KV, Section, useAsk, useNow } from "./common"
@@ -181,7 +181,7 @@ function SignOut({ who, onDone }: { who: Who; onDone: () => void }) {
         onYes={() =>
           void ask.run(async () => {
             const out = await client.signOut()
-            out.notes.forEach((note) => say(note))
+            if (out.notes.length) here(out.notes.join(" "))
             onDone()
           })
         }

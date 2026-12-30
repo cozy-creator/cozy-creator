@@ -6,6 +6,7 @@ import { saveViewport } from "../../app/view"
 import type { Board } from "../board/Board"
 import type { Viewport } from "../board/Camera"
 import type { CanvasStore } from "../CanvasStore"
+import { room, seen } from "../room"
 import { focusedAssetPath } from "../focusedRename"
 import type { Box } from "../graph"
 import { aspectOf, bodyBox, HEAD, shownOf, takingOf } from "../shown"
@@ -30,13 +31,16 @@ export const HERE_MS = FOCUS_DURATION_MS
 /** Entering or leaving Focus: the camera's move and the other boxes' fade with it (cl-1198), at once for a reader who asks for less motion. */
 export const focusMs = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : HERE_MS)
 
-/** The room left on the canvas by what floats over it: the tools at the left, the top bar, and the zoom control in the bottom corner. */
-export const clearOf = () => ({
-  left: (document.querySelector(".tools")?.getBoundingClientRect().right ?? 0) + 24,
-  top: (document.querySelector(".top")?.getBoundingClientRect().bottom ?? 0) + 12,
-  right: 24,
-  bottom: Math.max(24, innerHeight - (document.querySelector(".zoom")?.getBoundingClientRect().top ?? innerHeight) + 12),
-})
+/** What a fit leaves free at each side: what floats there, and some air. */
+export const clearOf = () => {
+  const { left, right, top } = room()
+  return {
+    left: left + 24,
+    top: top + 12,
+    right: innerWidth - right + 24,
+    bottom: Math.max(24, innerHeight - (document.querySelector(".zoom")?.getBoundingClientRect().top ?? innerHeight) + 12),
+  }
+}
 
 /** A fit, clear of what floats over the canvas. */
 export const fitOver = () => {
@@ -509,8 +513,7 @@ export function useFocusCameraController({
       if (!pane) return
       const from = aimed()
       const targetZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom))
-      const left = document.querySelector(".tools")?.getBoundingClientRect().right ?? pane.left
-      const right = document.querySelector(".drawer")?.getBoundingClientRect().left ?? pane.right
+      const { left, right } = seen()
       const [x, y] = [(left + right) / 2 - pane.left, pane.height / 2]
       const view = { x: x - ((x - from.x) * targetZoom) / from.zoom, y: y - ((y - from.y) * targetZoom) / from.zoom, zoom: targetZoom }
       // The aim lasts until its glide lands, however late its frames come (cl-1027), not for a fixed time.

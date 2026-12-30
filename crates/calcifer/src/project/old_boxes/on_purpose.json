@@ -209,5 +209,12 @@
    "/edit/0/spec/inputs/1/length": 50938,
    "/edit/0/spec/inputs/1/media_type": "video/mp4"
   }
+ },
+ "reads_it": {
+  "why": "A box that has nothing yet and isn't being made is refused before anything is queued (Paul, cl-1919). Before, the render was queued and failed there.",
+  "fields": {
+   "/none/0/ended": null,
+   "/none/0/refused": "reads_it: unmade has no video yet. Render it first, or take it out of the prompt."
+  }
  }
 }

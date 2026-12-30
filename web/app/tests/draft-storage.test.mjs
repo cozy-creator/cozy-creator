@@ -217,17 +217,15 @@ it("words no draft has yet become one before a switch", async () => {
 it("the words of drafts from the browser that no box can hold can still be copied", async () => {
   const drafts = [{ id: "g", number: 3, tool: null, fields: { prompt: "a red boat", steps: 20 }, createdAt: 1 }, { id: "h", number: 2, tool: null, fields: { prompt: "a\nblue one" }, createdAt: 1 }]
   localStorage.setItem(KEY, JSON.stringify({ gone: { nextNumber: 4, activeDraftId: "g", drafts } }))
-  const { past } = await vite.ssrLoadModule("/src/ui/notes.ts")
+  const { answers } = await vite.ssrLoadModule("/src/ui/inPlace.ts")
   const { store, all } = await page()
-  const before = past.get().length
   store.takeOverDrafts()
   await all()
   await settled()
-  const said = past.get().slice(before)
-  assert.equal(said.length, 1)
-  assert.match(said[0].message, /^2 drafts .* are gone: gone\./)
-  assert.equal(said[0].copy, "gone v3\nprompt: a red boat\nsteps: 20\n\ngone v2\nprompt: a\nblue one")
-  assert.equal(said[0].technical, said[0].copy)
+  const said = answers.get().at(-1)
+  assert.ok(said.stays, "the only copy of the words goes with no press")
+  assert.match(said.words, /^2 drafts .* are gone: gone\./)
+  assert.equal(said.copy, "gone v3\nprompt: a red boat\nsteps: 20\n\ngone v2\nprompt: a\nblue one")
   assert.equal(localStorage.kept.size + sessionStorage.kept.size, 0)
 })
 

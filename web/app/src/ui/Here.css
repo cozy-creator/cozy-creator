@@ -1,0 +1,35 @@
+/* Why something can't be done, beside where it was asked for: over everything, as it's the answer to the last press. */
+.said-here {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 90;
+  max-width: min(420px, calc(100vw - 16px));
+  max-height: 50vh;
+  overflow-y: auto;
+  padding: 6px 6px 6px 12px;
+  background: var(--float);
+  border: 1px solid var(--failed, var(--line2));
+  border-radius: var(--round2);
+  box-shadow: 0 8px 24px var(--shadow);
+  font-size: var(--body);
+}
+.said-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+}
+.said-here p {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.said-here .iconb {
+  flex: none;
+  width: 28px;
+  height: 28px;
+}
