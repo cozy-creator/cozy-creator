@@ -165,7 +165,7 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     }
 
     /// Locks a remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`), flushing
-    /// `journal.czvb1`, dropping its SQLite handle, and zeroizing its key from RAM. This computer's runs `cancel` end there.
+    /// `journal.sealed`, dropping its SQLite handle, and zeroizing its key from RAM. This computer's runs `cancel` end there.
     fn lock_vault_scope<'a>(&'a self, _scope: &'a str, _cancel: &'a [String]) -> BoxFuture<'a, Result<(), MachineError>> {
         Box::pin(async { Ok(()) })
     }
