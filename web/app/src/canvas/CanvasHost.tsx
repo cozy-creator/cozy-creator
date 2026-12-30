@@ -264,13 +264,13 @@ function Empty({ choose }: { choose: () => void }) {
   const empty = useNodesValue((nodes) => nodes.length === 0)
   const making = useSignal(asked)
   const { client } = useConnection()
-  const { data } = useQuery(projectsQuery(client))
+  const { data, isPending } = useQuery(projectsQuery(client))
   if (!empty || (store.projectId && !store.hasRead) || !store.empty) return null
-  if (!store.projectId) return making || !data ? null : (
+  if (!store.projectId) return making || isPending ? null : (
     <div className="empty-canvas">
       {/* Kept from the window, where a click beside a new project puts it away. */}
       <button type="button" className="home-line" onClick={(event) => { event.stopPropagation(); askNew() }}>
-        {data.projects.length ? "Start a new project" : "Start your first project"}
+        {data?.projects.length === 0 ? "Start your first project" : "Start a new project"}
       </button>
     </div>
   )

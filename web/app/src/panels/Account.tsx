@@ -4,6 +4,7 @@ import { AuthProvider } from "@openrails/auth-ui/react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useState } from "react"
 import { Navigate } from "react-router-dom"
+import { accountQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { useReloadHold } from "../app/reload"
 import { useTo } from "../app/Shell"
@@ -204,11 +205,7 @@ export function Account() {
   const to = useTo()
   const queries = useQueryClient()
   const channel = client.transport.channel
-  const { data: who, error } = useQuery({
-    queryKey: ["account"],
-    queryFn: ({ signal }) => client.account(signal),
-    enabled: !channel,
-  })
+  const { data: who, error } = useQuery(accountQuery(client))
 
   if (channel) return <Navigate replace to={to()} />
 

@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useDeferredValue, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router-dom"
+import { accountQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useTo } from "../../app/Shell"
 import type { ModelCheckpoint, ModelDetail, ModelEdit, Submitted } from "../../api/calcifer"
@@ -286,6 +287,9 @@ export function ModelDrawer() {
   const [quantizePackage, setQuantizePackage] = useState("")
   const remove = useAsk()
   const member = Boolean(data?.checkpoints.length)
+  const { data: who } = useQuery(accountQuery(client))
+  // Also with no checkpoint left in it.
+  const mine = member || Boolean(who && [who.account, ...who.orgs].includes(name.split("/")[0]))
   const lanes = [...new Set(data?.releases.flatMap((row) => row.lanes.map((held) => held.lane)))]
   const model = release ? `${name}@${release}` : name
   const from = data?.source?.replace(/^hf:\/\/([^@]+).*$/, "https://huggingface.co/$1")
@@ -370,7 +374,7 @@ export function ModelDrawer() {
               )}
             </>
           )}
-          {member && <Section title="Delete">
+          {mine && <Section title="Delete">
             <Confirm
               label={`Delete ${shown(name)}`}
               disabled={remove.busy}
