@@ -1,7 +1,10 @@
-/* The chat with the assistant (cl-1926): a card at the top left, opening downwards over the canvas. In Focus, what stands under the title row
-   makes room for it (`--assistant`). */
+/* The chat with the assistant (cl-1926): a card at the top left, opening downwards over the canvas. In a picture's Focus it lies over the room its
+   column keeps for it (`FocusColumn`); in one without that column, what stands under the title row makes room for it. */
+.shell {
+  --chat-w: 372px;
+}
 .assistant {
-  --w: 372px;
+  --w: var(--chat-w);
   --h: clamp(200px, var(--wanted, 520px), calc(100vh - 176px));
   position: fixed;
   left: 16px;
@@ -16,8 +19,8 @@
   visibility: visible;
 }
 @media (max-width: 1399.98px) {
-  .assistant {
-    --w: 320px;
+  .shell {
+    --chat-w: 320px;
   }
 }
 .assistant-sheet {
@@ -37,36 +40,22 @@
   display: flex;
   height: calc(var(--h) - 3px);
 }
-@property --assistant {
-  syntax: "<length>";
-  inherits: true;
-  initial-value: 0px;
-}
 @media (min-width: 760px) {
   .shell:has(> div:not([hidden]) > .assistant[data-open]) {
-    --assistant: 388px;
-  }
-  .focus-viewport.framed > :not(.focus-heading, .dropveil) {
-    margin-left: var(--assistant);
-  }
-  /* What isn't framed keeps 42px more to its left by itself. */
-  .focus-viewport:not(.framed) > :not(.focus-heading, .dropveil) {
-    margin-left: max(0px, var(--assistant) - 42px);
-  }
-}
-@media (min-width: 760px) and (max-width: 1399.98px) {
-  .shell:has(> div:not([hidden]) > .assistant[data-open]) {
-    --assistant: 336px;
+    .focus-viewport.framed > :not(.focus-heading, .focus-body, .dropveil) {
+      margin-left: calc(var(--chat-w) + 16px);
+    }
+    /* What isn't framed keeps 42px more to its left by itself. */
+    .focus-viewport:not(.framed) > :not(.focus-heading, .dropveil) {
+      margin-left: calc(var(--chat-w) - 26px);
+    }
   }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .shell {
-    transition: --assistant 300ms cubic-bezier(0.3, 0.75, 0.25, 1);
-  }
-  .assistant:not([data-pulling]) {
+  .assistant[data-turning] {
     transition: height 300ms cubic-bezier(0.3, 0.75, 0.25, 1), visibility 0s 300ms;
   }
-  .assistant[data-open]:not([data-pulling]) {
+  .assistant[data-turning][data-open] {
     transition: height 300ms cubic-bezier(0.3, 0.75, 0.25, 1);
   }
 }

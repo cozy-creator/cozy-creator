@@ -83,8 +83,9 @@ const assetsViews = new Map<string | null, AssetsView>()
 export const loadAssetsView = (id: string | null): AssetsView => assetsViews.get(id) ?? { order: "newest", noVideos: false, noPictures: false, unused: false, width: 268 }
 export const saveAssetsView = (id: string | null, view: AssetsView) => void assetsViews.set(id, view)
 
-export const loadAssistantHeight = () => read<number>(ASSISTANT_KEY) ?? undefined
-export const saveAssistantHeight = (height: number | undefined) => write(ASSISTANT_KEY, height ?? null)
+/** How high somebody has pulled the chat: over the canvas, and in Focus, where it's else level with the frame. */
+export const loadAssistantHeight = (where: "canvas" | "focus") => read<number>(`${ASSISTANT_KEY}-${where}`) ?? undefined
+export const saveAssistantHeight = (where: "canvas" | "focus", height: number | undefined) => write(`${ASSISTANT_KEY}-${where}`, height ?? null)
 
 export const loadViewport = (id: string | null) => id ? views.get(id)?.viewport ?? null : null
 export const saveViewport = (id: string, viewport: Viewport) => updateProjectView(id, { viewport })

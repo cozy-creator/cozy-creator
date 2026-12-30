@@ -24,6 +24,7 @@ import type { CropRect } from "./cropMath"
 import { CropOverlay } from "./CropOverlay"
 import { FailedTakePanel } from "./FailedTakePanel"
 import { FocusFrame } from "./FocusFrame"
+import { FocusColumn, useChatBeside } from "./FocusColumn"
 import { FocusReferences } from "./FocusReferences"
 import { FocusSettings } from "./FocusSettings"
 import { Media, Thumb } from "./Media"
@@ -270,6 +271,7 @@ const CardBody = memo(function CardBody({
 }) {
   const store = useCanvasStore()
   const view = useElement(name)
+  const beside = useChatBeside()
   const drawn = useSignal(store.drawn)
   const tools = useSignal(store.tools)
   useSignal(store.names)
@@ -412,13 +414,13 @@ const CardBody = memo(function CardBody({
 
   return (
     <div
-      className={vm.cardClassName}
+      className={`${vm.cardClassName}${vm.framed && beside ? " has-refs has-chat" : ""}`}
       data-asset={view.localName}
       data-kind={vm.kind}
       style={style}
       onClick={buttonsOnly}
     >
-      <FocusReferences refs={focusRefs} signs={vm.framed} />
+      {vm.framed && (beside || focusRefs.length > 0) ? <FocusColumn><FocusReferences refs={focusRefs} signs /></FocusColumn> : <FocusReferences refs={focusRefs} signs={vm.framed} />}
       {!timeline && !isDirectorChat && vm.showFocusActions && (
         <FocusActions
           view={view}

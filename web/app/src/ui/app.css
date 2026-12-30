@@ -2280,8 +2280,6 @@ input.budget::placeholder {
   --drawn: var(--drawer);
   --tools-w: calc(188px * var(--ui));
   --zoom-h: calc(28px * var(--ui));
-  /* What the open chat takes of Focus, at the left. */
-  --assistant: 0px;
   height: 100%;
 }
 .shell[data-drawer="normal"] {

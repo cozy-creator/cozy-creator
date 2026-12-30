@@ -498,6 +498,11 @@ export class CanvasStore {
   readonly retaken: Signal<ReadonlyMap<string, string>>
   /** The caret goes to its field as that's shown next. */
   readonly assistantCaret = signal(false)
+  /** In Focus: how high the frame is, and the room that its left column has for the chat, on the screen. */
+  readonly frameHeight = signal(0)
+  readonly chatRoom = signal<{ readonly top: number; readonly height: number } | null>(null)
+  /** How high somebody pulls the chat there, as they do. */
+  readonly chatPulled = signal<number | undefined>(undefined)
 
   readonly outbox: OutboxPort
   readonly history: PageHistory<Snap[]>
