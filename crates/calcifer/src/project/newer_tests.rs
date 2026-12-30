@@ -102,7 +102,8 @@ fn film() -> Version {
 
 fn upscale() -> Version {
     let of = UpscaleOf { take: "take-1".into(), size: "2K".into(), nth: 1 };
-    Version { text: None, upscale_of: Some(of), ..version(FILMS + 2) }
+    // The rest of a version is gone through in the others: each place more is a Calcifer started more.
+    Version { id: format!("take-{}", FILMS + 2), number: FILMS + 2, upscale_of: Some(of), ..Version::default() }
 }
 
 fn boxes() -> Vec<Boxed> {
