@@ -74,6 +74,10 @@ fn run(flags: &Flags) -> io::Result<()> {
         strassen_kernels::pins::allow_unpinned_kernels_build_allowed(),
         config.dev,
     )?;
+    if flags.fixed_build && allow_unpinned_kernels {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--fixed-build takes no unpinned kernels"));
+    }
+    config.fixed_build = flags.fixed_build;
     config.allow_unpinned_kernels = allow_unpinned_kernels;
     config.gpu_arbiter_socket = gpu_arbiter_socket;
     config.idle_vram_release_secs = idle_vram_release_secs;
@@ -86,7 +90,7 @@ fn run(flags: &Flags) -> io::Result<()> {
     // this executable again returns here.
     #[cfg(windows)]
     let ready = supervise::supervise(
-        &update::Paths::new_in_home(&config.grant.layout.engine(), &config.grant.home),
+        &update::Paths::new_in_home(&config.grant.layout.engine(), &config.grant.home).fixed(config.fixed_build),
         None,
     )?;
     let grant = &mut config.grant;
@@ -99,10 +103,10 @@ fn run(flags: &Flags) -> io::Result<()> {
             config.provider_api_origin.as_deref(),
         );
     }
-    let paths = update::Paths::new_in_home(&grant.layout.engine(), &grant.home);
+    let paths = update::Paths::new_in_home(&grant.layout.engine(), &grant.home).fixed(config.fixed_build);
     // An engine before this one that can't exit (cl-977) holds nothing this one waits on.
     identity::hold(&grant.layout, &crate::machine::stuck::current(&paths))?;
-    if let Some(key) = grant.developer_key.as_deref() {
+    if let Some(key) = grant.developer_key.as_deref().filter(|_| !config.fixed_build) {
         if let Err(error) = ssh::start(key) {
             tracing::warn!("{error}");
         }
@@ -218,6 +222,7 @@ fn run_machine(
         gpu_arbiter_socket,
         idle_vram_release_secs,
         idle_exit_secs,
+        fixed_build,
         ..
     } = config;
     if allow_unpinned_kernels {
@@ -274,7 +279,7 @@ fn run_machine(
     )?;
     let engine = layout.engine();
     let generations = engine.join("generations");
-    let paths = crate::machine::update::Paths::new(&engine, &layout.root);
+    let paths = crate::machine::update::Paths::new(&engine, &layout.root).fixed(fixed_build);
     // Earlier services that can't exit, which the stable parent recorded (cl-977).
     let stuck = crate::machine::stuck::current(&paths);
     let holder = stuck.first().map(|stuck| format!("the engine before this one ({})", stuck.line()));
@@ -342,7 +347,7 @@ fn run_machine(
         Some(lifecycle.clone()),
         Some(machine.clone()),
     )?;
-    if rental {
+    if rental && !fixed_build {
         boot.at("rc-autoupdate");
         crate::machine::rc_autoupdate::sync_cozy_on_boot_entry(
             &paths,
