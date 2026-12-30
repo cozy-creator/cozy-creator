@@ -496,13 +496,16 @@ fn a_film_loses_nothing_by_the_way() {
         let read = |name: &str| ("read_box", json!({"name": name}));
         let night = |words: &str| ("plan_timeline", json!({"name": "Storm", "shots": [shot("Crane", words, 6.0)]}));
         let did = chat.does("The last shot at night", &[read("Storm"), night("A crane falls at night.")]).await;
-        assert!(did[1].failed && did[1].output.contains("The person has typed \"Bells ring.\" in prompt of Crane"), "{}", did[1].output);
+        assert!(did[1].failed && did[1].output.contains("The person has typed \"Bells ring.\" in its prompt"), "{}", did[1].output);
         let did = chat.does("", &[night("A crane falls at night. Bells ring.")]).await;
         assert_eq!((did[0].failed, chat.field("Crane", "prompt")), (false, json!("A crane falls at night. Bells ring.")), "{did:?}");
+        // Named with the length it has, a shot isn't changed.
+        let did = chat.does("Show shot_1 at the end", &[("plan_timeline", json!({"name": "Storm", "film": [{"clip": "Quay", "seconds": 6}, {"clip": "Crane"}, {"clip": "shot_1", "seconds": 2}]}))]).await;
+        assert_eq!(did[0].said, "Changed Storm", "{did:?}");
 
         let deletes = |name: &str| [("read_box", json!({"name": name})), ("delete_box", json!({"name": name}))];
         let did = chat.does("Delete Crane", &deletes("Crane")).await;
-        assert!(did[1].failed && did[1].output.contains("It's clip 2 of 2 in the film Storm, which would have a gap there."), "{}", did[1].output);
+        assert!(did[1].failed && did[1].output.contains("It's clip 2 of 3 in the film Storm, which would have a gap there."), "{}", did[1].output);
         assert_eq!((&*did[1].said, &did[1].asks[..], chat.field("Crane", "tool").is_string()), ("Asks first: a film uses Crane", &["Crane".to_owned()][..], true));
         // Calling it again is no answer of theirs.
         assert!(chat.does("", &deletes("Crane")).await[1].failed);

@@ -651,6 +651,9 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     if !answer.conflicts.is_empty() {
         return Err(Error::new(Kind::Conflict, apply::RACED, format!("{name} changed while this was worked out. Call it again.")));
     }
+    // One that was named and is as it was isn't said to have changed.
+    let same = |name: &String| answer.nodes.iter().any(|node| node.did == "unchanged" && name_key(&node.name) == name_key(name));
+    let changed: Vec<String> = changed.into_iter().filter(|name| !same(name)).collect();
     let mut notes: Vec<String> = [&answer.warnings, &answer.notes, &answer.kept].into_iter().flatten().map(|said| format!("{}: {}", said.path, said.message)).collect();
     notes.extend(told_too);
     let list = |names: &[String]| history::listing(&names.iter().map(String::as_str).collect::<Vec<_>>());
