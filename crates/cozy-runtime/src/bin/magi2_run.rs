@@ -294,6 +294,10 @@ struct GenerateArgs {
     #[arg(long, value_name = "GIB")]
     vram_cap_gib: Option<f64>,
 
+    /// Limit in GiB for weights held in RAM; 0 streams what doesn't fit on the card from disk.
+    #[arg(long, value_name = "GIB")]
+    host_gib: Option<f64>,
+
     /// Override denoising step count (defaults: 100 Preview, 16 Flagship).
     #[arg(long)]
     steps: Option<usize>,
@@ -643,7 +647,7 @@ fn cmd_generate(args: &GenerateArgs) -> Result<(), String> {
         attention_backend: args.attention_backend.into(),
         attestation,
         rank0_engine: Some(Arc::clone(&engine)),
-        host_pinned_budget_bytes: None,
+        host_pinned_budget_bytes: args.host_gib.map(|g| (g * (1u64 << 30) as f64) as u64),
     });
     let res = run_magi2_generate(&req, &mut backend, None, engine).map_err(|e| e.to_string());
     if let Some(tmp) = temp_embeds_cleanup {
