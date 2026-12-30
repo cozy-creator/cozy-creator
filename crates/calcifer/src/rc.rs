@@ -704,6 +704,8 @@ mod tests {
             .env(RC_TEST_ROOT_ENV, root.path())
             .env("HOME", &home_dir)
             .env("USERPROFILE", &home_dir)
+            // As Calcifer's own threads have (`serve`).
+            .env("RUST_MIN_STACK", (32 << 20).to_string())
             .output()
             .unwrap();
         assert!(
