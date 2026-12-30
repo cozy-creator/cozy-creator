@@ -612,7 +612,7 @@ export class CanvasStore {
     this.outbox = outbox
     this.projectId = projectId
     this.ports = { ...DEFAULT_PORTS, ...ports }
-    this.history = new PageHistory(client, () => this.projectId, () => outbox.edits())
+    this.history = new PageHistory(client, () => this.projectId, () => outbox.edits(), (id) => Boolean(this.getById(id as NodeId)))
     this.focusedName.subscribe(() => {
       if (!this.retired) this.history.setScope(this.activeHistoryScope())
     })
