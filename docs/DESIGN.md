@@ -208,7 +208,7 @@ A notice says that something happened by itself, later, and could be missed. Pau
 
 ### Undo and what was deleted
 
-Undo has nothing to do with notices (Paul, 2026-12-30: "the undo history thing has nothing to do with notifications; COMPLETELY separate stack"). A step records what a person did, under words of its own, which only the buttons' hover text shows. Each box has its own history, used while it's open in Focus, and the canvas has one. An Undo that's refused, or can't bring everything back, says so at the button.
+Undo has nothing to do with notices (Paul, 2026-12-30: "the undo history thing has nothing to do with notifications; COMPLETELY separate stack"). A step records what a person did, under words of its own, which only the buttons' hover text shows. Each box has its own history, used while it's open in Focus, and the canvas has one. What's done to a box from the canvas, a star or something let go on it, is taken back there too. An Undo that's refused, or can't bring everything back, says so at the button.
 
 "Recently deleted" beside the Undo button holds what was deleted by anyone, for as long as it says there, and brings it back whole, whatever was done since.
 

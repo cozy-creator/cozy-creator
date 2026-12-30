@@ -15,7 +15,7 @@ export const DEFAULT_MIN_WIDTH = 160
 export const DEFAULT_MAX_WIDTH = 1600
 
 /** Parts whose tap performs a direct card action and neither drags the card nor opens Focus on double-tap. */
-const ACTION_PARTS: ReadonlySet<Part> = new Set(["delete", "cancel", "untool", "waits", "collapse", "detach", "more"])
+const ACTION_PARTS: ReadonlySet<Part> = new Set(["delete", "cancel", "waits", "collapse", "detach", "more"])
 
 export type PanSource = "space" | "middle" | "background" | "touch_card"
 export interface TapRecord { readonly name?: string; readonly at: number; readonly x: number; readonly y: number }
@@ -93,7 +93,6 @@ export interface TapContext {
   readonly name: string
   readonly modified: boolean
   readonly remove: (names: string[]) => void
-  readonly takeToolOff: (name: string) => void
   readonly toggleCollapsed: (name: string) => void
   readonly detachNote: (name: string) => void
   readonly openMenu: (name: string) => void
@@ -108,7 +107,6 @@ export type PartTapHandler = (ctx: TapContext) => boolean
 /** Exhaustive card-part tap dispatch table replacing imperative `if (part === ...)` chains. */
 export const PART_TAP_HANDLERS: Record<Part, PartTapHandler> = {
   delete: (ctx) => { ctx.remove([ctx.name]); return true },
-  untool: (ctx) => { ctx.takeToolOff(ctx.name); return true },
   collapse: (ctx) => { ctx.toggleCollapsed(ctx.name); return true },
   detach: (ctx) => { ctx.detachNote(ctx.name); return true },
   more: (ctx) => { ctx.openMenu(ctx.name); return true },

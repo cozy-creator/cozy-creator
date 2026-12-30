@@ -178,11 +178,10 @@ export const nameZoomOf = (zoom: number) =>
   Math.min(2 ** Math.max(0, Math.ceil(-Math.log2(zoom || 1) * 4) / 4), NAME_MOST / BODY)
 
 export const UNDER = { gap: 6, line: SMALL * 1.35 + 2, machine: SMALL * 1.35 + 4, cancel: 28 }
-export const UNTOOL = { glyph: 10, hit: 28, gap: 4, middle: SMALL * 0.68 }
 
 function hangOf(node: NodeRecord): number {
   if (makes(node)) return UNDER.gap + UNDER.line + UNDER.machine + UNDER.cancel
-  if (node.asset?.tool) return UNDER.gap + Math.max(SMALL * 1.35, UNTOOL.middle + UNTOOL.hit / 2 / FAR)
+  if (node.asset?.tool) return UNDER.gap + SMALL * 1.35
   const kind = node.asset?.kind
   return kind && kind !== "text" ? UNDER.gap + SMALL * 1.35 : 0
 }
@@ -398,13 +397,17 @@ export function aspectOf(node: NodeRecord): number {
   )
 }
 
+/** The least of its width that a box of pictures is drawn with. */
+const NARROW = 2 / 3
+
 function imageViewHeight(node: NodeRecord, canonicalWidth: number): number | undefined {
   if (node.asset?.kind !== "image" || node.ui.hereWords || !shownOf(node, Boolean(node.asset?.fields?.character))) return undefined
   const versions = succeededVersionsOf(node.asset)
   const original = versions.find((version) => version.number === 1)?.main ?? versions[0]?.main
   const first = original?.width && original.height ? original.width / original.height : undefined
   const lone = !versions.length && node.asset.width && node.asset.height ? node.asset.width / node.asset.height : undefined
-  return canonicalWidth / (first ?? lone ?? node.ui.aspect ?? 16 / 9)
+  // As tall as its first, so that its takes change in place; but one far narrower keeps room for the box's name.
+  return Math.max(canonicalWidth / (first ?? lone ?? node.ui.aspect ?? 16 / 9), (canonicalWidth * NARROW) / aspectOf(node))
 }
 
 export function bodyWidth(node: NodeRecord, canonicalWidth: number): number {

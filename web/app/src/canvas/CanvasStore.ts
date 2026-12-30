@@ -613,7 +613,7 @@ export class CanvasStore {
     this.outbox = outbox
     this.projectId = projectId
     this.ports = { ...DEFAULT_PORTS, ...ports }
-    this.history = new PageHistory(client, () => this.projectId, () => outbox.edits())
+    this.history = new PageHistory(client, () => this.projectId, () => outbox.edits(), (id) => Boolean(this.getById(id as NodeId)))
     this.focusedName.subscribe(() => {
       if (!this.retired) this.history.setScope(this.activeHistoryScope())
     })
@@ -5480,7 +5480,7 @@ export class CanvasStore {
     if (typed && this.typing?.id === id && this.typing.fields === said && this.history.latest(scope)?.edit === this.typing.edit) {
       return this.typing.edit
     }
-    const edit = this.stepNode(key, `Set ${this.fieldLabels(fields)} on ${key}`)
+    const edit = this.stepNode(key, `Set ${this.fieldLabels(fields)} on ${key}`, undefined, typed)
     this.typing = typed ? { id, fields: said, edit } : null
     return edit
   }
@@ -6053,7 +6053,7 @@ export class CanvasStore {
 
   // ─── Drag Drop Targets ────────────────────────────────────────────────────
 
-  dropTargetAt(x: number, y: number, dragged: Element[]): DropTarget | null {
+  dropTargetAt(x: number, y: number, dragged: Element[], names: string[]): DropTarget | null {
     for (const el of document.elementsFromPoint(x, y)) {
       if (dragged.some((held) => held.contains(el))) continue
       const card = el.closest<HTMLElement>(".card[data-asset]")
@@ -6067,19 +6067,20 @@ export class CanvasStore {
         this.overPart = at
         return part
       }
-      return this.targetFor(name)
+      return this.targetFor(name, names)
     }
     const name = this.ports.canvasAt(x, y)
-    return name ? this.targetFor(name) : (this.setHot(null), null)
+    return name ? this.targetFor(name, names) : (this.setHot(null), null)
   }
 
-  private targetFor(name: string): DropTarget | null {
+  /** What box `name` does with `names` let go on it; null: nothing, and they're just moved there. */
+  private targetFor(name: string, names: string[]): DropTarget | null {
     const rec = this.get(name)
     if (rec?.asset?.kind === "image" && (rec.asset.tool || rec.asset.fields?.character)) {
       this.setHot(name)
       return { over: () => {}, drop: (names) => this.takeInto(name, names) }
     }
-    if (rec?.asset && holdsPictures(rec.asset) && !rec.asset.timeline && !madeHere(rec.asset.tool)) {
+    if (rec?.asset && holdsPictures(rec.asset) && !rec.asset.timeline && !madeHere(rec.asset.tool) && (rec.asset.tool || names.some((one) => this.fileFor(name, one)))) {
       this.setHot(name)
       return { over: () => {}, drop: (names) => this.mergeBoxes(name, names) }
     }
@@ -6093,7 +6094,7 @@ export class CanvasStore {
 
   offered(x: number, y: number, names: string[], dragged: Element[]): { target: DropTarget | null; why: string | null } {
     this.overPart = null
-    const target = this.dropTargetAt(x, y, dragged)
+    const target = this.dropTargetAt(x, y, dragged, names)
     const why = target?.whyNot?.(names) ?? null
     const el = why ? this.overPart : null
     const now = this.refusing.get()
@@ -6102,16 +6103,21 @@ export class CanvasStore {
     return { target, why }
   }
 
+  /** The file of box `name` that `target` takes as a take of its own. */
+  private fileFor(target: string, name: string): MainFile | undefined {
+    const rec = this.get(name)
+    const file = rec?.asset && rec.asset.kind === this.get(target)?.asset?.kind && !rec.asset.timeline && !rec.asset.fields?.character ? shownOf(rec) : undefined
+    return file && !onlyHere(file.sha256) ? file : undefined
+  }
+
   private mergeBoxes(target: string, names: string[]) {
-    const kind = this.get(target)?.asset?.kind
     const merging = names.filter((one) => one !== target)
     const edit = this.step(`Merged ${merging.join(", ")} into ${target}`, [target, ...merging], undefined, SCOPE_CANVAS, undefined, true)
     const merged: string[] = []
     const rest: string[] = []
     for (const name of merging) {
-      const rec = this.get(name)
-      const file = rec?.asset && rec.asset.kind === kind && !rec.asset.timeline && !rec.asset.fields?.character ? shownOf(rec) : undefined
-      if (file && !onlyHere(file.sha256) && this.joinVersion(target, file, file.sha256, name, edit)) merged.push(name)
+      const file = this.fileFor(target, name)
+      if (file && this.joinVersion(target, file, file.sha256, name, edit)) merged.push(name)
       else rest.push(name)
     }
     if (merged.length) this.remove(merged, { into: target, edit })
@@ -6344,6 +6350,7 @@ export class CanvasStore {
     scope: string = SCOPE_CANVAS,
     nodeId?: NodeId,
     touchesAsset: boolean = scope !== SCOPE_CANVAS,
+    onCanvas = scope !== SCOPE_CANVAS && !this.focusedName.get(),
   ): string {
     const before = this.early.get(edit) ?? []
     this.early.delete(edit)
@@ -6351,6 +6358,7 @@ export class CanvasStore {
       edit,
       scope,
       nodeId,
+      onCanvas,
       touchesAsset,
       words,
       before: [
@@ -6361,8 +6369,9 @@ export class CanvasStore {
     return edit
   }
 
-  private stepNode(name: string, words: string, edit?: string): string {
-    return this.step(words, [name], edit, this.nodeScopeFor(name), this.idOf(name), true)
+  /** A step inside box `name`. What was typed in Focus may be saved only once that's shut: it's no step of the canvas. */
+  private stepNode(name: string, words: string, edit?: string, typed?: boolean): string {
+    return this.step(words, [name], edit, this.nodeScopeFor(name), this.idOf(name), true, !typed && !this.focusedName.get())
   }
 
   newStep(words: string, names: string[] = [], edit?: string, scope: string = SCOPE_CANVAS, nodeId?: NodeId, touchesAsset: boolean = scope !== SCOPE_CANVAS): string {

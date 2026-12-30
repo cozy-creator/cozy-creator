@@ -388,7 +388,7 @@ describe("GestureState card_pressed -> dragging_nodes -> followers, clamping, Al
     assert.ok(cmdTypes(aborted).includes("prevent_default"))
   })
 
-  it("prevents drag on Shift/Ctrl toggle and on action parts (delete/cancel/untool/waits/collapse/detach)", () => {
+  it("prevents drag on Shift/Ctrl toggle and on action parts (delete/cancel/waits/collapse/detach)", () => {
     const n1 = makeNode("n1", "image_1", { selected: true })
     const n2 = makeNode("n2", "image_2", { selected: false })
     const env = makeEnv({ nodes: [n1, n2] })
@@ -406,7 +406,7 @@ describe("GestureState card_pressed -> dragging_nodes -> followers, clamping, Al
     assert.equal(modMove.next.kind, "card_pressed")
 
     // Action parts are non-draggable.
-    for (const part of ["delete", "cancel", "untool", "waits", "collapse", "detach"]) {
+    for (const part of ["delete", "cancel", "waits", "collapse", "detach"]) {
       const s = stepGesture(
         INITIAL_GESTURE_STATE,
         downEvent({ hit: { name: "image_1", part }, node: n1 }),
@@ -613,7 +613,6 @@ describe("PART_TAP_HANDLERS exhaustive dispatch table & readingOrder", () => {
       name: "hero",
       modified,
       remove: (names) => log.push(["remove", names]),
-      takeToolOff: (name) => log.push(["untool", name]),
       toggleCollapsed: (name) => log.push(["collapse", name]),
       detachNote: (name) => log.push(["detach", name]),
       showWaited: (name) => log.push(["waits", name]),
@@ -622,7 +621,6 @@ describe("PART_TAP_HANDLERS exhaustive dispatch table & readingOrder", () => {
     })
 
     assert.equal(PART_TAP_HANDLERS.delete(ctx()), true)
-    assert.equal(PART_TAP_HANDLERS.untool(ctx()), true)
     assert.equal(PART_TAP_HANDLERS.collapse(ctx()), true)
     assert.equal(PART_TAP_HANDLERS.detach(ctx()), true)
     assert.equal(PART_TAP_HANDLERS.waits(ctx()), true)
@@ -635,7 +633,6 @@ describe("PART_TAP_HANDLERS exhaustive dispatch table & readingOrder", () => {
 
     assert.deepEqual(log, [
       ["remove", ["hero"]],
-      ["untool", "hero"],
       ["collapse", "hero"],
       ["detach", "hero"],
       ["waits", "hero"],

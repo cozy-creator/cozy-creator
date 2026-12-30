@@ -97,7 +97,6 @@ export function createInteraction(o: InteractionOptions): Interaction {
     name,
     modified,
     remove: (names) => store.remove(names),
-    takeToolOff: (id) => store.takeToolOff(id),
     toggleCollapsed: (id) => store.toggleCollapsed(id),
     detachNote: (id) => store.detachNote(id),
     openMenu: (id) => store.menu.set({ name: id, ...at }),

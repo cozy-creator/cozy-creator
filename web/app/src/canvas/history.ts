@@ -18,6 +18,8 @@ export interface Step<S> {
   scope: string
   /** Optional local NodeId so provisional `node_name:...` scopes upgrade cleanly to canonical `node:<box_id>` on ack. */
   nodeId?: string
+  /** Done to a box from the canvas (a star, something let go on it): Undo there takes it, as in the box's own history. */
+  onCanvas?: boolean
   /** Whether optimistic undo/redo should touch existing asset fields (true for node-scoped steps, merge, reshape-with-width). */
   touchesAsset?: boolean
   words: string
@@ -69,7 +71,11 @@ export class PageHistory<S> {
   /** The edits still on their way to Calcifer. */
   private owed: () => Set<string>
 
-  constructor(client: Client, project: () => string | null, owed: () => Set<string>) {
+  /** Whether the box of a step is still there. */
+  private holds: (nodeId: string) => boolean
+
+  constructor(client: Client, project: () => string | null, owed: () => Set<string>, holds: (nodeId: string) => boolean = () => true) {
+    this.holds = holds
     this.client = client
     this.project = project
     this.owed = owed
@@ -259,6 +265,7 @@ export class PageHistory<S> {
       }
     }
     this.redos.delete(step.scope)
+    if (step.onCanvas) this.redos.delete(SCOPE_CANVAS)
     const head = this.heads.get(step.scope)
     if (head?.redo) this.heads.set(step.scope, { ...head, redo: undefined })
     this.tell()
@@ -341,13 +348,21 @@ export class PageHistory<S> {
     return Boolean(entry.undone)
   }
 
+  /** Whether the canvas's Undo can take `step`, done there to a box: nothing was done in that box since, which would be in its way, and the box is there. */
+  private reachable(step: Step<S>): boolean {
+    if (!step.onCanvas || (step.nodeId && !this.holds(step.nodeId))) return false
+    const next = this.nextUndo(step.scope)?.target
+    return Boolean(next && this.editsOf(next).includes(step.edit))
+  }
+
   /** What Undo takes now in `scope`: this page's newest in `scope`, while it isn't an entry yet, else what Calcifer's Undo for `scope` would. */
   nextUndo(scope: string = this.activeScope): Next | undefined {
     const entries = this.entriesFor(scope)
     const undoHead = this.heads.get(scope)?.undo
     const at = entries.findIndex((held) => held.id === undoHead)
     const top = entries.find((held, i) => !this.undone(held) && (held.undone || (at >= 0 && i >= at)))
-    const own = [...this.steps].reverse().find((step) => step.scope === scope && !this.isUndone({ edit: step.edit }))
+    const own = [...this.steps].reverse().find((step) => (step.scope === scope || (scope === SCOPE_CANVAS && this.reachable(step))) && !this.isUndone({ edit: step.edit }))
+    if (own && own.scope !== scope) return { target: { edit: own.edit, scope: own.scope }, words: own.words }
     const entry = own && entries.find((held) => held.edits?.includes(own.edit))
     if (own && !entry) return { target: { edit: own.edit, scope }, words: own.words }
     const later = entry && top && this.stepOf({ entry: top.id }) && entries.indexOf(top) < entries.indexOf(entry)
@@ -379,23 +394,30 @@ export class PageHistory<S> {
     return entry?.words ?? this.stepOf(target)?.words ?? "that"
   }
 
+  /** Whose Redo has `target` once it's undone: the canvas's, if it was done and undone there. */
+  private stackOf(target: Target): string {
+    return this.activeScope === SCOPE_CANVAS && this.stepOf(target)?.onCanvas ? SCOPE_CANVAS : this.scopeOf(target)
+  }
+
   /** Undone (or done again) as this page asked, shown so until the history says. */
   mark(target: Target, undone: boolean) {
     const key = keyOf(target)
     this.asked.set(key, undone)
-    const scope = this.scopeOf(target)
+    const scope = this.stackOf(target)
     const stack = (this.redos.get(scope) ?? []).filter((held) => keyOf(held) !== key)
-    if (undone) stack.unshift(target.scope ? target : { ...target, scope })
+    if (undone) stack.unshift(target.scope ? target : { ...target, scope: this.scopeOf(target) })
     if (stack.length) this.redos.set(scope, stack)
     else this.redos.delete(scope)
     this.tell()
   }
 
-  /** What this page asked was refused: the history is as it says. */
+  /** What this page asked was refused: the history is as it says. It stays its box's own to undo, and no longer stands in the canvas's way. */
   unmark(target: Target) {
+    const step = this.stepOf(target)
+    if (step) step.onCanvas = false
     const key = keyOf(target)
     this.asked.delete(key)
-    const scope = this.scopeOf(target)
+    const scope = this.stackOf(target)
     const stack = (this.redos.get(scope) ?? []).filter((held) => keyOf(held) !== key)
     if (stack.length) this.redos.set(scope, stack)
     else this.redos.delete(scope)

@@ -269,7 +269,7 @@ function Empty({ choose }: { choose: () => void }) {
   return (
     <div className="empty-canvas">
       <button type="button" onClick={choose}>
-        Drop a file here
+        Drop pictures, videos or sounds here
       </button>
     </div>
   )

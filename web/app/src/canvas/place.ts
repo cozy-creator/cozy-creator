@@ -70,7 +70,16 @@ export class Placer {
   add(files: File[] | PendingImage, point: { x: number; y: number }, dropper?: Dropper, edit?: string, centred = false) {
     // A picture still being made is placed now, or Undo meanwhile would take back the edit before it.
     if (!Array.isArray(files)) return this.lay([files], [{ file: {} }], point, dropper, edit, centred)
+    files = this.taken(files)
+    if (!files.length) return
     void Promise.all(files.map((file) => readDropped(file, mediaOf(file)))).then((reads) => this.lay(files, reads, point, dropper, edit, centred))
+  }
+
+  /** `files` without those that are no picture, video or sound by what the browser calls them, which is said. One it has no word for is Calcifer's to say. */
+  private taken(files: File[]): File[] {
+    const other = files.filter((file) => file.type && mediaOf(file) === "file")
+    if (other.length) told(`Only pictures, videos and sounds can be added, so ${other.map(({ name }) => name).join(", ")} ${other.length === 1 ? "wasn't" : "weren't"}`)
+    return files.filter((file) => !other.includes(file))
   }
 
   private lay(files: (File | PendingImage)[], reads: Read[], point: { x: number; y: number }, dropper: Dropper | undefined, edit: string | undefined, centred: boolean) {
@@ -146,8 +155,9 @@ export class Placer {
     }
     const text = tool.id === TEXT_TOOL.id
     const timeline = tool.fields.some((field) => field.type === "timeline") ? { fps: 24, tracks: [{ clips: [] }] } : undefined
+    const called = timeline ? "timeline" : asName(tool.name ?? tool.label)
     const initial = startingFields(tool)
-    return this.box(asName(tool.name ?? tool.label), { kind: tool.makes, tool: text ? undefined : tool.id, fields: text ? { text: "", node_kind: "text" } : { ...initial, ...fields, node_kind: tool.makes }, timeline }, at, `Couldn't place ${tool.label}`)
+    return this.box(called, { kind: tool.makes, tool: text ? undefined : tool.id, fields: text ? { text: "", node_kind: "text" } : { ...initial, ...fields, node_kind: tool.makes }, timeline }, at, `Couldn't place ${tool.label}`)
   }
 
   /** An asset that holds these, there at once, with nothing made yet. */
