@@ -37,7 +37,7 @@ fn package_plan_names_this_machines_cpu() {
         let (mut socket, _) = listener.accept().unwrap();
         let request = request(&mut socket);
         assert!(request.starts_with("POST "));
-        let body = r#"{"release":"1.0","downloads":[],"package_interface":{}}"#;
+        let body = r#"{"release":"1.0","manifest":{},"files":[]}"#;
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
         request
     });

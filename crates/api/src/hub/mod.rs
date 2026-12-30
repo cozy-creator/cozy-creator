@@ -7,6 +7,7 @@ pub mod cards;
 mod client;
 pub mod datasets;
 mod device;
+pub mod release;
 pub mod types;
 pub mod workload;
 

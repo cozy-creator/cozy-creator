@@ -140,7 +140,7 @@ fn two_releases_of_one_package_are_both_sent() {
                 "request": {"fields": [{"name": "prompt", "type": "str", "wire": "required"}]}, "result": {"fields": [{"name": "video", "type": {"asset": "video"}}]}});
             let interface = json!({"format": "cozy.package/1", "package": "acme/reel", "release": release, "functions": [film, other]});
             let parsed = ::api::interface::Interface::parse(&interface).unwrap();
-            (release, ::api::hub::cards::Card::from_wasm(release.into(), "", "", "", 1, interface, parsed))
+            (release, ::api::hub::cards::Card::from_wasm(release.into(), "", "", interface, parsed))
         });
         project.folder.edit(|written| {
             for (release, _) in &releases {

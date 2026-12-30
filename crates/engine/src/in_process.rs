@@ -3235,8 +3235,8 @@ mod tests {
         let sha = tensorfs::sha256::hex_digest(&wasm);
         let interface = serde_json::json!({"format": "cozy.package/1", "package": format!("{MARK}/package"), "release": "0.1.0", "module": {"sha256": sha, "length": wasm.len(), "world": "cozy:package@0.3.0"}, "functions": [{"name": MARK, "accelerator": false,
             "request": {"fields": [{"name": "prompt", "type": "str"}, {"name": MARK, "type": "str"}]}, "result": {"fields": []}, "models": [], "calls": [{"function": format!("{MARK}/package/{MARK}"), "needs": "request.nowhere == 1"}]}]});
-        let card = serde_json::json!({"interface": interface, "digest": format!("sha256:{sha}"), "wasm": {"sha256": sha, "length": wasm.len(), "wit_version": "cozy:package@0.3.0", "url": ""}});
-        let card = serde_json::to_vec(&card).unwrap();
+        let module = ::api::hub::release::Module { sha256: sha, length: wasm.len() as u64 };
+        let card = serde_json::to_vec(&::api::hub::release::Release::own(&interface, Some(&module))).unwrap();
         let mut objects = vec![];
         for bytes in [wasm, card] {
             let (digest, path) = (format!("sha256:{}", tensorfs::sha256::hex_digest(&bytes)), dir.path().join(format!("object-{}", objects.len())));
@@ -3738,12 +3738,8 @@ mod tests {
                 "models": []
             }]
         });
-        let card = serde_json::to_vec(&serde_json::json!({
-            "interface": iface,
-            "digest": format!("sha256:{sha}"),
-            "wasm": { "sha256": sha, "length": wasm.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
-        }))
-        .unwrap();
+        let module = ::api::hub::release::Module { sha256: sha.clone(), length: wasm.len() as u64 };
+        let card = serde_json::to_vec(&::api::hub::release::Release::own(&iface, Some(&module))).unwrap();
         let card_digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&card));
         (format!("sha256:{sha}"), wasm, card_digest, card)
     }
