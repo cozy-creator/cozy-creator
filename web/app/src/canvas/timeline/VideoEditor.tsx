@@ -1,7 +1,7 @@
-import { type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { type DragEvent, type KeyboardEvent, type MouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { useConnection } from "../../app/Connection"
 import { loadAssetsOpen, saveAssetsOpen } from "../../app/view"
-import type { ClipNow } from "../../api/calcifer"
+import type { ClipNow, Framing } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { here } from "../../ui/inPlace"
 import { Menu } from "../../ui/Menu"
@@ -9,13 +9,14 @@ import { percentOf } from "../../panels/format"
 import { useSignal } from "../../ui/signal"
 import type { DropTarget } from "../CanvasStore"
 import { carriedAt, LET_GO, type LetGo } from "../carry"
+import { CornerResize } from "../card/CornerResize"
 import { useCanvasStore, useElement } from "../context"
 import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
-import { valuesOf } from "../shown"
+import { displayAspect, isRatio, valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
 import { AssetsPanel, heldOf } from "./AssetsPanel"
-import { boxOf, clipAt, clipOf, filmOwed, frameAt, GONE, indexAt, isStill, lay, mention, moved, named, plannedOf, type Placed, split, timecode, trimmedIn, trimmedOut, wire, withPlans, xOf } from "./model"
+import { boxOf, broughtBack, clipAt, clipOf, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, indexAt, isStill, lay, mention, moved, named, plannedOf, type Placed, split, timecode, trimmedIn, trimmedOut, withPlans, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
 import { Preview } from "./Preview"
@@ -75,6 +76,7 @@ const Clip = memo(function Clip({
   lifted,
   onBody,
   onHandle,
+  onMenu,
 }: {
   place: Placed
   scale: number
@@ -84,6 +86,7 @@ const Clip = memo(function Clip({
   lifted: boolean
   onBody: (event: ReactPointerEvent, index: number) => void
   onHandle: (event: ReactPointerEvent, index: number, side: "in" | "out") => void
+  onMenu: (index: number, x: number, y: number) => void
 }) {
   const { clip, index } = place
   const name = clip.name ?? named(clip)
@@ -94,6 +97,11 @@ const Clip = memo(function Clip({
     "data-out": place.out,
     "data-frames": place.frames,
     onPointerDown: (event: ReactPointerEvent) => onBody(event, index),
+    onContextMenu: (event: MouseEvent) => {
+      event.preventDefault()
+      event.stopPropagation()
+      onMenu(index, event.clientX, event.clientY)
+    },
   }
   if (plannedOf(clip)) {
     return (
@@ -124,6 +132,30 @@ const Clip = memo(function Clip({
     </div>
   )
 })
+
+/** How a clip of another shape can lie in the Timeline's frame. */
+const WAYS: [Framing, string, string][] = [
+  ["fill", "Fill", "Clips of another shape fill the frame, cropped at the middle"],
+  ["fit", "Fit", "Clips of another shape are shown whole, with black beside them"],
+]
+
+/** A clip's own menu: how it lies in the Timeline's frame. As the Timeline has them is no choice of its own. */
+function ClipMenu({ at, clip, framing, onFraming, close }: { at: { x: number; y: number }; clip: ClipNow; framing: Framing; onFraming: (framing: Framing) => void; close: () => void }) {
+  const name = clip.name ?? named(clip)
+  return (
+    <Menu x={at.x} y={at.y} label={`${name}'s menu`} close={close}>
+      {WAYS.map(([way, label]) => {
+        const now = (clip.framing ?? framing) === way
+        return (
+          <button key={way} type="button" role="menuitem" className="tl-framing" aria-current={now || undefined} onClick={() => { close(); if (!now) onFraming(way) }}>
+            {label} {way === "fill" ? "the frame" : "in the frame"}
+            {now && <Icon name="check" />}
+          </button>
+        )
+      })}
+    </Menu>
+  )
+}
 
 /** Split, there when the playhead is inside a clip. */
 function SplitButton({ preview, clips, fps, onSplit }: { preview: Preview; clips: ClipNow[]; fps: number; onSplit: () => void }) {
@@ -156,11 +188,17 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     if (nodeIdRef.current) return store.getById(nodeIdRef.current)?.localName
     return nameRef.current
   }, [store])
-  const viewed = view?.ui.viewed === undefined ? undefined : asset?.prefixes?.find((version) => version.number === view.ui.viewed)?.timeline
+  const version = view?.ui.viewed === undefined ? undefined : asset?.prefixes?.find((held) => held.number === view.ui.viewed)
+  const viewed = version?.timeline
   const reading = viewed ?? asset?.timeline
-  const fps = reading?.fps ?? 24
   const written = reading?.tracks[0]?.clips ?? NONE
   const [draft, setDraft] = useState<ClipNow[] | null>(null)
+  // What the version was cut with that the draft carries on from, until the box says the same.
+  const [carried, setCarried] = useState<CutSettings | null>(null)
+  const from = viewed ?? (draft ? carried : null)
+  const carrying = useRef({ viewed, from })
+  carrying.current = { viewed, from }
+  const fps = (from ?? asset?.timeline)?.fps ?? 24
   // The lengths their boxes ask for, wherever they're changed.
   const plans = useSyncExternalStore(store.sceneRevision.subscribe, () => withPlans(store, draft ?? written, fps).map((clip) => plannedOf(clip) || clip.missing).join())
   // biome-ignore lint/correctness/useExhaustiveDependencies: `plans` says that a planned length changed
@@ -194,13 +232,14 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   /** The clip pressed last. A press hands the pointer to the whole timeline (`follow`), so that's where a double click arrives. */
   const pressed = useRef<number | null>(null)
   const writing = useRef(false)
-  const pendingWrite = useRef<{ timeline: unknown } | null>(null)
+  const pendingWrite = useRef<Record<string, unknown> | null>(null)
   // The cut the draft was drawn from. None: a version's goes back whole.
   const drawn = useRef<{ timeline?: unknown }>({})
   const drafting = useRef(false)
   drafting.current = draft !== null
   const begin = useCallback(() => {
     if (drafting.current) return
+    setCarried(null)
     const targetName = resolveName()
     drawn.current = viewed || !targetName ? {} : { timeline: store.drawnFrom(targetName, "timeline") }
   }, [resolveName, store, viewed])
@@ -251,7 +290,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   // The cut as the project holds it: once that changes and settles, its files there too, it's joined into the next version. So it is
   // when a shot gets its take, here or while the Timeline was shut. Leaving joins what's waiting at once.
   const fields = asset?.fields
-  const cut = JSON.stringify([fields?.timeline ?? fields?.tracks ?? null, fields?.fps ?? null, fields?.aspect_ratio ?? null, fields?.resolution ?? null])
+  const cut = JSON.stringify([fields?.timeline ?? fields?.tracks ?? null, fields?.fps ?? null, fields?.aspect_ratio ?? null, fields?.framing ?? null, fields?.resolution ?? null])
   const opened = useRef(cut)
   const owed = filmOwed(asset)
   const asked = useRef("")
@@ -302,11 +341,14 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     if (leftAt && targetName) store.patchUi(targetName, { leftAt: undefined })
   }, [leftAt, resolveName, store])
 
-  const held = valuesOf(view).aspect_ratio
-  const ratio = typeof held === "string" ? held : ""
-  const first = layout.placed.find((place) => place.clip.width && place.clip.height)?.clip
-  const [w, h] = ratio.split(":").map(Number)
-  const aspect = w && h ? w / h : first ? first.width! / first.height! : 16 / 9
+  const madeWith: Record<string, unknown> = from ?? valuesOf(view)
+  const own = isRatio(madeWith.aspect_ratio) ? madeWith.aspect_ratio : undefined
+  const shape = own ?? cutShape(clips)
+  const film = viewed && !draft ? displayAspect(version?.main) : undefined
+  const aspect = film ?? filmAspect(shape, clips, madeWith.resolution)
+  const framing: Framing = madeWith.framing === "fit" ? "fit" : "fill"
+  const shaped = useRef(own)
+  shaped.current = own
 
   useLayoutEffect(() => {
     const held = scroller.current
@@ -325,16 +367,20 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     }
   }, [])
 
+  /** `next` is the cut from now on, made with `change` too: with all that a version was cut with, if it's one that's on the screen. */
   const commit = useCallback(
-    (next: ClipNow[]) => {
+    (next: ClipNow[], change: CutSettings = {}) => {
       if (!gesture.current) begin()
       gesture.current = false
       awaited.current = null
       setDraft(next)
-      pendingWrite.current = { timeline: wire(next) }
+      const { viewed, from } = carrying.current
+      const targetName = resolveName()
+      const now = targetName ? valuesOf(store.get(targetName)) : {}
+      pendingWrite.current = { ...pendingWrite.current, ...(viewed && broughtBack(viewed, now)), ...cutFields(current.current, next, shaped.current), ...change }
+      setCarried(from && { ...from, ...change })
       void flushWrite()
       // What's on the screen is what the edit is now, whichever version it carried on from.
-      const targetName = resolveName()
       if (targetName) store.view(targetName)
     },
     [begin, flushWrite, resolveName, store],
@@ -411,6 +457,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
 
   const scrub = useCallback(
     (event: ReactPointerEvent) => {
+      if (event.button !== 0) return
       box.current?.focus({ preventScroll: true })
       armed.current = null
       pressed.current = null
@@ -591,6 +638,16 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const [slotMenu, setSlotMenu] = useState<{ x: number; y: number } | null>(null)
   const closeSlotMenu = useCallback(() => setSlotMenu(null), [])
 
+  const setFraming = (way: Framing | null) => (from ? commit(clips, { framing: way }) : void store.setField(name, "framing", way))
+  const [menu, setMenu] = useState<{ index: number; of: string; x: number; y: number } | null>(null)
+  const openMenu = useCallback((index: number, x: number, y: number) => {
+    setSelected(index)
+    setMenu({ index, of: current.current[index].clip, x, y })
+  }, [])
+  // The clips can change under it: it stays that clip's.
+  const menuAt = !menu ? -1 : clips[menu.index]?.clip === menu.of ? menu.index : clips.findIndex((clip) => clip.clip === menu.of)
+  const closeMenu = useCallback(() => setMenu(null), [])
+
   const target = useMemo<DropTarget>(() => ({ over: (_, x) => setCaret(indexAt(place.current, xAt(x))), drop: putIn }), [putIn, xAt])
   useEffect(() => {
     const held = box.current
@@ -640,7 +697,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   }
 
   const key = (event: KeyboardEvent) => {
-    if ((event.target as Element).closest("input, .tl-fields")) return
+    if ((event.target as Element).closest("input, .tl-fields, .tl-shape")) return
     const held = () => {
       event.preventDefault()
       event.stopPropagation()
@@ -673,6 +730,10 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     } else if ((event.key === "Delete" || event.key === "Backspace") && !command) {
       held()
       if (selected !== null && clips[selected]) remove(selected)
+    } else if ((event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) && selected !== null && clips[selected]) {
+      held()
+      const at = track.current?.querySelector(`[data-clip="${selected}"]`)?.getBoundingClientRect()
+      if (at) openMenu(selected, Math.max(at.left, box.current?.getBoundingClientRect().left ?? 0) + 8, at.top + 8)
     } else if (!command && (event.key === "=" || event.key === "+")) {
       held()
       zoomTo(zoom * 1.5)
@@ -747,7 +808,19 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       />
       <FocusFrame aspect={aspect} zooms={false} under={<Transport playback={preview} frames={layout.frames} fps={fps} />}>
         <div className="tl-player" style={{ aspectRatio: aspect }} tabIndex={-1} onKeyDown={key}>
-          <Monitor preview={preview} layout={layout} empty={!clips.length} />
+          <Monitor preview={preview} layout={layout} empty={!clips.length} framing={framing} aspect={aspect} />
+          {view && (
+            <div className="tl-shape">
+              <span className="segments" role="radiogroup" aria-label="Clips of another shape">
+                {WAYS.map(([way, label, does]) => (
+                  <button key={way} type="button" role="radio" aria-checked={way === framing} title={does} className={`seg canvas-control ${way === framing ? "on" : ""}`} onClick={() => way !== framing && setFraming(way === "fill" ? null : way)}>
+                    {label}
+                  </button>
+                ))}
+              </span>
+              <CornerResize name={name} view={view} width={room} shape={shape} onShape={from ? (to) => commit(clips, { aspect_ratio: to }) : undefined} />
+            </div>
+          )}
           {asset?.rendering != null && (
             <div className="tl-joining" role="progressbar" aria-label="Putting the video together" aria-valuenow={percentOf(asset.rendering)}>
               <i style={{ transform: `translateX(${percentOf(asset.rendering) - 100}%)` }} />
@@ -801,6 +874,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
                   lifted={held.index === liftedTo}
                   onBody={onBody}
                   onHandle={onHandle}
+                  onMenu={openMenu}
                 />
               ))}
               {(clips.length ? [layout.width + (caret !== null ? GAP : 0)] : Array.from({ length: EMPTY_S / SLOT_S }, (_, n) => n * SLOT_S * fps * scale)).map((x) => (
@@ -830,6 +904,15 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
           </div>
         </div>
       </div>
+      {menu && clips[menuAt] && (
+        <ClipMenu
+          at={menu}
+          clip={clips[menuAt]}
+          framing={framing}
+          close={closeMenu}
+          onFraming={(way) => commit(current.current.map((clip, n) => (n === menuAt ? { ...clip, framing: way === framing ? undefined : way } : clip)))}
+        />
+      )}
     </>
   )
 }

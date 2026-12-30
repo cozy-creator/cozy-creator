@@ -481,7 +481,7 @@ fn local(asking: &Asking, folder: &Folder, i: usize, out: &mut Target, full: boo
                     .get(&pieces[0].digest)
                     .filter(|file| file.width > 0 && file.height > 0)
                 {
-                    let (width, height) = canvas.edit_size((file.width, file.height));
+                    let (width, height) = canvas.edit_size((file.width, file.height), file.display_aspect);
                     out.settings.insert("width".into(), Value::from(width));
                     out.settings.insert("height".into(), Value::from(height));
                 }
@@ -502,6 +502,7 @@ fn compact(fields: &Map<String, Value>) -> Map<String, Value> {
         "height",
         "resolution",
         "aspect_ratio",
+        "framing",
         "megapixels",
         "frames",
         "num_frames",

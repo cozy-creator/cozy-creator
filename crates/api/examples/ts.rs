@@ -115,6 +115,7 @@ fn main() {
     v.visit::<project::Unpinned>();
     v.visit::<project::Machines>();
     v.visit::<project::Renamed>();
+    v.visit::<project::Framing>();
     v.visit::<project::Clip>();
     v.visit::<project::Import>();
     v.visit::<project::Imported>();
