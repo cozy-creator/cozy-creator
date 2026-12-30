@@ -1255,10 +1255,8 @@ impl Runs {
             Source::Release { package, card, .. } => {
                 if !card.is_empty() {
                     if let Ok(Some(bytes)) = self.sent_card(actor, card) {
-                        if let Ok(card_val) = serde_json::from_slice::<Value>(&bytes) {
-                            if let Some(iface) = card_val.get("package_interface").cloned() {
-                                return Ok(Some(iface));
-                            }
+                        if let Some(interface) = crate::published::card_interface(&bytes) {
+                            return Ok(Some(interface));
                         }
                     }
                 }
@@ -5938,6 +5936,8 @@ mod model_need_tests {
                 serde_json::to_vec(&rec).unwrap(),
             )
             .unwrap();
+            let module = ::api::hub::release::Module { sha256: "a".repeat(64), length: 8 };
+            std::fs::write(gen_dir.join("release.json"), serde_json::to_vec(&::api::hub::release::Release::own(iface, Some(&module))).unwrap()).unwrap();
         };
 
         let parent_iface = json!({

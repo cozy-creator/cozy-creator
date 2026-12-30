@@ -9,7 +9,9 @@ use std::{
 
 use platform::durable;
 use crate::error::{Error, Kind};
+use crate::hub::{release::Release, types::listed};
 use crate::interface::Interface;
+use crate::package_manifest::ReleaseBlob;
 use serde_json::Value;
 
 use crate::hub::Client;
@@ -42,17 +44,14 @@ impl Card {
         self.document["kept"].as_u64().is_some_and(|kept| kept >= KEPT)
     }
 
-    /// The release's digest (`types::release_digest`), as its Hub served it: none from a Hub before it, or a card kept before.
+    /// The release's digest (`types::release_digest`). None: it's a built-in's.
     pub fn digest(&self) -> Option<&str> {
         self.document["release"]["digest"].as_str().filter(|digest| !digest.is_empty())
     }
 
-    /// The package manifest/interface document, as the Hub answered it.
+    /// The package's manifest.
     pub fn interface_document(&self) -> &Value {
-        self.document
-            .get("manifest")
-            .filter(|v| v.is_object())
-            .unwrap_or(&self.document["package_interface"])
+        &self.document["manifest"]
     }
 
     /// Declared first-party runtime family (`"flux2"`, `"llm"`, …), if any.
@@ -76,30 +75,16 @@ impl Card {
         serde_json::from_value(rows.clone()).unwrap_or_default()
     }
 
-    /// The Wasm artifact descriptor on this release card (`wasm` or `manifest.module`),
-    /// if this release ships a `.wasm` package module.
-    pub fn wasm_artifact(&self) -> Option<&Value> {
-        self.document
-            .get("wasm")
-            .filter(|v| v.is_object())
-            .or_else(|| self.interface_document().get("module").filter(|v| v.is_object()))
-    }
-
-    /// Whether this release ships a `.wasm` package artifact (as opposed to a legacy Python release).
+    /// Whether this release ships a `.wasm` module.
     pub fn has_wasm_artifact(&self) -> bool {
-        self.wasm_artifact().is_some()
+        self.interface_document().get("module").is_some_and(Value::is_object)
     }
 
     /// Whether this release declares custom GPU kernels requiring an isolated child OS worker
     /// (`cozy __cozy_wasm_gpu_worker`, `#4591`). Fails closed on malformed/non-empty custom kernel
     /// fields.
     pub fn uses_custom_gpu_kernels(&self) -> bool {
-        let artifact_flag = self
-            .wasm_artifact()
-            .is_some_and(crate::interface::uses_custom_gpu_kernels);
-        artifact_flag
-            || self.interface.uses_custom_gpu_kernels
-            || crate::interface::uses_custom_gpu_kernels(self.interface_document())
+        self.interface.uses_custom_gpu_kernels || crate::interface::uses_custom_gpu_kernels(self.interface_document())
     }
 
     /// Execution trust tier for this release card.
@@ -111,44 +96,10 @@ impl Card {
         }
     }
 
-    /// Construct a synthetic release card for a locally installed or direct-file `.wasm` package.
-    pub fn from_wasm(
-        release: String,
-        summary: &str,
-        sha256: &str,
-        wit_version: &str,
-        size_bytes: u64,
-        interface_doc: Value,
-        interface: Interface,
-    ) -> Self {
-        let uses_custom_gpu_kernels = interface.uses_custom_gpu_kernels
-            || crate::interface::uses_custom_gpu_kernels(&interface_doc);
-        let mut wasm_obj = serde_json::json!({
-            "sha256": sha256,
-            "length": size_bytes,
-            "wit_version": wit_version,
-        });
-        if uses_custom_gpu_kernels {
-            wasm_obj["uses_custom_gpu_kernels"] = serde_json::json!(true);
-        }
-        if !interface.custom_kernel_bundles.is_empty() {
-            wasm_obj["custom_kernel_bundles"] =
-                serde_json::to_value(&interface.custom_kernel_bundles).unwrap_or(Value::Null);
-        }
-        let document = serde_json::json!({
-            "release": {
-                "release": release,
-                "digest": format!("sha256:{sha256}"),
-            },
-            "summary": summary,
-            "package_interface": interface_doc,
-            "wasm": wasm_obj,
-        });
-        Self {
-            release,
-            interface,
-            document,
-        }
+    /// The card of a `.wasm` package on this computer, from what its release says once it's checked.
+    pub fn from_wasm(release: String, summary: &str, digest: &str, manifest: Value, interface: Interface) -> Self {
+        let document = serde_json::json!({ "release": { "release": release, "digest": digest }, "summary": summary, "manifest": manifest });
+        Self { release, interface, document }
     }
 
     /// Build a card for a built-in Strassen / LLM package (`cozy_model_catalog::CATALOG`).
@@ -160,7 +111,7 @@ impl Card {
         let document = serde_json::json!({
             "release": { "release": release },
             "summary": builtin.summary,
-            "package_interface": interface_doc,
+            "manifest": interface_doc,
         });
         Self {
             release,
@@ -243,9 +194,9 @@ pub async fn card(
     release: &str,
 ) -> Result<Card, Error> {
     match kept(root, hub, package, release) {
-        Some(card) if card.digest().is_some() && card.current() => Ok(card),
-        // Kept before its Hub served digests (xs-196), or by a cozy that kept less of it: read once more, else as it stands.
-        Some(card) => Ok(from_hub(client, root, hub, package, release).await.ok().filter(|read| read.digest().is_some()).unwrap_or(card)),
+        Some(card) if card.current() => Ok(card),
+        // Kept by a cozy that kept less of it: read once more, else as it stands.
+        Some(card) => Ok(from_hub(client, root, hub, package, release).await.unwrap_or(card)),
         None => from_hub(client, root, hub, package, release).await,
     }
 }
@@ -358,36 +309,28 @@ fn file(dir: &Path, release: &str) -> PathBuf {
     dir.join(format!("{}.json", release.replace(['/', '\\'], "_")))
 }
 
-/// A release card: `{release: {release, …}, manifest | package_interface, …}`.
+/// A release card, `{release: {release, digest, …}, manifest, files, …}`, its manifest and its digest held to its list of files.
 pub(crate) fn read(document: &Value) -> Result<Card, Error> {
-    let iface_doc = document
-        .get("manifest")
-        .filter(|v| v.is_object())
-        .unwrap_or(&document["package_interface"]);
-    let release = document["release"]["release"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| iface_doc.get("release").and_then(Value::as_str).filter(|s| !s.is_empty()))
-        .unwrap_or_default();
+    let release = document["release"]["release"].as_str().unwrap_or_default();
+    let refused = |code: &'static str, why: String| Error::new(Kind::Unavailable, code, why);
     if release.is_empty() {
-        return Err(Error::new(
-            Kind::Unavailable,
-            "hub.release_card_invalid",
-            "The Hub sent a release card with no release in it.",
-        ));
+        return Err(refused("hub.release_card_invalid", "The Hub sent a release card with no release in it.".into()));
     }
-    let interface = Interface::parse(iface_doc).map_err(|why| {
-        Error::new(
-            Kind::Unavailable,
-            "hub.package_interface_invalid",
-            format!("Cozy couldn't read the package manifest the Hub sent: {why}"),
-        )
-    })?;
-    Ok(Card {
-        release: release.to_owned(),
-        interface,
-        document: document.clone(),
-    })
+    let files: Vec<ReleaseBlob> = serde_json::from_value(document["files"].clone()).unwrap_or_default();
+    let checked = Release::answered(listed(&files), &document["manifest"])
+        .check(document["release"]["digest"].as_str().unwrap_or_default())
+        .map_err(|why| unfit(document["manifest"]["package"].as_str().unwrap_or("The package"), release, &why))?;
+    let interface = Interface::parse(&checked.interface)
+        .map_err(|why| refused("hub.package_interface_invalid", format!("Cozy couldn't read the package manifest the Hub sent: {why}")))?;
+    let mut document = document.clone();
+    document["release"]["digest"] = checked.digest.into();
+    Ok(Card { release: release.to_owned(), interface, document })
+}
+
+/// A release that isn't what its digest says, which nothing is loaded from.
+pub fn unfit(package: &str, release: &str, why: &str) -> Error {
+    let said = format!("{package} {release} doesn't fit its own list of files, so Cozy doesn't use it: {why}.");
+    Error::new(Kind::Conflict, "release_changed", said).remedy("Use another release of it, and let its publisher know.")
 }
 
 #[cfg(test)]
@@ -413,46 +356,38 @@ mod tests {
     }
 
     #[test]
-    fn package_release_preserves_wasm_and_artifacts_through_card_cache() {
+    fn a_card_is_held_to_its_list_of_files_from_the_hub_and_when_its_kept() {
         let dir = tempfile::tempdir().unwrap();
         let hub = "https://tensorhub.com";
-        let sha = "a".repeat(64);
+        let module = crate::hub::release::Module { sha256: "a".repeat(64), length: 9 };
+        let release = Release::own(&sample_interface_doc(), Some(&module));
+        let digest = release.check("").unwrap().digest;
+        let answer = |release: &Release, digest: &str| {
+            let manifest: Value = serde_json::from_str(&release.manifest).unwrap();
+            let answer = json!({ "release": { "release": "1.0.0", "digest": digest }, "manifest": manifest, "files": release.files, "summary": "A demo" });
+            serde_json::to_value(serde_json::from_value::<PackageRelease>(answer).unwrap()).unwrap()
+        };
+        let card = keep(dir.path(), hub, "acme/demo", &answer(&release, &digest)).unwrap();
+        assert_eq!((card.digest(), card.has_wasm_artifact()), (Some(digest.as_str()), true));
+        assert_eq!(kept(dir.path(), hub, "acme/demo", "1.0.0").unwrap().digest(), Some(digest.as_str()));
+        // Under cache/hub-cards/, not packages/.
+        assert!(dir.path().join("cache/hub-cards/tensorhub.com").is_dir() && !dir.path().join("packages").exists());
 
-        // 1. Top-level `wasm` field survives PackageRelease serde + keep/kept.
-        let raw_top = json!({
-            "release": { "release": "1.0.0", "digest": "sha256:abc" },
-            "package_interface": sample_interface_doc(),
-            "summary": "Wasm top-level",
-            "wasm": {
-                "url": "https://cdn.tensorhub.com/acme/demo/1.0.0/module.wasm",
-                "sha256": sha,
-                "wit_version": "cozy:package@0.3.0"
-            }
-        });
-        let parsed: PackageRelease = serde_json::from_value(raw_top).unwrap();
-        let value = serde_json::to_value(&parsed).unwrap();
-        let kept_card = keep(dir.path(), hub, "acme/demo-top", &value).unwrap();
-        assert!(kept_card.has_wasm_artifact());
-        assert_eq!(
-            kept_card.wasm_artifact().unwrap()["url"],
-            "https://cdn.tensorhub.com/acme/demo/1.0.0/module.wasm"
-        );
-        let reloaded = kept(dir.path(), hub, "acme/demo-top", "1.0.0").unwrap();
-        assert!(reloaded.has_wasm_artifact());
-        assert_eq!(reloaded.wasm_artifact().unwrap()["sha256"], sha);
-        // Verify cache lives under cache/hub-cards/, NOT packages/.
-        assert!(dir.path().join("cache").join("hub-cards").join("tensorhub.com").is_dir());
-        assert!(!dir.path().join("packages").exists());
+        // Another manifest or another list under the same digest, and a kept card that was changed.
+        let mut other = sample_interface_doc();
+        other["functions"][0]["export"] = "other".into();
+        let other = Release::own(&other, Some(&module));
+        let mixed = Release { files: release.files.clone(), manifest: other.manifest.clone() };
+        for release in [&other, &mixed] {
+            assert_eq!(read(&answer(release, &digest)).unwrap_err().code, "release_changed");
+        }
+        let at = file(&super::dir(dir.path(), hub, "acme/demo"), "1.0.0");
+        let changed = std::fs::read_to_string(&at).unwrap().replace("\"export\":\"apply\"", "\"export\":\"other\"");
+        std::fs::write(&at, changed).unwrap();
+        assert!(kept(dir.path(), hub, "acme/demo", "1.0.0").is_none());
 
-        // 2. Legacy release with no wasm metadata reports false / None.
-        let raw_legacy = json!({
-            "release": { "release": "0.1.0", "digest": "sha256:old" },
-            "package_interface": sample_interface_doc(),
-            "summary": "Legacy Python"
-        });
-        let parsed: PackageRelease = serde_json::from_value(raw_legacy).unwrap();
-        let card = keep(dir.path(), hub, "acme/legacy", &serde_json::to_value(&parsed).unwrap()).unwrap();
-        assert!(!card.has_wasm_artifact());
-        assert!(card.wasm_artifact().is_none());
+        // One of Cozy's own functions alone: no module.
+        let card = read(&answer(&Release::own(&sample_interface_doc(), None), "")).unwrap();
+        assert!(!card.has_wasm_artifact() && card.digest().is_some());
     }
 }

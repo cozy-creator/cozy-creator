@@ -390,6 +390,9 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
     {
         return Err(refused);
     }
+    if let Some(refused) = [Some(&package), owned.as_ref()].into_iter().flatten().find_map(|named| api.packages.refused(named)) {
+        return Err(refused);
+    }
     // Prefer locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/` (works 100% offline).
     let local_wasm = api
         .packages
@@ -988,12 +991,12 @@ mod releases_tests {
         let package = || async { Json(serde_json::json!({"package": {"org": "acme", "name": "tool"}, "releases": [{"release": "1.2.0"}, {"release": "1.1.0"}, {"release": "1.0.0"}]})) };
         let release = |Path((_, name, release)): Path<(String, String, String)>| async move {
             let cozy = if release == "1.0.0" && name == "tool" { ">=0.1.0" } else { ">=99.0.0" };
-            Json(serde_json::json!({
-                "release": {"release": release, "digest": format!("sha256:{release}")}, "summary": "A tool", "files": [], "benchmark_rows": [],
+            Json(crate::hub::held::answered(serde_json::json!({
+                "release": {"release": release}, "summary": "A tool", "benchmark_rows": [],
                 "manifest": {"format": "cozy.package/1", "package": format!("acme/{name}"), "release": release, "cozy": cozy, "functions": [{
                     "name": "run", "request": {"fields": []}, "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}
                 }]},
-            }))
+            })))
         };
         let routes = Router::new().route("/v1/packages/{org}/{name}", get(package)).route("/v1/packages/{org}/{name}/releases/{release}", get(release));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1040,17 +1043,16 @@ mod releases_tests {
             Json(serde_json::json!({"package": {"org": "acme", "name": "tool"}, "releases": [{"release": release}]}))
         };
         let release = |Path((_, _, release)): Path<(String, String, String)>| async move {
-            Json(serde_json::json!({
-                "release": {"release": release, "digest": "sha256:aa", "created_at": "2026-12-24T00:00:00Z"},
+            Json(crate::hub::held::answered(serde_json::json!({
+                "release": {"release": release, "created_at": "2026-12-24T00:00:00Z"},
                 "summary": "A tool",
                 "manifest": {"format": "cozy.package/1", "package": "acme/tool", "release": release, "functions": [{
                     "name": "run",
                     "request": {"fields": [{"name": "prompt", "type": "str"}]},
                     "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}
                 }]},
-                "files": [],
                 "benchmark_rows": []
-            }))
+            })))
         };
         let routes = Router::new().route("/v1/packages/{org}/{name}", get(package)).route("/v1/packages/{org}/{name}/releases/{release}", get(release));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

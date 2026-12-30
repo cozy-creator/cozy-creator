@@ -143,6 +143,9 @@ impl Catalog {
                 )));
             }
         }
+        if !crate::published::has_release(&directory) {
+            return Err(invalid("Cozy checks each package against its release before using it, and can't check this one. Retry the run to install it again."));
+        }
         if let Some((wasm_path, _)) = native.wasm_module() {
             let meta = fs::symlink_metadata(wasm_path).map_err(|_| {
                 invalid(&format!(

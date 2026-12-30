@@ -6557,7 +6557,11 @@ impl Walk {
                 Err(Error::new(Kind::Conflict, "release_changed", said).remedy("Use another release of this tool, and let its publisher know."))
             }
             (Some(recorded), _) => Ok(recorded),
-            (None, "") => Ok(String::new()),
+            (None, "") if api::builtins::is_builtin(&renderer.package) => Ok(String::new()),
+            (None, "") => {
+                let said = format!("Cozy doesn't know which files {}@{} has, so it can't check them.", renderer.package, renderer.release);
+                Err(Error::new(Kind::Conflict, "release_unpinned", said).remedy("Install the tool again."))
+            }
             (None, card) => {
                 self.folder().update_lock(|lock| drop(lock.releases.insert(key, card.to_owned())))?;
                 Ok(card.to_owned())
@@ -6575,12 +6579,17 @@ impl Walk {
     ) -> Result<v1::Source, Error> {
         let host_api = self.host.api();
         if let Some(installed) = host_api.packages.resolve_installed(&renderer.package) {
+            // One's own changes as it's worked on; one from a Hub is held to what this project used first.
+            let digest = match host_api.packages.own_version(&renderer.package) {
+                Some(_) => installed.digest.clone(),
+                None => self.pinned(hub, renderer)?,
+            };
             let (card_digest, wasm_inputs) = installed.stage_card()?;
             staged.extend(wasm_inputs);
             return Ok(v1::Source::Release(v1::Release {
                 package: renderer.package.clone(),
                 release: installed.version,
-                digest: format!("sha256:{}", installed.sha256),
+                digest,
                 card: card_digest,
             }));
         }

@@ -241,11 +241,11 @@ pub(super) async fn install(api: &Arc<Api>, hub: &Origin, on: On, agreed: Option
     Ok(Planned::Run { submit: Box::new(submit), after: Some(After::Retire { package }), notes, mirror: None })
 }
 
-/// The run that installs `release` of `package` on a machine: a warm one naming no function. `held`: its card and files from this
-/// computer (`held::sent`).
-fn release_install(hub: &str, on: On, package: &str, release: &str, agreed: Option<api::calcifer::Agreed>, held: Option<(String, Vec<api::calcifer::StagedInput>)>) -> SubmitRun {
-    let (card, inputs) = held.unwrap_or_default();
-    let release = v1::Release { card, ..v1::Release::of(package, release, "") };
+/// The run that installs `release` of `package` on a machine: a warm one naming no function. `held`: its card, its digest and its files
+/// from this computer (`held::sent`).
+fn release_install(hub: &str, on: On, package: &str, release: &str, agreed: Option<api::calcifer::Agreed>, held: Option<(String, String, Vec<api::calcifer::StagedInput>)>) -> SubmitRun {
+    let (card, digest, inputs) = held.unwrap_or_default();
+    let release = v1::Release { card, ..v1::Release::of(package, release, &digest) };
     SubmitRun { project: None,
         agreed,
         stays: vec![],

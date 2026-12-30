@@ -107,8 +107,7 @@ pub(super) async fn publish(
         ));
     }
 
-    let mut manifest_bytes = read_member("manifest.json")?;
-    let mut manifest_doc: Value = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+    let mut manifest_doc: Value = serde_json::from_slice(&read_member("manifest.json")?).map_err(|e| {
         Error::new(
             Kind::Validation,
             "package_manifest_invalid",
@@ -163,8 +162,9 @@ pub(super) async fn publish(
         if let Some(obj) = manifest_doc.as_object_mut() {
             obj.insert("package".into(), Value::String(format!("{org}/{name}")));
         }
-        manifest_bytes = canonical_json(&manifest_doc).into_bytes();
     }
+    // As everybody who takes it writes it again from the Hub's answer (`hub::release`).
+    let manifest_bytes = canonical_json(&manifest_doc).into_bytes();
     let release = manifest.release.clone();
 
     // Collect content-addressed media-typed blobs to publish.
