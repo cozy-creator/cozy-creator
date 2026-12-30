@@ -1613,7 +1613,10 @@ fn a_client_calls_them_too() {
         assert_eq!(reply.json::<Value>().await.unwrap()["viewport"], view["viewport"]);
         assert!(chat.project.folder.keyed("view-1").unwrap().is_none() && chat.project.folder.keyed("note-1").unwrap().is_some());
 
-        // Its render is its own to start.
+        // Its render is its own to start. What a box names that isn't there is refused, in words that mend it.
+        let (status, refused) = chat.calls("render", json!({"names": ["shot_2"]}), None).await;
+        assert_eq!((status, refused["error"]["code"].as_str()), (400, Some("reference_broken")), "{refused}");
+        chat.edits("shot_2", json!({"fields": {"prompt": "The fox wakes"}})).await;
         let (status, answer) = chat.calls("render", json!({"names": ["shot_2"], "takes": 2}), None).await;
         assert_eq!((status, &answer["said"], answer["renders"]["board"]["jobs"].as_array().map(Vec::len)), (200, &json!("Rendering shot_2"), Some(2)), "{answer}");
         chat.api.down().await.unwrap();

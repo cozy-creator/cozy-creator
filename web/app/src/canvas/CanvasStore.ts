@@ -65,7 +65,7 @@ import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
 import { counted, pastedAfter, type Pasted, pastedOf } from "./pasted"
 import { branch, chatField, endOf, type Turn, turnsOf, wentOn } from "./chat"
-import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
+import { fieldsOf, fullRows, heldTo, isEdit, mainText, startingFields } from "./controls"
 import {
   angleOf,
   baseOf,
@@ -3437,11 +3437,6 @@ export class CanvasStore {
     this.updateRecord(rec.id, (cur) => ({ ...cur, render: clearWatchOverlay(cur.render) }))
   }
 
-  private sayLeftOut(name: string, asset: Asset) {
-    const lines = new Set((asset.unused ?? []).map((one) => one.why))
-    if (lines.size) this.note(`${name}: ${[...lines].join("; ")}`)
-  }
-
   seek(name: string, at: number) {
     const rec = this.get(name)
     if (rec) this.patchUiById(rec.id, { seek: { at, ask: (rec.ui.seek?.ask ?? 0) + 1 } })
@@ -3714,7 +3709,6 @@ export class CanvasStore {
     const id = rec.id
     // A timeline render owns the selected shot/interval, and another tool's take its own fields, independently of a draft prompt or pickup.
     const targetedTimeline = Boolean(also.videoShot || also.videoSpan || also.with)
-    if (!targetedTimeline && !also.take) this.sayLeftOut(key, asset)
     const wasEditingDraft = !targetedTimeline && Boolean(rec.ui.hereWords) && !watched(rec)
     if (wasEditingDraft) this.syncActiveDraftFromLive(id)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
@@ -4630,7 +4624,7 @@ export class CanvasStore {
 
   takeToolOff(name: string) {
     const rec = this.get(name)
-    if (!rec?.asset) return
+    if (!rec?.asset || isEdit(rec.asset)) return
     const key = rec.localName
     this.setDrafts(rec.id, EMPTY_NODE_DRAFTS, [])
     void this.keepDrafts(rec.id)

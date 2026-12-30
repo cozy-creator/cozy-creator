@@ -200,7 +200,10 @@ async fn precut_project_opens_migrates_in_one_undoable_entry_and_binds_cleanly()
 
     // Migrated boxes bind cleanly against real built-in callables.
     let doc = Doc::load(&project.folder).unwrap();
-    let lock = project.folder.lock().unwrap();
+    let mut lock = super::folder::Lock::clone(&project.folder.lock().unwrap());
+    let picture = format!("sha256:{}", "a".repeat(64));
+    lock.files.insert(picture.clone(), super::folder::File { sha256: picture.clone(), path: "files/a.png".into(), here: true, ..Default::default() });
+    lock.asset_mut("hero", "image").versions.push(super::folder::Version { number: 1, files: super::folder::Files::from([("image".into(), picture)]), ..Default::default() });
     assert!(bind_box(&doc, &lock, "hero", "qwen-image-2", "image").unwrap().payload["prompt"]["text"].as_str().unwrap().contains("brass compass"));
     assert_eq!(bind_box(&doc, &lock, "shot_12s", "minimax-h3", "generate").unwrap().payload["duration_s"].as_f64(), Some(12.0));
     assert_eq!(bind_box(&doc, &lock, "shot_20s", "minimax-h3", "generate").unwrap().payload["duration_s"].as_f64(), Some(15.0));

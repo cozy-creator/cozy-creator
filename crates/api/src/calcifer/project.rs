@@ -199,7 +199,7 @@ pub enum Retried {
 }
 
 /// Which function a box's words ask its model for (`workflow::Runs`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct BoxRuns {
     /// `minimax-h3/edit`. Empty where its words can't be made.
@@ -213,7 +213,7 @@ pub struct BoxRuns {
     /// The mention the keyword is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<String>,
-    /// Why its words can't be made, and what to do.
+    /// Why a render of its words is refused, and what helps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 }
@@ -847,7 +847,7 @@ pub struct Read {
     pub key: Option<String>,
 }
 
-/// A mention a box's tool can't use where it's written, and why (cl-944): never sent, never refused.
+/// A mention a box's tool can't use where it's written, and why (cl-944): never sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Unused {
@@ -862,7 +862,7 @@ pub struct Unused {
 impl Unused {
     /// The one line said of it for `of`, a box or a run.
     pub fn line(&self, of: &str) -> String {
-        format!("{of}: <{}> was left out because {}", self.mention, self.why)
+        format!("{of}: <{}> can't be used: {}", self.mention, self.why)
     }
 }
 

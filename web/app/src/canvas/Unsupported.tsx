@@ -16,7 +16,7 @@ export function usable(field: ToolField | undefined, kind: string | undefined): 
  *  never sent. Every such case is this one mark (Paul, 11-16: "that is the general syntax for any unsupported issue"). */
 export const UNSUPPORTED = "unsupported"
 
-/** The reasons, each once, as one line under what they're written in. */
+/** The reasons, each once, as one line under what they're written in, where the box's own line (`RunsLine`) doesn't say them. */
 export function UnsupportedNote({ unused }: { unused: Unused[] }) {
   const reasons = [...new Set(unused.map((one) => one.why))]
   return reasons.length ? <p className="unsupported-note" role="note">{reasons.join(". ")}</p> : null
