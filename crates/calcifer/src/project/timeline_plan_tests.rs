@@ -1,6 +1,7 @@
 //! A Timeline's assistant (cl-1913): a message makes shots, which are boxes of their own, and lays them on the film.
 use std::sync::Arc;
 
+use api::calcifer::project::Rename;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -12,7 +13,7 @@ use super::{
     Project, assets,
     director_chat::{self, DirectorModelReply},
     director_tests::{ScriptedDirector, call},
-    history,
+    folder, history,
     plain_tests::{self, deep},
     timeline_plan,
 };
@@ -144,6 +145,35 @@ fn what_the_person_wrote_stays_until_they_ask() {
         director_chat::run_director_turn(&api, &project, "Cut", "Sun on the quay for 8 seconds, and drop the crane", &[], &model).await.unwrap();
         assert_eq!((field(&project, "Quay", "prompt"), field(&project, "Crane", "prompt")), (json!("Sun."), Value::Null));
         assert_eq!(film(&project), json!([{ "image": "<Performer>", "frames": 48 }, { "video": "<Quay>", "out": 192 }]));
+        api.down().await.unwrap();
+    });
+}
+
+/// What the assistant did for a message is the Timeline's own step of Undo: the canvas' leaves it alone, a shot that was renamed since goes too,
+/// and one that has a take by now stays.
+#[test]
+fn a_message_is_one_step_of_the_timelines_own_undo() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = cut(root.path()).await;
+        let scope = format!("node:{}", project.folder.written().unwrap().get("Cut").unwrap().id);
+        let shot = |name: &str| json!({ "shot": name, "prompt": "Rain.", "seconds": 6 });
+        let model = ScriptedDirector::new([plans(json!({ "summary": "Three shots", "shots": [shot("Quay"), shot("Crane"), shot("Ship")] })), done()]);
+        director_chat::run_director_turn(&api, &project, "Cut", "Three shots", &[], &model).await.unwrap();
+        let there = |name: &str| project.folder.written().unwrap().get(name).is_some();
+        let undo = async |scope: &str| {
+            let asked = Ok(Bytes::from(json!({ "scope": scope }).to_string()));
+            history::undo(State(api.clone()), Path(project.id.clone()), HeaderMap::new(), asked).await.map(|stepped| stepped.0)
+        };
+        let renamed = Rename { from: "Quay".into(), to: "Harbor".into() };
+        history::as_page(async { super::rename_now(&project, &project.id, renamed).map(drop) }).await.unwrap();
+        project.folder.update_lock(|lock| {
+            lock.asset_mut("Ship", "video").versions.push(folder::Version { id: "take".into(), number: 1, created_at_ms: Some(i64::MAX), ..Default::default() });
+        }).unwrap();
+        let stepped = undo(&scope).await.unwrap();
+        assert!(!stepped.already && stepped.lost.iter().any(|said| said.contains("Ship has takes by now")), "{:?}", stepped.lost);
+        assert_eq!((there("Harbor"), there("Quay"), there("Crane"), there("Ship")), (false, false, false, true));
+        assert_eq!(film(&project), Value::Null);
         api.down().await.unwrap();
     });
 }

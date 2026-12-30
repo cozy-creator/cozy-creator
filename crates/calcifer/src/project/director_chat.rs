@@ -1499,7 +1499,7 @@ async fn execute_director_loop(
                             let written: Result<(), Error> = async {
                                 let _access = vault::admit_root(&project.root).await?;
                                 project.require_view()?;
-                                history::as_director(&current_name, tags.clone(), Some(summary), async {
+                                history::as_assistant(&current_name, &box_id, tags.clone(), &summary, async {
                                     project.folder.act(|| {
                                         work.write(&api, &project)?;
                                         // What it did is in the chat with the edit itself, should Calcifer end here.

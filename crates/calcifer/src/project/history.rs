@@ -315,6 +315,13 @@ impl Entry {
         self.by.via == CHAT
     }
 
+    /// Whether it changed several boxes: a Timeline's own step holds the shots it made (cl-1913).
+    fn of_several(&self) -> bool {
+        let mut names = self.changes.iter().map(|change| name_key(change.name()));
+        let first = names.next();
+        names.any(|name| Some(&name) != first.as_ref())
+    }
+
     /// Whether take `version` was there as this entry made its box or brought it back: a dropped file's is named here, and a copy's or a
     /// brought back box's are older. One of an unknown time wasn't.
     fn came_with(&self, version: &super::folder::Version) -> bool {
@@ -684,7 +691,7 @@ pub(super) fn named_in(rows: Vec<db::OpRow>, written: &Written, gone: &[(String,
 }
 
 /// `changes`, made by `by`, in `entries`: one more entry, or onto what `edits` began, if one did and it stands. The rows that change.
-fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, override_words: Option<String>, changes: Vec<Change>, written: &Written, lock: Option<&Lock>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
+fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, override_words: Option<String>, changes: Vec<Change>, written: &Written, lock: Option<&Lock>, within: Option<String>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
     let joins = entries.iter_mut().rev().find(|entry| entry.undone.is_none() && entry.edits.iter().any(|edit| edits.contains(edit)));
     if let Some(entry) = joins {
         for change in changes {
@@ -697,7 +704,7 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, override_words: Opt
             }
         }
         entry.words = override_words.unwrap_or_else(|| said_of(&entry.by, &entry.changes, lock));
-        entry.scope = scope_of(&entry.changes, written);
+        entry.scope = within.unwrap_or_else(|| scope_of(&entry.changes, written));
         let (number, uid, empty) = (entry.number, entry.uid.clone(), entry.changes.is_empty());
         if empty {
             entries.retain(|entry| entry.uid != uid);
@@ -713,7 +720,7 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, override_words: Opt
     }
     let number = entries.last().map_or(0, |entry| entry.number) + 1;
     let words = override_words.unwrap_or_else(|| said_of(&by, &composed, lock));
-    let scope = scope_of(&composed, written);
+    let scope = within.unwrap_or_else(|| scope_of(&composed, written));
     let entry = Entry { uid: super::new_key(), number, at_ms: now_ms(), by, words, edits, changes: composed, undone: None, scope };
     let row = entry.row();
     entries.push(entry);
@@ -796,7 +803,7 @@ impl Its {
     }
 
     fn whole(&self, entry: &Entry) -> bool {
-        self.inside.as_ref() == Some(&entry.scope)
+        self.inside.as_ref() == Some(&entry.scope) && !entry.of_several()
     }
 
     fn has(&self, change: &Change) -> bool {
@@ -943,6 +950,8 @@ impl<'a> Now<'a> {
         } else {
             None
         };
+        // Each of several boxes goes by its own name.
+        let target_name = target_name.filter(|_| !entry.of_several());
 
         let mut tracked: BTreeMap<String, Option<String>> = BTreeMap::new();
         fn collect_mentions(tracked: &mut BTreeMap<String, Option<String>>, value: &Value) {
@@ -1127,6 +1136,10 @@ impl<'a> Now<'a> {
                     let Some(now) = now.filter(|now| was.id.is_empty() || was.id == now.id) else { return stays(gone) };
                     if wanted.is_some() {
                         return same_fields(was, now) || stays(format!("{name} changed since"));
+                    }
+                    // What was rendered of a shot stays, whatever becomes of the Timeline that it was made on.
+                    if way == Way::Back && entry.of_several() && entry.scope != SCOPE_CANVAS && self.has_takes_since(entry, now) {
+                        return stays(format!("{name} has takes by now"));
                     }
                     if !same_fields(was, now) {
                         if entry.is_chats() {
@@ -1604,19 +1617,21 @@ struct Editing {
     words: Option<String>,
     /// The page arranging its own boxes: nothing to undo.
     quiet: bool,
+    /// The box whose step it is, whichever boxes it changes: as `Entry::scope`.
+    within: Option<String>,
 }
 
 /// `edit` done as chat `name`'s, not a request's: its entry says so, and `tag` names it.
 pub(super) async fn as_chat<R>(name: &str, tag: String, edit: impl Future<Output = R>) -> R {
     let by = By { via: CHAT.to_owned(), client: Some(name.to_owned()) };
-    EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], words: None, quiet: false }), edit).await
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], words: None, quiet: false, within: None }), edit).await
 }
 
 /// Test helper wrapping manual UI/page edits in `EDITING` so history entries are recorded.
 #[cfg(test)]
 pub(super) async fn as_page<R>(edit: impl Future<Output = R>) -> R {
     let by = By { via: "page".to_owned(), client: Some("test-tab".to_owned()) };
-    EDITING.scope(RefCell::new(Editing { by, edits: vec![], words: None, quiet: false }), edit).await
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![], words: None, quiet: false, within: None }), edit).await
 }
 
 /// `edit` done by node-scoped Director Chat for `box_name`, using `summary` as its Undo label (`cl-1846`).
@@ -1628,7 +1643,14 @@ pub(super) async fn as_director<R>(
 ) -> R {
     let by = By { via: CHAT.to_owned(), client: Some(box_name.to_owned()) };
     let words = summary.and_then(|s| normalize_director_words(&s));
-    EDITING.scope(RefCell::new(Editing { by, edits: tags, words, quiet: false }), edit).await
+    EDITING.scope(RefCell::new(Editing { by, edits: tags, words, quiet: false, within: None }), edit).await
+}
+
+/// `edit` done by the assistant of the Timeline `id`, called `name`: the Timeline's own step, with all the shots it makes and changes.
+pub(super) async fn as_assistant<R>(name: &str, id: &str, tags: Vec<String>, summary: &str, edit: impl Future<Output = R>) -> R {
+    let by = By { via: CHAT.to_owned(), client: Some(name.to_owned()) };
+    let editing = Editing { by, edits: tags, words: normalize_director_words(summary), quiet: false, within: Some(node_scope(id, name)) };
+    EDITING.scope(RefCell::new(editing), edit).await
 }
 
 /// Update the active `as_director` scope's Undo label after computing an edit inside `folder.edit`.
@@ -1720,7 +1742,7 @@ pub(super) async fn record(request: Request, next: Next) -> Response {
     let said = |said: &str| said.split(',').map(|edit| edit.trim().chars().take(64).collect::<String>()).filter(|edit| !edit.is_empty()).collect::<Vec<_>>();
     let edits = kept(request.method(), request.uri().path()).then(|| headers.get("cozy-edit").and_then(|value| value.to_str().ok()).map(said).unwrap_or_default());
     let quiet = edits.is_none();
-    let editing = Editing { by: by_of(headers), edits: edits.unwrap_or_default(), words: None, quiet };
+    let editing = Editing { by: by_of(headers), edits: edits.unwrap_or_default(), words: None, quiet, within: None };
     EDITING.scope(RefCell::new(editing), next.run(request)).await
 }
 
@@ -1749,7 +1771,7 @@ pub(super) fn composed(folder: &Folder, made: Vec<Made>, written: &Written, extr
     let lock = approves.then(|| folder.lock().ok()).flatten();
     let book = book(folder);
     let mut entries = Vec::clone(&book.entries());
-    let (rows, gone) = add(&mut entries, editing.by, editing.edits, editing.words, changes, written, lock.as_ref());
+    let (rows, gone) = add(&mut entries, editing.by, editing.edits, editing.words, changes, written, lock.as_ref(), editing.within);
     extra.ops.extend(rows);
     extra.ops_gone.extend(gone);
     Some(entries)
