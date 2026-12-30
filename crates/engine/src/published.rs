@@ -3840,6 +3840,11 @@ fn kept_card(generation: &Path) -> Option<Card> {
     Card::sent(&fs::read(generation.join(CARD)).ok()?, "").ok()
 }
 
+/// The digest of the checked release in `generation`.
+pub(crate) fn release_digest(generation: &Path) -> Option<String> {
+    Some(kept_card(generation)?.digest)
+}
+
 /// Whether what `record` in `generation` runs is what the checked release beside it says: its module, and its interface, also as its workers
 /// read it. Nothing else is loaded (`Catalog::resolve`), and an installation from before is written anew. A built-in's code is this Cozy's
 /// own, so its interface isn't worked out again each time it's looked up.

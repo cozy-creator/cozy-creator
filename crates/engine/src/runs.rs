@@ -917,18 +917,21 @@ fn canonical_child_package(raw: &str) -> String {
 
 /// What `caller`'s manifest `interface` lists of its `function`'s call of `package`/`entrypoint`. A package calls its own functions and those
 /// it lists (`calls`), nothing else: what it doesn't is refused here, before anybody is asked for it. None: it's its own.
-fn listed_call<'a>(interface: &'a Value, caller: &str, function: &str, package: &str, entrypoint: &str) -> Result<Option<&'a Value>, Refused> {
+/// `caller` is its package and release. A `release` that it asks for has to be its own or the listed one; a built-in has none.
+fn listed_call<'a>(interface: &'a Value, caller: (&str, &str), function: &str, package: &str, release: Option<&str>, entrypoint: &str) -> Result<Option<&'a Value>, Refused> {
     let listed = api::interface::entrypoint(interface, function).and_then(|entry| entry.get("calls")).and_then(Value::as_array);
     let named = |call: &&Value| {
         call["function"].as_str() == Some(entrypoint) && call["package"].as_str().is_some_and(|named| canonical_child_package(named) == package)
     };
+    let asks = |known: &str| release.is_none_or(|asked| asked.trim().is_empty() || asked.trim() == known);
     match listed.and_then(|calls| calls.iter().find(named)) {
-        None if canonical_child_package(caller) == package => Ok(None),
-        None => {
-            let (caller, package) = (api::names::shown(caller), api::names::shown(package));
-            Err(refused("child_undeclared", format!("{caller}/{function} doesn't list {package}/{entrypoint} among its calls, so it can't call it. Its author can add it to `calls` in the package's manifest.")))
+        None if canonical_child_package(caller.0) == package && asks(caller.1) => Ok(None),
+        Some(call) if api::builtins::is_builtin(package) || asks(call["release"].as_str().unwrap_or_default().trim()) => Ok(Some(call)),
+        _ => {
+            let (caller, package) = (api::names::shown(caller.0), api::names::shown(package));
+            let at = release.map(|release| format!("@{release}")).unwrap_or_default();
+            Err(refused("child_undeclared", format!("{caller}/{function} doesn't list {package}/{entrypoint}{at} among its calls, so it can't call it. Its author can add it to `calls` in the package's manifest.")))
         }
-        call => Ok(call),
     }
 }
 
@@ -3205,24 +3208,24 @@ impl Runs {
 
         let canonical_pkg = canonical_child_package(package);
         let held = self.service.catalog.resolve(&parent.invocation.generation)?;
-        let listed = listed_call(&held.record.interface, &held.record.package, &parent.invocation.entrypoint, &canonical_pkg, entrypoint)?;
+        let caller = (held.record.package.as_str(), held.record.version.as_str());
+        let listed = listed_call(&held.record.interface, caller, &parent.invocation.entrypoint, &canonical_pkg, release, entrypoint)?;
         let said = |key: &str| listed.and_then(|call| call[key].as_str()).map(str::trim).filter(|said| !said.is_empty());
-        let release = said("release").or(release);
+        let release = said("release");
 
         // Prefer a matching local actor installation if present (enabling `.wasm` -> `.wasm`
         // and offline local-package child calls without requiring a Hub round-trip).
-        let matching_install = self
-            .service
-            .engine
-            .installations(&actor)
-            .ok()
-            .and_then(|list| {
-                list.into_iter().find(|inst| {
-                    inst.package == package
-                        && release.is_none_or(|rel| rel.is_empty() || inst.release == rel)
-                        && !self.is_builtin(inst)
-                })
-            });
+        let matching_install = match listed {
+            // Its own is the one that calls.
+            None => Some(self.service.engine.installation_for_generation(&actor, &parent.invocation.generation)?
+                .ok_or_else(|| refused("child_call_refused", "The parent run's package installation is no longer available. Retry the run."))?),
+            Some(_) => self.service.engine.installations(&actor)?.into_iter().find(|inst| {
+                inst.package == package
+                    && release.is_none_or(|rel| rel.is_empty() || inst.release == rel)
+                    && !self.is_builtin(inst)
+                    && self.is_pinned(inst, said("release_digest"))
+            }),
+        };
         let source = child_package_call_source(matching_install, package, release, said("release_digest"));
         let expected_schema_hash = said("schema_hash").and_then(api::registry::normalize_schema_hash);
 
@@ -3425,7 +3428,10 @@ impl Runs {
         let unlisted = api::interface::entrypoint(&parent_interface, function).is_none_or(|entry| !entry["calls"].is_array());
         let matched_declared_call = match own && unlisted {
             true => None,
-            false => listed_call(&parent_interface, &caller, function, &requested_pkg, entrypoint)?,
+            false => {
+                let caller = (caller.as_str(), installed_parent.release.as_str());
+                listed_call(&parent_interface, caller, function, &requested_pkg, target.release.as_deref(), entrypoint)?
+            }
         };
         // Nor does a package name a model that it wasn't given: it hands on its own by their checkpoints.
         let names = |choice: &stored::ModelChoice| {
@@ -3474,6 +3480,7 @@ impl Runs {
                 entrypoint,
                 target.installation.as_deref(),
                 pinned_release.as_deref(),
+                pinned_digest.as_deref(),
             )?
         };
         let (installed_package, callee_interface, child_source, child_application) = if same_package {
@@ -3622,6 +3629,12 @@ impl Runs {
         self.service.catalog.record(&installed.generation).is_ok_and(|held| held.builtin())
     }
 
+    /// Whether `installed` is the release that a call pins, by the checked release beside it.
+    fn is_pinned(&self, installed: &Installation, digest: Option<&str>) -> bool {
+        let released = || crate::published::release_digest(&self.service.catalog.directory(&installed.generation).ok()?);
+        digest.is_none_or(|digest| released().as_deref() == Some(digest))
+    }
+
     /// Resolve an actor-owned installed package matching `requested_pkg` and optional
     /// `pinned_release`, verifying the target `entrypoint` exists and is public (`!internal`).
     fn resolve_actor_installed_callee(
@@ -3631,6 +3644,7 @@ impl Runs {
         entrypoint: &str,
         preferred_alias: Option<&str>,
         pinned_release: Option<&str>,
+        pinned_digest: Option<&str>,
     ) -> Result<Option<Installation>, Refused> {
         let mut candidates: Vec<Installation> = Vec::new();
         if let Some(alias) = preferred_alias.filter(|a| !a.is_empty()) {
@@ -3652,7 +3666,7 @@ impl Runs {
                     continue;
                 }
             }
-            if self.is_builtin(&inst) {
+            if self.is_builtin(&inst) || !self.is_pinned(&inst, pinned_digest) {
                 continue;
             }
             let Ok(iface) = serde_json::from_slice::<Value>(&inst.interface) else {
@@ -6138,10 +6152,20 @@ mod model_need_tests {
         assert!(matches!(spec.source, Source::Release { ref package, .. } if package == "_/flux.3-klein"));
 
         // The same for a call from a package that runs in the engine itself, whatever it puts into the name.
-        for (package, function) in [("acme/some-words", "run"), ("_/flux.3-klein", "edit"), ("_/qwen3.5", "ask")] {
-            let refused = runs.child_package_call(&root_a, "a-request", "an-intent", package, None, function, json!({}), vec![]).err().unwrap();
+        let words = [("acme/some-words", None, "run"), ("_/flux.3-klein", None, "edit"), ("_/qwen3.5", None, "ask"), ("acme/parent-wf", Some("0.0.9"), "locked_down"),
+            ("acme/child-filter", Some("0.2.0-some-words"), "apply"), ("acme/remote-pkg", Some("0.3.1"), "render")];
+        for (package, release, function) in words {
+            let refused = runs.child_package_call(&root_a, "a-request", "an-intent", package, release, function, json!({}), vec![]).err().unwrap();
+            assert_eq!(refused.code, "child_undeclared", "{package}/{function}");
+            let target = ChildTarget { package: package.into(), release: release.map(str::to_owned), ..Default::default() };
+            let refused = runs.child_spec("alice", &root_a.id, &target, function, json!({}), vec![], "d-words", &[]).err().unwrap();
             assert_eq!(refused.code, "child_undeclared", "{package}/{function}");
         }
+
+        // What's installed serves a call that pins a digest only if it's that release.
+        let child = runs.service.engine.installation("alice", "inst-child").unwrap().unwrap();
+        let released = crate::published::release_digest(&gens_dir.join(&child.generation)).unwrap();
+        assert!(runs.is_pinned(&child, None) && runs.is_pinned(&child, Some(&released)) && !runs.is_pinned(&child, Some(&format!("sha256:{}", "b".repeat(64)))));
 
         // A model is handed on by its checkpoint, never named: not here, nor as a LoRA or a source.
         let choice = |set: fn(&mut stored::ModelChoice)| {
