@@ -163,12 +163,19 @@ pub(crate) fn open_as(layout: &Layout, own: Option<&super::own::Own>) -> io::Res
 /// The certificate kept in `dir`, made there if there's none, and its key.
 fn leaf_in(dir: &Path) -> io::Result<(String, String)> {
     let (cert_path, key_path) = (dir.join("tls.crt"), dir.join("tls.key"));
-    if !cert_path.exists() {
-        let (cert_pem, key_pem) = mint_leaf()?;
-        write_atomic(&key_path, key_pem.as_bytes(), 0o400)?;
-        write_atomic(&cert_path, cert_pem.as_bytes(), 0o444)?;
+    match fs::read_to_string(&cert_path) {
+        Ok(cert_pem) => return Ok((cert_pem, fs::read_to_string(&key_path)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    Ok((fs::read_to_string(&cert_path)?, fs::read_to_string(&key_path)?))
+    // A key without its certificate may be the one that others know this machine by: put aside, never written over.
+    if key_path.try_exists()? {
+        fs::rename(&key_path, dir.join(format!("tls.key.{}", URL_SAFE_NO_PAD.encode(random::<9>()?))))?;
+    }
+    let (cert_pem, key_pem) = mint_leaf()?;
+    write_atomic(&key_path, key_pem.as_bytes(), 0o400)?;
+    write_atomic(&cert_path, cert_pem.as_bytes(), 0o444)?;
+    Ok((cert_pem, key_pem))
 }
 
 /// What signs this machine's worker requests to its Hub: the leaf's own FIPS 204 `ML-DSA-65`
@@ -241,6 +248,26 @@ mod tests {
     use super::*;
     use std::io::Read as _;
     use std::sync::Arc;
+
+    /// A certificate that can't be read is no reason for another key, and where there's none any more, the key that's left is put aside.
+    #[cfg(unix)]
+    #[test]
+    fn a_machines_key_is_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("tls.crt"), dir.path().join("tls.key"));
+        let made = leaf_in(dir.path()).unwrap();
+        fs::rename(&cert, dir.path().join("kept")).unwrap();
+        std::os::unix::fs::symlink(&cert, &cert).unwrap();
+        assert!(leaf_in(dir.path()).is_err());
+        assert_eq!(fs::read_to_string(&key).unwrap(), made.1);
+        fs::rename(dir.path().join("kept"), &cert).unwrap();
+        assert_eq!(leaf_in(dir.path()).unwrap(), made);
+
+        fs::remove_file(&cert).unwrap();
+        let next = leaf_in(dir.path()).unwrap();
+        assert!(next != made && next == leaf_in(dir.path()).unwrap());
+        assert!(fs::read_dir(dir.path()).unwrap().any(|file| fs::read_to_string(file.unwrap().path()).unwrap() == made.1));
+    }
 
     #[test]
     fn minted_leaf_completes_live_rustls_tls13_handshake_and_signs() {
