@@ -420,7 +420,7 @@ export class Scene {
     const waits = held.waits = Boolean(!held.shown && main?.local && !main.handle?.texture && !main.handle?.failed && !main.next?.failed)
     card.root.visible = !frame.hidden.has(name) && !waits && faded > 0
     if (card.root.visible) held.shown = true
-    card.pin(Math.max(0.0001, frame.camera.zoom), env.titleSize)
+    card.pin(env.titleSize)
     const onScreen = card.root.visible
       && node.bounds.x + node.bounds.w > screen.x
       && node.bounds.x < screen.x + screen.w

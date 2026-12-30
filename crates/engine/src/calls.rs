@@ -3381,7 +3381,7 @@ mod wasm_invocable_tests {
         let native_gen = crate::catalog::Generation {
             identity: "gen-native-test".into(),
             package: klein.package.into(),
-            version: api::RELEASE.into(),
+            version: api::release().into(),
             application: klein.application.into(),
             native_executor: Some(crate::native_executor::NativeExecutor::Strassen(script.clone())),
             dependencies: vec![],

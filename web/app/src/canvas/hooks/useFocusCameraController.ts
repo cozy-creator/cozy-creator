@@ -9,7 +9,7 @@ import type { CanvasStore } from "../CanvasStore"
 import { room, seen } from "../room"
 import { focusedAssetPath } from "../focusedRename"
 import type { Box } from "../graph"
-import { aspectOf, bodyBox, HEAD, shownOf, takingOf } from "../shown"
+import { aspectOf, bodyBox, HEAD, onlyFailed, shownOf, takingOf } from "../shown"
 import { keys, stepZoom, ZOOMS, type ZoomItem } from "../ZoomControl"
 import {
   computeFocusViewport,
@@ -163,6 +163,7 @@ export function useFocusCameraController({
         newTimeline: undefined,
         tabBadge: undefined,
         focusedShotId: undefined,
+        backTo: undefined,
         characterLook: undefined,
         characterDraft: undefined,
         characterPreview: undefined,
@@ -194,6 +195,7 @@ export function useFocusCameraController({
               newTimeline: undefined,
               tabBadge: undefined,
               focusedShotId: undefined,
+              backTo: undefined,
               characterLook: undefined,
               characterDraft: undefined,
               characterPreview: undefined,
@@ -226,7 +228,7 @@ export function useFocusCameraController({
           const chat = Boolean(store.chatOf(cmd.name))
           const onChat = opensOnChat(view)
           const isTimeline = onChat || hasTimeline(view)
-          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character && !isTimeline
+          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character && !isTimeline && !onlyFailed(view)
           if (words) {
             store.focusing = cmd.name
             store.ensureDraftForLive(cmd.name)

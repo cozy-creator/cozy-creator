@@ -147,10 +147,7 @@ fn block_on<F: std::future::Future>(until: Option<Instant>, wait: F) -> Option<F
 
 /// `f`, which may wait, with this runtime worker's other tasks handed on first.
 fn off_the_workers<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
-        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
-        _ => f(),
-    }
+    crate::store::blocking(f)
 }
 
 trait MountHandle: Send {

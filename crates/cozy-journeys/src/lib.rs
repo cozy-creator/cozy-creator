@@ -74,7 +74,7 @@ pub enum Command {
 #[derive(Parser, Debug)]
 #[command(
     name = "cozy-journeys",
-    version = ::api::VERSION,
+    version = ::api::version(),
     about = "Run real end-to-end Cozy CLI & AI-agent user journeys (zero mocks)"
 )]
 pub struct Cli {

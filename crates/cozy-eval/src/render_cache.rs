@@ -20,7 +20,7 @@ pub(crate) struct ProvenanceKey {
     /// Canonical render-affecting inputs only (no host paths, no git commit,
     /// no machine/cozy_bin/rewriter runtime environment, no judge-only rubric fields).
     pub(crate) input_key: String,
-    /// Live-render runtime environment key (`api::VERSION`, `api::COMMIT`, `git_sha`,
+    /// Live-render runtime environment key (`api::version()`, `api::commit()`, `git_sha`,
     /// `machine`, `cozy_bin`, and Arm 3 Calcifer/rewriter identity).
     pub(crate) runtime_key: String,
 }
@@ -133,7 +133,7 @@ pub(crate) fn input_key(canonical_inputs: impl Serialize) -> Result<String> {
 }
 
 pub(crate) fn runtime_key(runtime_env: impl Serialize) -> Result<String> {
-    let bytes = serde_json::to_vec(&("render-runtime-v1", api::VERSION, api::COMMIT, runtime_env))?;
+    let bytes = serde_json::to_vec(&("render-runtime-v1", api::version(), api::commit(), runtime_env))?;
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 

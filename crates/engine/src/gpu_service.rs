@@ -13561,6 +13561,14 @@ mod option_b_pool_tests {
             }
             keep_u.join().unwrap();
 
+            // A load answers before the scheduler's thread has put the model on its list.
+            let listed = |plan: &Plan| {
+                let since = Instant::now();
+                while pool.level(&plan.construction) != Some(Level::Gpu) && since.elapsed().as_secs() < 30 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            listed(&local_plan);
             let members_u = pool.members("u");
             assert_eq!(members_u.len(), 2);
             assert!(
@@ -13605,6 +13613,7 @@ mod option_b_pool_tests {
                 "other local warm set stalled on hanging base_store ({:?})",
                 t0.elapsed()
             );
+            listed(&other_local_plan);
             assert_eq!(pool.members("v"), vec![(Level::Gpu, "")]);
             assert_eq!(pool.level(&other_local_plan.construction), Some(Level::Gpu));
 

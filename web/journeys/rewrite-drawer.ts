@@ -216,7 +216,7 @@ test("size and shape are read from the words, and what's set by hand counts", as
     // Nobody has read the words yet, so nothing says what they'll make.
     state.chosen = { aspect_ratio: "16:9", megapixels: 7.91015625 }
     await expect(corner).toHaveText("Auto")
-    await expect(size).toHaveText("Auto")
+    await expect(size).toHaveText("Auto MP")
     await prompt.click()
     await page.keyboard.type("A red lighthouse, wide, in 4K.")
     await expect(chips).toHaveText(["16:9", "8 MP"])
@@ -370,6 +370,8 @@ test("a new H3 box opens on its words, and on a timeline only if somebody asks f
     const plan = "Three shots of a harbor at dawn."
     await film.locator(".director-composer [contenteditable]").click()
     await page.keyboard.type(plan)
+    // No Qwen4 here to answer it, which is said before the page is opened anew, or after, or to nobody.
+    health.expectAnswer("POST", /^\/v1\/projects\/[^/]+\/assets\/film\/director$/, 503)
     await page.keyboard.press("Enter")
     const log = film.getByRole("log", { name: "Director conversation" })
     await expect(log).toContainText(plan)

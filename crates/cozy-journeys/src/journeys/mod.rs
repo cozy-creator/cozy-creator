@@ -155,7 +155,7 @@ pub async fn run_suite(config: &HarnessConfig, selected: &[JourneyId]) -> SuiteS
             Err(err) => {
                 return SuiteSummary {
                     verdict: "FAIL".into(),
-                    version: ::api::VERSION.to_owned(),
+                    version: ::api::version().to_owned(),
                     started_utc,
                     duration_ms: suite_started.elapsed().as_millis() as u64,
                     total: selected.len(),
@@ -211,7 +211,7 @@ pub async fn run_suite(config: &HarnessConfig, selected: &[JourneyId]) -> SuiteS
                 drop(isolated_home);
                 return SuiteSummary {
                     verdict: "FAIL".into(),
-                    version: ::api::VERSION.to_owned(),
+                    version: ::api::version().to_owned(),
                     started_utc,
                     duration_ms: suite_started.elapsed().as_millis() as u64,
                     total: selected.len(),
@@ -278,7 +278,7 @@ pub async fn run_suite(config: &HarnessConfig, selected: &[JourneyId]) -> SuiteS
     let failed = reports.len() - passed;
     SuiteSummary {
         verdict: if failed == 0 { "PASS" } else { "FAIL" }.into(),
-        version: ::api::VERSION.to_owned(),
+        version: ::api::version().to_owned(),
         started_utc,
         duration_ms: suite_started.elapsed().as_millis() as u64,
         total: reports.len(),

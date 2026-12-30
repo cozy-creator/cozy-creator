@@ -19,19 +19,12 @@ const SHOWN_MS = 15_000
 /** What's typed settles this long before the estimate is asked again. */
 export const SETTLE_MS = 600
 
-/** An estimate's time, from 15 s, or that nothing says. `length`: for a video of how many seconds, where that isn't chosen yet. */
+/** An estimate's time, from 15 s, where one is known. `length`: for a video of how many seconds, where that isn't chosen yet. */
 export function TimeNote({ estimate, length }: { estimate?: BoxEstimate; length?: number }) {
   if (!estimate) return null
   const machine = estimate.machine === "local" ? "this computer" : estimate.machine
   const where = estimate.card ? `${machine}'s ${estimate.card}` : machine
-  if (estimate.run_ms == null) {
-    return estimate.faster ? null : (
-      <span className="render-time" role="note" aria-label="Render time" title={`Nothing has timed it on ${where} yet`}>
-        No time known yet
-      </span>
-    )
-  }
-  if (estimate.run_ms < SHOWN_MS) return null
+  if (estimate.run_ms == null || estimate.run_ms < SHOWN_MS) return null
   return (
     <span className="render-time" role="note" aria-label="Render time" title={`Typical time on ${where}, once it starts${length === undefined ? "" : `. The length is chosen from your prompt as it's rewritten, and a longer video takes longer`}`}>
       {about(estimate.run_ms)}{length !== undefined && ` for ${length} s`}

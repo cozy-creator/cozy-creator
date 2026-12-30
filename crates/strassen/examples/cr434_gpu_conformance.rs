@@ -310,7 +310,7 @@ fn detect_git_sha() -> String {
     {
         return sha.trim().to_owned();
     }
-    if let Some(sha) = option_env!("STRASSEN_GIT_SHA")
+    if let Some(sha) = option_env!("COZY_COMMIT")
         && !sha.trim().is_empty()
         && sha.trim() != "unknown"
     {

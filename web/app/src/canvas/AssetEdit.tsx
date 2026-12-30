@@ -291,8 +291,10 @@ function ChoiceField(props: Drawn) {
   const options = withHeld(listed, held)
   const at = options.findIndex((option) => JSON.stringify(option) === JSON.stringify(held))
   const unset = field.placeholder ?? "Auto"
-  const unsetChoice = field.auto && automatic === undefined
-  if (options.length + Number(unsetChoice) <= 4) {
+  // One that needn't be chosen says Auto, not nothing.
+  const unsetChoice = automatic === undefined && (field.auto || (!field.required && field.default == null))
+  // Side by side only where the tool says whether it has Auto: a panel's narrow, and a menu fits everywhere.
+  if (field.auto !== undefined && options.length + Number(unsetChoice) <= 4) {
     return (
       <div className="slide" role="radiogroup" aria-label={label}>
         <span className="ctl-name">{field.label}</span>

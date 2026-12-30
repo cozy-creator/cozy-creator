@@ -42,7 +42,7 @@ async fn a_failure_names_the_needed_cozy_only_where_it_can_be_why() {
         let reason = outcome.reason.unwrap();
         (reason.message, reason.detail)
     };
-    let lacks = format!("acme/lantern says it needs Cozy 99.0.0 or newer, and this is Cozy {}", ::api::RELEASE);
+    let lacks = format!("acme/lantern says it needs Cozy 99.0.0 or newer, and this is Cozy {}", ::api::release());
     let unchanged = ("It ended.".to_owned(), String::new());
     assert_eq!(said("lantern", "failed", "wasm_instantiate_failed"), (format!("{lacks}."), "It ended.".into()));
     assert_eq!(said("lantern", "failed", "wasm_trap"), (format!("It crashed. {lacks}, which may be why."), "It ended.".into()));

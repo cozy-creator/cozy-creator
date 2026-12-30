@@ -433,6 +433,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "build-stamp"
+version = "0.30.0-dev"
+dependencies = [
+ "api",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -798,6 +805,7 @@ name = "cozy"
 version = "0.30.0-dev"
 dependencies = [
  "api",
+ "build-stamp",
  "calcifer",
  "cli",
  "cozy-runtime",
@@ -825,6 +833,7 @@ version = "0.30.0-dev"
 dependencies = [
  "api",
  "base64",
+ "build-stamp",
  "clap",
  "hex",
  "jiff",
@@ -857,6 +866,7 @@ dependencies = [
  "api",
  "axum",
  "base64",
+ "build-stamp",
  "clap",
  "cozy-model-catalog",
  "flate2",
@@ -950,6 +960,14 @@ dependencies = [
  "tracing-subscriber",
  "varena",
  "wat",
+]
+
+[[package]]
+name = "cozy-runtime-program"
+version = "0.30.0-dev"
+dependencies = [
+ "build-stamp",
+ "cozy-runtime",
 ]
 
 [[package]]

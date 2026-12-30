@@ -2,7 +2,7 @@ import { Container, Graphics, Rectangle, Sprite, Texture, TilingSprite } from "p
 import { glimpseOf, isRenderAsked, isRenderCanceling } from "../CanvasStore"
 import type { CropRect } from "../cropMath"
 import type { Box } from "../graph"
-import { BODY, FAR, HEAD, nameTopOf, SMALL, SUB_ROW, TITLE, TRASH_TOP, UNDER, UNTOOL, hexOf, shownOf } from "../shown"
+import { BODY, HEAD, nameTopOf, SMALL, SUB_ROW, TITLE, TRASH_TOP, UNDER, hexOf, shownOf } from "../shown"
 import { onlyHere } from "../pageFiles"
 import { mentionRoleOf } from "../ranges"
 import { chipWords, withMentions } from "../text"
@@ -10,7 +10,7 @@ import { pictureBox, type Presentation, type SceneNode, type ScenePicture } from
 import type { LatentHandle, Media, MediaHandle, MediaSource, VideoHandle } from "./Media"
 import { ellipsis, Label, type LabelStyle, width, wrap } from "./text"
 
-export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "untool" | "dot" | "waits" | "collapse" | "detach" | "more"
+export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "dot" | "waits" | "collapse" | "detach" | "more"
 export interface Hit { name: string; part: Part }
 
 /** Every colour comes from the page's tokens (tokens.css), read once per theme. */
@@ -58,9 +58,6 @@ export class CardView {
   private meter?: { track: Graphics; bar: Graphics }
   private labels = new Container()
   private parts = new Map<Part, Container>()
-  /** The X beside a box's tool that takes it off (Paul, 11-16: "You are not deleting anything; you are closing it"): drawn in screen
-   *  pixels, a 10 px glyph in a 28 px hit area at every zoom, where it sits after the tool's name. */
-  private untool = { glyph: new Graphics(), at: null as { x: number; y: number } | null, limit: 0, color: -1, inked: -1 }
   private titlePin: { baseSize: number; left: number } | null = null
   private texts = new Map<string, Label>()
   private pictures = new Map<string, Picture>()
@@ -81,7 +78,7 @@ export class CardView {
     this.ground.eventMode = this.ink.eventMode = "none"
     this.pixels.eventMode = this.labels.eventMode = "none"
     this.root.addChild(this.pulseLayer, this.ground, this.pixels, this.ink, this.meterLayer, this.labels)
-    for (const part of ["body", "title", "delete", "cancel", "corner", "untool", "dot", "waits", "collapse", "detach", "more"] as Part[]) {
+    for (const part of ["body", "title", "delete", "cancel", "corner", "dot", "waits", "collapse", "detach", "more"] as Part[]) {
       const area = new Container({ eventMode: "static" })
       area.hitArea = new Rectangle(0, 0, 0, 0)
       area.cursor = part === "corner" ? "nwse-resize" : part === "body" || part === "dot" ? "default" : "pointer"
@@ -89,10 +86,6 @@ export class CardView {
       this.parts.set(part, area)
       this.root.addChild(area)
     }
-    const untool = this.parts.get("untool")!
-    untool.hitArea = new Rectangle(-UNTOOL.hit / 2, -UNTOOL.hit / 2, UNTOOL.hit, UNTOOL.hit)
-    this.untool.glyph.eventMode = "none"
-    untool.addChild(this.untool.glyph)
   }
 
   get picture() { return this.pictures.get("main") }
@@ -157,7 +150,6 @@ export class CardView {
     this.drawn.chips = []; this.drawn.controls = []; this.drawn.parts.clear(); this.drawn.meter = null; this.drawn.dot = null; this.drawn.unseen = null; this.drawn.orbit = null
     for (const area of this.parts.values()) area.visible = false
     const label = (key: string, text: string, x: number, y: number, room: number, style: LabelStyle, lines = 1) => { used.add(key); return this.label(key, text, x, y, room, style, env, lines) }
-    this.untool.at = null
     this.titlePin = null
 
     if (show.entity) {
@@ -218,7 +210,7 @@ export class CardView {
         if (!far) label("progress", show.progress.state, body.x + 12, body.y + body.h / 2 - BODY / 2, body.w - 24, { size: BODY, color: colors.ink, bold: true })
       }
       this.header(show, node, state, w, far, colors, label, env)
-      if (!far) this.under(show, body, w, colors, label, env.zoom)
+      if (!far) this.under(show, body, w, colors, label)
     }
     if (show.progress?.fraction !== undefined && !isRenderCanceling(node.view) && !["canceling", "canceled", "failed"].includes(show.progress.phase)) {
       const meter = { x: body.x, y: body.y, w: body.w * Math.min(0.99, show.progress.fraction), h: Math.min(body.h, 3 / env.zoom) }
@@ -226,8 +218,7 @@ export class CardView {
       this.drawn.meter = meter
     }
     this.hot(node, body, colors)
-    this.untool.color = colors.mute
-    this.pin(env.zoom, env.titleSize)
+    this.pin(env.titleSize)
     if (state.dropTarget) this.dashed(this.ink, { x: body.x - 4, y: body.y - 4, w: body.w + 8, h: body.h + 8 }, colors.ember, 2 / Math.min(1, env.zoom))
     this.area("body", body)
     const canResize = Boolean(node.view.asset) && !far && !show.entity && !show.collapsed
@@ -346,17 +337,12 @@ export class CardView {
   }
 
   /** Under a box at rest (cl-932, cl-898): its tool and shape; while it renders, where and how long, then what it's doing with Cancel. */
-  private under(show: Presentation, body: Box, w: number, colors: Palette, label: LabelFn, zoom: number) {
+  private under(show: Presentation, body: Box, w: number, colors: Palette, label: LabelFn) {
     let y = body.y + body.h + UNDER.gap
     if (show.tool || show.shape || show.from) {
       const shape = show.shape ? Math.min(w * 0.5, width(show.shape, SMALL)) : 0
-      // Room for the X after the tool's name at the farthest zoom this line is drawn at.
-      // The tool's name leaves its X the room it takes on screen at this zoom (the line isn't drawn under 45%).
-      const room = w - shape - 10 - (show.tool ? (UNTOOL.gap + UNTOOL.hit) / Math.max(zoom, FAR) : 0)
-      this.untool.limit = w - shape - 10
-      const said = ellipsis([show.tool, show.from].filter(Boolean).join(" · "), room, SMALL)
-      label("tool", said, 0, y, room, { size: SMALL, color: colors.mute })
-      if (show.tool) this.untool.at = { x: width(said, SMALL), y: y + UNTOOL.middle }
+      const room = w - shape - 10
+      label("tool", ellipsis([show.tool, show.from].filter(Boolean).join(" · "), room, SMALL), 0, y, room, { size: SMALL, color: colors.mute })
       if (shape) label("shape", ellipsis(show.shape, shape, SMALL), w - shape, y, shape, { size: SMALL, color: colors.mute })
       y += UNDER.line
     }
@@ -703,39 +689,15 @@ export class CardView {
     sprite.position.set(body.x + (body.w - sprite.width) / 2, body.y + (body.h - sprite.height) / 2)
   }
 
-  /** The X beside the tool and the zoom-gesture title scale, updated in place with no redraw or re-rasterization. */
-  pin(zoom: number, liveTitleSize?: number) {
-    if (liveTitleSize !== undefined && this.titlePin) {
-      const titleLabel = this.texts.get("title")
-      if (titleLabel && titleLabel.view.visible) {
-        const ratio = liveTitleSize / this.titlePin.baseSize
-        if (titleLabel.view.scale.x !== ratio) titleLabel.view.scale.set(ratio)
-        const ty = nameTopOf(liveTitleSize)
-        if (titleLabel.view.y !== ty) titleLabel.view.position.set(this.titlePin.left, ty)
-      }
-    }
-    const area = this.parts.get("untool")!, at = this.untool.at
-    if (!at || !this.root.visible || !this.input?.node.view.asset?.tool) {
-      area.visible = false
-      this.drawn.parts.delete("untool")
-      this.drawn.controls = this.drawn.controls.filter((one) => one.part !== "untool")
-      return
-    }
-    const unit = 1 / Math.max(zoom * this.root.scale.x, 0.0001)
-    if (this.untool.inked !== this.untool.color) {
-      this.untool.inked = this.untool.color
-      const half = UNTOOL.glyph / 2, glyph = this.untool.glyph
-      glyph.clear().moveTo(-half, -half).lineTo(half, half).moveTo(half, -half).lineTo(-half, half).stroke({ width: 1.5, color: this.untool.color, cap: "round" })
-    }
-    area.visible = true
-    area.scale.set(unit)
-    // After the tool's name, never into the shape beside it.
-    area.position.set(Math.min(at.x + (UNTOOL.gap + UNTOOL.hit / 2) * unit, this.untool.limit - (UNTOOL.hit / 2) * unit), at.y)
-    const box = { x: area.x - (UNTOOL.hit / 2) * unit, y: at.y - (UNTOOL.hit / 2) * unit, w: UNTOOL.hit * unit, h: UNTOOL.hit * unit }
-    this.drawn.parts.set("untool", box)
-    const control = this.drawn.controls.find((one) => one.part === "untool")
-    if (control) control.box = box
-    else this.drawn.controls.push({ part: "untool", box })
+  /** The zoom gesture's title scale, updated in place with no redraw or re-rasterization. */
+  pin(liveTitleSize: number) {
+    if (!this.titlePin) return
+    const title = this.texts.get("title")
+    if (!title?.view.visible) return
+    const ratio = liveTitleSize / this.titlePin.baseSize
+    if (title.view.scale.x !== ratio) title.view.scale.set(ratio)
+    const y = nameTopOf(liveTitleSize)
+    if (title.view.y !== y) title.view.position.set(this.titlePin.left, y)
   }
 
   /** What's held over a box that takes it (app.css .card.hot): an ember outline 2px off it, in a soft 6px ember halo. The selection and the
@@ -927,7 +889,7 @@ export class CardView {
     const rect = area.hitArea as Rectangle
     rect.x = box.x; rect.y = box.y; rect.width = box.w; rect.height = box.h
     this.drawn.parts.set(part, box)
-    if (part === "delete" || part === "cancel" || part === "untool" || part === "collapse" || part === "detach") this.drawn.controls.push({ part, box })
+    if (part === "delete" || part === "cancel" || part === "collapse" || part === "detach") this.drawn.controls.push({ part, box })
   }
 
   private corners(graphics: Graphics, box: Box, color: number, alpha = 0.65) {
@@ -979,7 +941,6 @@ export class CardView {
     this.drawn.controls = []
     this.drawn.parts.clear()
     this.drawn.meter = this.drawn.dot = this.drawn.unseen = this.drawn.orbit = null
-    this.untool.at = null
     this.titlePin = null
     this.signature = ""
     this.shown = undefined

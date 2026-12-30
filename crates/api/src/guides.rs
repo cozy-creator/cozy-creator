@@ -611,7 +611,7 @@ mod tests {
             "guides": [
                 {
                     "package": "_/flux.3-klein",
-                    "release": crate::RELEASE,
+                    "release": crate::release(),
                     "family": "flux3-klein",
                     "summary": klein_builtin.summary,
                     "prompting": klein_manifest["prompting"],

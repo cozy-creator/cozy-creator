@@ -191,7 +191,6 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
           return <figure key={key} hidden={Boolean(single && single !== key)} data-take={take.label}>
             <figcaption>
               <strong>{take.label}</strong>
-              {index === 0 && <span>Guide</span>}
               {take.approved && <span>Approved</span>}
               {index > 0 && <button type="button" className="iconb" aria-label={`Remove ${take.label} from comparison`}
                 onClick={() => change(takes.filter((item) => item !== take))}><Icon name="close" /></button>}

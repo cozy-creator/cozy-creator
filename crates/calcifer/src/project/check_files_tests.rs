@@ -92,7 +92,7 @@ async fn runs_whose_input_is_damaged_end() {
     let stage = || crate::stage(&inputs, &v1::RunSpec::default(), &[crate::StagedInput { path: made.clone(), digest, length: 300 }], &[]).unwrap();
     vault::locking_tests::silent_machine(&api, "away", temp.path().join("away.key")).await;
     // As every engine does, it takes small files together.
-    let node = v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::RELEASE.into(), capabilities: vec![v1::node_cap::OBJECTS_BATCH.into()], ..Default::default() };
+    let node = v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::release().into(), capabilities: vec![v1::node_cap::OBJECTS_BATCH.into()], ..Default::default() };
     api.machines.stream_test_frame("away", v1::StatusFrame { node, ..Default::default() });
     let send = async |objects: Vec<(::api::ids::Digest, u64)>| {
         let run = asked_as(&api, &root, Some("away"), None, objects);
