@@ -32,7 +32,7 @@ import { useCoveredTyping } from "./coveredTyping"
 import { reloadWhenSafe, useReloadHold } from "./reload"
 import { useUpdateEnds } from "../panels/library/updating"
 import { order as rentalOrder } from "../panels/machines/order"
-import { projectPath, ProjectReadableProvider, rememberProject, useProjectId, useTo } from "./project"
+import { goneKey, projectPath, ProjectReadableProvider, rememberProject, useProjectId, useTo } from "./project"
 import { opened, useByUse } from "./projectUse"
 export { useProjectId, useTo } from "./project"
 
@@ -170,9 +170,20 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
   const making = useSignal(asked)
   const naming = useSignal(newFolder)
   // A tab opens its project at once: its address is known from the list, so the page never waits on it, blank (cl-980).
-  useEffect(() => { for (const row of list?.projects ?? []) rememberProject(queries, row) }, [list, queries])
+  useEffect(() => {
+    for (const row of list?.projects ?? []) {
+      rememberProject(queries, row)
+      // It's back.
+      if (!row.away && queries.getQueryData(goneKey(row.id))) {
+        queries.removeQueries({ queryKey: goneKey(row.id), exact: true })
+        void queries.invalidateQueries({ queryKey: ["project", row.id] })
+        void queries.invalidateQueries({ queryKey: ["canvas", row.id] })
+      }
+    }
+  }, [list, queries])
   const [count, setCount] = useState(Number.POSITIVE_INFINITY)
-  const order = useByUse(list?.projects ?? [])
+  // One that isn't reachable has no tab, unless it's the one shown.
+  const order = useByUse(list?.projects ?? []).filter((row) => !row.away || row.id === id)
   const room = useRef<HTMLDivElement>(null)
   const strip = useRef<HTMLElement>(null)
   const beside = useRef<HTMLSpanElement>(null)

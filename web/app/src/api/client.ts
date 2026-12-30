@@ -850,6 +850,11 @@ export class Client {
     return this.write("DELETE", project(id), undefined)
   }
 
+  /** One that isn't reachable now goes from the list; its folder is left as it is. */
+  unlistProject(id: string): Promise<ProjectMoved> {
+    return this.write("DELETE", `${project(id)}/listing`, undefined)
+  }
+
   /** What a render of `names` on this computer alone would do poorly, a line a tool. */
   fit(id: string, names: string[], made?: With): Promise<Fit> {
     return this.write("POST", `${project(id)}/fit`, { names, with: made })
