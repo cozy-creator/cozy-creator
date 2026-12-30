@@ -517,7 +517,7 @@ replaced?: Replaced | null, };
 /**
  * The model that would have suited a take better, where Auto took another: that one isn't on its computer, or has no room there.
  */
-export type AutoBetter = { tool: string, 
+export type AutoBetter = { tool: string,
 /**
  * What a person reads of it: `MiniMax-H3-Image would suit this better and takes 57 GB.`
  */

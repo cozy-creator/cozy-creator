@@ -102,8 +102,12 @@ async fn found(api: &Arc<Api>, hub: &str, on: &[On], plan: &AutoRoutePlan, boxed
         Value::Object(params.collect())
     });
     let made = plan.made();
-    let models = fit::checkpoints(api, hub, &package, &function, &made, Some(&request), None).await;
     let here = on.iter().any(On::is_local) && api.machines.frame("local").is_some_and(|frame| fit::all_on(&package, &function, &made, &request, &frame));
+    // The Hub is asked nothing about what's all here.
+    let models = match here && on.iter().all(On::is_local) {
+        true => vec![],
+        false => fit::checkpoints(api, hub, &package, &function, &made, Some(&request), None).await,
+    };
     let interface = package.interface();
     let gpu = interface.callables.iter().find(|callable| callable.name == function).is_some_and(|callable| interface.needs_gpu(callable));
     let named = package.estimated(&function);

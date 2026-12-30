@@ -225,6 +225,8 @@ pub(crate) const MAX_DIGEST_CHECKPOINTS: usize = 12;
 pub(crate) const MAX_DIGEST_LORAS: usize = 12;
 /// How many tools Qwen4 may name.
 const MAX_NAMED: usize = 3;
+/// What it chooses for one of them that suits the others too.
+const FRAMING: [&str; 4] = ["aspect_ratio", "megapixels", "duration", "duration_s"];
 /// Maximum LoRAs accepted from a single routing decision.
 const MAX_SELECTED_LORAS: usize = 12;
 /// Sampling temperature for structured JSON routing calls.
@@ -1114,7 +1116,7 @@ use api::param_inference::sanitize_tool_param_value as sanitize_param_value;
 ///
 /// Validates raw Qwen4-35B output against `candidates`, `catalog`, `full_tools`, and `input`:
 /// 1. `tool` must be in `candidates` (else all of them count, in the fixed order, + warning). `others`
-///    that are follow it, without its checkpoint and LoRAs but with what its `params` they take.
+///    that are follow it, with no more of it than the size and length it chose.
 /// 2. `checkpoint` must match an available `CatalogCheckpoint` (`role == "model"`) with a
 ///    compatible `family` for the chosen tool (else dropped to tool default + warning).
 /// 3. `loras` keeps only available `CatalogLora`s (`role == "lora"`) with matching `family`,
@@ -1160,10 +1162,10 @@ pub(crate) fn validate_and_finalize_plans(
     }
     let plans = (ranked.into_iter().enumerate())
         .map(|(at, chosen)| {
-            // Its checkpoint, LoRAs and reason are the first one's own.
+            // Its checkpoint, LoRAs, reason and speed are the first one's own; the size and length of what's asked aren't.
             let raw = match at {
                 0 => raw.clone(),
-                _ => RawRouteDecision { params: raw.params.clone(), ..Default::default() },
+                _ => RawRouteDecision { params: raw.params.clone().into_iter().filter(|(field, _)| FRAMING.contains(&field.as_str())).collect(), ..Default::default() },
             };
             finalized(raw, if at == 0 || first.is_none() { warnings.clone() } else { vec![] }, router_model.clone(), input, chosen, catalog, full_tools)
         })
@@ -1456,6 +1458,7 @@ pub(crate) struct PreparedAutoRoute {
     pub(crate) catalog: ToolCatalog,
     pub(crate) full_tools: Vec<Tool>,
     pub(crate) candidates: Vec<CatalogTool>,
+    pub(crate) known: HashMap<String, Known>,
     pub(crate) system: String,
     pub(crate) user: String,
     pub(crate) input: RouteInput,
@@ -1551,6 +1554,7 @@ pub(crate) async fn prepare_route_with_api(
         catalog,
         full_tools,
         candidates,
+        known,
         system,
         user,
         input,
@@ -1588,7 +1592,9 @@ pub(crate) async fn route(
         biased;
         answered = vlm::complete_chat_with_execution(backend, chat_req) => answered,
         () = async {
-            crate::project::auto::read_ahead(api, &prepared.hub, &prepared.candidates, &prepared.input.original_prompt).await;
+            let mut absent = prepared.candidates.clone();
+            absent.retain(|tool| !prepared.known.get(&tool.id).is_some_and(|known| known.here));
+            crate::project::auto::read_ahead(api, &prepared.hub, &absent, &prepared.input.original_prompt).await;
             std::future::pending().await
         } => unreachable!("it only reads beside the question"),
     };
@@ -2240,10 +2246,11 @@ mod tests {
             let ranked = validate_and_finalize_plans(raw, None, &input, &candidates, &catalog, &tools).unwrap();
             (ranked.judged, ranked.plans.iter().map(|plan| plan.model_key.clone()).collect::<Vec<_>>(), ranked.plans)
         };
-        let (judged, keys, plans) = ranked(r#"{"tool":"flux.3-klein/image","checkpoint":"studio/anime-klein","params":{"aspect_ratio":"16:9"},"rationale":"Crisp.",
+        let (judged, keys, plans) = ranked(r#"{"tool":"flux.3-klein/image","checkpoint":"studio/anime-klein","params":{"aspect_ratio":"16:9","turbo":false},"rationale":"Crisp.",
             "others":["flux.3-klein/image","none/such","ideogram-4-6/image","qwen-image-2/image","p-h3-image/generate"]}"#);
         assert_eq!((judged, keys), (true, vec!["flux.3-klein/image@studio/anime-klein".to_owned(), "ideogram-4-6/image".into(), "qwen-image-2/image".into()]));
         assert!(plans.iter().all(|plan| plan.params["aspect_ratio"] == "16:9"));
+        assert_eq!(plans.iter().map(|plan| plan.params.contains_key("turbo")).collect::<Vec<_>>(), [true, false, false]);
         assert_eq!((plans[1].provenance.rationale.as_deref(), &plans[1].provenance.warnings), (None, &vec![]));
 
         for unread in ["I would take a good one.", r#"{"tool":"none/such","others":["flux.3-klein/image"]}"#] {
