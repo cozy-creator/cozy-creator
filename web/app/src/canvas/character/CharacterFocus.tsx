@@ -319,13 +319,8 @@ function Focus({ name, view, character }: Props & { character: Character }) {
           <div className="character-draft"><Status name={name} view={view} /></div>
         ) : (
           <div className="character-draft">
-<<<<<<< origin/rc/0.30.0
             {!isBase && <h2>{look.name}</h2>}
             {isBase ? <p>Add photos that show one person alone. Two sheets are made from them, one of the whole figure and one of the face, so that this person looks the same wherever you mention them.</p> : (
-=======
-            <h2>{isBase ? "Prepare Character" : look.name}</h2>
-            {isBase ? <p>Add photos to create both sheets. Use one clear foreground person per photo.</p> : (
->>>>>>> HEAD
               <textarea key={look.id} aria-label="Look instructions" rows={3}
                 placeholder="Describe the new Look…" value={look.prompt} onBlur={save}
                 onKeyDown={(e) => {
