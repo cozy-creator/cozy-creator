@@ -2809,6 +2809,35 @@ fn what_stays_of_an_encrypted_folder_is_not_taken_for_readable() {
     fs::set_permissions(&closed, PermissionsExt::from_mode(0o700)).unwrap();
     delete(part).unwrap();
     assert!(!part.exists());
+    // All of it can go but the folder itself: it's empty then, and counts as gone.
+    let part = home.path().join("closed/part");
+    fs::create_dir_all(part.join(BACKING)).unwrap();
+    fs::set_permissions(part.parent().unwrap(), PermissionsExt::from_mode(0o500)).unwrap();
+    assert!(delete(&part).is_err() && part.exists() && emptied(&part).unwrap());
+    fs::set_permissions(part.parent().unwrap(), PermissionsExt::from_mode(0o700)).unwrap();
+}
+
+/// A stage copied while its view was open holds that view's files unencrypted. While any of them can't be deleted, the stage is readable,
+/// also when it's asked again.
+#[cfg(unix)]
+#[test]
+fn what_stays_of_a_view_in_an_encrypted_folder_is_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() { return; }
+    let home = tempfile::tempdir().unwrap();
+    let staged = home.path().join("stage");
+    let view = staged.join(RUNTIME_DIR).join("one/view");
+    fs::create_dir_all(staged.join(BACKING)).unwrap();
+    fs::create_dir_all(view.join("closed")).unwrap();
+    fs::write(staged.join(RUNTIME_DIR).join("owner"), RUNTIME_MARKER).unwrap();
+    fs::write(view.join("closed/clip.mp4"), CLIP).unwrap();
+    fs::set_permissions(view.join("closed"), PermissionsExt::from_mode(0o300)).unwrap();
+    assert!(readable_part(&staged));
+    for _ in 0..2 { assert!(take_down(&staged).is_err() && !view.exists() && readable_part(&staged)); }
+    let left = fs::read_dir(&staged).unwrap().map(|entry| entry.unwrap().path().join("closed")).find(|at| at.exists()).unwrap();
+    fs::set_permissions(left, PermissionsExt::from_mode(0o700)).unwrap();
+    take_down(&staged).unwrap();
+    assert!(!staged.exists());
 }
 
 /// Once a decryption is through, or an encryption undone, a folder of it that can't be deleted keeps nobody out of the project. It moves

@@ -5845,9 +5845,15 @@ fn copied_open(root: &FsPath) -> Vec<PathBuf> {
     fs::read_dir(root.join(RUNTIME_DIR)).into_iter().flatten().flatten().filter_map(|runtime| copied_view(&runtime.path())).collect()
 }
 
+/// Whether `part` says that what's in it needs its keys.
+fn sealed(part: &FsPath) -> bool { part.join(BACKING).exists() || part.join(KEYBAG_FILE).exists() }
+
+/// What was copied of a view, on its way out with its stage ([`take_down`]).
+const LEAVING: &str = ".vault-view-";
+
 fn readable_part(part: &FsPath) -> bool {
-    let sealed = part.join(BACKING).exists() || part.join(KEYBAG_FILE).exists();
-    (!sealed || !copied_open(part).is_empty()) && holds_files(part).unwrap_or(true)
+    let leaving = || fs::read_dir(part).into_iter().flatten().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(LEAVING) && !emptied(&entry.path()).unwrap_or(false));
+    (!sealed(part) || !copied_open(part).is_empty() || leaving()) && holds_files(part).unwrap_or(true)
 }
 
 /// What in the project's folder came with a copy of it and needs no keys, and what it is.
@@ -6026,13 +6032,13 @@ fn undeleted(folder: &FsPath, why: impl std::fmt::Display) -> Error {
 /// Deletes `folder` of Cozy's own, also with a read-only one in it: a project's keep their modes. If a part stays of one that was encrypted,
 /// it still says so: [`readable_part`] would take that part for files that need no keys (cl-1930).
 fn delete(folder: &FsPath) -> std::io::Result<()> {
-    let sealed = [BACKING, KEYBAG_FILE].iter().any(|sign| folder.join(sign).exists());
+    let was_sealed = sealed(folder);
     let deleted = match fs::remove_dir_all(folder) {
         #[cfg(unix)]
         Err(why) if why.kind() == std::io::ErrorKind::PermissionDenied => open_up(folder).and_then(|()| fs::remove_dir_all(folder)),
         deleted => deleted,
     };
-    if sealed && deleted.is_err() { let _ = fs::create_dir(folder.join(BACKING)); }
+    if was_sealed && deleted.is_err() && !sealed(folder) && !emptied(folder).unwrap_or(true) { let _ = fs::create_dir(folder.join(BACKING)); }
     deleted
 }
 
@@ -6055,7 +6061,7 @@ fn open_up(folder: &FsPath) -> std::io::Result<()> {
 
 fn take_down(staged: &FsPath) -> Result<(), Error> {
     // What was copied of a stage's view goes with the stage: never by its own path, which a view still mounted would refuse.
-    retire_views(staged, |view| fs::rename(view, staged.join(fresh())).map_err(io))?;
+    retire_views(staged, |view| fs::rename(view, staged.join(format!("{LEAVING}{}", fresh()))).map_err(io))?;
     delete(staged).map_err(io)
 }
 
