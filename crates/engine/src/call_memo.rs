@@ -64,7 +64,7 @@ pub(crate) fn of(
     }
     let mut files: Vec<_> = files.iter().map(|f| json!([f.input_id, f.digest, f.media_type])).collect();
     files.sort_by_key(|file| file.to_string());
-    let mut computation = json!({"operation": operation, "environment": generation.environment, "cozy": api::VERSION,
+    let mut computation = json!({"operation": operation, "environment": generation.environment, "cozy": api::version(),
         "request": checkpoints(request), "files": files, "attention": attention, "models": models});
     // A lane asked is part of what ran, whatever the Hub would pick.
     if !lane.is_empty() {

@@ -259,9 +259,9 @@
   color: var(--mute);
   font: var(--small) / 1.4 var(--sans);
 }
-.take-details-refs {
-  display: flex;
+.take-details-row .take-details-refs {
   flex-direction: column;
+  align-items: flex-start;
   gap: 2px;
 }
 .take-details-refs-skipped {

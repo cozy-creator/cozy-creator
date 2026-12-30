@@ -53,7 +53,7 @@ fn run(flags: &Flags) -> io::Result<()> {
     let pre_warnings = ::api::env::sanitize_daemon_process("machine", lifetime == Lifetime::Rental)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message.clone()))?;
     // Where this binary was started from, before anything can rename another over it.
-    if let Err(error) = platform::exe::record(::api::VERSION) {
+    if let Err(error) = platform::exe::record(::api::version()) {
         eprintln!("cannot record this binary's launch path ({error}): it never activates another");
     }
     let _ = crate::registry::publish_discovered_runtime_schema_hashes();

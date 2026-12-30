@@ -489,6 +489,9 @@ body:has(.focus-viewport:not([data-entering])) .canvas-root {
 .focus-card.has-refs > .here-under {
   grid-column: 2;
 }
+.focus-card > .here-under:has(> .here-all:empty) {
+  display: none;
+}
 /* Dedicated Left Reference Assets Column in Focus mode (non-edit references only). Opaque/tinted surface so nothing blurs over playing video (B6). */
 .focus-references {
   align-self: start;

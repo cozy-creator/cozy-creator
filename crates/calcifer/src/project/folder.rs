@@ -2731,10 +2731,17 @@ impl Folder {
         if acting(id).is_some() {
             return change();
         }
-        crate::store::blocking(|| self.act_outer(id, change, synced))
+        // Only this is compiled anew for each `change`: there are hundreds, and all else an act does is the same for each.
+        let (mut change, mut answer) = (Some(change), None);
+        self.act_outer(id, &mut || Ok(answer = Some(change.take().expect("called once")()?)), synced)?;
+        Ok(answer.expect("an act that didn't fail has its answer"))
     }
 
-    fn act_outer<R>(&self, id: usize, change: impl FnOnce() -> Result<R, Error>, synced: bool) -> Result<R, Error> {
+    fn act_outer(&self, id: usize, change: &mut dyn FnMut() -> Result<(), Error>, synced: bool) -> Result<(), Error> {
+        crate::store::blocking(|| self.act_in_turn(id, change, synced))
+    }
+
+    fn act_in_turn(&self, id: usize, change: &mut dyn FnMut() -> Result<(), Error>, synced: bool) -> Result<(), Error> {
         let asked = Instant::now();
         let mut turn = self.writer_turn()?;
         let (began, wait_ms) = (Instant::now(), ms(asked));
@@ -2763,7 +2770,7 @@ impl Folder {
         };
         // What it said it answers, taken whether it commits or not: a failed act's words go with it.
         let said = super::keyed::answer_now();
-        let answer = done?;
+        done?;
         let mut act = Rc::try_unwrap(act).unwrap_or_else(|_| panic!("an act outlives its turn"));
         let mut after = act.base.clone();
         let changed = [act.written.borrow().is_some(), act.canvas.borrow().is_some(), act.lock.borrow().is_some(), act.walk.borrow().is_some(), act.measured.borrow().is_some()];
@@ -2793,7 +2800,7 @@ impl Folder {
         extra.answer = said;
         extra.packages = self.shared.packages.get().cloned();
         if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.director_turns.is_empty() && extra.director_turns_gone.is_empty() && extra.director_turn_ids_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
-            return Ok(answer);
+            return Ok(());
         }
         // A document decoded in it, or by its history since, at the heads it began from: the commit needn't decode it again.
         if act.base.crdt.is_none() {
@@ -2850,7 +2857,7 @@ impl Folder {
         if wait_ms + held_ms >= SLOW_MS {
             info!(phase = "project_write", seq = seq.unwrap_or_default(), wait_ms, held_ms);
         }
-        saved.map(|()| answer).map_err(|why| disk_failed(&why))
+        saved.map_err(|why| disk_failed(&why))
     }
 
     part!(reading_written, writing_written, written, Written);
@@ -4530,7 +4537,7 @@ async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile, told: T
     };
     let mut sink = |at: u64, frame: &[u8]| {
         within(at.saturating_add(frame.len() as u64))?;
-        let mut write_io = || -> std::io::Result<()> {
+        let write_io = || -> std::io::Result<()> {
             let file = temp.as_file_mut();
             if at != written {
                 file.seek(SeekFrom::Start(at))?;
@@ -4541,13 +4548,7 @@ async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile, told: T
             file.write_all(frame)?;
             Ok(())
         };
-        let result = match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(write_io)
-            }
-            _ => write_io(),
-        };
-        if let Err(e) = result {
+        if let Err(e) = crate::store::blocking(write_io) {
             return Err(Refusal { code: Code::IO_FAILED, detail: e.to_string() });
         }
         if !rehash {

@@ -48,12 +48,12 @@ pub fn cozy_req(document: &Value) -> Option<&str> {
 
 /// What `document`'s package says it needs of cozy that this one isn't, in words (`package_manifest::lacked_cozy`).
 pub fn lacked_cozy(document: &Value) -> Option<String> {
-    crate::package_manifest::lacked_cozy(cozy_req(document)?, crate::RELEASE)
+    crate::package_manifest::lacked_cozy(cozy_req(document)?, crate::release())
 }
 
 /// Why `package`'s `release`, which lacks `cozy` in words, isn't installed here.
 pub fn uninstallable(package: &str, release: &str, cozy: &str) -> String {
-    format!("{} {release} needs {cozy}, and this is Cozy {}, so it isn't installed", package.trim_start_matches("_/"), crate::RELEASE)
+    format!("{} {release} needs {cozy}, and this is Cozy {}, so it isn't installed", package.trim_start_matches("_/"), crate::release())
 }
 
 /// The application label for an already selected executor. A package can use another

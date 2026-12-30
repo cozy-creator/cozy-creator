@@ -193,7 +193,7 @@ use tokio::sync::{Notify, broadcast};
 use tracing::{info, warn};
 
 use crate::{
-    store::RunJournal,
+    store::{blocking, RunJournal},
     api::{Api, Refusal, parse},
     compaction::Room,
     placement::{self, Offer},
@@ -3654,17 +3654,6 @@ fn kept_files(doc: &Doc, lock: &Lock) -> BTreeSet<String> {
         kept.extend(unread.flat_map(|version| &version.hashes).cloned());
     }
     kept
-}
-
-/// Runs blocking disk/SQLite work via `block_in_place` on a multi-thread Tokio runtime (preserving
-/// `tokio::task_local!` bindings such as `keyed::CLAIM` and `history::EDITING`), or directly otherwise.
-fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
-        }
-        _ => f(),
-    }
 }
 
 /// What's unread of the walk. Refused while a run that only that may know of is going, or its file has yet to land.

@@ -82,7 +82,7 @@ pub(crate) fn supervise(
         Err(error) => return Err(error),
     }
     // The launch path, never `current_exe()`: the next service is the binary an update put there.
-    let program = platform::exe::record(::api::VERSION)?.path.clone();
+    let program = platform::exe::record(::api::version())?.path.clone();
     let arguments: Vec<std::ffi::OsString> = ::api::env::own_arguments().collect();
     let mut failures_before_ready = 0;
     loop {

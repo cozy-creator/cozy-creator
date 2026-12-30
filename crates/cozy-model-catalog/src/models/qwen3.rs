@@ -37,7 +37,7 @@ pub struct CaptionInput {
     pub presence_penalty: Option<f64>,
     #[cozy(advanced)]
     pub seed: Option<u64>,
-    #[cozy(advanced)]
+    #[cozy(hidden)]
     pub draft_policy: Option<String>,
 }
 

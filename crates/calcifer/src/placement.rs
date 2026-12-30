@@ -1207,7 +1207,7 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
         return Err(format!("it isn't working ({})", broken.message));
     }
     // Any version takes work (cl-1069); one on an older minor this computer may move is updated first, and placed once it's done.
-    let own = api::RELEASE;
+    let own = api::release();
     if update
         && !same_minor(&frame.node.version, own)
         && !rc_version()

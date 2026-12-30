@@ -257,8 +257,8 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
         node: v1::NodeStatus {
             protocol_version: v1::NODE_PROTOCOL_VERSION,
             worker_id: identity.authority.worker_id.clone(),
-            version: ::api::VERSION.into(),
-            commit: api::COMMIT.into(),
+            version: ::api::version().into(),
+            commit: api::commit().into(),
             dev: identity.updates.dev(),
             capabilities,
             executor_backend: crate::native_executor::status_executor_backend().into(),
@@ -679,7 +679,7 @@ mod tests {
         fs::create_dir_all(engine_dir.join("update")).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
         // Mark this rental as a dev machine so `accepts_source()` is exercised on Linux dev builds.
-        fs::write(engine_dir.join("binary-dev"), ::api::VERSION).unwrap();
+        fs::write(engine_dir.join("binary-dev"), ::api::version()).unwrap();
 
         let store = crate::storage::open(&store_dir).unwrap();
         let engine = crate::execution::Engine::open(&engine_dir, store).unwrap();
@@ -689,7 +689,7 @@ mod tests {
             .with_strassen_dirs(bin_dir.clone(), bin_dir.clone());
         let updates = Updates::open(paths.clone(), engine, Some(lifecycle), None).unwrap();
 
-        if cfg!(target_os = "linux") && ::api::prerelease::dev(::api::VERSION) {
+        if cfg!(target_os = "linux") && ::api::prerelease::dev(::api::version()) {
             assert!(updates.accepts_source());
         }
 

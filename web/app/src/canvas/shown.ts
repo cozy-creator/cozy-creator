@@ -56,10 +56,21 @@ export const latestSucceededVersion = (asset?: Pick<Asset, "prefixes"> | null): 
 export const isDraftMode = (node: NodeRecord | undefined): boolean =>
   Boolean(node?.ui.hereWords || node?.ui.characterDraft)
 
-/** The failed version currently being inspected in Focus, or null unless explicitly selected via `ui.viewed`. */
+/** The last failed take of a box that has nothing else to show, nor anything on its way: Focus opens on it, as it says why, with the ways out. None once the
+ *  box says a newer reason, such as a retry that no machine took, which is no take. A timeline shows itself. */
+export function onlyFailed(node: NodeRecord): (VersionPrefix & { failure: ErrorBody }) | null {
+  const { asset } = node
+  if (!asset || asset.timeline || asset.fields?.character || valueIn(node, "video_timeline") != null) return null
+  if (asset.standing === "making" || node.ui.queued || isRenderAsked(node) || shownOf(node)) return null
+  const last = asset.prefixes?.at(-1)
+  if (asset.failure && asset.failure.message !== last?.failure?.message) return null
+  return last?.failure ? (last as VersionPrefix & { failure: ErrorBody }) : null
+}
+
+/** The failed version inspected in Focus: the one chosen in its row, else the last where nothing else is there to show. */
 export function viewedFailedVersion(node: NodeRecord): (VersionPrefix & { failure: ErrorBody }) | null {
   if (isDraftMode(node) || watched(node)) return null
-  if (node.ui.viewed === undefined) return null
+  if (node.ui.viewed === undefined) return node.ui.here ? onlyFailed(node) : null
   const found = takeScope(node).versions.find((held) => held.number === node.ui.viewed)
   return found?.failure ? (found as VersionPrefix & { failure: ErrorBody }) : null
 }

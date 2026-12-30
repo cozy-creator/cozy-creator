@@ -236,7 +236,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
       <References view={view} refs={refs} />
 
       <main className="character-main canvas-control">
-        <div className="character-tabs" role="tablist" aria-label="Looks">
+        {(selected || character.looks.length > 1) && <div className="character-tabs" role="tablist" aria-label="Looks">
           {character.looks.map((item) => renaming === item.id && look === item ? (
             <input key={item.id} autoFocus aria-label="Look name" defaultValue={item.name}
               onFocus={(e) => e.target.select()} onBlur={(e) => rename(e.currentTarget.value)}
@@ -264,9 +264,8 @@ function Focus({ name, view, character }: Props & { character: Character }) {
           ))}
           {!isBase && <button type="button" className="iconb" aria-label="Rename Look" title="Rename Look"
             onClick={() => setRenaming(look.id)}><Icon name="edit" /></button>}
-          <button type="button" className="iconb" aria-label="Create Look" disabled={!selected}
-            title={selected ? "Create Look" : "Prepare the Character first"} onClick={addLook}><Icon name="plus" /></button>
-        </div>
+          {selected && <button type="button" className="tb" title="The same person in other clothes" onClick={addLook}><Icon name="plus" />New look</button>}
+        </div>}
 
         {failedTake && !draft && !watchingPending && view.asset ? (
           <>
@@ -316,14 +315,21 @@ function Focus({ name, view, character }: Props & { character: Character }) {
               <Status name={name} view={view} />
             </div>
           </div>
+        ) : watchingPending && !draft ? (
+          <div className="character-draft"><Status name={name} view={view} /></div>
         ) : (
           <div className="character-draft">
+<<<<<<< origin/rc/0.30.0
+            {!isBase && <h2>{look.name}</h2>}
+            {isBase ? <p>Add photos that show one person alone. Two sheets are made from them, one of the whole figure and one of the face, so that this person looks the same wherever you mention them.</p> : (
+=======
             <h2>{isBase ? "Prepare Character" : look.name}</h2>
             {isBase ? <p>Add photos to create both sheets. Use one clear foreground person per photo.</p> : (
+>>>>>>> HEAD
               <textarea key={look.id} aria-label="Look instructions" rows={3}
                 placeholder="Describe the new Look…" value={look.prompt} onBlur={save}
                 onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !waiting && !(watchingPending && !draft) && canPrepare) {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !waiting && canPrepare) {
                     e.preventDefault()
                     prepare()
                   }
@@ -335,10 +341,10 @@ function Focus({ name, view, character }: Props & { character: Character }) {
             )}
             {!isBase && !hasSource && <p>Select a take in {source?.name ?? "the starting Look"} first.</p>}
             <Status name={name} view={view} />
-            {!waiting && !(watchingPending && !draft) && (
+            {!waiting && (
               <button type="button" className="tb primary"
                 disabled={!canPrepare}
-                onClick={prepare}>{isBase ? "Prepare Character" : "Generate"}</button>
+                onClick={prepare}>{isBase ? "Prepare Character" : "Render"}</button>
             )}
             {take && (
               <button className="tb" type="button" onClick={() => {

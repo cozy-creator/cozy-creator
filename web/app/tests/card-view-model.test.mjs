@@ -183,7 +183,6 @@ function derive(view, overrides = {}) {
     drawn: true,
     cropping: false,
     editTargetImg: null,
-    draftCount: 0,
     hasRefs: false,
     ...overrides,
   })
@@ -254,6 +253,18 @@ describe("cardViewModel pure helpers", () => {
       ui: { here: true, viewed: 2 },
     })
     assert.equal(canCropOwnImage(failedImg), false)
+  })
+
+  it("a box with nothing but a failure shows it, and another try on its way or a timeline doesn't", () => {
+    const failed = { number: 1, failure: { kind: "runtime", code: "version_failed", message: "out of memory" } }
+    const asset = (more = {}) => makeAsset({ kind: "image", tool: IMAGE_TOOL.id, prefixes: [failed], ...more })
+    const shows = (more, ui = {}) => derive(makeNode({ asset: asset(more), ui: { here: true, hereWords: false, ...ui } })).surface.kind
+    assert.equal(shows(), "failed_take")
+    assert.notEqual(shows({ standing: "making" }), "failed_take")
+    assert.equal(shows({ failure: failed.failure }), "failed_take")
+    assert.notEqual(shows({ failure: { ...failed.failure, code: "machine_unreachable", message: "no machine answers" } }), "failed_take", "a retry that wasn't sent says a newer reason")
+    assert.notEqual(shows({}, { hereWords: true }), "failed_take")
+    assert.notEqual(shows({ kind: "video", tool: "minimax-h3", fields: { video_timeline: {} } }), "failed_take")
   })
 
   it("resolveInspectedVersion returns viewed failed/shown version and ignores stale cropping when non-croppable", () => {
@@ -377,7 +388,6 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
       initialRect: savedFrame,
     })
     assert.equal(vmExternal.isCropping, true)
-    assert.equal(vmExternal.editMode, true)
     assert.equal(vmExternal.frameAspect, 1600 / 900)
     assert.deepEqual(vmExternal.framePixels, { width: 1600, height: 900 })
     assert.equal(vmExternal.footerRoom, 0)
@@ -408,7 +418,6 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vmTool.surface.shown.height, 800)
     assert.equal(vmTool.surface.canOutpaint, true)
     assert.equal(vmTool.isCropping, true)
-    assert.equal(vmTool.editMode, false)
     assert.equal(vmTool.footerRoom, 0)
     assert.equal(vmTool.showTakeDetails, false)
     assert.equal(vmTool.inspectedVersion, undefined)
@@ -442,10 +451,9 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.deepEqual(vm.surface, { kind: "image_editing", editTarget: target })
     assert.equal(vm.editing, true)
     assert.equal(vm.canCrop, true)
-    assert.equal(vm.editMode, true)
     assert.equal(vm.frameAspect, 1.5)
     assert.deepEqual(vm.savedFramePill, {
-      label: "Edit frame",
+      label: "Expanded",
       dimensions: "1500×1000",
       canAdjust: true,
     })
@@ -460,7 +468,7 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     })
     const vmLocked = derive(lockedNode, { editTargetImg: target })
     assert.deepEqual(vmLocked.savedFramePill, {
-      label: "Outpaint · Interior locked",
+      label: "Expanded · picture kept",
       dimensions: "1500×1000",
       canAdjust: true,
     })
@@ -484,7 +492,7 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     })
     const vmCrop = derive(cropNode)
     assert.deepEqual(vmCrop.savedFramePill, {
-      label: "Crop frame",
+      label: "Cropped",
       dimensions: "400×300",
       canAdjust: false,
     })
@@ -658,7 +666,6 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vmView.showTakeDetails, true)
     assert.equal(vmView.inspectedVersion, 1)
     assert.equal(vmView.showAssetEdit, false)
-    assert.equal(vmView.showTakeName, true)
     assert.equal(vmView.footerRoom, 0)
   })
 
@@ -685,7 +692,6 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     const vmAudioView = derive(audioViewing)
     assert.deepEqual(vmAudioView.surface, { kind: "media_card", editing: false, isWatching: false })
     assert.equal(vmAudioView.showBar, true)
-    assert.equal(vmAudioView.showTakeName, true)
     assert.equal(vmAudioView.showUnder, true)
 
     const fileNode = makeNode({
@@ -738,7 +744,6 @@ describe("deriveCardViewModel: strict mode precedence and guards", () => {
     const viewingNode = makeNode({ asset: baseAsset, ui: { here: true, hereWords: false } })
     const vmViewingCrop = derive(viewingNode, { cropping: true, editTargetImg: target })
     assert.equal(vmViewingCrop.surface.kind, "crop_own_image")
-    assert.equal(vmViewingCrop.editMode, false)
   })
 
   it("stale cropping=true on a non-croppable image falls back cleanly to image_viewing with isCropping=false", () => {
@@ -784,16 +789,14 @@ describe("deriveCardViewModel: strict mode precedence and guards", () => {
     assert.equal(vm.showCorner, false)
   })
 
-  it("draft takes keep hasTakes=true even before any version lands", () => {
-    const importedImg = makeNode({
-      asset: makeAsset({ kind: "image" }),
-    })
-    assert.equal(derive(importedImg, { draftCount: 0 }).hasTakes, false)
-    assert.ok(classesOf(derive(importedImg, { draftCount: 0 })).has("has-no-takes"))
+  it("a box with a model has its row of takes before any lands, and one without has none", () => {
+    const without = derive(makeNode({ asset: makeAsset({ kind: "image" }) }))
+    assert.equal(without.hasTakes, false)
+    assert.ok(classesOf(without).has("has-no-takes"))
 
-    const withDraft = derive(importedImg, { draftCount: 1 })
-    assert.equal(withDraft.hasTakes, true)
-    assert.ok(!classesOf(withDraft).has("has-no-takes"))
+    const withModel = derive(makeNode({ asset: makeAsset({ kind: "image", tool: IMAGE_TOOL.id }) }))
+    assert.equal(withModel.hasTakes, true)
+    assert.ok(!classesOf(withModel).has("has-no-takes"))
   })
 })
 

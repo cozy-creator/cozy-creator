@@ -1,10 +1,8 @@
-import { useRef, useState } from "react"
+import { useRef } from "react"
 import { Icon } from "../../ui/Icon"
-import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import { AssetEdit } from "../AssetEdit"
 import { autoWords, type CardViewModel, compactAutoWords, shapeFallback } from "../cardViewModel"
-import { carryOnMove } from "../carry"
 import { useCanvasStore } from "../context"
 import { fieldsOf } from "../controls"
 import { AsksNotice, NoRoomNotice } from "../NoRoom"
@@ -15,31 +13,9 @@ import { Segments } from "../Segments"
 import { activeTakeOf, ratioOf, shownOf, valuesOf } from "../shown"
 import { isRenderAsked, type NodeRecord } from "../state"
 import { TakeDetails } from "../TakeDetails"
-import { chipWords, piecesOf, rowsIn, took } from "../text"
+import { piecesOf, rowsIn, took } from "../text"
 import { RunsLine } from "../RunsLine"
 import { ToolLine } from "../ToolLine"
-
-/** The take shown, as words mention it: `<Kyogre_3.2>`, its one name. A click copies it; dragged onto a box or into a prompt it's a mention,
- *  as a box dragged is. */
-function TakeName({ view }: { view: NodeRecord }) {
-  const number = shownOf(view)?.number
-  const [copied, setCopied] = useState(false)
-  if (!view.asset || number === undefined) return null
-  const name = `${view.localName}.${number}`
-  return (
-    <div className="take-name">
-      <button
-        type="button"
-        className="chip canvas-control"
-        title={`Copy <${name}>`}
-        onPointerDown={(event) => carryOnMove(event.nativeEvent, { name }, event.currentTarget)}
-        onClick={() => void navigator.clipboard?.writeText(`<${name}>`).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600) }, () => here(`<${name}>`))}
-      >
-        {copied ? "Copied" : chipWords(name)}
-      </button>
-    </div>
-  )
-}
 
 /** The rows of a group that adds up, each as wide as it lasts, or a cut's pieces. Read only: a row goes to the box's words, a piece plays from there. */
 function Bar({ view, name }: { view: NodeRecord; name: string }) {
@@ -273,7 +249,6 @@ export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord
                 {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}
                 {vm.showAssetEdit && <AssetEdit name={name} view={view} editing={vm.editing} />}
                 {vm.showAssetEdit && <RunsLine name={name} view={view} />}
-                {vm.showTakeName && <TakeName view={view} />}
                 {vm.showStatus && <Status view={view} name={name} />}
               </>
             )}

@@ -686,13 +686,18 @@ pub(crate) const READERS: usize = 8;
 
 /// Runs a blocking operation via `block_in_place` when on a multi-thread Tokio runtime,
 /// or directly when on a current-thread runtime or outside Tokio.
+///
+/// `block_in_place` is only called on one type of closure: for each it's called on, the compiler makes a copy of what Tokio does to start a task.
 pub(crate) fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
+    fn run(f: &mut dyn FnMut()) {
+        match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+            _ => f(),
         }
-        _ => f(),
     }
+    let (mut f, mut done) = (Some(f), None);
+    run(&mut || done = Some(f.take().expect("called once")()));
+    done.expect("it ran")
 }
 
 /// The store's read connections. WAL lets each read while the writer commits.
@@ -2556,11 +2561,7 @@ impl Store {
     /// Waiting for a reader, loading rows and opening private records may block on I/O.
     /// Hand the async worker back before taking one, as writes do before their commit.
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let read = || f(&self.readers.take());
-        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(read),
-            _ => read(),
-        }
+        blocking(|| f(&self.readers.take()))
     }
 
     /// `trial` is of a copy of this one: it ends as soon as the copy would keep what this one lets go of.
@@ -2690,10 +2691,7 @@ impl Store {
             }
             Ok(value)
         };
-        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(commit),
-            _ => commit(),
-        }
+        blocking(commit)
     }
 
     /// What the write under `key` answered, if it was kept.
