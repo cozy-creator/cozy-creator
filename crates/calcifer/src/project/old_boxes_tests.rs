@@ -7,7 +7,7 @@
 //! what is another then is meant so, and written down with its reason (`on_purpose.json`).
 //!
 //! The boxes of other models (`others` in `boxes.json`) are put into that project before it's opened, and what they sent is from the RC before a box held a
-//! model, `fd017ba3b2`.
+//! model, `fd017ba3b2`. Among them, for what a box names (cl-1919): as many pictures as Klein takes, one frame of a clip, a part of one, and a Character.
 use std::{collections::BTreeMap, path::Path as FsPath, sync::Arc, time::{Duration, Instant}};
 
 use api::{calcifer::goes::{Goes, segment_seed}, machine as v1};
@@ -21,7 +21,7 @@ use crate::{api::Api, store::{RunFilter, RunJournal as _, RunRow}};
 const SAVED: &[u8] = include_bytes!("old_boxes/0.30.0-rc.768.zip");
 const BOXES: &str = include_str!("old_boxes/boxes.json");
 const SENT: &str = include_str!("old_boxes/sent.json");
-/// What differs on purpose once a box's timeline was saved again: by render, why, and each field with what it is now.
+/// What differs on purpose, mostly once a box's timeline was saved again: by render, why, and each field with what it is now.
 const ON_PURPOSE: &str = include_str!("old_boxes/on_purpose.json");
 const ENHANCER: &str = "prompt-enhancer/";
 /// Nothing more is on its way once this passes without a new run.
@@ -135,7 +135,12 @@ async fn sent(case: String, mut ask: Value, how: How) -> Value {
         let said = held.to_string();
         for (name, held) in others.as_object().unwrap().iter().filter(|(name, _)| **name == case || said.contains(&format!("<{name}>"))) {
             let (tool, fields) = held.as_object().unwrap().iter().next().unwrap();
-            super::folder::Folder::at(&dir).edit(|written| written.added(name, tool, fields.as_object().unwrap())).unwrap();
+            let fields = fields.as_object().unwrap();
+            super::folder::Folder::at(&dir).edit(|written| match tool.is_empty() {
+                // With the takes that it has: a look typed anew may have none.
+                true => written.restored(super::written::Boxed { id: "project-000000000000000000000000000ce9e5".into(), name: name.clone(), fields: fields.clone().into_iter().collect(), at: None }),
+                false => written.added(name, tool, fields).map(drop),
+            }).unwrap();
         }
     }
     let mut held = vec![];
@@ -302,7 +307,7 @@ fn old_boxes_go_as_they_did() {
                 let mut fields = BTreeMap::new();
                 differs("", &by_function(&before[ask["as"].as_str().unwrap_or(case)]), &by_function(&now), &mut fields);
                 all.insert(render.clone(), now);
-                let meant = if *how == How::AsItWas { &Value::Null } else { &on_purpose[&render]["fields"] };
+                let meant = &on_purpose[&render]["fields"];
                 for at in meant.as_object().into_iter().flat_map(Map::keys).filter(|at| !fields.contains_key(*at)) {
                     said.push(format!("{render}{at}\n    goes as it did, though it's written down as another on purpose"));
                 }

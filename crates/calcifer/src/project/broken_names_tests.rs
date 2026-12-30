@@ -1,6 +1,7 @@
 //! A name in a box's words that doesn't work is refused before anything is queued, and its box says so (cl-1919).
 use std::{sync::Arc, time::Duration};
 
+use axum::extract::{Path, Query, State};
 use serde_json::{Value, json};
 
 use super::{Project, deleted_tests::Page, folder::{File, Files, Version}, model, now_ms, plain_tests::deep};
@@ -30,8 +31,8 @@ fn written(page: &Page, name: &str, tool: &str, fields: Value) {
 }
 
 async fn row(page: &Page, name: &str) -> Value {
-    let project: Value = serde_json::from_str(&page.ask("GET", "", Value::Null).await).unwrap();
-    project["assets"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap().clone()
+    let read = super::state(State(page.api.clone()), Path(page.project.id.clone()), Query(super::Read { assets: true })).await.unwrap().0;
+    serde_json::to_value(read).unwrap()["assets"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap().clone()
 }
 
 /// What box `name` says at rest of why it can't be rendered.

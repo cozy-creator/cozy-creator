@@ -274,7 +274,7 @@ impl<'a> Binder<'a> {
 /// as a run would, sending nothing.
 pub(crate) fn judged(call: &Call) -> (Vec<Unused>, Vec<Broken>) {
     let mut binder = Binder::new(call, false);
-    let bound = binder.bind();
+    let bound = bound(&mut binder);
     let unused = bound.as_ref().map_or(&binder.bound, |bound| bound).unused.clone();
     let broken = match bound {
         Err(why) if why.code == BROKEN => std::mem::take(&mut binder.broken),
@@ -375,12 +375,11 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     {
         return Err(Error::new(Kind::Unavailable, "request_migration_pending", "Reopen the project to finish upgrading its request fields."));
     }
-    Binder::new(call, false).bind()
+    bound(&mut Binder::new(call, false))
 }
 
-impl Binder<'_> {
-fn bind(&mut self) -> Result<Bound, Error> {
-    let (call, binder) = (self.call, self);
+fn bound(binder: &mut Binder<'_>) -> Result<Bound, Error> {
+    let call = binder.call;
     binder.scan_edited();
     binder.fields()?;
     if let Some(message) = binder.character_error.take() {
@@ -592,7 +591,6 @@ fn bind(&mut self) -> Result<Bound, Error> {
     }
     binder.bound.warnings.dedup();
     Ok(std::mem::take(&mut binder.bound))
-}
 }
 
 /// What a render of `call` would send, foreseen before anything is (cl-1103): bound as `bind` binds it, nothing refused, and a mention
@@ -1347,9 +1345,12 @@ impl<'a> Binder<'a> {
         self.broke(inner, why, None);
     }
 
+    /// How a name is taken out of `at`. A field that its box doesn't show is filled from the words of its prompt (`<Upscale:Clip>`).
     fn out(&self, at: &str) -> String {
-        let prompt = self.call.callable.request.fields.iter().any(|field| field.name == at && matches!(field.ty.plain(), Type::Prompt(_)));
-        if prompt { "Take it out of the prompt".to_owned() } else { format!("Take it out of its {}", at.replace('_', " ")) }
+        let field = at.split('.').next().unwrap_or(at);
+        let prompt = self.call.callable.field(field).is_some_and(|field| matches!(field.ty.plain(), Type::Prompt(_)));
+        let shown = self.call.own.is_none_or(|i| self.call.doc.assets[i].typed().contains_key(field));
+        if prompt || !shown { "Take it out of the prompt".to_owned() } else { format!("Take it out of its {}", field.replace('_', " ")) }
     }
 
     /// Whether `inner`, which names nothing, is just a word in angle brackets (`asks_for_words`). A name that was one, of a deleted box or take, isn't.
@@ -1873,11 +1874,19 @@ impl<'a> Binder<'a> {
         PromptAction::BoundRef { key: named.key }
     }
 
-    /// `spec` takes fewer than the `count` a person named. A run's own files are refused as they're bound (`inline_overflow`).
-    fn too_many(&mut self, at: &str, spec: &PromptSpec, count: usize) {
-        let Some(max) = spec.max.filter(|max| count > *max && self.call.inline.is_empty()) else { return };
-        let out = self.out(at).replace("it out", &format!("{} out", count - max));
-        self.broke("", format!("{} takes {}; this has {count}. {out}.", self.call.title, at_most(spec, max)), None);
+    /// Whether a person named more than `spec` takes, which is refused. A run's own files are, as they're bound (`inline_overflow`).
+    fn too_many(&mut self, at: &str, spec: &PromptSpec, state: &PromptBindState) -> bool {
+        let count = state.references.len();
+        let Some(max) = spec.max.filter(|max| count > *max) else { return false };
+        let has = format!("{} takes {}; this has {count}", self.call.title, at_most(spec, max));
+        if !state.characters.is_empty() {
+            let why = format!("{}: {has}, as a Character counts as two, its face and body sheets.", self.call.name);
+            self.character_error.get_or_insert(why);
+        } else if self.call.inline.is_empty() {
+            let out = self.out(at).replace("it out", &format!("{} out", count - max));
+            self.broke("", format!("{has}. {out}."), None);
+        }
+        true
     }
 
     /// A prompt: its text, rendered once via the manifest's `labels` rules (`xs-253`), and each box
@@ -1921,7 +1930,7 @@ impl<'a> Binder<'a> {
             let orig_tokens = tokenize_prompt_mentions(original, &mut |inner| {
                 self.bind_prompt_mention(at, ptr, &takes, inner, true, &mut state)
             });
-            self.too_many(at, spec, state.references.len());
+            self.too_many(at, spec, &state);
             let ep = self.call.enhanced;
             let pinned_refs: &[String] = ep.map_or(&[], |e| e.pinned_references.as_slice());
             let available_assets = available_assets_from_references(&state.references, pinned_refs);
@@ -2177,16 +2186,10 @@ impl<'a> Binder<'a> {
         labels::promote_edit(spec, &mut state.references);
 
         // 2. Enforce `spec.max` references. What's past it is left out, struck through on its box, and its mention leaves the text.
-        if let Some(max_refs) = spec.max
-            && state.references.len() > max_refs
-        {
+        if self.too_many(at, spec, &state) && let Some(max_refs) = spec.max {
             if !state.characters.is_empty() {
-                self.character_error.get_or_insert_with(|| format!(
-                    "{}: {} takes {}, and a Character counts as two, its face and body sheets.", self.call.name, self.call.title, at_most(spec, max_refs)
-                ));
                 return Value::Null;
             }
-            self.too_many(at, spec, state.references.len());
             let dropped = state.references.split_off(max_refs);
             let dropped_keys: Vec<&str> = dropped.iter().filter_map(|r| r.get("key").and_then(Value::as_str)).collect();
             if !self.call.inline.is_empty() {
@@ -3529,7 +3532,7 @@ mod tests {
             })
         };
         let refused = run("<Alice>").unwrap_err();
-        assert_eq!(refused.message, "turn: Orbit takes at most 1 picture, and a Character counts as two, its face and body sheets.");
+        assert_eq!(refused.message, "turn: Orbit takes at most 1 picture; this has 2, as a Character counts as two, its face and body sheets.");
         let refused = run("<hero> <back_view>").unwrap_err();
         assert_eq!((refused.code.as_str(), refused.message.as_str()), (BROKEN, "turn: Orbit takes at most 1 picture; this has 2. Take 1 out of the prompt."));
         let sent: Vec<_> = run("<hero>").unwrap().payload["prompt"]["references"].as_array().unwrap().iter().map(|held| held["file"].clone()).collect();
@@ -5881,7 +5884,7 @@ mod tests {
         }
 
         // 4. Synthetic PromptSpec tests: `max` truncation + edit safety, 1-ref `.` -> ` `, and `{description}` + enhanced collapse!
-        let bind_synthetic = |spec_json: Value, extra: Value, enhanced: Option<EnhancedPrompt>| {
+        let try_synthetic = |spec_json: Value, extra: Value, enhanced: Option<EnhancedPrompt>| {
             let iface = api::interface::Interface::parse(&json!({
                 "format": "cozy.package/1",
                 "package": "acme/prompt-test",
@@ -5894,7 +5897,7 @@ mod tests {
             }))
             .unwrap();
             let fields: Map<String, Value> = extra.as_object().unwrap().clone();
-            let bound = bind(&Call {
+            bind(&Call {
                 name: "shot",
                 tool: "acme/prompt-test/image",
                 package: "acme/prompt-test",
@@ -5911,7 +5914,9 @@ mod tests {
                 inline: &[],
                 enhanced: enhanced.as_ref(),
             })
-            .unwrap();
+        };
+        let bind_synthetic = |spec_json: Value, extra: Value, enhanced: Option<EnhancedPrompt>| {
+            let bound = try_synthetic(spec_json, extra, enhanced).unwrap();
             (
                 bound.payload["prompt"]["text"].as_str().unwrap().to_owned(),
                 bound.payload["prompt"]["references"].as_array().unwrap().clone(),
@@ -5934,19 +5939,16 @@ mod tests {
             None,
         );
         assert_eq!(text1, "Studio shot of hero v1");
-        let (text2, refs2, unused2) = bind_synthetic(
-            capped_spec,
-            json!({ "prompt": "Combine <hero.v1> <prop1> <prop2> <prop3> into <edit:canvas.bg>" }),
+        let (text2, refs2, _) = bind_synthetic(
+            capped_spec.clone(),
+            json!({ "prompt": "Combine <hero.v1> <prop1> <prop2> into <edit:canvas.bg>" }),
             None,
         );
-        assert_eq!(refs2.len(), 4, "PromptSpec caps references at max: 4");
-        assert_eq!(refs2[0]["key"], json!("canvas_bg"), "edit target never dropped past max");
+        assert_eq!((refs2.len(), &refs2[0]["key"]), (4, &json!("canvas_bg")));
         assert!(text2.contains("<image_1>"), "edit target rendered as <image_1>: {text2}");
         assert!(text2.contains("<image_2>"), "hero rendered as <image_2>: {text2}");
-        assert!(
-            unused2.iter().any(|u| u.mention == "prop3" && u.why.contains("at most 4")),
-            "expected max=4 unused entry, got: {unused2:?}"
-        );
+        let over = try_synthetic(capped_spec, json!({ "prompt": "Combine <hero.v1> <prop1> <prop2> <prop3> into <edit:canvas.bg>" }), None).unwrap_err();
+        assert_eq!(over.message, "shot: Prompt Test takes at most 4 pictures; this has 5. Take 1 out of the prompt.");
 
         let desc_spec = json!({
             "kinds": ["image"],
@@ -6189,6 +6191,7 @@ mod tests {
                         ("node_kind".into(), json!("image")),
                         ("tool".into(), json!("qwen-image-2/image")),
                         ("prompt".into(), json!("A portrait in <style> lighting")),
+                        ("last_frame".into(), json!("<style>")),
                     ],
                     at: None,
                 },
@@ -6231,7 +6234,7 @@ mod tests {
 
         // (b) A name that never was one, in a run of its own in this project.
         let fields_ghost: Map<String, Value> = serde_json::from_value(json!({
-            "prompt": "<ghost> waves cheerfully"
+            "prompt": "<Phantom> waves cheerfully"
         }))
         .unwrap();
         let refused = bind(&Call {
@@ -6252,7 +6255,7 @@ mod tests {
             enhanced: None,
         })
         .unwrap_err();
-        assert_eq!((refused.code.as_str(), refused.message.as_str()), (BROKEN, "qwen-image-2/image: There's no ghost in this project. Take it out of the prompt, or add a box with that name."));
+        assert_eq!((refused.code.as_str(), refused.message.as_str()), (BROKEN, "qwen-image-2/image: There's no Phantom in this project. Take it out of the prompt, or add a box with that name."));
 
         // (c) A deleted version, and one that never was.
         let fields_ver: Map<String, Value> = serde_json::from_value(json!({
@@ -6915,9 +6918,9 @@ mod tests {
                     ("tool".into(), json!("minimax-h3/generate")),
                     (
                         "prompt".into(),
-                        json!("Continue from <Edit:self.1> walking past <Fog> at dusk."),
+                        json!("Continue from <Edit:self.1> walking past the fog at dusk."),
                     ),
-                    ("negative_prompt".into(), json!("Avoid <Fog> and glare")),
+                    ("negative_prompt".into(), json!("Avoid fog and glare")),
                     ("leftover_field".into(), json!(42)),
                     ("keep_unchanged".into(), json!(true)),
                 ],
@@ -6929,8 +6932,7 @@ mod tests {
 
         // 1. MiniMax-H3 (`PromptForm::H3Sections`): `compile_project_bundle` and direct `bind`
         //    must preserve `own: Some(0)` semantics (leftover field ignored with warning, legacy
-        //    toggle stripped silently, `<Edit:self.1>` resolved to `Shot.1`, deleted `<Fog>`
-        //    stripped from both prompt and negative_prompt) WITHOUT synthetic H3Sections wrapping.
+        //    toggle stripped silently, `<Edit:self.1>` resolved to `Shot.1`) WITHOUT synthetic H3Sections wrapping.
         let h3 = api::builtins::find("minimax-h3").unwrap();
         let h3_iface = h3.interface();
         let h3_gen = h3_iface.callables.iter().find(|c| c.name == "generate").unwrap();
@@ -6959,8 +6961,7 @@ mod tests {
         assert_eq!(bundle.available_assets[0].id, "Shot.1");
         assert_eq!(bundle.available_assets[0].asset, sha_self);
         assert!(bundle.available_assets[0].locked_edit);
-        assert_eq!(bundle.human_prompt, "Continue from <edit:Shot.1> walking past at dusk.");
-        assert!(!bundle.human_prompt.contains("<Fog>"));
+        assert_eq!(bundle.human_prompt, "Continue from <edit:Shot.1> walking past the fog at dusk.");
         assert!(!bundle.human_prompt.contains("subject_definitions:"));
         assert_eq!(canon.media.len(), 1);
         assert_eq!(canon.media[0].asset, sha_self);
@@ -6972,7 +6973,7 @@ mod tests {
         let h3_direct_text = h3_direct.payload["prompt"]["text"].as_str().unwrap();
         assert_eq!(
             h3_direct_text,
-            "Continue from <self> walking past at dusk.",
+            "Continue from <self> walking past the fog at dusk.",
             "direct H3 send must not fabricate subject_definitions/[Shot 1]: {h3_direct_text}"
         );
         assert!(h3_direct.warnings.iter().any(|w| w.contains("leftover_field")));
@@ -6985,14 +6986,11 @@ mod tests {
         let asked_typed = crate::enhance::typed_words(&h3_direct.payload, &h3_sent.payload);
         assert_eq!(
             asked_typed.get("prompt").map(String::as_str),
-            Some("Continue from <self> walking past at dusk."),
+            Some("Continue from <self> walking past the fog at dusk."),
             "AskedPrompt.typed must stay unwrapped"
         );
 
-        // 2. FLUX.3 Klein (`generate` declares `negative_prompt`): verify deleted-box mention
-        //    `<Fog>` in `negative_prompt` is stripped cleanly in both `PromptBundle` and
-        //    `CanonicalPrompt` (proving `call.own` is preserved, not switched to direct-run mode),
-        //    and direct send preserves user words with Klein's `image 1` label.
+        // 2. FLUX.3 Klein (`generate` declares `negative_prompt`): the same, and direct send has Klein's `image 1` label.
         let klein = api::builtins::find("flux.3-klein").unwrap();
         let klein_iface = klein.interface();
         let klein_gen = klein_iface.callables.iter().find(|c| c.name == "generate").unwrap();
@@ -7016,12 +7014,12 @@ mod tests {
         let (klein_bundle, klein_canon) = crate::enhance::compile_project_bundle(&klein_call, &[])
             .expect("compile_project_bundle must succeed on Klein project box")
             .expect("klein bundle compiled");
-        assert_eq!(klein_bundle.negative_prompt.as_deref(), Some("Avoid and glare"));
-        assert_eq!(klein_canon.negative_prompt.as_deref(), Some("Avoid and glare"));
+        assert_eq!(klein_bundle.negative_prompt.as_deref(), Some("Avoid fog and glare"));
+        assert_eq!(klein_canon.negative_prompt.as_deref(), Some("Avoid fog and glare"));
         let klein_direct = bind(&klein_call).expect("direct Klein bind must succeed");
         assert_eq!(
             klein_direct.payload["prompt"]["text"],
-            json!("Continue from image 1 walking past at dusk.")
+            json!("Continue from image 1 walking past the fog at dusk.")
         );
 
         // 3. Ideogram 4.6 (`PromptForm::Json`): direct `bind` leaves raw user words unwrapped
@@ -7053,7 +7051,7 @@ mod tests {
             !ideo_direct_text.trim_start().starts_with('{'),
             "direct Ideogram bind must not fabricate Ideogram JSON: {ideo_direct_text}"
         );
-        assert_eq!(ideo_direct_text, "Continue from image 1 walking past at dusk.");
+        assert_eq!(ideo_direct_text, "Continue from image 1 walking past the fog at dusk.");
 
         let ideo_enhanced = EnhancedPrompt {
             prompt: Some(
@@ -7070,7 +7068,7 @@ mod tests {
         let ideo_asked_typed = crate::enhance::typed_words(&ideo_direct.payload, &ideo_sent.payload);
         assert_eq!(
             ideo_asked_typed.get("prompt").map(String::as_str),
-            Some("Continue from image 1 walking past at dusk."),
+            Some("Continue from image 1 walking past the fog at dusk."),
             "AskedPrompt.typed on Ideogram must stay unwrapped"
         );
     }

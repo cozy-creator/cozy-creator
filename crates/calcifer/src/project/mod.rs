@@ -3061,6 +3061,17 @@ fn heard_of(api: &Arc<Api>, with: &str, dir: &FsPath) -> Option<Arc<Package>> {
     entry.package.clone()
 }
 
+/// Cozy's own package `with` is heard of from here on: before a render is queued, what it takes has to be known.
+async fn hear_own(api: &Arc<Api>, with: String) {
+    let package = with.rsplit_once('/').map_or(with.as_str(), |(package, _)| package);
+    if !api::builtins::is_builtin(package) || api.projects.heard.lock().expect("heard lock").get(&with).is_some_and(|heard| heard.package.is_some()) {
+        return;
+    }
+    if let Ok(package) = Host::new(api).published("", &with, &[]).await {
+        api.projects.heard.lock().expect("heard lock").entry(with).or_default().package = Some(Arc::new(package));
+    }
+}
+
 /// The open projects are read again, as a package came: a word that nothing knew may be its.
 pub(crate) fn package_came(api: &Api) {
     api.projects.heard_changes.fetch_add(1, Ordering::Relaxed);
@@ -4428,6 +4439,9 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         }
     };
     let doc = workflows::asked(&api, &project.folder, &written).map_err(Refusal)?;
+    for i in asked.names.iter().filter_map(|name| doc.find(name)) {
+        hear_own(&api, doc.target(i)).await;
+    }
     let target = Target { on, hub, any };
     let lock = project.folder.lock().map_err(Refusal)?;
     let stand = doc.stand(&lock);
