@@ -7,6 +7,7 @@ import { useProjectId, useTo } from "../../app/Shell"
 import type { Run } from "../../api/calcifer"
 import { Bar, Failure, useDevMode, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
+import { shownMachine } from "../machines/words"
 import { boxesOf, progressWords, runName, runTime, settled, stalledWords, statusClass, statusWord, target } from "./words"
 
 const STATUSES = ["queued", "in_progress", "completed", "failed", "canceled"]
@@ -39,7 +40,7 @@ function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
               {run.gpu_width}× GPU
             </span>
           )}
-          {run.machine && <small>{run.machine}</small>}
+          {run.machine && <small>{shownMachine(run.machine)}</small>}
           <small>{runTime(run, now)}</small>
         </span>
         {box && <small className="under fn" title={run.target}>{target(run)}</small>}
@@ -126,7 +127,7 @@ export function Runs() {
           <option value="">Any machine</option>
           {[...names].map((name) => (
             <option key={name} value={name}>
-              {name}
+              {shownMachine(name)}
             </option>
           ))}
         </select>

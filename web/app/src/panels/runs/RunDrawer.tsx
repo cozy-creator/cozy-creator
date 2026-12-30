@@ -9,6 +9,7 @@ import { useProjectHref, useProjectId } from "../../app/project"
 import { Bar, Failure, KV, useAsk, useDevMode, useNow } from "../common"
 import { focusedAssetPath } from "../../canvas/focusedRename"
 import { DrawerFrame } from "../Drawer"
+import { shownMachine } from "../machines/words"
 import { textOf, typedInput } from "../newrun/fields"
 import { masked, when } from "../format"
 import { Outputs } from "./Outputs"
@@ -134,7 +135,7 @@ function NumberedRun() {
       {live && <p className="muted">{canceling ? "Canceling…" : progressWords(run, { includeEta: false })}</p>}
       <KV
         rows={[
-          ["Machine", run.machine && <Link className="more" to={to(`machines/${encodeURIComponent(run.machine)}`)}>{run.machine}</Link>],
+          ["Machine", run.machine && <Link className="more" to={to(`machines/${encodeURIComponent(run.machine)}`)}>{shownMachine(run.machine)}</Link>],
           [
             "GPU",
             run.gpu && run.gpu_width && run.gpu_width > 0

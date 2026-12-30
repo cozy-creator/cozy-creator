@@ -1,3 +1,4 @@
+import { machineInWords } from "../panels/machines/words"
 import { playsOf } from "./versions"
 import type { MainFile, Tool } from "../api/calcifer"
 import type { IconName } from "../ui/Icon"
@@ -35,7 +36,7 @@ const GLYPHS: Record<string, IconName> = { image: "picture", video: "video", aud
 
 /** User-facing message for an absent file stored on another computer. */
 export const absentStorageNote = (machine?: string | null): string =>
-  machine ? `Stored on ${machine}` : "Stored on another computer"
+  machine ? `Stored on ${machineInWords(machine)}` : "Stored on another computer"
 
 /** Its bytes are in the project's files/, which the file route serves, so a person can download it. */
 export const downloadable = (file: Pick<MainFile, "path" | "absent">): boolean => !file.absent && FILE.test(file.path)

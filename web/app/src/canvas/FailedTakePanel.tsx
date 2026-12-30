@@ -1,3 +1,4 @@
+import { shownMachine } from "../panels/machines/words"
 import { useState } from "react"
 import type { Asset, ErrorBody, VersionPrefix } from "../api/calcifer"
 import { bodyDiagnostics } from "../ui/CopyError"
@@ -190,7 +191,7 @@ function FailureCard({
                   {meta.machine && (
                     <div className="failed-take-fact">
                       <dt>Machine</dt>
-                      <dd>{meta.machine}</dd>
+                      <dd>{shownMachine(String(meta.machine))}</dd>
                     </div>
                   )}
                 </dl>

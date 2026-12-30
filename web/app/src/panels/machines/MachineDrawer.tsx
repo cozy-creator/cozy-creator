@@ -18,7 +18,7 @@ import { MachineLogs } from "./MachineLogs"
 import { Queue } from "./Queue"
 import { RenderCheck, Spec, useRenderMachines } from "./RenderHere"
 import { settled, statusWord, target, waitWords, workWords } from "../runs/words"
-import { brokenWords, called, endsWords, holdWords, isMachineBusy, kindWords, named, runCounts, spentWords } from "./words"
+import { brokenWords, called, endsWords, holdWords, isMachineBusy, kindWords, machineInWords, named, runCounts, shownMachine, spentWords } from "./words"
 import "./MachineDrawer.css"
 
 /** Its idle clock renewed (`cozy machine keepalive`), which only a person asks for: a rental ends 15 minutes after its last job. */
@@ -78,7 +78,7 @@ function Update({ machine }: { machine: Machine }) {
       </form>
       {machine.kind === "local" && engine.trim() && <p className="muted">Cozy switches to that version the next time you use it from a terminal.</p>}
       {said && <p className="muted">{said}</p>}
-      <Failure error={ask.error} lead={`Couldn't update ${called(machine)}`} />
+      <Failure error={ask.error} lead={`Couldn't update ${machineInWords(called(machine))}`} />
     </details>
   )
 }
@@ -104,7 +104,8 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
     <div className="sect machine-details">
       <KV
       rows={[
-        ["Type", kindWords(machine)],
+        ["Type", machine.kind !== "local" && kindWords(machine)],
+        ["In the terminal", machine.kind === "local" && <code>{machine.name}</code>],
         ["Running for", rental ? span((now - rental.rented_at_ms) / 1000) : status && span((now - status.started_at_ms) / 1000)],
         ["Cozy", status && `${status.version}${status.dev ? " (dev)" : ""}`],
         ["Executor", status?.executor_backend],
@@ -197,8 +198,8 @@ export function MachineDrawer() {
 
   if (!machine) {
     return (
-      <DrawerFrame title={name} back={to("machines")}>
-        <Failure error={error} lead={`Couldn't read ${name}`} />
+      <DrawerFrame title={shownMachine(name)} back={to("machines")}>
+        <Failure error={error} lead={`Couldn't read ${machineInWords(name)}`} />
       </DrawerFrame>
     )
   }

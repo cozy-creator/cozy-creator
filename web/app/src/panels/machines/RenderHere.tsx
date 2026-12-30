@@ -7,7 +7,7 @@ import { useProjectId, useProjectReadable } from "../../app/project"
 import type { Project } from "../../types"
 import { here } from "../../ui/inPlace"
 import { usdAnHour } from "../format"
-import { called, gpusWords, stateWords } from "./words"
+import { called, gpusWords, machineInWords, stateWords } from "./words"
 
 /** Only the latest ask's answer is kept: an earlier one landing after it would undo it. */
 let asked = 0
@@ -63,7 +63,7 @@ export function RenderCheck({ name, called = name }: { name: string; called?: st
         type="checkbox"
         className="render-check"
         disabled={!known}
-        aria-label={`Render on ${called}`}
+        aria-label={`Render on ${machineInWords(called)}`}
         checked={press ? press.to : on}
         onChange={(event) => {
           const pending = toggle(name)

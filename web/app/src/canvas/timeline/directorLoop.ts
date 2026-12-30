@@ -1,3 +1,4 @@
+import { machineInWords } from "../../panels/machines/words"
 import type { DirectorLoopCandidateFilm, DirectorLoopView } from "../../api/calcifer"
 import { about } from "../../panels/format"
 
@@ -7,9 +8,6 @@ export interface ApprovalSummary {
   limitText: string
   timeText: string
 }
-
-/** A machine as a person reads it. */
-const machineName = (name: string) => (name === "local" ? "this computer" : name)
 
 const capital = (words: string) => words.charAt(0).toUpperCase() + words.slice(1)
 
@@ -28,8 +26,8 @@ export function describeApprovalSummary(loop: DirectorLoopView): ApprovalSummary
     timeText: !loop.target_machine
       ? "Not known yet: no GPU machine is ready, and this never rents one"
       : loop.left_ms == null
-        ? `Not known yet on ${machineName(loop.target_machine)}`
-        : `${capital(about(loop.left_ms))} on ${machineName(loop.target_machine)}${parts}.${onTop && ` Longer with ${onTop}.`}`,
+        ? `Not known yet on ${machineInWords(loop.target_machine)}`
+        : `${capital(about(loop.left_ms))} on ${machineInWords(loop.target_machine)}${parts}.${onTop && ` Longer with ${onTop}.`}`,
   }
 }
 

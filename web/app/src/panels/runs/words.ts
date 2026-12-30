@@ -1,6 +1,7 @@
 import type { Progress, Retry, Run, Stalled } from "../../api/calcifer"
 import type { Project } from "../../types"
 import { ordinal, percentOf, shown, span } from "../format"
+import { machineInWords } from "../machines/words"
 import stages from "./stages.json"
 
 export const settled = (run: Run) => run.status === "completed" || run.status === "failed" || run.status === "canceled"
@@ -40,7 +41,7 @@ export const statusClass = (run: Run) =>
 /** How long it stopped, and where: by the minute. */
 export function stalledWords(stalled: Stalled, now: number): string {
   const minutes = Math.floor(Math.max(0, now - stalled.since_ms) / 60_000)
-  return `No progress for ${span(minutes * 60)} on ${stalled.machine}`
+  return `No progress for ${span(minutes * 60)} on ${machineInWords(stalled.machine)}`
 }
 
 /** The positive seconds the run has left, as Calcifer estimates them for every client. */

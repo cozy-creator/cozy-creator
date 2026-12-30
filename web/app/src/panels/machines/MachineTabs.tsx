@@ -21,7 +21,7 @@ import type { MachinesAsk } from "./Machines"
 import { useMachinesTold } from "./told"
 import { EndButton } from "./End"
 import { Stop } from "./Stop"
-import { called, endsWords, gpusWords, isMachineBusy, slowWords, stableName, stateWords } from "./words"
+import { called, endsWords, gpusWords, isMachineBusy, machineInWords, slowWords, stableName, stateWords } from "./words"
 import "./MachineTabs.css"
 
 type Mark = "broken" | "slow" | "up" | "download" | "upload" | "install" | "work" | "idle" | "preload"
@@ -345,7 +345,7 @@ function Activity({
       data-exiting={isPresent ? undefined : ""}
       ref={held}
       role="dialog"
-      aria-label={`What ${called(machine)} is doing`}
+      aria-label={`What ${machineInWords(called(machine))} is doing`}
       initial={{ opacity: 0, y: -6, scale: 0.97 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, y: -4, scale: 0.97 }}

@@ -4,7 +4,7 @@ import { machinesQuery, runQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { incompleteFraction, percentOf } from "../panels/format"
 import { boxWaitWords, useWaitsOn, waits } from "../panels/machines/activity"
-import { called } from "../panels/machines/words"
+import { called, machineInWords, shownMachine } from "../panels/machines/words"
 import { bytesKind, countsOf, phaseOf, stageName } from "../panels/runs/words"
 import { glimpseOf, type GlimpseFrame, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
@@ -63,7 +63,7 @@ export function TakeProgress({ view, run }: { view: NodeRecord; run?: number }) 
   const now = takeNow(mine, on, machine)
   const stopped = now.phase === "Canceled" || now.phase === "Canceling"
   const queued = stopped || now.phase === "Queued" || now.phase === "Paused" || now.phase === boxWaitWords("download") || now.phase === boxWaitWords("install")
-  const where = machine ? called(machine) : (mine?.machine ?? undefined)
+  const where = machine ? called(machine) : (mine?.machine ? shownMachine(mine.machine) : undefined)
   // What it has made so far plays on its tile, silent (cl-907): a pick of the tile plays it with its sound.
   const heldGlimpse = glimpseOf(view)
   const glimpse = run !== undefined && heldGlimpse?.media === "video" && heldGlimpse.number === run ? heldGlimpse : undefined
@@ -77,7 +77,7 @@ export function TakeProgress({ view, run }: { view: NodeRecord; run?: number }) 
         <span className="take-phase">{now.phase}</span>
       </span>
       {where && (
-        <span className="take-where" title={`On ${where}`}>
+        <span className="take-where" title={`On ${machineInWords(where)}`}>
           {where}
         </span>
       )}

@@ -7,7 +7,7 @@ import { useConnection } from "../app/Connection"
 import { useTo } from "../app/project"
 import { useNow } from "../panels/common"
 import { anchorOf, boxWaitWords, type Installing, useInstalling, useRewriter, useWaitsOn, waitingWords } from "../panels/machines/activity"
-import { rentingWords } from "../panels/machines/words"
+import { rentingWords, shownMachine } from "../panels/machines/words"
 import { ordinal } from "../panels/format"
 import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
@@ -174,7 +174,7 @@ function faceNow(seen: Seen): Face {
   const sku = machine?.rental?.sku
   // The sentence it began with, once it has a name too.
   const coming = rented && (machine.placeholder ?? (sku && `${rentingWords(sku, machine.rental?.gpus)} · ${run?.machine}`))
-  const where = run?.machine ? coming || run.machine : unread ? "" : "Choosing a machine"
+  const where = run?.machine ? coming || shownMachine(run.machine) : unread ? "" : "Choosing a machine"
   const face = (phase: string, state: string, on = where, count?: string): Face => ({ phase, machine: on, state, ...(count ? { count } : {}) })
   // Waiting on its machine's install or download it says so, with nothing of how far that is: each is its machine's, shown once there,
   // where its words lead (cl-1205, cl-1218; Paul: "the 3 jobs that are like 'waiting for download...'"). Which package or models, its
@@ -199,7 +199,7 @@ function faceNow(seen: Seen): Face {
     if (view.ui.rewriting && rewriter) {
       const { machine: at, operation } = rewriter
       const total = operation.bytes_total ? size(operation.bytes_total) : undefined
-      return { ...face("download", `${waitingWords([operation])}${total ? "," : ""}`, at, total), leads: { machine: at, on: operation.id } }
+      return { ...face("download", `${waitingWords([operation])}${total ? "," : ""}`, shownMachine(at), total), leads: { machine: at, on: operation.id } }
     }
     if (view.ui.rewriting) return face("queued", "Rewriting prompts", "")
     if (installing && installingOn) return waitingOn("install", installingOn, installing.id, "Choosing a machine")
@@ -244,15 +244,15 @@ function faceNow(seen: Seen): Face {
  *  run on, never another box's render. */
 function prepared(state: string, row?: Ahead): Face {
   if (!row) return { phase: "queued", machine: "Choosing a machine", state }
-  if (row.held_back) return { phase: "queued", machine: row.machine, state: `${state}. Not prepared yet: ${row.held_back}` }
-  if (row.ready) return { phase: "queued", machine: row.machine, state: `${state}. Ready to start` }
+  if (row.held_back) return { phase: "queued", machine: shownMachine(row.machine), state: `${state}. Not prepared yet: ${row.held_back}` }
+  if (row.ready) return { phase: "queued", machine: shownMachine(row.machine), state: `${state}. Ready to start` }
   if (!row.stage) return { phase: "queued", machine: "Choosing a machine", state }
   const counted = row.total > 0
   const phase = counted || /download/i.test(row.stage) ? "download" : /install/i.test(row.stage) ? "install" : "queued"
   // Its bytes are its count, which never gives way; with what it waits on after them, all of it is words, as it reads.
-  if (counted && !row.waiting) return { phase, machine: row.machine, state: `${state}. Getting ready: ${row.stage},`, count: moving(row.done, row.total) }
+  if (counted && !row.waiting) return { phase, machine: shownMachine(row.machine), state: `${state}. Getting ready: ${row.stage},`, count: moving(row.done, row.total) }
   const ready = `Getting ready: ${row.stage}${counted ? `, ${moving(row.done, row.total)}` : ""}`
-  return { phase, machine: row.machine, state: [state, ready, waitWords(row.waiting)].filter(Boolean).join(". ") }
+  return { phase, machine: shownMachine(row.machine), state: [state, ready, waitWords(row.waiting)].filter(Boolean).join(". ") }
 }
 
 /** A render on its way, two plain lines (Paul, 11-12): its machine and time, then what it's doing with how far and how fast; Cancel
@@ -352,7 +352,7 @@ export function RunDone({ view, number }: { view: NodeRecord; number: number }) 
   return (
     <div className="prog run-face above done" data-phase="done" data-run={number}>
       <p className="face-machine">
-        <span className="face-where">{run?.machine ?? ""}</span>
+        <span className="face-where">{shownMachine(run?.machine ?? "")}</span>
       </p>
       <p className="face-state">
         <b>
