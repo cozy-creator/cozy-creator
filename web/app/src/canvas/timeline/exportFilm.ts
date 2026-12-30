@@ -55,10 +55,12 @@ function filmNow(store: CanvasStore, id: NodeId, look: string | undefined, signa
       const film = filmOf(asset, look)
       if (film && !film.main.absent) return end(() => done(film))
       if (isRenderAsked(rec) || rec.ui.queued || asset.standing === "making") return
-      if (film) return end(() => refused(elsewhere(film.main)))
       // Calcifer joins the cut a Timeline has: the one before it comes no more.
-      if (look !== lookOf(asset.timeline)) return end(() => refused(new Error("It was changed before this film was put together. Export it again")))
-      if (!joins) return join()
+      const changed = look !== lookOf(asset.timeline)
+      // Its film may be on another computer: put together here first.
+      if (!joins && !changed) return join()
+      if (film) return end(() => refused(elsewhere(film.main)))
+      if (changed) return end(() => refused(new Error("It was changed before this film was put together. Export it again")))
       const why = asset.prefixes?.at(-1)?.failure ?? asset.failure
       if (why) return end(() => refused(why))
       if (joins < 2) return join()

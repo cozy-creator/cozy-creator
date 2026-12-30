@@ -387,6 +387,25 @@ describe("While a dropped file is on its way to Calcifer", () => {
       assert.deepEqual([saved, said(), row()], [["film: files/fit.mp4"], [], []])
     })
 
+    it("puts the film of the cut of now together here when its file is elsewhere, and says where it is if that brings none", async () => {
+      const there = { ...joined, main: { ...joined.main, absent: true, machine: "studio" } }
+      read([film({ standing: "current", prefixes: [there] })])
+      press()
+      await settled()
+      assert.deepEqual([sent, said(), row()], [["render film"], [], ["edit film"]])
+      read([film({ standing: "current", prefixes: [there, { ...joined, number: 2, main: { ...joined.main, path: "files/here.mp4" } }] })])
+      await settled()
+      assert.deepEqual([saved, said(), row()], [["film: files/here.mp4"], [], []])
+
+      read([film({ standing: "current", prefixes: [there] })])
+      press()
+      await settled()
+      read([film({ standing: "current", prefixes: [there] })])
+      await settled()
+      assert.match(said().join(), /film wasn't exported: Its file is on studio/)
+      assert.deepEqual([sent, saved.length, row()], [["render film", "render film"], 1, []])
+    })
+
     it("doesn't save another film for one whose file is elsewhere", async () => {
       press({ film: { ...joined, main: { ...joined.main, absent: true, machine: "studio" } }, look: lookOf(timeline) })
       await settled()
