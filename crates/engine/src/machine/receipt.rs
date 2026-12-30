@@ -107,6 +107,7 @@ pub(crate) struct Gpu {
 
 /// Why a fresh process didn't open the GPUs: it answered why (no CUDA, say), or it stalled in
 /// the driver on liveness evidence (`stuck_in_kernel` / `hung` / `flat`).
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unopened {
     Refused(String),
     Silent(String),
@@ -115,12 +116,35 @@ pub(crate) enum Unopened {
 /// The driver's inventory (NVML) and each GPU's memory class (CUDA's device attributes), which a process of its own reads
 /// (`probe_gpus`): Engine never initializes CUDA itself, so its own exit never waits in the driver (cl-977). With `contexts`
 /// that process also opens each GPU as an executor does and must exit, within `OPENING_S`: whether a fresh process can still
-/// use them, the last answer an error saying why not. No NVIDIA driver is a CPU machine.
-pub(crate) fn gpus(visible: Option<&str>, contexts: bool) -> (Vec<Gpu>, Vec<String>, Result<(), Unopened>) {
-    let (mut probed, mut problems) = platform::gpu::probe(visible);
-    let opened = match probed.is_empty() {
+/// use them, the last answer an error saying why not. When `arbiter_managed` is true (`--gpu-arbiter-socket`), skip eager
+/// startup CUDA probing and rely on NVML device inventory until a GPU lease is granted. No NVIDIA driver is a CPU machine.
+pub(crate) fn gpus(
+    visible: Option<&str>,
+    contexts: bool,
+    arbiter_managed: bool,
+) -> (Vec<Gpu>, Vec<String>, Result<(), Unopened>) {
+    let (probed, problems) = platform::gpu::probe(visible);
+    gpus_with(probed, problems, contexts, arbiter_managed, opened)
+}
+
+fn gpus_with<F>(
+    mut probed: Vec<platform::gpu::Gpu>,
+    mut problems: Vec<String>,
+    contexts: bool,
+    arbiter_managed: bool,
+    open_gpus: F,
+) -> (Vec<Gpu>, Vec<String>, Result<(), Unopened>)
+where
+    F: FnOnce(&[platform::gpu::Gpu], bool) -> Result<Vec<Option<platform::gpu::MemoryClass>>, Unopened>,
+{
+    let opened = match probed.is_empty() || arbiter_managed {
         true => Ok(()),
-        false => opened(&probed, contexts).map(|classes| probed.iter_mut().zip(classes).for_each(|(gpu, class)| gpu.memory_class = class)),
+        false => open_gpus(&probed, contexts).map(|classes| {
+            probed
+                .iter_mut()
+                .zip(classes)
+                .for_each(|(gpu, class)| gpu.memory_class = class)
+        }),
     };
     if let (Err(Unopened::Refused(why)), false) = (&opened, contexts) {
         tracing::warn!("the GPUs' memory classes are unread: {why}");
@@ -362,4 +386,97 @@ pub(crate) fn boot_id(payload: &[u8]) -> Option<String> {
 
 fn invalid(detail: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use platform::gpu::MemoryClass;
+
+    fn sample_gpu(index: u32, memory_class: Option<MemoryClass>) -> platform::gpu::Gpu {
+        platform::gpu::Gpu {
+            index,
+            name: format!("GPU {index}"),
+            uuid: format!("GPU-00000000-0000-0000-0000-00000000000{index}"),
+            pci_bus_id: format!("0000:0{}:00.0", index + 1),
+            memory_bytes: (80u64 << 30) + 123,
+            driver: "580.65.06".into(),
+            capability: "9.0".into(),
+            memory_class,
+        }
+    }
+
+    #[test]
+    fn arbiter_managed_skips_cuda_probe_and_preserves_inventory() {
+        for contexts in [false, true] {
+            let probed = vec![
+                sample_gpu(0, None),
+                sample_gpu(1, Some(MemoryClass::Unified)),
+            ];
+            let mut open_called = false;
+            let (gpus, problems, opened) = gpus_with(probed, vec![], contexts, true, |_, _| {
+                open_called = true;
+                Err(Unopened::Refused("must not spawn probe-gpus".into()))
+            });
+
+            assert!(!open_called, "arbiter_managed=true must skip probe-gpus (contexts={contexts})");
+            assert_eq!(opened, Ok(()));
+            assert!(problems.is_empty());
+            assert_eq!(gpus.len(), 2);
+            assert_eq!(gpus[0].device_index, 0);
+            assert_eq!(gpus[0].device_uuid, "GPU-00000000-0000-0000-0000-000000000000");
+            assert_eq!(gpus[0].memory_bytes, 80u64 << 30);
+            assert_eq!(gpus[0].memory_class, "");
+            assert_eq!(gpus[1].device_index, 1);
+            assert_eq!(gpus[1].memory_class, "unified");
+        }
+    }
+
+    #[test]
+    fn unmanaged_calls_cuda_probe_and_applies_memory_classes() {
+        let probed = vec![sample_gpu(0, None), sample_gpu(1, None)];
+        let mut seen_contexts = None;
+        let mut seen_count = 0;
+        let (gpus, problems, opened) = gpus_with(probed, vec![], true, false, |batch, contexts| {
+            seen_contexts = Some(contexts);
+            seen_count = batch.len();
+            Ok(vec![Some(MemoryClass::Discrete), Some(MemoryClass::Coherent)])
+        });
+
+        assert_eq!(seen_contexts, Some(true));
+        assert_eq!(seen_count, 2);
+        assert_eq!(opened, Ok(()));
+        assert!(problems.is_empty());
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].memory_class, "discrete");
+        assert_eq!(gpus[1].memory_class, "coherent");
+    }
+
+    #[test]
+    fn unmanaged_propagates_cuda_probe_errors() {
+        let probed = vec![sample_gpu(0, None)];
+        let (gpus, problems, opened) = gpus_with(probed, vec![], false, false, |_, contexts| {
+            assert!(!contexts);
+            Err(Unopened::Refused("no CUDA driver".into()))
+        });
+
+        assert_eq!(opened, Err(Unopened::Refused("no CUDA driver".into())));
+        assert!(problems.is_empty());
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].memory_class, "");
+    }
+
+    #[test]
+    fn empty_inventory_skips_cuda_probe() {
+        let mut open_called = false;
+        let (gpus, problems, opened) = gpus_with(vec![], vec![], true, false, |_, _| {
+            open_called = true;
+            Ok(vec![])
+        });
+
+        assert!(!open_called);
+        assert_eq!(opened, Ok(()));
+        assert!(problems.is_empty());
+        assert!(gpus.is_empty());
+    }
 }

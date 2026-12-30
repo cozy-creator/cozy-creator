@@ -373,8 +373,13 @@ fn run_machine(
     // degree-K plan uses the first K) and deviceless executors, with the executor environment
     // the pod proofs used.
     boot.at("gpus");
-    // After an engine that can't exit, a fresh process must still open the GPUs as an executor does (cl-977).
-    let (mut gpus, mut gpu_problems, opened) = receipt::gpus(visible_devices.as_deref(), !stuck.is_empty());
+    // After an engine that can't exit, a fresh process must still open the GPUs as an executor
+    // does (cl-977), unless an external GPU arbiter manages device access until a lease is granted.
+    let (mut gpus, mut gpu_problems, opened) = receipt::gpus(
+        visible_devices.as_deref(),
+        !stuck.is_empty(),
+        gpu_arbiter_socket.is_some(),
+    );
     // A driver below CUDA 13.0's floor serves no GPU; the machine stays for CPU work.
     if let Some(why) = gpus.first().and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version)) {
         gpu_problems.push(why);
