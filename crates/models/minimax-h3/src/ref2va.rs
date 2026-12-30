@@ -28,8 +28,8 @@ pub const H3_MAX_CANVAS_RATIO: u32 = 4;
 pub const H3_QWEN_VIDEO_SAMPLE_FPS: f64 = 2.0;
 pub const H3_QWEN_TEMPORAL_PATCH_SIZE: usize = 2;
 
-/// Whether the still parts of a clip are left out, of clips to guide a video and to refer to alike: only in the mode `fast`. A tile is
-/// 256 × 256 pixels and counts as still while a hand or a shoe moves in it, so that changes people (`cr-623`).
+/// Whether the still parts of a clip are left out, of clips to guide a video and to refer to alike: only in the mode `fast`.
+/// `standard` and `full` read a clip whole, as things at rest vanish or get invented more often without its still parts (`cr-685`).
 pub(crate) fn thins_clips(profile: InferenceProfile) -> bool {
     profile == InferenceProfile::Aggressive
 }
@@ -1802,7 +1802,8 @@ mod tests {
         assert!(H3_REF_LIMITS.validate("H3", 10, 0, 0).is_err());
     }
 
-    /// A sequence with everything in it: text, a first frame, a guide clip, a sheet, two clips with and without sound, and a carried part.
+    /// A sequence with everything in it: text, pictures pinned to three moments, a guide clip, a sheet, two clips with and without sound,
+    /// and a carried part.
     /// Of the guide, the sheet and the clips, only what `kept` says is read.
     fn everything(kept: [Option<&KeptTokens>; 4]) -> (Ref2VaPackedPlan, usize) {
         let (v_ch, a_dim) = (2, 4);
@@ -1822,7 +1823,8 @@ mod tests {
             .map(|((&[f, h, w], data), kept)| VisualConditionLatent { shape: [1, v_ch, f, h, w], data, kept })
             .collect();
         let sounds: Vec<Vec<f32>> = [6, 4].iter().map(|rows| (0..rows * a_dim).map(|i| i as f32).collect()).collect();
-        let (guide, first) = (noise(4, 4, 4, 9), noise(1, 4, 4, 10));
+        let guide = noise(4, 4, 4, 9);
+        let pinned = [KeyframeAnchor::First, KeyframeAnchor::At(12), KeyframeAnchor::Last].map(|at| (at, noise(1, 4, 4, 10)));
 
         let mut plan = Ref2VaPackedPlan::build(&[H3_TEXT_TAG; 5], &references, 64, 64, 22, [1, 2, 2], v_ch * 4, a_dim).unwrap();
         let (guide_rows, anchor_rows) = pack_ref2va_noised_latents(
@@ -1834,10 +1836,10 @@ mod tests {
                 video: VisualConditionLatent { shape: [1, v_ch, 4, 4, 4], data: &guide, kept: guide_kept },
                 audio_rows: None,
             }),
-            &[AnchorLatentInput {
-                video: VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &first, kept: None },
-                anchor: KeyframeAnchor::First,
-            }],
+            &pinned.each_ref().map(|(at, picture)| AnchorLatentInput {
+                video: VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: picture, kept: None },
+                anchor: *at,
+            }),
             v_ch,
         )
         .unwrap();
@@ -1875,7 +1877,8 @@ mod tests {
         let masks = sizes.map(|size| (0..size).map(|token| token % 5 != 1 && token % 7 != 3).collect::<Vec<_>>());
         let kept = masks.each_ref().map(|mask| KeptTokens::from_mask(mask));
         let (thinned, _) = everything(kept.each_ref().map(Some));
-        // The guide, the sheet and the two clips lie one after the other behind the first frame's rows.
+        // The guide, the sheet and the two clips lie one after the other behind the pinned pictures' rows.
+        assert_eq!(anchor_rows, 3 * 4);
         let left_out: Vec<usize> = (masks.concat().iter().zip(&whole.video_indices[anchor_rows..]))
             .filter_map(|(&stays, &row)| (!stays).then_some(row))
             .collect();
