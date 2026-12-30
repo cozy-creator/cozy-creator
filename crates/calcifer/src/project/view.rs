@@ -32,7 +32,16 @@ fn stored(connection: &Connection) -> store::Result<ProjectView> {
 
 pub(super) async fn read(State(api): State<Arc<Api>>, Path(id): Path<String>) -> Result<Json<ProjectView>, Refusal> {
     let store = api.projects.store(&api, &id).await.map_err(Refusal)?;
-    Ok(Json(store.read(stored)?))
+    Ok(Json(shown(&api, &id, store.read(stored)?)))
+}
+
+/// A page shows its project so: with the chat open, the assistant's model is made ready (`guess`).
+fn shown(api: &Arc<Api>, id: &str, view: ProjectView) -> ProjectView {
+    if let Ok(project) = api.projects.get(api, id) {
+        let open = view.assistant_shut == Some(false);
+        project.chat_open.send_if_modified(|was| std::mem::replace(was, open) != open);
+    }
+    view
 }
 
 pub(super) async fn patch(
@@ -47,7 +56,7 @@ pub(super) async fn patch(
         return Err(Refusal(Error::new(Kind::Validation, "project_view", "The canvas position must be a real number, and the zoom must be above 0.")));
     }
     let store = api.projects.store(&api, &id).await.map_err(Refusal)?;
-    Ok(Json(store.write_ephemeral(|transaction| {
+    let view = store.write_ephemeral(|transaction| {
         let mut view = stored(transaction)?;
         if let Some(viewport) = patch.viewport { view.viewport = Some(viewport); }
         if let Some(selection) = patch.selection { view.selection = selection; }
@@ -57,5 +66,6 @@ pub(super) async fn patch(
         let document = serde_json::to_string(&view).map_err(|error| StoreError::Corrupt(error.to_string()))?;
         transaction.execute(WRITE, [&document])?;
         Ok(view)
-    })?))
+    })?;
+    Ok(Json(shown(&api, &id, view)))
 }

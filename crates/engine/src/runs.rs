@@ -2303,6 +2303,7 @@ impl Runs {
                         held,
                         plan,
                         build,
+                        soon: self.service.engine.lists.soon(caller.sent_as()),
                     }),
                     Err(error) => tracing::warn!(run = %caller, "it won't load ahead: {error}"),
                 }

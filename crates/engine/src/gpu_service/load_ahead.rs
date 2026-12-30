@@ -20,7 +20,12 @@ pub(crate) struct Predicted {
     pub plan: Plan,
     /// Its on-demand models its request reads (by parameter).
     pub build: Vec<String>,
+    /// `api::machine::Predicted::soon`.
+    pub soon: bool,
 }
+
+/// Why nothing goes on the GPU ahead on a person's own computer.
+pub(super) const SHARED: &str = "other programs use this computer's GPU as well";
 
 #[derive(Default)]
 pub(super) struct Ahead {
@@ -83,9 +88,13 @@ pub(super) fn gib(bytes: u64) -> String {
 }
 
 impl Pool {
+    /// On a computer it shares, the machine gets only that ready which somebody is about to ask for (`soon`), and in RAM alone: its GPU's memory
+    /// is the other programs' as well.
+    fn loads_ahead(&self, soon: bool) -> bool { soon || self.config.host.mode == HostMode::Dedicated }
+
     /// `predicted`'s weights are here: schedule background staging and GPU preload via `NodeScheduler`.
     pub(crate) fn predict(self: &Arc<Self>, engine: &Arc<Engine>, predicted: Predicted) {
-        if self.config.host.mode != HostMode::Dedicated
+        if !self.loads_ahead(predicted.soon)
             || predicted.plan.degree == 0
             || predicted.plan.slots.is_empty()
         {
@@ -173,8 +182,8 @@ impl Pool {
     }
 
     /// Whether `actor`'s `caller` has not yet been planned for load-ahead since boot or relist.
-    pub(crate) fn plans_again(&self, actor: &str, caller: &str) -> bool {
-        self.config.host.mode == HostMode::Dedicated
+    pub(crate) fn plans_again(&self, actor: &str, caller: &str, soon: bool) -> bool {
+        self.loads_ahead(soon)
             && self
                 .ahead
                 .planned
@@ -433,6 +442,9 @@ impl Pool {
 
     /// Submit one speculative background GPU load (`Priority::Batch`) to `NodeScheduler`.
     fn try_load(self: &Arc<Self>, engine: &Arc<Engine>, item: &Arc<Item>) -> Result<(), (String, bool)> {
+        if self.config.host.mode != HostMode::Dedicated {
+            return Err((SHARED.into(), false));
+        }
         let plan = &item.predicted.plan;
         let absent = merged(plan.slots.iter().filter(|slot| !slot.on_demand))
             .into_iter()

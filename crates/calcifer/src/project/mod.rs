@@ -405,6 +405,8 @@ pub(crate) struct Project {
     /// The box a page currently focuses in this project, if any (Owner decision 2026-12-11, Paul):
     /// focusing a box with a tool attached immediately prefetches ONLY that box's model.
     focused: tokio::sync::watch::Sender<Option<(String, Instant)>>,
+    /// The assistant's chat is open on its page (`view`), so that its model is made ready (cl-1936).
+    chat_open: tokio::sync::watch::Sender<bool>,
 }
 
 impl Drop for Project {
@@ -834,6 +836,7 @@ impl Projects {
                     guessing: Default::default(),
                     drafts: Mutex::default(),
                     focused: tokio::sync::watch::channel(None).0,
+                    chat_open: tokio::sync::watch::channel(false).0,
                 });
                 // What closed since the last open goes from the list.
                 open.retain(|_, held| held.strong_count() > 0);
@@ -6997,7 +7000,7 @@ impl Walk {
             spec.inputs = predicted_inputs(self.folder(), &asking.lock, &spec).0;
         }
         let connected = crate::private_io::of_path(&self.folder().dir)?.is_some_and(|scope| !scope.storage.ordinary);
-        Ok(Some((v1::Predicted { key: key.to_owned(), spec, interface: None, connected }, package.name.clone() + "/" + &renderer.function)))
+        Ok(Some((v1::Predicted { key: key.to_owned(), spec, interface: None, connected, soon: false }, package.name.clone() + "/" + &renderer.function)))
     }
 
     /// Job `key` as its machines `on` quote it: the function its tool names, with `made`'s choices, its package read with nothing done on

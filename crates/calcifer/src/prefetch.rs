@@ -97,6 +97,8 @@ pub(crate) struct Guess {
     pub touched: std::time::Instant,
     /// The files its item's request reads (`spec.inputs`), carried to its machine ahead of its render (`Calcifer::carry_ahead`).
     pub files: Vec<crate::AheadFile>,
+    /// It's the assistant's model, as its chat is open (cl-1936), and no box's: behind every box's guess, and said of none.
+    pub chat: bool,
 }
 
 /// A guess's tries in a row that failed, on one machine (cl-1104): as any request is asked again (retry-standard-api-practice).
@@ -509,7 +511,7 @@ impl Lists {
     fn rows(&self, project: &str) -> Vec<(String, String, String, Vec<String>)> {
         let guessed = lock(&self.guessed).get(project).cloned().unwrap_or_default();
         let mut rows: Vec<(String, String, String, Vec<String>)> = vec![];
-        for guess in guessed {
+        for guess in guessed.into_iter().filter(|guess| !guess.chat) {
             let id = format!("{PREPARE}{}", self.key(&guess.machine, &guess.item));
             match rows.iter_mut().find(|(held, ..)| *held == id) {
                 Some((.., names)) => names.push(guess.asset),
@@ -593,7 +595,7 @@ impl Lists {
             guessed.retain(|guess| guess.machine != "local" || guess.project.upgrade().is_none_or(|project| !owed.iter().any(|owed| owed == project.id())));
         }
         // The box touched last is the likeliest rendered next (cl-1278): each machine's guesses go newest first, the rest as they stood.
-        guessed.sort_by_key(|guess| std::cmp::Reverse(guess.touched));
+        guessed.sort_by_key(|guess| (guess.chat, std::cmp::Reverse(guess.touched)));
         // What each machine's guesses read, carried there behind every run's carry (`Calcifer::carry_ahead`, cl-1123): each file of a
         // project once, with the boxes that read it.
         let mut files: HashMap<String, Vec<crate::AheadFile>> = HashMap::new();
@@ -1082,24 +1084,25 @@ pub(crate) fn eligible_for_qwen4_prefetch(is_rental: bool, frame: &v1::StatusFra
 /// and the default checkpoint ref directly from the embedded `qwen4` built-in manifest.
 pub(crate) fn default_qwen4_prepare_item() -> Option<v1::Predicted> {
     let builtin = api::builtins::find("qwen4")?;
-    let checkpoint = crate::vlm::default_qwen4_checkpoint();
-    let (model, release) = checkpoint.split_once('@').unwrap_or((checkpoint, ""));
-    Some(v1::Predicted {
-        key: String::new(),
+    Some(models_item(builtin.package, "ask", [("model", crate::vlm::default_qwen4_checkpoint())]))
+}
+
+/// The item that has `function` of `package` ready with its models, `(slot, checkpoint)`, whatever it's asked.
+pub(crate) fn models_item<'a>(package: &str, function: &str, models: impl IntoIterator<Item = (&'a str, &'a str)>) -> v1::Predicted {
+    let models = models.into_iter().map(|(slot, checkpoint)| {
+        let (model, release) = checkpoint.split_once('@').unwrap_or((checkpoint, ""));
+        v1::ModelChoice { parameter: format!("{function}.models.{slot}"), model: model.to_owned(), release: release.to_owned(), ..Default::default() }
+    });
+    v1::Predicted {
         spec: v1::RunSpec {
             kind: v1::RunKind::Call,
-            source: Some(v1::Source::Release(v1::Release::of(builtin.package, "", ""))),
-            entrypoint: "ask".to_owned(),
-            models: vec![v1::ModelChoice {
-                parameter: "ask.models.model".to_owned(),
-                model: model.to_owned(),
-                release: release.to_owned(),
-                ..Default::default()
-            }],
+            source: Some(v1::Source::Release(v1::Release::of(package, "", ""))),
+            entrypoint: function.to_owned(),
+            models: models.collect(),
             ..Default::default()
         },
         ..Default::default()
-    })
+    }
 }
 
 /// Maximum number of idle peer machines that receive speculative walk-demand prefetch for a single

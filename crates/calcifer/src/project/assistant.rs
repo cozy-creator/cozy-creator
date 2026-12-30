@@ -6,6 +6,7 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 use api::{
     calcifer::project::{AssistantNow, AssistantSay, LookedAt, MessageNow},
     error::{Error, Kind},
+    machine as v1,
 };
 use axum::{
     Json,
@@ -61,6 +62,20 @@ pub(crate) fn answers_with(api: &Api, model: &str) -> Result<(String, String), E
     let talks = interface.callables.iter().find(|callable| chat::prompt_of(&callable.request).is_some());
     let talks = talks.ok_or_else(|| refused(format!("{title} holds no conversation, so it can't be the assistant.")))?;
     Ok((format!("{model}/{}", talks.name), title))
+}
+
+/// What the machine that a message would be answered on gets ready as the chat is open (cl-1936): the assistant's models, read into its RAM where
+/// there's room. None: none is up, or it doesn't hold them, as nothing is downloaded for that.
+pub(super) fn ahead(api: &Arc<Api>, project: &Project) -> Option<(String, String, v1::Predicted)> {
+    let (tool, _) = answers_with(api, &api.machines.assistant()).ok()?;
+    let (package, _, function, interface) = vlm_routes::resolve_tool_interface(api, &tool)?;
+    let callable = interface.callables.iter().find(|callable| callable.name == function)?;
+    let models: Vec<(&str, &str)> = callable.models.iter().filter(|slot| !slot.on_demand).map(|slot| Some((slot.param.as_str(), slot.default.as_deref()?))).collect::<Option<_>>()?;
+    let machine = super::director_loop::ready_machine(api, project, &[]).ok()?.name?;
+    let held = api.machines.frame(&machine)?.models;
+    let whole = |held: &v1::Checkpoint| held.complete != Some(false) && held.held_bytes >= held.bytes;
+    let holds = |checkpoint: &str| held.iter().any(|held| held.model == checkpoint.split('@').next().unwrap_or_default() && held.checkpoints.iter().any(whole));
+    models.iter().all(|(_, checkpoint)| holds(checkpoint)).then(|| (machine, tool, v1::Predicted { soon: true, ..crate::prefetch::models_item(&package, &function, models) }))
 }
 
 /// Its box by name, made if there's none yet, and set to answer with `tool`.

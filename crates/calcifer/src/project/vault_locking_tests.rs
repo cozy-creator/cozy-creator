@@ -3405,6 +3405,7 @@ async fn a_list_that_failed_is_sent_again() {
         draft: 0,
         touched: std::time::Instant::now(),
         files: vec![],
+        chat: false,
     };
     guesses(vec![guess()]);
     listed(1).await;

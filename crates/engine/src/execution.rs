@@ -205,6 +205,9 @@ impl RunName {
     pub(crate) fn sent_as(&self) -> &str {
         &self.sent_as
     }
+
+    #[cfg(test)]
+    pub(crate) fn of(sent_as: &str) -> Self { Self { sent_as: sent_as.into(), number: "1".into() } }
 }
 
 impl std::fmt::Display for RunName {
