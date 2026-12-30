@@ -41,6 +41,7 @@ for p in $NOW $WAS; do C=$F/$p/bin/cozy; called $p # the whole of a side is one 
   fi
   before=$(where); stops desk; stops attic; sleep 2; AT=$P as room "$C run $(ask 2) --on desk,attic --json --full -y" > $O/$p-gone.txt 2>&1; g=$(ran $O/$p-gone.txt); w=$(where)
   if [ $p = $NOW ]; then is "both gone, it's refused" "$g" "refused:*"; is "and nothing went elsewhere" "$w" "$before"
+    sed -i 's/seed: 3510/seed: 3511/' $P/kite.yaml; AT=$P as room "$C apply -f kite.yaml" >> $O/apply.txt 2>&1 # with the same seed the take that's there stands, and nothing is sent
     AT=$P as room "$C render Kite --on desk,attic --no-enhance --json -y" > $O/$p-render-gone.txt 2>&1; is "a render is refused as well" "$(grep -oE 'machines_unavailable' $O/$p-render-gone.txt | head -1)" machines_unavailable; is "and went nowhere" "$(where)" "$before"
   elif [ "$w" != "$before" ] && [[ $w == *local:*local:* ]]; then say "SHOWN  the old one sent it to this computer: $g"; else say "note   the old one didn't send it to this computer either ($g; $w), so this row doesn't show the difference"; fi
   if [ $p = $NOW ] && [ "$(left)" -gt 60 ]; then # somebody else's computers and an encrypted project

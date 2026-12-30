@@ -63,5 +63,6 @@ def errors():
     for d in (".cozy", ".cache/cozy"):
         for f in (HOME / d).rglob("*.log*") if (HOME / d).exists() else []:
             for l in open(f, errors="replace") if f.is_file() else []:
-                if re.search(r"panicked|\bERROR\b|out of memory|OutOfMemory", l): seen[re.sub(r"^\S+\s*", "", re.sub(r"\x1b\[[0-9;]*m", "", l)).strip()[:200]] = 1
+                l = re.sub(r"\x1b\[[0-9;]*m", "", l)
+                if re.search(r"panicked|\bERROR\b|out of memory|OutOfMemory", l) and "INFO strassen::exec::executor: something idle left the card" not in l: seen[re.sub(r"^\S+\s*", "", l).strip()[:200]] = 1 # making room isn't a failure
     return list(seen)[:8]
