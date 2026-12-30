@@ -205,3 +205,18 @@ async fn an_encrypted_project_has_one_row() {
     store.project_locked(&vault.id, &root).unwrap();
     assert_eq!(ids().len(), 1);
 }
+
+/// The view of an open project is its folder to the letter. With a slash more, a landed video's thumbnail was two jobs, drawn and put in place twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_view_is_its_project_to_the_letter() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(temp.path()).unwrap();
+    let vault = open_test_vault(&make_api(&base), &base, "film", "a passphrase of some length");
+    let views: Vec<_> = ROOTS.lock().unwrap().iter().filter(|(_, root)| **root == vault.root).map(|(view, _)| view.clone()).collect();
+    assert!(!views.is_empty());
+    for view in views {
+        assert_eq!(logical(&view).as_os_str(), vault.root.as_os_str());
+        assert_eq!(logical(&view.join("files")).as_os_str(), vault.root.join("files").as_os_str());
+    }
+}

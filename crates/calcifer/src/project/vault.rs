@@ -1064,9 +1064,11 @@ pub(crate) fn nameable(dir: &FsPath) -> bool {
     there && !in_a_view(dir) && logical(dir).ancestors().all(unsealed)
 }
 
-/// Logical registered path of an unlocked mount, including any relative subpath.
+/// Logical registered path of an unlocked mount, including any relative subpath. The mount itself is its root to the letter: joined with
+/// nothing, it would end in a slash, and be another one wherever a path is read as text.
 pub(crate) fn logical(path: &FsPath) -> PathBuf {
     for (view, root) in ROOTS.lock().expect("vault roots").iter() {
+        if path == view { return root.clone(); }
         if let Ok(rest) = path.strip_prefix(view) { return root.join(rest); }
     }
     path.to_owned()
