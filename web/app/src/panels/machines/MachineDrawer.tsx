@@ -84,7 +84,7 @@ function Update({ machine }: { machine: Machine }) {
 }
 
 /** All the rest it knows, shown when its Details is: versions, addresses and keys, updating it, its logs (Paul 11-12: its face is its
- *  spec, what it's doing, when it ends, and what to do with it; 11-16: then its GPUs, disk, queue, packages and models). */
+ *  spec, what it's doing, when it ends, and what to do with it; 11-16: then its GPUs, disk, packages and models; its queue stands before them). */
 function Details({ machine, now }: { machine: Machine; now: number }) {
   const ended = machine.state === "ended"
   const status = machine.status
@@ -246,9 +246,9 @@ export function MachineDrawer() {
       {details && <Details machine={machine} now={now} />}
       {!ended && machine.status && (
         <>
+          <Queue machine={machine} status={machine.status} />
           <Gpus machine={machine} status={machine.status} />
           <Disk machine={machine} status={machine.status} />
-          <Queue machine={machine} status={machine.status} />
           <Packages status={machine.status} />
           <Models status={machine.status} />
         </>
