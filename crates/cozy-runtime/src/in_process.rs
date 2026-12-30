@@ -456,10 +456,10 @@ impl InProcessHost {
                 .iter()
                 .for_each(|problem| tracing::error!("{problem}"));
             let broken = match (stuck.first(), opened) {
-                (_, Ok(())) | (_, Err(_)) if gpus.is_empty() => None,
+                (_, _) if gpus.is_empty() => None,
                 (
                     Some(before),
-                    Err(
+                    crate::machine::receipt::GpuOpenCheck::Failed(
                         crate::machine::receipt::Unopened::Refused(why)
                         | crate::machine::receipt::Unopened::Silent(why),
                     ),
@@ -470,21 +470,27 @@ impl InProcessHost {
                         before.line()
                     ),
                 )),
-                (None, Err(crate::machine::receipt::Unopened::Silent(why))) => {
-                    Some(("stuck_in_driver", format!("its GPUs can't be opened: {why}")))
-                }
-                (None, Err(crate::machine::receipt::Unopened::Refused(why))) => {
-                    Some(("gpus_unusable", format!("its GPUs can't be opened: {why}")))
-                }
-                (before, Ok(())) => {
-                    if let Some(before) = before {
-                        tracing::warn!(
-                            "the engine before this one can't exit ({}); its GPUs still open, so this one serves",
-                            before.line()
-                        );
-                    }
+                (
+                    None,
+                    crate::machine::receipt::GpuOpenCheck::Failed(
+                        crate::machine::receipt::Unopened::Silent(why),
+                    ),
+                ) => Some(("stuck_in_driver", format!("its GPUs can't be opened: {why}"))),
+                (
+                    None,
+                    crate::machine::receipt::GpuOpenCheck::Failed(
+                        crate::machine::receipt::Unopened::Refused(why),
+                    ),
+                ) => Some(("gpus_unusable", format!("its GPUs can't be opened: {why}"))),
+                (Some(before), crate::machine::receipt::GpuOpenCheck::Passed) => {
+                    tracing::warn!(
+                        "the engine before this one can't exit ({}); its GPUs still open, so this one serves",
+                        before.line()
+                    );
                     None
                 }
+                (_, crate::machine::receipt::GpuOpenCheck::Skipped)
+                | (None, crate::machine::receipt::GpuOpenCheck::Passed) => None,
             };
             let broken = broken.map(|(code, message)| {
                 tracing::error!("broken: {message}; it takes no work");

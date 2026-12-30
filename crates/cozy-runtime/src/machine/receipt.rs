@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     collections::BTreeMap,
     fs, io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Condvar, Mutex},
 };
 
@@ -126,8 +126,21 @@ pub(crate) struct Gpu {
     pub memory_class: String,
 }
 
+/// Outcome of the startup GPU open check (`probe-gpus`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GpuOpenCheck {
+    /// A fresh process opened every discovered GPU cleanly.
+    Passed,
+    /// Startup CUDA probing was skipped/deferred (no local GPUs, or device access is deferred
+    /// until an external arbiter grants a lease).
+    Skipped,
+    /// A fresh process could not open the discovered GPUs.
+    Failed(Unopened),
+}
+
 /// Why a fresh process didn't open the GPUs: it answered why (no CUDA, say), or it stalled in
 /// the driver on liveness evidence (`stuck_in_kernel` / `hung` / `flat`).
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unopened {
     Refused(String),
     Silent(String),
@@ -136,39 +149,30 @@ pub(crate) enum Unopened {
 /// The driver's inventory (NVML) and each GPU's memory class (CUDA's device attributes), which a process of its own reads
 /// (`probe_gpus`): Engine never initializes CUDA itself, so its own exit never waits in the driver (cl-977). With `contexts`
 /// that process also opens each GPU as an executor does and must exit, within `OPENING_S`: whether a fresh process can still
-/// use them, the last answer an error saying why not. When `arbiter_managed` is true (`--gpu-arbiter-socket`), skip eager
-/// startup CUDA probing and fall back to `/proc/driver/nvidia/gpus/*/information` if NVML reports zero GPUs under
-/// cgroup device gating. No NVIDIA driver is a CPU machine.
+/// use them, the last answer saying why not. When `arbiter_managed` is true (`--gpu-arbiter-socket`), eager startup CUDA
+/// probing is skipped and reported honestly as [`GpuOpenCheck::Skipped`] because device access is granted only while a
+/// lease is held. No NVIDIA driver is a CPU machine.
 pub(crate) fn gpus(
     visible: Option<&str>,
     contexts: bool,
     arbiter_managed: bool,
-) -> (Vec<Gpu>, Vec<String>, Result<(), Unopened>) {
+) -> (Vec<Gpu>, Vec<String>, GpuOpenCheck) {
     let (mut probed, mut problems) = platform::gpu::probe(visible);
-    if arbiter_managed
-        && probed.is_empty()
-        && !visible.is_some_and(|v| v.trim().is_empty())
-    {
-        let proc_gpus = probe_proc_nvidia_gpus(
-            Path::new("/proc/driver/nvidia/gpus"),
-            Path::new("/proc/driver/nvidia/version"),
-            visible,
-        );
-        if !proc_gpus.is_empty() {
-            problems.clear();
-            return (proc_gpus, problems, Ok(()));
+    let opened = if probed.is_empty() || arbiter_managed {
+        GpuOpenCheck::Skipped
+    } else {
+        match opened(&probed, contexts) {
+            Ok(classes) => {
+                probed
+                    .iter_mut()
+                    .zip(classes)
+                    .for_each(|(gpu, class)| gpu.memory_class = class);
+                GpuOpenCheck::Passed
+            }
+            Err(err) => GpuOpenCheck::Failed(err),
         }
-    }
-    let opened = match probed.is_empty() || arbiter_managed {
-        true => Ok(()),
-        false => opened(&probed, contexts).map(|classes| {
-            probed
-                .iter_mut()
-                .zip(classes)
-                .for_each(|(gpu, class)| gpu.memory_class = class)
-        }),
     };
-    if let (Err(Unopened::Refused(why)), false) = (&opened, contexts) {
+    if let (GpuOpenCheck::Failed(Unopened::Refused(why)), false) = (&opened, contexts) {
         tracing::warn!("the GPUs' memory classes are unread: {why}");
     }
     let gpus = (probed.into_iter())
@@ -218,87 +222,6 @@ fn filter_and_sort_visible(gpus: &mut Vec<Gpu>, visible: Option<&str>) {
         });
     }
     gpus.sort_by_key(|gpu| gpu.device_index);
-}
-
-fn parse_proc_nvidia_driver_version(text: &str) -> String {
-    text.lines()
-        .find(|line| line.starts_with("NVRM version:"))
-        .and_then(|line| {
-            line.split_whitespace().find(|tok| {
-                let mut parts = tok.split('.');
-                let count = parts.clone().count();
-                (2..=3).contains(&count)
-                    && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            })
-        })
-        .unwrap_or_default()
-        .to_owned()
-}
-
-/// Fallback GPU inventory reader over `/proc/driver/nvidia/gpus/*/information` when NVML reports
-/// zero devices at boot because `/dev/nvidia<minor>` is cgroup-gated until a lease is granted.
-fn probe_proc_nvidia_gpus(gpus_dir: &Path, version_path: &Path, visible: Option<&str>) -> Vec<Gpu> {
-    if visible.is_some_and(|v| v.trim().is_empty()) {
-        return Vec::new();
-    }
-    let Ok(entries) = std::fs::read_dir(gpus_dir) else {
-        return Vec::new();
-    };
-    let driver_version = std::fs::read_to_string(version_path)
-        .map(|text| parse_proc_nvidia_driver_version(&text))
-        .unwrap_or_default();
-    let mut gpus = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(info) = std::fs::read_to_string(entry.path().join("information")) else {
-            continue;
-        };
-        let (mut name, mut uuid, mut bus_id, mut minor, mut firmware, mut excluded) =
-            (String::new(), String::new(), String::new(), None, String::new(), false);
-        for line in info.lines() {
-            let Some((key, val)) = line.split_once(':') else {
-                continue;
-            };
-            let (key, val) = (key.trim(), val.trim());
-            match key {
-                "Model" => name = val.to_owned(),
-                "GPU UUID" => uuid = val.to_owned(),
-                "Bus Location" => bus_id = val.to_owned(),
-                "Device Minor" => minor = val.parse::<u32>().ok(),
-                "GPU Firmware" => firmware = val.to_owned(),
-                "GPU Excluded" => excluded = val.eq_ignore_ascii_case("yes"),
-                _ => {}
-            }
-        }
-        if excluded {
-            continue;
-        }
-        let Some(device_index) = minor else {
-            continue;
-        };
-        if uuid.is_empty() {
-            continue;
-        }
-        if bus_id.is_empty() {
-            bus_id = entry.file_name().to_string_lossy().into_owned();
-        }
-        let driver = if !driver_version.is_empty() {
-            driver_version.clone()
-        } else {
-            firmware
-        };
-        gpus.push(Gpu {
-            device_index,
-            device_name: name,
-            device_uuid: uuid,
-            driver_version: driver,
-            memory_bytes: 0,
-            pci_bus_id: bus_id,
-            compute_cap: String::new(),
-            memory_class: String::new(),
-        });
-    }
-    filter_and_sort_visible(&mut gpus, visible);
-    gpus
 }
 
 /// `<this binary> probe-gpus`'s answer for `gpus`, in their order; an error when it refused, or didn't answer (and with
@@ -544,37 +467,9 @@ mod tests {
     use crate::arbiter_client::WelcomeGpuInfo;
 
     #[test]
-    fn proc_nvidia_fallback_and_welcome_gpus_parse_and_filter() {
-        let dir = tempfile::tempdir().unwrap();
-        let gpus_dir = dir.path().join("gpus");
-        let version_path = dir.path().join("version");
-        std::fs::write(
-            &version_path,
-            "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  615.71.10  Release Build\n",
-        )
-        .unwrap();
-        for (bus, minor, uuid, excluded) in [
-            ("0000:01:00.0", 2, "GPU-aaaa", "No"),
-            ("0000:02:00.0", 0, "GPU-bbbb", "No"),
-            ("0000:03:00.0", 1, "GPU-cccc", "Yes"),
-        ] {
-            let d = gpus_dir.join(bus);
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(
-                d.join("information"),
-                format!(
-                    "Model:\t\t NVIDIA RTX PRO 6000\nGPU UUID:\t {uuid}\nBus Location:\t {bus}\nDevice Minor:\t {minor}\nGPU Excluded:\t {excluded}\n"
-                ),
-            )
-            .unwrap();
-        }
-
-        let all = probe_proc_nvidia_gpus(&gpus_dir, &version_path, None);
-        assert_eq!(all.len(), 2);
-        assert_eq!((all[0].device_index, all[0].device_uuid.as_str(), all[0].driver_version.as_str()), (0, "GPU-bbbb", "615.71.10"));
-        assert_eq!((all[1].device_index, all[1].device_uuid.as_str()), (2, "GPU-aaaa"));
-        assert!(probe_proc_nvidia_gpus(&gpus_dir, &version_path, Some("")).is_empty());
-        assert_eq!(probe_proc_nvidia_gpus(&gpus_dir, &version_path, Some("2")).len(), 1);
+    fn welcome_gpus_parse_filter_and_arbiter_open_check_is_skipped() {
+        let (_, _, check) = gpus(Some(""), false, true);
+        assert_eq!(check, GpuOpenCheck::Skipped);
 
         let welcome = vec![
             WelcomeGpuInfo {

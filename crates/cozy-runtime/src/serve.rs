@@ -407,8 +407,9 @@ fn run_machine(
         !stuck.is_empty(),
         gpu_arbiter_socket.is_some(),
     );
-    // Under cgroup device gating (`initial_mask = 0`), NVML may see 0 devices and `/proc` lacks
-    // VRAM size and compute capability: fetch authoritative GPU inventory from `Welcome.gpus`.
+    // Under `--gpu-arbiter-socket`, require authoritative GPU inventory from `Welcome.gpus`
+    // whenever local NVML discovery sees no devices (or incomplete metadata) rather than guessing
+    // GPU indices from `/proc` device minors.
     if let Some(socket_path) = gpu_arbiter_socket.as_ref() {
         if !visible_devices.as_deref().is_some_and(|v| v.trim().is_empty())
             && (gpus.is_empty()
@@ -416,32 +417,27 @@ fn run_machine(
                     .iter()
                     .any(|g| g.memory_bytes == 0 || g.compute_cap.is_empty()))
         {
-            match crate::arbiter_client::probe_welcome(
+            let welcome = crate::arbiter_client::probe_welcome(
                 &crate::arbiter_client::ArbiterClientConfig::new(socket_path),
-            ) {
-                Ok(welcome) => {
-                    let from_welcome = receipt::gpus_from_arbiter_welcome(
-                        &welcome.gpus,
-                        visible_devices.as_deref(),
-                    );
-                    if !from_welcome.is_empty() {
-                        gpus = from_welcome;
-                        gpu_problems.clear();
-                    } else if let Some(share) = welcome.vram_share_bytes.filter(|&b| b > 0) {
-                        for gpu in &mut gpus {
-                            if gpu.memory_bytes == 0 {
-                                gpu.memory_bytes = share >> 20 << 20;
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        target: crate::config::MACHINE,
-                        socket = %socket_path.display(),
-                        "arbiter Welcome GPU inventory probe failed: {err}"
-                    );
-                }
+            )
+            .map_err(|err| {
+                io::Error::other(format!(
+                    "external GPU arbiter Welcome GPU inventory probe failed on {}: {err}",
+                    socket_path.display()
+                ))
+            })?;
+            let from_welcome = receipt::gpus_from_arbiter_welcome(
+                &welcome.gpus,
+                visible_devices.as_deref(),
+            );
+            if !from_welcome.is_empty() {
+                gpus = from_welcome;
+                gpu_problems.clear();
+            } else if gpus.is_empty() {
+                return Err(io::Error::other(format!(
+                    "external GPU arbiter on {} advertised no usable GPUs (Welcome.gpus is empty or missing)",
+                    socket_path.display()
+                )));
             }
         }
     }
@@ -453,19 +449,35 @@ fn run_machine(
     gpu_problems.iter().for_each(|problem| tracing::error!("{problem}"));
     // GPUs the driver lists that a fresh process can't open serve nothing: an executor would fail or hang the same way.
     let broken = match (stuck.first(), opened) {
-        (_, Ok(())) | (_, Err(_)) if gpus.is_empty() => None,
-        (Some(before), Err(receipt::Unopened::Refused(why) | receipt::Unopened::Silent(why))) => Some((
+        (_, _) if gpus.is_empty() => None,
+        (
+            Some(before),
+            receipt::GpuOpenCheck::Failed(
+                receipt::Unopened::Refused(why) | receipt::Unopened::Silent(why),
+            ),
+        ) => Some((
             "stuck_in_driver",
             format!("the engine before this one can't exit ({}), and its GPUs can't be opened: {why}", before.line()),
         )),
-        (None, Err(receipt::Unopened::Silent(why))) => Some(("stuck_in_driver", format!("its GPUs can't be opened: {why}"))),
-        (None, Err(receipt::Unopened::Refused(why))) => Some(("gpus_unusable", format!("its GPUs can't be opened: {why}"))),
-        (before, Ok(())) => {
-            if let Some(before) = before {
-                tracing::warn!("the engine before this one can't exit ({}); its GPUs still open, so this one serves", before.line());
-            }
+        (None, receipt::GpuOpenCheck::Failed(receipt::Unopened::Silent(why))) => {
+            Some(("stuck_in_driver", format!("its GPUs can't be opened: {why}")))
+        }
+        (None, receipt::GpuOpenCheck::Failed(receipt::Unopened::Refused(why))) => {
+            Some(("gpus_unusable", format!("its GPUs can't be opened: {why}")))
+        }
+        (Some(before), receipt::GpuOpenCheck::Skipped) => {
+            tracing::warn!(
+                "the engine before this one can't exit ({}); startup CUDA open check was skipped/deferred under --gpu-arbiter-socket",
+                before.line()
+            );
             None
         }
+        (None, receipt::GpuOpenCheck::Skipped) => None,
+        (Some(before), receipt::GpuOpenCheck::Passed) => {
+            tracing::warn!("the engine before this one can't exit ({}); its GPUs still open, so this one serves", before.line());
+            None
+        }
+        (None, receipt::GpuOpenCheck::Passed) => None,
     };
     let broken = broken.map(|(code, message)| {
         tracing::error!("broken: {message}; it takes no work, and a rental releases itself");

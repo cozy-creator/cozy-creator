@@ -2641,6 +2641,9 @@ impl Pool {
         let (start, degree) = (worker.start, worker.degree);
         if let Err(error) = worker.executor.terminate() {
             tracing::warn!("ending standalone worker of {}: {error}", worker.env);
+            if degree > 0 {
+                self.scheduler.record_unproven_worker_exit(birth.clone());
+            }
         }
         self.levels
             .lock()
@@ -2988,6 +2991,7 @@ impl Pool {
         tracing::info!("pid {pid} exited: GPU {back:?} no longer held by it");
         self.notes.note(serde_json::json!({"event": "gpu_back", "pid": pid, "gpus": back}));
         self.refresh_out();
+        self.scheduler.notify_stuck_worker_exited();
     }
 
     /// The GPU's index as `nvidia-smi` numbers it.

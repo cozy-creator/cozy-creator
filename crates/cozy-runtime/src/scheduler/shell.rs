@@ -34,7 +34,7 @@ use super::types::{
 };
 use crate::arbiter_client::{
     ArbiterClient, ArbiterClientConfig, ArbiterError, ArbiterHooks, ArbiterRuntimeStatus,
-    CancelHandle, LeaseGrant, LeaseRequest, YieldReleaseOutcome,
+    CancelHandle, IdleReleaseOutcome, LeaseGrant, LeaseRequest, YieldReleaseOutcome,
 };
 use crate::device_executor::{self, DeviceExecutor};
 use crate::sealed_vault::{RootKey, RunKey};
@@ -443,6 +443,7 @@ pub(crate) struct SpawnedWorker {
     pub(crate) pid: Option<u32>, pub(crate) birth: Option<platform::process::Birth>, pub(crate) root_path: PathBuf,
     pub(crate) executor: Option<DeviceExecutor>, pub(crate) exact: Option<platform::process::Exact>,
     #[cfg(test)] pub(crate) reap_hook: Option<Box<dyn FnOnce() -> bool + Send>>,
+    #[cfg(test)] pub(crate) mock_exit_thread: Option<JoinHandle<()>>,
     #[cfg(test)] pub(crate) mock_exit_evidence: Option<Arc<Mutex<Option<WorkerExitEvidence>>>>,
 }
 
@@ -453,7 +454,7 @@ impl SpawnedWorker {
         pid: Option<u32>, birth: Option<platform::process::Birth>, root_path: PathBuf,
         executor: Option<DeviceExecutor>, exact: Option<platform::process::Exact>,
     ) -> Self {
-        Self { hello, read_stream, writer, pid, birth, root_path, executor, exact, #[cfg(test)] reap_hook: None, #[cfg(test)] mock_exit_evidence: None }
+        Self { hello, read_stream, writer, pid, birth, root_path, executor, exact, #[cfg(test)] reap_hook: None, #[cfg(test)] mock_exit_thread: None, #[cfg(test)] mock_exit_evidence: None }
     }
 }
 
@@ -990,6 +991,16 @@ impl ArbiterHooks for SchedulerArbiterHooks {
         sched.release_external_lease_if_idle()
     }
 
+    fn on_idle_vram_release_outcome(&self) -> Option<IdleReleaseOutcome> {
+        let sched = self.scheduler.upgrade()?;
+        sched.release_external_lease_if_idle_outcome()
+    }
+
+    fn try_complete_pending_release(&self, lease_id: &str) -> Option<u64> {
+        let sched = self.scheduler.upgrade()?;
+        sched.try_complete_pending_release(lease_id)
+    }
+
     fn unused_for(&self) -> Option<Duration> {
         self.unused_for.as_ref().map_or(Some(Duration::MAX), |unused_for| unused_for())
     }
@@ -1204,9 +1215,11 @@ pub(crate) struct NodeScheduler {
     lease_asked_back: Arc<AtomicBool>,
     idle_tracker: Arc<Mutex<IdleTracker>>,
     arbiter_client: Mutex<Option<Arc<ArbiterClient>>>,
-    /// Shared latch set whenever any worker reaper fails to prove OS exit (e.g. D-state worker);
-    /// persists across disconnects/subsequent release attempts so `Released`/`Release` stays withheld.
-    unproven_worker_exits: Arc<AtomicBool>,
+    /// Persistent or standalone GPU worker births whose termination failed to prove exit;
+    /// dynamically pruned via `birth.state() != Gone` alongside `platform::contain::stuck()`.
+    unproven_worker_births: Arc<Mutex<Vec<platform::process::Birth>>>,
+    #[cfg(test)]
+    stuck_probe: Mutex<Option<Arc<dyn Fn() -> Vec<platform::contain::Stuck> + Send + Sync>>>,
     stopped: Arc<AtomicBool>,
     reactor_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1286,7 +1299,7 @@ impl NodeScheduler {
             idle_episode: 1,
         }));
         let stopped = Arc::new(AtomicBool::new(false));
-        let unproven_worker_exits = Arc::new(AtomicBool::new(false));
+        let unproven_worker_births = Arc::new(Mutex::new(Vec::new()));
         remove_checkpoint_files(wal_path.as_deref().and_then(Path::parent));
 
         let mut reactor = Reactor {
@@ -1343,7 +1356,7 @@ impl NodeScheduler {
             worker_spawn_threads: Vec::new(),
             job_threads: Vec::new(),
             reap_threads: Vec::new(),
-            unproven_worker_exits: Arc::clone(&unproven_worker_exits),
+            unproven_worker_births: Arc::clone(&unproven_worker_births),
             ended_for_ram: None,
         };
         let tick = reactor.now_tick();
@@ -1383,10 +1396,82 @@ impl NodeScheduler {
             lease_asked_back,
             idle_tracker,
             arbiter_client: Mutex::new(None),
-            unproven_worker_exits,
+            unproven_worker_births,
+            #[cfg(test)]
+            stuck_probe: Mutex::new(None),
             stopped,
             reactor_thread: Mutex::new(Some(handle)),
         }))
+    }
+
+    /// Record a GPU worker (persistent or standalone) whose termination did not prove OS exit.
+    /// Checked dynamically at lease-release time alongside `platform::contain::stuck()` and
+    /// forgotten automatically once the OS process exits.
+    pub(crate) fn record_unproven_worker_exit(&self, birth: platform::process::Birth) {
+        let mut births = self
+            .unproven_worker_births
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !births.contains(&birth) {
+            births.push(birth);
+        }
+    }
+
+    /// Wake the external arbiter client immediately when a previously stuck worker process exits
+    /// so any withheld lease release completes without waiting for the next poll tick.
+    pub(crate) fn notify_stuck_worker_exited(&self) {
+        if let Some(arbiter) = self
+            .arbiter_client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            arbiter.notify_idle_changed();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stuck_probe_for_test(
+        &self,
+        probe: Option<Arc<dyn Fn() -> Vec<platform::contain::Stuck> + Send + Sync>>,
+    ) {
+        *self.stuck_probe.lock().unwrap_or_else(|e| e.into_inner()) = probe;
+        self.notify_stuck_worker_exited();
+    }
+
+    fn stuck_processes(&self) -> Vec<platform::contain::Stuck> {
+        #[cfg(test)]
+        if let Some(probe) = self
+            .stuck_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            return probe();
+        }
+        platform::contain::stuck()
+    }
+
+    /// Returns `true` if any stuck process is currently reported by `platform::contain::stuck()`
+    /// or any previously recorded unproven-exit GPU worker process (persistent or standalone) is
+    /// still alive in the OS. Automatically forgets entries once their OS processes exit.
+    fn has_stuck_or_unproven_workers(&self) -> bool {
+        if !self.stuck_processes().is_empty() {
+            return true;
+        }
+        let mut births = self
+            .unproven_worker_births
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        births.retain(|birth| {
+            matches!(
+                birth.state(),
+                Ok(state) if state != platform::process::State::Gone
+            )
+        });
+        !births.is_empty()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1502,9 +1587,10 @@ impl NodeScheduler {
     /// GPU is no longer actively leased, returning those GPUs to unleased strictly BEFORE
     /// `ClientMsg::Released` / `ClientMsg::Release` is sent to the external arbiter.
     ///
-    /// Returns `true` ONLY when every retired worker process proved OS exit. If `false` (e.g. a
-    /// worker stuck in uninterruptible kernel D-state), the caller MUST withhold `Released` /
-    /// `Release` so the host watchdog keeps the GPU quarantined.
+    /// Returns `true` ONLY when every retired worker process proved OS exit AND no persistent or
+    /// standalone GPU worker process remains reported by `platform::contain::stuck()`. When
+    /// `false`, the caller withholds `Released` / `Release` without blocking the arbiter loop and
+    /// finishes the release automatically once the last stuck process exits.
     fn retire_workers_for_external_release(&self, reason: &str) -> bool {
         let (reply, rx) = mpsc::channel();
         if self
@@ -1526,7 +1612,8 @@ impl NodeScheduler {
             in_flight_spawns,
             in_flight_reaps,
         } = retirement;
-        let unproven = &self.unproven_worker_exits;
+        let reapers_ok = AtomicBool::new(true);
+        let unproven_births = &self.unproven_worker_births;
         if !workers.is_empty()
             || !rejected_executors.is_empty()
             || !in_flight_spawns.is_empty()
@@ -1534,27 +1621,32 @@ impl NodeScheduler {
         {
             std::thread::scope(|scope| {
                 for (w, why) in workers {
+                    let ok = &reapers_ok;
                     scope.spawn(move || {
-                        if !finish_reaping_worker(w, why, true) {
-                            unproven.store(true, Ordering::Release);
+                        if !finish_reaping_worker(w, why, true, unproven_births) {
+                            ok.store(false, Ordering::Release);
                         }
                     });
                 }
                 for ex in rejected_executors {
+                    let ok = &reapers_ok;
                     scope.spawn(move || {
+                        let birth = ex.birth.clone();
                         if let Err(err) = ex.terminate_gracefully(WORKER_GRACEFUL_EXIT_TIMEOUT) {
                             tracing::error!(
                                 "rejected GPU worker OS exit not proven during lease release: {err}"
                             );
-                            unproven.store(true, Ordering::Release);
+                            record_unproven_birth(unproven_births, birth);
+                            ok.store(false, Ordering::Release);
                         }
                     });
                 }
                 for h in in_flight_reaps {
+                    let ok = &reapers_ok;
                     scope.spawn(move || {
                         if h.thread().id() != std::thread::current().id() {
                             if !matches!(h.join(), Ok(true)) {
-                                unproven.store(true, Ordering::Release);
+                                ok.store(false, Ordering::Release);
                             }
                         }
                     });
@@ -1586,13 +1678,44 @@ impl NodeScheduler {
                     if h.thread().id() != std::thread::current().id()
                         && !matches!(h.join(), Ok(true))
                     {
-                        unproven.store(true, Ordering::Release);
+                        reapers_ok.store(false, Ordering::Release);
                     }
                 }
             }
             Err(_) => return false,
         }
-        !unproven.load(Ordering::Acquire)
+        reapers_ok.load(Ordering::Acquire) && !self.has_stuck_or_unproven_workers()
+    }
+
+    fn try_complete_pending_release(&self, lease_id: &str) -> Option<u64> {
+        let (drain_reply, drain_rx) = mpsc::channel();
+        if self
+            .inbox
+            .send(InboxMsg::DrainReapsForLeaseRelease { reply: drain_reply })
+            .is_err()
+        {
+            return None;
+        }
+        if let Ok(reaps) = drain_rx.recv() {
+            for h in reaps {
+                if h.thread().id() != std::thread::current().id() {
+                    let _ = h.join();
+                }
+            }
+        }
+        if self.has_stuck_or_unproven_workers() {
+            return None;
+        }
+        let vram_bytes_remaining = self.reported_vram_used_bytes();
+        let _ = self.inbox.send(InboxMsg::FinishExternalYield {
+            lease_id: lease_id.to_owned(),
+        });
+        self.caught_up();
+        tracing::info!(
+            lease_id,
+            "all previously stuck GPU worker processes exited; completing deferred lease release"
+        );
+        Some(vram_bytes_remaining)
     }
 
     fn handle_external_yield(
@@ -1635,12 +1758,12 @@ impl NodeScheduler {
             tracing::error!(
                 lease_id,
                 reason,
-                "refusing to report GPU lease released: one or more GPU worker processes did not prove OS exit; leaving lease unreleased for host watchdog quarantine"
+                "holding back GPU lease release until stuck GPU worker process(es) exit"
             );
         }
         YieldReleaseOutcome {
             active_matched: true,
-            resumable: status.any_paused && !any_busy && all_workers_exited,
+            resumable: status.any_paused && !any_busy,
             vram_bytes_remaining,
             all_workers_exited,
         }
@@ -1669,6 +1792,13 @@ impl NodeScheduler {
     /// Voluntarily retire idle GPU workers and release any held external lease when idle.
     /// Returns `Some((released_lease_id, vram_bytes_remaining))` if workers, weights, or a lease were freed.
     pub(crate) fn release_external_lease_if_idle(&self) -> Option<(Option<String>, u64)> {
+        let outcome = self.release_external_lease_if_idle_outcome()?;
+        outcome
+            .all_workers_exited
+            .then_some((outcome.lease_id, outcome.vram_bytes_remaining))
+    }
+
+    fn release_external_lease_if_idle_outcome(&self) -> Option<IdleReleaseOutcome> {
         let (reply, rx) = mpsc::channel();
         if self
             .inbox
@@ -1680,19 +1810,27 @@ impl NodeScheduler {
         let lease_id = rx.recv().ok()??;
         let all_workers_exited = self.retire_workers_for_external_release("idle_vram_release");
         self.caught_up();
+        let vram_rem = self.reported_vram_used_bytes();
         if !all_workers_exited {
             tracing::error!(
                 lease_id = ?lease_id,
-                "refusing to send voluntary idle GPU lease Release: one or more GPU worker processes did not prove OS exit"
+                "holding back voluntary idle GPU lease Release until stuck GPU worker process(es) exit"
             );
-            return None;
+            return Some(IdleReleaseOutcome {
+                lease_id,
+                vram_bytes_remaining: vram_rem,
+                all_workers_exited: false,
+            });
         }
-        let vram_rem = self.reported_vram_used_bytes();
         let _ = self.inbox.send(InboxMsg::FinishIdleLeaseRelease {
             lease_id: lease_id.clone(),
         });
         self.caught_up();
-        Some((lease_id, vram_rem))
+        Some(IdleReleaseOutcome {
+            lease_id,
+            vram_bytes_remaining: vram_rem,
+            all_workers_exited: true,
+        })
     }
 
     #[allow(dead_code)]
@@ -2188,12 +2326,21 @@ struct Reactor {
     worker_spawn_threads: Vec<(PhysicalGpuId, u64, JoinHandle<()>)>,
     job_threads: Vec<JoinHandle<()>>,
     reap_threads: Vec<JoinHandle<bool>>,
-    /// Shared latch set if any worker reaper failed to prove OS process exit (e.g. a
-    /// worker stuck in kernel D-state), preventing any subsequent `Released` / `Release`.
-    unproven_worker_exits: Arc<AtomicBool>,
+    /// Persistent or standalone GPU worker births whose termination did not yet prove OS exit.
+    unproven_worker_births: Arc<Mutex<Vec<platform::process::Birth>>>,
     /// The worker ended last for want of the computer's RAM. It took 3 s until 16 GB were free, so no other one ends before it's
     /// reaped.
     ended_for_ram: Option<Arc<WorkerExitSlot>>,
+}
+
+fn record_unproven_birth(
+    births: &Mutex<Vec<platform::process::Birth>>,
+    birth: platform::process::Birth,
+) {
+    let mut guard = births.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains(&birth) {
+        guard.push(birth);
+    }
 }
 
 struct ExitEvidenceGuard(Option<(Arc<WorkerExitSlot>, String)>);
@@ -2207,7 +2354,15 @@ impl Drop for ExitEvidenceGuard {
 
 /// Tear down `w` off-reactor. Returns `true` ONLY when OS exit is proven (or when the worker had
 /// no live OS executor / mock hook reporting failure).
-fn finish_reaping_worker(mut w: WorkerHandle, reason: String, graceful: bool) -> bool {
+///
+/// When OS exit is unproven (e.g. a process stuck in uninterruptible kernel D-state), `exit_thread`
+/// is intentionally detached instead of joined so teardown never hangs waiting in `exact.wait()`.
+fn finish_reaping_worker(
+    mut w: WorkerHandle,
+    reason: String,
+    graceful: bool,
+    unproven_births: &Mutex<Vec<platform::process::Birth>>,
+) -> bool {
     let (client, executor, reader_thread, exit_thread) = (
         w.client.take(),
         w.executor.take(),
@@ -2232,6 +2387,7 @@ fn finish_reaping_worker(mut w: WorkerHandle, reason: String, graceful: bool) ->
         }
     }
     if let Some(ex) = executor {
+        let birth = ex.birth.clone();
         let from = client
             .as_ref()
             .map_or(0, |c| c.stderr_from.load(Ordering::Acquire));
@@ -2242,11 +2398,11 @@ fn finish_reaping_worker(mut w: WorkerHandle, reason: String, graceful: bool) ->
         };
         if let Err(err) = &ended_res {
             exit_proven = false;
+            record_unproven_birth(unproven_births, birth);
             tracing::error!(
                 ordinal = w.ordinal,
                 incarnation = w.incarnation,
                 reason = %reason,
-                stderr_tail = %stderr_tail,
                 "GPU worker OS exit not proven during teardown: {err}"
             );
         }
@@ -2265,9 +2421,18 @@ fn finish_reaping_worker(mut w: WorkerHandle, reason: String, graceful: bool) ->
     } else {
         drop(guard);
     }
-    for t in [reader_thread, exit_thread].into_iter().flatten() {
+    if let Some(t) = reader_thread {
         if t.thread().id() != std::thread::current().id() {
             let _ = t.join();
+        }
+    }
+    // Only join `exit_thread` once process exit is proven; when a worker is stuck in the kernel,
+    // `exit_thread` is blocked in `exact.wait()` and must detach to clean up asynchronously.
+    if exit_proven {
+        if let Some(t) = exit_thread {
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
         }
     }
     exit_proven
@@ -2291,16 +2456,21 @@ impl Reactor {
             return;
         }
         let (ordinal, inc) = (w.ordinal, w.incarnation);
-        let had_live_target = w.executor.is_some() || has_hook;
+        let birth = w
+            .executor
+            .as_ref()
+            .map(|ex| ex.birth.clone())
+            .or_else(|| w.client.as_ref().and_then(|c| c.birth.clone()));
+        let unproven_births = Arc::clone(&self.unproven_worker_births);
         match std::thread::Builder::new()
             .name(format!("reap-worker-{ordinal}-{inc}"))
-            .spawn(move || finish_reaping_worker(w, reason, false))
+            .spawn(move || finish_reaping_worker(w, reason, false, &unproven_births))
         {
             Ok(h) => self.reap_threads.push(h),
             Err(err) => {
                 tracing::error!(ordinal, inc, "failed to spawn worker reaper: {err}");
-                if had_live_target {
-                    self.unproven_worker_exits.store(true, Ordering::Release);
+                if let Some(b) = birth {
+                    record_unproven_birth(&self.unproven_worker_births, b);
                 }
             }
         }
@@ -2308,6 +2478,9 @@ impl Reactor {
 
     fn reap_rejected_executor_async(&mut self, ordinal: u32, inc: u64, ex: DeviceExecutor) {
         let _ = ex.kill();
+        let birth = ex.birth.clone();
+        let birth_fallback = birth.clone();
+        let unproven_births = Arc::clone(&self.unproven_worker_births);
         match std::thread::Builder::new()
             .name(format!("reap-rejected-{ordinal}-{inc}"))
             .spawn(move || match ex.terminate() {
@@ -2318,13 +2491,14 @@ impl Reactor {
                         inc,
                         "rejected GPU worker OS exit not proven during teardown: {err}"
                     );
+                    record_unproven_birth(&unproven_births, birth);
                     false
                 }
             }) {
             Ok(h) => self.reap_threads.push(h),
             Err(err) => {
                 tracing::error!(ordinal, inc, "failed to spawn rejected worker reaper: {err}");
-                self.unproven_worker_exits.store(true, Ordering::Release);
+                record_unproven_birth(&self.unproven_worker_births, birth_fallback);
             }
         }
     }
@@ -2552,6 +2726,35 @@ impl Reactor {
             return;
         }
         let vram_share_bytes = arbiter.vram_share_bytes();
+        // If the held lease names faulted/broken GPU(s) leaving too few healthy GPUs for any
+        // waiting job, immediately release the lease back to the arbiter and fail the waiting run
+        // with a clear reason rather than waiting forever.
+        if let Some(reason) = self.core.held_external_lease_faulted_for_waiting() {
+            if !self.external_yield_reply_pending
+                && !self.upgrade_in_flight
+                && self.lease_acquire_in_flight.is_none()
+            {
+                if let Some(lease_id) = self.core.external_lease.as_ref().map(|l| l.lease_id.clone())
+                {
+                    if let Some(target) = self
+                        .lease_asked_for
+                        .filter(|id| {
+                            self.core.queued.contains_key(id) || self.core.paused.contains_key(id)
+                        })
+                        .or_else(|| {
+                            self.core
+                                .external_lease_request_spec(vram_share_bytes)
+                                .map(|s| s.job_id)
+                        })
+                    {
+                        self.fail_waiting_job(target, &reason);
+                    }
+                    self.upgrade_in_flight = true;
+                    arbiter.request_lease_upgrade(lease_id);
+                }
+            }
+            return;
+        }
         // A lease that's too small for everybody who waits is given back for one that is asked for the most urgent of them. If this one was
         // asked for that very job, a larger one can't be had, and the job ends.
         if self.core.held_external_lease_insufficient_for_waiting()
@@ -2559,12 +2762,13 @@ impl Reactor {
             && !self.upgrade_in_flight
             && self.lease_acquire_in_flight.is_none()
         {
-            let (Some(lease), Some((target, ..))) = (
+            let (Some(lease), Some(req_spec)) = (
                 self.core.external_lease.as_ref(),
                 self.core.external_lease_request_spec(vram_share_bytes),
             ) else {
                 return;
             };
+            let target = req_spec.job_id;
             if self.lease_asked_for != Some(target) {
                 self.upgrade_in_flight = true;
                 arbiter.request_lease_upgrade(lease.lease_id.clone());
@@ -2582,11 +2786,10 @@ impl Reactor {
         {
             return;
         }
-        let Some((target_job_id, min_vram_bytes, ideal_vram_bytes, gpu_count, priority)) =
-            self.core.external_lease_request_spec(vram_share_bytes)
-        else {
+        let Some(spec) = self.core.external_lease_request_spec(vram_share_bytes) else {
             return;
         };
+        let target_job_id = spec.job_id;
         let acquire_seq = self.next_acquire_seq;
         self.next_acquire_seq = self.next_acquire_seq.saturating_add(1);
         let cancel = CancelHandle::new();
@@ -2594,10 +2797,11 @@ impl Reactor {
         self.lease_asked_for = Some(target_job_id);
         let tx = self.inbox_tx.clone();
         let req = LeaseRequest {
-            min_vram_bytes,
-            ideal_vram_bytes,
-            gpu_count,
-            priority: priority.into(),
+            min_vram_bytes: spec.min_vram_bytes,
+            ideal_vram_bytes: spec.ideal_vram_bytes,
+            gpu_count: spec.max_gpus,
+            min_gpus: (spec.min_gpus < spec.max_gpus).then_some(spec.min_gpus),
+            priority: spec.priority.into(),
         };
         match std::thread::Builder::new()
             .name("arbiter-acquire".into())
@@ -2853,8 +3057,13 @@ impl Reactor {
                     gpu,
                     incarnation,
                     reason,
+                } => {
+                    self.kill_worker_now(gpu, incarnation, reason);
+                    if let Some(arbiter) = &self.arbiter {
+                        arbiter.notify_idle_changed();
+                    }
                 }
-                | InboxMsg::KillWorker {
+                InboxMsg::KillWorker {
                     gpu,
                     incarnation,
                     reason,
@@ -3360,9 +3569,7 @@ impl Reactor {
                     let _ = spawned.read_stream.shutdown(std::net::Shutdown::Both);
                     #[cfg(test)]
                     if let Some(hook) = spawned.reap_hook.take() {
-                        if !hook() {
-                            self.unproven_worker_exits.store(true, Ordering::Release);
-                        }
+                        let _ = hook();
                     }
                 }
             }
@@ -3557,9 +3764,7 @@ impl Reactor {
         let mut k = 0;
         while k < self.reap_threads.len() {
             if self.reap_threads[k].is_finished() {
-                if !matches!(self.reap_threads.swap_remove(k).join(), Ok(true)) {
-                    self.unproven_worker_exits.store(true, Ordering::Release);
-                }
+                let _ = self.reap_threads.swap_remove(k).join();
             } else {
                 k += 1;
             }
@@ -4070,7 +4275,10 @@ impl Reactor {
 
     fn spawn_worker_async(&mut self, gpu: PhysicalGpuId, min_incarnation: u64) {
         let ordinal = self.gpu_info.get(&gpu).map_or(0, |i| i.ordinal);
-        if self.stopped.load(Ordering::Acquire) || !self.core.gpu_actively_leased(ordinal) {
+        if self.stopped.load(Ordering::Acquire)
+            || !self.core.gpu_actively_leased(ordinal)
+            || self.spawning_gpus.contains(&gpu)
+        {
             return;
         }
         if !self.spawner.has_runtime() {
@@ -4165,12 +4373,11 @@ impl Reactor {
                     let _ = spawned.read_stream.shutdown(std::net::Shutdown::Both);
                     #[cfg(test)]
                     if let Some(hook) = spawned.reap_hook.take() {
-                        match std::thread::Builder::new()
+                        if let Ok(h) = std::thread::Builder::new()
                             .name(format!("reap-rejected-mock-{ordinal}-{incarnation}"))
                             .spawn(hook)
                         {
-                            Ok(h) => self.reap_threads.push(h),
-                            Err(_) => self.unproven_worker_exits.store(true, Ordering::Release),
+                            self.reap_threads.push(h);
                         }
                     }
                 }
@@ -4294,6 +4501,8 @@ impl Reactor {
                         }
                     }).ok()
                 });
+                #[cfg(test)]
+                let exit_thread = exit_thread.or(spawned.mock_exit_thread);
                 let step_yield = spawned.hello.step_yield > 0;
                 let concurrent_llm = spawned.hello.concurrent_llm > 0;
                 let nccl_version = spawned.hello.nccl_version;
@@ -5752,6 +5961,7 @@ mod tests {
         spawn_hooks: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), Box<dyn FnOnce() + Send>>>>,
         drop_eof_next_load: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         reap_hooks: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), Box<dyn FnOnce() -> bool + Send>>>>,
+        exit_threads: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), JoinHandle<()>>>>,
         births: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), platform::process::Birth>>>,
         hang_next_invoke: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         hang_next_hello: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
@@ -5800,6 +6010,7 @@ mod tests {
                 spawn_hooks: Arc::new(Mutex::new(BTreeMap::new())),
                 drop_eof_next_load: Arc::new(Mutex::new(BTreeSet::new())),
                 reap_hooks: Arc::new(Mutex::new(BTreeMap::new())),
+                exit_threads: Arc::new(Mutex::new(BTreeMap::new())),
                 births: Arc::new(Mutex::new(BTreeMap::new())),
                 hang_next_invoke: Arc::new(Mutex::new(BTreeSet::new())),
                 hang_next_hello: Arc::new(Mutex::new(BTreeSet::new())),
@@ -6218,11 +6429,12 @@ mod tests {
             });
 
             let reap_hook = self.reap_hooks.lock().unwrap().remove(&(gpu.clone(), incarnation));
+            let mock_exit_thread = self.exit_threads.lock().unwrap().remove(&(gpu.clone(), incarnation));
             let birth = self.births.lock().unwrap().remove(&(gpu.clone(), incarnation));
             Ok(Some(SpawnedWorker {
                 hello, read_stream: engine_stream, writer,
                 pid: birth.as_ref().map(|b| b.pid).or(Some(10_000 + ordinal * 100 + incarnation as u32)),
-                birth, root_path: PathBuf::new(), executor: None, exact: None, reap_hook, mock_exit_evidence: None,
+                birth, root_path: PathBuf::new(), executor: None, exact: None, reap_hook, mock_exit_thread, mock_exit_evidence: None,
             }))
         }
     }
@@ -10937,70 +11149,489 @@ mod tests {
         sched.stop();
     }
 
-    /// Safety invariant: if a GPU worker process cannot be proven exited during teardown (e.g.
-    /// stuck in uninterruptible kernel D-state holding `/dev/nvidia<g>` and VRAM), neither
-    /// `Yield` nor voluntary `idle_vram_release` may report `ClientMsg::Released` /
-    /// `ClientMsg::Release` to the arbiter.
+    /// A stuck persistent GPU worker MUST NOT hang `Yield` in `exit_thread.join()`, MUST hold
+    /// back `ClientMsg::Released` while `platform::contain::stuck()` reports the process, and
+    /// MUST finish sending `ClientMsg::Released` automatically once `stuck()` clears so later
+    /// runs proceed cleanly.
     #[cfg(unix)]
     #[test]
-    fn arbiter_unproven_worker_exit_withholds_released_and_idle_release() {
+    fn arbiter_stuck_persistent_worker_nonblocking_yield_and_auto_release() {
         use crate::arbiter_client::{ClientMsg, ServerMsg};
 
-        // 1. Yield path: mock reap_hook returns `false` -> NO `ClientMsg::Released`.
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, say, heard) = hands_out(dir.path());
+        let spawner = MockSpawner::new();
+        let reap_called = Arc::new(AtomicBool::new(false));
+        let reap_flag = Arc::clone(&reap_called);
+        let stuck_list: Arc<Mutex<Vec<platform::contain::Stuck>>> = Arc::new(Mutex::new(Vec::new()));
+        let stuck_for_reap = Arc::clone(&stuck_list);
+        spawner.reap_hooks.lock().unwrap().insert(
+            (gpu_id(0), 1),
+            Box::new(move || {
+                stuck_for_reap.lock().unwrap().push(platform::contain::Stuck {
+                    pid: 42_001,
+                    command: "cozy-worker".into(),
+                    wchan: "nvidia_ioctl".into(),
+                    since_unix_ms: 1,
+                    resident_bytes: 0,
+                });
+                reap_flag.store(true, Ordering::Release);
+                false
+            }),
+        );
+        // Simulate a live `exit_thread` blocked in `exact.wait()` until the stuck process exits.
+        let (unblock_exit_tx, unblock_exit_rx) = mpsc::channel::<()>();
+        let blocking_exit = std::thread::spawn(move || {
+            let _ = unblock_exit_rx.recv();
+        });
+        spawner
+            .exit_threads
+            .lock()
+            .unwrap()
+            .insert((gpu_id(0), 1), blocking_exit);
+
+        let sched = boot_arbiter_sched(1, spawner);
+        let stuck_for_probe = Arc::clone(&stuck_list);
+        sched.set_stuck_probe_for_test(Some(Arc::new(move || {
+            stuck_for_probe.lock().unwrap().clone()
+        })));
+        let _arb = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach");
+        let (_, j1_rx) = submits(&sched, 931, 4, None);
+        j1_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().finish(true, "");
+        sched.caught_up();
+
+        // Trigger Yield while `exit_thread` is still blocked; teardown must return promptly
+        // without joining `exit_thread`, and withhold `Released` while stuck() is non-empty.
+        say.send(Some(ServerMsg::Yield {
+            lease_id: "lease-1".into(),
+            deadline_ms: 5_000,
+            reason: "preempt_stuck_worker".into(),
+        }))
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            reap_called.load(Ordering::Acquire)
+        }));
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if let Ok(msg) = heard.recv_timeout(Duration::from_millis(30)) {
+                assert!(
+                    !matches!(msg, ClientMsg::Released { .. } | ClientMsg::Release { .. }),
+                    "stuck persistent worker must withhold Released: {msg:?}"
+                );
+            }
+        }
+
+        // Once the stuck process exits (`stuck()` clears), `ClientMsg::Released` MUST be sent
+        // automatically and a subsequent job MUST acquire a fresh lease and run cleanly.
+        stuck_list.lock().unwrap().clear();
+        let _ = unblock_exit_tx.send(());
+        sched.notify_stuck_worker_exited();
+        let mut saw_released = false;
+        let wait_end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_end {
+            if let Ok(ClientMsg::Released { lease_id, .. }) =
+                heard.recv_timeout(Duration::from_millis(50))
+            {
+                if lease_id == "lease-1" {
+                    saw_released = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_released, "deferred ClientMsg::Released must send automatically once stuck() clears");
+
+        let (_, j2_rx) = submits(&sched, 932, 4, None);
+        j2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("follow-up run must acquire fresh lease after stuck clears")
+            .unwrap()
+            .finish(true, "");
+        sched.stop();
+    }
+
+    /// A stuck standalone single-run worker tracked via `platform::contain::stuck()` /
+    /// `record_unproven_worker_exit` MUST withhold `ClientMsg::Released` on yield and
+    /// `ClientMsg::Release` on voluntary idle release until the stuck process exits, then
+    /// complete release automatically.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_stuck_standalone_worker_withholds_release_until_cleared() {
+        use crate::arbiter_client::{ClientMsg, ServerMsg};
+
+        // 1. Yield path with a stuck standalone worker (even though persistent worker exited cleanly).
         let dir1 = tempfile::tempdir().unwrap();
         let (sock1, say1, heard1) = hands_out(dir1.path());
         let spawner1 = MockSpawner::new();
-        let reap1 = Arc::new(AtomicBool::new(false));
-        let reap1_flag = Arc::clone(&reap1);
-        spawner1.reap_hooks.lock().unwrap().insert((gpu_id(0), 1), Box::new(move || { reap1_flag.store(true, Ordering::Release); false }));
+        let stuck1: Arc<Mutex<Vec<platform::contain::Stuck>>> = Arc::new(Mutex::new(Vec::new()));
         let sched1 = boot_arbiter_sched(1, spawner1);
-        let _arb1 = sched1.attach_arbiter(ArbiterClientConfig::new(&sock1), None, None).expect("attach");
-        let (_, j1_rx) = submits(&sched1, 931, 4, None);
+        let stuck1_probe = Arc::clone(&stuck1);
+        sched1.set_stuck_probe_for_test(Some(Arc::new(move || {
+            stuck1_probe.lock().unwrap().clone()
+        })));
+        let _arb1 = sched1
+            .attach_arbiter(ArbiterClientConfig::new(&sock1), None, None)
+            .expect("attach");
+        let (_, j1_rx) = submits(&sched1, 933, 4, None);
         j1_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().finish(true, "");
         sched1.caught_up();
 
-        say1.send(Some(ServerMsg::Yield { lease_id: "lease-1".into(), deadline_ms: 5_000, reason: "preempt_stuck_worker".into() })).unwrap();
-        assert!(wait_until(Duration::from_secs(5), || reap1.load(Ordering::Acquire)));
+        // Simulate a standalone single-run worker failing teardown and entering `stuck()`.
+        stuck1.lock().unwrap().push(platform::contain::Stuck {
+            pid: 42_002,
+            command: "cozy-standalone".into(),
+            wchan: "nvidia_ioctl".into(),
+            since_unix_ms: 2,
+            resident_bytes: 0,
+        });
+        say1.send(Some(ServerMsg::Yield {
+            lease_id: "lease-1".into(),
+            deadline_ms: 5_000,
+            reason: "preempt_with_stuck_standalone".into(),
+        }))
+        .unwrap();
         let deadline = Instant::now() + Duration::from_millis(250);
         while Instant::now() < deadline {
             if let Ok(msg) = heard1.recv_timeout(Duration::from_millis(30)) {
-                assert!(!matches!(msg, ClientMsg::Released { .. } | ClientMsg::Release { .. }), "unproven exit must withhold Released: {msg:?}");
+                assert!(
+                    !matches!(msg, ClientMsg::Released { .. } | ClientMsg::Release { .. }),
+                    "stuck standalone worker must withhold Released: {msg:?}"
+                );
             }
         }
-        // Latch must persist across subsequent disconnect/release attempts so later releases stay withheld.
-        sched1.handle_arbiter_disconnected("socket_dropped_after_stuck_worker");
-        assert!(
-            !sched1.retire_workers_for_external_release("post_disconnect_release"),
-            "unproven_worker_exits latch must persist across subsequent releases"
-        );
-        assert!(
-            sched1.release_external_lease_if_idle().is_none(),
-            "idle release must stay withheld after unproven exit latch"
-        );
+        // Clear stuck standalone worker -> `ClientMsg::Released` completes automatically.
+        stuck1.lock().unwrap().clear();
+        sched1.notify_stuck_worker_exited();
+        let mut saw_released = false;
+        let wait_end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_end {
+            if let Ok(ClientMsg::Released { lease_id, .. }) =
+                heard1.recv_timeout(Duration::from_millis(50))
+            {
+                if lease_id == "lease-1" {
+                    saw_released = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_released, "deferred Released must complete once stuck standalone worker clears");
         sched1.stop();
 
-        // 2. Voluntary idle release path: mock reap_hook returns `false` -> NO `ClientMsg::Release`.
+        // 1b. Real OS standalone worker `Birth` recorded via `record_unproven_worker_exit`:
+        //     holds back `Released` while the OS process is alive, and completes automatically
+        //     once that process exits (even if `platform::contain::stuck()` is empty).
+        let dir1b = tempfile::tempdir().unwrap();
+        let (sock1b, say1b, heard1b) = hands_out(dir1b.path());
+        let sched1b = boot_arbiter_sched(1, MockSpawner::new());
+        let _arb1b = sched1b
+            .attach_arbiter(ArbiterClientConfig::new(&sock1b), None, None)
+            .expect("attach");
+        let (_, j1b_rx) = submits(&sched1b, 935, 4, None);
+        j1b_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().finish(true, "");
+        sched1b.caught_up();
+
+        let mut standalone_child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn dummy standalone child");
+        let child_birth = platform::process::Birth::of(standalone_child.id()).expect("child birth");
+        sched1b.record_unproven_worker_exit(child_birth);
+        say1b
+            .send(Some(ServerMsg::Yield {
+                lease_id: "lease-1".into(),
+                deadline_ms: 5_000,
+                reason: "preempt_with_live_standalone_birth".into(),
+            }))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if let Ok(msg) = heard1b.recv_timeout(Duration::from_millis(30)) {
+                assert!(
+                    !matches!(msg, ClientMsg::Released { .. } | ClientMsg::Release { .. }),
+                    "live unproven standalone birth must withhold Released: {msg:?}"
+                );
+            }
+        }
+        let _ = standalone_child.kill();
+        let _ = standalone_child.wait();
+        sched1b.notify_stuck_worker_exited();
+        let mut saw_released_1b = false;
+        let wait_end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_end {
+            if let Ok(ClientMsg::Released { lease_id, .. }) =
+                heard1b.recv_timeout(Duration::from_millis(50))
+            {
+                if lease_id == "lease-1" {
+                    saw_released_1b = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_released_1b,
+            "deferred Released must complete automatically once standalone child exits"
+        );
+        sched1b.stop();
+
+        // 2. Voluntary idle release path with a stuck worker: holds back `Release`, then finishes.
         let dir2 = tempfile::tempdir().unwrap();
         let (sock2, _say2, heard2) = hands_out(dir2.path());
         let spawner2 = MockSpawner::new();
-        let reap2 = Arc::new(AtomicBool::new(false));
-        let reap2_flag = Arc::clone(&reap2);
-        spawner2.reap_hooks.lock().unwrap().insert((gpu_id(0), 1), Box::new(move || { reap2_flag.store(true, Ordering::Release); false }));
+        let stuck2: Arc<Mutex<Vec<platform::contain::Stuck>>> = Arc::new(Mutex::new(vec![
+            platform::contain::Stuck {
+                pid: 42_003,
+                command: "cozy-standalone".into(),
+                wchan: "nvidia_ioctl".into(),
+                since_unix_ms: 3,
+                resident_bytes: 0,
+            },
+        ]));
         let sched2 = boot_arbiter_sched(1, spawner2);
+        let stuck2_probe = Arc::clone(&stuck2);
+        sched2.set_stuck_probe_for_test(Some(Arc::new(move || {
+            stuck2_probe.lock().unwrap().clone()
+        })));
         let mut cfg2 = ArbiterClientConfig::new(&sock2);
         cfg2.idle_vram_release = Some(Duration::from_millis(40));
         let _arb2 = sched2.attach_arbiter(cfg2, None, None).expect("attach");
-        let (_, j2_rx) = submits(&sched2, 932, 4, None);
+        let (_, j2_rx) = submits(&sched2, 934, 4, None);
         j2_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().finish(true, "");
         sched2.caught_up();
 
-        assert!(wait_until(Duration::from_secs(5), || reap2.load(Ordering::Acquire)));
         let deadline = Instant::now() + Duration::from_millis(250);
         while Instant::now() < deadline {
             if let Ok(msg) = heard2.recv_timeout(Duration::from_millis(30)) {
-                assert!(!matches!(msg, ClientMsg::Released { .. } | ClientMsg::Release { .. }), "unproven exit must withhold idle Release: {msg:?}");
+                assert!(
+                    !matches!(msg, ClientMsg::Released { .. } | ClientMsg::Release { .. }),
+                    "stuck standalone worker must withhold idle Release: {msg:?}"
+                );
             }
         }
+        stuck2.lock().unwrap().clear();
+        sched2.notify_stuck_worker_exited();
+        let mut saw_idle_release = false;
+        let wait_end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_end {
+            if let Ok(ClientMsg::Release { lease_id, .. }) =
+                heard2.recv_timeout(Duration::from_millis(50))
+            {
+                if lease_id == "lease-1" {
+                    saw_idle_release = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_idle_release, "deferred idle Release must complete once stuck standalone worker clears");
         sched2.stop();
+    }
+
+    /// When an arbiter lease grant names a GPU marked faulted/broken by the engine (leaving too
+    /// few healthy GPUs to serve any waiting run), the scheduler MUST immediately release the
+    /// lease back to the arbiter and fail the waiting run with a clear reason rather than hanging.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_lease_naming_faulted_gpu_releases_immediately_and_fails_run() {
+        use crate::arbiter_client::{ClientMsg, read_frame, write_frame};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-faulted-grant.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (released_tx, released_rx) = mpsc::channel::<String>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(&mut stream, &mock_welcome(60_000)).unwrap();
+            while let Ok(Some(msg)) = read_frame::<_, ClientMsg>(&mut stream) {
+                match msg {
+                    ClientMsg::AcquireLease { request_id, .. } => {
+                        write_frame(
+                            &mut stream,
+                            &mock_grant(request_id, "lease-broken-gpu0", vec![0]),
+                        )
+                        .unwrap();
+                    }
+                    ClientMsg::Release { lease_id, .. } | ClientMsg::Released { lease_id, .. } => {
+                        let _ = released_tx.send(lease_id);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let spawner = MockSpawner::new();
+        let sched = boot_arbiter_sched(2, spawner.clone());
+        sched.gpu_fault(gpu_id(0), "xid 79");
+        sched.caught_up();
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach");
+
+        let (_, rx) = submits(&sched, 941, 4, None);
+        let err = match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiting run must not hang forever")
+        {
+            Ok(_) => panic!("run must fail when granted only a faulted GPU"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("GPU 0") && (msg.contains("gpu_hardware_fault") || msg.contains("xid 79")),
+            "{msg}"
+        );
+
+        let returned = released_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("unusable lease must be immediately released back to arbiter");
+        assert_eq!(returned, "lease-broken-gpu0");
+        assert!(spawner.spawns.lock().unwrap().is_empty(), "must not spawn worker on faulted GPU");
+
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// A multi-width job (`allowed_widths = [1, 2, 4, 8]`) on an 8-GPU arbiter-managed host MUST
+    /// send both `min_gpus = Some(1)` and `gpu_count = 8` (`ideal_gpus = Some(8)`) so an arbiter
+    /// capping the rental at 1 GPU grants 1 GPU instead of rejecting with `exceeds_rented_gpu_count`.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_multi_width_job_sends_min_and_max_gpus_and_runs_on_smaller_grant() {
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-multi-width.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let observed = Arc::new(Mutex::new(Vec::<(u32, Option<u32>, Option<u32>)>::new()));
+        let observed_srv = Arc::clone(&observed);
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(&mut stream, &mock_welcome(60_000)).unwrap();
+            while let Ok(Some(msg)) = read_frame::<_, ClientMsg>(&mut stream) {
+                if let ClientMsg::AcquireLease {
+                    request_id,
+                    gpu_count,
+                    min_gpus,
+                    ideal_gpus,
+                    ..
+                } = msg
+                {
+                    observed_srv
+                        .lock()
+                        .unwrap()
+                        .push((gpu_count, min_gpus, ideal_gpus));
+                    let effective_min = min_gpus.unwrap_or(gpu_count);
+                    if effective_min > 1 {
+                        write_frame(
+                            &mut stream,
+                            &ServerMsg::Denied {
+                                request_id,
+                                reason: "exceeds_rented_gpu_count".into(),
+                                retry_after_ms: None,
+                            },
+                        )
+                        .unwrap();
+                    } else {
+                        write_frame(
+                            &mut stream,
+                            &mock_grant(request_id, "lease-1gpu-of-8", vec![0]),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        let spawner = MockSpawner::new();
+        let sched = boot_arbiter_sched(8, spawner);
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach");
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let mut spec = JobSpec {
+            id: JobId(951),
+            priority: Priority::Normal,
+            model_key: "h3-flex".into(),
+            allowed_widths: vec![1, 2, 4, 8],
+            is_gang_capable: true,
+            per_rank_vram_bytes: 4 * GIB,
+            per_rank_host_ram_bytes: 4 * GIB,
+            ..JobSpec::default()
+        };
+        spec.concurrent_vram_bytes = 8 * GIB;
+        sched.submit_job(
+            spec,
+            JobMeta::default(),
+            JobAction::GangInvoke {
+                payload: make_gang_payload("run-flex", "h3-flex"),
+                reply: reply_tx,
+            },
+        );
+        let frame = reply_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("multi-width job must not hang")
+            .expect("multi-width job must succeed on 1-GPU grant");
+        assert_eq!(frame.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+        assert_eq!(*observed.lock().unwrap(), vec![(8, Some(1), Some(8))]);
+
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// `GpuRecovered` arriving while a worker is already spawning for an actively leased GPU MUST
+    /// NOT spawn a second concurrent worker or replace the active incarnation.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_gpu_recovered_while_spawning_does_not_double_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, _say, _heard) = hands_out(dir.path());
+        let spawner = MockSpawner::new();
+        let ((spawn_started_tx, spawn_started_rx), (unblock_spawn_tx, unblock_spawn_rx)) =
+            (mpsc::channel(), mpsc::channel());
+        spawner.spawn_hooks.lock().unwrap().insert(
+            (gpu_id(0), 1),
+            Box::new(move || {
+                let _ = spawn_started_tx.send(());
+                let _ = unblock_spawn_rx.recv_timeout(Duration::from_secs(5));
+            }),
+        );
+
+        let sched = boot_arbiter_sched(1, spawner.clone());
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach");
+        let (_, j1_rx) = submits(&sched, 961, 4, None);
+        spawn_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("incarnation 1 spawn must begin");
+
+        // Send repeated spurious GpuRecovered while inc 1 is booting: must NOT double-spawn.
+        sched.gpu_recovered(gpu_id(0));
+        sched.gpu_recovered(gpu_id(0));
+        sched.caught_up();
+
+        unblock_spawn_tx.send(()).unwrap();
+        j1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("job must dispatch on incarnation 1")
+            .unwrap()
+            .finish(true, "");
+        sched.caught_up();
+
+        let incarnations: Vec<u64> = spawner
+            .spawns
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.incarnation)
+            .collect();
+        assert_eq!(incarnations, vec![1], "must spawn exactly one worker for GPU 0");
+        sched.stop();
     }
 }
