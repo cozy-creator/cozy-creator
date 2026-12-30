@@ -98,6 +98,11 @@ export function TakeWords({ name, view, number }: { name: string; view: NodeReco
               </button>
             )}
           </Fact>
+          {details?.routed?.better && (
+            <p className="muted tw-better" title={details.routed.better.rationale ?? undefined}>
+              {details.routed.better.line}
+            </p>
+          )}
           {facts.map(({ key, label, value }) => (
             <Fact key={key} label={label}>
               {value}

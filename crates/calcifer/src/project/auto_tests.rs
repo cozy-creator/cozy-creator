@@ -1,0 +1,179 @@
+//! What a box on Auto is made with, where Qwen4's answer is given by the test (cr-820).
+use std::{sync::Arc, time::Duration};
+
+use api::{calcifer::project::AutoRouteProvenance, machine as v1};
+use serde_json::{Value, json};
+
+use super::{Project, called_models_tests::{free, held, here, makes, renders, room_for_10, soon}, files_room_tests::rental, fit, plain_tests::deep};
+use crate::{api::Api, runs::tests::up, store::{RunFilter, RunJournal as _, RunRow}};
+
+const GB: u64 = 1_000_000_000;
+/// Klein takes 2 GB in all, Qwen-Image 69.
+const WEIGHTS: [(&str, u64); 6] = [
+    ("black-forest-labs/flux-3-klein@0.1.0", 1), ("dreamfast/qwen3-vl-4b-heretic-klein@0.2.0", 1),
+    ("qwen/qwen-image-2.1@0.1.0", 57), ("atomicchat/qwen-image-2.1-text-encoder-abliterated@0.2.1", 10), ("madebyollin/texture-fix-vae@0.3.0", 1), ("alibaba-pai/qwen-image-2.1-fun-acc@0.1.1", 1),
+];
+const BOTH: &str = r#"{"tool":"qwen-image-2/image","rationale":"It writes the sign best.","others":["flux.3-klein/image"]}"#;
+const QWEN_ALONE: &str = r#"{"tool":"qwen-image-2/image"}"#;
+
+/// A rental with room for 10 GB, and what the models take.
+async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
+    let (api, project) = room_for_10(root).await;
+    let hub = api.machines.hubs.default_origin();
+    WEIGHTS.iter().for_each(|(model, gb)| fit::weighs(&hub, model, gb * GB));
+    up(&api, root, "rental");
+    (api, project)
+}
+
+async fn makes_auto(api: &Arc<Api>, project: &Project, on: &[&str]) {
+    makes(api, project, "Box", "cozy/auto").await;
+    project.folder.edit(|written| written.set("Box", json!({"node_kind": "image"}).as_object().unwrap())).unwrap();
+    renders(api, project, json!({"names": ["Box"], "on": on, "no_enhance": true})).await;
+}
+
+async fn runs(api: &Arc<Api>, project: &Project) -> Vec<RunRow> {
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    let (mut runs, ..) = store.runs(&RunFilter { limit: 16, ..Default::default() }).unwrap();
+    runs.sort_by_key(|run| run.number);
+    runs
+}
+
+/// The project's `n`th run, once it's asked.
+async fn nth(api: &Arc<Api>, project: &Project, n: usize) -> RunRow {
+    soon(async { loop {
+        if let Some(run) = runs(api, project).await.into_iter().nth(n) { return run }
+        assert!(project.jobs.board().ended.is_none(), "{:?}", project.jobs.board().ended);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    } }).await
+}
+
+/// Qwen4 is asked, and says `answer`.
+async fn answers(api: &Arc<Api>, project: &Project, answer: &str) -> RunRow {
+    let run = nth(api, project, 0).await;
+    assert!(run.target.contains("qwen4/ask"), "{}", run.target);
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    let machine = run.machine.clone().unwrap();
+    store.mark_sent(run.id.as_str(), &machine).unwrap();
+    let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
+    store.accept(run.id.as_str(), &machine, &running).unwrap();
+    api.calcifer.ended_here(&run.id, Ok(json!({"texts": [answer], "finish_reason": "stop"})));
+    run
+}
+
+/// The run that makes the box, and what's kept with its take.
+async fn made(api: &Arc<Api>, project: &Project, n: usize) -> (RunRow, AutoRouteProvenance) {
+    let run = nth(api, project, n).await;
+    let walk = project.folder.walk_now().unwrap();
+    let pending = walk.pending.values().find(|pending| pending.asset == "Box" && pending.run == run.number).expect("its take is on its way");
+    (run, pending.version.routed.clone().expect("Auto chose for it"))
+}
+
+/// The second model Qwen4 named makes it where the first has no room; its take says which would have suited better, and Qwen4 is asked once.
+#[test]
+fn a_model_without_room_leaves_it_to_the_next() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = stage(root.path()).await;
+        free(&api, 300);
+        makes_auto(&api, &project, &["rental"]).await;
+        let asked = nth(&api, &project, 0).await;
+        free(&api, 60);
+        answers(&api, &project, BOTH).await;
+        let (run, routed) = made(&api, &project, 1).await;
+        assert!(run.target.contains("flux.3-klein/image"), "{}", run.target);
+        let better = routed.better.unwrap();
+        assert_eq!((better.tool.as_str(), better.rationale.as_deref()), ("qwen-image-2/image", Some("It writes the sign best.")));
+        assert_eq!(better.line, "Qwen Image 2.1 would suit this better and takes 69 GB.");
+        assert_eq!((routed.tool.as_str(), routed.rationale, routed.warnings), ("flux.3-klein/image", None, vec![]));
+        assert_eq!(runs(&api, &project).await.len(), 2);
+        assert!(asked.spec.payload.unwrap().get().contains("| here:n | params"));
+        api.down().await.unwrap();
+    });
+}
+
+/// With no other named it waits, as a box that names the model does, and nothing of it is sent.
+#[test]
+fn a_box_on_auto_waits_for_room_as_any_other() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = stage(root.path()).await;
+        free(&api, 300);
+        makes_auto(&api, &project, &["rental"]).await;
+        nth(&api, &project, 0).await;
+        free(&api, 60);
+        answers(&api, &project, QWEN_ALONE).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert_eq!(held(&project), ["This needs 69 GB of models, and rental has room for 10 GB."]);
+        assert_eq!(runs(&api, &project).await.len(), 1);
+        free(&api, 300);
+        let (run, routed) = made(&api, &project, 1).await;
+        assert!(run.target.contains("qwen-image-2/image") && routed.better.is_none(), "{}: {routed:?}", run.target);
+        assert_eq!(runs(&api, &project).await.len(), 2, "Qwen4 is asked once");
+        api.down().await.unwrap();
+    });
+}
+
+/// It goes to the one of its machines that has room for it.
+#[test]
+fn a_box_on_auto_goes_where_there_is_room() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = stage(root.path()).await;
+        rental(&api, "second", 7, Some(1 << 40));
+        let mut frame = api.machines.frame("second").unwrap();
+        frame.node.worker_id = "second's".into();
+        frame.disk = Some(v1::Disk { total_bytes: 900 * GB, free_bytes: 600 * GB, reserve_bytes: 50 * GB, ..Default::default() });
+        api.machines.stream_test_frame("second", frame);
+        up(&api, root.path(), "second");
+        makes_auto(&api, &project, &["rental", "second"]).await;
+        answers(&api, &project, BOTH).await;
+        let (run, routed) = made(&api, &project, 1).await;
+        assert_eq!((run.machine.as_deref(), run.target.contains("qwen-image-2/image"), routed.better), (Some("second"), true, None));
+        api.down().await.unwrap();
+    });
+}
+
+/// No machine has room for Qwen4: the fixed order counts, its first has no room either, and its take says why nobody was asked.
+#[test]
+fn without_room_for_qwen4_the_first_that_can_run_makes_it() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = stage(root.path()).await;
+        makes_auto(&api, &project, &["rental"]).await;
+        let (run, routed) = made(&api, &project, 0).await;
+        assert!(run.target.contains("flux.3-klein/image"), "{}", run.target);
+        assert_eq!((routed.better, routed.router_model), (None, None));
+        let [why] = routed.warnings.as_slice() else { panic!("{:?}", routed.warnings) };
+        assert!(why.starts_with("Qwen4 couldn't be asked which model suits: ") && why.contains("37 GB") && !why.contains("no GPU"), "{why}");
+        api.down().await.unwrap();
+    });
+}
+
+/// On a person's own computer the one that's there makes it, though the better one would have room; with both there, the better one.
+#[test]
+fn what_is_on_ones_own_computer_goes_first() {
+    deep(async {
+        for (there, chosen) in [(&WEIGHTS[..2], "flux.3-klein/image"), (&WEIGHTS[..], "qwen-image-2/image")] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project) = stage(root.path()).await;
+            let _runs = here(&api, 800, 100);
+            let mut frame = api.machines.frame("local").unwrap();
+            frame.models = there.iter().chain([&(crate::vlm::default_qwen4_checkpoint(), 37)]).map(|(model, gb)| {
+                let (model, release) = model.split_once('@').unwrap();
+                let held = v1::Checkpoint { tree: format!("sha256:{model}@{release}"), manifest: "sha256:header".into(), release: release.into(), role: "model".into(), bytes: gb * GB, held_bytes: gb * GB, complete: Some(true), ..Default::default() };
+                v1::Model { model: model.into(), checkpoints: vec![held], ..Default::default() }
+            }).collect();
+            api.machines.stream_test_frame("local", frame);
+            up(&api, root.path(), "local");
+            makes_auto(&api, &project, &["local"]).await;
+            let asked = answers(&api, &project, BOTH).await;
+            let told: Value = serde_json::from_str(asked.spec.payload.as_ref().unwrap().get()).unwrap();
+            let line = told["system"].as_str().unwrap().lines().find(|line| line.starts_with("- flux.3-klein/image")).unwrap().to_owned();
+            assert!(line.contains("| here:y"), "{line}");
+            let (run, routed) = made(&api, &project, 1).await;
+            assert!(run.target.contains(chosen), "{} isn't {chosen}", run.target);
+            assert_eq!(routed.better.is_some(), there.len() == 2);
+            api.down().await.unwrap();
+        }
+    });
+}

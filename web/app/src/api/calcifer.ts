@@ -520,9 +520,22 @@ replaced?: Replaced | null, };
 export type AutoRouteLora = { model: string, strength?: number | null, };
 
 /**
+ * The model that would have suited a take better, where Auto took another: that one isn't on its computer, or has no room there.
+ */
+export type AutoBetter = { tool: string, 
+/**
+ * What a person reads of it: `MiniMax-H3-Image would suit this better and takes 57 GB.`
+ */
+line: string, 
+/**
+ * Why it suits better, in the router's words.
+ */
+rationale?: string | null, };
+
+/**
  * Full routing provenance recorded on a take generated via `cozy/auto`.
  */
-export type AutoRouteProvenance = { router_model?: string | null, tool: string, checkpoint?: string | null, loras?: Array<AutoRouteLora>, params?: { [key in string]: JsonValue }, prompt: string, negative_prompt?: string | null, rationale?: string | null, warnings?: Array<string>, };
+export type AutoRouteProvenance = { router_model?: string | null, tool: string, checkpoint?: string | null, loras?: Array<AutoRouteLora>, params?: { [key in string]: JsonValue }, prompt: string, negative_prompt?: string | null, rationale?: string | null, better?: AutoBetter | null, warnings?: Array<string>, };
 
 /**
  * What a quote's run time stands on.

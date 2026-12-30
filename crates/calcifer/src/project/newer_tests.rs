@@ -82,7 +82,7 @@ fn version(number: u32) -> Version {
     };
     let routed = AutoRouteProvenance {
         router_model: Some("router".into()), tool: "painter/image".into(), checkpoint: Some("ink".into()), loras: vec![AutoRouteLora { model: "fog".into(), strength: Some(0.5) }],
-        params: BTreeMap::from([("steps".into(), json!(8))]), prompt: "A lamp".into(), negative_prompt: Some("rain".into()), rationale: Some("ink suits it".into()), warnings: vec!["slow".into()],
+        params: BTreeMap::from([("steps".into(), json!(8))]), prompt: "A lamp".into(), negative_prompt: Some("rain".into()), rationale: Some("ink suits it".into()), better: None, warnings: vec!["slow".into()],
     };
     Version {
         id: format!("take-{number}"), number, original_number: Some(number), created_at_ms: Some(1_000 + i64::from(number)), inputs: "0011223344556677".into(), files: BTreeMap::from([("still-1".into(), sha('1'))]),

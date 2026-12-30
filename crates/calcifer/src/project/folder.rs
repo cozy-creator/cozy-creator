@@ -5194,6 +5194,7 @@ mod audit_tests {
             prompt: "masterpiece, best quality, ranger, ink_lines".into(),
             negative_prompt: Some("worst quality, blurry".into()),
             rationale: Some("Selected anime SDXL checkpoint with ink LoRA.".into()),
+            better: None,
             warnings: vec![],
         };
         let auto_ver = Version {
