@@ -53,7 +53,7 @@ export function useGoesThere(element: RefObject<HTMLElement | null>, when: unkno
 }
 
 /** The left column of Focus: room for the assistant's chat while it's open, and the references below it. The chat ends level with the frame. In a
- *  low window it gets smaller first, then the references scroll. It isn't in here itself, as it's the same one on the canvas: it lies over
+ *  low window it gets smaller first, then the references scroll. Beside a film it's as high as the film's room. It isn't in here itself, as it's the same one on the canvas: it lies over
  *  its room (`AssistantCard`). */
 export function FocusColumn({ children }: { children?: ReactNode }) {
   const store = useCanvasStore()
@@ -84,7 +84,7 @@ export function FocusColumn({ children }: { children?: ReactNode }) {
   return (
     <div className="focus-column">
       {beside && <div ref={room} className="focus-chat-room" data-pulled={pulled ? true : undefined} style={{ flexBasis: pulled ?? (level || 520) }} />}
-      <div ref={below} className="focus-column-below">{children}</div>
+      {children && <div ref={below} className="focus-column-below">{children}</div>}
     </div>
   )
 }
