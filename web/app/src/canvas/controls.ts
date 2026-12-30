@@ -11,6 +11,8 @@ export const TEXT_TOOL: Tool = { id: "text", package: "cozy", package_title: "Co
 export const CHARACTER_TOOL: Tool = { ...TEXT_TOOL, id: "character", name: "Character", label: "Character", makes: "image" }
 /** The Video Timeline, Calcifer's own tool: its list says what it asks for (`tool::edit`). */
 export const EDIT = "cozy/edit"
+/** A Timeline has no model, and nothing on it makes it another box. */
+export const isEdit = (asset: Asset | undefined) => Boolean(asset?.timeline) || asset?.tool === EDIT
 
 /** A row's members, from what rows hold: what says the most, and each number, the first adding up. What else a row holds stays, unseen. */
 function membersOf(rows: Row[]): ToolField[] {

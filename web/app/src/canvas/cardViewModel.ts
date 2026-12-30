@@ -7,6 +7,7 @@ import {
   isOutpaintRect,
   parseEditFrame,
 } from "./cropMath"
+import { isEdit } from "./controls"
 import { stripRolePrefix } from "./ranges"
 import { ratioWords } from "./ratios"
 import {
@@ -242,7 +243,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
   const name = input.name ?? view.localName
   const asset = view.asset
   const here = Boolean(view.ui.here)
-  const cut = Boolean(asset?.timeline)
+  const cut = isEdit(asset)
   const isEditingWords = Boolean(view.ui.hereWords)
   const isWatching = Boolean(watched(view))
   const shown = shownOf(view)
@@ -451,7 +452,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     inFrameMode,
     showCorner,
     showFocusActions: !cut && !isTimeline,
-    showToolLine: Boolean(here && !isCropping && !isTimeline && asset && (asset.tool ? isEditingWords || cut : wantsModel(asset))),
+    showToolLine: Boolean(here && !isCropping && !isTimeline && asset && !cut && (asset.tool ? isEditingWords : wantsModel(asset))),
     showTakeDetails,
     inspectedVersion: showTakeDetails ? (failedTake?.number ?? shown?.number) : undefined,
     showShapeLine: Boolean(here && !isCropping && !isTimeline && asset && asset.kind !== "image" && !isEditingWords && !looking),
