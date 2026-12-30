@@ -4821,7 +4821,6 @@ pub(crate) fn holds(dir: &Path, text: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// What an earlier build wrote of its lists' items is in no byte of the journal once a start erased it.
     #[test]
     fn a_project_that_closed_in_a_pass_is_told_from_an_error() {
         use crate::sealed_vault::{downcast_locked, locked_io_error};
@@ -4835,6 +4834,7 @@ mod tests {
         assert_eq!(first.unwrap().to_string(), "run 2: broken");
     }
 
+    /// What an earlier build wrote of its lists' items is in no byte of the journal once a start erased it.
     #[test]
     fn an_earlier_builds_list_items_leave_no_byte() {
         let dir = tempfile::tempdir().unwrap();
