@@ -1,0 +1,53 @@
+/* On the take, at its middle below: there while the pointer or the keys are on it, and always where nothing hovers. */
+.take-signs {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  display: flex;
+  gap: 2px;
+  max-width: calc(100% - 16px);
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 2px 10px var(--shadow);
+  opacity: 0;
+  translate: -50% 0;
+  transition: opacity 0.12s;
+  container-type: normal;
+}
+.focus-frame:hover .take-signs,
+.take-signs:focus-within {
+  opacity: 1;
+}
+@media (hover: none) {
+  .take-signs {
+    opacity: 1;
+  }
+}
+.take-signs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--ink);
+  font: 16px / 1 var(--sans);
+  white-space: nowrap;
+}
+.take-signs button:is(:hover, :focus-visible) {
+  background: var(--tint2);
+}
+.take-signs .icon {
+  width: 17px;
+  height: 17px;
+}
+/* A narrow picture has the signs alone. */
+@container focus-frame (max-width: 620px) {
+  .take-signs > button:not(.upscale-sign) {
+    font-size: 0;
+    gap: 0;
+  }
+}

@@ -25,6 +25,7 @@ import { CropOverlay } from "./CropOverlay"
 import { FailedTakePanel } from "./FailedTakePanel"
 import { FocusFrame } from "./FocusFrame"
 import { FocusReferences } from "./FocusReferences"
+import { FocusSettings } from "./FocusSettings"
 import { Media, Thumb } from "./Media"
 import { buildApplyEditFramePatch, collectFocusReferences } from "./referenceColumn"
 import { SlowNotice } from "./RenderTime"
@@ -32,6 +33,7 @@ import { VideoTransport } from "./Segments"
 import { bodyWidth, shownOf, valuesOf, widthFor } from "./shown"
 import type { NodeRecord } from "./state"
 import { useNodeTake } from "./TakeDetails"
+import { TakeSigns } from "./TakeSigns"
 import { canHaveTakeDetails } from "./takeDetailsData"
 import { VideoDirectorChat } from "./timeline/VideoDirectorChat"
 import { onTimeline } from "./timeline/opens"
@@ -55,6 +57,8 @@ interface CardSurfaceRenderContext {
   readonly closeCrop: () => void
   readonly applyEditFrame: (frame: CropRect, srcW: number, srcH: number, targetVersion?: number) => void
   readonly clearEditFrame: () => void
+  /** The panel below the frame (cl-1927). */
+  readonly below?: ReactNode
 }
 
 type CardSurfaceRendererMap = {
@@ -94,11 +98,13 @@ function renderMediaInFrame(
       full={options.full ?? false}
       cropping={options.cropping ?? false}
       under={options.under}
+      below={ctx.below}
     >
       <>
         <Media view={view} name={name} cardWidth={vm.here ? HERE_THUMB : bodyWidth(view, width)} restWidth={width}>
           {options.backdrop ?? null}
           {renderInFrame()}
+          {vm.framed && !vm.isCropping && !vm.isEditingWords && <TakeSigns name={name} view={view} crop={vm.canCrop && !vm.saving ? toggleCrop : undefined} />}
           {options.showCorner ? <CornerResize name={name} view={view} width={width} /> : null}
           {pill ? (
             <div className="focus-edit-frame-pill canvas-control" data-edit-frame-active="true">
@@ -132,7 +138,7 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
     />
   ),
   failed_take: (mode, ctx) => (
-    <FocusFrame aspect={ctx.vm.frameAspect} pixels={undefined} fitted={false} zooms={false} full={false} cropping={false}>
+    <FocusFrame aspect={ctx.vm.frameAspect} pixels={undefined} fitted={false} zooms={false} full={false} cropping={false} below={ctx.below}>
       <FailedTakePanel
         name={ctx.name}
         asset={mode.asset}
@@ -318,7 +324,6 @@ const CardBody = memo(function CardBody({
               tool: inspectedTake.data.routed?.tool ?? inspectedTake.data.tool,
               fields: inspectedTake.data.fields ?? null,
               omittedReferences: inspectedTake.data.omitted_references ?? null,
-              includeEditTargets: true,
             }
       : undefined
   const focusRefs =
@@ -383,6 +388,7 @@ const CardBody = memo(function CardBody({
     closeCrop: () => setCropping(false),
     applyEditFrame,
     clearEditFrame,
+    below: vm.framed && !vm.isCropping ? <FocusSettings name={name} view={view} vm={vm} onToggleCrop={toggleCrop} /> : undefined,
   }
 
   const standaloneStatus = !vm.showUnder && !vm.isCropping && Boolean(view.asset) && hasStatusNotice(view, store.nameWillBe(name))
@@ -408,12 +414,12 @@ const CardBody = memo(function CardBody({
       style={style}
       onClick={buttonsOnly}
     >
-      <FocusReferences refs={focusRefs} />
+      <FocusReferences refs={focusRefs} signs={vm.framed} />
       {!timeline && !isDirectorChat && vm.showFocusActions && (
         <FocusActions
           view={view}
           name={name}
-          canCrop={vm.canCrop}
+          canCrop={vm.canCrop && !vm.framed}
           saving={vm.saving}
           cropping={vm.isCropping}
           onToggleCrop={toggleCrop}
@@ -448,7 +454,7 @@ const CardBody = memo(function CardBody({
       ) : (
         <>
           {renderCardSurface(vm.surface, surfaceCtx)}
-          <FocusControlsRow name={name} view={view} width={width} vm={vm} />
+          {!vm.framed && <FocusControlsRow name={name} view={view} width={width} vm={vm} />}
         </>
       )}
       {vm.showTakesRail && <TakesRail view={view} name={name} width={width} />}
@@ -458,7 +464,7 @@ const CardBody = memo(function CardBody({
           <Status view={view} name={name} />
         </div>
       ) : (
-        <FocusFooter name={name} view={view} vm={vm} />
+        !vm.framed && <FocusFooter name={name} view={view} vm={vm} />
       )}
     </div>
   )

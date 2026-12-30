@@ -1,6 +1,6 @@
 import type { NodeRecord } from "./CanvasStore"
 import { AnimatePresence } from "framer-motion"
-import { type CSSProperties, useEffect, useRef, useState } from "react"
+import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import { AUTO_TOOL_LABEL, AUTO_TOOL_TOOLTIP, isAutoTool, lookupTool } from "./autoRoute"
@@ -14,7 +14,7 @@ import { toolName } from "./shown"
 
 /** Model selector chip for the box's active tool, with opt-in `Auto` (`cozy/auto`) at top for image/video/audio cards. A box always has one:
  *  another is picked in its place, none is taken off. */
-function ToolName({ name }: { name: string }) {
+export function ToolName({ name, children }: { name: string; /** What stands under its models. */ children?: (close: () => void) => ReactNode }) {
   const store = useCanvasStore()
   const view = useElement(name)
   const tools = useSignal(store.tools)
@@ -34,7 +34,7 @@ function ToolName({ name }: { name: string }) {
   const tool = lookupTool(tools, asset.tool, asset.kind)
   const displayName = auto ? AUTO_TOOL_LABEL : tool ? toolName(tool) : (asset.tool ?? "Choose a model")
   const options = asset.timeline ? [] : modelSwitcherOptions(asset, tools)
-  const canSwitch = !asset.timeline && options.length > 0
+  const canSwitch = !asset.timeline && (options.length > 0 || Boolean(children))
   const tooltip = auto
     ? AUTO_TOOL_TOOLTIP
     : tool?.source
@@ -126,6 +126,7 @@ function ToolName({ name }: { name: string }) {
               </div>
             )
           })}
+          {children?.(() => setOpen(false))}
         </div>
       )}
     </span>

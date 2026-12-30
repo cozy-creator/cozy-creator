@@ -9,13 +9,14 @@ import { percentOf } from "../../panels/format"
 import { textOf } from "../../panels/newrun/fields"
 import { tabShown, useSignal } from "../../ui/signal"
 import type { Ghost } from "../CanvasStore"
+import { isFramed } from "../cardViewModel"
 import { useCanvasStore } from "../context"
 import { fieldsOf } from "../controls"
-import { mentionRoleOf } from "../ranges"
-import { sentPictures, valueIn } from "../shown"
+import { isEditMention, mentionRoleOf } from "../ranges"
+import { sentPictures, valueIn, watched } from "../shown"
 import type { NodeRecord } from "../state"
 import { streamedWords } from "../streamed"
-import { chipWords, withMentions } from "../text"
+import { chipWords, mentionsIn, withMentions } from "../text"
 import { UNSUPPORTED } from "../Unsupported"
 import { isSelf } from "../versions"
 import { Thumb } from "./Thumb"
@@ -320,10 +321,17 @@ function Making({ view, name, run, cardWidth }: { view: NodeRecord; name: string
   })
   const control = view.asset && fieldsOf(view.asset, tools).find((held) => held.type === "prompt")
   if (!control) return null
-  const own = valueIn(view, control.field)
-  const asked = run !== undefined && !isError
+  // In a picture's Focus it's the sheet it was as a draft: its words as they were typed, over the pale picture that's edited (cl-1927).
+  const watch = view.ui.here && isFramed(view.asset) ? watched(view) : null
+  const typed = watch?.id ? store.sentIn(name, watch.id, control.field) : undefined
+  const own = typed ?? valueIn(view, control.field)
+  const asked = run !== undefined && !isError && typed === undefined
   const words = asked ? textOf(data?.request?.input[control.field]) : typeof own === "string" ? own : null
-  const pictures = asked
+  // The picture that's edited, by the words it was asked with. One asked elsewhere has only its run to tell.
+  const edited = watch && !asked && typeof own === "string" ? mentionsIn(own).find(isEditMention) : undefined
+  const pictures = watch && !asked
+    ? [edited && store.fileOf(edited, name)?.sha256].filter((sha256): sha256 is string => Boolean(sha256))
+    : asked
     ? (sentPictures(data?.request?.input) ?? [])
     : store.mentionedPictures(name).flatMap((ghost) => (ghost.sha256 ? [ghost.sha256] : []))
   if (!words?.trim() && !pictures.length) return null

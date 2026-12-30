@@ -29,6 +29,11 @@ const STROKES = {
   /** Scissors: a clip cut in two at the playhead. */
   split: "M7.5 6a2 2 0 11-4 0 2 2 0 014 0zM7.5 14a2 2 0 11-4 0 2 2 0 014 0zM7.2 7.1L16 13.5M7.2 12.9L16 6.5",
   /** Crop frame: two intersecting corner brackets framing a picture. */
+  /** Larger: an upscale. */
+  grow: "M11.5 3.5h5v5M16.500 3.500l-6 6M8.500 16.500h-5v-5M3.500 16.500l6-6",
+  compare: "M10 2.500v15M3.500 5h4v10h-4zM12.500 5h4v10h-4z",
+  down: "M6 8l4 4 4-4",
+  brush: "M16.8 3.2c-3.600 1.400-6.800 4.600-8.200 7.400l1.600 1.600c2.800-1.400 5.500-5.200 6.600-9zM7.700 12.200c-2.300 0-2.300 2.700-4.500 3.200 2.300 1.400 5.900.400 6-1.800",
   crop: "M6.5 3.5v10h10M3.5 6.5h10v10",
   /** A player full screen, and back (cl-1080): corners out, corners in. */
   fullscreen: "M3.5 7.5v-4h4M12.5 3.5h4v4M16.5 12.5v4h-4M7.5 16.5h-4v-4",

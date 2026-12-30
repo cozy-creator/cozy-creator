@@ -1,10 +1,11 @@
 import { UpscaleSign } from "./UpscaleSign"
-import { type CSSProperties, useEffect, useRef, useState } from "react"
+import { type CSSProperties, type MouseEvent, useEffect, useRef, useState } from "react"
 import type { MainFile, Tool } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
 import { AUTO_TOOL_LABEL, isAutoTool } from "../autoRoute"
 import type { CarriedFile } from "../CanvasStore"
+import { isFramed } from "../cardViewModel"
 import { useCanvasStore, useDraftTakes } from "../context"
 import { fieldsOf, mainText } from "../controls"
 import { useDragScroll } from "../dragScroll"
@@ -173,6 +174,12 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
     store.pickTake(name, number)
     if (watch) store.clearWatch(name)
   }
+  const framed = isFramed(asset)
+  const menuOf = (event: MouseEvent, number: number) => {
+    event.preventDefault()
+    event.stopPropagation()
+    store.menu.set({ name, x: event.clientX, y: event.clientY, number })
+  }
   const selectDraft = (draftId: string) => {
     if (Boolean(onWords) && !watch && activeDraftId === draftId) {
       focusPromptEditor(name)
@@ -184,7 +191,8 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
   return (
     <>
     <RailToggle />
-    <div aria-label="Takes" ref={list} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
+    {/* What's right-clicked here is a tile, never the take in view: one without a menu has none. */}
+    <div aria-label="Takes" ref={list} onContextMenu={framed ? (event) => { event.preventDefault(); event.stopPropagation() } : undefined} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
       <div ref={rail} className="takes canvas-control">
         {canDraft && (
           <button
@@ -353,6 +361,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                   data-failed="true"
                   style={hasMediaRail ? (comingTile ?? tileOf(defaultMediaRatio)) : undefined}
                   onClick={() => pick(version.number)}
+                  onContextMenu={framed ? (event) => menuOf(event, version.number) : undefined}
                 >
                   <span className="take-failed-body">
                     <span className="take-failed-head">
@@ -388,10 +397,8 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                 onClick={() => pick(version.number)}
                 onDoubleClick={() => store.toggleApproved(name, version.number)}
                 onContextMenu={(event) => {
-                  if (!version.main || !downloadable(version.main)) return
-                  event.preventDefault()
-                  event.stopPropagation()
-                  store.menu.set({ name, x: event.clientX, y: event.clientY, number: version.number })
+                  if (!framed && (!version.main || !downloadable(version.main))) return
+                  menuOf(event, version.number)
                 }}
               >
                 {version.main && !version.main.absent ? (

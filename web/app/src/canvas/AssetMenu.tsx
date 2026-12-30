@@ -5,6 +5,7 @@ import { Menu } from "../ui/Menu"
 import { useSignal } from "../ui/signal"
 import { useBoard } from "./board/context"
 import { useCanvasStore, useElement } from "./context"
+import { isFramed } from "./cardViewModel"
 import { actionsOn, upscales } from "./finished"
 import { downloadable } from "./Media"
 import { shownOf } from "./shown"
@@ -73,10 +74,39 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
     </button>
   )
   if (number !== undefined) {
+    const framed = isFramed(asset) && view?.ui.here
     return (
       <Menu x={x} y={y} label={`${name}.${number}'s menu`} close={close}>
+        {framed && asset?.tool && file && (
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              close()
+              store.beginImageEdit(name, number)
+            }}
+          >
+            Go on from this take
+          </button>
+        )}
         <TakeActions name={name} number={number} x={x} y={y} close={close} />
         {download}
+        {framed && asset?.prefixes?.some((take) => take.number === number) && (
+          <>
+            <hr className="asset-menu-sep" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              className="danger"
+              onClick={() => {
+                store.discardTake(name, number)
+                close()
+              }}
+            >
+              {asset.tool || asset.prefixes.filter((take) => !take.failure).length > 1 ? "Delete this take" : "Delete this picture and its box"}
+            </button>
+          </>
+        )}
       </Menu>
     )
   }

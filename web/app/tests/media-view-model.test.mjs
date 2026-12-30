@@ -491,7 +491,6 @@ describe("deriveMediaState: all MediaPrimaryState variants", () => {
     assert.equal(vmPending.primary.near.sha256, v3.sha256)
     assert.deepEqual(vmPending.primary.neighbors, [v3.sha256, v2.sha256])
     assert.ok(vmPending.classNames.split(" ").includes("pending-image"))
-    assert.equal(vmPending.showImageEditAction, false)
 
     // Arriving absent image stays buffered_image with drawn=null (not absent_file)
     const arrivingImg = makeNode({
@@ -968,7 +967,7 @@ describe("deriveMediaState: makingBackdrop, shimmer, latent preview, progress, e
     assert.equal(derive(restMakingUnpinnedAudio).showLatentPreview, true)
   })
 
-  it("showImageEditAction, showOrbitBadge, slid, alpha, writing, and image-editing classNames", () => {
+  it("showOrbitBadge, slid, alpha, writing, and image-editing classNames", () => {
     const imgMain = makeMain("image", HASH_A, { alpha: true })
     const focusedImage = makeNode({
       asset: makeAsset({
@@ -980,28 +979,19 @@ describe("deriveMediaState: makingBackdrop, shimmer, latent preview, progress, e
       ui: { here: true, slid: 2 },
     })
     const vm = derive(focusedImage)
-    assert.equal(vm.showImageEditAction, true)
     assert.equal(vm.slid, true)
     assert.equal(vm.hasImageReference, true)
     assert.deepEqual(vm.classNames.split(" ").sort(), ["alpha", "image-asset", "media", "slid"])
 
-    // Entering image editing words hides image edit action & image reference, adds image-editing + writing
+    // Entering image editing words hides the image reference, adds image-editing + writing
     const editingImage = makeNode({
       asset: focusedImage.asset,
       ui: { here: true, hereWords: true, slid: 1 },
     })
     const vmEdit = derive(editingImage)
-    assert.equal(vmEdit.showImageEditAction, false)
     assert.equal(vmEdit.slid, false)
     assert.equal(vmEdit.hasImageReference, false)
     assert.deepEqual(vmEdit.classNames.split(" ").sort(), ["alpha", "image-asset", "image-editing", "media", "writing"])
-
-    // Imported image without tool never shows Edit button
-    const noToolImage = makeNode({
-      asset: makeAsset({ kind: "image", version: 1, prefixes: [{ number: 1, main: imgMain }] }),
-      ui: { here: true },
-    })
-    assert.equal(derive(noToolImage).showImageEditAction, false)
 
     // Orbit badge shows at rest when not busy, hides while busy
     const orbitMain = makeMain("video", HASH_A, { metadata: { orbit: { degrees: 360 } } })
