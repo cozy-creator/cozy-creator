@@ -1,0 +1,63 @@
+name: trial-library
+on:
+  push:
+    branches: ['claude/trial-ui-library']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: ./.github/actions/ffmpeg
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: {key: unit-tests-calcifer, save-if: false}
+      - run: |
+          set +e; sudo fallocate -l 16G /mnt/more && sudo chmod 600 /mnt/more && sudo mkswap /mnt/more > /dev/null && sudo swapon /mnt/more; free -g
+          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=2 CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"; mkdir -p "$RUNNER_TEMP/h"
+          HOME="$RUNNER_TEMP/h" cargo test --locked --no-fail-fast -p calcifer --lib vault; echo "RESULT vault tests: $?"
+          HOME="$RUNNER_TEMP/h" cargo test --locked -p project-vault; echo "RESULT project-vault: $?"
+          # The rule broken on purpose: an unlock takes the usual times, and an unnamed maximum begins anew.
+          sed -i 's/ask.idle_timeout_s.or(session.map(|session| session.idle))/ask.idle_timeout_s/; s/ask.max_duration_s.or(session.map(|session| session.maximum))/ask.max_duration_s/' crates/calcifer/src/project/vault.rs; git diff --stat
+          HOME="$RUNNER_TEMP/h" cargo test --locked -p calcifer --lib keeps_the_times_it_was_opened_with; echo "RESULT without the session's times: $?"; git checkout -q -- crates
+          sed -i 's/ask.max_duration_s.is_none() \&\& !session.closing \&\& !expired(session)/false/' crates/calcifer/src/project/vault.rs; git diff --stat
+          HOME="$RUNNER_TEMP/h" cargo test --locked -p calcifer --lib keeps_the_times_it_was_opened_with; echo "RESULT with the hour begun anew: $?"
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: {node-version: 24}
+      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
+        with: {package-json-file: web/app/package.json, install: false}
+      - uses: ./.github/actions/ffmpeg
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: {shared-key: none, save-if: false}
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends fuse2fs qemu-utils > /dev/null
+          bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          pnpm --dir web/app install --frozen-lockfile --silent; pnpm --dir web/app build > /dev/null
+          cargo build --locked --bin cozy --bin cozy-journeys
+          pnpm --dir web/journeys install --silent; pnpm --dir web/journeys exec playwright install chromium --with-deps > /dev/null
+      - run: |
+          set +e; sudo swapoff -a; cargo test --locked -p cli --lib unlock; echo "RESULT cli tests: $?"
+          target/debug/cozy-journeys --scope cpu --isolated-home --cozy-bin "$PWD/target/debug/cozy" --git-sha "$(git rev-parse HEAD)" --artifacts "$RUNNER_TEMP/out/cli"; echo "RESULT cli journeys: $?"
+          H=$(mktemp -d); mkdir -p "$H/run" "$H/.cozy"; chmod 700 "$H/run" "$H/.cozy"; export COZY_BIN="$PWD/target/debug/cozy" PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright" HOME="$H" XDG_RUNTIME_DIR="$H/run" COZY_JOURNEY_ARTIFACTS="$RUNNER_TEMP/out/web"
+          export COZY_UI_URL=$("$COZY_BIN" open --port 18818 --json | jq -r .url | sed 's#/*$##'); echo "$COZY_UI_URL"
+          pnpm --dir web/journeys test:cpu; echo "RESULT web journeys: $?"; COZY_JOURNEY_ARTIFACTS="$RUNNER_TEMP/out/rewrite" pnpm --dir web/journeys smoke:rewrite; echo "RESULT rewrite: $?"
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          gh run download 52725511079 -D dl; install -m 755 "$(find dl -type f -name 'cozy*' ! -name '*.sha256' ! -name '*.txt' | head -1)" "$RUNNER_TEMP/old-cozy"
+          bash web/journeys/tour/keys.sh "$RUNNER_TEMP/old-cozy" old; bash web/journeys/tour/keys.sh "$PWD/target/debug/cozy" new
+      - run: bash web/journeys/tour/run.sh
+        env: {COZY_BIN: "${{ github.workspace }}/target/debug/cozy", OUT: "${{ runner.temp }}/out/tour"}
+      - if: always()
+        run: mkdir -p "$RUNNER_TEMP/out" && cp target/debug/cozy target/debug/cozy-journeys "$RUNNER_TEMP/out/"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: {name: cli, path: "${{ runner.temp }}/out", if-no-files-found: ignore}
