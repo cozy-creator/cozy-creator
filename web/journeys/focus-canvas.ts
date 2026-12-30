@@ -423,7 +423,7 @@ test("a Timeline takes the project's assets by a drag and by a click, and its fi
     await expect.poll(clips).toEqual(["Brick", "Lagoon"])
     // What was said of the clips taken out lies over the first ones.
     const said = page.getByRole("button", { name: "Dismiss", exact: true })
-    while (await said.count()) await said.first().click()
+    while (await said.count()) await said.first().click({ timeout: 1000 }).catch(() => {})
     await drag("Plum", (await film.locator('.tl-clip[data-name="Lagoon"]').boundingBox())!.x + 6)
     await expect.poll(clips).toEqual(["Brick", "Plum", "Lagoon"])
     await expect(film.locator(".tl-slot")).toHaveCount(1)
@@ -442,7 +442,9 @@ test("a Timeline takes the project's assets by a drag and by a click, and its fi
     // The film it made is what the player shows, clip by clip.
     type Take = { file?: string }
     const takes = () => (JSON.parse(runCozy(["get", "film", "--json"], scratch.projectDir)) as { nodes: { film: { takes?: Take[] } } }).nodes.film.takes ?? []
-    await expect.poll(() => Boolean(takes().at(0)?.file), { timeout: 60_000 }).toBe(true)
+    // An earlier cut may have been joined first.
+    const lasts = (file?: string) => (file ? Math.round(Number(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file]).toString())) : 0)
+    await expect.poll(() => lasts(takes().at(0)?.file), { timeout: 60_000 }).toBe(13)
     const middles = await film.locator(".tl-clip").evaluateAll((all) => {
       let at = 0
       return all.map((clip) => {
@@ -545,6 +547,7 @@ test("a shot comes into the film and among the assets once it has its take, and 
     await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toContain("<Shot>")
     await film.getByRole("button", { name: "Back to canvas" }).click()
     await expect(film).toHaveCount(0)
+    await waitForCanvasReady(page)
     await page.keyboard.press("ControlOrMeta+z")
     await expect.poll(async () => (await names(page)).includes("Shot")).toBe(false)
     await page.goto(`${scratch.url}/nodes/film`)
