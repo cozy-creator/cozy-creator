@@ -41,7 +41,7 @@ use crate::{
     Error, Result,
     blob::{
         BLOB_CHUNK_BYTES, BlobAadContext, BlobKey, ChunkedEncryptingWriter, DecryptingFileReader,
-        open_stream, seal_stream,
+        open_stream, plaintext_len_from_sealed_len, seal_stream,
     },
     hmac_blob_name_impl,
 };
@@ -61,6 +61,8 @@ const BLOBS_DIR: &str = "blobs";
 const STATE_DIR: &str = "state";
 const KEYCHECK_FILE: &str = "store.mac";
 const BLOB_EXT: &str = ".czvb1";
+const TMP_PREFIX: &[u8] = b".tmp.";
+const MAX_KEYCHECK_BYTES: u64 = 128;
 
 const MAX_STORE_ID_BYTES: usize = 256;
 const MAX_LOGICAL_PATH_BYTES: usize = 1024;
@@ -80,11 +82,11 @@ impl StoreKey {
 
     /// Generates a fresh 256-bit key from OS randomness via `aws-lc-rs`.
     pub fn generate() -> Result<Self> {
-        let mut raw = [0u8; 32];
+        let mut key = Self([0u8; 32]);
         SystemRandom::new()
-            .fill(&mut raw)
+            .fill(&mut key.0)
             .map_err(|_| Error::Random)?;
-        Ok(Self(raw))
+        Ok(key)
     }
 
     /// Constructs a [`StoreKey`] from a [`BlobKey`].
@@ -118,12 +120,17 @@ impl DerivedStoreKeys {
         salt.extend_from_slice(STORE_SUBKEY_SALT);
         salt.extend_from_slice(store_id.as_bytes());
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt).extract(master.as_bytes());
-        Ok(Self {
-            k_name: expand_subkey(&prk, SUBKEY_NAME_INFO)?,
-            k_blob: expand_subkey(&prk, SUBKEY_BLOB_INFO)?,
-            k_db: expand_subkey(&prk, SUBKEY_DB_INFO)?,
-            k_check: expand_subkey(&prk, SUBKEY_CHECK_INFO)?,
-        })
+        let mut keys = Self {
+            k_name: [0u8; 32],
+            k_blob: [0u8; 32],
+            k_db: [0u8; 32],
+            k_check: [0u8; 32],
+        };
+        expand_subkey(&prk, SUBKEY_NAME_INFO, &mut keys.k_name)?;
+        expand_subkey(&prk, SUBKEY_BLOB_INFO, &mut keys.k_blob)?;
+        expand_subkey(&prk, SUBKEY_DB_INFO, &mut keys.k_db)?;
+        expand_subkey(&prk, SUBKEY_CHECK_INFO, &mut keys.k_check)?;
+        Ok(keys)
     }
 
     fn key_check_mac(&self, store_id: &str) -> [u8; 32] {
@@ -138,14 +145,13 @@ impl DerivedStoreKeys {
     }
 }
 
-fn expand_subkey(prk: &hkdf::Prk, info: &[u8]) -> Result<[u8; 32]> {
+fn expand_subkey(prk: &hkdf::Prk, info: &[u8], out: &mut [u8; 32]) -> Result<()> {
     let info_slices = [info];
     let okm = prk
         .expand(&info_slices, hkdf::HKDF_SHA256)
         .map_err(|_| Error::Encrypt)?;
-    let mut out = [0u8; 32];
-    okm.fill(&mut out).map_err(|_| Error::Encrypt)?;
-    Ok(out)
+    okm.fill(out).map_err(|_| Error::Encrypt)?;
+    Ok(())
 }
 
 /// Metadata returned when a plaintext blob is sealed into a [`SealedProjectStore`].
@@ -253,17 +259,68 @@ impl SealedProjectStore {
         let root = root.as_ref().to_path_buf();
         let blobs_dir = root.join(BLOBS_DIR);
         let state_dir = root.join(STATE_DIR);
+        let mac_path = root.join(KEYCHECK_FILE);
+        let expected_mac = keys.key_check_mac(&store_id);
 
-        let created_root = create_private_dir(&root)?;
-        let created_blobs = create_private_dir(&blobs_dir)?;
-        let created_state = create_private_dir(&state_dir)?;
+        // Authenticate against an existing `store.mac` BEFORE mutating any directory or
+        // permissions so wrong-key opens never modify the store on disk and symlinked roots are
+        // rejected before descending.
+        let root_existed = check_real_dir(&root)?;
+        if root_existed {
+            if let Some(raw) = read_keycheck_file(&mac_path)? {
+                verify_keycheck_bytes(&raw, &expected_mac)?;
+                return Self::finish_open(root, blobs_dir, state_dir, store_id, keys, false);
+            }
+            // Fail closed if `blobs/` or `state/` already has any entry while `store.mac` is
+            // absent (re-checking `store.mac` once to tolerate a concurrent first-open race).
+            let populated = (check_real_dir(&blobs_dir)? && dir_has_any_entry(&blobs_dir)?)
+                || (check_real_dir(&state_dir)? && dir_has_any_entry(&state_dir)?);
+            if populated {
+                let Some(raw) = read_keycheck_file(&mac_path)? else {
+                    return Err(Error::Unlock);
+                };
+                verify_keycheck_bytes(&raw, &expected_mac)?;
+                return Self::finish_open(root, blobs_dir, state_dir, store_id, keys, false);
+            }
+        } else {
+            create_private_root_dir(&root)?;
+            if let Some(raw) = read_keycheck_file(&mac_path)? {
+                verify_keycheck_bytes(&raw, &expected_mac)?;
+                return Self::finish_open(root, blobs_dir, state_dir, store_id, keys, true);
+            }
+        }
 
-        ensure_or_verify_keycheck(&root, &blobs_dir, &state_dir, &store_id, &keys)?;
-
-        if created_root || created_blobs || created_state {
+        ensure_private_dir_mode(&root)?;
+        let created_blobs = create_private_child_dir(&root, &blobs_dir)?;
+        let created_state = create_private_child_dir(&root, &state_dir)?;
+        init_keycheck_exclusive(&root, &mac_path, &expected_mac)?;
+        if !root_existed || created_blobs || created_state {
             sync_dir(&root)?;
         }
 
+        Ok(Self {
+            root,
+            blobs_dir,
+            state_dir,
+            store_id,
+            keys,
+        })
+    }
+
+    fn finish_open(
+        root: PathBuf,
+        blobs_dir: PathBuf,
+        state_dir: PathBuf,
+        store_id: String,
+        keys: DerivedStoreKeys,
+        created_root: bool,
+    ) -> Result<Self> {
+        ensure_private_dir_mode(&root)?;
+        let created_blobs = create_private_child_dir(&root, &blobs_dir)?;
+        let created_state = create_private_child_dir(&root, &state_dir)?;
+        if created_root || created_blobs || created_state {
+            sync_dir(&root)?;
+        }
         Ok(Self {
             root,
             blobs_dir,
@@ -288,24 +345,28 @@ impl SealedProjectStore {
     /// Streams plaintext directly into a private temporary file `.tmp.<rand>` in the target
     /// 2-hex shard directory (`blobs/<2-hex>/.tmp.<rand>`), encrypts as canonical 64 KiB `CZVB1`
     /// frames bound to `(store_id, logical_path)`, calls `sync_all()`, atomically renames over
-    /// `blobs/<2-hex>/<hmac_name>.czvb1`, and fsyncs the parent directory. Any failure cleans up
-    /// the temporary file and leaves any previously committed blob intact.
+    /// `blobs/<2-hex>/<hmac_name>.czvb1`, and fsyncs the parent directory. Any failure or panic
+    /// unwind cleans up the temporary file and leaves any previously committed blob intact.
     pub fn put_blob(&self, logical_path: &str, mut reader: impl Read) -> Result<BlobMeta> {
         validate_logical_path(logical_path)?;
+        ensure_real_dir(&self.root)?;
+        ensure_real_dir(&self.blobs_dir)?;
         let final_path = self.blob_path(logical_path);
         let shard_dir = final_path
             .parent()
             .ok_or(Error::Format("invalid blob storage path"))?;
-        if create_private_dir(shard_dir)? {
+        if create_private_child_dir(&self.blobs_dir, shard_dir)? {
             sync_dir(&self.blobs_dir)?;
         }
 
-        let tmp_path = unique_temp_path(shard_dir)?;
+        // Declared before the file/writer so unwinds and error returns close the handle before
+        // removing the staging file.
+        let mut tmp_guard = TempFileGuard::new(unique_temp_path(shard_dir)?);
         let blob_key = BlobKey::from_bytes(self.keys.k_blob);
         let aad = self.blob_aad(logical_path);
 
-        let write_result = (|| -> Result<BlobMeta> {
-            let file = create_private_file(&tmp_path)?;
+        let meta = {
+            let file = create_private_file(tmp_guard.path())?;
             let mut enc = ChunkedEncryptingWriter::new(&blob_key, aad, file)?;
             let mut buf = Zeroizing::new(vec![0u8; BLOB_CHUNK_BYTES]);
             loop {
@@ -320,25 +381,16 @@ impl SealedProjectStore {
             sealed.writer.sync_all()?;
             let sealed_len = sealed.writer.metadata()?.len();
             drop(sealed.writer);
-            Ok(BlobMeta {
+            BlobMeta {
                 plaintext_len: sealed.plaintext_len,
                 sealed_len,
                 sha256: sealed.sha256,
-            })
-        })();
-
-        let meta = match write_result {
-            Ok(meta) => meta,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
             }
         };
 
-        if let Err(err) = fs::rename(&tmp_path, &final_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(Error::Io(err));
-        }
+        check_regular_file_if_exists(&final_path)?;
+        fs::rename(tmp_guard.path(), &final_path)?;
+        tmp_guard.disarm();
         sync_dir(shard_dir)?;
         Ok(meta)
     }
@@ -346,16 +398,36 @@ impl SealedProjectStore {
     /// Opens an encrypted blob for O(1) random-access `Read + Seek` decryption.
     pub fn open_blob(&self, logical_path: &str) -> Result<SealedBlobReader> {
         validate_logical_path(logical_path)?;
+        ensure_real_dir(&self.root)?;
+        ensure_real_dir(&self.blobs_dir)?;
         let path = self.blob_path(logical_path);
+        let shard_dir = path
+            .parent()
+            .ok_or(Error::Format("invalid blob storage path"))?;
+        if !check_real_dir(shard_dir)? {
+            return Err(Error::Io(io::Error::from(io::ErrorKind::NotFound)));
+        }
+        let file = open_regular_file_nofollow(&path)?;
         let blob_key = BlobKey::from_bytes(self.keys.k_blob);
-        let inner = DecryptingFileReader::open_path(&path, &blob_key, self.blob_aad(logical_path))?;
+        let inner = DecryptingFileReader::open(file, &blob_key, self.blob_aad(logical_path))?;
         Ok(SealedBlobReader { inner })
     }
 
-    /// Returns whether an encrypted ciphertext file exists for `logical_path`.
+    /// Returns whether an encrypted ciphertext regular file exists for `logical_path`.
+    ///
+    /// Rejects symlinks and propagates filesystem I/O errors instead of swallowing them as `false`.
     pub fn has_blob(&self, logical_path: &str) -> Result<bool> {
         validate_logical_path(logical_path)?;
-        Ok(self.blob_path(logical_path).is_file())
+        ensure_real_dir(&self.root)?;
+        ensure_real_dir(&self.blobs_dir)?;
+        let path = self.blob_path(logical_path);
+        let shard_dir = path
+            .parent()
+            .ok_or(Error::Format("invalid blob storage path"))?;
+        if !check_real_dir(shard_dir)? {
+            return Ok(false);
+        }
+        check_regular_file_if_exists(&path)
     }
 
     /// Reads an exact plaintext byte range `[offset, offset + len)` from `logical_path` in O(1)
@@ -364,7 +436,7 @@ impl SealedProjectStore {
     /// Designed for HTTP `206 Partial Content` streaming (`<video src="...?pieces=true">`).
     /// Strictly verifies bounds before allocating: returns `Err(Error::Io(UnexpectedEof))` if
     /// `offset + len > plaintext_len` or on arithmetic overflow, and `Err(Error::Unlock)` if any
-    /// touched chunk fails AEAD authentication.
+    /// touched chunk fails AEAD authentication (zeroizing any partial plaintext on error).
     pub fn read_range(&self, logical_path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         let mut reader = self.open_blob(logical_path)?;
         let len_u64 = u64::try_from(len).map_err(|_| {
@@ -385,22 +457,32 @@ impl SealedProjectStore {
                 "byte range out of bounds",
             )));
         }
-        let mut out = vec![0u8; len];
+        let mut out = Zeroizing::new(vec![0u8; len]);
         reader.inner.read_exact_at_checked(&mut out, offset)?;
-        Ok(out)
+        Ok(std::mem::take(&mut *out))
     }
 
     /// Deletes the encrypted ciphertext blob at `logical_path` to reclaim disk quota.
     ///
     /// Returns `Ok(true)` if a blob was removed, or `Ok(false)` if no blob existed at that path.
+    /// Never follows symlinks in `<root>`, `blobs/`, `blobs/<2-hex>`, or the target blob path.
     pub fn delete_blob(&self, logical_path: &str) -> Result<bool> {
         validate_logical_path(logical_path)?;
+        ensure_real_dir(&self.root)?;
+        ensure_real_dir(&self.blobs_dir)?;
         let path = self.blob_path(logical_path);
+        let shard_dir = path
+            .parent()
+            .ok_or(Error::Format("invalid blob storage path"))?;
+        if !check_real_dir(shard_dir)? {
+            return Ok(false);
+        }
+        if !check_regular_file_if_exists(&path)? {
+            return Ok(false);
+        }
         match fs::remove_file(&path) {
             Ok(()) => {
-                if let Some(shard_dir) = path.parent() {
-                    sync_dir(shard_dir)?;
-                }
+                sync_dir(shard_dir)?;
                 Ok(true)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -416,58 +498,71 @@ impl SealedProjectStore {
     /// snapshot, and fsyncs `state/`. Never writes plaintext SQLite or WAL files to disk.
     pub fn save_db_snapshot(&self, db_name: &str, plaintext_bytes: &[u8]) -> Result<()> {
         validate_db_name(db_name)?;
-        create_private_dir(&self.state_dir)?;
+        ensure_real_dir(&self.root)?;
+        if create_private_child_dir(&self.root, &self.state_dir)? {
+            sync_dir(&self.root)?;
+        }
 
         let final_path = self.db_path(db_name);
-        let tmp_path = unique_temp_path(&self.state_dir)?;
+        let mut tmp_guard = TempFileGuard::new(unique_temp_path(&self.state_dir)?);
         let db_key = BlobKey::from_bytes(self.keys.k_db);
         let aad = self.db_aad(db_name);
 
-        let write_result = (|| -> Result<()> {
-            let mut file = create_private_file(&tmp_path)?;
+        {
+            let mut file = create_private_file(tmp_guard.path())?;
             seal_stream(&db_key, aad, Cursor::new(plaintext_bytes), &mut file)?;
             file.sync_all()?;
             drop(file);
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
         }
 
-        if let Err(err) = fs::rename(&tmp_path, &final_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(Error::Io(err));
-        }
+        check_regular_file_if_exists(&final_path)?;
+        fs::rename(tmp_guard.path(), &final_path)?;
+        tmp_guard.disarm();
         sync_dir(&self.state_dir)?;
         Ok(())
     }
 
     /// Loads and authenticates an encrypted SQLite database snapshot into zeroizing RAM.
     ///
-    /// Returns `Ok(None)` if no snapshot has been persisted for `db_name` yet.
+    /// Pre-allocates the exact plaintext capacity from the canonical `CZVB1` length before
+    /// decrypting so multi-chunk snapshots (> 64 KiB) never reallocate and free intermediate
+    /// unzeroized heap buffers. Returns `Ok(None)` if no snapshot has been persisted yet.
     pub fn load_db_snapshot(&self, db_name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         validate_db_name(db_name)?;
+        ensure_real_dir(&self.root)?;
+        ensure_real_dir(&self.state_dir)?;
         let path = self.db_path(db_name);
-        let file = match File::open(&path) {
+        let file = match open_regular_file_nofollow(&path) {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(Error::Io(err)),
+            Err(Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
         };
+
+        let sealed_len = file.metadata()?.len();
+        let (expected_plaintext_len, _) = plaintext_len_from_sealed_len(sealed_len)?;
+        let capacity = usize::try_from(expected_plaintext_len)
+            .map_err(|_| Error::Format("encrypted database snapshot length overflow"))?;
 
         let db_key = BlobKey::from_bytes(self.keys.k_db);
         let mut plaintext = Zeroizing::new(Vec::new());
+        plaintext
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::Io(io::Error::from(io::ErrorKind::OutOfMemory)))?;
         open_stream(&db_key, self.db_aad(db_name), file, &mut *plaintext)?;
         Ok(Some(plaintext))
     }
 
     /// Deletes an encrypted database snapshot from `state/` to reclaim disk quota.
     ///
-    /// Returns `Ok(true)` if removed, or `Ok(false)` if absent.
+    /// Returns `Ok(true)` if removed, or `Ok(false)` if absent. Never follows symlinks.
     pub fn delete_db_snapshot(&self, db_name: &str) -> Result<bool> {
         validate_db_name(db_name)?;
+        ensure_real_dir(&self.root)?;
+        ensure_real_dir(&self.state_dir)?;
         let path = self.db_path(db_name);
+        if !check_regular_file_if_exists(&path)? {
+            return Ok(false);
+        }
         match fs::remove_file(&path) {
             Ok(()) => {
                 sync_dir(&self.state_dir)?;
@@ -478,11 +573,16 @@ impl SealedProjectStore {
         }
     }
 
-    /// Sums on-disk ciphertext bytes consumed across `blobs/` and `state/` for quota accounting.
+    /// Sums committed on-disk ciphertext bytes consumed across `blobs/` and `state/` for quota
+    /// accounting.
     ///
-    /// Ignores transient `NotFound` entries racing with concurrent renames/deletes and never
-    /// follows symlinks.
+    /// Skips in-flight `.tmp.*` staging files, ignores transient `NotFound` entries racing with
+    /// concurrent renames/deletes, and rejects symlinked store directories without following
+    /// symlinks.
     pub fn disk_usage_bytes(&self) -> Result<u64> {
+        ensure_real_dir(&self.root)?;
+        ensure_real_dir(&self.blobs_dir)?;
+        ensure_real_dir(&self.state_dir)?;
         let blobs = sum_dir_files(&self.blobs_dir)?;
         let state = sum_dir_files(&self.state_dir)?;
         Ok(blobs.saturating_add(state))
@@ -566,59 +666,103 @@ fn validate_db_name(db_name: &str) -> Result<()> {
     Ok(())
 }
 
-fn ensure_or_verify_keycheck(
-    root: &Path,
-    blobs_dir: &Path,
-    state_dir: &Path,
-    store_id: &str,
-    keys: &DerivedStoreKeys,
-) -> Result<()> {
-    let mac_path = root.join(KEYCHECK_FILE);
-    let expected_mac = keys.key_check_mac(store_id);
+/// RAII guard removing a temporary staging file on drop unless disarmed after commit,
+/// preventing leaked `.tmp.*` files on both error returns and panic unwinds.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
 
-    match fs::read(&mac_path) {
-        Ok(raw) => verify_keycheck_bytes(&raw, &expected_mac),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            // Fail closed if ciphertext already exists on disk without `store.mac`: refuse to
-            // overwrite/initialize a fresh key-check tag over an existing encrypted store.
-            if dir_has_files(blobs_dir)? || dir_has_files(state_dir)? {
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("TempFileGuard::path called after disarm")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn read_keycheck_file(mac_path: &Path) -> Result<Option<Vec<u8>>> {
+    let file = match open_regular_file_nofollow(mac_path) {
+        Ok(file) => file,
+        Err(Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut raw = Vec::new();
+    file.take(MAX_KEYCHECK_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_KEYCHECK_BYTES {
+        return Err(Error::Unlock);
+    }
+    Ok(Some(raw))
+}
+
+fn init_keycheck_exclusive(
+    root: &Path,
+    mac_path: &Path,
+    expected_mac: &[u8; 32],
+) -> Result<()> {
+    let encoded = hex::encode(expected_mac);
+    let tmp_guard = TempFileGuard::new(unique_temp_path(root)?);
+    {
+        let mut file = create_private_file(tmp_guard.path())?;
+        file.write_all(encoded.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+    }
+
+    match fs::hard_link(tmp_guard.path(), mac_path) {
+        Ok(()) => {
+            drop(tmp_guard);
+            sync_dir(root)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            drop(tmp_guard);
+            // Race loser still syncs `root` so `store.mac` is durable before any blob commit.
+            sync_dir(root)?;
+            let Some(raw) = read_keycheck_file(mac_path)? else {
                 return Err(Error::Unlock);
-            }
-            let encoded = hex::encode(expected_mac);
-            let tmp_path = unique_temp_path(root)?;
-            let write_res = (|| -> io::Result<()> {
-                let mut file = create_private_file(&tmp_path)?;
-                file.write_all(encoded.as_bytes())?;
-                file.sync_all()?;
-                Ok(())
-            })();
-            if let Err(err) = write_res {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(Error::Io(err));
-            }
-            match fs::hard_link(&tmp_path, &mac_path) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    sync_dir(root)?;
-                    Ok(())
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    let _ = fs::remove_file(&tmp_path);
-                    let raw = fs::read(&mac_path)?;
-                    verify_keycheck_bytes(&raw, &expected_mac)
-                }
-                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                    if let Err(rename_err) = fs::rename(&tmp_path, &mac_path) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(Error::Io(rename_err));
+            };
+            verify_keycheck_bytes(&raw, expected_mac)
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            drop(tmp_guard);
+            // Never fall back to `rename` (which would clobber an existing `store.mac`); use
+            // exclusive `create_new` (`O_CREAT|O_EXCL`) and verify on `AlreadyExists`.
+            match create_private_file(mac_path) {
+                Ok(file) => {
+                    let mut mac_guard = TempFileGuard::new(mac_path.to_path_buf());
+                    {
+                        let mut file = file;
+                        file.write_all(encoded.as_bytes())?;
+                        file.sync_all()?;
                     }
+                    mac_guard.disarm();
                     sync_dir(root)?;
                     Ok(())
                 }
-                Err(err) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    Err(Error::Io(err))
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    sync_dir(root)?;
+                    let Some(raw) = read_keycheck_file(mac_path)? else {
+                        return Err(Error::Unlock);
+                    };
+                    verify_keycheck_bytes(&raw, expected_mac)
                 }
+                Err(create_err) => Err(Error::Io(create_err)),
             }
         }
         Err(err) => Err(Error::Io(err)),
@@ -648,25 +792,194 @@ fn unique_temp_path(dir: &Path) -> Result<PathBuf> {
     Ok(dir.join(format!(".tmp.{}", hex::encode(rand_bytes))))
 }
 
-fn create_private_dir(path: &Path) -> Result<bool> {
-    if path.is_dir() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(path)?.permissions().mode();
-            if mode & 0o777 != 0o700 {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        return Ok(false);
+fn ensure_real_dir(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sealed store path must be a real directory, not a symlink",
+        )));
     }
-    fs::create_dir_all(path)?;
+    Ok(())
+}
+
+fn check_real_dir(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "sealed store path must be a real directory, not a symlink",
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(Error::Io(err)),
+    }
+}
+
+fn check_regular_file_if_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "sealed store entry must be a regular file, not a symlink",
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(Error::Io(err)),
+    }
+}
+
+fn open_regular_file_nofollow(path: &Path) -> Result<File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::MetadataExt;
+        for _ in 0..4 {
+            let lmeta = fs::symlink_metadata(path)?;
+            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "sealed store entry must be a regular file, not a symlink",
+                )));
+            }
+            let file = File::open(path)?;
+            let fmeta = file.metadata()?;
+            if !fmeta.file_type().is_file() {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "sealed store entry must be a regular file",
+                )));
+            }
+            if lmeta.dev() == fmeta.dev() && lmeta.ino() == fmeta.ino() {
+                return Ok(file);
+            }
+            // A concurrent atomic rename may have swapped in a new regular inode between `lstat`
+            // and `open`; confirm `path` still points to that same non-symlink regular inode.
+            let after = fs::symlink_metadata(path)?;
+            if after.file_type().is_symlink() || !after.file_type().is_file() {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "sealed store entry must be a regular file, not a symlink",
+                )));
+            }
+            if after.dev() == fmeta.dev() && after.ino() == fmeta.ino() {
+                return Ok(file);
+            }
+        }
+        Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sealed store entry changed concurrently during open",
+        )))
     }
-    Ok(true)
+    #[cfg(not(unix))]
+    {
+        let lmeta = fs::symlink_metadata(path)?;
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sealed store entry must be a regular file, not a symlink",
+            )));
+        }
+        let file = File::open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sealed store entry must be a regular file",
+            )));
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(dir: &Path) -> Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let lmeta = fs::symlink_metadata(dir)?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sealed store path must be a real directory, not a symlink",
+        )));
+    }
+    let file = File::open(dir)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_dir() || lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sealed store directory changed concurrently during open",
+        )));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn ensure_private_dir_mode(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = open_dir_nofollow(dir)?;
+    let mode = file.metadata()?.permissions().mode();
+    if mode & 0o777 != 0o700 {
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_dir_mode(dir: &Path) -> Result<()> {
+    ensure_real_dir(dir)
+}
+
+fn create_private_root_dir(root: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(root)?;
+    ensure_real_dir(root)
+}
+
+fn create_private_child_dir(parent: &Path, child: &Path) -> Result<bool> {
+    ensure_real_dir(parent)?;
+    match fs::symlink_metadata(child) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "sealed store path must be a real directory, not a symlink",
+                )));
+            }
+            ensure_private_dir_mode(child)?;
+            Ok(false)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(child) {
+                Ok(()) => {
+                    ensure_real_dir(child)?;
+                    Ok(true)
+                }
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    ensure_real_dir(child)?;
+                    ensure_private_dir_mode(child)?;
+                    Ok(false)
+                }
+                Err(create_err) => Err(Error::Io(create_err)),
+            }
+        }
+        Err(err) => Err(Error::Io(err)),
+    }
 }
 
 fn create_private_file(path: &Path) -> io::Result<File> {
@@ -682,7 +995,7 @@ fn create_private_file(path: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)?.sync_all()?;
+    open_dir_nofollow(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -691,28 +1004,17 @@ fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn dir_has_files(dir: &Path) -> Result<bool> {
+fn dir_has_any_entry(dir: &Path) -> Result<bool> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(Error::Io(err)),
     };
     for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
+        match entry {
+            Ok(_) => return Ok(true),
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(Error::Io(err)),
-        };
-        let file_type = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(Error::Io(err)),
-        };
-        if file_type.is_file() {
-            return Ok(true);
-        }
-        if file_type.is_dir() && dir_has_files(&entry.path())? {
-            return Ok(true);
         }
     }
     Ok(false)
@@ -731,6 +1033,13 @@ fn sum_dir_files(dir: &Path) -> Result<u64> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(Error::Io(err)),
         };
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(TMP_PREFIX)
+        {
+            continue;
+        }
         let file_type = match entry.file_type() {
             Ok(ft) => ft,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
@@ -742,8 +1051,11 @@ fn sum_dir_files(dir: &Path) -> Result<u64> {
         if file_type.is_dir() {
             total = total.saturating_add(sum_dir_files(&entry.path())?);
         } else if file_type.is_file() {
-            match entry.metadata() {
-                Ok(meta) => total = total.saturating_add(meta.len()),
+            match fs::symlink_metadata(entry.path()) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                    total = total.saturating_add(meta.len());
+                }
+                Ok(_) => continue,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(Error::Io(err)),
             }
@@ -1545,5 +1857,355 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn concurrent_open_race_same_and_conflicting_keys() {
+        use std::sync::{Arc, Barrier};
+
+        // 1. Concurrent opens with the SAME key on a fresh directory all succeed.
+        let same_dir = tempfile::tempdir().unwrap();
+        let same_key = StoreKey::generate().unwrap();
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let root = same_dir.path().to_path_buf();
+            let key = same_key.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let store = SealedProjectStore::open(&root, "proj-race-same", key).unwrap();
+                store
+                    .put_blob(&format!("thread-{tid}.bin"), &[tid as u8; 128][..])
+                    .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let verified =
+            SealedProjectStore::open(same_dir.path(), "proj-race-same", same_key).unwrap();
+        for tid in 0..8usize {
+            assert_eq!(
+                verified
+                    .read_range(&format!("thread-{tid}.bin"), 0, 128)
+                    .unwrap(),
+                vec![tid as u8; 128]
+            );
+        }
+        for path in collect_all_paths(same_dir.path()) {
+            assert!(
+                !path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".tmp.")
+            );
+        }
+
+        // 2. Concurrent opens with CONFLICTING keys: winning key threads all succeed, losing key
+        //    threads all fail with Error::Unlock, and store.mac is never clobbered.
+        let race_dir = tempfile::tempdir().unwrap();
+        let key_a = StoreKey::generate().unwrap();
+        let key_b = StoreKey::generate().unwrap();
+        let barrier = Arc::new(Barrier::new(8));
+        let mut race_handles = Vec::new();
+        for tid in 0..8usize {
+            let root = race_dir.path().to_path_buf();
+            let is_a = tid < 4;
+            let key = if is_a { key_a.clone() } else { key_b.clone() };
+            let b = Arc::clone(&barrier);
+            race_handles.push(std::thread::spawn(move || {
+                b.wait();
+                (is_a, SealedProjectStore::open(&root, "proj-race-conflict", key))
+            }));
+        }
+        let mut a_ok = 0usize;
+        let mut a_unlock_err = 0usize;
+        let mut b_ok = 0usize;
+        let mut b_unlock_err = 0usize;
+        for h in race_handles {
+            let (is_a, res) = h.join().unwrap();
+            match (is_a, res) {
+                (true, Ok(_)) => a_ok += 1,
+                (true, Err(Error::Unlock)) => a_unlock_err += 1,
+                (false, Ok(_)) => b_ok += 1,
+                (false, Err(Error::Unlock)) => b_unlock_err += 1,
+                (who, Err(other)) => panic!("unexpected error for is_a={who}: {other:?}"),
+            }
+        }
+        assert!(
+            (a_ok == 4 && a_unlock_err == 0 && b_ok == 0 && b_unlock_err == 4)
+                || (a_ok == 0 && a_unlock_err == 4 && b_ok == 4 && b_unlock_err == 0),
+            "expected exactly one key to win cleanly: a=({a_ok}/{a_unlock_err}), b=({b_ok}/{b_unlock_err})"
+        );
+        let (winner, loser) = if a_ok == 4 { (key_a, key_b) } else { (key_b, key_a) };
+        assert!(SealedProjectStore::open(race_dir.path(), "proj-race-conflict", winner).is_ok());
+
+        // 3. Wrong-key open on an existing store performs zero pre-auth directory mutation.
+        fs::remove_dir(race_dir.path().join(BLOBS_DIR)).unwrap();
+        assert!(matches!(
+            SealedProjectStore::open(race_dir.path(), "proj-race-conflict", loser),
+            Err(Error::Unlock)
+        ));
+        assert!(
+            !race_dir.path().join(BLOBS_DIR).exists(),
+            "wrong-key open must not recreate blobs/ before authenticating store.mac"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_rejected_and_has_blob_propagates_errors() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let key = StoreKey::generate().unwrap();
+
+        // 1. Symlinked `<root>` is rejected before chmodding or descending.
+        let real_target = workspace.path().join("real-target");
+        fs::create_dir(&real_target).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link_root = workspace.path().join("link-root");
+        symlink(&real_target, &link_root).unwrap();
+        let err = SealedProjectStore::open(&link_root, "proj-sym-root", key.clone()).unwrap_err();
+        assert!(matches!(err, Error::Io(ref io_err) if io_err.kind() == io::ErrorKind::InvalidInput));
+        assert_eq!(
+            fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "open must never chmod a symlinked root target"
+        );
+
+        // 2. Symlinked `store.mac` and oversized `store.mac` rejected.
+        let mac_dir = workspace.path().join("mac-check");
+        fs::create_dir(&mac_dir).unwrap();
+        let outside_file = workspace.path().join("outside-secret");
+        fs::write(&outside_file, b"outside-data").unwrap();
+        symlink(&outside_file, mac_dir.join(KEYCHECK_FILE)).unwrap();
+        let err = SealedProjectStore::open(&mac_dir, "proj-sym-mac", key.clone()).unwrap_err();
+        assert!(matches!(err, Error::Io(ref io_err) if io_err.kind() == io::ErrorKind::InvalidInput));
+
+        fs::remove_file(mac_dir.join(KEYCHECK_FILE)).unwrap();
+        fs::write(mac_dir.join(KEYCHECK_FILE), vec![b'a'; 1024]).unwrap();
+        assert!(matches!(
+            SealedProjectStore::open(&mac_dir, "proj-sym-mac", key.clone()),
+            Err(Error::Unlock)
+        ));
+
+        // 3. Missing `store.mac` with a stray empty subdir or symlink in `blobs/` fails closed.
+        let stray_dir = workspace.path().join("stray-entries");
+        fs::create_dir_all(stray_dir.join(BLOBS_DIR).join("aa")).unwrap();
+        assert!(matches!(
+            SealedProjectStore::open(&stray_dir, "proj-stray", key.clone()),
+            Err(Error::Unlock)
+        ));
+
+        // 4. Symlinked `blobs/<2-hex>` shard dir & symlinked target blob rejected; delete_blob
+        //    never unlinks through a symlink, and has_blob propagates errors instead of Ok(false).
+        let store_dir = workspace.path().join("store-main");
+        let store = SealedProjectStore::open(&store_dir, "proj-sym-ops", key.clone()).unwrap();
+        let victim_dir = workspace.path().join("victim-dir");
+        fs::create_dir(&victim_dir).unwrap();
+        let blob_path = store.blob_path("scene/clip.mp4");
+        let shard_dir = blob_path.parent().unwrap();
+        let blob_file_name = blob_path.file_name().unwrap();
+        let victim_file = victim_dir.join(blob_file_name);
+        fs::write(&victim_file, b"do-not-delete").unwrap();
+
+        symlink(&victim_dir, shard_dir).unwrap();
+        assert!(matches!(
+            store.put_blob("scene/clip.mp4", &b"data"[..]),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            store.open_blob("scene/clip.mp4"),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            store.has_blob("scene/clip.mp4"),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            store.delete_blob("scene/clip.mp4"),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(
+            victim_file.exists(),
+            "delete_blob must never delete a file through a symlinked shard directory"
+        );
+
+        // Replace symlinked shard with a real dir containing a symlinked `.czvb1` file.
+        fs::remove_file(shard_dir).unwrap();
+        fs::create_dir(shard_dir).unwrap();
+        symlink(&victim_file, &blob_path).unwrap();
+        assert!(matches!(
+            store.open_blob("scene/clip.mp4"),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            store.has_blob("scene/clip.mp4"),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            store.delete_blob("scene/clip.mp4"),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(victim_file.exists());
+        fs::remove_file(&blob_path).unwrap();
+
+        // 5. Symlinked `blobs/` and `state/` rejected across all ops including disk_usage_bytes.
+        fs::remove_dir_all(store_dir.join(BLOBS_DIR)).unwrap();
+        symlink(&victim_dir, store_dir.join(BLOBS_DIR)).unwrap();
+        assert!(matches!(
+            store.disk_usage_bytes(),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            store.has_blob("scene/clip.mp4"),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        fs::remove_file(store_dir.join(BLOBS_DIR)).unwrap();
+        fs::create_dir(store_dir.join(BLOBS_DIR)).unwrap();
+
+        fs::remove_dir_all(store_dir.join(STATE_DIR)).unwrap();
+        symlink(&victim_dir, store_dir.join(STATE_DIR)).unwrap();
+        assert!(matches!(
+            store.save_db_snapshot("project.db", b"db"),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            store.load_db_snapshot("project.db"),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            store.delete_db_snapshot("project.db"),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            store.disk_usage_bytes(),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+
+    #[test]
+    fn panicking_reader_in_put_blob_cleans_up_temp_file() {
+        struct PanickingReader {
+            remaining: usize,
+        }
+        impl Read for PanickingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.remaining == 0 {
+                    panic!("simulated reader panic mid-stream");
+                }
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(0x77);
+                self.remaining -= n;
+                Ok(n)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = StoreKey::generate().unwrap();
+        let store = SealedProjectStore::open(dir.path(), "proj-panic-cleanup", key).unwrap();
+
+        let original = deterministic_bytes(130_000, 17);
+        store
+            .put_blob("media/panic-safe.mp4", Cursor::new(&original))
+            .unwrap();
+        let usage_before = store.disk_usage_bytes().unwrap();
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = store.put_blob("media/panic-safe.mp4", PanickingReader { remaining: 90_000 });
+        }));
+        assert!(caught.is_err(), "expected PanickingReader to unwind");
+
+        for path in collect_all_paths(dir.path()) {
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert!(
+                !name.starts_with(".tmp."),
+                "temp file leaked after panic unwind: {}",
+                path.display()
+            );
+        }
+        assert_eq!(store.disk_usage_bytes().unwrap(), usage_before);
+        assert_eq!(
+            store
+                .read_range("media/panic-safe.mp4", 0, original.len())
+                .unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn disk_usage_bytes_skips_in_flight_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = StoreKey::generate().unwrap();
+        let store = SealedProjectStore::open(dir.path(), "proj-tmp-quota", key).unwrap();
+
+        let payload = deterministic_bytes(80_000, 4);
+        let meta = store.put_blob("assets/hero.bin", &payload[..]).unwrap();
+        store.save_db_snapshot("project.db", b"SQLite format 3\0test").unwrap();
+        let committed_total = store.disk_usage_bytes().unwrap();
+        assert!(committed_total > meta.sealed_len);
+
+        // Simulate in-flight staging files in both `blobs/<2-hex>/` and `state/`.
+        let shard_dir = store.blob_path("assets/hero.bin").parent().unwrap().to_path_buf();
+        fs::write(shard_dir.join(".tmp.in-flight-blob"), vec![0xAA; 50_000]).unwrap();
+        fs::write(
+            dir.path().join(STATE_DIR).join(".tmp.in-flight-db"),
+            vec![0xBB; 30_000],
+        )
+        .unwrap();
+
+        assert_eq!(
+            store.disk_usage_bytes().unwrap(),
+            committed_total,
+            "disk_usage_bytes must skip in-flight .tmp.* staging files"
+        );
+    }
+
+    #[test]
+    fn multi_chunk_db_snapshot_preallocates_and_read_range_partial_aead_zeroizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = StoreKey::generate().unwrap();
+        let store = SealedProjectStore::open(dir.path(), "proj-zeroize-alloc", key).unwrap();
+
+        // Multi-chunk DB snapshot (>64 KiB across 4 chunks): exact pre-allocation avoids
+        // intermediate unzeroized Vec reallocations.
+        let mut db_bytes = b"SQLite format 3\0".to_vec();
+        db_bytes.extend_from_slice(&deterministic_bytes(200_000, 33));
+        store.save_db_snapshot("project.db", &db_bytes).unwrap();
+        let loaded = store.load_db_snapshot("project.db").unwrap().unwrap();
+        assert_eq!(loaded.as_slice(), db_bytes.as_slice());
+        assert_eq!(
+            loaded.capacity(),
+            loaded.len(),
+            "load_db_snapshot should pre-allocate exact plaintext capacity without reallocating"
+        );
+
+        // Multi-chunk blob with chunk 1 corrupted: partial chunk 0 plaintext must be wiped on
+        // chunk 1 AEAD failure in both read_exact_at_checked and read_range.
+        let blob_bytes = deterministic_bytes(160_000, 44);
+        store.put_blob("multi/blob.bin", &blob_bytes[..]).unwrap();
+        let disk_path = store.blob_path("multi/blob.bin");
+        let mut raw = fs::read(&disk_path).unwrap();
+        raw[(HEADER_BYTES + FULL_FRAME_BYTES + FRAME_HEADER_BYTES + 8) as usize] ^= 0xFF;
+        fs::write(&disk_path, &raw).unwrap();
+
+        assert!(matches!(
+            store.read_range("multi/blob.bin", 0, BLOB_CHUNK_BYTES + 256),
+            Err(Error::Unlock)
+        ));
+
+        let mut reader = store.open_blob("multi/blob.bin").unwrap();
+        let mut buf = vec![0xCCu8; BLOB_CHUNK_BYTES + 256];
+        assert!(matches!(
+            reader.inner.read_exact_at_checked(&mut buf, 0),
+            Err(Error::Unlock)
+        ));
+        assert!(
+            buf[..BLOB_CHUNK_BYTES].iter().all(|&b| b == 0),
+            "chunk 0 bytes written before chunk 1 AEAD failure must be zeroized"
+        );
     }
 }
