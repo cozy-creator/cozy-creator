@@ -146,7 +146,7 @@ impl Walk {
     /// Has Qwen4 name what suits box `i`, which is on Auto, for its job `key`, and keeps the one that makes it: the next plan quotes and places
     /// that as any other box's, and the job has its turn again.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn route(&self, ask: &Ask, doc: &Doc, stand: &[Standing], lock: &Lock, i: usize, key: &str, target: &Target, member: &host::Member, original_prompt: String) -> Result<(), Error> {
+    pub(super) async fn asks_auto(&self, ask: &Ask, doc: &Doc, stand: &[Standing], lock: &Lock, i: usize, key: &str, target: &Target, member: &host::Member, original_prompt: String) -> Result<(), Error> {
         let name = &doc.assets[i].name;
         let (standing, raw_inputs) = (&stand[i], doc.inputs_of(i));
         // It looks at the pictures as it chooses, so they have to be here first.
