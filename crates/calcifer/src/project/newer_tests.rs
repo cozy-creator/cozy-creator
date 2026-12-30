@@ -368,7 +368,7 @@ async fn opened_and_saved(way: Way, root: &Path, dir: &Path) -> Result<(), Strin
     folder.update_lock(|lock| {
         for held in lock.assets.values_mut() {
             held.numbered += 1;
-            held.versions.iter_mut().chain(&mut held.discarded).for_each(|version| version.execution_ms += 1);
+            held.versions.iter_mut().chain(&mut held.discarded).chain(&mut held.films).for_each(|version| version.execution_ms += 1);
         }
         lock.files.values_mut().for_each(|file| file.length += 1);
         lock.runs.insert(0, RunFile { id: "row-0".into(), ..lock.runs[0].clone() });
