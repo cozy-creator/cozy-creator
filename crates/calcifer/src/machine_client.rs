@@ -1037,12 +1037,22 @@ impl Machine {
 
     /// This key's upcoming jobs here, nearest first, replacing its last list (cl-967).
     pub(crate) async fn upcoming(&self, list: &api::machine::Upcoming) -> Result<(), Error> {
-        self.send(|| self.request(Method::PUT, path::UPCOMING, &[]).json(list)).await.map(|_| ())
+        let to = self.lists(&list.jobs);
+        to.send(|| to.request(Method::PUT, path::UPCOMING, &[]).json(list)).await.map(|_| ())
     }
 
     /// What this key expects demand for here with no job yet, replacing its last set (cl-967).
     pub(crate) async fn prepare(&self, list: &api::machine::Prepare) -> Result<(), Error> {
-        self.send(|| self.request(Method::PUT, path::PREPARE, &[]).json(list)).await.map(|_| ())
+        let to = self.lists(&list.items);
+        to.send(|| to.request(Method::PUT, path::PREPARE, &[]).json(list)).await.map(|_| ())
+    }
+
+    /// This connection for a list of `items`: one that says no more than every rental is told isn't the first that says anything.
+    fn lists(&self, items: &[api::machine::Predicted]) -> Self {
+        match crate::prefetch::told_to_every_rental(items) {
+            true => Self { first: None, ..self.clone() },
+            false => self.clone(),
+        }
     }
 
     /// The runs this key reads, newest first, before the run numbered `before` (0: the newest).

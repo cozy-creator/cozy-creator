@@ -2095,7 +2095,9 @@ fn sync_jobs(project: &Project, run: impl Fn(u64) -> Option<Run>) -> Result<(), 
             let job = &graph.jobs[id];
             let waits = graph.waits_for(id);
             let fetching = project.fetching.lock().expect("fetching lock").get(&job.key).map(|what| format!("downloading {what}"));
+            let answer = walker.waiting.get(&job.key).cloned().flatten();
             let why = match waits.as_slice() {
+                [] if answer.is_some() => answer.unwrap_or_default(),
                 [] if fetching.is_some() => fetching.unwrap_or_default(),
                 [] if project.rewriting.lock().expect("rewriting lock").contains(&job.key) => "prompts are being rewritten".to_owned(),
                 [] => "next".to_owned(),

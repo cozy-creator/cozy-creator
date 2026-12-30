@@ -3388,6 +3388,15 @@ pub(crate) mod tests {
         let link = calcifer.link("ryuk").unwrap().unwrap();
         link.status().await.unwrap();
         assert!(store.untouched("rental-1").unwrap());
+        // Nor is it with what every rental is told.
+        let own = crate::prefetch::default_qwen4_prepare_item().unwrap();
+        let _ = link.prepare(&::api::machine::Prepare { items: vec![own.clone()] }).await;
+        assert!(store.untouched("rental-1").unwrap());
+        let private = ::api::machine::HubAccess { capability: "signed".into(), ..Default::default() };
+        let its = |spec| ::api::machine::Predicted { spec, ..own.clone() };
+        for said in [its(::api::machine::RunSpec { hub: Some(private), ..own.spec.clone() }), its(::api::machine::RunSpec { payload: Some(::api::machine::Json::parse("\"a prompt\"").unwrap()), ..own.spec.clone() })] {
+            assert!(!crate::prefetch::told_to_every_rental(&[own.clone(), said]));
+        }
         let _ = link.keepalive().await;
         assert!(!store.untouched("rental-1").unwrap());
 
