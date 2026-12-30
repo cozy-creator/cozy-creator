@@ -2,9 +2,7 @@ import { type CSSProperties, memo, type PointerEvent, type RefObject, useCallbac
 import { useSearchParams } from "react-router-dom"
 import type { Asset } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
-import { useTo } from "../app/project"
 import { Icon } from "../ui/Icon"
-import { here } from "../ui/inPlace"
 import { type Signal, useSignal } from "../ui/signal"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { type Candidate, candidateKey, type Comparison, candidates, comparisonQuery, endOf, nominalFrame, readComparison, resolvePins, stepTime } from "./compare"
@@ -70,7 +68,6 @@ export function CompareTakes({ assets, project }: { assets: Asset[]; project: st
 
 function Review({ assets, project, initial, close }: { assets: Asset[]; project: string; initial: Comparison | null; close(): void }) {
   const store = useCanvasStore()
-  const to = useTo()
   const dialog = useRef<HTMLDivElement>(null)
   const [pins, setPins] = useState(initial?.pins ?? [])
   const all = useMemo(() => candidates(assets), [assets])
@@ -80,7 +77,6 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
   const [center, setCenter] = useState("50% 50%")
   const [measured, setMeasured] = useState<Record<string, number>>({})
   const [audio, setAudio] = useState<string | null>(() => playerMuted.get() ? "" : null)
-  const [copiedLink, setCopiedLink] = useState(false)
   const playback = useComparisonPlayback(initial?.at ?? 0)
   const { time, seek, playing, videos } = playback
   useLayoutEffect(() => {
@@ -129,7 +125,6 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
     if (!next.some((take) => candidateKey(take) === single)) setSingle("")
     if (audio && !next.some((take) => candidateKey(take) === audio)) setAudio(null)
     setMeasured((was) => Object.fromEntries(next.filter((t) => was[candidateKey(t)]).map((t) => [candidateKey(t), was[candidateKey(t)]])))
-    setCopiedLink(false)
   }
   const target = (event: PointerEvent<HTMLDivElement>) => {
     if (zoom === 1) return
@@ -169,22 +164,6 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
           <option value="1">Fit</option>
           {[2, 4, 8].map((n) => <option key={n} value={n}>{n}×</option>)}
         </select>
-        <button type="button" className="tb" onClick={() => {
-          const at = time.get()
-          seek(at)
-          const url = `${location.origin}${to()}?${comparisonQuery({ pins, times: initial.times, at })}`
-          if (navigator.clipboard?.writeText) {
-            void navigator.clipboard.writeText(url).then(
-              () => {
-                setCopiedLink(true)
-                setTimeout(() => setCopiedLink(false), 1600)
-              },
-              () => here(url),
-            )
-          } else {
-            here(url)
-          }
-        }}>{copiedLink ? "Copied" : "Copy link"}</button>
       </>}
       <button type="button" className="tb compare-close" aria-label="Close comparison" onClick={finish}>Done<Icon name="close" /></button>
     </div>
@@ -220,7 +199,7 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
       {zoom > 1 && <span>Click or drag on a picture to move the zoom on every take.</span>}
       {playback.error && <span role="alert">{playback.error}</span>}
       {videoTakes.length > 0 && <div className="compare-bar">
-        <button type="button" className="tb primary" disabled={!ready} onClick={() => { setCopiedLink(false); playback.toggle(common) }}>{playing ? "Pause" : "Play"}</button>
+        <button type="button" className="tb primary" disabled={!ready} onClick={() => playback.toggle(common)}>{playing ? "Pause" : "Play"}</button>
         <CompareScrubber time={time} fps={fps ?? undefined} ready={ready} longest={longest} seek={seek} />
         <span>Loop {common.toFixed(2)} s</span>
         <label>Audio <select aria-label="Audio" value={audible} onChange={(event) => setAudio(event.target.value)}>
