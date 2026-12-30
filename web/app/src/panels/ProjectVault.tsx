@@ -142,9 +142,9 @@ export function Recovery({ secret, onDone, disabled = false }: { secret: string;
     paper.print()
   }
   return (
-    <section className="sect" aria-label="Save recovery secret">
+    <section className="sect recovery" aria-label="Save recovery secret">
       <h3>Save your recovery secret</h3>
-      <p>Save this somewhere safe. It unlocks the project if you lose your passphrase, and this is the only time you'll see it. Keep it on your phone, in a password manager, or on paper, away from this computer. The Hub never gets a copy.</p>
+      <p>Save this somewhere safe. It unlocks the project if you lose your passphrase, and this is the only time you'll see it. Keep it on your phone, in a password manager, or on paper, away from this computer.</p>
       <pre className="yaml" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{secret}</pre>
       <Suspense fallback={null}>
         <QRCode value={secret} size={180} title="Scan to save the recovery secret on your phone or another device" />
@@ -157,6 +157,36 @@ export function Recovery({ secret, onDone, disabled = false }: { secret: string;
       <label><input type="checkbox" checked={saved} onChange={(event) => setSaved(event.target.checked)} /> I saved this somewhere away from this computer</label>
       <div className="row"><button className="tb primary" type="button" disabled={!saved || disabled} onClick={onDone}>Done</button></div>
     </section>
+  )
+}
+
+const MINUTE = 60, HOUR = 60 * MINUTE
+/** What a project is left unlocked for: with nothing done in it, and at most. */
+const UNUSED: [seconds: number, words: string][] = [[5 * MINUTE, "5 minutes"], [30 * MINUTE, "30 minutes"], [2 * HOUR, "2 hours"], [8 * HOUR, "8 hours"], [0, "Never"]]
+const AT_MOST: [seconds: number, words: string][] = [[HOUR, "1 hour"], [4 * HOUR, "4 hours"], [12 * HOUR, "12 hours"], [24 * HOUR, "1 day"], [0, "Never"]]
+
+function LockAfter({ label, value, choices, onChange }: { label: string; value: number; choices: typeof UNUSED; onChange: (seconds: number) => void }) {
+  return (
+    <label>
+      {label}
+      <select className="field" value={value} onChange={(event) => onChange(Number(event.target.value))}>
+        {choices.map(([seconds, words]) => <option key={seconds} value={seconds}>{words}</option>)}
+      </select>
+    </label>
+  )
+}
+
+/** A new passphrase, typed twice. */
+export function NewPassphrase({ label = "Passphrase", passphrase, confirmation, onPassphrase, onConfirmation, disabled = false }: { label?: string; passphrase: string; confirmation: string; onPassphrase: (value: string) => void; onConfirmation: (value: string) => void; disabled?: boolean }) {
+  return (
+    <>
+      <label>{label}<input className="field" type="password" maxLength={4096} autoComplete="new-password" value={passphrase} disabled={disabled} onChange={(event) => onPassphrase(event.target.value)} /></label>
+      <label className="said-beside">
+        Again
+        <input className="field" type="password" maxLength={4096} autoComplete="new-password" value={confirmation} disabled={disabled} onChange={(event) => onConfirmation(event.target.value)} />
+        {confirmation !== "" && passphrase !== confirmation && <span className="beside" role="alert">The passphrases don't match.</span>}
+      </label>
+    </>
   )
 }
 
@@ -180,8 +210,16 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
   const [unfinished, setUnfinished] = useState<string | null>(null)
   const [sourceRemoved, setSourceRemoved] = useState(false)
   const ended = useSignal(endedByLock).has(id)
-  const [idle, setIdle] = useState("1800")
-  const [maximum, setMaximum] = useState("0")
+  const [idle, setIdle] = useState(30 * MINUTE)
+  const [maximum, setMaximum] = useState(0)
+  /** Open since before Cozy restarted: a change to its keys needs the passphrase once more. */
+  const [again, setAgain] = useState(false)
+  const failed = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!ask.error) return
+    if (ask.error instanceof ApiError && ask.error.body.code === "vault_reauth_required") setAgain(true)
+    failed.current?.scrollIntoView({ block: "nearest" })
+  }, [ask.error])
   const mounted = useRef(false)
   const request = useRef<AbortController | null>(null)
   // A passphrase or recovery secret typed, one shown once, or an operation going: no reload's to lose.
@@ -223,6 +261,7 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
         return answer.vault
       }
       if (!mounted.current) { delete answer.recovery_secret; return answer.vault }
+      if (action === "unlock") setAgain(false)
       sayEnded(id, answer.ended)
       if (action === "decrypt") {
         // The mutation reply cannot reopen a view: a concurrent conversion or lock
@@ -267,7 +306,7 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
       if (mounted.current) setOperation(null)
     }
   })
-  const timeout = () => ({ idle_timeout_s: Number(idle), max_duration_s: Number(maximum) })
+  const timeout = () => ({ idle_timeout_s: idle, max_duration_s: maximum })
   const submit = (event: FormEvent, action: string) => {
     event.preventDefault()
     const fields = action === "unlock"
@@ -278,25 +317,23 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
   const timeoutControls = (
     <details className="sect">
       <summary>When to lock again</summary>
-      <label>Lock after this many seconds with no activity (0 for never)<input className="field" type="number" min="0" max="604800" required value={idle} onChange={(event) => setIdle(event.target.value)} /></label>
-      <label>Lock after this many seconds unlocked, even if in use (0 for never)<input className="field" type="number" min="0" max="604800" required value={maximum} onChange={(event) => setMaximum(event.target.value)} /></label>
+      <LockAfter label="Not used for" value={idle} choices={UNUSED} onChange={setIdle} />
+      <LockAfter label="Even in use, after" value={maximum} choices={AT_MOST} onChange={setMaximum} />
     </details>
   )
-  const passwordControls = (
-    <>
-      <label>Passphrase<input className="field" type="password" maxLength={4096} autoComplete="new-password" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} /></label>
-      <label>Confirm passphrase<input className="field" type="password" maxLength={4096} autoComplete="new-password" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label>
-    </>
-  )
+  const passwordControls = <NewPassphrase label={status?.encrypted ? "New passphrase" : undefined} passphrase={passphrase} confirmation={confirmation} onPassphrase={setPassphrase} onConfirmation={setConfirmation} />
+  const byRecovery = credential === "recovery"
 
   const unlockForm = (
     <form className="stack" onSubmit={(event) => submit(event, "unlock")}>
-      <label>Unlock with<select className="field" value={credential} onChange={(event) => { setCredential(event.target.value as "passphrase" | "recovery"); setPassphrase(""); setRecovery("") }}><option value="passphrase">Passphrase</option><option value="recovery">Recovery secret</option></select></label>
-      {credential === "passphrase"
+      {!byRecovery
         ? <label>Passphrase<input className="field" type="password" autoFocus={autoFocus} maxLength={4096} autoComplete="current-password" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} /></label>
-        : <label>Recovery secret<input className="field" type="password" maxLength={4096} autoComplete="off" spellCheck={false} value={recovery} onChange={(event) => setRecovery(event.target.value)} /></label>}
+        : <label>Recovery secret<input className="field" type="password" autoFocus maxLength={4096} autoComplete="off" spellCheck={false} value={recovery} onChange={(event) => setRecovery(event.target.value)} /></label>}
       {timeoutControls}
-      <button className="tb primary" type="submit" disabled={ask.busy || !(credential === "recovery" ? recovery : passphrase)}>Unlock project</button>
+      <div className="row center">
+        <button className="tb primary" type="submit" disabled={ask.busy || !(byRecovery ? recovery : passphrase)}>{again ? "Continue" : "Unlock project"}</button>
+        <button className="more" type="button" disabled={ask.busy} onClick={() => { setCredential(byRecovery ? "passphrase" : "recovery"); setPassphrase(""); setRecovery("") }}>{byRecovery ? "Use the passphrase" : "Lost the passphrase?"}</button>
+      </div>
     </form>
   )
 
@@ -306,7 +343,8 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
   return (
     <div className="stack" style={{ overflowWrap: "anywhere" }} data-vault-state={status.state}>
       <p>{!status.encrypted ? "This project isn't encrypted. Its files are ordinary files on this computer." : unlocked ? "This project is unlocked." : status.state === "locking" ? (status.holding === "runs" ? "Locking: a run is still finishing. The project locks once it ends." : status.holding === "view" ? "Locking: the project's files are still being closed. It's locked once that's done." : status.holding === "files" ? `Couldn't lock the project yet: ${status.held_by || "another app"} still has one of its files open. Close it, then try again.` : status.holding === "left" ? "The project isn't locked: its files are still open from before Cozy last started. Lock it to close them." : "The project isn't locked yet.") : status.state === "storage_update_required" ? "The project isn't locked: the last change to its encryption isn't finished, or its folder was copied with unencrypted files in it. If nothing is running, unlock the project and Cozy sees to it." : "This project is locked."}</p>
-      <Failure error={ask.error} plain />
+      <div ref={failed}>{again && unlocked ? <p className="warn" role="alert">Cozy has restarted since this project was unlocked. Enter its passphrase once more, then try again.</p> : null}{!(ask.error instanceof ApiError && ask.error.body.code === "vault_reauth_required") && <Failure error={ask.error} plain />}</div>
+      {again && unlocked && unlockForm}
       {status.kept?.map((line) => <p className="warn" key={line}>{line}</p>)}
       {sourceRemoved && !error && status.encrypted && unlocked && <p>The unencrypted copy of the project was removed. Special tools can still read it until the disk reuses its space. If the project was open in a normal browser window, clear that browser's cache and its data for this page too.</p>}
       {ended && !unlocked && <p className="muted">Locking the project stopped what was being made. Unlock it and render again.</p>}
@@ -335,12 +373,11 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
       ) : (
         <>
           <p>Open an encrypted project only in the private window that <code>cozy open</code> opens.</p>
-          {status.view && <p>The unlocked files are in <code>{status.view}</code></p>}
           {pending.count > 0 && <p className="muted">Wait for your edits and uploads to finish saving, then lock it.</p>}
           <button className="tb" type="button" disabled={ask.busy || lockingHere || pending.count > 0} onClick={() => void change("lock")}>Lock project</button>
           <details className="sect"><summary>Change passphrase</summary><form className="stack" onSubmit={(event) => submit(event, "passphrase")}>{passwordControls}<button className="tb" type="submit" disabled={ask.busy || !passphrase || passphrase !== confirmation}>Save passphrase</button></form></details>
           <details className="sect"><summary>Replace recovery secret</summary><p>The old recovery secret may still unlock copies of this project's keys made before you replace it.</p><button className="tb" type="button" disabled={ask.busy} onClick={() => void change("recovery")}>Make a new recovery secret</button></details>
-          <details className="sect"><summary>Decrypt project</summary><p>This turns the project back into ordinary, unencrypted files. The project keeps all its files and history. First close any files or terminals that use the unlocked folder.</p><button className="tb" type="button" disabled={ask.busy || pending.count > 0} onClick={() => void change("decrypt")}>Decrypt project</button></details>
+          <details className="sect"><summary>Decrypt project</summary><p>This turns the project back into ordinary, unencrypted files. The project keeps all its files and history. First close any other app that has its files open.</p><button className="tb" type="button" disabled={ask.busy || pending.count > 0} onClick={() => void change("decrypt")}>Decrypt project</button></details>
           <details className="sect"><summary>Change the encryption key</summary><p>Cozy re-encrypts every file the project keeps, and its history, with a new key. This can take a while and needs some free disk space while it runs.</p><form className="stack" onSubmit={(event) => submit(event, "rotate")}>{passwordControls}<button className="tb" type="submit" disabled={ask.busy || !passphrase || passphrase !== confirmation || pending.count > 0}>Re-encrypt project</button></form></details>
         </>
       )}

@@ -7,14 +7,14 @@ import { useMatch, useNavigate, useSearchParams } from "react-router-dom"
 import { ApiError } from "../api/client"
 import { lost } from "../api/outbox"
 import { isProjectRetired } from "../api/transport"
-import { canvasQuery, machinesQuery, projectQuery, projectViewQuery, toolsQuery } from "../api/queries"
+import { canvasQuery, machinesQuery, projectQuery, projectsQuery, projectViewQuery, toolsQuery } from "../api/queries"
 import { Unopened, useGone, useTo } from "../app/project"
 import { useConnection } from "../app/Connection"
 import { useRewriterSetting } from "../panels/common"
 import { loadSelection, loadToolsShut, loadViewed, loadViewport, saveToolsShut } from "../app/view"
-import type { Canvas, Opened } from "../api/calcifer"
+import type { Canvas } from "../api/calcifer"
 import type { Project } from "../types"
-import { type Ask, asked, giveUp } from "../app/making"
+import { type Ask, asked, askNew, type Come, giveUp } from "../app/making"
 import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import { AssetMenu } from "./AssetMenu"
@@ -257,15 +257,23 @@ function BackToContent({ onFit }: { onFit: () => void }) {
   )
 }
 
-/** One line, and it does what it says when clicked too. At `/`, with no project open, what to do instead (cl-980). */
+/** One line, and it does what it says when clicked too. With no project open, what to do instead (cl-980). */
 function Empty({ choose }: { choose: () => void }) {
   const store = useCanvasStore()
   useSignal(store.names)
   const empty = useNodesValue((nodes) => nodes.length === 0)
-  const home = useMatch({ path: "/", end: true })
   const making = useSignal(asked)
+  const { client } = useConnection()
+  const { data } = useQuery(projectsQuery(client))
   if (!empty || (store.projectId && !store.hasRead) || !store.empty) return null
-  if (home && !store.projectId) return making ? null : <div className="empty-canvas"><p className="home-line">No project is open. Pick one above, or press + to start one.</p></div>
+  if (!store.projectId) return making || !data ? null : (
+    <div className="empty-canvas">
+      {/* Kept from the window, where a click beside a new project puts it away. */}
+      <button type="button" className="home-line" onClick={(event) => { event.stopPropagation(); askNew() }}>
+        {data.projects.length ? "Start a new project" : "Start your first project"}
+      </button>
+    </div>
+  )
   return (
     <div className="empty-canvas">
       <button type="button" onClick={choose}>
@@ -309,7 +317,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
   const creating = useRef<Ask | null>(null)
   const [placer] = useState(() => new Placer(store, client, {
     adopt: (id, code) => adopt.current(id, code),
-    create: () => new Promise<Opened>((resolve, reject) => {
+    create: () => new Promise<Come>((resolve, reject) => {
       giveUp()
       const ask: Ask = { by: "drop", resolve, reject }
       creating.current = ask

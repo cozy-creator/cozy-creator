@@ -68,11 +68,11 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
 const GB = 1e9
 
 /** How much of this computer Cozy's models may take, in GB, inside the sentence that says it. */
-export function BudgetField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+export function BudgetField({ value, placeholder, onChange }: { value: string; placeholder?: string; onChange: (value: string) => void }) {
   return (
-    <>
-      <input className="budget canvas-control" inputMode="decimal" aria-label="GB for Cozy's models" value={value} size={Math.max(3, value.length)} onChange={(event) => onChange(event.target.value.replace(/[^\d.]/g, "").slice(0, 13))} /> GB
-    </>
+    <span className="budget-gb">
+      <input className="budget canvas-control" inputMode="decimal" aria-label="GB for Cozy's models" placeholder={placeholder} value={value} size={Math.max(3, value.length)} onChange={(event) => onChange(event.target.value.replace(/[^\d.]/g, "").slice(0, 13))} /> GB
+    </span>
   )
 }
 

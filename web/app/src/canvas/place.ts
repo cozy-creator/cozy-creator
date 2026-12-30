@@ -3,8 +3,9 @@ import { lost } from "../api/outbox"
 import { projectRetired } from "../api/transport"
 import { listed } from "../api/moving"
 import { hashFile, inLine, sendFile } from "../api/upload"
+import type { Come } from "../app/making"
 import { here as told } from "../ui/inPlace"
-import type { Asset, Imported, Card, Tool, Opened } from "../api/calcifer"
+import type { Asset, Imported, Card, Tool } from "../api/calcifer"
 import {
   type Bytes,
   CARD_WIDTH,
@@ -41,7 +42,7 @@ function assetOf(kind: MediaKind, sha256: string, { width, height, duration_ms }
 
 export interface Hooks {
   /** Collect local credentials and save recovery before sending an empty canvas's files. */
-  create(): Promise<Opened>
+  create(): Promise<Come>
   /** The first import on an empty canvas made this project. */
   adopt(id: string, code: string): void
 }

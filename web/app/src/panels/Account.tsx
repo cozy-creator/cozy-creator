@@ -218,7 +218,6 @@ export function Account() {
       "status",
       "machines",
       "packages",
-      "package",
       "tools-browse",
       "models",
       "model",
@@ -245,11 +244,9 @@ export function Account() {
             ]}
           />
           {who.buy_credits && (
-            <Section title="Buy credit">
-              <a className="more" href={who.buy_credits} target="_blank" rel="noreferrer noopener">
-                Buy credit on the Hub's page
-              </a>
-            </Section>
+            <a className="more" href={who.buy_credits} target="_blank" rel="noreferrer noopener">
+              Buy credit
+            </a>
           )}
           <Orgs who={who} />
           <SignOut who={who} onDone={changed} />

@@ -73,7 +73,7 @@ function ModelsBudget({ settings }: { settings?: SettingsDocument }) {
         }}
       >
         <span>
-          Cozy keeps its models on this computer, up to <BudgetField value={value} onChange={setWritten} />
+          Cozy keeps its models on this computer, up to <BudgetField value={value} placeholder="100" onChange={setWritten} />
         </span>
         <button type="submit" className="tb" disabled={!settings || !gb || value === now}>
           Save
@@ -129,36 +129,21 @@ export function Settings() {
       </Section>
       <Section title="Preferences">
         <ShowNsfw shown={showNsfw} onChange={setShowNsfw} />
-        <p className="muted">Applies to every model and LoRA list in Cozy.</p>
         {!client.transport.channel && (
           <>
-            <div className="row choices" role="radiogroup" aria-label="Prompt enhancement">
-              <span className="choices-label">Prompt enhancement</span>
-              {(
-                [
-                  ["qwen4", "Qwen-4 (Default)", "Enhance prompts with Qwen-4 using each model's prompting guide"],
-                  ["official", "Official", "Use each model's official pipeline-specific enhancer (falls back to Qwen-4 when unsupported)"],
-                  ["off", "Off", "Send prompts verbatim without enhancement"],
-                ] as const
-              ).map(([mode, label, title]) => {
+            <div className="row choices" role="radiogroup" aria-label="Rewrite prompts with">
+              <span className="choices-label">Rewrite prompts with</span>
+              {([["qwen4", "Qwen4"], ["official", "The model's own"], ["off", "Don't rewrite"]] as const).map(([mode, label]) => {
                 const active = (settings?.prompt_enhancer || "qwen4") === mode
                 return (
-                  <button
-                    key={mode}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    disabled={!settings}
-                    title={title}
-                    className={`tab ${active ? "on" : ""}`}
-                    onClick={() => settings && !active && rewriteWith(mode)}
-                  >
+                  <button key={mode} type="button" role="radio" aria-checked={active} disabled={!settings} className={`tab ${active ? "on" : ""}`}
+                    onClick={() => settings && !active && rewriteWith(mode)}>
                     {label}
                   </button>
                 )
               })}
             </div>
-            <p className="muted">Enhances prompts with Qwen-4 using each model&apos;s prompting guide, the model&apos;s official pipeline-specific enhancer (falls back to Qwen-4 when unsupported), or turns enhancement off to send raw prompts.</p>
+            <p className="muted">Your words are written out the way each model works best with. Qwen4 also does it for a model that has no rewriter of its own.</p>
             <Failure error={ask.error} lead="Couldn't save the setting" />
           </>
         )}
