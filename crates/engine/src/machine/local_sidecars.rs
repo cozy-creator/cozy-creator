@@ -1654,6 +1654,13 @@ pub(crate) fn ensure_on_boot(
     Ok(Some(ProvisionedEnv::of(home, &dirs, &backend, &pins)))
 }
 
+/// Whether this computer has a card, and its machine would start on it without downloading anything for it.
+pub fn card_is_ready(home: &Home, installed_exe: Option<&Path>) -> bool {
+    let Some(backend) = ::api::sidecars::detect_local_gpus().backend else { return false };
+    ::api::sidecars::resolve_dirs(home, installed_exe)
+        .is_ok_and(|dirs| check_completeness_for_host(&dirs, release::TARGET, &backend, false).is_complete())
+}
+
 /// Explicit on-demand GPU sidecar installer entrypoint called by Calcifer (`POST /v1/sidecars/provision`)
 /// on behalf of `cozy doctor --install-gpu`, `cozy doctor --fix`, and `cozy update --sidecars` (`cl-1370`).
 ///

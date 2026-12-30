@@ -1698,6 +1698,7 @@ fn the_assistants_models_are_made_ready_while_its_chat_is_open() {
         };
         let ahead = || super::assistant::ahead(&api, &project).map(|(machine, function, item)| (machine, function, item.spec.entrypoint, item.spec.models[0].model.clone()));
         assert_eq!(ahead(), None, "it doesn't hold them");
+        assert!(!super::assistant::answers_here(&api, &project), "this computer's machine isn't started beside a rented one that's up");
         holds(7);
         assert_eq!(ahead(), None, "only a part of them is there");
         holds(20 * GB);

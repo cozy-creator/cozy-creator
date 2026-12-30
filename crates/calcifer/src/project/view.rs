@@ -67,5 +67,8 @@ pub(super) async fn patch(
         transaction.execute(WRITE, [&document])?;
         Ok(view)
     })?;
+    if patch.assistant_shut == Some(false) && let Ok(project) = api.projects.get(&api, &id) {
+        super::assistant::wanted(&api, &project);
+    }
     Ok(Json(shown(&api, &id, view)))
 }

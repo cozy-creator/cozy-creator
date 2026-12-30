@@ -35,7 +35,7 @@ mod private_journal;
 mod project_objects;
 mod launch_identity;
 mod machine;
-pub use machine::local_sidecars::{CardPart, ForTheCard, provision_local as provision_local_sidecars};
+pub use machine::local_sidecars::{CardPart, ForTheCard, card_is_ready, provision_local as provision_local_sidecars};
 mod memo;
 mod memory;
 mod native_executor;
