@@ -17,6 +17,8 @@
 //!   of ours goes bad as well, that lower page passes for a sign that nothing was copied (`Log::uncopied`).
 //! - A build from before cl-1631 took the flush after a failed one for all, and a checkpoint copied the save from memory: a middle that was
 //!   never written then looks as a power loss leaves it, if the pages around it are torn as well.
+//! - Blocks that go bad after they were flushed, in a log whose last checkpoint didn't finish, can hide pages of a lost save that the database
+//!   has. If the only ones of it that can be read are as they were, its owner finds nothing (`Agrees`), and may open a part of that save.
 //!
 //! A log of ours that such a build went on with passes for ours if a flush of its failed and nothing that can be read shows who wrote what is
 //! behind: with up to four saves there it can. They are lost without a word then, if the gap can be read.

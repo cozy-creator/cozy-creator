@@ -1079,18 +1079,24 @@ pub(crate) fn integrity(conn: &Connection, at: &Path) -> Result<Vec<String>, Err
 }
 
 /// Whether the project.db `left` without a lost save is as a whole save left it, though it has these `pages` as the lost one wrote them too
-/// (`torn::Agrees`). Each edit is in the rows, the document and `meta`, so a part of one shows. Of a page of any other table nothing would.
+/// (`torn::Agrees`). A part of a change to the tables that the rows' digest covers shows. Of a page of any other nothing would.
 fn stands(left: &Connection, pages: &[u32], at: &Path) -> Result<bool, Error> {
-    const SHOWS: [&str; 8] = ["sqlite_schema", "meta", HEAD, BOXES, FIELDS, CANVAS, "crdt_document", "crdt_tail"];
     let e = |error| sql(at, error);
-    let whole: String = left.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0)).map_err(e)?;
     let mut table = left.prepare("SELECT coalesce(tbl_name, dbstat.name) FROM dbstat LEFT JOIN sqlite_schema ON sqlite_schema.name = dbstat.name WHERE pageno = ?1").map_err(e)?;
-    let mut shows = whole == "ok";
     for page in pages {
         // One that is in no table holds nothing.
-        shows &= table.query_row([page], |row| row.get::<_, String>(0)).optional().map_err(e)?.is_none_or(|table| SHOWS.contains(&table.as_str()));
+        let table: Option<String> = table.query_row([page], |row| row.get(0)).optional().map_err(e)?;
+        if table.is_some_and(|table| ![HEAD, BOXES, FIELDS, CANVAS].contains(&table.as_str())) {
+            return Ok(false);
+        }
     }
-    Ok(shows && integrity(left, at)?.is_empty())
+    agrees(left, at)
+}
+
+/// Whether SQLite finds it whole, and its rows, its document and what `meta` says of both agree.
+fn agrees(conn: &Connection, at: &Path) -> Result<bool, Error> {
+    let whole: String = conn.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0)).map_err(|error| sql(at, error))?;
+    Ok(whole == "ok" && integrity(conn, at)?.is_empty())
 }
 
 /// Where `rows` (as a read takes them) and `document` (as it projects, in stored order) say otherwise: boxes, head, canvas, alternatives.

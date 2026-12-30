@@ -603,7 +603,8 @@ fn pages(conn: &Connection, path: &Path) -> Vec<Vec<u8>> {
     all.chunks(4096).map(<[u8]>::to_vec).collect()
 }
 
-/// Whatever part of an edit a database has: it stands only if that's all of the edit or none, as far as anything of the project says.
+/// Whatever part of an edit a database has: it agrees with itself only if that's all of the edit or none, as far as anything of the project
+/// says. And it stands only without any of it, as a page of `meta` or the document is one in which nothing need show.
 #[test]
 fn a_part_of_an_edit_shows() {
     let temp = tempfile::tempdir().unwrap();
@@ -661,11 +662,15 @@ fn a_part_of_an_edit_shows() {
             std::fs::write(&part, mix.concat()).unwrap();
             let left = Connection::open(&part).unwrap();
             let has: Vec<_> = copied.iter().map(|at| *at as u32 + 1).collect();
-            if stands(&left, &has, &part).unwrap_or(false) {
+            let (agrees, stands) = (agrees(&left, &part).unwrap_or(false), stands(&left, &has, &part).unwrap_or(false));
+            if agrees {
                 stood += 1;
                 let now = said(&left);
                 assert!(now == was.1 || now == is.1, "edit {kind} with pages {has:?} of {changed:?}");
+                assert!(!stands || now == was.1, "edit {kind} stands with pages {has:?} of {changed:?}");
             }
+            assert!(agrees || !stands);
+            assert!(!has.is_empty() || stands, "edit {kind}: not even before it");
         }
         assert!(stood >= 2, "edit {kind}: neither before nor after it");
     }
