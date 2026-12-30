@@ -2581,10 +2581,10 @@ impl Calcifer {
         }
     }
 
-    /// Whether `run` is a call that somebody asked for: not one that Cozy waits for itself (`awaited`), nor a rewrite ahead of time.
+    /// Whether `run` is a call that somebody asked for: not one that Cozy waits for itself (`awaited`), nor work ahead of time.
     fn asked_for(&self, run: &RunRow) -> bool {
         let awaited = lock(&self.awaited).contains_key(&run.id);
-        run.kind == ::api::calcifer::Kind::Call && !awaited && !self.is_speculative_rewrite(&run.id)
+        run.kind == ::api::calcifer::Kind::Call && !awaited && run.spec.priority != ::api::machine::Priority::Batch
     }
 
     /// Whether unsent `run` stays with its machine, which can't be reached (`error`, `Machines::reach`'s): it's a call asked on that rental
