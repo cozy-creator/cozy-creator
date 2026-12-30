@@ -163,7 +163,8 @@ function RentFor({ name, again, onRented }: { name: string; again?: Card; onRent
     onRented()
     try {
       // A project that renders on chosen machines alone renders on this one too.
-      if (only?.length) await client.setMachines(id, [...only, rental])
+      const { said } = only?.length ? await client.setMachines(id, [...only, rental]) : {}
+      if (said?.length) here(said.join(" "), undefined, { box: name })
     } catch (error) {
       here(`${called(machine)} is rented, but this project doesn't render on it yet`, error)
     }
