@@ -4303,6 +4303,10 @@ use_ssh: boolean,
  */
 prompt_enhancer: string,
 /**
+ * The model that answers in every project's one conversation (`"qwen4"`).
+ */
+assistant: string,
+/**
  * Full list of effective configuration keys known to this build (`cozy config`).
  */
 entries?: Array<ConfigEntry>, };

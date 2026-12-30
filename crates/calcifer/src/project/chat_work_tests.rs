@@ -2314,6 +2314,34 @@ fn the_assistant_writes_and_renders_without_asking_back() {
     });
 }
 
+/// Settings choose the model that answers from the next message on, and only one that holds a conversation.
+#[test]
+fn settings_choose_the_assistants_model() {
+    deep(async {
+        let chat = Chat::new().await;
+        let now = async || chat.http.get(format!("{}/assistant", chat.at)).send().await.unwrap().json::<Value>().await.unwrap();
+        let say = async |text: &str| {
+            let (status, line) = chat.asks(reqwest::Method::POST, "assistant", json!({"take": super::new_key(), "text": text, "on": ["rental"]})).await;
+            assert_eq!(status, 202, "{line}");
+        };
+        let tool = || chat.project.folder.written().unwrap().get("assistant").unwrap().get("tool").cloned();
+        say("Hello").await;
+        assert_eq!(tool(), Some(json!("qwen4/write")));
+        let set = async |model: &str| {
+            let ask = api::calcifer::ConfigSetRequest { key: "calcifer.assistant".into(), value: Some(model.into()) };
+            crate::settings::patch(axum::extract::State(chat.api.clone()), axum::Json(ask)).await.map(drop).map_err(|refused| refused.0.message.clone())
+        };
+        assert_eq!(set("p-h3-image").await.unwrap_err(), "P-H3-Image holds no conversation, so it can't be the assistant.");
+        assert_eq!(set("nobody").await.unwrap_err(), "There's no model nobody here for the assistant.");
+        assert_eq!((now().await["tool"].clone(), chat.api.machines.settings().assistant), (json!("qwen4/write"), "qwen4".to_owned()));
+        set("qwen3.5").await.unwrap();
+        assert_eq!((now().await["tool"].clone(), chat.api.machines.settings().assistant), (json!("qwen3.5/write"), "qwen3.5".to_owned()));
+        say("And now?").await;
+        assert_eq!(tool(), Some(json!("qwen3.5/write")));
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// A chat goes on from what its calls did with no words of a person's. Its package, asked beforehand whether it takes that, as the whole program
 /// asks it, sees nothing of what was said before, and must not refuse it for that.
 #[test]

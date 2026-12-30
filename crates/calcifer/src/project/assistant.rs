@@ -32,8 +32,6 @@ use crate::api::{Api, Refusal, parse};
 /// Its box's id, on every computer that has the project: made on two of them, it's one box.
 pub(super) const ID: &str = "assistant";
 const NAME: &str = "assistant";
-/// What it answers with, as a chat box does.
-const MODEL: &str = "qwen4/write";
 /// The most takes it starts for one message without its person's yes, over all its calls.
 const UNASKED: usize = 4;
 /// How many boxes it's told of with a message, and how much of each one's words.
@@ -56,15 +54,32 @@ fn is(folder: &Folder, name: &str) -> Result<bool, Error> {
     folder.reading_boxes(|written| found(written).is_some_and(|held| name_key(&held.name) == name_key(name)))
 }
 
-/// Its box by name, made if there's none yet.
-fn there(folder: &Folder) -> Result<String, Error> {
+/// The tool that `model` holds a conversation with, and the model's title.
+pub(crate) fn answers_with(api: &Api, model: &str) -> Result<(String, String), Error> {
+    let refused = |why: String| Error::new(Kind::Validation, "assistant_model", why).remedy("Choose another model for the assistant in Settings.");
+    let (_, title, _, interface) = vlm_routes::resolve_tool_interface(api, model).ok_or_else(|| refused(format!("There's no model {model} here for the assistant.")))?;
+    let talks = interface.callables.iter().find(|callable| chat::prompt_of(&callable.request).is_some());
+    let talks = talks.ok_or_else(|| refused(format!("{title} holds no conversation, so it can't be the assistant.")))?;
+    Ok((format!("{model}/{}", talks.name), title))
+}
+
+/// Its box by name, made if there's none yet, and set to answer with `tool`.
+fn there(folder: &Folder, tool: &str) -> Result<String, Error> {
     folder.act(|| {
-        if let Some(name) = folder.reading_boxes(|written| found(written).map(|held| held.name.clone()))? {
+        if let Some((name, same)) = folder.reading_boxes(|written| found(written).map(|held| (held.name.clone(), held.get(TOOL).and_then(Value::as_str) == Some(tool))))? {
+            if !same {
+                folder.edit(|written| {
+                    let held = written.boxes.iter_mut().find(|held| held.id == ID).expect("it was there under the same lock");
+                    held.fields.retain(|(field, _)| field != TOOL);
+                    held.fields.insert(0, (TOOL.to_owned(), json!(tool)));
+                    Ok(())
+                })?;
+            }
             return Ok(name);
         }
         let names = folder.reading_boxes(Written::names)?;
         let name = folder.reading_lock(|lock| format::free_of(|name| names.contains(&name_key(name)), lock, NAME))?;
-        let fields = vec![(TOOL.to_owned(), json!(MODEL)), (NODE_KIND.to_owned(), json!(TEXT))];
+        let fields = vec![(TOOL.to_owned(), json!(tool)), (NODE_KIND.to_owned(), json!(TEXT))];
         folder.edit(|written| {
             written.boxes.push(Boxed { id: ID.into(), name: name.clone(), fields, at: None });
             Ok(())
@@ -88,10 +103,12 @@ pub(super) fn end(lock: &Lock, name: &str, but: &BTreeSet<String>) -> Option<Str
 /// `GET /v1/projects/{id}/assistant`.
 pub(super) async fn now(State(api): State<Arc<Api>>, Path(id): Path<String>) -> Result<Json<AssistantNow>, Refusal> {
     let project = api.projects.get(&api, &id)?;
-    let held = project.folder.reading_boxes(|written| found(written).map(|held| (held.name.clone(), held.get(TOOL).and_then(Value::as_str).map(str::to_owned)))).map_err(Refusal)?;
-    let (named, tool) = held.unzip();
-    let tool = tool.flatten().unwrap_or_else(|| MODEL.to_owned());
-    let title = vlm_routes::resolve_tool_interface(&api, &tool).map(|(_, title, ..)| title).unwrap_or_else(|| tool.clone());
+    let named = project.folder.reading_boxes(|written| found(written).map(|held| held.name.clone())).map_err(Refusal)?;
+    let model = api.machines.assistant();
+    let (tool, title) = match answers_with(&api, &model) {
+        Ok(found) => found,
+        Err(why) => return Ok(Json(AssistantNow { name: named, tool: model.clone(), title: model, cannot: Some(why) })),
+    };
     let ready = super::director_loop::ready_machine(&api, &project, &[]).map_err(Refusal)?.name.is_some() || super::director_loop::comes_up(&api, &project, &[]);
     let nowhere = || Error::new(Kind::Unavailable, "no_machine", format!("No machine is ready that {title} could run on.")).remedy("Start this computer's machine or rent one. What you write waits until then.");
     let cannot = api::builtins::servable(&tool).err().map(|why| Error::new(Kind::Unavailable, why.code(), format!("{title} can't run here: {why}."))).or_else(|| (!ready).then(nowhere));
@@ -103,7 +120,7 @@ pub(super) async fn say(State(api): State<Arc<Api>>, Path(id): Path<String>, bod
     let AssistantSay { take, text, pasted, at, on } = parse(&body?)?;
     let target = chat_line::target(&api, on).map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
-    let name = there(&project.folder).map_err(Refusal)?;
+    let name = there(&project.folder, &answers_with(&api, &api.machines.assistant()).map_err(Refusal)?.0).map_err(Refusal)?;
     let message = Message { key: take, of: ID.into(), text, pasted, after: None, returned: vec![], target, at, goes: Goes::Next, failure: None };
     // It goes on from where the conversation is as it's written down. Past an answer that was stopped or failed too: its person has just said so.
     chat_line::put(&api, &project, message, |lock, message| {
