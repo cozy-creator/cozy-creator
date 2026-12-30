@@ -42,11 +42,11 @@ export function Here({ project }: { project: string | null }) {
     }
     // The newest first, before what's under it hears the key.
     const key = (event: KeyboardEvent) => {
-      const newest = now.current.at(-1)?.at(-1)?.at
+      const newest = now.current.flat().filter(({ holds }) => !holds).sort((a, b) => a.id - b.id).at(-1)?.at
       if (event.key !== "Escape" || newest === undefined) return
       event.preventDefault()
       event.stopPropagation()
-      closeAnswers((answer) => answer.at === newest && now.current.some((held) => held.includes(answer)))
+      closeAnswers((answer) => !answer.holds && answer.at === newest && now.current.some((held) => held.includes(answer)))
     }
     window.addEventListener("pointerdown", press, true)
     window.addEventListener("keydown", key, true)

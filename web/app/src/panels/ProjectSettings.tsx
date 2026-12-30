@@ -95,7 +95,8 @@ function Delete({ id, path, joined = [] }: { id: string; path: string; joined?: 
     const { kept = [] } = await client.deleteProject(id)
     await queries.invalidateQueries({ queryKey: ["projects"] })
     navigate("/")
-    if (kept.length) here(kept.join(" "))
+    // Of no project: the one it was is gone.
+    if (kept.length) here(kept.join(" "), undefined, { project: "" })
   })
   return (
     <Section title="Delete">
