@@ -19,7 +19,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, GetDiskFreeSpaceExW,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    QueryDosDeviceW, VOLUME_NAME_NT,
+    MoveFileExW, QueryDosDeviceW, VOLUME_NAME_NT,
 };
 
 pub(in crate::durable) const MOVE_ASIDE_ON_REPLACE: bool = true;
@@ -31,6 +31,16 @@ pub(in crate::durable) fn held(error: &io::Error) -> bool {
         error.raw_os_error(),
         Some(ACCESS_DENIED | SHARING_VIOLATION)
     )
+}
+
+pub(in crate::durable) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both names end in NUL and outlive the call. No flag: it replaces nothing.
+    match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
 }
 
 pub(in crate::durable) fn rename_over(from: &Path, to: &Path) -> io::Result<()> {

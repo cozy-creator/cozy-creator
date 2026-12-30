@@ -242,6 +242,23 @@ impl Store {
         })
     }
 
+    /// The project the index has in `path`, if any.
+    pub(crate) fn project_in(&self, path: &Path) -> Result<Option<KnownProject>> {
+        self.read(|conn| Ok(conn.query_row(&format!("{KNOWN} WHERE path = ?1"), [folder(path)], known).optional()?))
+    }
+
+    /// Project `id` was never made after all: nothing of it stays, and `was`, what the index had in its folder before, is back.
+    pub(crate) fn project_unmade(&self, id: &str, was: Option<&KnownProject>) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+            tx.execute("DELETE FROM project_keys WHERE id = ?1", [id])?;
+            if let Some(was) = was {
+                tx.execute("INSERT OR IGNORE INTO projects (id, path, code, used_at_ms) VALUES (?1, ?2, ?3, ?4)", params![was.id, folder(&was.path), was.code, was.used_at_ms])?;
+            }
+            Ok(())
+        })
+    }
+
     /// When each project's deleted boxes are next due (`project::purge`), kept so a start opens only those: a project with none has
     /// nothing to purge until a box of it is deleted, or it opens (cl-1010).
     pub(crate) fn purge_due(&self) -> Result<Vec<(String, i64)>> {

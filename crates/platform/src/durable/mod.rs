@@ -45,6 +45,40 @@ pub fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
     sys::rename_over(from, to)
 }
 
+/// Gives `from` the name `to`, which nothing has: whatever is there by then stays as it is, and it's `AlreadyExists`.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    sys::rename_new(from, to)
+}
+
+/// [`rename_new`] on a filesystem that can't rename so, by a second name for the file; or, where there are none, [`claim_and_rename`].
+#[cfg(unix)]
+fn link_new(from: &Path, to: &Path) -> io::Result<()> {
+    // Over a network the answer may be lost, and the second asking then finds the name taken, by this very file.
+    let is_there = || matches!((FileId::at(from), FileId::at(to)), (Ok(from), Ok(to)) if from == to);
+    if let Err(why) = fs::hard_link(from, to)
+        && !is_there()
+    {
+        return match why.kind() {
+            io::ErrorKind::AlreadyExists => Err(why),
+            _ => claim_and_rename(from, to),
+        };
+    }
+    let _ = fs::remove_file(from);
+    Ok(())
+}
+
+/// Takes the name first, which only one can, and renames `from` over that. A crash in between leaves an empty file.
+#[cfg(unix)]
+fn claim_and_rename(from: &Path, to: &Path) -> io::Result<()> {
+    let taken = OpenOptions::new().write(true).create_new(true).open(to)?;
+    fs::rename(from, to).inspect_err(|_| {
+        // Another drive may be mounted there by now, and the name be a file of its own.
+        if matches!((FileId::of(&taken), FileId::at(to)), (Ok(taken), Ok(there)) if taken == there) {
+            let _ = fs::remove_file(to);
+        }
+    })
+}
+
 /// Puts a copy of the program `new` at `target`, with `target`'s permissions, also while `target`
 /// runs: the running process keeps its old file. On Windows, where a running program's file can be
 /// renamed but not removed, the old one moves aside to a unique `.<name>.<pid>.<n>.old` until a
@@ -687,6 +721,38 @@ mod tests {
         assert!(!staged.exists());
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::MetadataExt::ino(&fs::metadata(&target).unwrap()), made);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_gets_a_new_name_only_while_nothing_has_it() {
+        let dir = scratch_dir("rename-new");
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        let mut ways: Vec<fn(&Path, &Path) -> io::Result<()>> = vec![rename_new];
+        #[cfg(unix)]
+        ways.extend([link_new as fn(&Path, &Path) -> _, claim_and_rename]);
+        for way in ways {
+            fs::write(&from, b"new").unwrap();
+            fs::write(&to, b"there").unwrap();
+            assert_eq!(way(&from, &to).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!((fs::read(&from).unwrap(), fs::read(&to).unwrap()), (b"new".to_vec(), b"there".to_vec()));
+            fs::remove_file(&to).unwrap();
+            way(&from, &to).unwrap();
+            assert_eq!(fs::read(&to).unwrap(), b"new");
+            assert!(!from.exists());
+            fs::remove_file(&to).unwrap();
+            // With nothing to name, the name stays free.
+            assert_eq!(way(&from, &to).unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert!(!to.exists());
+        }
+        // It has the name already.
+        #[cfg(unix)]
+        {
+            fs::write(&from, b"new").unwrap();
+            fs::hard_link(&from, &to).unwrap();
+            link_new(&from, &to).unwrap();
+            assert!(!from.exists() && fs::read(&to).unwrap() == b"new");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
