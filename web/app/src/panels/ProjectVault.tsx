@@ -117,6 +117,9 @@ function pendingLine(pending: Pending | null): string {
 
 export function Recovery({ secret, onDone, disabled = false }: { secret: string; onDone: () => void; disabled?: boolean }) {
   const [saved, setSaved] = useState(false)
+  const shown = useRef<HTMLElement>(null)
+  // Shown once, so never out of sight, wherever in the drawer it was asked for.
+  useEffect(() => shown.current?.scrollIntoView({ block: "nearest" }), [])
   const download = () => {
     const url = URL.createObjectURL(new Blob([`${secret}\n`], { type: "text/plain;charset=utf-8" }))
     const link = document.createElement("a")
@@ -142,7 +145,7 @@ export function Recovery({ secret, onDone, disabled = false }: { secret: string;
     paper.print()
   }
   return (
-    <section className="sect recovery" aria-label="Save recovery secret">
+    <section ref={shown} className="sect recovery" aria-label="Save recovery secret">
       <h3>Save your recovery secret</h3>
       <p>Save this somewhere safe. It unlocks the project if you lose your passphrase, and this is the only time you'll see it. Keep it on your phone, in a password manager, or on paper, away from this computer.</p>
       <pre className="yaml" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{secret}</pre>

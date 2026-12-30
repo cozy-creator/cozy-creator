@@ -210,6 +210,9 @@ code {
 .gate p {
   margin: 0;
 }
+.gate > div > .tb {
+  margin-top: 12px;
+}
 .copyable {
   display: inline-flex;
   align-items: center;
@@ -1946,6 +1949,9 @@ input.budget {
   font: inherit;
   text-align: right;
 }
+input.budget::placeholder {
+  font-style: normal;
+}
 .budget-gb {
   white-space: nowrap;
 }
@@ -2822,6 +2828,9 @@ button:disabled {
   gap: 8px;
   padding-left: calc(10em + 8px);
   color: var(--ink);
+}
+.stack .recovery label:has(> input[type="checkbox"]) {
+  padding-left: 0;
 }
 .stack label > input[type="checkbox"] {
   width: 18px;

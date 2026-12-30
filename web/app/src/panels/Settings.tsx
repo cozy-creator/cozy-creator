@@ -132,7 +132,7 @@ export function Settings() {
         {!client.transport.channel && (
           <>
             <div className="row choices" role="radiogroup" aria-label="Rewrite prompts with">
-              <span className="choices-label">Rewrite prompts with</span>
+              <span className="choices-label over">Rewrite prompts with</span>
               {([["qwen4", "Qwen4"], ["official", "The model's own"], ["off", "Don't rewrite"]] as const).map(([mode, label]) => {
                 const active = (settings?.prompt_enhancer || "qwen4") === mode
                 return (

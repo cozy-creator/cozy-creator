@@ -20,8 +20,10 @@ type PackagesTab = "installed" | "browse"
 function InstalledWords({ pkg, dev }: { pkg: InstalledPackage; dev: boolean }) {
   return (
     <div>
-      <span className="nm">{pkg.title}</span>
-      {dev && <small className="muted"> {[pkg.name, `v${pkg.version}`, pkg.runtime, pkg.sha256?.slice(0, 12)].filter(Boolean).join(" · ")}</small>}
+      <div>
+        <span className="nm">{pkg.title}</span>
+        {dev && <small className="muted"> {[pkg.name, `v${pkg.version}`, pkg.runtime, pkg.sha256?.slice(0, 12)].filter(Boolean).join(" · ")}</small>}
+      </div>
       {pkg.summary && <small>{pkg.summary}</small>}
       {dev && pkg.tools.length > 0 && <small className="muted">Functions: {pkg.tools.join(", ")}</small>}
     </div>
@@ -193,8 +195,10 @@ function BrowseInstallTab() {
             return (
             <li className="toolrow" key={found.package}>
               <div>
-                <span className="nm">{shown(found.package)}</span>{" "}
-                {dev && found.release && <small className="muted">v{found.release}</small>}
+                <div>
+                  <span className="nm">{shown(found.package)}</span>
+                  {dev && found.release && <small className="muted"> v{found.release}</small>}
+                </div>
                 {found.summary && <small>{found.summary}</small>}
                 {dev && found.tools.length > 0 && (
                   <small className="muted">Functions: {found.tools.join(", ")}</small>

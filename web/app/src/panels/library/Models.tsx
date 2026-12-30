@@ -299,7 +299,7 @@ export function ModelDrawer() {
         <p className="muted">
           {[data.family ?? (data.kind === "lora" && "No family set, so it can't run"), data.author && `by ${data.author.name}`, data.triggers?.length && `${data.triggers.length > 1 ? "triggers" : "trigger"}: ${data.triggers.map((trigger) => `“${trigger}”`).join(", ")}`, data.strength !== undefined && data.strength !== null && `strength ${data.strength}`]
             .filter(Boolean)
-            .join(" · ")}{" "}
+            .join(" · ")}{page && " · "}
           {page && <a className="more" href={page} target="_blank" rel="noreferrer noopener">Its page</a>}{" "}
           {!member && <Tags tags={data.tags} />}
         </p>
