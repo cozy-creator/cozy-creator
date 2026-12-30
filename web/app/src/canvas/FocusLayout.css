@@ -319,10 +319,15 @@
 .focus-below-end > .enhanced-drawer {
   width: auto;
   margin: 10px 0 0;
+  /* A blur would hold its opener here. */
+  backdrop-filter: none;
+}
+.focus-below:has(.enhanced-drawer-toggle[aria-expanded="true"]) .active-models {
+  max-height: 62px;
 }
 .focus-below-end > .enhanced-drawer > .enhanced-drawer-toggle {
   position: absolute;
-  top: 10px;
+  top: 11px;
   right: 18px;
   width: auto;
   height: 27px;

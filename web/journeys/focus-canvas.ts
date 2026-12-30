@@ -785,8 +785,10 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
       await apart(size)
       await shots.snap(page, `draft_${size.width}`)
     }
-    await focus.locator(".enhanced-drawer-toggle").click()
+    const opener = focus.locator(".enhanced-drawer-toggle")
+    await opener.click()
     await apart({ width: 1280, height: 720 })
+    expect((await opener.boundingBox())!.y, "what opens it stays beside Settings").toBe((await focus.locator(".fs-panel > b").boundingBox())!.y)
     await focus.getByRole("button", { name: /^Model:/ }).click()
     await expect(focus.locator(".tool-switcher-menu")).toBeInViewport({ ratio: 1 })
     await focus.getByRole("button", { name: /Checkpoint and LoRAs/ }).click()
