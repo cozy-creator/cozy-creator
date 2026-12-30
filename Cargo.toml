@@ -51,7 +51,7 @@ members = [
 ]
 
 [workspace.package]
-# The one version of the repository: every crate takes it, and so does every built-in package (`api::RELEASE`). Only
+# The one version of the repository: every crate takes it, and so does every built-in package (`api::release()`). Only
 # `strassen-kernels-codegen` keeps its own, as its files are part of the kernels' content address.
 # An RC branch carries the dev version of the minor it makes (cl-976; builds say `0.26.0-dev+g<sha8>`, crates/build-stamp/build.rs). A
 # freeze sets the RC's to the next minor's `-dev`; a release cut sets its plain X.Y.Z.
