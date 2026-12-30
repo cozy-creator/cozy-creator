@@ -4,14 +4,13 @@ import { RenderButton } from "../AssetEdit"
 import { useCanvasStore } from "../context"
 import type { NodeRecord } from "../state"
 
-/** In Focus, on the title row's flex layout, the same for every tool: Crop / Edit Frame and Render, never hidden while a take renders. */
+/** In Focus, on the title row's flex layout, the same for every tool: Crop and Render, never hidden while a take renders. */
 export function FocusActions({
   view,
   name,
   canCrop,
   saving,
   cropping,
-  editMode,
   onToggleCrop,
   actionsSlot,
 }: {
@@ -20,7 +19,6 @@ export function FocusActions({
   canCrop?: boolean
   saving?: boolean
   cropping?: boolean
-  editMode?: boolean
   onToggleCrop?: () => void
   actionsSlot?: HTMLDivElement | null
 }) {
@@ -48,34 +46,14 @@ export function FocusActions({
         <button
           type="button"
           className={`tb focus-crop ${cropping ? "on" : ""}`}
-          aria-label={
-            cropping
-              ? editMode
-                ? "Exit edit frame"
-                : "Exit crop mode"
-              : editMode
-                ? "Edit frame: crop or outpaint"
-                : hasTool
-                  ? "Crop or outpaint image"
-                  : "Crop image"
-          }
+          aria-label={cropping ? "Close crop" : "Crop"}
           aria-pressed={Boolean(cropping)}
           disabled={saving}
-          title={
-            saving
-              ? "Saving the picture…"
-              : cropping
-              ? "Exit frame editor (Esc)"
-              : editMode
-                ? "Crop, outpaint, or reposition original image"
-                : hasTool
-                  ? "Crop or outpaint frame"
-                  : "Crop image"
-          }
+          title={saving ? "Saving the picture…" : cropping ? "Close (Esc)" : hasTool ? "Crop, or make more around it" : "Crop"}
           onClick={onToggleCrop}
         >
           <Icon name="crop" />
-          {editMode ? "Edit Frame" : "Crop"}
+          Crop
         </button>
       )}
       {hasTool && <RenderButton name={name} view={view} />}

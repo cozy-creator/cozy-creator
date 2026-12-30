@@ -1484,8 +1484,7 @@ video.preview.on {
 .here-side,
 .tool-groups,
 .browse,
-.here-under .takes,
-.take-name .chip {
+.here-under .takes {
   touch-action: none;
 }
 /* A press on a row that may be dragged selects no words. */
@@ -1547,18 +1546,6 @@ video.preview.on {
   border: 1px solid var(--ember);
   color: var(--ink);
   font-size: var(--title);
-}
-/* The take shown, as words mention it. */
-.take-name {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s2, 6px);
-  margin-bottom: var(--s3, 8px);
-}
-.take-name .chip {
-  border: 0;
-  font: inherit;
-  cursor: copy;
 }
 .block-label {
   font-size: var(--heading);
