@@ -5235,7 +5235,7 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
     }
     record.settled = Some(side);
     save_conversion(&record)?;
-    move_children(&homes[side], &root, &[vec![homes[side].join(RUNTIME_DIR), homes[side].join(TWICE)], leaving(&homes[side])].concat())?;
+    move_children(&homes[side], &root, &[vec![homes[side].join(RUNTIME_DIR), homes[side].join(TWICE)], leaving(&homes[side])?].concat())?;
     platform::durable::sync_dir(&root).map_err(provider)?;
     put_aside(&root, &homes[side], &[], true)?;
     if side == 1 && (checked || !decrypts) {
@@ -5529,8 +5529,10 @@ fn holds_files(at: &FsPath) -> Result<bool, Error> {
 /// was copied with go on their own.
 fn put_aside(root: &FsPath, from: &FsPath, files: &[(PathBuf, [u8; 32])], part: bool) -> Result<(), Error> {
     if !exists(from)? { return Ok(()); }
+    // Unseen it isn't called encrypted: it stays, and the status names it.
+    let views = leaving(from).map_err(|why| error("vault_cleanup_pending", format!("Cozy can't look into {}: {}", from.display(), why.message)))?;
     retire_views(from, |view| set_aside(root, view, KeptCopy::opened))?;
-    for view in leaving(from) { set_aside(root, &view, KeptCopy::opened)?; }
+    for view in views { set_aside(root, &view, KeptCopy::opened)?; }
     if let Some(base) = runtime_base(from)? {
         fs::remove_file(base.join("owner")).map_err(io)?;
         // A view still served, or one that's owed, keeps it.
@@ -5546,7 +5548,8 @@ fn put_aside(root: &FsPath, from: &FsPath, files: &[(PathBuf, [u8; 32])], part: 
 fn set_aside(root: &FsPath, from: &FsPath, copy: impl Fn(PathBuf, [u64; 2]) -> KeptCopy) -> Result<(), Error> {
     let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else { return Err(error("vault_root", "project has no parent")) };
     let mut copy = copy(PathBuf::new(), directory_id(from)?);
-    platform::durable::protect_own_dir(from).map_err(provider)?;
+    // One of a view goes out all the same: inside, nobody would be told of it.
+    platform::durable::protect_own_dir(from).map_err(provider).or_else(|why| if copy.opened { Ok(()) } else { Err(why) })?;
     // As a lock leaves it.
     if copy.opened && fs::symlink_metadata(from.join(REMOTE_SCOPE_DIR)).is_ok_and(|meta| meta.is_dir()) { remove_remote_scope(from); }
     let kind = if copy.unencrypted { "unencrypted" } else if copy.part || copy.older { "encrypted" } else { "old-keys" };
@@ -5899,12 +5902,13 @@ fn sealed(part: &FsPath) -> bool { part.join(BACKING).exists() || part.join(KEYB
 const LEAVING: &str = ".vault-view-";
 
 /// The folders of that in `part`, but for empty ones.
-fn leaving(part: &FsPath) -> Vec<PathBuf> {
-    fs::read_dir(part).into_iter().flatten().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(LEAVING) && !emptied(&entry.path()).unwrap_or(false)).map(|entry| entry.path()).collect()
+fn leaving(part: &FsPath) -> Result<Vec<PathBuf>, Error> {
+    let entries = fs::read_dir(part).and_then(Iterator::collect::<std::io::Result<Vec<_>>>).map_err(io)?;
+    Ok(entries.into_iter().filter(|entry| entry.file_name().to_string_lossy().starts_with(LEAVING) && !emptied(&entry.path()).unwrap_or(false)).map(|entry| entry.path()).collect())
 }
 
 fn readable_part(part: &FsPath) -> bool {
-    (!sealed(part) || !copied_open(part).is_empty() || !leaving(part).is_empty()) && holds_files(part).unwrap_or(true)
+    (!sealed(part) || !copied_open(part).is_empty() || leaving(part).map_or(true, |views| !views.is_empty())) && holds_files(part).unwrap_or(true)
 }
 
 /// What in the project's folder came with a copy of it and needs no keys, and what it is.

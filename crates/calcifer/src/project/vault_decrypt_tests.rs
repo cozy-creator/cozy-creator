@@ -1782,9 +1782,9 @@ fn leaving_in(part: &FsPath, id: &str) -> BTreeMap<PathBuf, Option<[u8; 32]>> {
     contents(&view)
 }
 
-/// A part of an earlier change with no receipt goes out in two, each called what it is.
+/// An encrypted project, open, with a part of an earlier change that has no receipt, and what the part's view held.
 #[cfg(unix)]
-fn a_part_goes_out_in_two(locks: bool) {
+fn with_a_part() -> (Replacing, PathBuf, BTreeMap<PathBuf, Option<[u8; 32]>>) {
     let project = Replacing::new(false);
     switch_storage(&project.record).unwrap();
     project.open();
@@ -1793,13 +1793,27 @@ fn a_part_goes_out_in_two(locks: bool) {
     fs::create_dir_all(part.join(BACKING)).unwrap();
     fs::write(part.join(BACKING).join("sealed"), CLIP).unwrap();
     let held = leaving_in(&part, &project.id);
+    (project, part, held)
+}
+
+/// It goes out in two, each called what it is, also if the one of the view is `closed`.
+#[cfg(unix)]
+fn a_part_goes_out_in_two(locks: bool, closed: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (project, part, held) = with_a_part();
+    let mode = |at: &FsPath, mode| fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
+    if closed { mode(&part.join(format!("{LEAVING}one")), 0o300); }
     if locks { take_in_before_lock(&project.api, &project.root, &mut Progress::quiet()); }
     else {
         project.close();
         recover_opening(&project.root).unwrap();
-        assert!(project.aside().exists() && contents(&project.aside()) == held, "{:?}", status(&project.root).kept);
+    }
+    if !locks || closed {
+        assert!(project.aside().exists(), "{:?}", status(&project.root).kept);
         assert!(readable_beside(&project.root).is_some_and(|why| why.message.contains(project.aside().to_str().unwrap())));
-        project.open();
+        if closed { mode(&project.aside(), 0o700); }
+        assert!(contents(&project.aside()) == held);
+        if !locks { project.open(); }
         project.take_in();
     }
     let told = status(&project.root).kept;
@@ -1808,18 +1822,45 @@ fn a_part_goes_out_in_two(locks: bool) {
     assert!(project.kept().exists() && contents(&project.kept()) == held && !part.exists() && readable_beside(&project.root).is_none(), "{told:?}");
 }
 
+/// One that can't be listed stays, named as what may need no keys, and its project opens.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_that_can_t_be_listed_stays() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() { return; }
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let (project, part, held) = with_a_part();
+    // Beside one that can be, so that both are looked at.
+    fs::create_dir(project.root.join(".cozy-vault-stage-other")).unwrap();
+    fs::write(project.root.join(".cozy-vault-stage-other/clip.mp4"), CLIP).unwrap();
+    let mode = |mode| fs::set_permissions(&part, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o300);
+    project.close();
+    recover_opening(&project.root).unwrap();
+    let named = || status(&project.root).kept.iter().any(|said| said.contains(part.to_str().unwrap()) && said.contains("unencrypted"));
+    assert!(part.exists() && named() && !all_encrypted(&project.root), "{:?}", status(&project.root).kept);
+    project.open();
+    take_in_before_lock(&project.api, &project.root, &mut Progress::quiet());
+    assert!(part.exists() && named(), "{:?}", status(&project.root).kept);
+    mode(0o700);
+    take_in_before_lock(&project.api, &project.root, &mut Progress::quiet());
+    assert!(!part.exists() && status(&project.root).kept.iter().any(|said| said.contains(TAKEN_IN)), "{:?}", status(&project.root).kept);
+    let taken = project.view.join(TAKEN_IN);
+    assert!(fs::read_dir(taken).unwrap().any(|entry| contents(&entry.unwrap().path()) == held));
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_part_goes_out_in_two_as_its_project_opens() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
-    a_part_goes_out_in_two(false);
+    for closed in [false, true] { a_part_goes_out_in_two(false, closed); }
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_part_goes_out_in_two_before_its_project_locks() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
-    a_part_goes_out_in_two(true);
+    for closed in [false, true] { a_part_goes_out_in_two(true, closed); }
 }
 
 /// The same where a copy is settled: with the side of the change that `stays`, or with the one that goes.
