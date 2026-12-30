@@ -31,7 +31,7 @@ use super::{
 use crate::api::{Api, Refusal};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
-const OWN: [&str; 12] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const OWN: [&str; 13] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, format::DRAFTS];
 
 /// A box as its node says it.
 #[derive(Clone, Debug)]

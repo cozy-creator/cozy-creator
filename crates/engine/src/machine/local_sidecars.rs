@@ -130,11 +130,11 @@ pub(crate) struct ProvisionedEnv {
 }
 
 impl ProvisionedEnv {
-    /// What an executor of this build starts on. The package stays while this process runs ([`tidy_cuda_runtimes`]).
-    fn of(dirs: &SidecarDirs, backend: &GpuBackend, pins: &KernelPinsReport) -> Self {
+    /// What an executor of this build starts on. A package in the home stays while this process runs ([`tidy_cuda_runtimes`]).
+    fn of(home: &Home, dirs: &SidecarDirs, backend: &GpuBackend, pins: &KernelPinsReport) -> Self {
         static USED: Mutex<BTreeMap<PathBuf, platform::lock::Held>> = Mutex::new(BTreeMap::new());
         let cuda_runtime = cuda_runtime(dirs, release::TARGET, cuda_runtime_pin(pins, release::TARGET).map(|pin| pin.sha256.as_str()));
-        if let Some(package) = cuda_runtime.as_ref().filter(|package| package.starts_with(&dirs.cuda_runtimes[0])) {
+        if let Some(package) = cuda_runtime.as_ref().filter(|package| package.starts_with(home.cuda_runtimes())) {
             let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
             if !used.contains_key(package) {
                 match in_use(package).lock(platform::lock::Kind::Shared) {
@@ -1350,7 +1350,7 @@ fn installed_dirs(paths: &Paths, home: &Home) -> io::Result<SidecarDirs> {
 }
 
 /// What the card needs, all of it installed with the program. Nothing is downloaded, and what lacks is named.
-fn installed_env(dirs: &SidecarDirs, backend: &GpuBackend) -> Result<Option<ProvisionedEnv>, String> {
+fn installed_env(home: &Home, dirs: &SidecarDirs, backend: &GpuBackend) -> Result<Option<ProvisionedEnv>, String> {
     let found = check_completeness_for_host(dirs, release::TARGET, backend, false);
     if !found.is_complete() || dirs.cuda_runtimes.is_empty() {
         let lacks: Vec<String> = found.missing_sm_arches.iter().map(|sm| format!("kernels for {sm}")).chain(found.missing_runtime_items).collect();
@@ -1359,7 +1359,7 @@ fn installed_env(dirs: &SidecarDirs, backend: &GpuBackend) -> Result<Option<Prov
     let pins = current_pins_report();
     verify_pinned_kernels_on_disk_with(dirs, release::TARGET, backend, &pins, false, super::binary::check_strassen_sidecar_abi, check_kernel_file_header)
         .map_err(|why| format!("the kernels this machine was started with don't fit it: {why}"))?;
-    Ok(Some(ProvisionedEnv::of(dirs, backend, &pins)))
+    Ok(Some(ProvisionedEnv::of(home, dirs, backend, &pins)))
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
@@ -1460,7 +1460,7 @@ pub(crate) fn ensure_on_boot(
 
     if paths.is_fixed() {
         set_allow_unpinned_kernels_for_executors(false);
-        return installed_env(&dirs, &backend);
+        return installed_env(home, &dirs, &backend);
     }
     let manual_override = updates.has_manual_strassen_override() || allow_unpinned_kernels;
     set_allow_unpinned_kernels_for_executors(manual_override);
@@ -1488,7 +1488,7 @@ pub(crate) fn ensure_on_boot(
                 );
                 return Ok(None);
             }
-            return Ok(Some(ProvisionedEnv::of(&dirs, &backend, &pins)));
+            return Ok(Some(ProvisionedEnv::of(home, &dirs, &backend, &pins)));
         }
     };
 
@@ -1514,7 +1514,7 @@ pub(crate) fn ensure_on_boot(
                 "an earlier CUDA runtime stays, since a job may wait; `cozy doctor --install-gpu` replaces it"
             );
         }
-        return Ok(Some(ProvisionedEnv::of(&dirs, &backend, &pins)));
+        return Ok(Some(ProvisionedEnv::of(home, &dirs, &backend, &pins)));
     }
 
     tracing::info!(
@@ -1651,7 +1651,7 @@ pub(crate) fn ensure_on_boot(
         return Ok(None);
     }
 
-    Ok(Some(ProvisionedEnv::of(&dirs, &backend, &pins)))
+    Ok(Some(ProvisionedEnv::of(home, &dirs, &backend, &pins)))
 }
 
 /// Explicit on-demand GPU sidecar installer entrypoint called by Calcifer (`POST /v1/sidecars/provision`)
@@ -1982,7 +1982,7 @@ impl SidecarHealer {
                 guard.verified_stamps = stamps;
             }
             guard.last_failed = None;
-            guard.last_env = Some(ProvisionedEnv::of(&dirs, &self.backend, &current_pins_report()));
+            guard.last_env = Some(ProvisionedEnv::of(&self.home, &dirs, &self.backend, &current_pins_report()));
             return (Ok(guard.last_env.clone()), false);
         }
 
@@ -2876,6 +2876,19 @@ mod tests {
         let dirs = resolve_dirs(&fixed, &home).unwrap();
         assert_eq!(dirs.all_lib_dirs(), [installed.as_path()]);
         assert!(dirs.cuda_runtimes.iter().all(|place| !place.starts_with(home.root())));
+
+        // Only a package in the home is ever removed, so only there one is marked as used.
+        let beside = installed.join("cuda-runtime").join("b".repeat(64));
+        fs::create_dir_all(&beside).unwrap();
+        for name in CUDA_FILES {
+            fs::write(beside.join(name), "installed").unwrap();
+        }
+        let from = |place: &Path| {
+            let dirs = SidecarDirs { cuda_runtimes: vec![place.to_owned()], ..dirs.clone() };
+            ProvisionedEnv::of(&home, &dirs, &GpuBackend::Cuda(vec!["sm89".into()]), &current_pins_report()).cuda_runtime
+        };
+        assert_eq!((from(beside.parent().unwrap()), beside.join(".in-use").exists()), (Some(beside), false));
+        assert_eq!((from(&home.cuda_runtimes()), libraries.join(".in-use").exists()), (Some(libraries), true));
 
         let updates = Updates::open(fixed.clone(), engine, None, None).unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();

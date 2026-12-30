@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use super::{
-    Doc, copies::{self, Left}, cut_name, draft_takes,
+    Doc, copies::{self, Left}, cut_name,
     folder::{Folder, Lock, RunFile, TOMBSTONE},
     graph, history, media_refs, now_ms, vault,
 };
@@ -95,9 +95,6 @@ pub(crate) fn opened(id: &str, folder: &Folder) {
     let set_aside = folder.reading_lock(|lock| lock.assets.keys().any(|key| key.contains(TOMBSTONE)));
     if !matches!(set_aside, Ok(false)) || !matches!(folder.copies(), Ok(copies::Copies::Gone)) {
         due(id, now_ms());
-    }
-    if let Ok(Some(at)) = draft_takes::settle(folder, now_ms()) {
-        due(id, at);
     }
 }
 
@@ -237,12 +234,7 @@ fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> (Option<i64
     let Ok(dir) = vault::resolve_path(path) else { return (again(), Left::Nothing) };
     let folder = Folder::at(&dir);
     let next = purge(&folder, now_ms());
-    // After it: its writer makes the table of a project no earlier one opened.
-    let drafts = draft_takes::settle(&folder, now_ms());
-    if let Some(project) = api.projects.open_now(id) {
-        draft_takes::forget(&project);
-    }
-    match next.and_then(|next| Ok((next.into_iter().chain(drafts?).min(), copies::clear(api, &folder)?))) {
+    match next.and_then(|next| Ok((next, copies::clear(api, &folder)?))) {
         Ok(done) => done,
         Err(error) => {
             warn!(code = %error.code, "a project's deleted boxes' files stay for now");

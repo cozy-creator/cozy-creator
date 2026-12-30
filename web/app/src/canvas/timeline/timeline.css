@@ -545,7 +545,8 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 24px 28px;
+  /* Clear of the film's shape in the corner. */
+  padding: 24px 28px 64px;
   border: 2px dashed var(--line2);
   border-radius: inherit;
   background: var(--panel);
@@ -584,10 +585,20 @@
   background: var(--panel);
   color: var(--mute);
 }
-.tl-sheet > .mention-text,
-.tl-sheet > :not(header, .tl-waits) {
+.tl-sheet > .mention-text {
   flex: 1;
   min-height: 0;
+  max-height: none;
+}
+/* The clips its words mention stand right under them. */
+.tl-sheet > .mention-text:has(+ .mention-thumbs:not(:empty)) {
+  flex: 0 1 auto;
+}
+.tl-sheet > .mention-thumbs {
+  flex: none;
+  max-height: 50%;
+  padding: 0;
+  overflow-y: auto;
 }
 .tl-sheet .mention-text {
   margin: 0 -8px;

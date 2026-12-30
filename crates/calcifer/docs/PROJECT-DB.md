@@ -33,7 +33,7 @@ The schema's number (`user_version`) is 1. Cozys up to v0.29.0 went up to 7 befo
 | `meta(key, value)` | `seq`: the revision, one more per committed transaction; `format`: 1; `id` and `name`, the project's identity (cl-819); `board`: the board its last render ended on, and whose (a copy's or another Calcifer's isn't shown); `rows_at`: the document's heads and stream length the rows were written at, and their digest; `conflicts`: the document's concurrent alternatives; `walk_unread`: whose `walk` it was, and what of it couldn't be read, as it was: each piece `{at, was}`, or the whole text if none could be. The rest goes on (cl-1544) |
 | `head(key, value)` | A top-level section other than `assets` (`defaults`), as JSON |
 | `boxes(key, name, ord, id)` | One box: its name key, its name as written, its place in the list, its permanent id |
-| `fields(box, ord, field, value)` | One field of a box, as JSON (`tool`, `approved`, `description`, `models`, `lora`, every input) |
+| `fields(box, ord, field, value)` | One field of a box, as JSON (`tool`, `approved`, `description`, `models`, `lora`, `drafts`, every input) |
 | `canvas(key, name, x, y, w, seq, by)` | A box's row, and the transaction and client that last wrote it |
 | `lock_assets(key, name, kind, numbered, tried, failed)` | A box's record: the last number given, the last seed tried, its failure. `key#n` is an orphan set aside |
 | `versions(key, number, discarded, record)` | One version or take, `record` its JSON (files, seed, run, key, pickup, clips, text) |

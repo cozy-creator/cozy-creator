@@ -1,7 +1,7 @@
-//! A box's drafts: what its next takes would be made of. In the project's own `project.db`, beside what's unseen, by box id, so a rename
-//! keeps them. They stay on this computer: no part of what a sync sends.
+//! A box's drafts: what its next takes would be made of. They are the box's own field `drafts`, `{open?, kept: {<id>: draft}}`, so a sync, a rename,
+//! Undo and the project's encryption have them with it. The open one is what the box itself says now; its own `fields` are from when it was last left.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -9,7 +9,7 @@ use std::{
 };
 
 use api::{
-    calcifer::project::{Draft, Drafts},
+    calcifer::project::{AssetPatch, Draft, DraftPatch, DraftPatched, Drafts, Typed},
     error::{Error, Kind},
 };
 use axum::{
@@ -17,99 +17,518 @@ use axum::{
     body::Bytes,
     extract::{Path, State, rejection::BytesRejection},
 };
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
+use serde_json::{Map, Value, json};
 
-use super::{Folder, Project, purge, unseen::{id_of, key_of}, written::Boxed};
+use super::{
+    Folder, Project, assets,
+    crdt::{Prose, split_field_path},
+    edits::{Merged, merged},
+    folder::Lock,
+    format::{ASSET_TYPE, DRAFTS, ENHANCED, NODE_KIND, PROMPT, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, VIDEO_TIMELINE, canonical, end_trimmed},
+    unseen::{id_of, key_of},
+    written::{Boxed, TOOL, Written},
+};
 use crate::{
     api::{Api, Refusal, parse},
     store,
 };
 
-pub(super) type Kept = BTreeMap<String, Drafts>;
+/// When each box's drafts last changed here (`Drafts::rev`), by box id.
+pub(super) type Revs = BTreeMap<String, u64>;
+
+pub(super) const OPEN: &str = "open";
+pub(super) const KEPT: &str = "kept";
+/// What a box holds whichever draft is open.
+pub(super) const OF_BOX: [&str; 11] = [NODE_KIND, ASSET_TYPE, "description", "character", VIDEO_TIMELINE, STARRED, "approved", SELECTED_VERSION, SELECTED_VERSION_ID, "face_identity", DRAFTS];
 
 /// Newer than any before it, a restart's too: by it a page tells which of two answers came later.
-fn rev() -> u64 {
+pub(super) fn rev() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let next = |last: u64| last.max(super::now_ms() as u64 - 1) + 1;
     LAST.try_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(next(last))).map_or(0, next)
 }
 
-fn unavailable() -> Error {
-    Error::new(Kind::Unavailable, "project_drafts", "Cozy couldn't read or save this project's drafts.")
+/// Its drafts, newest first. One that can't be read is left out, and stays kept.
+pub(super) fn list(held: &Boxed) -> Vec<Draft> {
+    let open = open_of(held);
+    let read = |(id, said): (&String, &Value)| match serde_json::from_value::<Draft>(said.clone()) {
+        Ok(draft) => Some(Draft { id: id.clone(), active: open == Some(id), ..draft }),
+        Err(error) => {
+            tracing::warn!(draft = %id, "a box's draft can't be read, so it isn't shown: {}", super::unparsed(&error));
+            None
+        }
+    };
+    let mut drafts: Vec<Draft> = kept(held).into_iter().flatten().filter_map(read).collect();
+    drafts.sort_by(|a, b| (b.at_ms, b.number, &b.id).cmp(&(a.at_ms, a.number, &a.id)));
+    drafts
 }
 
-/// The drafts of box `held`, or of every box, newest first. One whose record can't be read is left out, and stays kept.
-fn rows(conn: &Connection, held: Option<&str>) -> store::Result<BTreeMap<String, Vec<Draft>>> {
-    let mut statement = conn.prepare("SELECT box, id, number, at_ms, active, record FROM project_drafts WHERE ?1 IS NULL OR box = ?1 ORDER BY at_ms DESC, number DESC")?;
-    let mut found: BTreeMap<String, Vec<Draft>> = BTreeMap::new();
-    let mut read = statement.query([held])?;
-    while let Some(row) = read.next()? {
-        let id: String = row.get(1)?;
-        let (tool, mut fields): (Option<String>, serde_json::Map<String, serde_json::Value>) = match serde_json::from_str(&row.get::<_, String>(5)?) {
-            Ok(record) => record,
-            Err(error) => {
-                tracing::warn!(draft = %id, "a box's draft can't be read, so it isn't shown: {}", super::unparsed(&error));
-                continue;
-            }
-        };
-        super::video_timeline::upgrade_fields_map(&mut fields);
-        let draft = Draft { id, number: row.get(2)?, at_ms: row.get(3)?, active: row.get(4)?, tool, fields };
-        found.entry(row.get(0)?).or_default().push(draft);
+/// The drafts of a row whose box holds `held`, once it was `prev`: None where it has none and had none.
+pub(super) fn row(held: &Boxed, prev: Option<&Drafts>, written: Option<u64>, read_at: u64) -> Option<Drafts> {
+    let takes = list(held);
+    if takes.is_empty() && prev.is_none() && written.is_none() {
+        return None;
     }
-    Ok(found)
+    let rev = prev.filter(|prev| prev.takes == takes).map_or(read_at, |prev| prev.rev);
+    Some(Drafts { rev: rev.max(written.unwrap_or_default()), takes })
 }
 
-pub(super) fn read(folder: &Folder) -> Result<Kept, Error> {
-    let found = folder.journal_read(|conn| rows(conn, None)).map_err(|_| unavailable())?;
-    Ok(found.into_iter().map(|(held, takes)| (held, Drafts { rev: rev(), takes })).collect())
+fn kept(held: &Boxed) -> Option<&Map<String, Value>> {
+    held.get(DRAFTS)?.get(KEPT)?.as_object()
 }
 
-/// Every draft on record as it's stored, one that can't be read too, and those of a deleted box that Undo can bring back; but for those of the boxes
-/// `gone`, each by its id and name.
-pub(super) fn stored(folder: &Folder, gone: &[(String, String)]) -> Result<Vec<String>, Error> {
-    let gone: Vec<String> = gone.iter().map(|(id, name)| key_of(id, name)).collect();
-    let records = |conn: &Connection| Ok(conn.prepare("SELECT box, record FROM project_drafts")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, String)>>>()?);
-    let kept = folder.journal_read(records).map_err(|_| unavailable())?;
-    Ok(kept.into_iter().filter(|(held, _)| !gone.contains(held)).map(|(_, record)| record).collect())
+fn open_of(held: &Boxed) -> Option<&String> {
+    let Some(Value::String(open)) = held.get(DRAFTS)?.get(OPEN) else { return None };
+    kept(held)?.get_key_value(open).map(|(id, _)| id)
 }
 
-fn write(project: &Project, name: &str, write: impl FnOnce(&Transaction<'_>, &str) -> store::Result<()>) -> Result<Drafts, Error> {
-    let held = project.folder.reading_boxes(|written| written.get(name).map(id_of))?;
-    let held = held.ok_or_else(|| Error::new(Kind::NotFound, "asset_unknown", format!("There's no box called {name} in this project.")))?;
-    let mut kept = project.draft_takes.lock().expect("drafts lock");
-    let takes = project.folder.journal_write(|tx| {
-        write(tx, &held)?;
-        Ok(rows(tx, Some(&held))?.remove(&held).unwrap_or_default())
+fn is_open(held: &Boxed, id: &str) -> bool {
+    open_of(held).is_some_and(|open| open == id)
+}
+
+/// `held`'s drafts as `change` leaves them; with none left, nothing of them stays.
+fn changed(held: &mut Boxed, change: impl FnOnce(&mut Option<String>, &mut Map<String, Value>)) {
+    let (mut open, mut drafts) = (open_of(held).cloned(), kept(held).cloned().unwrap_or_default());
+    change(&mut open, &mut drafts);
+    let open = open.filter(|open| drafts.contains_key(open));
+    held.set(DRAFTS, match (drafts.is_empty(), open) {
+        (true, _) => Value::Null,
+        (_, Some(open)) => json!({ OPEN: open, KEPT: drafts }),
+        (_, None) => json!({ KEPT: drafts }),
     });
-    let drafts = Drafts { rev: rev(), takes: takes.map_err(|_| unavailable())? };
-    kept.insert(held, drafts.clone());
-    drop(kept);
-    crate::events::project_settled(&project.folder.dir);
-    Ok(drafts)
+}
+
+/// `draft` as a box keeps it: its id and whether it's open are said beside it.
+fn stored(draft: &Draft) -> Value {
+    let mut said = serde_json::to_value(draft).expect("a draft is JSON");
+    let fields = said.as_object_mut().expect("a draft's fields");
+    ["id", "active"].map(|field| fields.remove(field));
+    fields.retain(|_, value| !value.is_null());
+    said
+}
+
+fn put_in(held: &mut Boxed, draft: &Draft) {
+    changed(held, |_, drafts| drop(drafts.insert(draft.id.clone(), stored(draft))));
+}
+
+/// The number that the next draft of `held` has: a take's, as it becomes one.
+fn next_number(held: &Boxed, lock: &Lock) -> u32 {
+    let last = lock.asset(&held.name).map_or(0, super::folder::Asset::last_number);
+    list(held).iter().map(|draft| draft.number).fold(last, u32::max) + 1
+}
+
+/// What a machine wrote beside a draft since is no change of it: `drafts` without that.
+fn bare(drafts: &Value) -> Value {
+    let mut bare = drafts.clone();
+    let each = bare.get_mut(KEPT).and_then(Value::as_object_mut).into_iter().flat_map(Map::values_mut);
+    each.filter_map(|draft| draft.get_mut("fields")?.as_object_mut()).for_each(|fields| drop(fields.remove(ENHANCED)));
+    bare
+}
+
+/// A box's drafts `now` with the step from `found` to `wanted` taken, as `crdt::taken_back`: but a draft goes whole, or stays whole if somebody
+/// wrote in it since.
+pub(super) fn taken_back(prose: &Prose, found: &Value, wanted: &Value, now: &Value) -> Value {
+    let mut back = super::crdt::taken_back(prose, DRAFTS, &bare(found), &bare(wanted), &bare(now));
+    let of = |drafts: &Value, id: &str| drafts.get(KEPT).and_then(|kept| kept.get(id)).cloned();
+    let (was, is) = (bare(found), bare(now));
+    for (id, held) in now.get(KEPT).and_then(Value::as_object).into_iter().flatten() {
+        let changed_since = of(&was, id).is_some_and(|was| of(&is, id) != Some(was));
+        if changed_since && of(wanted, id).is_none() {
+            if !back.is_object() { back = json!({ KEPT: {} }); }
+            back[KEPT][id] = held.clone();
+        } else if let (Some(draft), Some(rewrites)) = (back.get_mut(KEPT).and_then(|kept| kept.get_mut(id)), held.get("fields").and_then(|fields| fields.get(ENHANCED))) {
+            draft["fields"][ENHANCED] = rewrites.clone();
+        }
+    }
+    // One that comes back has its rewrite with it.
+    for (id, draft) in back.get_mut(KEPT).and_then(Value::as_object_mut).into_iter().flatten().filter(|(id, _)| of(now, id).is_none()) {
+        if let Some(whole) = of(wanted, id) { *draft = whole; }
+    }
+    match back.get(KEPT).and_then(Value::as_object).is_some_and(|kept| !kept.is_empty()) {
+        true => back,
+        false => Value::Null,
+    }
+}
+
+/// What a draft's words and settings come to, whatever was rewritten of them since.
+fn says(tool: Option<&str>, fields: &Map<String, Value>) -> Value {
+    let mut fields = fields.clone();
+    // As a box keeps them: none that's empty, and an Edit's timeline as its tracks.
+    if let Some((written, _)) = fields.contains_key("timeline").then(|| super::tools::in_the_file(&fields).ok()).flatten() { fields = written; }
+    fields.retain(|field, value| field != ENHANCED && !OF_BOX.contains(&field.as_str()) && !value.is_null());
+    fields.values_mut().for_each(end_trimmed);
+    canonical(&json!([tool, fields]))
+}
+
+/// Whether somebody wrote on in the box `held` since a step that opened another draft of it: `fields`, each as the step `found` it and wants it. The
+/// open draft's words are the box's own, so taking the step back would mix two drafts, or lose one: then all of it stays.
+pub(super) fn typed_on(held: &Boxed, fields: &BTreeMap<String, (Value, Value)>, back: bool) -> bool {
+    let Some((before, after)) = fields.get(DRAFTS) else { return false };
+    let (found, wanted) = if back { (after, before) } else { (before, after) };
+    if found.get(OPEN) == wanted.get(OPEN) {
+        return false;
+    }
+    let own = |field: &str| !OF_BOX.contains(&field) && field != ENHANCED;
+    let changed = |(field, (before, after)): (&String, &(Value, Value))| own(field) && held.get(field).unwrap_or(&Value::Null) != if back { after } else { before };
+    let as_opened = found.get(OPEN).and_then(Value::as_str).filter(|_| back).and_then(|open| serde_json::from_value::<Draft>(found.get(KEPT)?.get(open)?.clone()).ok());
+    let (tool, now) = said(held);
+    fields.iter().any(changed) || as_opened.is_some_and(|draft| says(draft.tool.as_deref(), &draft.fields) != says(tool.as_deref(), &now))
+}
+
+/// What a draft of the box would be made of, as the box says it.
+fn said(held: &Boxed) -> (Option<String>, Map<String, Value>) {
+    let mut fields = held.map();
+    let tool = fields.remove(TOOL).and_then(|tool| tool.as_str().map(str::to_owned));
+    fields.retain(|field, _| !OF_BOX.contains(&field.as_str()));
+    (tool, fields)
+}
+
+/// What the box says goes into its open draft. With none open, words that no take was made of become one.
+fn leave(held: &mut Boxed, lock: &Lock) {
+    let (tool, fields) = said(held);
+    let open = list(held).into_iter().find(|draft| draft.active);
+    let draft = match open {
+        Some(open) => Draft { tool, fields, ..open },
+        None => {
+            let words = |fields: &Map<String, Value>| fields.get(PROMPT).and_then(Value::as_str).map(|words| words.trim().to_owned()).filter(|words| !words.is_empty());
+            let Some(mine) = words(&fields) else { return };
+            let made = lock.asset(&held.name).is_some_and(|asset| asset.versions.iter().any(|take| take.fields.as_ref().and_then(words).as_ref() == Some(&mine)));
+            if made {
+                return;
+            }
+            Draft { id: new_id(), number: next_number(held, lock), at_ms: super::now_ms(), tool, fields, ..Draft::default() }
+        }
+    };
+    let id = draft.id.clone();
+    put_in(held, &draft);
+    changed(held, |open, _| *open = Some(id));
+}
+
+/// The box says from now what its draft `id` does.
+fn load(written: &mut Written, name: &str, id: &str) -> Result<(), Error> {
+    let held = written.get_mut(name)?;
+    let Some(draft) = list(held).into_iter().find(|draft| draft.id == id) else { return Err(unknown(name)) };
+    held.fields.retain(|(field, _)| OF_BOX.contains(&field.as_str()));
+    changed(held, |open, _| *open = Some(id.to_owned()));
+    if let Some(tool) = &draft.tool {
+        held.set(TOOL, json!(tool));
+    }
+    let fields = draft.fields.into_iter().filter(|(field, _)| !OF_BOX.contains(&field.as_str())).collect();
+    written.set(name, &fields).map(drop)
+}
+
+fn unknown(name: &str) -> Error {
+    Error::new(Kind::NotFound, "draft_unknown", format!("{name} has no such draft."))
+}
+
+fn new_id() -> String {
+    super::new_key().replacen("project", "draft", 1)
+}
+
+/// Whether `id` can be one: it's a step in the path of a draft's words.
+fn is_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn invalid() -> Error {
+    Error::new(Kind::Validation, "draft_invalid", "A draft's id has up to 64 letters, digits, - and _.")
+}
+
+/// `change` made to box `name` in one act.
+fn act<R>(project: &Project, name: &str, change: impl FnOnce(&mut Written, &Lock) -> Result<R, Error>) -> Result<R, Error> {
+    let folder = &project.folder;
+    folder.act(|| {
+        let lock = folder.lock()?;
+        let (done, id) = folder.edit(|written| {
+            let done = change(written, &lock)?;
+            Ok((done, id_of(written.get_mut(name)?)))
+        })?;
+        // Numbered once it's committed: a read meanwhile, or a refused act, has the drafts as they were.
+        let revs = project.draft_revs.clone();
+        folder.then(move |_| drop(revs.lock().expect("drafts lock").insert(id, rev())));
+        Ok(done)
+    })
+}
+
+/// Box `name`'s drafts, written before this. The number first: what's read after it is no older than that says.
+fn told(project: &Project, name: &str) -> Result<Drafts, Error> {
+    let id = project.folder.reading_boxes(|written| written.get(name).map(id_of))?.ok_or_else(|| gone(name))?;
+    let rev = project.draft_revs.lock().expect("drafts lock").get(&id).copied().unwrap_or_default();
+    let takes = project.folder.reading_boxes(|written| written.get(name).map(list))?.ok_or_else(|| gone(name))?;
+    Ok(Drafts { rev, takes })
+}
+
+/// A draft to write: a new one, or `id` anew.
+#[allow(dead_code)] // The assistant's tools write by it (cl-1925).
+#[derive(Clone, Debug, Default)]
+pub(super) struct DraftWrite {
+    pub name: String,
+    pub id: Option<String>,
+    pub tool: Option<String>,
+    pub fields: Map<String, Value>,
+    /// The assistant's answer that wrote it. None: a person did.
+    pub from: Option<String>,
+    /// The box says this one from now. What it said before stays a draft.
+    pub open: bool,
+}
+
+/// Every one of `writes` or, if one is refused, none: one act, one step of Undo. Each draft's id and number.
+#[allow(dead_code)] // As `DraftWrite`.
+pub(super) fn write(project: &Project, writes: &[DraftWrite]) -> Result<Vec<(String, u32)>, Error> {
+    writes.iter().map(|write| write.name.as_str()).map(|name| project.folder.reading_boxes(|written| written.get(name).map(drop))?.ok_or_else(|| gone(name))).collect::<Result<Vec<()>, _>>()?;
+    project.folder.act(|| writes.iter().map(|write| act(project, &write.name, |written, lock| written_in(written, lock, write))).collect())
+}
+
+fn gone(name: &str) -> Error {
+    Error::new(Kind::NotFound, "asset_unknown", format!("There's no box called {name} in this project."))
+}
+
+fn written_in(written: &mut Written, lock: &Lock, write: &DraftWrite) -> Result<(String, u32), Error> {
+    let held = written.get_mut(&write.name)?;
+    if write.id.as_deref().is_some_and(|id| !is_id(id)) {
+        return Err(invalid());
+    }
+    let was = write.id.as_ref().and_then(|id| list(held).into_iter().find(|draft| draft.id == *id));
+    // Its number comes after that of what the box says so far.
+    if !was.as_ref().is_some_and(|was| was.active) {
+        leave(held, lock);
+    }
+    let draft = Draft {
+        id: write.id.clone().unwrap_or_else(new_id),
+        number: was.as_ref().map_or_else(|| next_number(held, lock), |was| was.number),
+        at_ms: was.as_ref().map_or_else(super::now_ms, |was| was.at_ms),
+        active: false,
+        from: write.from.clone(),
+        tool: write.tool.clone(),
+        fields: write.fields.clone(),
+    };
+    put_in(held, &draft);
+    if write.open || is_open(held, &draft.id) {
+        load(written, &write.name, &draft.id)?;
+    }
+    Ok((draft.id, draft.number))
 }
 
 /// `PUT /v1/projects/{id}/assets/{name}/drafts/{draft}`: this draft of the box, whole. An active one makes the box's others inactive.
 pub(super) async fn put(State(api): State<Arc<Api>>, Path((id, name, draft)): Path<(String, String, String)>, body: Result<Bytes, BytesRejection>) -> Result<Json<Drafts>, Refusal> {
     let asked: Draft = parse(&body?)?;
-    if draft.len() > 64 || asked.number == 0 {
-        return Err(Refusal(Error::new(Kind::Validation, "draft_invalid", "A draft's id has up to 64 characters, and its number is 1 or more.")));
+    if !is_id(&draft) {
+        return Err(Refusal(invalid()));
     }
     let _view = api.projects.store(&api, &id).await.map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
     project.require_view().map_err(Refusal)?;
-    let record = serde_json::to_string(&(&asked.tool, &asked.fields)).expect("a draft is JSON");
-    let drafts = write(&project, &name, |tx, held| {
-        if asked.active {
-            tx.execute("UPDATE project_drafts SET active = 0 WHERE box = ?1", [held])?;
-        }
-        tx.execute(
-            "INSERT INTO project_drafts (box, id, number, at_ms, active, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (box, id) DO UPDATE SET number = excluded.number, active = excluded.active, record = excluded.record",
-            params![held, draft, asked.number, asked.at_ms, asked.active, record],
-        )?;
+    act(&project, &name, |written, lock| {
+        let held = written.get_mut(&name)?;
+        let was = list(held).into_iter().find(|was| was.id == draft);
+        let at_ms = was.as_ref().map(|was| was.at_ms).or(Some(asked.at_ms).filter(|at| *at > 0)).unwrap_or_else(super::now_ms);
+        let number = Some(asked.number).filter(|number| *number > 0).or(was.as_ref().map(|was| was.number)).unwrap_or_else(|| next_number(held, lock));
+        let from = asked.from.clone().or(was.and_then(|was| was.from));
+        put_in(held, &Draft { id: draft.clone(), number, at_ms, from, ..asked.clone() });
+        changed(held, |open, _| match (asked.active, open.as_ref() == Some(&draft)) {
+            (true, _) => *open = Some(draft.clone()),
+            (false, true) => *open = None,
+            _ => {}
+        });
         Ok(())
-    });
-    Ok(Json(drafts.map_err(Refusal)?))
+    }).map_err(Refusal)?;
+    Ok(Json(told(&project, &name).map_err(Refusal)?))
+}
+
+/// `PATCH /v1/projects/{id}/assets/{name}/drafts/{draft}`: what it names of this draft, open or not, and with `active` the box says this one from now,
+/// or none. What the box said stays in the draft it was.
+pub(super) async fn patch(State(api): State<Arc<Api>>, Path((id, name, draft)): Path<(String, String, String)>, body: Result<Bytes, BytesRejection>) -> Result<Json<DraftPatched>, Refusal> {
+    let asked: DraftPatch = parse(&body?)?;
+    let _view = api.projects.store(&api, &id).await.map_err(Refusal)?;
+    let project = api.projects.get(&api, &id)?;
+    project.require_view().map_err(Refusal)?;
+    let folder = &project.folder;
+    let own = AssetPatch { fields: asked.fields.clone(), tool: asked.tool.clone(), made_on: BTreeMap::new(), after: None, typed: asked.typed.clone() };
+    let words = !own.fields.is_empty() || own.tool.is_some() || own.typed.is_some();
+    loop {
+        let was_open = folder.reading_boxes(|written| written.get(&name).map(|held| is_open(held, &draft))).map_err(Refusal)?.ok_or_else(|| Refusal(gone(&name)))?;
+        let ready = match was_open && words {
+            true => Some(assets::ready_patch(&api, folder, &name, &own).await.map_err(Refusal)?),
+            false => None,
+        };
+        let done = folder.act(|| {
+            // Another one was opened meanwhile.
+            if folder.reading_boxes(|written| written.get(&name).map(|held| is_open(held, &draft)))? != Some(was_open) {
+                return Ok(None);
+            }
+            match &ready {
+                Some(ready) => {
+                    let held = folder.reading_boxes(|written| written.get(&name).cloned())?.ok_or_else(|| gone(&name))?;
+                    let (own, beside) = typed_while_closed(folder, &held, &draft, &own)?.unwrap_or_else(|| (own.clone(), None));
+                    assets::patched(folder, &name, &own, ready)?;
+                    if let Some(beside) = beside {
+                        folder.edit(|written| { put_beside(written.get_mut(&name)?, beside); Ok(()) })?;
+                    }
+                }
+                None if !was_open => {
+                    let held = folder.reading_boxes(|written| written.get(&name).cloned())?.ok_or_else(|| gone(&name))?;
+                    let away = list(&held).into_iter().find(|away| away.id == draft).ok_or_else(|| unknown(&name))?;
+                    // Open where they were typed, its words were the box's own.
+                    let then = match (&own.typed, folder.document()?) {
+                        (Some(typed), Some(document)) if document.open_draft_at(&held.id, &typed.heads).as_ref() == Some(&draft) => document.fields_at(&held.id, &typed.heads)?,
+                        _ => None,
+                    };
+                    write_away(folder, &name, away, &own, then.as_ref())?;
+                }
+                None => {}
+            }
+            act(&project, &name, |written, lock| match asked.active {
+                Some(true) if !was_open => {
+                    leave(written.get_mut(&name)?, lock);
+                    load(written, &name, &draft)
+                }
+                Some(false) if was_open => {
+                    let held = written.get_mut(&name)?;
+                    leave(held, lock);
+                    changed(held, |open, _| *open = None);
+                    Ok(())
+                }
+                _ => Ok(()),
+            })?;
+            Ok(Some(()))
+        });
+        if done.map_err(Refusal)?.is_some() {
+            break;
+        }
+    }
+    let drafts = told(&project, &name).map_err(Refusal)?;
+    // What each field written came to, whole, and the heads it's at: what the page types on next.
+    let paths = own.typed.iter().flat_map(|typed| typed.fields.keys().map(|path| path.split('.').next().unwrap_or(path).to_owned()));
+    let fields: Vec<String> = own.fields.keys().cloned().chain(paths).collect();
+    let (fields, heads) = folder.reading_document(|written, heads| {
+        let held = written.get(&name).map(|held| match is_open(held, &draft) {
+            true => held.map(),
+            false => list(held).into_iter().find(|one| one.id == draft).map(|one| one.fields).unwrap_or_default(),
+        }).unwrap_or_default();
+        (fields.into_iter().map(|field| { let value = super::tools::on_the_wire(&held, &field); (field, value) }).collect(), heads)
+    }).map_err(Refusal)?;
+    if words || asked.active.is_some() {
+        let held = folder.reading_boxes(|written| written.get(&name).filter(|held| is_open(held, &draft)).map(id_of)).map_err(Refusal)?;
+        held.map(|held| api.enhancer.cancel_box(&project.id, &held));
+    }
+    Ok(Json(DraftPatched { drafts, fields, heads }))
+}
+
+/// `asked` of draft `id`, which box `held` says now but didn't where the words of `asked` were typed: on the draft's own words of then. Each field whole,
+/// and the draft as it was if it was written anew meanwhile. None: they were typed on what the box said.
+fn typed_while_closed(folder: &Folder, held: &Boxed, id: &str, asked: &AssetPatch) -> Result<Option<(AssetPatch, Option<Draft>)>, Error> {
+    let (Some(typed), Some(document)) = (&asked.typed, folder.document()?) else { return Ok(None) };
+    if document.open_draft_at(&held.id, &typed.heads).as_deref() == Some(id) {
+        return Ok(None);
+    }
+    let Some(then) = document.fields_at(&held.id, &typed.heads)?.and_then(|then| then[DRAFTS][KEPT].get(id)?.get("fields").cloned()) else { return Ok(None) };
+    let Some(draft) = list(held).into_iter().find(|draft| draft.id == id) else { return Ok(None) };
+    let (tool, fields) = said(held);
+    let mut draft = Draft { tool, fields, ..draft };
+    let beside = type_in(folder, held, &mut draft, typed, Some(&then))?;
+    let mut asked = AssetPatch { typed: None, ..asked.clone() };
+    for path in typed.fields.keys() {
+        let field = split_field_path(path)[0];
+        if let Some(value) = draft.fields.get(field) { asked.fields.insert(field.to_owned(), value.clone()); }
+    }
+    Ok(Some((asked, beside)))
+}
+
+/// `beside` is one more draft of the box.
+fn put_beside(held: &mut Boxed, beside: Draft) {
+    let number = list(held).iter().map(|draft| draft.number).max().unwrap_or_default() + 1;
+    put_in(held, &Draft { id: new_id(), number, at_ms: super::now_ms(), active: false, ..beside });
+}
+
+/// `asked` written to `draft` of box `name`, which isn't the open one. Its words were typed on `then`, or else on the draft's own.
+fn write_away(folder: &Folder, name: &str, mut draft: Draft, asked: &AssetPatch, then: Option<&Value>) -> Result<(), Error> {
+    let written = folder.written()?;
+    let held = written.get(name).ok_or_else(|| gone(name))?;
+    if let Some(tool) = &asked.tool {
+        draft.tool = Some(tool.clone()).filter(|tool| !tool.is_empty());
+    }
+    for (field, value) in &asked.fields {
+        match value.is_null() {
+            true => drop(draft.fields.remove(field)),
+            false => drop(draft.fields.insert(field.clone(), value.clone())),
+        }
+    }
+    let mut beside = None;
+    if let Some(typed) = &asked.typed {
+        beside = type_in(folder, held, &mut draft, typed, then)?;
+    }
+    folder.edit(|written| {
+        let held = written.get_mut(name)?;
+        put_in(held, &draft);
+        if let Some(beside) = beside { put_beside(held, beside); }
+        Ok(())
+    })
+}
+
+/// Words typed on an older project merge with what's been written in this draft since, by character, as the open one's do (`assets::patched`): typed on
+/// the fields `then`, or else on the draft's own of then. The draft as it was, if it was written anew meanwhile and so was this.
+fn type_in(folder: &Folder, held: &Boxed, draft: &mut Draft, typed: &Typed, then: Option<&Value>) -> Result<Option<Draft>, Error> {
+    let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document is missing."))?;
+    let at = [DRAFTS, KEPT, draft.id.as_str(), "fields"];
+    let mut beside = None;
+    for (path, splices) in &typed.fields {
+        let to = typed.to.get(path).map(String::as_str);
+        if let Some(then) = then {
+            let steps = split_field_path(path);
+            let was = steps.iter().try_fold(then, |at, step| step_in(at, step)).and_then(Value::as_str).unwrap_or_default();
+            let mut fields = Value::Object(std::mem::take(&mut draft.fields));
+            let now = steps.iter().try_fold(&fields, |at, step| step_in(at, step)).and_then(Value::as_str).unwrap_or_default().to_owned();
+            if to != Some(now.as_str()) {
+                let mine = super::crdt::spliced(was, splices);
+                let words = match merged(was, &mine, &now) {
+                    Merged::One => mine,
+                    Merged::Other => now,
+                    Merged::Letters => super::crdt::merged_words(was, &now, splices)?,
+                    Merged::Two { .. } => {
+                        beside.get_or_insert_with(|| Draft { fields: fields.as_object().cloned().unwrap_or_default(), ..draft.clone() });
+                        mine
+                    }
+                };
+                let leaf = match steps[..] {
+                    [field] => Some(&mut fields[field]),
+                    _ => steps.iter().try_fold(&mut fields, |at, step| match at {
+                        Value::Array(items) => items.get_mut(step.parse::<usize>().ok()?),
+                        at => at.get_mut(*step),
+                    }),
+                };
+                *leaf.ok_or_else(|| moved(held, path))? = words.into();
+            }
+            if let Value::Object(fields) = fields { draft.fields = fields; }
+            continue;
+        }
+        let Some(super::crdt::Typed { place, words, lost, .. }) = document.typed(&held.id, &format!("{}.{path}", at.join(".")), &typed.heads, splices, to)? else { continue };
+        lost.into_iter().try_for_each(|lost| folder.keep_beside(lost))?;
+        let mut leaf = None;
+        if let Some((field, rest)) = place[at.len()..].split_first() {
+            leaf = rest.iter().try_fold(draft.fields.entry(field.clone()).or_insert(Value::Null), |at, step| match at {
+                Value::Array(items) => items.get_mut(step.parse::<usize>().ok()?),
+                Value::Object(map) => map.get_mut(step),
+                _ => None,
+            });
+        }
+        let Some(leaf) = leaf else {
+            return Err(moved(held, path));
+        };
+        *leaf = Value::String(words);
+    }
+    Ok(beside)
+}
+
+fn step_in<'a>(at: &'a Value, step: &str) -> Option<&'a Value> {
+    match at {
+        Value::Array(items) => items.get(step.parse::<usize>().ok()?),
+        at => at.get(step),
+    }
+}
+
+fn moved(held: &Boxed, path: &str) -> Error {
+    Error::new(Kind::Conflict, "words_moved", format!("{} no longer has {path}.", held.name)).remedy("Reload the box and try again.")
 }
 
 /// `DELETE /v1/projects/{id}/assets/{name}/drafts/{draft}`: gone, or never there.
@@ -117,64 +536,70 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, name, draft)):
     let _view = api.projects.store(&api, &id).await.map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
     project.require_view().map_err(Refusal)?;
-    let drafts = write(&project, &name, |tx, held| tx.execute("DELETE FROM project_drafts WHERE box = ?1 AND id = ?2", [held, &draft]).map(drop).map_err(Into::into));
-    Ok(Json(drafts.map_err(Refusal)?))
+    act(&project, &name, |written, _| {
+        changed(written.get_mut(&name)?, |_, drafts| drop(drafts.remove(&draft)));
+        Ok(())
+    }).map_err(Refusal)?;
+    Ok(Json(told(&project, &name).map_err(Refusal)?))
 }
 
-/// The drafts of boxes that are gone, by now: noted as gone, and forgotten once Undo no longer brings a box back whole (`purge`). When the
-/// next are due, if any are.
-pub(super) fn settle(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
-    let held = |conn: &Connection| -> store::Result<Vec<(String, Option<i64>)>> {
-        let mut statement = conn.prepare("SELECT DISTINCT box, gone_ms FROM project_drafts")?;
-        Ok(statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
-    };
-    let kept = folder.journal_read(held).map_err(|_| unavailable())?;
-    if kept.is_empty() {
-        return Ok(None);
-    }
-    let there: BTreeSet<String> = folder.reading_boxes(|written| written.boxes.iter().map(id_of).collect())?;
-    let due = |gone: i64| gone + purge::window_ms();
-    if kept.iter().any(|(held, gone)| there.contains(held) == gone.is_some() || gone.is_some_and(|gone| due(gone) <= now)) {
-        folder.journal_write(|tx| {
-            for (held, gone) in &kept {
-                match gone {
-                    Some(_) if there.contains(held) => tx.execute("UPDATE project_drafts SET gone_ms = NULL WHERE box = ?1", [held])?,
-                    Some(gone) if due(*gone) <= now => tx.execute("DELETE FROM project_drafts WHERE box = ?1", [held])?,
-                    None if !there.contains(held) => tx.execute("UPDATE project_drafts SET gone_ms = ?2 WHERE box = ?1", params![held, now])?,
-                    _ => 0,
-                };
+/// The drafts that an earlier Cozy kept beside the project, on this computer alone, go into their boxes, and what kept them goes. Those of a box that's
+/// deleted go with it.
+pub(super) fn move_in(folder: &Folder) -> Result<(), Error> {
+    let unavailable = |_| Error::new(Kind::Unavailable, "project_drafts", "Cozy couldn't read or save this project's drafts.");
+    let Some((rows, unread)) = folder.journal_read(|conn| beside(conn)).map_err(unavailable)? else { return Ok(()) };
+    if !rows.is_empty() {
+        // Nobody's edit, though the project can be opened by a request that makes one: an Undo would take them out.
+        super::history::unnoted(|| folder.act(|| folder.edit(|written| {
+            for held in &mut written.boxes {
+                let id = key_of(&held.id, &held.name);
+                for (.., draft) in rows.iter().filter(|(of, ..)| *of == id) {
+                    if kept(held).is_some_and(|kept| kept.contains_key(&draft.id)) {
+                        continue;
+                    }
+                    put_in(held, draft);
+                    if draft.active {
+                        changed(held, |open, _| *open = Some(draft.id.clone()));
+                    }
+                }
             }
             Ok(())
-        }).map_err(|_| unavailable())?;
+        })))?;
     }
-    Ok(kept.iter().filter(|(held, _)| !there.contains(held)).map(|(_, gone)| due(gone.unwrap_or(now))).filter(|at| *at > now).min())
+    folder.journal_write(|tx| {
+        if unread == 0 {
+            return tx.execute_batch("DROP TABLE project_drafts").map_err(Into::into);
+        }
+        // What this Cozy can't read stays.
+        for (of, id, _) in &rows {
+            tx.execute("DELETE FROM project_drafts WHERE box = ?1 AND id = ?2", params![of, id])?;
+        }
+        Ok(())
+    }).map_err(unavailable)
 }
 
-/// Box `ended` is gone for good, and its drafts with it.
-pub(super) fn end(project: &Project, ended: &Boxed) {
-    let held = id_of(ended);
-    match project.folder.journal_write(|tx| tx.execute("DELETE FROM project_drafts WHERE box = ?1", [&held]).map(drop).map_err(Into::into)) {
-        Ok(()) => drop(project.draft_takes.lock().expect("drafts lock").remove(&held)),
-        Err(_) => tracing::warn!("a deleted box's drafts stay until its time ends"),
+/// Each draft that's kept beside the project, with its box and the id it has there, and how many can't be read. None: nothing keeps any there.
+#[allow(clippy::type_complexity)]
+fn beside(conn: &Connection) -> store::Result<Option<(Vec<(String, String, Draft)>, usize)>> {
+    let there = conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", params!["project_drafts"], |_| Ok(())).optional()?;
+    if there.is_none() {
+        return Ok(None);
     }
-}
-
-/// A box of `project` was deleted, or put back.
-pub(super) fn boxes_moved(project: &Project) {
-    match settle(&project.folder, super::now_ms()) {
-        Ok(Some(at)) => purge::due(&project.id, at),
-        Ok(None) => {}
-        Err(error) => tracing::warn!(code = %error.code, "which drafts' boxes are gone is looked at again when the project next opens"),
+    let mut statement = conn.prepare("SELECT box, id, number, at_ms, active, record FROM project_drafts")?;
+    let mut read = statement.query([])?;
+    let (mut found, mut unread) = (vec![], 0);
+    while let Some(row) = read.next()? {
+        let id: String = row.get(1)?;
+        let Ok((tool, mut fields)) = serde_json::from_str::<(Option<String>, Map<String, Value>)>(&row.get::<_, String>(5)?) else {
+            tracing::warn!(draft = %id, "a box's draft can't be read, so it's left where it is");
+            unread += 1;
+            continue;
+        };
+        super::video_timeline::upgrade_fields_map(&mut fields);
+        let own = if is_id(&id) { id.clone() } else { new_id() };
+        found.push((row.get(0)?, id, Draft { id: own, number: row.get(2)?, at_ms: row.get(3)?, active: row.get(4)?, from: None, tool, fields }));
     }
-}
-
-/// What `settle` forgot goes from what's held of an open project.
-pub(super) fn forget(project: &Project) {
-    // Held from before the read: a draft saved meanwhile stays.
-    let mut held = project.draft_takes.lock().expect("drafts lock");
-    if let Ok(kept) = read(&project.folder) {
-        held.retain(|held, _| kept.contains_key(held));
-    }
+    Ok(Some((found, unread)))
 }
 
 #[cfg(test)]

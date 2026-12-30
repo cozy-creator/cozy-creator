@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
+    format::{ASSET_TYPE, DRAFTS, VIDEO_TIMELINE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -18,7 +18,7 @@ use super::{
 pub(super) const TOOL: &str = "tool";
 const SECTION: &str = "assets";
 /// What a box holds whatever its tool: the platform's words.
-const BOX: [&str; 14] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const BOX: [&str; 15] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, DRAFTS];
 
 /// A project's boxes and what else it says, in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -74,9 +74,11 @@ impl Boxed {
         self.fields.iter().cloned().collect()
     }
 
-    /// Its ETag: the digest of it, by value, so an edit of another moves nothing.
+    /// Its ETag: the digest of it, by value, so an edit of another moves nothing. Its drafts say when they change themselves (`Drafts::rev`).
     pub(crate) fn etag(&self) -> String {
-        let said = json!({"name": self.name, "fields": canonical(&Value::Object(self.map()))});
+        let mut fields = self.map();
+        fields.remove(DRAFTS);
+        let said = json!({"name": self.name, "fields": canonical(&Value::Object(fields))});
         format!("\"{}\"", hex::encode(Sha256::digest(said.to_string())))
     }
 }
@@ -149,6 +151,9 @@ impl Written {
         super::format::selected_version_id(fields.get(SELECTED_VERSION_ID))?;
         super::format::enhanced_map(fields.get(ENHANCED))?;
         super::format::rewriter_choice(fields.get(REWRITER))?;
+        if fields.contains_key(DRAFTS) {
+            return Err(Error::new(Kind::Validation, "drafts_apart", "A box's drafts are written one by one, not with its fields."));
+        }
         // An Edit's points count frames at its rate: a new rate moves them with it, whoever writes it (the page, PATCH, `cozy apply`).
         let held = self.get(name).filter(|_| fields.contains_key("fps"));
         let fields = match held.and_then(|held| super::tools::retimed_timeline(&held.map(), fields)) {
@@ -266,6 +271,7 @@ impl Written {
     /// Box `from` again at the end, called `name`: its fields as they are, each mention as `renamed` says.
     pub(crate) fn copied(&mut self, from: &str, name: &str, renamed: &dyn Fn(&str) -> Option<String>) -> Result<(), Error> {
         let mut fields = self.get(from).ok_or_else(|| unknown(from))?.fields.clone();
+        fields.retain(|(field, _)| field != DRAFTS);
         fields.iter_mut().for_each(|(key, value)| rename_field_mentions(key, value, renamed));
         self.push(Boxed { id: super::new_key(), name: name.to_owned(), fields, at: None })
     }
@@ -440,6 +446,12 @@ fn rewrites_renamed(value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>)
 pub(super) fn rename_field_mentions(key: &str, value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
     match key {
         ENHANCED => rewrites_renamed(value, renamed),
+        DRAFTS => {
+            let drafts = value.get_mut("kept").and_then(Value::as_object_mut).into_iter().flat_map(Map::values_mut);
+            for (field, value) in drafts.filter_map(|draft| draft.get_mut("fields")?.as_object_mut()).flatten() {
+                rename_field_mentions(field, value, renamed);
+            }
+        }
         VIDEO_TIMELINE => {
             // Collect local v2 shot IDs: inside a timeline, shot IDs shadow canvas node names (`cl-1845` §2.3).
             let shot_ids: std::collections::BTreeSet<String> = value

@@ -26,6 +26,8 @@ use super::{
     written::{Boxed, Written, rename_field_mentions},
 };
 
+#[path = "two_drafts.rs"]
+mod two_drafts;
 #[path = "two_texts.rs"]
 mod two_texts;
 #[path = "two_tools.rs"]
@@ -968,6 +970,8 @@ impl Document {
         let name = |id: &str| root_records(&self.projection, "boxes")?.get(id).filter(|held| present(held)).map(|held| text(held, "name"));
         match path.split('/').collect::<Vec<_>>()[..] {
             ["boxes", id, "name"] => Some(format!("More than one computer renamed {} before they synced. Another called it {was}.", name(id)?)),
+            // Which draft is open and how one was set: nothing there for a person to do.
+            ["boxes", _, "fields", format::DRAFTS, ..] => None,
             ["boxes", id, "fields", field] => Some(format!("More than one computer set `{field}` of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", name(id)?)),
             ["boxes", id, "fields", field, .., part] => Some(format!("More than one computer set {} of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", if part.parse::<usize>().is_ok() { format!("`{field}`") } else { format!("`{part}` in `{field}`") }, name(id)?)),
             _ => None,
@@ -2112,7 +2116,7 @@ pub(super) fn spliced(text: &str, splices: &[Splice]) -> String {
 }
 
 /// `theirs` and `splices`, both made on `base`, as one.
-fn merged_words(base: &str, theirs: &str, splices: &[Splice]) -> Result<String, Error> {
+pub(super) fn merged_words(base: &str, theirs: &str, splices: &[Splice]) -> Result<String, Error> {
     let mut ours = AutoCommit::new();
     let text = ours.put_object(ROOT, "words", ObjType::Text).map_err(invalid)?;
     ours.splice_text(&text, 0, 0, base).map_err(invalid)?;
