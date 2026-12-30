@@ -640,3 +640,24 @@ async fn a_loose_text_with_another_setting_is_kept() {
         assert!(shapes.contains(&json!("3:2")) && shapes.contains(&json!("1:1")), "B first: {b_first}: {shapes:?}");
     }
 }
+
+/// Two computers, neither knowing of the other, each write a box's first draft by the page's route: both are there, open or not, and what the box said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_drafts_of_two_computers_are_both_kept() {
+    for (b_first, open) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.boxes[0].set("prompt", json!(FOX)));
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        for (of, draft, words) in [(&a, "night", LIGHTHOUSE), (&b, "noon", STORM)] {
+            does(of, "PUT", draft, picture(words, "1:1")).await;
+            if open { does(of, "PATCH", draft, json!({"active": true})).await }
+        }
+        for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        assert_eq!(drafts_on(&a), drafts_on(&b));
+        let (drafts, says) = drafts_on(&a);
+        let words: BTreeSet<&str> = drafts.iter().map(|(_, words)| words.as_str()).chain(says[1].as_str()).collect();
+        assert_eq!(words, [FOX, LIGHTHOUSE, STORM].into(), "B first: {b_first}, open: {open}: {drafts:?}");
+        assert_eq!(drafts.iter().filter(|(is_open, _)| *is_open).count(), usize::from(open));
+    }
+}
