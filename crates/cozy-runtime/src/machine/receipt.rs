@@ -198,10 +198,10 @@ pub(crate) fn gpus_from_arbiter_welcome(
             device_index: g.index,
             device_name: g.model_name.clone(),
             device_uuid: g.uuid.clone(),
-            driver_version: g.driver_version.clone(),
+            driver_version: g.driver_version.clone().unwrap_or_default(),
             memory_bytes: g.total_vram_bytes >> 20 << 20,
-            pci_bus_id: g.pci_bus_id.clone(),
-            compute_cap: g.compute_cap.clone(),
+            pci_bus_id: g.pci_bus_id.clone().unwrap_or_default(),
+            compute_cap: g.compute_cap.clone().unwrap_or_default(),
             memory_class: String::new(),
         })
         .collect();
@@ -582,20 +582,26 @@ mod tests {
                 uuid: "GPU-w1".into(),
                 model_name: "RTX PRO 6000".into(),
                 total_vram_bytes: (96u64 << 30) + 123,
-                pci_bus_id: "0000:02:00.0".into(),
-                compute_cap: "12.0".into(),
-                driver_version: "615.71.10".into(),
+                pci_bus_id: Some("0000:02:00.0".into()),
+                compute_cap: Some("12.0".into()),
+                driver_version: Some("615.71.10".into()),
             },
             WelcomeGpuInfo {
                 index: 0,
                 uuid: "GPU-w0".into(),
                 model_name: "RTX PRO 6000".into(),
                 total_vram_bytes: 96u64 << 30,
-                pci_bus_id: "0000:01:00.0".into(),
-                compute_cap: "12.0".into(),
-                driver_version: "615.71.10".into(),
+                pci_bus_id: None,
+                compute_cap: Some("12.0".into()),
+                driver_version: None,
             },
         ];
+        // Explicit JSON `null` in optional WelcomeGpuInfo fields must deserialize cleanly.
+        let parsed_null: crate::arbiter_client::ServerMsg = serde_json::from_str(
+            r#"{"type":"welcome","protocol_version":1,"server_version":"arbiter/1.2","heartbeat_interval_ms":2500,"gpus":[{"index":0,"uuid":"GPU-null","model_name":"RTX","total_vram_bytes":1073741824,"pci_bus_id":null,"compute_cap":null,"driver_version":null}]}"#,
+        )
+        .expect("Welcome with explicit null optional GPU fields must parse");
+        assert!(matches!(parsed_null, crate::arbiter_client::ServerMsg::Welcome { ref gpus, .. } if gpus.len() == 1 && gpus[0].pci_bus_id.is_none()));
         let rows = gpus_from_arbiter_welcome(&welcome, None);
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].device_index, rows[0].compute_cap.as_str()), (0, "12.0"));

@@ -856,8 +856,8 @@ impl Core {
                             r.state = GpuState::Out {
                                 reason: UNLEASED_GPU_REASON.into(),
                             };
-                        } else if r.incarnation == 0 {
-                            r.incarnation = 1;
+                        } else if self.external_lease_required || r.incarnation == 0 {
+                            r.incarnation = r.incarnation.saturating_add(1);
                             r.state = GpuState::Out { reason: "spawning".into() };
                             cmds.push(Command::SpawnWorker {
                                 gpu: gpu.clone(),
@@ -5330,9 +5330,31 @@ mod tests {
             }]
         );
 
+        // GPU 5 previously ran incarnation 1 and retired unleased; faulting it, granting a lease
+        // while faulted, then recovering it while actively leased must emit SpawnWorker (inc 2).
+        let _ = c.apply(Tick(21), Event::GpuFault { gpu: gpu(5), reason: "xid 79".into() });
+        let grant_faulted_5 = c.apply(
+            Tick(22),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-5-faulted".into(),
+                gpu_indices: vec![5],
+                vram_cap_bytes: 16 * GIB,
+                time_slice_ms: 30_000,
+            }),
+        );
+        assert!(grant_faulted_5.is_empty(), "faulted GPU 5 must not spawn until recovered");
+        let rec5 = c.apply(Tick(23), Event::GpuRecovered { gpu: gpu(5) });
+        assert_eq!(
+            rec5,
+            vec![Command::SpawnWorker {
+                gpu: gpu(5),
+                next_incarnation: 2,
+            }]
+        );
+
         // Disabling external arbiter wakes all remaining non-faulted unleased GPUs.
-        let _ = c.apply(Tick(21), Event::GpuFault { gpu: gpu(7), reason: "xid".into() });
-        let fallback = c.apply(Tick(22), Event::ExternalArbiterConfigured { required: false });
+        let _ = c.apply(Tick(24), Event::GpuFault { gpu: gpu(7), reason: "xid".into() });
+        let fallback = c.apply(Tick(25), Event::ExternalArbiterConfigured { required: false });
         let spawned_ordinals: Vec<u32> = fallback
             .iter()
             .filter_map(|cmd| match cmd {
@@ -5340,10 +5362,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // GPU 3 is already spawning (not unleased), GPU 7 is faulted; GPUs 0,1,2,4,5,6 wake.
-        assert_eq!(spawned_ordinals, vec![0, 1, 2, 4, 5, 6]);
+        // GPUs 3 and 5 are already spawning (not unleased), GPU 7 is faulted; GPUs 0,1,2,4,6 wake.
+        assert_eq!(spawned_ordinals, vec![0, 1, 2, 4, 6]);
         // Recovering GPU 7 when arbiter is disabled wakes GPU 7 too!
-        let rec7 = c.apply(Tick(23), Event::GpuRecovered { gpu: gpu(7) });
+        let rec7 = c.apply(Tick(26), Event::GpuRecovered { gpu: gpu(7) });
         assert_eq!(
             rec7,
             vec![Command::SpawnWorker {

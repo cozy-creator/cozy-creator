@@ -101,12 +101,12 @@ pub struct WelcomeGpuInfo {
     pub model_name: String,
     #[serde(default)]
     pub total_vram_bytes: u64,
-    #[serde(default)]
-    pub pci_bus_id: String,
-    #[serde(default)]
-    pub compute_cap: String,
-    #[serde(default)]
-    pub driver_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pci_bus_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_cap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<String>,
 }
 
 /// Arbiter -> Engine wire message (`cozy-arbiter/1`).
@@ -2082,9 +2082,9 @@ mod tests {
                         uuid: "GPU-00000000-0000-0000-0000-000000000000".into(),
                         model_name: "RTX PRO 6000".into(),
                         total_vram_bytes: 96 << 30,
-                        pci_bus_id: "0000:01:00.0".into(),
-                        compute_cap: "12.0".into(),
-                        driver_version: "615.71.10".into(),
+                        pci_bus_id: Some("0000:01:00.0".into()),
+                        compute_cap: Some("12.0".into()),
+                        driver_version: Some("615.71.10".into()),
                     }],
                 },
             ),

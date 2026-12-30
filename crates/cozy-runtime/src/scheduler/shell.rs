@@ -850,7 +850,6 @@ struct LeaseReleaseRetirement {
     rejected_executors: Vec<DeviceExecutor>,
     in_flight_spawns: Vec<JoinHandle<()>>,
     in_flight_reaps: Vec<JoinHandle<bool>>,
-    prior_unproven_exits: bool,
 }
 
 struct WorkerHandle {
@@ -1132,7 +1131,7 @@ enum InboxMsg {
         reply: mpsc::Sender<LeaseReleaseRetirement>,
     },
     DrainReapsForLeaseRelease {
-        reply: mpsc::Sender<(bool, Vec<JoinHandle<bool>>)>,
+        reply: mpsc::Sender<Vec<JoinHandle<bool>>>,
     },
     TryBeginIdleLeaseRelease { reply: mpsc::Sender<Option<Option<String>>> },
     FinishIdleLeaseRelease { lease_id: Option<String> },
@@ -1205,6 +1204,9 @@ pub(crate) struct NodeScheduler {
     lease_asked_back: Arc<AtomicBool>,
     idle_tracker: Arc<Mutex<IdleTracker>>,
     arbiter_client: Mutex<Option<Arc<ArbiterClient>>>,
+    /// Shared latch set whenever any worker reaper fails to prove OS exit (e.g. D-state worker);
+    /// persists across disconnects/subsequent release attempts so `Released`/`Release` stays withheld.
+    unproven_worker_exits: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     reactor_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1284,6 +1286,7 @@ impl NodeScheduler {
             idle_episode: 1,
         }));
         let stopped = Arc::new(AtomicBool::new(false));
+        let unproven_worker_exits = Arc::new(AtomicBool::new(false));
         remove_checkpoint_files(wal_path.as_deref().and_then(Path::parent));
 
         let mut reactor = Reactor {
@@ -1340,7 +1343,7 @@ impl NodeScheduler {
             worker_spawn_threads: Vec::new(),
             job_threads: Vec::new(),
             reap_threads: Vec::new(),
-            unproven_worker_exits: false,
+            unproven_worker_exits: Arc::clone(&unproven_worker_exits),
             ended_for_ram: None,
         };
         let tick = reactor.now_tick();
@@ -1380,6 +1383,7 @@ impl NodeScheduler {
             lease_asked_back,
             idle_tracker,
             arbiter_client: Mutex::new(None),
+            unproven_worker_exits,
             stopped,
             reactor_thread: Mutex::new(Some(handle)),
         }))
@@ -1521,9 +1525,8 @@ impl NodeScheduler {
             rejected_executors,
             in_flight_spawns,
             in_flight_reaps,
-            prior_unproven_exits,
         } = retirement;
-        let all_exited = AtomicBool::new(!prior_unproven_exits);
+        let unproven = &self.unproven_worker_exits;
         if !workers.is_empty()
             || !rejected_executors.is_empty()
             || !in_flight_spawns.is_empty()
@@ -1531,30 +1534,27 @@ impl NodeScheduler {
         {
             std::thread::scope(|scope| {
                 for (w, why) in workers {
-                    let ok = &all_exited;
                     scope.spawn(move || {
                         if !finish_reaping_worker(w, why, true) {
-                            ok.store(false, Ordering::Release);
+                            unproven.store(true, Ordering::Release);
                         }
                     });
                 }
                 for ex in rejected_executors {
-                    let ok = &all_exited;
                     scope.spawn(move || {
                         if let Err(err) = ex.terminate_gracefully(WORKER_GRACEFUL_EXIT_TIMEOUT) {
                             tracing::error!(
                                 "rejected GPU worker OS exit not proven during lease release: {err}"
                             );
-                            ok.store(false, Ordering::Release);
+                            unproven.store(true, Ordering::Release);
                         }
                     });
                 }
                 for h in in_flight_reaps {
-                    let ok = &all_exited;
                     scope.spawn(move || {
                         if h.thread().id() != std::thread::current().id() {
                             if !matches!(h.join(), Ok(true)) {
-                                ok.store(false, Ordering::Release);
+                                unproven.store(true, Ordering::Release);
                             }
                         }
                     });
@@ -1581,21 +1581,18 @@ impl NodeScheduler {
             return false;
         }
         match drain_rx.recv() {
-            Ok((unproven, reaps)) => {
-                if unproven {
-                    all_exited.store(false, Ordering::Release);
-                }
+            Ok(reaps) => {
                 for h in reaps {
                     if h.thread().id() != std::thread::current().id()
                         && !matches!(h.join(), Ok(true))
                     {
-                        all_exited.store(false, Ordering::Release);
+                        unproven.store(true, Ordering::Release);
                     }
                 }
             }
             Err(_) => return false,
         }
-        all_exited.load(Ordering::Acquire)
+        !unproven.load(Ordering::Acquire)
     }
 
     fn handle_external_yield(
@@ -2191,9 +2188,9 @@ struct Reactor {
     worker_spawn_threads: Vec<(PhysicalGpuId, u64, JoinHandle<()>)>,
     job_threads: Vec<JoinHandle<()>>,
     reap_threads: Vec<JoinHandle<bool>>,
-    /// Latched true if any background worker reaper failed to prove OS process exit (e.g. a
+    /// Shared latch set if any worker reaper failed to prove OS process exit (e.g. a
     /// worker stuck in kernel D-state), preventing any subsequent `Released` / `Release`.
-    unproven_worker_exits: bool,
+    unproven_worker_exits: Arc<AtomicBool>,
     /// The worker ended last for want of the computer's RAM. It took 3 s until 16 GB were free, so no other one ends before it's
     /// reaped.
     ended_for_ram: Option<Arc<WorkerExitSlot>>,
@@ -2303,7 +2300,7 @@ impl Reactor {
             Err(err) => {
                 tracing::error!(ordinal, inc, "failed to spawn worker reaper: {err}");
                 if had_live_target {
-                    self.unproven_worker_exits = true;
+                    self.unproven_worker_exits.store(true, Ordering::Release);
                 }
             }
         }
@@ -2313,7 +2310,7 @@ impl Reactor {
         let _ = ex.kill();
         match std::thread::Builder::new()
             .name(format!("reap-rejected-{ordinal}-{inc}"))
-            .spawn(move || match ex.terminate_gracefully(WORKER_GRACEFUL_EXIT_TIMEOUT) {
+            .spawn(move || match ex.terminate() {
                 Ok(_) => true,
                 Err(err) => {
                     tracing::error!(
@@ -2327,7 +2324,7 @@ impl Reactor {
             Ok(h) => self.reap_threads.push(h),
             Err(err) => {
                 tracing::error!(ordinal, inc, "failed to spawn rejected worker reaper: {err}");
-                self.unproven_worker_exits = true;
+                self.unproven_worker_exits.store(true, Ordering::Release);
             }
         }
     }
@@ -3217,7 +3214,7 @@ impl Reactor {
                 }
                 InboxMsg::DrainReapsForLeaseRelease { reply } => {
                     let reaps = std::mem::take(&mut self.reap_threads);
-                    let _ = reply.send((self.unproven_worker_exits, reaps));
+                    let _ = reply.send(reaps);
                 }
                 InboxMsg::TryBeginIdleLeaseRelease { reply } => {
                     let busy = self.core.has_active_or_waiting_work()
@@ -3317,7 +3314,6 @@ impl Reactor {
                 rejected_executors,
                 in_flight_spawns,
                 in_flight_reaps: Vec::new(),
-                prior_unproven_exits: self.unproven_worker_exits,
             };
         }
 
@@ -3365,7 +3361,7 @@ impl Reactor {
                     #[cfg(test)]
                     if let Some(hook) = spawned.reap_hook.take() {
                         if !hook() {
-                            self.unproven_worker_exits = true;
+                            self.unproven_worker_exits.store(true, Ordering::Release);
                         }
                     }
                 }
@@ -3451,7 +3447,6 @@ impl Reactor {
             rejected_executors,
             in_flight_spawns,
             in_flight_reaps,
-            prior_unproven_exits: self.unproven_worker_exits,
         }
     }
 
@@ -3563,7 +3558,7 @@ impl Reactor {
         while k < self.reap_threads.len() {
             if self.reap_threads[k].is_finished() {
                 if !matches!(self.reap_threads.swap_remove(k).join(), Ok(true)) {
-                    self.unproven_worker_exits = true;
+                    self.unproven_worker_exits.store(true, Ordering::Release);
                 }
             } else {
                 k += 1;
@@ -4175,7 +4170,7 @@ impl Reactor {
                             .spawn(hook)
                         {
                             Ok(h) => self.reap_threads.push(h),
-                            Err(_) => self.unproven_worker_exits = true,
+                            Err(_) => self.unproven_worker_exits.store(true, Ordering::Release),
                         }
                     }
                 }
@@ -10972,6 +10967,16 @@ mod tests {
                 assert!(!matches!(msg, ClientMsg::Released { .. } | ClientMsg::Release { .. }), "unproven exit must withhold Released: {msg:?}");
             }
         }
+        // Latch must persist across subsequent disconnect/release attempts so later releases stay withheld.
+        sched1.handle_arbiter_disconnected("socket_dropped_after_stuck_worker");
+        assert!(
+            !sched1.retire_workers_for_external_release("post_disconnect_release"),
+            "unproven_worker_exits latch must persist across subsequent releases"
+        );
+        assert!(
+            sched1.release_external_lease_if_idle().is_none(),
+            "idle release must stay withheld after unproven exit latch"
+        );
         sched1.stop();
 
         // 2. Voluntary idle release path: mock reap_hook returns `false` -> NO `ClientMsg::Release`.
