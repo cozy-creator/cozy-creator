@@ -1363,10 +1363,9 @@ fn unused(used_ms: i64, now: i64) -> String {
     }
 }
 
-/// The machine of `offers` that can't run a job (`Offer::unable`): this computer's first, else one without a GPU for it, else the one
-/// shortest of room. None: each can.
+/// The machine of `offers` that can't run a job (`Offer::unable`): this computer's first, else the one shortest of room. One that has no GPU
+/// at all only if there's no other: it says nothing of why the one that has one can't. None: each can.
 pub(crate) fn unable(offers: &[Offer]) -> Option<&Offer> {
-    // One without a GPU says nothing of why the one that has one can't.
     let bare = |offer: &Offer| offer.no_gpu() && !offer.gpu_unusable();
     offers.iter().filter(|offer| offer.unable()).min_by_key(|offer| (bare(offer), !offer.machine.is_local(), offer.short_bytes))
 }
