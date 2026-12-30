@@ -537,7 +537,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     }
     clean("after it left by itself")?;
 
-    // Nothing that it runs lies in its folders: not even an ordinary project's own package, which each has run here after each start.
+    // Nothing that it runs lies in its folders: not even an ordinary project's own package, though it ran here.
     let packages = scan_dir_for_plaintext(&at, users[0].package.as_bytes())?;
     let mut folders = vec![at.clone()];
     while let Some(folder) = folders.pop() {
