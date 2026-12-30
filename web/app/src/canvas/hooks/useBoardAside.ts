@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { useSignal } from "../../ui/signal"
+import { loadViewport } from "../../app/view"
 import type { Board } from "../board/Board"
 import type { Viewport } from "../board/Camera"
 import type { CanvasStore } from "../CanvasStore"
@@ -39,23 +40,20 @@ export class Aside {
 }
 
 /** The canvas's boxes move out from under the assistant's chat as it opens over them, and back as it shuts. Opened in Focus, once Focus is left;
- *  open from the start, once in a project: as soon as its boxes are there, `settled`. */
+ *  open from the start, the first time the project is looked at: as soon as its boxes are there, `settled`. */
 export function useBoardAside(store: CanvasStore, board: Board, homing: boolean, settled: boolean) {
   const open = useSignal(store.assistantOpen)
   const focused = useSignal(store.focusedName)
   const [aside] = useState(() => new Aside(board))
-  /** Whether it was open as the boxes last moved for it. None: it has yet to be shown over them. */
-  const was = useRef(store.assistantDecided ? open : undefined)
+  /** Whether it was open as the boxes last moved for it. None: nobody has looked at them yet. */
+  const was = useRef(loadViewport(store.projectId) ? open : undefined)
   useEffect(() => {
     if (focused || homing || was.current === open) return
     if (!open) {
       was.current = false
       return aside.back()
     }
-    if (was.current === undefined) {
-      if (!settled) return
-      store.openAssistant(true)
-    }
+    if (was.current === undefined && !settled) return
     was.current = true
     const card = document.querySelector<HTMLElement>(".assistant")
     const inside = card?.querySelector<HTMLElement>(".assistant-inside")
