@@ -194,6 +194,21 @@ test("the bell stands in the header, and its list covers neither the list of box
       await page.mouse.click(300, 690)
       await expect(list).toHaveCount(0)
     }
+    // Beside a drawer, where downloads and rentals are started.
+    for (const at of ["/models", "/machines"]) {
+      await page.goto(`${scratch.url}${at}`)
+      const drawer = page.locator("aside.drawer, .drawer").first()
+      await expect(drawer).toBeVisible()
+      await page.waitForTimeout(500)
+      await bell.click()
+      await expect(list).toBeVisible()
+      const [listAt, drawerAt] = [(await list.boundingBox())!, (await drawer.boundingBox())!]
+      expect(listAt.x).toBeGreaterThanOrEqual(0)
+      expect(listAt.x + listAt.width).toBeLessThanOrEqual(drawerAt.x)
+      await shots.snap(page, at.slice(1))
+      await page.keyboard.press("Escape")
+      await expect(list).toHaveCount(0)
+    }
     health.assertClean("at the end")
   } finally {
     await page.close()

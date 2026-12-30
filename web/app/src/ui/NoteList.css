@@ -18,9 +18,10 @@
 .note-stack {
   pointer-events: none;
 }
-/* Beside an open drawer, not over it. */
-.shell[data-drawer="normal"] :is(.note-stack, .notes-log) {
-  right: min(566px, max(8px, 100vw - 440px));
+/* Beside an open drawer, not over it: narrower where that's what fits. */
+.shell:not([data-drawer="none"]) :is(.note-stack, .notes-log) {
+  right: max(8px, min(var(--drawn) + 16px, 100vw - 308px));
+  width: clamp(min(300px, 100vw - 16px), 100vw - var(--drawn) - 24px, 420px);
 }
 .note-stack:empty {
   display: none;
