@@ -1915,8 +1915,46 @@ fn mounted(session: &Session) -> bool {
     })
 }
 
+/// How long an encrypted project stays open. An open one's change only by somebody naming others: whatever opens it once more while it's
+/// open (its passphrase entered again, a mount that died, another key) goes on with its own ([`Times::of`]).
+#[derive(Clone, Copy)]
+struct Times {
+    idle: u64,
+    maximum: u64,
+    /// Since when `maximum` counts. None: from its opening now.
+    began_ms: Option<i64>,
+}
+
+impl Times {
+    /// Those `ask` names, else those of its `session`, else the usual ones. An unnamed maximum counts on while the session is open.
+    fn of(session: Option<&Session>, ask: &VaultAsk) -> Self {
+        Self {
+            idle: ask.idle_timeout_s.or(session.map(|session| session.idle)).unwrap_or(DEFAULT_IDLE),
+            maximum: ask.max_duration_s.or(session.map(|session| session.maximum)).unwrap_or(0),
+            began_ms: session.filter(|session| ask.max_duration_s.is_none() && !session.closing && !expired(session)).map(|session| session.began_ms),
+        }
+    }
+
+    /// Its maximum has passed.
+    fn over(&self) -> bool {
+        self.maximum > 0 && self.began_ms.is_some_and(|began| began.saturating_add(milliseconds(self.maximum)) <= super::now_ms())
+    }
+
+    fn timer(&self, now_ms: i64) -> SessionTimer {
+        SessionTimer::restore(
+            SessionPolicy { idle_seconds: (self.idle > 0).then_some(self.idle), maximum_seconds: (self.maximum > 0).then_some(self.maximum) },
+            ms_to_system_time(self.began_ms.unwrap_or(now_ms)),
+            ms_to_system_time(now_ms),
+        )
+    }
+}
+
+/// A new project's.
+const NEW: Times = Times { idle: DEFAULT_IDLE, maximum: 0, began_ms: None };
+
+#[cfg(test)]
 fn timer(idle: u64, maximum: u64) -> SessionTimer {
-    SessionTimer::new(SessionPolicy { idle_seconds: (idle > 0).then_some(idle), maximum_seconds: (maximum > 0).then_some(maximum) })
+    Times { idle, maximum, began_ms: None }.timer(super::now_ms())
 }
 
 /// Zeroizes any remaining `passphrase` or `recovery_secret` in a `VaultAsk` on drop by moving
@@ -2219,7 +2257,7 @@ fn opened_as_itself(api: &Arc<Api>, root: &FsPath) -> Result<Arc<super::Project>
     Ok(opened)
 }
 
-fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &VaultAsk) -> Result<(), Error> {
+fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, times: Times) -> Result<(), Error> {
     stay_in_ram();
     // With no session of it here, a view under it is a dead Calcifer's: one killed, whose service manager ended its supervisor with it
     // (systemd's KillMode), left mounted with no provider. Detached now, it outlives no later stop (e2e 44118022499). Open files that a
@@ -2237,10 +2275,9 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     let ctl_token = Zeroizing::new(format!("{}{}", fresh(), fresh()));
     let socket_path = project_mount::control_socket_path(&mounts_dir, &mount_nonce).map_err(provider)?;
     let record_path = mounts_dir.join(format!("{mount_nonce}.json"));
-    let began_ms = super::now_ms();
-    let active_ms = began_ms;
-    let idle = ask.idle_timeout_s.unwrap_or(DEFAULT_IDLE);
-    let maximum = ask.max_duration_s.unwrap_or(0);
+    let active_ms = super::now_ms();
+    let Times { idle, maximum, .. } = times;
+    let began_ms = times.began_ms.unwrap_or(active_ms);
     let idle_deadline_ms = (idle > 0).then(|| active_ms.saturating_add(milliseconds(idle)));
     let hard_deadline_ms = (maximum > 0).then(|| began_ms.saturating_add(milliseconds(maximum)));
     let session_control = SessionControl {
@@ -2290,7 +2327,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
         keybag,
         idle,
         maximum,
-        timer: timer(idle, maximum),
+        timer: times.timer(active_ms),
         active_ms,
         began_ms,
         closing: false,
@@ -4040,13 +4077,7 @@ pub(super) fn open_cloned_mount(
 ) -> Result<(), Error> {
     let _operation = operating(root);
     let _access = transition(api, root, Closing::Stays, Instant::now() + LOCK_DRAIN)?;
-    mount(api, root, keybag, secret, &VaultAsk {
-        action: "unlock".into(),
-        passphrase: None,
-        recovery_secret: None,
-        idle_timeout_s: None,
-        max_duration_s: None,
-    })
+    mount(api, root, keybag, secret, NEW)
 }
 
 /// Initialize the first database through encrypted storage. There is no plaintext source to convert or preserve.
@@ -4077,9 +4108,7 @@ pub(super) fn create_new(api: &Api, root: &FsPath, id: &str, name: &str, written
         retire_runtime(&runtime)?;
         initialized?;
         platform::durable::sync_dir(root).map_err(provider)?;
-        let ask = VaultAsk { action: "encrypt".into(), passphrase: None, recovery_secret: None,
-            idle_timeout_s: None, max_duration_s: None };
-        mount(api, root, created.keybag, created.secret, &ask)
+        mount(api, root, created.keybag, created.secret, NEW)
     })();
     outcome.map_err(|why| {
         let next = if root.join(KEYBAG_FILE).is_file() { "Keep its backing, keybag and passphrase. Setup is unfinished; inspect the retained storage before retrying in a new empty directory." }
@@ -4134,7 +4163,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             api.machines.joined().and_then(|joined| crate::elsewhere::note(&store, &joined, |name| api.calcifer.machine_name_now(name)))
                 .map_err(|_| error("project_journal", "the project journal could not be written"))?;
             drop(store);
-            unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition).inspect_err(|_| undo(root))?;
+            unfinished = convert(api, root, created.keybag, created.secret, Times::of(None, ask), progress, transition).inspect_err(|_| undo(root))?;
             stale_copies = copies;
             drop(project);
             // Pages that show it go on as an encrypted project's.
@@ -4149,6 +4178,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             drop(took);
             if let Some(session) = held(root) {
                 let mut session = entered(&session);
+                let times = Times::of(Some(&session), ask);
                 if session.mount.is_mounted().map_err(provider)? {
                     if session.keybag.info().key_id != keybag.info().key_id { return Err(error("vault_key", "the active keybag was replaced; close this mount before recovery")); }
                     let worker_scope = ProjectWorkerScope::derive(&secret);
@@ -4157,8 +4187,6 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                         let canonical_view = platform::durable::canonical(session.mount.view()).map_err(provider)?;
                         persist_remote_scope_full(&canonical_view, &keybag, scope, sync_keys.as_ref(), &session.unlocked_remote_scopes)?;
                     }
-                    // Open, and no maximum named: its own still counts from when it was opened.
-                    let goes_on = ask.max_duration_s.is_none() && !session.closing && session.timer.activity();
                     session.secret = Some(secret);
                     session.worker_scope = worker_scope;
                     session.sync_keys = sync_keys;
@@ -4168,19 +4196,17 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     revoke(&session.readable);
                     session.readable = Arc::new(AtomicBool::new(true));
                     session.active_ms = super::now_ms();
-                    if goes_on {
-                        if let Some(idle) = ask.idle_timeout_s.filter(|idle| *idle != session.idle) {
-                            session.idle = idle;
-                            session.timer.set_idle((idle > 0).then_some(idle));
-                            let _ = session.mount.reauth(idle, None, None);
+                    if times.began_ms.is_some() && session.timer.activity() {
+                        if times.idle != session.idle {
+                            session.idle = times.idle;
+                            session.timer.set_idle((times.idle > 0).then_some(times.idle));
+                            let _ = session.mount.reauth(times.idle, None, None);
                         }
                         // `reauth` says that nothing works, so its limits come with what holds it: work may, past its maximum.
                         sync_supervisor(root, &mut session, true);
                     } else {
-                        session.began_ms = session.active_ms;
-                        // A time that isn't named stays as it was, also as it's opened out of a lock.
-                        session.idle = ask.idle_timeout_s.unwrap_or(session.idle); session.maximum = ask.max_duration_s.unwrap_or(session.maximum);
-                        session.timer = timer(session.idle, session.maximum);
+                        (session.idle, session.maximum, session.began_ms) = (times.idle, times.maximum, session.active_ms);
+                        session.timer = Times { began_ms: None, ..times }.timer(session.active_ms);
                         let (idle_dl, hard_dl) = session_deadlines(&session);
                         let _ = session.mount.reauth(session.idle, idle_dl, hard_dl);
                         session.last_touch = Some((Instant::now(), 0, idle_dl, hard_dl));
@@ -4200,11 +4226,12 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     SESSIONS.lock().expect("vault sessions").remove(root);
                     LOCK_NEXT.lock().expect("lock next").remove(root);
                     HOLDING.lock().expect("vault holders").remove(root);
-                    mount(api, root, keybag, secret, ask)?;
+                    // Past its maximum only work held it, which its mount took along: it's opened anew.
+                    mount(api, root, keybag, secret, if times.over() { Times { began_ms: None, ..times } } else { times })?;
                 }
             } else {
                 keep_newer(api, root, &keybag, &secret, progress)?;
-                if encrypted(root) { mount(api, root, keybag, secret, ask)?; }
+                if encrypted(root) { mount(api, root, keybag, secret, Times::of(None, ask))?; }
             }
             // Verify the durable cutover before opening/migrating its SQLite
             // contents, whose legitimate writes would change the copied hash.
@@ -4250,12 +4277,17 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         "decrypt" => decrypt(api, root, progress, transition)?,
         "rotate" => {
             let session = held(root).ok_or_else(|| locked(root))?;
-            let (created, copies) = {
+            let ((created, copies), times) = {
                 let session = entered(&session);
-                super::vault_sync::new_generation(session.mount.view(), &session.keybag, new_passphrase(ask)?)?
+                (super::vault_sync::new_generation(session.mount.view(), &session.keybag, new_passphrase(ask)?)?, Times::of(Some(&session), ask))
             };
+            let id = created.keybag.info().project_id;
             recovery_secret = Some(created.recovery_secret.expose().to_owned());
-            unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition).inspect_err(|_| undo(root))?;
+            unfinished = convert(api, root, created.keybag, created.secret, times, progress, transition).inspect_err(|_| undo(root))?;
+            if held(root).is_none() {
+                unfinished.get_or_insert_with(|| "The project has its new key. It's locked now, as the time it was to stay open has passed meanwhile.".into());
+                crate::events::project_vault(&id, &status(root).state);
+            }
             stale_copies = copies;
         }
         _ => return Err(Error::new(Kind::Usage, "vault_action", "unknown local vault action")),
@@ -6300,7 +6332,7 @@ fn changed_but(why: &Error) -> String {
 }
 
 /// The project's storage replaced by a copy under `keybag`'s keys, answering as [`switched`] does.
-fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &VaultAsk, progress: &mut Progress, transition: &ProjectTransition) -> Result<Option<String>, Error> {
+fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret, times: Times, progress: &mut Progress, transition: &ProjectTransition) -> Result<Option<String>, Error> {
     let source = view(root)?;
     // A child project has its own activity, connections and transition gate. Never move/delete
     // its live storage as an incidental part of converting its parent.
@@ -6393,8 +6425,11 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     progress.phase("committing");
     switched(&receipt, || {
         // The source is still intact if reopening fails. It is never deleted before the verified switch.
-        progress.phase("opening");
-        mount(api, root, keybag, secret, ask)?;
+        // Its maximum passed meanwhile: it ends locked, as it would have without the change.
+        if !times.over() {
+            progress.phase("opening");
+            mount(api, root, keybag, secret, times)?;
+        }
         drop(_converting);
         progress.phase("cleaning_up");
         Ok(())

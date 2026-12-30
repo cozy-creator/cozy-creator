@@ -2217,6 +2217,25 @@ async fn unlocking_an_open_project_again_keeps_the_times_it_was_opened_with() {
     }
 
     unlock(Some(300), Some(3600));
+    // What another key opens it with: its own times unless named, counted from its opening, and none if they're over by then.
+    {
+        let session = held(&vault.root).unwrap();
+        let mut session = session.lock().unwrap();
+        let ask = |idle_timeout_s, max_duration_s| VaultAsk { action: "rotate".into(), passphrase: None, recovery_secret: None, idle_timeout_s, max_duration_s };
+        let now = super::super::now_ms();
+        (session.began_ms, session.timer) = (now - 50 * 60_000, timer(300, 3600));
+        let kept = Times::of(Some(&session), &ask(None, None));
+        assert_eq!((kept.idle, kept.maximum, kept.began_ms, kept.over()), (300, 3600, Some(session.began_ms), false));
+        let left = kept.timer(now).deadline().unwrap().duration_since(SystemTime::now()).unwrap();
+        assert!(left <= Duration::from_secs(300));
+        assert!(Times { began_ms: Some(now - 70 * 60_000), ..kept }.over());
+        let named = Times::of(Some(&session), &ask(Some(900), Some(0)));
+        assert_eq!((named.idle, named.maximum, named.began_ms, named.over()), (900, 0, None, false));
+        let shut = Times::of(None, &ask(None, None));
+        assert_eq!((shut.idle, shut.maximum, shut.began_ms), (DEFAULT_IDLE, 0, None));
+        (session.began_ms, session.timer) = (now, timer(300, 3600));
+    }
+
     // Out of a lock it's opened anew, and its limits stay. Times that are named count from then on.
     held(&vault.root).unwrap().lock().unwrap().closing = true;
     unlock(None, None);

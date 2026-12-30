@@ -313,10 +313,8 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
   const timeout = () => (once ? {} : { idle_timeout_s: idle, max_duration_s: maximum })
   const submit = (event: FormEvent, action: string) => {
     event.preventDefault()
-    const fields = action === "unlock"
-      ? credential === "recovery" ? { recovery_secret: recovery, ...timeout() } : { passphrase, ...timeout() }
-      : { passphrase, ...timeout() }
-    void change(action, fields)
+    const by = action === "unlock" && byRecovery ? { recovery_secret: recovery } : { passphrase }
+    void change(action, action === "unlock" || action === "encrypt" ? { ...by, ...timeout() } : by)
   }
   const timeoutControls = (
     <details className="sect">
