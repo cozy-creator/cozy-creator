@@ -1,7 +1,7 @@
 /* Against the window's bottom left edge (Paul, 11-16), over the bell, on everything else. None reaches an open drawer. */
 .notes {
   position: fixed;
-  left: 8px;
+  left: calc(var(--assistant) + 8px);
   bottom: calc(8px * var(--ui));
   display: flex;
   flex-direction: column;
