@@ -4804,15 +4804,22 @@ pub(crate) mod tests {
         calcifer.close();
     }
 
-    /// The packages aren't in this crate: LTX's answer to 20 s stands in for them.
-    pub(crate) fn ltx_makes_no_20_seconds() {
-        ::api::builtins::asked_through(|package, _, _, request| (package == "_/ltx-2.5" && request["duration_s"].as_f64() == Some(20.0)).then(|| "up to 12 seconds".into()));
+    /// The packages aren't in this crate: LTX's answer to 20 s stands in for them, and a language model's to a request that says nothing.
+    pub(crate) fn packages_are_asked() {
+        ::api::builtins::asked_through(|package, function, _, request| {
+            let words = request["prompt"].as_str().or_else(|| request["prompt"]["text"].as_str()).unwrap_or_default();
+            match (package, function) {
+                ("_/ltx-2.5", _) if request["duration_s"].as_f64() == Some(20.0) => Some("up to 12 seconds".into()),
+                (_, "write") if words.trim().is_empty() && request["messages"].as_array().is_none_or(Vec::is_empty) => Some("`prompt` asks nothing: give it words or a file".into()),
+                _ => None,
+            }
+        });
     }
 
     /// cr-760: 20 s at 1080p of a model that makes 12 were quoted, a card rented for them and 38 GB downloaded before it said no.
     #[test]
     fn what_a_package_wont_do_is_said_before_a_rental_is_quoted() {
-        ltx_makes_no_20_seconds();
+        packages_are_asked();
         deep(async {
             let dir = tempfile::tempdir().unwrap();
             // Its Hub answers nobody: a quote would fail otherwise.

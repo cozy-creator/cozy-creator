@@ -2233,3 +2233,19 @@ fn the_warning_names_the_place_of_what_cant_be_read() {
     let said = super::unparsed(&error);
     assert!(said.starts_with("Data at line 1, column ") && !said.contains(MARK), "{said}");
 }
+
+/// A chat goes on from what its calls did with no words of a person's. Its package, asked beforehand whether it takes that, as the whole program
+/// asks it, sees nothing of what was said before, and must not refuse it for that.
+#[test]
+fn a_chat_goes_on_from_its_calls_without_words() {
+    crate::runs::tests::packages_are_asked();
+    deep(async {
+        let mut chat = Chat::new().await;
+        let answer = chat.answers("What is there?", &[("list_boxes", json!({}))]);
+        let sent = |chat: &Chat| chat.project.folder.walk_now().unwrap().pending.values().find(|pending| pending.version.turn.as_ref().is_some_and(|turn| turn.after.as_ref() == Some(&answer))).map(|pending| pending.run);
+        let failed = |chat: &Chat| chat.project.folder.lock().unwrap().asset("chat").unwrap().versions.iter().find_map(|version| version.failure.clone());
+        chat.till(|chat| sent(chat).is_some() || failed(chat).is_some()).await;
+        assert_eq!(failed(&chat).map(|why| why.message), None);
+        chat.api.down().await.unwrap();
+    });
+}
