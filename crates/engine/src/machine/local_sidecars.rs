@@ -2881,6 +2881,40 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let lacks = ensure_on_boot(&fixed, &home, &updates, &[fake_gpu("8.9")], runtime.handle(), true, false, true, &(Arc::new(|_| {}) as Downloads)).unwrap_err();
         assert!(lacks.contains("--fixed-build") && lacks.contains("sm89"), "{lacks}");
+
+        // Beside the program too, only the kernels this build was made for count, whatever an earlier update left written down.
+        fs::write(fixed.update("strassen-sha256"), "a".repeat(64)).unwrap();
+        fs::write(installed.join("libstrassen_kernels_sm89.so"), "others").unwrap();
+        // Every other check accepts them, so that it's their digest that's refused, and the mark that doesn't count.
+        // The kernels are pinned as in a release.
+        let schema_hash = 0x1122_3344_5566_7788;
+        let pins = KernelPinsReport {
+            strict: true,
+            schema_hash: format!("0x{schema_hash:016x}"),
+            pins: vec![OwnedKernelPin {
+                target: release::TARGET.into(),
+                os: "linux".into(),
+                arch: std::env::consts::ARCH.into(),
+                sm: "sm89".into(),
+                local_name: "libstrassen_kernels_sm89.so".into(),
+                asset_name: String::new(),
+                sha256: sha256_bytes(b"ours"),
+                schema_hash,
+                kernel_input_hash: String::new(),
+                url: String::new(),
+            }],
+            ..current_pins_report()
+        };
+        let lacks = |marked| {
+            let cards = GpuBackend::Cuda(vec!["sm89".into()]);
+            check_completeness_with_pins(&dirs, release::TARGET, &cards, &pins, marked, |_, _| Ok(()), |_| Ok(())).missing_sm_arches
+        };
+        assert_eq!(lacks(true), Vec::<String>::new());
+        assert_eq!(lacks(updates.has_manual_strassen_override()), ["sm89"]);
+        fs::write(installed.join("libstrassen_kernels_sm89.so"), "ours").unwrap();
+        assert_eq!(lacks(updates.has_manual_strassen_override()), Vec::<String>::new());
+        fs::write(installed.join("libstrassen_kernels_sm89.so"), "others").unwrap();
+        assert!(ensure_on_boot(&fixed, &home, &updates, &[fake_gpu("8.9")], runtime.handle(), true, false, true, &(Arc::new(|_| {}) as Downloads)).is_err());
     }
 
     #[test]
