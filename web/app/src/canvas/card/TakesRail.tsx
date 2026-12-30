@@ -139,6 +139,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
   const { drafts, activeDraftId } = useDraftTakes(name)
   const { items, hasTakes } = projectNodeTakes(view, look ? [] : drafts)
   const canDraft = newTake !== undefined || store.startsTakes(name)
+  const several = items.filter((item) => item.kind === "version" && !item.version.failure).length > 1
   // Opened on a take far down its row, that take is in sight.
   const rail = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -378,7 +379,8 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
               </span>
             )
           }
-          const approved = look ? Boolean(version.id && version.id === look.approved) : asset.pinned && version.number === asset.approved
+          // Of one alone nothing has to be said.
+          const approved = several && (look ? Boolean(version.id && version.id === look.approved) : asset.pinned && version.number === asset.approved)
           const versionRatio = version.main?.width && version.main.height ? version.main.width / version.main.height : defaultMediaRatio
           return (
             <span key={`version:${version.number}`} className={`take-at ${rowEntryClass}`}>
@@ -389,7 +391,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                 aria-label={`${asset.noun} ${version.number}`}
                 aria-pressed={shown?.number === version.number}
                 aria-current={approved ? "true" : undefined}
-                title={[`${asset.noun} ${version.number}`, version.execution_ms ? took(version.execution_ms) : "", version.pickup ? `picked up from ${version.pickup.take.slice(1, -1)} at frame ${version.pickup.out_frame}` : "", approved ? "approved" : "", asset.unseen?.includes(version.number) ? "not looked at yet" : ""].filter(Boolean).join(", ")}
+                title={[`${asset.noun} ${version.number}`, version.execution_ms ? took(version.execution_ms) : "", version.pickup ? `picked up from ${version.pickup.take.slice(1, -1)} at frame ${version.pickup.out_frame}` : "", approved ? "the one in use" : "", asset.unseen?.includes(version.number) ? "not looked at yet" : ""].filter(Boolean).join(", ")}
                 data-take={version.number}
                 data-take-id={version.id || undefined}
                 data-portrait={hasMediaRail && isPortraitRatio(versionRatio) ? "true" : undefined}

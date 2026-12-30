@@ -233,7 +233,9 @@ test("a take is looked at, approved and discarded, and Undo in Focus brings it b
     const approved = async () => (await Promise.all([1, 2].map((n) => take(n).getAttribute("aria-current")))).indexOf("true") + 1
     const was = await approved()
     const other = was === 2 ? 1 : 2
-    await take(other).dblclick()
+    const use = page.getByRole("menuitem", { name: "Use this take" })
+    await take(other).click({ button: "right" })
+    await use.click()
     await expect.poll(approved).toBe(other)
     await shots.snap(page, "approved")
     await leave()
@@ -246,6 +248,7 @@ test("a take is looked at, approved and discarded, and Undo in Focus brings it b
     await take(gone).hover()
     await focus.getByRole("button", { name: new RegExp(`^Discard \\w+ ${gone}$`) }).click()
     await expect(take(gone)).toHaveCount(0)
+    await expect(take(other)).not.toHaveAttribute("aria-current", "true")
     await shots.snap(page, "discarded")
     await leave()
     await page.keyboard.press("ControlOrMeta+z")

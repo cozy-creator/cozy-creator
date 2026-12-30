@@ -8,7 +8,8 @@ import { useCanvasStore, useElement } from "./context"
 import { isFramed } from "./cardViewModel"
 import { actionsOn, upscales } from "./finished"
 import { downloadable } from "./Media"
-import { shownOf } from "./shown"
+import { shownOf, takeScope } from "./shown"
+import type { NodeRecord } from "./state"
 import { playsOf, versionIn } from "./versions"
 
 /** What can be done with a finished take, at the top of its menu: what changes it asks for the rest first, what makes something else of it does so in a box beside it. */
@@ -51,6 +52,15 @@ export function AssetMenu() {
   return menu ? <BoxMenu key={`${menu.name}:${menu.number}:${menu.x}:${menu.y}`} name={menu.name} x={menu.x} y={menu.y} number={menu.number} /> : null
 }
 
+/** Whether take `number` can be made the one its box stands on: there are others, and it isn't already. */
+function usable(view: NodeRecord, number: number): boolean {
+  const { versions, look } = takeScope(view)
+  const made = versions.filter((take) => !take.failure)
+  const take = made.find((held) => held.number === number)
+  if (made.length < 2 || !take) return false
+  return look ? take.id !== look.approved : !(view.asset?.pinned && view.asset.approved === number)
+}
+
 function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; number?: number }) {
   const { client } = useConnection()
   const store = useCanvasStore()
@@ -87,6 +97,19 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
             }}
           >
             Go on from this take
+          </button>
+        )}
+        {view && usable(view, number) && (
+          <button
+            type="button"
+            role="menuitem"
+            title="The box stands on this take: whatever mentions the box gets it"
+            onClick={() => {
+              store.toggleApproved(name, number)
+              close()
+            }}
+          >
+            Use this take
           </button>
         )}
         <TakeActions name={name} number={number} x={x} y={y} close={close} />
