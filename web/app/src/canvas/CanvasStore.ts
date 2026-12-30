@@ -50,7 +50,7 @@ import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
-import { type Acting, type TakeAction, takeActions, takeIn } from "./finished"
+import { type Acting, finishes, type TakeAction, takeActions, takeIn } from "./finished"
 import { asKind, modelFor, paletteEntries, toolFitsNode } from "./palette"
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
@@ -4441,15 +4441,18 @@ export class CanvasStore {
     this.setFields(rec.localName, { [field]: words })
   }
 
-  /** A box of `action`'s tool beside `name`, on its take `number` alone: filled in, nothing rendered, one step to undo. It opens, as it's what comes next. */
+  /** A box of `action`'s tool beside `name`, on its take `number` alone. It opens, and what needs nothing but the take renders at once. */
   makeFromTake(name: string, number: number | undefined, action: TakeAction) {
     const rec = this.get(name)
     if (!rec?.asset) return
     const from = rec.localName
     // A Character is meant by its name, whichever of its sheets is shown.
     const take = number === undefined || rec.asset.fields?.character ? `<${from}>` : `<${from}.${number}>`
-    const made = this.placeBeside(from, action.tool, asName(`${from} ${action.label.toLowerCase()}`), takeIn(action.tool, action.field, take, action.sets))
-    if (made) this.ports.openHere(made)
+    const fields = takeIn(action.tool, action.field, take, action.sets)
+    const made = this.placeBeside(from, action.tool, asName(`${from} ${action.label.toLowerCase()}`), fields)
+    if (!made) return
+    this.ports.openHere(made)
+    if (finishes(action.tool) && !action.tool.fields.some((field) => field.required && field.default == null && fields[field.field] == null)) this.run(made)
   }
 
   /** A new video beside the Timeline `name`, with the model the newest video has, `seconds` long. Its name. */

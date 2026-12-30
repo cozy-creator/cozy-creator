@@ -11,7 +11,7 @@ import { downloadable } from "./Media"
 import { shownOf } from "./shown"
 import { playsOf, versionIn } from "./versions"
 
-/** What can be done with a finished take, at the top of its menu: what changes it asks for the rest first, what makes something else is a box beside it. */
+/** What can be done with a finished take, at the top of its menu: what changes it asks for the rest first, what makes something else of it does so in a box beside it. */
 function TakeActions({ name, number, x, y, close }: { name: string; number?: number; x: number; y: number; close(): void }) {
   const store = useCanvasStore()
   const view = useElement(name)

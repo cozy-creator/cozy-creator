@@ -8,7 +8,6 @@ const point = async (page: Page, part: "body" | "more") => {
   return at
 }
 const menu = (page: Page) => page.getByRole("menu", { name: "lamp's menu" })
-const undo = (page: Page) => page.locator(".history").getByRole("button", { name: "Undo", exact: true })
 /** What the project says of a box, but its takes and its revision, which any take moves. */
 const said = (scratch: ScratchProjectHandle, name: string) => {
   const { takes: _, rev: __, ...rest } = Object.values(JSON.parse(runCozy(["get", name, "--json"], scratch.projectDir)).nodes)[0] as Record<string, unknown>
@@ -71,20 +70,24 @@ test("UI-9: the menu shows kinds of boxes, and a finished take has its own butto
     expect(said(scratch, "lamp"), "the box as it was").toBe(before)
     await shots.snap(page, "asked")
 
-    // Something else than the picture itself is a box beside it, with nothing rendered, and one Undo takes it away.
+    // Something else than the picture itself is a box beside it, rendered at once. As it renders, Delete takes it away.
     const lamp = await point(page, "body")
     await page.mouse.click(lamp.x, lamp.y, { button: "right" })
+    const turned = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/runs"))
     await menu(page).getByRole("menuitem", { name: "Orbit" }).click()
     await expect.poll(async () => (await names(page)).length).toBe(3)
     const made = (await names(page)).find((name) => !["lamp", "harbour"].includes(name))!
     expect(made).toMatch(/lamp.orbit/i)
+    expect((await turned).postDataJSON().names).toEqual([made])
     await expect.poll(() => said(scratch, made)).toContain("lamp.1")
     await shots.snap(page, "orbit_beside")
     // The page goes to the new box, a moment later.
     await page.getByRole("button", { name: "Back to canvas" }).click()
     await waitForCanvasReady(page)
     await shots.snap(page, "orbit_on_the_canvas")
-    await undo(page).click()
+    const beside = await readInspection(page, (insp) => insp.pointFor("lamp_orbit", "body"))
+    await page.mouse.click(beside!.x, beside!.y)
+    await page.keyboard.press("Delete")
     await expect.poll(async () => (await names(page)).length).toBe(2)
 
     // A kind let go on a box is a box of its own.
