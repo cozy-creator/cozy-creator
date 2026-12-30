@@ -340,6 +340,14 @@ pub(super) fn shoot(api: &crate::api::Api, held: &mut super::written::Boxed) -> 
     Ok(())
 }
 
+/// `fields` of a box as `shoot` has them rendered.
+pub(super) fn shoot_fields(plan: Option<&Value>, callable: &::api::interface::Callable, fields: &mut serde_json::Map<String, Value>) {
+    if let (Some((words, seconds)), Some(goes)) = (plan.and_then(plain_shot), &callable.goes_on) {
+        fields.insert("prompt".into(), json!(words));
+        fields.insert(goes.length.clone(), json!(seconds));
+    }
+}
+
 /// What happens in each segment of a legacy v1 divided long shot. Retired in Phase 2 (`cl-1846`).
 pub(super) fn divided(timeline: &Value, ends: &[u32]) -> Option<api::calcifer::goes::Divided> {
     use api::calcifer::goes::{Divided, Same, Segment};

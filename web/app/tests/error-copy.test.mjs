@@ -30,6 +30,9 @@ it("says whether the GPU's or the machine's memory ran out", async () => {
     assert.equal(headline("execution_failed", handover), "Shot 1 didn't render — the model failed while generating.")
     assert.equal(headline("host_out_of_memory", technical), "Shot 1 didn't render — the machine ran out of RAM.")
     assert.equal(headline("device_out_of_memory", technical), "Shot 1 didn't render — the GPU ran out of memory.")
+    // Its name is said once, and what only looks like one stays.
+    assert.equal(formatErrorNotice("Couldn't render poster", new Error("poster: Photo was deleted.")).headline, "Couldn't render poster: Photo was deleted.")
+    assert.equal(formatErrorNotice("Couldn't render poster", new Error("Photo: it was deleted.")).headline, "Couldn't render poster: Photo: it was deleted.")
     assert.equal(formatErrorNotice("Couldn't render", new Error(technical)).headline, "Couldn't render — the GPU ran out of memory.")
 
     // Why a yes to a download didn't count stays in its own words (cl-1896).

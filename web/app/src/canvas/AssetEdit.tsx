@@ -583,7 +583,7 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
         </>
       )}
       {view.asset?.missing?.some((gone) => held.includes(gone)) && <span className="muted">No longer in this project</span>}
-      <UnsupportedNote unused={(view.asset?.unused ?? []).filter((one) => one.at === place && held.includes(one.mention))} />
+      {!view.asset?.runs?.refused && <UnsupportedNote unused={(view.asset?.unused ?? []).filter((one) => one.at === place && held.includes(one.mention))} />}
     </div>
   )
 }
