@@ -151,6 +151,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     if (going !== undefined) setSpoke({ name, run: going })
   }, [going, name])
   if (!view?.asset && !view?.entity) return null
+  const backTo = view.ui.backTo && store.getById(view.ui.backTo)?.localName
   const viewedFile = shownOf(view)
   const failedTake = viewedFailedVersion(view)
   const video = isVideoTimelineNode(view) && !orbitOf(viewedFile)
@@ -192,6 +193,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
       }}>
       <header className="focus-heading">
         <button type="button" className="tb" aria-label="Back to canvas" onClick={onClose}><Icon name="back" />Back to canvas</button>
+        {backTo && <button type="button" className="tb" title="Back to the timeline it stands on" onClick={() => store.ports.openHere(backTo)}><Icon name="back" />{backTo}</button>}
         <div className="focus-title">
           {view.ui.draftName === undefined && <StateDot state={viewState(view)} unseen={view.asset?.unseen?.length ?? 0} noun={view.asset?.noun ?? "take"} />}
           {view.ui.draftName !== undefined ? (
@@ -264,7 +266,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             </span>
           )}
         </div>
-        {!timeline && makesShots(view.asset) && !failedTake && !watched(view) && !onItsWay && (
+        {!timeline && !backTo && makesShots(view.asset) && !failedTake && !watched(view) && !onItsWay && (
           <OntoTimeline name={name} view={view} />
         )}
         {timeline && !planned && isNewVideo(view) && (
