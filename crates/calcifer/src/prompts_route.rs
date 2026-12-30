@@ -48,6 +48,9 @@ pub(crate) struct PromptRouteRequest {
     /// Optional target media kind (`"image"`, `"video"`, or `"audio"`).
     #[serde(default)]
     pub(crate) kind: Option<String>,
+    /// Without `kind`, what it says of it: `t2v`, `i2v` and the like make a video, `tts` and `music` audio, anything else a picture.
+    #[serde(default)]
+    pub(crate) capability: Option<String>,
     /// Optional model selection (defaults to `"auto"`).
     #[serde(default)]
     pub(crate) model: Option<String>,
@@ -128,7 +131,7 @@ impl PromptRouteResponse {
     }
 }
 
-pub(crate) fn media_kind(kind: Option<&str>) -> Result<String, Error> {
+pub(crate) fn infer_kind(kind: Option<&str>, capability: Option<&str>) -> Result<String, Error> {
     if let Some(raw) = kind.map(str::trim).filter(|s| !s.is_empty()) {
         let norm = raw.to_ascii_lowercase();
         if matches!(norm.as_str(), "image" | "video" | "audio") {
@@ -139,6 +142,15 @@ pub(crate) fn media_kind(kind: Option<&str>) -> Result<String, Error> {
             "auto_kind_invalid",
             "Auto routing supports image, video, or audio.",
         ));
+    }
+    if let Some(cap) = capability.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = cap.to_ascii_lowercase();
+        if matches!(norm.as_str(), "t2v" | "i2v" | "ref2v" | "v2v" | "flf2v") {
+            return Ok("video".to_owned());
+        }
+        if matches!(norm.as_str(), "tts" | "t2a" | "audio" | "music") {
+            return Ok("audio".to_owned());
+        }
     }
     Ok("image".to_owned())
 }
@@ -182,7 +194,7 @@ pub(crate) async fn route(
         )));
     }
 
-    let node_kind = media_kind(asked.kind.as_deref()).map_err(Refusal)?;
+    let node_kind = infer_kind(asked.kind.as_deref(), asked.capability.as_deref()).map_err(Refusal)?;
 
     let project_id = match asked
         .project
@@ -285,9 +297,12 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_is_routed_unless_another_kind_is_named() {
-        assert_eq!(media_kind(None).unwrap(), "image");
-        assert_eq!(media_kind(Some(" Video ")).unwrap(), "video");
-        assert!(media_kind(Some("text")).is_err());
+    fn infer_kind_maps_video_and_audio_capabilities() {
+        assert_eq!(infer_kind(None, Some("t2v")).unwrap(), "video");
+        assert_eq!(infer_kind(None, Some("i2v")).unwrap(), "video");
+        assert_eq!(infer_kind(None, Some("t2i")).unwrap(), "image");
+        assert_eq!(infer_kind(None, None).unwrap(), "image");
+        assert_eq!(infer_kind(Some("video"), Some("t2i")).unwrap(), "video");
+        assert!(infer_kind(Some("text"), None).is_err());
     }
 }

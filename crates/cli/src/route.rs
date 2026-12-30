@@ -13,7 +13,7 @@ use crate::{
 const EXAMPLES: &str = "Examples
   cozy route \"cinematic neon samurai in rain\"
   cozy route --kind video \"slow dolly through misty bamboo forest\"
-  cozy route --json \"magical girl rooftop\"";
+  cozy route --capability t2v --json \"magical girl rooftop\"";
 
 /// Route a prompt via Qwen4-35B using TensorHub routing scores, compatible LoRAs, and lineage guides.
 #[derive(clap::Args, Debug)]
@@ -25,6 +25,9 @@ pub(crate) struct Args {
     /// Media kind (`image`, `video`, or `audio`).
     #[arg(long, value_name = "KIND", value_parser = ["image", "video", "audio"])]
     kind: Option<String>,
+    /// Without --kind, what it's to do: `t2v` or `i2v` for a video, `tts` or `music` for audio, `t2i` or `edit` for a picture.
+    #[arg(long, value_name = "CAPABILITY")]
+    capability: Option<String>,
     /// Optional project name, id, or path (defaults to current project if inside one).
     #[arg(long, value_name = "PROJECT")]
     project: Option<String>,
@@ -52,6 +55,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     let body = json!({
         "prompt": prompt,
         "kind": args.kind,
+        "capability": args.capability,
         "model": "auto",
         "project": project,
         "hub": ctx.hub().as_str(),

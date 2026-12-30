@@ -448,7 +448,7 @@ fn is_auto_run_request(ask: &RunRequest) -> bool {
 }
 
 /// The fields of an `input` that aren't the chosen tool's.
-const AUTO_FIELDS: &[&str] = &["model", "kind", "prompt", "negative_prompt"];
+const AUTO_FIELDS: &[&str] = &["model", "kind", "capability", "prompt", "negative_prompt"];
 
 /// A request term that names its field: the field (the routing's own in any case, as a tool's are), its value and whether
 /// that is JSON (`key:=json`). Bare text is `None`, also when it holds an `=` (`a sign saying E=mc2`).
@@ -566,7 +566,7 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
     // ask.terms, because bind splits terms containing '=' as key=value assignments).
     ask.terms.retain(|t| named_term(t).is_some_and(|(key, raw, _)| match key {
         "model" => !raw.trim().eq_ignore_ascii_case("auto"),
-        _ => !["kind", "prompt"].contains(&key),
+        _ => !["kind", "capability", "prompt"].contains(&key),
     }));
 
     if let Some(models_obj) = plan
@@ -663,7 +663,7 @@ fn parse_auto_request(ask: &RunRequest) -> Result<ParsedAutoAsk, Error> {
     let input = auto_input(ask)?;
     let original_prompt = auto_prompt(&input)?;
     let word = |field: &str| input.get(field).and_then(serde_json::Value::as_str).map(str::to_owned);
-    let node_kind = crate::prompts_route::media_kind(word("kind").as_deref())?;
+    let node_kind = crate::prompts_route::infer_kind(word("kind").as_deref(), word("capability").as_deref())?;
     let user_params = input.into_iter().filter(|(k, v)| !v.is_null() && !AUTO_FIELDS.contains(&k.as_str())).collect();
     Ok(ParsedAutoAsk {
         original_prompt,
