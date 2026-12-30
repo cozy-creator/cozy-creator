@@ -130,6 +130,15 @@ async fn pump(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp:
     let _ = to.shutdown().await;
 }
 
+/// Sets who may use `path`, where a file says that.
+pub(super) fn permits(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
 pub(super) fn has_card() -> bool {
     Path::new("/dev/nvidiactl").exists()
 }
@@ -273,9 +282,9 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         let key = api::machine::capability::MlDsa65Keypair::generate().and_then(|key| key.to_pkcs8_pem()).map_err(|e| failed(e.to_string()))?;
         let keys = root.join(".cozy/keys");
         std::fs::create_dir_all(&keys)?;
-        std::fs::set_permissions(&keys, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        permits(&keys, 0o700)?;
         std::fs::write(keys.join("owner.pem"), key.as_bytes())?;
-        Ok(std::fs::set_permissions(keys.join("owner.pem"), std::os::unix::fs::PermissionsExt::from_mode(0o600))?)
+        Ok(permits(&keys.join("owner.pem"), 0o600)?)
     });
     let (home, second) = (computer()?, computer()?);
     let (runner, looks) = (runner.at(home.env()), runner.at(second.env()));

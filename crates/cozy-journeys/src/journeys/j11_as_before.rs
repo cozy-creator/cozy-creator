@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::j8_rental_disk::{User, failed};
-use super::j10_kept_projects::{has_card, hub, picture, text, turn, within};
+use super::j10_kept_projects::{has_card, hub, permits, picture, text, turn, within};
 use crate::harness::{CozyEnv, CozyRunner, HarnessConfig, IsolatedHome, JourneyError, ScratchProject, free_loopback_port, random_hex};
 
 /// Starts of each program.
@@ -39,7 +39,7 @@ fn version(program: &Path) -> Result<String, JourneyError> {
 fn install(program: &Path, at: &Path) -> Result<(), JourneyError> {
     let next = at.with_extension("next");
     std::fs::copy(program, &next)?;
-    std::fs::set_permissions(&next, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    permits(&next, 0o755)?;
     Ok(std::fs::rename(next, at)?)
 }
 
@@ -174,6 +174,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     for (name, program) in [("before", &before), ("now", &config.cozy_bin)] {
         let bin = place.path().join(name).join("bin");
         std::fs::create_dir_all(&bin)?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/usr/local/lib", place.path().join(name).join("lib"))?;
         install(program, &bin.join("cozy"))?;
         installed.push(bin.join("cozy"));
