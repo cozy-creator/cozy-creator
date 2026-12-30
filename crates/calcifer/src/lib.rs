@@ -5047,13 +5047,6 @@ impl Calcifer {
         Carrying(&self.ahead.runs)
     }
 
-    /// Whether `machine` holds object `digest`, `length` bytes, whole: what a guess would carry, there already (a run of it carried it).
-    pub(crate) async fn holds(&self, machine: &str, digest: &Digest, length: u64) -> bool {
-        let Some(machines) = self.machines() else { return false };
-        let Ok((_, link)) = machines.linked(machine) else { return false };
-        length > 0 && link.held(digest, length).await.is_ok_and(|held| held >= length)
-    }
-
     /// Local code carried to the machine a box's guess goes to, as a run of it carries it (cl-1104), so a fresh rental installs it too:
     /// what `machine` lacks of it, landed as a guess's files are (`ahead_to`), behind every run's carry (`behind_runs`). `project`: the
     /// encrypted project whose own code it is, which goes through that project's check as its files do (Paul, 11-18). Tagged as
