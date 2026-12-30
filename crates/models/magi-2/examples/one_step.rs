@@ -2,8 +2,9 @@
 //!
 //! `one_step <config.json> <weights: folder of the original | file.cozytensors> <inputs.safetensors>
 //! <out.safetensors> --quant <bf16|nvfp4|…> --sidecar <kernels.so> [--work <file.cozytensors>]
-//! [--vram-gib N] [--host-gib N] [--fps 12.5] [--delete-source]`
+//! [--vram-gib N] [--host-gib N] [--fps 12.5] [--delete-source] [--states DIR]`
 //!
+//! `--states` writes the state after each layer there, and the chosen experts.
 //! `--delete-source` deletes the original's files while converting, for a disk that can't hold both.
 //!
 //! Inputs: `video_latent [C,T,H,W]`, `audio_latent [L,C]`, `prompt_embeds`, `t` (0..1), and
@@ -31,6 +32,7 @@ fn main() -> Any<()> {
     let (mut quant, mut sidecar, mut work, mut vram, mut host, mut fps) =
         ("bf16".to_owned(), None, None, None, None, 12.5);
     let mut delete_source = false;
+    let mut states = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
@@ -40,6 +42,7 @@ fn main() -> Any<()> {
             "--work" => work = Some(PathBuf::from(value()?)),
             "--vram-gib" => vram = Some((value()?.parse::<f64>()? * (1u64 << 30) as f64) as u64),
             "--host-gib" => host = Some((value()?.parse::<f64>()? * (1u64 << 30) as f64) as u64),
+            "--states" => states = Some(PathBuf::from(value()?)),
             "--delete-source" => delete_source = true,
             "--fps" => fps = value()?.parse()?,
             _ => pos.push(a),
@@ -80,6 +83,7 @@ fn main() -> Any<()> {
         sidecar_path: sidecar,
         host_pinned_budget_bytes: host,
         attestation,
+        states_dir: states,
         ..Default::default()
     });
     backend.load_model(cfg.variant, &cfg, &checkpoint, &topology, vram)?;

@@ -648,6 +648,7 @@ fn cmd_generate(args: &GenerateArgs) -> Result<(), String> {
         attestation,
         rank0_engine: Some(Arc::clone(&engine)),
         host_pinned_budget_bytes: args.host_gib.map(|g| (g * (1u64 << 30) as f64) as u64),
+        states_dir: None,
     });
     let res = run_magi2_generate(&req, &mut backend, None, engine).map_err(|e| e.to_string());
     if let Some(tmp) = temp_embeds_cleanup {

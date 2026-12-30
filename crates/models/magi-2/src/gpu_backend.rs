@@ -315,6 +315,9 @@ pub struct RealMagi2GpuConfig {
     pub rank0_engine: Option<Arc<Engine>>,
     /// Optional override for node-wide Tier-1 pinned host RAM weight budget (bytes).
     pub host_pinned_budget_bytes: Option<u64>,
+    /// On one card: writes the state before the layers (`state_in.bin`), after each layer
+    /// (`state_LL.bin`, bf16) and each token's experts (`experts_LL.bin`, i32, head after head).
+    pub states_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for RealMagi2GpuConfig {
@@ -1343,6 +1346,7 @@ mod cuda_impl {
         ffn_chunk_tokens: usize,
         tier_plan: Option<DitMoeTierPlan>,
         resident_vram_mib: f64,
+        states_dir: Option<PathBuf>,
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2060,7 +2064,16 @@ mod cuda_impl {
                 ffn_chunk_tokens,
                 tier_plan,
                 resident_vram_mib,
+                states_dir: None,
             })
+        }
+
+        /// Writes the streams of all tokens, for a comparison with the original layer by layer.
+        fn write_state(&self, name: &str, streams: &DitGpuBuf, bytes: usize) -> Result<()> {
+            let Some(dir) = &self.states_dir else { return Ok(()) };
+            let mut raw = vec![0u8; bytes];
+            self.exec.download_from(streams, 0, &mut raw).map_err(map_strassen)?;
+            Ok(std::fs::write(dir.join(name), raw)?)
         }
 
         fn make_disk_batch(
@@ -3035,6 +3048,7 @@ mod cuda_impl {
             let mut moe_skipped = false;
             let mut h2_snapshot_bf16: Option<Vec<u8>> = None;
             let mut layer_idx = 0usize;
+            self.write_state("state_in.bin", &streams_bf16, s_local * width * 2)?;
 
             // 5. Transformer Layer Loop (`0..num_layers`, with First-Block Residual Cache `--magcache`).
             while layer_idx < num_layers {
@@ -3472,6 +3486,7 @@ mod cuda_impl {
                                 gate_first: true,
                             };
 
+                            let mut chosen = Vec::new();
                             for local_h in 0..owned_h {
                                 let head_in_ptr = if owned_h == 1 {
                                     heads_in_base
@@ -3511,6 +3526,10 @@ mod cuda_impl {
                                         head_cfg,
                                     )
                                     .map_err(map_strassen)?;
+                                if self.states_dir.is_some() {
+                                    let n = global_tokens_all * moe_cfg.top_k;
+                                    chosen.extend(self.exec.moe_last_experts(n).map_err(map_strassen)?);
+                                }
 
                                 if owned_h > 1 {
                                     self.exec
@@ -3524,6 +3543,10 @@ mod cuda_impl {
                                         )
                                         .map_err(map_strassen)?;
                                 }
+                            }
+
+                            if let Some(dir) = &self.states_dir {
+                                std::fs::write(dir.join(format!("experts_{layer_idx:02}.bin")), chosen)?;
                             }
 
                             // 4. Head-EP All-to-All backward per branch (no-op when `world_size == 1`)
@@ -3656,6 +3679,8 @@ mod cuda_impl {
                 self.non_routed_bank
                     .release_slab_slot(slab_handle, slot)
                     .map_err(map_strassen)?;
+                let name = format!("state_{layer_idx:02}.bin");
+                self.write_state(&name, &streams_bf16, s_local * width * 2)?;
 
                 // --- 5g. First-Block Residual Cache (`--magcache`) right after Layer 1 ---
                 let tail_dense_start = num_layers.saturating_sub(2);
@@ -3979,7 +4004,7 @@ mod cuda_impl {
                     backend_cfg.sidecar_path.as_deref(),
                     backend_cfg.rank0_engine.as_ref(),
                 )?;
-                let rt = RankRuntime::init(
+                let mut rt = RankRuntime::init(
                     0,
                     1,
                     engine,
@@ -3991,6 +4016,7 @@ mod cuda_impl {
                     vram_cap_bytes,
                     per_rank_pinned,
                 )?;
+                rt.states_dir = backend_cfg.states_dir.clone();
                 let info = Magi2LoadedModelInfo {
                     variant,
                     backend_name: "real-magi2-dit-moe-cuda".into(),

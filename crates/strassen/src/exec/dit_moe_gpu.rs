@@ -594,7 +594,6 @@ impl StagingSlot {
 /// NVMe -> Pinned -> VRAM H2D with slab `k` compute on `compute_stream`).
 #[cfg(feature = "cuda")]
 pub struct ThreeTierWeightBank {
-    engine: Arc<Engine>,
     vram_slabs: HashMap<u32, DeviceBuf>,
     pinned_ram_slabs: HashMap<u32, PinnedHostBuf>,
     disk_reader: Option<Arc<DirectSlabReader>>,
@@ -605,6 +604,8 @@ pub struct ThreeTierWeightBank {
     h2d_bytes: u64,
     h2d_ms: f64,
     disk_streamed_slabs: usize,
+    /// Last, so that it goes last: buffers are freed on its streams.
+    engine: Arc<Engine>,
 }
 
 #[cfg(feature = "cuda")]
@@ -992,7 +993,6 @@ fn expand_gqa_kv_into(
 /// Production `#![forbid(unsafe_code)]` CUDA GPU executor for MAGI-2 / DiT MoE models.
 #[cfg(feature = "cuda")]
 pub struct DitMoeGpuExecutor {
-    engine: Arc<Engine>,
     nccl_comm: Option<Arc<NcclProcessRankComm>>,
     /// Cached Ulysses workspaces keyed by `(seq_q, seq_k, num_heads, head_dim, elem_bytes)`.
     ulysses_workspaces: HashMap<(usize, usize, usize, usize, usize), UlyssesRankWorkspace>,
@@ -1036,6 +1036,8 @@ pub struct DitMoeGpuExecutor {
     moe_offsets_pinned: Option<PinnedHostBuf>,
 
     metrics: DitStepMetrics,
+    /// Last, so that it goes last: buffers are freed on its streams.
+    engine: Arc<Engine>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1205,6 +1207,15 @@ impl DitMoeGpuExecutor {
         self.engine.bind_current_thread_context()?;
         let cuda = self.engine.cuda_inner()?;
         src.0.download_at_sync(byte_offset, out, cuda.compute_stream())
+    }
+
+    /// The experts [`Self::moe_head_forward`] last chose: `count` little-endian `i32`, `top_k` for each token.
+    pub fn moe_last_experts(&self, count: usize) -> Result<Vec<u8>> {
+        let buf = self.moe_topk_idx_scratch.as_ref().ok_or_else(|| Error::Config("no experts chosen yet".into()))?;
+        let mut raw = vec![0u8; count * 4];
+        self.engine.bind_current_thread_context()?;
+        buf.download_at_sync(0, &mut raw, self.engine.cuda_inner()?.compute_stream())?;
+        Ok(raw)
     }
 
     /// Async device-to-device byte copy on `compute_stream`.
