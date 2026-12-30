@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use strassen::author::tile::log_tile_step_down;
@@ -1112,6 +1112,7 @@ where
     let (mut cur_plan, mut relieved, mut attempt) = (initial_plan, false, 0usize);
     let local_done = loop {
         req.check_cancelled()?;
+        let started = Instant::now();
         let attempt_res: AuthorResult<LocalSliceDone> = async {
             if attempt > 0 {
                 on_reset(state)?;
@@ -1141,12 +1142,20 @@ where
             }
         }
         .await;
+        let local_ms = started.elapsed().as_millis() as u64;
 
         if let Err(ref err) = attempt_res && is_cancelled_error(err) {
             return Err(attempt_res.err().unwrap());
         }
         let all_ok = if distributed_active { req.distributed().all_true(attempt_res.is_ok())? } else { attempt_res.is_ok() };
         if all_ok {
+            tracing::info!(
+                rank = rank_cfg.rank,
+                world_size,
+                windows = my_slice.window_end - my_slice.window_start,
+                local_ms,
+                "tiled_vae own windows decoded"
+            );
             break attempt_res.expect("all_ok guarantees Ok");
         }
         let ok_or_oom = attempt_res.as_ref().map_or_else(AuthorError::is_oom, |_| true);
@@ -1297,6 +1306,8 @@ struct ActiveMp4Sink<'a> {
     expected_delivered: usize,
     slicer: DeliveredFrameSlicer,
     writer: Option<Mp4StreamWriter>,
+    /// How long the decoder waited for the encoder.
+    waited: Duration,
     unfinished: UnfinishedMp4,
 }
 
@@ -1339,6 +1350,7 @@ impl<'a> ActiveMp4Sink<'a> {
             expected_delivered: deliver_end - deliver_start,
             slicer: DeliveredFrameSlicer::new(deliver_start_u32, deliver_end_u32, sample_frames_u32),
             writer: Some(writer),
+            waited: Duration::ZERO,
         })
     }
 
@@ -1351,6 +1363,7 @@ impl<'a> ActiveMp4Sink<'a> {
         // The ffmpeg before has to end first: the next one writes to the same file.
         drop(self.writer.take());
         self.writer = Some(start_mp4(&self.mp4_cfg, self.audio)?);
+        self.waited = Duration::ZERO;
         Ok(())
     }
 
@@ -1365,6 +1378,7 @@ impl<'a> ActiveMp4Sink<'a> {
                 format!("delivered {delivered} frames != expected {}", self.expected_delivered),
             ));
         }
+        let decoded = Instant::now();
         let summary = self
             .writer
             .take()
@@ -1372,6 +1386,12 @@ impl<'a> ActiveMp4Sink<'a> {
             .finish_verified(self.expected_delivered)
             .map_err(|e| tiled_err("Mp4StreamWriter::finish_verified", e))?;
         self.unfinished.0 = None;
+        tracing::info!(
+            frames = summary.frames_written,
+            waited_ms = self.waited.as_millis() as u64,
+            after_decode_ms = decoded.elapsed().as_millis() as u64,
+            "MP4 encoded"
+        );
         Ok(summary)
     }
 }
@@ -1510,11 +1530,13 @@ where
                     ),
                 ));
             }
-            mp4.writer
+            let started = Instant::now();
+            let pushed = mp4.writer
                 .as_mut()
                 .expect("Mp4StreamWriter initialized before streaming decode")
-                .push_rgb8_chunk_owned(out_chunk.data, out_chunk.num_frames)
-                .map_err(|e| tiled_err("Mp4StreamWriter::push_rgb8_chunk_owned", e))
+                .push_rgb8_chunk_owned(out_chunk.data, out_chunk.num_frames);
+            mp4.waited += started.elapsed();
+            pushed.map_err(|e| tiled_err("Mp4StreamWriter::push_rgb8_chunk_owned", e))
         },
         async |req, st, tiles, tile_shape| decode_tile_batch(req, st.user, tiles, tile_shape).await,
     )
