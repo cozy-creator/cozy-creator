@@ -64,6 +64,7 @@ import {
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
+import { room } from "./room"
 import { counted, pastedAfter, type Pasted, pastedOf } from "./pasted"
 import { chatField, type Turn, turnsOf, wentOn } from "./chat"
 import { fieldsOf, fullRows, heldTo, isEdit, mainText, startingFields } from "./controls"
@@ -2862,12 +2863,12 @@ export class CanvasStore {
   private onScreen(): Box | undefined {
     const seen = this.viewport?.getViewport()
     if (!seen || typeof document === "undefined") return undefined
-    const left = (document.querySelector(".tools")?.getBoundingClientRect().right ?? 0) + CLEAR_OF_FRAME
-    const top = (document.querySelector(".top")?.getBoundingClientRect().bottom ?? 0) + CLEAR_OF_FRAME
+    const clear = room()
+    const [left, top] = [clear.left + CLEAR_OF_FRAME, clear.top + CLEAR_OF_FRAME]
     return {
       x: (left - seen.x) / seen.zoom,
       y: (top - seen.y) / seen.zoom,
-      w: (innerWidth - left) / seen.zoom,
+      w: (clear.right - left) / seen.zoom,
       h: (innerHeight - top) / seen.zoom,
     }
   }
