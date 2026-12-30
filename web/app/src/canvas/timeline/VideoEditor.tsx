@@ -196,8 +196,8 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   // What the version was cut with that the draft carries on from, until the box says the same.
   const [carried, setCarried] = useState<CutSettings | null>(null)
   const from = viewed ?? (draft ? carried : null)
-  const carrying = useRef(from)
-  carrying.current = from
+  const carrying = useRef({ viewed, from })
+  carrying.current = { viewed, from }
   const fps = (from ?? asset?.timeline)?.fps ?? 24
   // The lengths their boxes ask for, wherever they're changed.
   const plans = useSyncExternalStore(store.sceneRevision.subscribe, () => withPlans(store, draft ?? written, fps).map((clip) => plannedOf(clip) || clip.missing).join())
@@ -239,6 +239,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   drafting.current = draft !== null
   const begin = useCallback(() => {
     if (drafting.current) return
+    setCarried(null)
     const targetName = resolveName()
     drawn.current = viewed || !targetName ? {} : { timeline: store.drawnFrom(targetName, "timeline") }
   }, [resolveName, store, viewed])
@@ -373,10 +374,10 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       gesture.current = false
       awaited.current = null
       setDraft(next)
-      const from = carrying.current
+      const { viewed, from } = carrying.current
       const targetName = resolveName()
       const now = targetName ? valuesOf(store.get(targetName)) : {}
-      pendingWrite.current = { ...pendingWrite.current, ...(from && broughtBack(from, now)), ...cutFields(current.current, next, shaped.current), ...change }
+      pendingWrite.current = { ...pendingWrite.current, ...(viewed && broughtBack(viewed, now)), ...cutFields(current.current, next, shaped.current), ...change }
       setCarried(from && { ...from, ...change })
       void flushWrite()
       // What's on the screen is what the edit is now, whichever version it carried on from.

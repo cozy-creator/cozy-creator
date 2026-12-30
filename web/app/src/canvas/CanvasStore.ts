@@ -67,7 +67,7 @@ import { homesFor } from "./homes"
 import { seen as clearNow } from "./room"
 import { counted, pastedAfter, type Pasted, pastedOf } from "./pasted"
 import { chatField, type Turn, turnsOf, wentOn } from "./chat"
-import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
+import { fieldsOf, fullRows, heldTo, isEdit, mainText, startingFields } from "./controls"
 import {
   angleOf,
   baseOf,

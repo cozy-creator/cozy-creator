@@ -139,6 +139,23 @@ test("UI-11: a Timeline's shape is dragged as a picture's is, and its clips fill
     await expect.poll(() => [said().aspect_ratio, said().framing ?? "fill", said().timeline.tracks[0].clips.length]).toEqual(["9:16", "fill", held + 1])
     await expect(shape).toHaveText("9:16")
 
+    // What's chosen after that stands, also once a clip is trimmed.
+    await dragTo(320, 183)
+    await ways.getByRole("radio", { name: "Fit" }).click()
+    const chosen = () => [said().aspect_ratio, said().framing]
+    await expect.poll(chosen).toEqual(["16:9", "fit"])
+    await expect(page.locator(".tl-joining")).toHaveCount(0, { timeout: 40_000 })
+    const frames = Number(await clips.first().getAttribute("data-frames"))
+    const end = (await clips.first().locator(".tl-handle.out").boundingBox())!
+    await page.mouse.move(end.x + end.width / 2, end.y + end.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(end.x - 30, end.y + end.height / 2, { steps: 6 })
+    await expect(shape).toHaveText("16:9")
+    await page.mouse.up()
+    await expect.poll(async () => Number(await clips.first().getAttribute("data-frames"))).toBeLessThan(frames)
+    await expect.poll(() => said().timeline.tracks[0].clips[0].out ?? said().timeline.tracks[0].clips[0].frames).toBeLessThan(frames)
+    expect(chosen()).toEqual(["16:9", "fit"])
+
     // One written by hand says what it is.
     await page.goto(`${scratch.url}/nodes/scope`)
     await expect(shape).toHaveText("2.39:1", { timeout: 20_000 })
