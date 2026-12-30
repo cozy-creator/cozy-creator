@@ -116,6 +116,9 @@ pub(crate) struct Did {
     /// The boxes a person said no to a render of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<String>,
+    /// The boxes its person is asked to choose from, as what they wrote fits each of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<String>,
     /// The boxes it made, changed or rendered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub made: Vec<Made>,
@@ -240,7 +243,7 @@ impl Turn {
         let Some(item) = run.result.as_ref().and_then(|result| result.pointer("/items/0")) else { return };
         let calls: Vec<Call> = item.get("calls").and_then(|calls| serde_json::from_value(calls.clone()).ok()).unwrap_or_default();
         self.calls = (calls.into_iter())
-            .map(|Call { id, name, arguments }| Called { own: self.functions.contains(&name), id, name, arguments, did: String::new(), failed: false, made: vec![] })
+            .map(|Call { id, name, arguments }| Called { own: self.functions.contains(&name), id, name, arguments, did: String::new(), failed: false, asks: false, made: vec![] })
             .collect();
         if !self.calls.is_empty() {
             self.thinking = item["thinking"].as_str().unwrap_or_default().to_owned();
@@ -268,7 +271,7 @@ impl Turn {
     /// Its answer's calls as a read of the project says them.
     pub(crate) fn called(&self) -> Vec<Called> {
         self.calls.iter().map(|call| match self.did.get(&call.id) {
-            Some(did) => Called { did: did.said.clone(), failed: did.failed, made: did.made.clone(), ..call.clone() },
+            Some(did) => Called { did: did.said.clone(), failed: did.failed, asks: !did.asks.is_empty(), made: did.made.clone(), ..call.clone() },
             None => call.clone(),
         }).collect()
     }

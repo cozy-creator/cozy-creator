@@ -41,7 +41,7 @@ impl Asked {
         if self == Asked::No && !takes.like.is_empty() {
             let fit: Vec<&str> = [takes.name.as_str()].into_iter().chain(takes.like.iter().map(String::as_str)).collect();
             let output = format!("{} What the person wrote fits more than one box: {}. Ask which one they mean, in one sentence that says what each is, and wait for their answer.", takes.stands(), fit.join(", "));
-            return Did::failed(output, format!("Asks first: it could be {}", fit.join(" or ")));
+            return Did { asks: fit.iter().map(|name| (*name).to_owned()).collect(), ..Did::failed(output, format!("Asks first: it could be {}", fit.join(" or "))) };
         }
         let (output, why) = match self {
             Asked::Unsaid => ("Cozy stopped this, as it couldn't check whether the person asked for it. Tell them that it wasn't done, and that they can ask for it once more.", "Cozy couldn't check that you asked for it. Say it again and it tries once more."),
@@ -114,6 +114,9 @@ impl<'a> Names<'a> {
 
     /// `did`'s call, done for a message, in Cozy's words. None: it changed nothing.
     fn did(&self, call: &Called, did: &Did) -> Option<String> {
+        if !did.asks.is_empty() {
+            return Some(format!("Asked the person which one they mean: {}", did.asks.iter().enumerate().map(|(n, name)| format!("{}. {}", n + 1, self.of(name))).collect::<Vec<_>>().join(", ")));
+        }
         // One that left a box as it was says so.
         let does = did.said.split(' ').next().filter(|does| !did.failed && ["Made", "Changed", "Deleted", "Rendered"].contains(does))?;
         if does == "Made" {

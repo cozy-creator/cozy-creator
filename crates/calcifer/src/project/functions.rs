@@ -436,6 +436,8 @@ pub(super) struct Takes {
     pub kind: String,
     /// The other boxes that what the person wrote fits as well.
     pub like: Vec<String>,
+    /// They were asked which one just before, so what they wrote is the answer to that.
+    pub asked: bool,
 }
 
 impl Takes {
@@ -506,8 +508,8 @@ pub(super) fn takes(project: &Project, chat: &str, edit: &str, name: &str, argum
         }
         _ => return Ok(None),
     };
-    let like = meant::rivals(&read, chat, edit.trim_start_matches("chat:"), held);
-    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string(), like }))
+    let (like, asked) = meant::rivals(&read, chat, edit.trim_start_matches("chat:"), held);
+    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string(), like, asked }))
 }
 
 /// What a call of `edit_video_timeline` on `box_name` would take from a person: deleting existing
@@ -820,7 +822,7 @@ pub(super) fn timeline_takes(
         does,
         name: box_name.to_owned(),
         kind: "video".to_owned(),
-        like: vec![],
+        ..Takes::default()
     })
 }
 

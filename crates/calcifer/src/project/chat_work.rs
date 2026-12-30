@@ -329,8 +329,8 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         return Ok(true);
     }
     if let Some(what) = functions::takes(project, name, &edit_of(project, name, answer)?, &call.name, &arguments)? {
-        // Which one to delete is never guessed.
-        if what.does == "delete" && !what.like.is_empty() {
+        // Which one to delete is never guessed. Once they were asked, their model says whether they answered it.
+        if what.does == "delete" && !what.like.is_empty() && !what.asked {
             return keep(project, answer, &call.id, did(Asked::No.not_done(&what, &[]))).map(|_| true);
         }
         match now.work.asked.get(&call.id) {

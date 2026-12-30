@@ -777,7 +777,11 @@ did?: string,
 /**
  * It did nothing: `did` says so.
  */
-failed?: boolean, made?: Array<Made>, };
+failed?: boolean,
+/**
+ * It did nothing because what the person wrote fits more than one box: the answer asks them which one they mean.
+ */
+asks?: boolean, made?: Array<Made>, };
 
 /**
  * `GET /v1/projects/{id}/canvas`: each element's row, by name. A name with no row isn't listed, and the page places it.

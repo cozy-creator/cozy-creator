@@ -13,9 +13,13 @@ const NO_NAME: [&str; 44] = [
     "picture", "pictures", "image", "photo", "video", "clip", "film", "shot", "sound", "text", "one", "ones", "both", "all", "not", "are", "was", "has",
 ];
 
-/// The words in `text` that can tell a box, each as it is without an `s` at its end.
+/// Words that ask for all that fits.
+const ALL_OF: [&str; 7] = ["both", "all", "every", "each", "beide", "beiden", "alle"];
+
+/// The words in `text` that can tell a box, each as it is without an `s` at its end, and its numbers.
 fn telling(text: &str) -> BTreeSet<String> {
-    let words = text.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).filter(|word| word.chars().count() > 2 && !NO_NAME.contains(&word.as_str()));
+    let number = |word: &str| word.chars().all(char::is_numeric);
+    let words = text.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).filter(|word| !word.is_empty() && (number(word) || word.chars().count() > 2 && !NO_NAME.contains(&word.as_str())));
     words.map(|word| word.strip_suffix('s').filter(|word| word.len() > 2).map_or(word.clone(), str::to_owned)).collect()
 }
 
@@ -31,14 +35,15 @@ fn says(text: &str, name: &str) -> bool {
 }
 
 /// The other boxes that what the person of chat `chat` wrote in message `question` fits as well as box `held`, by their names and words. None if it says
-/// which one, or they have it in sight or chosen.
-pub(super) fn rivals(read: &NodeSnapshot, chat: &str, question: &str, held: &Boxed) -> Vec<String> {
-    let Some(version) = read.lock.asset(chat).and_then(|asked| asked.by_id(question)) else { return vec![] };
-    let Some(own) = chat::own_words(version) else { return vec![] };
+/// which one or asks for all of them, or if they have it in sight or chosen. And whether they were asked that just before, so that this is their answer.
+pub(super) fn rivals(read: &NodeSnapshot, chat: &str, question: &str, held: &Boxed) -> (Vec<String>, bool) {
+    let none = (vec![], false);
+    let Some((asset, version)) = read.lock.asset(chat).and_then(|asked| Some((asked, asked.by_id(question)?))) else { return none };
+    let Some(own) = chat::own_words(version) else { return none };
     let sees = |held: &Boxed| version.turn.as_ref().and_then(|turn| turn.at.as_ref()).is_some_and(|at| at.box_id.as_ref() == Some(&held.id) || at.selected.contains(&held.id));
     let mentioned = graph::bracketed(&own).into_iter().filter_map(graph::mention).any(|read| name_key(read.name) == name_key(&held.name));
     if mentioned || sees(held) || says(&own, &held.name) {
-        return vec![];
+        return none;
     }
     let asked = telling(&own);
     let fits = |held: &Boxed| {
@@ -47,8 +52,17 @@ pub(super) fn rivals(read: &NodeSnapshot, chat: &str, question: &str, held: &Box
         asked.intersection(&has).cloned().collect::<BTreeSet<_>>()
     };
     let its = fits(held);
+    // `Both ferries` or `all of them` is every one that fits. `Keep all the others` speaks of something else.
+    let spoken: Vec<String> = own.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect();
+    let of = |after: &[String]| after.iter().take(2).any(|word| telling(word).is_subset(&its) && !telling(word).is_empty()) || matches!(after, [of, them, ..] if of == "of" && ["them", "these", "those"].contains(&them.as_str()));
+    if (0..spoken.len()).any(|at| ALL_OF.contains(&spoken[at].as_str()) && of(&spoken[at + 1..])) {
+        return none;
+    }
     let others = read.written.boxes.iter().filter(|other| other.id != held.id && name_key(&other.name) != name_key(chat) && !its.is_empty() && fits(other).is_superset(&its));
-    others.map(|other| other.name.clone()).collect()
+    let line = chat::line(asset, version).0;
+    let before = line.iter().skip(1).scan(false, |over, (_, turn)| (!std::mem::replace(over, turn.asks())).then_some(turn));
+    let asked = before.flat_map(|turn| turn.did.values()).any(|did| !did.asks.is_empty());
+    (others.map(|other| other.name.clone()).collect(), asked)
 }
 
 /// The boxes whose names `words`, for another box, say without mentioning them: the project's characters, and its other pictures and videos.
@@ -87,6 +101,6 @@ mod tests {
         assert!(says("Ines waits.", "Ines") && says("The Old Harbor at dawn", "Old_Harbor"));
         assert!(!says("the rain falls", "Rain") && !says("Inessa waits", "Ines") && !says("Ines_2 waits", "Ines"));
         assert_eq!(unbracketed("<Ines> and Ines").trim(), "and Ines");
-        assert_eq!(telling("Change the ferry's color, both ferries").into_iter().collect::<Vec<_>>(), ["color", "ferrie", "ferry"]);
+        assert_eq!(telling("Change the ferry's color, both ferries, and ferry 2").into_iter().collect::<Vec<_>>(), ["2", "color", "ferrie", "ferry"]);
     }
 }

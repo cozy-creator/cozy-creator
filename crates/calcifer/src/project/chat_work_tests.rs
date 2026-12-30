@@ -420,6 +420,39 @@ fn what_fits_two_boxes_is_asked_first() {
     });
 }
 
+/// Asked which one, a person is understood however they answer: by its name in any case, or by which of the two it is. Who asks for both isn't asked.
+#[test]
+fn the_answer_to_which_one_is_taken() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        for name in ["Ferry", "Ferry_2"] {
+            make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": "A ferry"}})).await;
+        }
+        let read = |name: &str| ("read_box", json!({"name": name}));
+        let deletes = |name: &str| ("delete_box", json!({"name": name}));
+        let there = |chat: &Chat| ["Ferry", "Ferry_2"].map(|name| chat.field(name, "tool").is_string());
+        for answer in ["ferry 2", "the second ferry"] {
+            let did = chat.does("Delete the ferry", &[read("Ferry"), deletes("Ferry")]).await;
+            assert_eq!((&*did[1].said, did[1].asks.len()), ("Asks first: it could be Ferry or Ferry_2", 2));
+            assert!(chat.turn(&id_of(chat.n)).called()[1].asks);
+            let did = chat.does(answer, &[read("Ferry_2"), deletes("Ferry_2")]).await;
+            assert_eq!((&*did[1].said, there(&chat)), ("Deleted Ferry_2, an image box", [true, false]), "{answer}: {did:?}");
+            chat.does("Undo that", &[("undo", json!({}))]).await;
+            assert_eq!(there(&chat), [true, true]);
+        }
+        let heard = chat.judge.heard.lock().unwrap().iter().map(Value::to_string).collect::<Vec<_>>();
+        assert!(heard.len() == 2 && !heard[0].contains("Their words may mean another"), "{heard:?}");
+        assert!(heard[1].contains("Asked the person which one they mean: 1. the box Ferry, 2. the box Ferry_2") && heard[1].contains("Their words may mean another as well: the box Ferry"), "{}", heard[1]);
+
+        let did = chat.does("Delete the ferry, keep all the others", &[read("Ferry"), deletes("Ferry")]).await;
+        assert_eq!((did[1].asks.len(), there(&chat)), (2, [true, true]), "{did:?}");
+        chat.does("Never mind", &[read("Ferry")]).await;
+        let did = chat.does("Delete both ferries", &[read("Ferry"), read("Ferry_2"), deletes("Ferry"), deletes("Ferry_2")]).await;
+        assert_eq!((did.iter().any(|did| did.failed), there(&chat)), (false, [false, false]), "{did:?}");
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// A character is mentioned or the words aren't written; another box whose name a word is by chance is only pointed out.
 #[test]
 fn a_character_is_mentioned_and_not_only_named() {
