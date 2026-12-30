@@ -14,7 +14,7 @@ const IMAGE: &str = "qwen-image-2/image";
 
 /// All of Cozy's functions by name.
 fn all() -> Vec<&'static str> {
-    vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "delete_box", "render"]
+    vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "plan_timeline", "delete_box", "render"]
 }
 
 /// A project open over its own routes, whose runs wait for a rental, with a chat, and two shots.
@@ -2229,4 +2229,109 @@ fn the_warning_names_the_place_of_what_cant_be_read() {
     assert!(error.to_string().contains(MARK), "{error}");
     let said = super::unparsed(&error);
     assert!(said.starts_with("Data at line 1, column ") && !said.contains(MARK), "{said}");
+}
+
+fn shot(name: &str, prompt: &str, seconds: f64) -> Value {
+    json!({"shot": name, "prompt": prompt, "seconds": seconds})
+}
+
+/// A chat plans a film: its shots are boxes of their own, it's as long as was asked for to the frame, and one step of Undo takes back all of it.
+#[test]
+fn a_chat_plans_a_film() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let two = [shot("Quay", "Rain on a quay.", 17.0), shot("Crane at dawn", "A crane falls, seen from <Quay:last>.", 40.0)];
+        let three = [&two[..], &[shot("Ship", "A ship leaves.", 3.0)]].concat();
+        let did = chat.does("A storm in a harbor, 60 seconds long, upright", &[
+            ("plan_timeline", json!({"name": "Storm", "length_s": 60, "aspect_ratio": "9:16", "shots": two})),
+            ("plan_timeline", json!({"name": "Storm", "length_s": 60, "aspect_ratio": "9:16", "shots": three})),
+        ]).await;
+        assert!(did[0].failed && did[0].output.starts_with("Not done") && did[0].output.contains("57.0 seconds"), "{did:?}");
+        assert_eq!((did[1].failed, &*did[1].said), (false, "Made Storm: made Quay, Crane_at_dawn and Ship"), "{did:?}");
+        let film = json!([{"video": "<Quay>", "out": 408}, {"video": "<Crane_at_dawn>", "out": 960}, {"video": "<Ship>", "out": 72}]);
+        assert_eq!(chat.field("Storm", "tracks")[0]["clips"], film);
+        assert_eq!(chat.field("Crane_at_dawn", "prompt"), "A crane falls, seen from <Quay:last>.");
+        assert_eq!(["Crane_at_dawn", "Ship"].map(|name| chat.field(name, "duration_s").as_f64()), [Some(40.0), Some(5.0)], "shorter than its model makes, one is cut in the film");
+        assert_eq!(["Ship", "Storm"].map(|name| chat.field(name, "aspect_ratio")), [json!("9:16"), json!("9:16")]);
+
+        let undo = json!({"edit": format!("chat:{}", id_of(1))});
+        let boxes = ["Storm", "Quay", "Crane_at_dawn", "Ship"];
+        for (way, there) in [("undo", false), ("redo", true)] {
+            assert_eq!(chat.asks(reqwest::Method::POST, &format!("history/{way}"), undo.clone()).await.0, 200);
+            assert_eq!(boxes.map(|name| chat.field(name, "tool").is_string()), [there; 4], "{way}");
+        }
+        assert_eq!(chat.field("Storm", "tracks")[0]["clips"], film);
+
+        // Read, it says what each shot does.
+        let did = chat.does("What happens at dawn?", &[("read_box", json!({"name": "Storm"}))]).await;
+        let read: Value = serde_json::from_str(&did[0].output).unwrap();
+        assert_eq!((&read["length_s"], &read["film"][2], &read["shots"][0]["fields"]["prompt"]), (&json!(60.0), &json!({"clip": "Ship", "to_s": 3.0}), &json!("Rain on a quay.")), "{read}");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Nothing of a wrong plan is written, and all that's wrong with it is said at once.
+#[test]
+fn a_wrong_plan_does_nothing_and_every_fault_is_named() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        make(&chat.api, &chat.project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "Late"}})).await;
+        let before = chat.boxes();
+        let did = chat.does("Two shots of a harbor", &[
+            ("plan_timeline", json!({"name": "Storm", "shots": [
+                shot("Quay", "Rain, as in <Crane:last>, and <Mara> waits.", 6.0),
+                shot("Crane", "A crane, as in <Quay:last>.", 6.0),
+                shot("shot_1", "Late.", 6.0),
+                {"shot": "Ship", "seconds": 5000},
+                {"name": "Pier"},
+            ]})),
+            ("plan_timeline", json!({"name": "Storm", "shots": [
+                shot("Quay", "Rain, as in <Crane:last>, and <Mara> waits.", 6.0),
+                shot("Crane", "A crane, as in <Quay:last>.", 6.0),
+                shot("shot_1", "Late.", 6.0),
+                {"shot": "Ship", "seconds": 5000},
+            ], "film": [{"clip": "Quay"}, {"clip": "note"}, {"clip": "Nobody"}, {"clip": "Quay", "from_s": 3, "to_s": 2}]})),
+            ("plan_timeline", json!({"name": "shot_1", "film": []})),
+        ]).await;
+        assert!(did.iter().all(|did| did.failed), "{did:?}");
+        assert!(did[0].output.contains("shots[4]: unknown field `name`"), "{}", did[0].output);
+        for part in ["<Mara> names no box", "need each other", "shot_1 is no shot", "Ship is a new shot, so it needs its words", "MiniMax H3 makes at most", "note is no video", "There's no Nobody", "It has to end after it begins"] {
+            assert!(did[1].output.contains(part), "{part}: {}", did[1].output);
+        }
+        assert!(did[2].output.contains("shot_1 is no Timeline"), "{}", did[2].output);
+        assert_eq!(chat.boxes(), before);
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// What the person did on a Timeline stays until their own words ask for something else, and a chat reads it before it changes it.
+#[test]
+fn a_persons_film_changes_only_as_they_ask() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let film = json!([{"clip": "Crane"}, {"clip": "shot_1", "seconds": 2}, {"clip": "Quay"}]);
+        chat.does("Rain and wind", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0), shot("Crane", "Wind.", 6.0)], "film": film}))]).await;
+        let clips = |chat: &Chat| chat.field("Storm", "tracks")[0]["clips"].clone();
+        assert_eq!(clips(&chat), json!([{"video": "<Crane>", "out": 144}, {"image": "<shot_1>", "frames": 48}, {"video": "<Quay>", "out": 144}]));
+        chat.edits("Quay", json!({"fields": {"prompt": "Snow."}})).await;
+        chat.edits("Storm", json!({"fields": {"aspect_ratio": "16:9"}})).await;
+        let (was, plan) = (clips(&chat), json!({"name": "Storm", "shots": [shot("Quay", "Sun.", 8.0)], "film": [{"clip": "shot_1", "seconds": 2}, {"clip": "Quay"}]}));
+
+        let did = chat.does("How long is it?", &[("plan_timeline", plan.clone())]).await;
+        assert!(did[0].output.contains("Storm changed since you read it"), "{did:?}");
+        *chat.judge.says.lock().unwrap() = Some(json!([]));
+        let read = ("read_box", json!({"name": "Storm"}));
+        let did = chat.does("How long is it?", &[read.clone(), ("plan_timeline", plan.clone())]).await;
+        assert!(did[1].failed, "{did:?}");
+        let asked = chat.judge.heard.lock().unwrap().last().unwrap().to_string();
+        assert!(asked.contains("write over the words of Quay, and take out of the film Crane, on"), "{asked}");
+        assert_eq!((chat.field("Quay", "prompt"), clips(&chat)), (json!("Snow."), was));
+
+        *chat.judge.says.lock().unwrap() = None;
+        let did = chat.does("Sun on the quay for 8 seconds, and drop the crane", &[read, ("plan_timeline", plan)]).await;
+        assert!(!did[1].failed, "{did:?}");
+        assert_eq!((chat.field("Quay", "prompt"), chat.field("Crane", "prompt")), (json!("Sun."), json!("Wind.")), "what leaves the film stays a box");
+        assert_eq!(clips(&chat), json!([{"image": "<shot_1>", "frames": 48}, {"video": "<Quay>", "out": 192}]));
+        chat.api.down().await.unwrap();
+    });
 }

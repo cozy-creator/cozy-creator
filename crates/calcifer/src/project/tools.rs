@@ -36,7 +36,7 @@ pub(crate) struct Shape {
 }
 
 /// How long a still lasts when nothing says.
-const STILL_S: f64 = 3.0;
+pub(super) const STILL_S: f64 = 3.0;
 
 /// A piece of a cut: the asset it reads, its file (here, its digest, its path in the project,
 /// `files/<sha256>.<ext>`, and its shape as the lock records it), and its frames from `start`
