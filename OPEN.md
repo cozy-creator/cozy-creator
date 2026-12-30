@@ -1,9 +1,9 @@
 # Open Release Candidate
 
-**Open RC branch:** `rc/0.30.0`
-**Target release:** `v0.30.0` (workspace dev version: `0.30.0-dev`, rolling prerelease: `rc-0.30.0`)
+**Open RC branch:** `rc/0.1.0`
+**Target release:** `v0.1.0` (workspace dev version: `0.1.0-dev`, rolling prerelease: `rc-0.1.0`)
 
-> Owner decision (2026-12-20): "we can use v0.30 if v0.29 already shipped", "shouldn't we be calling this v0.30-rc then the whole time?"
+> Owner decision (2026-12-28): "I htink we're going to just have one release, which is v0.1.0 that we're working on right now", "I also think we should get v0.30 out (as v0.1.0) as soon as possible."
 > Owner decision (2026-12-20): "What should have happened is that each RC was merged into master, and a release was cut off of that, not from its own separate branches. We've got to fix this up."
 
 ## Release Flow

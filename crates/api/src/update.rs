@@ -453,7 +453,7 @@ fn brew_failed(upgrade: &str, why: String) -> Error {
 /// Whether release `a` is newer than `b` (`0.26.0` over `0.25.3`), build metadata aside. Unparsable: not newer.
 pub fn newer(a: &str, b: &str) -> bool {
     match (semver::Version::parse(a.trim_start_matches('v')), semver::Version::parse(b.trim_start_matches('v'))) {
-        (Ok(a), Ok(b)) => a.cmp_precedence(&b).is_gt(),
+        (Ok(a), Ok(b)) => crate::prerelease::order(&a, &b).is_gt(),
         _ => false,
     }
 }
@@ -1429,6 +1429,11 @@ mod tests {
         assert!(!newer("0.29.0-rc.17+g11111111", "0.29.0-rc.18+g22222222"));
         assert!(newer("0.29.0", "0.29.0-rc.18+g22222222"));
         assert!(!newer("0.29.0-rc.18+g22222222", "0.29.0"));
+        // 0.1.0 is the first release: what has a larger number and came before it isn't newer.
+        for before in ["0.29.0", "0.30.0-rc.768+g61fd24f7"] {
+            assert!(newer("0.1.0", before) && newer("0.1.0-rc.1+g11111111", before) && !newer(before, "0.1.0") && !newer(before, "0.2.0"), "{before}");
+        }
+        assert!(newer("0.30.0-rc.768+g61fd24f7", "0.29.0") && newer("0.2.0", "0.1.0"));
     }
 
     #[test]

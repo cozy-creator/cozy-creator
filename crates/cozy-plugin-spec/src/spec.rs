@@ -13,7 +13,7 @@ use crate::types::MediaKind;
 pub const PACKAGE_FORMAT: &str = "cozy.package/1";
 
 /// Minimum Cozy runtime SemVer requirement emitted into generated `cozy.package/1` manifests.
-pub const DEFAULT_COZY_REQ: &str = ">=0.29.0";
+pub const DEFAULT_COZY_REQ: &str = ">=0.1.0";
 
 /// Native runtime executing a built-in Cozy model plugin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
