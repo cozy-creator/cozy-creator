@@ -3035,7 +3035,7 @@ impl Machines {
         if let Some(Word::Up) = word {
             message += ". The Hub says its provider hasn't stopped it";
         }
-        Err(Error::new(Kind::Unavailable, "machine_unreachable", format!("{message}."))
+        Err(Error::new(Kind::Unavailable, UNREACHABLE, format!("{message}."))
             .remedy("Run it on another machine, or rent a new one.")
             .next(format!("cozy machine show {name}")))
     }
@@ -4253,6 +4253,9 @@ fn broken_in(name: &str, seen: &Seen) -> Option<v1::Broken> {
     let said = seen.frame.as_ref().filter(|_| !(seen.stopped && name == "local")).and_then(|frame| frame.broken.clone());
     said.or_else(|| seen.silent.clone())
 }
+
+/// A machine that answers nothing, though nobody says that it ended.
+pub(crate) const UNREACHABLE: &str = "machine_unreachable";
 
 pub(crate) fn broken_refusal(name: &str, reason: &str) -> Error {
     Error::new(Kind::Unavailable, "machine_broken", format!("{name} isn't working ({reason})."))

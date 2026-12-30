@@ -855,6 +855,7 @@ name = "cozy-journeys"
 version = "0.30.0-dev"
 dependencies = [
  "api",
+ "axum",
  "base64",
  "clap",
  "cozy-model-catalog",

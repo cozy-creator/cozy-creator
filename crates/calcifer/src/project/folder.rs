@@ -1794,7 +1794,8 @@ struct Shared {
     writing: Used<Option<rusqlite::Connection>>,
     /// Held while a file is kept and while files are deleted, so one isn't deleted between.
     collecting: Mutex<()>,
-    /// What `project.db` holds, read once and kept as each commit leaves it. Held only to look at or swap, never through a wait on SQLite.
+    /// What `project.db` holds, read once and kept as each commit leaves it. Held only to look at or swap, never through a wait on SQLite or the
+    /// disk.
     held: Used<Option<Held>>,
     /// A connection that only reads: what `held` doesn't keep, and whether another connection committed. In WAL a read waits on no writer.
     reading: Used<Option<rusqlite::Connection>>,
@@ -1851,6 +1852,27 @@ impl Shared {
             if moved >= pages || moved <= before { return Ok(()); }
             before = moved;
         }
+    }
+}
+
+/// A save that waits for the disk (`Folder::stuck`).
+#[cfg(test)]
+pub(crate) struct Stuck {
+    go: Option<std::sync::mpsc::Sender<()>>,
+    save: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl Stuck {
+    pub(crate) fn waits(&self) -> bool { !self.save.as_ref().expect("until it's dropped").is_finished() }
+}
+
+#[cfg(test)]
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        drop(self.go.take());
+        let saved = self.save.take().expect("once").join();
+        if !std::thread::panicking() { saved.unwrap(); }
     }
 }
 
@@ -2131,6 +2153,9 @@ struct Held {
     /// Acts that changed what a read shows and nothing project.db keeps (a file here, what's measured on its row): with each, the revision
     /// moves too, or a read worked out once per revision would go on showing what was.
     shown: u64,
+    /// An act's commit is under way, which a busy disk can hold for minutes (cl-1906): reads take `stored` as it is until the act swaps in what it
+    /// wrote, and don't read its commit from the database first.
+    committing: bool,
 }
 
 /// Each project folder some `Folder` names now, by its canonical path: one `Shared` while any does.
@@ -2621,7 +2646,7 @@ impl Folder {
     }
 
     /// What's held of `project.db`, read now if it wasn't or another connection wrote it, `files/` filled in again if it moved. It
-    /// waits on no writer: a commit holds this only to swap in what it wrote (cl-837).
+    /// waits on no writer and no disk: a commit holds this only to swap in what it wrote (cl-837, cl-1906).
     fn held(&self) -> Result<UsedGuard<'_, Option<Held>>, Error> {
         if !self.db().is_file() { return Err(Self::not_a_project(&self.dir)); }
         let mut held = self.shared.held.lock();
@@ -2634,7 +2659,7 @@ impl Folder {
                 none.insert(conn)
             }
         };
-        if held.as_ref().is_none_or(|held| db::data_version(conn) != held.seen) {
+        if held.as_ref().is_none_or(|held| !held.committing && db::data_version(conn) != held.seen) {
             let (seen, mut stored) = db::read(conn, &self.db())?;
             // At the heads it was at, its document is the one already decoded: only its log was folded in, or a row beside it written.
             if stored.crdt.is_none() {
@@ -2644,7 +2669,7 @@ impl Folder {
             self.fill(Arc::make_mut(&mut stored.lock), &stored.measured);
             let loads = held.as_ref().map_or(0, |held| held.loads + 1);
             stored.seq = self.onward(stored.seq);
-            *held = Some(Held { seen, loads, stored, files, shown: 0 });
+            *held = Some(Held { seen, loads, stored, files, shown: 0, committing: false });
         }
         drop(reading);
         let now = super::stamp(&self.dir.join(FILES));
@@ -2777,18 +2802,17 @@ impl Folder {
         // SQLite's wait on another program's write lock holds the turn alone: every read goes on meanwhile (cl-837).
         let conn = self.writer(&mut turn)?;
         let mut current = false;
-        // Readers retain the old view throughout preparation and an outside writer's
-        // BEGIN wait. Only COMMIT and publication share the held guard: a reader can
-        // never see our committed data_version with the cache still on the old view.
-        let mut publication = None;
-        let seq = db::commit(conn, &self.db(), &act.base, &mut after, &extra, joined, || current = self.version() == seen,
-            || publication = Some(self.shared.held.lock())).map_err(|error| self.said_of_disk(error))?;
+        // Readers keep the old view until it's published: through the preparation, an outside writer's BEGIN and the COMMIT, which waits for the disk.
+        let committing = |now: bool| if let Some(held) = self.shared.held.lock().as_mut() { held.committing = now };
+        let seq = db::commit(conn, &self.db(), &act.base, &mut after, &extra, joined, || current = self.version() == seen, || committing(true)).map_err(|error| {
+            committing(false);
+            self.said_of_disk(error)
+        })?;
         let commit = seq.map(|_| self.shared.durable.committed()).filter(|_| synced);
         let (seq, shown) = {
-            // A no-op rollback does not call before_commit; local-only file facts
-            // still use the existing short publication path in that case.
-            let mut held = publication.unwrap_or_else(|| self.shared.held.lock());
+            let mut held = self.shared.held.lock();
             let held = held.as_mut().expect("held");
+            held.committing = false;
             after.seq = seq.unwrap_or(act.base.seq);
             let shown = seq.is_none() && changed[2] && after.lock.files != act.base.lock.files;
             held.shown += u64::from(shown);
@@ -2983,6 +3007,27 @@ impl Folder {
         if self.shared.refused.swap(refused, Ordering::AcqRel) != refused {
             crate::events::project_settled(&self.dir);
         }
+    }
+
+    /// A save of this project whose COMMIT waits for the disk until what this answers is dropped.
+    #[cfg(test)]
+    pub(crate) fn stuck(&self) -> Stuck {
+        const SAVE: &str = "stuck save";
+        self.journal_write_ephemeral(|_| Ok(())).unwrap(); // opens the connection that writes
+        let ((began, begun), (go, wait)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let waits = move || {
+            if std::thread::current().name() == Some(SAVE) {
+                began.send(()).unwrap();
+                let _ = wait.recv();
+            }
+            false
+        };
+        self.shared.writing.lock().as_mut().expect("opened").commit_hook(Some(waits)).unwrap();
+        let folder = Folder::at(&self.dir);
+        let save = move || folder.edit(|written| { written.head.push(("stuck".into(), serde_json::json!(true))); Ok(()) }).unwrap();
+        let save = std::thread::Builder::new().name(SAVE.into()).spawn(save).unwrap();
+        begun.recv_timeout(std::time::Duration::from_secs(60)).expect("the save's COMMIT");
+        Stuck { go: Some(go), save: Some(save) }
     }
 
     /// `error` of a write: SQLite only says that it failed, not that the disk refused what came before it.
@@ -5251,6 +5296,39 @@ mod audit_tests {
             folder.durable().sync_count() > syncs_after_durable,
             "durable Folder::act must complete fdatasync before returning"
         );
+    }
+
+    /// While the disk holds up a save's COMMIT, each read answers as it was before, and none reads the project again. Once it's through, all have
+    /// it. One that fails leaves the project as it was, and what another program saves then is read (cl-1906).
+    #[test]
+    fn reads_go_on_while_a_commit_waits_for_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        let has = |folder: &Folder, key: &str| folder.written().unwrap().head.iter().any(|(had, _)| had == key);
+        let loads = |folder: &Folder| folder.held().unwrap().as_ref().unwrap().loads;
+        folder.edit(|written| { written.head.push(("first".into(), serde_json::json!(true))); Ok(()) }).unwrap();
+        let before = loads(&folder);
+
+        let stuck = folder.stuck();
+        let (told, hears) = std::sync::mpsc::channel();
+        let at = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let folder = Folder::at(&at);
+            folder.lock().unwrap();
+            folder.director_turns("box").unwrap();
+            folder.journal_read(|_| Ok(())).unwrap();
+            told.send((has(&folder, "first"), has(&folder, "stuck"))).unwrap();
+        });
+        assert_eq!(hears.recv_timeout(std::time::Duration::from_secs(30)).expect("the reads wait for the disk"), (true, false));
+        assert!(stuck.waits());
+        drop(stuck);
+        assert!(has(&folder, "stuck") && loads(&folder) == before);
+
+        folder.shared.writing.lock().as_mut().unwrap().commit_hook(Some(|| true)).unwrap();
+        folder.edit(|written| { written.head.push(("refused".into(), serde_json::json!(true))); Ok(()) }).unwrap_err();
+        assert!(!has(&folder, "refused") && loads(&folder) == before);
+        db::open(&folder.db()).unwrap().execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('of-another', '1')", []).unwrap();
+        assert!(loads(&folder) > before);
     }
 
     /// Saves that follow each other closely outrun each checkpoint beside them, and somebody always reads: the WAL still begins again
