@@ -5,47 +5,24 @@ on:
 permissions:
   contents: read
 jobs:
-  copy:
+  picture:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    env: {GH_TOKEN: "${{ github.token }}"}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with: {node-version: 24}
       - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
         with: {package-json-file: web/app/package.json, install: false}
-      - run: |
-          cp -r trial /tmp/trial; cp -r web/journeys/tour /tmp/tour; git fetch -q --depth 1 origin 7e619c7bb88f0cc5fcbb6cf9e3301e4a136a5518; git checkout -q FETCH_HEAD; cp -r /tmp/tour web/journeys/tour; sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends strace sqlite3 fuse3 > /dev/null
-          gh release download rc-0.30.0 -p 'cozy-0.30.0-rc.839+g067245da-linux-x86_64' -O /tmp/rc-cozy; chmod +x /tmp/rc-cozy
+      - run: cp -r trial /tmp/trial; cp -r web/journeys/tour /tmp/tour; git fetch -q --depth 1 origin d2590b5a8119665446d2543b9df9be96a499918e; git checkout -q FETCH_HEAD; cp -r /tmp/tour web/journeys/tour; sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends strace sqlite3 fuse3 > /dev/null
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
       - run: |
-          pnpm --dir web/app install --frozen-lockfile --silent; pnpm --dir web/app build > /dev/null; pnpm --dir web/app test 2>&1 | grep -E "(pass|fail) [0-9]|✖" | head -20 || true; cargo build --locked --bin cozy 2>&1 | tail -1; cp target/debug/cozy /tmp/new-cozy
-      - run: |
+          pnpm --dir web/app install --frozen-lockfile --silent; pnpm --dir web/app build > /dev/null; cargo build --locked --bin cozy 2>&1 | tail -1
+          timeout 1500 bash /tmp/trial/prove.sh "$PWD/target/debug/cozy" > /tmp/prove.txt; mkdir -p "$RUNNER_TEMP/small"; cp /tmp/prove.txt "$RUNNER_TEMP/small"
           pnpm --dir web/journeys install --silent; pnpm --dir web/journeys exec playwright install chromium --with-deps > /dev/null
-          for w in before after; do export OUT=$RUNNER_TEMP/out/$w; [ $w = before ] && export COZY_BIN=/tmp/rc-cozy || export COZY_BIN=/tmp/new-cozy; echo "TOUR $w"; [ $w = after ] && export FIRST=18838; bash web/journeys/tour/run.sh; done
+          OUT=$RUNNER_TEMP/out COZY_BIN=$PWD/target/debug/cozy bash web/journeys/tour/run.sh > "$RUNNER_TEMP/small/tour.txt" 2>&1
+          cp "$RUNNER_TEMP"/out/away/04-*.png "$RUNNER_TEMP"/out/away/words.md "$RUNNER_TEMP/small"; du -sh "$RUNNER_TEMP/small"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
-        with: {name: tour, path: "${{ runner.temp }}/out"}
-  tests:
-    needs: copy
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    env: {GH_TOKEN: "${{ github.token }}"}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with: {node-version: 24}
-      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
-        with: {package-json-file: web/app/package.json, install: false}
-      - run: |
-          cp -r trial /tmp/trial; cp -r web/journeys/tour /tmp/tour; git fetch -q --depth 1 origin 7e619c7bb88f0cc5fcbb6cf9e3301e4a136a5518; git checkout -q FETCH_HEAD; cp -r /tmp/tour web/journeys/tour; sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends strace sqlite3 fuse3 > /dev/null
-          gh release download rc-0.30.0 -p 'cozy-0.30.0-rc.839+g067245da-linux-x86_64' -O /tmp/rc-cozy; chmod +x /tmp/rc-cozy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - run: bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
-      - run: |
-          set +e; cargo test --locked --no-fail-fast -p calcifer --lib > calcifer.txt 2>&1; grep -E "^test result|^test .*FAILED|^error" calcifer.txt; grep -E "panicked" -A8 calcifer.txt | head -150
-          cargo test --locked --no-fail-fast -p engine --lib -- execution in_process > engine.txt 2>&1; grep -E "^test result|^test .*FAILED|^error" engine.txt; grep -E "panicked" -A8 engine.txt | head -60
-          bash scripts/web-types.sh 2>&1 | tail -5
+        with: {name: small, path: "${{ runner.temp }}/small"}
