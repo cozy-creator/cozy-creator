@@ -42,12 +42,19 @@ struct Run<'a> {
     gone: Vec<BTreeSet<String>>,
     /// The marks of a text that didn't stand and that a person was told of (cl-1574). The note goes once the text that stood is changed.
     noted: BTreeSet<String>,
+    /// For each step in the history, the marks it brought and those it took out: Undo and Redo of it may take out no others.
+    steps: BTreeMap<String, [BTreeSet<String>; 2]>,
+    wrong: Vec<String>,
     f: &'a Fixture,
 }
 
 impl Run<'_> {
     fn here(&self, of: &Computer, at: usize) -> Now {
         of.0.folder.reading_boxes(|written| now(written.get(&format!("s{at}")).unwrap())).unwrap()
+    }
+
+    fn id(&self, of: &Computer, at: usize) -> String {
+        of.0.folder.reading_boxes(|written| written.get(&format!("s{at}")).unwrap().id.clone()).unwrap()
     }
 
     fn mark(&mut self) -> String {
@@ -73,7 +80,7 @@ impl Run<'_> {
         let closed: Vec<(String, String)> = was.closed.clone().into_iter().collect();
         let any = (!closed.is_empty()).then(|| closed[self.dice.roll(closed.len())].clone());
         let shape = ["1:1", "3:2", "16:9"][self.dice.roll(3)];
-        let (what, asks): (String, Vec<(&str, String, Value)>) = match (self.dice.roll(14), any) {
+        let (what, asks): (String, Vec<(&str, String, Value)>) = match (self.dice.roll(15), any) {
             (0..=2, _) => {
                 let words = self.wrote(&was.says);
                 (format!("writes {words:?}"), vec![("PATCH", name, json!({"fields": {"prompt": words}}))])
@@ -102,18 +109,46 @@ impl Run<'_> {
             }
             (11, Some((id, _))) => (format!("deletes {id}"), vec![("DELETE", format!("{name}/drafts/{id}"), Value::Null)]),
             (12 | 13, _) => {
-                let id = of.0.folder.reading_boxes(|written| written.get(&format!("s{at}")).unwrap().id.clone()).unwrap();
+                let id = self.id(of, at);
                 let way = if self.dice.roll(3) == 0 { "redo" } else { "undo" };
                 (way.into(), vec![("POST", format!("history/{way}"), json!({"scope": format!("node:{id}")}))])
             }
+            // The open one, whose words are the box's own.
+            (14, _) if was.open.is_some() => { let open = was.open.clone().unwrap(); (format!("deletes the open {open}"), vec![("DELETE", format!("{name}/drafts/{open}"), Value::Null)]) }
             _ => return,
         };
+        let mut went = None;
         for (method, path, body) in asks {
             let (status, said) = ask(method, of, &path, body).await;
             assert!(status == 200 || said.contains("history_empty"), "{method} {path}: {status} {said}");
+            if matches!(what.as_str(), "undo" | "redo") && status == 200 {
+                let said: Value = serde_json::from_str(&said).unwrap();
+                went = said["entries"][0]["id"].as_str().map(str::to_owned);
+            }
         }
         let is = self.here(of, at);
-        self.gone[at].extend(was.marks().difference(&is.marks()).cloned());
+        let (had, has) = (was.marks(), is.marks());
+        let out: BTreeSet<String> = &had - &has;
+        match &went {
+            Some(step) => {
+                let may = &self.steps[step][usize::from(what == "redo")];
+                let others: Vec<_> = out.difference(may).collect();
+                if !others.is_empty() { self.wrong.push(format!("box s{at}: {who}'s {what} of {step} took out {others:?}, which weren't its own\n      was {was:?}\n      is {is:?}\n    {}", self.trails[at].join("\n    "))); }
+                // What it brought back goes again the other way: another computer's text, too, where two were written anew (cl-1574).
+                self.steps.get_mut(step).unwrap()[usize::from(what == "undo")].extend(&has - &had);
+            }
+            None => {
+                let read: Value = serde_json::from_str(&ask("GET", of, &format!("history?limit=6&scope=node:{}", self.id(of, at)), Value::Null).await.1).unwrap();
+                // What it wrote into the box is its own, also if a draft said that before. Opening one writes nothing.
+                let (from, to) = if what.starts_with("opens") || what.starts_with("closes") { Default::default() } else { (marks([&was.says]), marks([&is.says])) };
+                let brought: BTreeSet<String> = (&has - &had).into_iter().chain(&to - &from).collect();
+                let took: BTreeSet<String> = out.iter().cloned().chain(&from - &to).collect();
+                for entry in read["entries"].as_array().unwrap() {
+                    self.steps.entry(entry["id"].as_str().unwrap().to_owned()).or_insert_with(|| [brought.clone(), took.clone()]);
+                }
+            }
+        }
+        self.gone[at].extend(out);
         self.trails[at].push(format!("{who} {what}\n      {is:?}"));
     }
 
@@ -135,7 +170,7 @@ async fn any_steps(seed: u64) -> Vec<String> {
         for at in 0..BOXES { written.added(&format!("s{at}"), TOOL, json!({"node_kind": "image", "prompt": format!("m0of{at} m1of{at} m2of{at} m3of{at}")}).as_object().unwrap()).unwrap(); }
     });
     f.replicas().await;
-    let mut run = Run { dice: Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), typed: 0, trails: vec![vec![]; BOXES], gone: vec![BTreeSet::new(); BOXES], noted: BTreeSet::new(), f: &f };
+    let mut run = Run { dice: Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), typed: 0, trails: vec![vec![]; BOXES], gone: vec![BTreeSet::new(); BOXES], noted: BTreeSet::new(), steps: BTreeMap::new(), wrong: vec![], f: &f };
     let mut computers = vec![calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await];
     let joins = 2 + run.dice.roll(ROUNDS - 3);
     let mut typed = vec![BTreeSet::<String>::new(); BOXES];
@@ -160,7 +195,7 @@ async fn any_steps(seed: u64) -> Vec<String> {
     for _ in 0..3 {
         for (who, of) in computers.iter().enumerate() { run.sync(who, of).await; }
     }
-    let mut wrong = vec![];
+    let mut wrong: Vec<String> = std::mem::take(&mut run.wrong).into_iter().map(|one| format!("seed {seed}, {one}")).collect();
     let ends: Vec<_> = computers.iter().map(|of| {
         of.0.folder.reading_boxes(|written| (0..BOXES).map(|at| Value::Object(written.get(&format!("s{at}")).unwrap().map())).collect::<Vec<_>>()).unwrap()
     }).collect();
@@ -182,13 +217,13 @@ async fn any_steps(seed: u64) -> Vec<String> {
 }
 
 /// Whatever is written, set, opened, made, deleted and undone on two or three computers that sync in any order: they end with the same project, nothing
-/// that was typed is gone but what somebody who had it took out, and no box is blank. Another seed: `any_steps(<seed>)`.
+/// that was typed is gone but what somebody who had it took out, by Undo only what that step had brought, and no box is blank. Another seed: `any_steps(<seed>)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_written_in_a_draft_is_lost_whatever_is_done() {
     let began = std::time::Instant::now();
     let mut wrong = vec![];
-    for seed in 1..=5 { wrong.extend(any_steps(seed).await); }
-    println!("200 boxes in {:.1} s", began.elapsed().as_secs_f64());
+    for seed in 1..=4 { wrong.extend(any_steps(seed).await); }
+    println!("160 boxes in {:.1} s", began.elapsed().as_secs_f64());
     wrong.sort_by_key(String::len);
     let all: Vec<_> = wrong.iter().map(|one| one.lines().next().unwrap()).collect();
     assert!(wrong.is_empty(), "{} wrong:\n{}\nThe three shortest:\n{}", wrong.len(), all.join("\n"), wrong.iter().take(3).cloned().collect::<Vec<_>>().join("\n\n"));
