@@ -16,6 +16,7 @@ members = [
     "crates/cozy-runtime",
     "crates/cozy-sdk",
     "crates/cozy-wasm-host",
+    "crates/cozy-web-crypto",
     "crates/workflows/character",
     "crates/cozytensors",
     "crates/engine",
@@ -71,6 +72,7 @@ cozy-package = { path = "crates/cozy-package" }
 cozy-plugin-spec = { path = "crates/cozy-plugin-spec" }
 cozy-sdk = { path = "crates/cozy-sdk" }
 cozy-wasm-host = { path = "crates/cozy-wasm-host", default-features = false }
+cozy-web-crypto = { path = "crates/cozy-web-crypto" }
 cozytensors = { path = "crates/cozytensors" }
 executor-api = { path = "crates/executor-api" }
 needs = { path = "crates/needs" }
