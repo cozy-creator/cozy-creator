@@ -1266,6 +1266,9 @@ impl Machines {
                         (seen.boot, seen.attempt) = (boot, attempt(&rental));
                     }
                     self.calcifer.machine_changed();
+                    if rental.parked {
+                        self.sleeps(&row.name);
+                    }
                     if gone(&rental.state) {
                         return self.ended(&row.name, &cause(&rental));
                     }
@@ -1327,6 +1330,10 @@ impl Machines {
             self.calcifer.touch(name);
             return Some(Word::Closing(reason));
         }
+        if rental.parked {
+            self.sleeps(name);
+            return Some(Word::Asleep);
+        }
         match endpoint(&rental) {
             Some(endpoint) if row.endpoint.as_ref() != Some(&endpoint) => {
                 row.endpoint = Some(endpoint);
@@ -1341,14 +1348,17 @@ impl Machines {
             None if rental.state == "ready" => Some(Word::Up),
             // Its Hub is placing it on another host (th-405: its host's link measured under the floor). The address it had is no
             // machine's now: what that host held returns to Calcifer's queue, and its new boot is followed to its new address.
-            None if row.endpoint.is_some() && rental.boot.as_ref().is_some_and(|boot| boot.replanned_from.is_some()) => {
+            // One that was asleep held nothing there: the runs that woke it wait on.
+            None if row.endpoint.is_some() && (self.asleep(name) || rental.boot.as_ref().is_some_and(|boot| boot.replanned_from.is_some())) => {
                 (row.endpoint, row.state) = (None, MachineState::Booting);
                 if let Err(e) = self.calcifer.put_machine(&row) {
                     warn!(machine = name, "recording that its Hub is placing it on another host: {e}");
                     return Some(Word::Booting);
                 }
                 self.rebooting(name, boot_phase(&rental), attempt(&rental));
-                if let Err(e) = self.calcifer.machine_replaced(name, &replaced_why(name, &rental)) {
+                if self.asleep(name) {
+                    self.calcifer.clear_link(name);
+                } else if let Err(e) = self.calcifer.machine_replaced(name, &replaced_why(name, &rental)) {
                     warn!(machine = name, "returning what its last host held to the queue: {e}");
                 }
                 self.follow_boot(row);
@@ -2026,6 +2036,8 @@ pub(crate) enum Word {
     Moved,
     /// Its Hub says its provider has not stopped it.
     Up,
+    /// No machine runs for it until somebody asks for it.
+    Asleep,
     /// Its Hub says it is on its way, with no address yet.
     Booting,
     /// Its Hub is placing it on another host: the address it had is forgotten, its runs are back in the queue, and its boot is

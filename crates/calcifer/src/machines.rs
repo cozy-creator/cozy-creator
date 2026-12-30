@@ -155,6 +155,11 @@ pub(crate) struct Seen {
     unanswered: Option<Unanswered>,
     /// When it was last said to be unreachable.
     failed: Option<tokio::time::Instant>,
+    /// Its Hub said that no machine runs for it until somebody asks, and it hasn't answered since.
+    asleep: bool,
+    /// When this computer last asked its Hub for it, and why that refused.
+    woken: Option<tokio::time::Instant>,
+    not_woken: Option<String>,
 }
 
 /// A machine connected that didn't answer its frame: the attempts so far, and whether every one went unanswered.
@@ -176,6 +181,8 @@ const STATUS_AGAIN: Duration = Duration::from_secs(60);
 /// How often this computer vouches for a rental to its Hub while a run of its is live there (cl-977): a third of the Hub's 15-minute
 /// window, so two can be lost.
 const VOUCH_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often a rental's Hub is asked for its machine while a run waits for it: a third of what the Hub forgets an ask after.
+pub(crate) const WAKE_EVERY: Duration = Duration::from_secs(60);
 /// The least time between asks of a machine that couldn't say its GPU use (`follow_gpus`).
 const GPUS_AGAIN: Duration = Duration::from_secs(1);
 
@@ -1918,7 +1925,7 @@ impl Machines {
         }
         let (mut held, mut activity, mut finished, mut queue) = (vec![], vec![], vec![], vec![]);
         // Copied under the lock and worked out after it: a picture never holds up what a machine's Status says.
-        let seen = lock(&self.seen).get(&row.name).map(|seen| Seen { frame: seen.frame.clone(), boot: seen.boot.clone(), attempt: seen.attempt.clone(), unreachable: seen.unreachable.clone(), silent: seen.silent.clone(), vouched: seen.vouched.clone(), unanswered: seen.unanswered, ..*seen });
+        let seen = lock(&self.seen).get(&row.name).map(|seen| Seen { frame: seen.frame.clone(), boot: seen.boot.clone(), attempt: seen.attempt.clone(), unreachable: seen.unreachable.clone(), silent: seen.silent.clone(), vouched: seen.vouched.clone(), unanswered: seen.unanswered, not_woken: seen.not_woken.clone(), ..*seen });
         if let Some(seen) = seen {
             if seen.stopped {
                 machine.state = MachineState::Stopped;
@@ -2522,7 +2529,9 @@ impl Machines {
             }
             let ask = kind == MachineKind::Rental && (closing || unreachable);
             if ask && tokio::time::Instant::now() >= hub_at {
-                hub_pause = (hub_pause * 2).clamp(Duration::from_secs(5), Duration::from_secs(60));
+                // One that's being woken is looked at more often: somebody waits for it.
+                let most = if self.waking(&name) { 10 } else { 60 };
+                hub_pause = (hub_pause * 2).clamp(Duration::from_secs(5), Duration::from_secs(most));
                 hub_at = tokio::time::Instant::now() + hub_pause;
                 if let Some(Word::Gone(_) | Word::Moved | Word::Replaced) = self.hub_word(&name).await {
                     return;
@@ -2646,6 +2655,7 @@ impl Machines {
             seen.since = None;
             seen.silent = None;
             seen.unanswered = None;
+            (seen.asleep, seen.woken, seen.not_woken) = (false, None, None);
             (seen.unreachable.take().is_some(), ready)
         };
         if installed {
@@ -2771,6 +2781,55 @@ impl Machines {
     /// `name` was asked and gave no answer, connected or not, and has given none since.
     pub(crate) fn no_answer(&self, name: &str) -> bool { lock(&self.seen).get(name).is_some_and(|seen| seen.unreachable.is_some()) }
 
+    /// Whether rental `name` is asleep or on its way up from that, here or on another host.
+    pub(crate) fn asleep(&self, name: &str) -> bool { lock(&self.seen).get(name).is_some_and(|seen| seen.asleep) }
+
+    /// Whether this computer has asked for it lately.
+    fn waking(&self, name: &str) -> bool {
+        lock(&self.seen).get(name).is_some_and(|seen| seen.woken.is_some_and(|at| at.elapsed() < 2 * WAKE_EVERY))
+    }
+
+    /// Its Hub said that rental `name` is asleep. It counts as that until it answers itself, or ends.
+    pub(crate) fn sleeps(&self, name: &str) {
+        let told = std::mem::replace(&mut lock(&self.seen).entry(name.to_owned()).or_default().asleep, true);
+        if !told {
+            self.calcifer.touch(name);
+        }
+    }
+
+    /// Why its Hub refused to wake rental `name` when it was last asked.
+    pub(crate) fn not_woken(&self, name: &str) -> Option<String> { lock(&self.seen).get(name)?.not_woken.clone() }
+
+    /// Asks the Hub for rental `name`'s machine, unless this computer has just done so. Whoever waits for it calls this every `WAKE_EVERY`.
+    pub(crate) fn wake(self: &Arc<Self>, name: &str) {
+        let Ok(Some(row)) = self.store().machine(name) else { return };
+        let Some(rental) = row.rental_id.clone() else { return };
+        {
+            let mut seen = lock(&self.seen);
+            let seen = seen.entry(name.to_owned()).or_default();
+            if seen.woken.is_some_and(|at| at.elapsed() < WAKE_EVERY / 2) {
+                return;
+            }
+            seen.woken = Some(tokio::time::Instant::now());
+        }
+        let (me, name) = (self.clone(), name.to_owned());
+        self.spawn(async move {
+            let woken = match me.hubs.client(&row.hub) {
+                Ok(client) => client.wake_rental(&rental).await.map_err(|e| hub_refusal(&row.hub, e)),
+                Err(e) => Err(e),
+            };
+            let refused = woken.err().map(|e| e.message.clone());
+            let changed = {
+                let mut seen = lock(&me.seen);
+                let seen = seen.entry(name.clone()).or_default();
+                std::mem::replace(&mut seen.not_woken, refused.clone()) != refused
+            };
+            if changed {
+                me.calcifer.touch(&name);
+            }
+        });
+    }
+
     /// Why `name` isn't answering its frame, and whether it answered none of its attempts (no job waits for it); none while it answers.
     pub(crate) fn not_answering(&self, name: &str) -> Option<(String, bool)> {
         let seen = lock(&self.seen);
@@ -2872,7 +2931,11 @@ impl Machines {
     /// A rental its Hub is placing on another host (th-405): what its last host said is forgotten, and it shows its new boot.
     pub(crate) fn rebooting(&self, name: &str, boot: Option<String>, attempt: Option<wire::Attempt>) {
         self.calcifer.observe_downloads(name, &[]);
-        lock(&self.seen).insert(name.to_owned(), Seen { boot, attempt, ..Default::default() });
+        {
+            let mut seen = lock(&self.seen);
+            let seen = seen.entry(name.to_owned()).or_default();
+            *seen = Seen { boot, attempt, asleep: seen.asleep, woken: seen.woken, ..Default::default() };
+        }
         self.calcifer.machine_changed();
     }
 
@@ -3020,7 +3083,8 @@ impl Machines {
         match word {
             Some(Word::Gone(cause)) => return Err(ended_refusal(&name, &cause)),
             Some(Word::Closing(reason)) => return Err(closing_refusal(&name, &reason)),
-            Some(Word::Moved | Word::Booting | Word::Replaced) => return Ok(()),
+            // One asleep takes the run, which wakes it.
+            Some(Word::Moved | Word::Booting | Word::Replaced | Word::Asleep) => return Ok(()),
             Some(Word::Up) | None => {}
         }
         // Its stream's failure may have been a moment's: one connect of its own.
