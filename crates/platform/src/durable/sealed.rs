@@ -25,6 +25,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// This program's SQLite keeps what it sorts or puts aside for a while in memory, for every database and whatever a connection asks for.
+/// The repository's .cargo/config.toml builds it so, and nothing is built without that.
+const _: &str = env!("LIBSQLITE3_FLAGS", "build from the repository, whose .cargo/config.toml sets this");
+
 const BLOCK: i64 = 4096;
 /// How much room a log takes at a time.
 const STEP: i64 = 16 * BLOCK;
