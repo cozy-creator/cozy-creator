@@ -1,5 +1,5 @@
 //! The `cozy` binary dispatches to its roles: CLI verbs, `calcifer`, `machine serve`,
-//! the hidden `__cozy_runtime` GPU worker subcommand (`#4429`), and the hidden
+//! the hidden `__gpu_worker` GPU worker subcommand (`#4429`), and the hidden
 //! `__cozy_wasm_gpu_worker` process-isolated custom-GPU-kernel worker (`#4591`).
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -20,27 +20,27 @@ fn main() -> std::process::ExitCode {
     let mut peek_args = raw_args.peekable();
     if peek_args
         .peek()
-        .is_some_and(|arg| arg.to_str() == Some(cozy_runtime::MULTI_CALL_SUBCOMMAND))
+        .is_some_and(|arg| arg.to_str() == Some(gpu_worker::MULTI_CALL_SUBCOMMAND))
     {
         let _ = peek_args.next();
-        return cozy_runtime::run_from_args(peek_args);
+        return gpu_worker::run_from_args(peek_args);
     }
     if peek_args
         .peek()
-        .is_some_and(|arg| arg.to_str() == Some(cozy_runtime::WASM_GPU_WORKER_SUBCOMMAND))
+        .is_some_and(|arg| arg.to_str() == Some(gpu_worker::WASM_GPU_WORKER_SUBCOMMAND))
     {
         let _ = peek_args.next();
-        return cozy_runtime::run_wasm_gpu_worker_from_args(peek_args);
+        return gpu_worker::run_wasm_gpu_worker_from_args(peek_args);
     }
     // Where this cozy started from, before an update can rename another build over it (cl-981); `machine serve` says a failure.
     let _ = platform::exe::record(api::version());
-    // This binary embeds `cozy-runtime` behind `__cozy_runtime`, so Engine may fall back to it when no standalone override exists (#4429).
-    engine::enable_multi_call_runtime();
+    // This binary embeds `gpu-worker` behind `__gpu_worker`, so Engine may fall back to it when no standalone override exists (#4429).
+    runtime::enable_multi_call_runtime();
     // Built-in manifests and typed `Request::spawn` child calls share the one verified
     // `OperationDescriptor::schema_hash` the runtime's own registry generates.
-    api::builtins::schema_hashes_from(cozy_runtime::builtin_schema_hashes);
+    api::builtins::schema_hashes_from(gpu_worker::builtin_schema_hashes);
     // A request that its package refuses ends before anything is downloaded for it (cr-760).
-    api::builtins::asked_through(cozy_runtime::refuses);
+    api::builtins::asked_through(gpu_worker::refuses);
     let args: Vec<std::ffi::OsString> = peek_args.collect();
     let words: Vec<&std::ffi::OsString> = args.iter().filter(|arg| *arg != "--json" && !api::env::is_cleaned_mark(arg)).collect();
     match words.as_slice() {
@@ -61,12 +61,12 @@ fn main() -> std::process::ExitCode {
             machine(std::iter::once(*role).chain(rest.iter().copied()).cloned())
         }
         // The machine's own process opening its GPUs (cl-977); not for people.
-        [noun, role, rest @ ..] if *noun == "machine" && *role == "probe-gpus" => engine::serve::probe_gpus(rest.iter().copied().cloned()),
+        [noun, role, rest @ ..] if *noun == "machine" && *role == "probe-gpus" => runtime::serve::probe_gpus(rest.iter().copied().cloned()),
         _ => cli::main(calcifer::notices()),
     }
 }
 
 /// `machine serve`'s arguments, from `serve` on.
 fn machine(args: impl Iterator<Item = std::ffi::OsString>) -> std::process::ExitCode {
-    engine::serve::main(args)
+    runtime::serve::main(args)
 }

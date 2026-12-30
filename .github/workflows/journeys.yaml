@@ -631,7 +631,7 @@ jobs:
                 ;;
             esac
           fi
-          "$COZY_BIN" __cozy_runtime --print-kernel-pins \
+          "$COZY_BIN" __gpu_worker --print-kernel-pins \
             | jq -e '.strict == true and (.pins | length) >= 8' >/dev/null \
             || { echo "::error::GPU candidate cozy binary does not carry strict compiled-in KERNEL_PINS"; exit 1; }
           SIDECAR_ARG=""
@@ -828,7 +828,7 @@ jobs:
           expected_ver=$("$COZY_BIN" --version | awk 'NR==1 {sub(/^cozy[[:space:]]+/, ""); print}')
           [ -n "$expected_ver" ] || { echo "::error::failed to read candidate engine version from $COZY_BIN --version"; exit 1; }
 
-          pins_out=$("$COZY_BIN" __cozy_runtime --print-kernel-pins)
+          pins_out=$("$COZY_BIN" __gpu_worker --print-kernel-pins)
           jq -e '.strict == true and (.pins | length) >= 8' <<< "$pins_out" >/dev/null \
             || { echo "::error::candidate $COZY_BIN does not carry strict compiled-in KERNEL_PINS"; exit 1; }
           expected_schema_hash=$(jq -r '.sidecar_schema_hash // .kernel_schema_hash // .schema_hash // empty' <<< "$pins_out")

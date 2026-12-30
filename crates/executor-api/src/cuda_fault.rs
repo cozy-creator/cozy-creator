@@ -3,7 +3,7 @@
 //! Once a CUDA context hits a sticky fatal fault (`CUDA_ERROR_ILLEGAL_ADDRESS`,
 //! `CUDA_ERROR_LAUNCH_FAILED`, `CUDA_ERROR_ECC_UNCORRECTABLE`, `CUDA_ERROR_LAUNCH_TIMEOUT`,
 //! `CUDA_ERROR_INVALID_ADDRESS_SPACE`, NVIDIA `Xid`, etc.), every subsequent CUDA driver call in
-//! that OS process fails permanently until process exit. Both `cozy-runtime` and `engine` share
+//! that OS process fails permanently until process exit. Both `gpu-worker` and `runtime` share
 //! this single source of truth so error classification and worker/daemon recycling stay strictly
 //! consistent.
 

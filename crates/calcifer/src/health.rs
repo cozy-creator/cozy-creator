@@ -49,7 +49,7 @@ pub(crate) fn install(home: &Home, diagnostics: bool, engine_logs: Option<&std::
             .with_filter(tracing_subscriber::filter::LevelFilter::WARN)
     });
     let engine = engine_logs.and_then(|dir| {
-        engine::config::log_layer(dir)
+        runtime::config::log_layer(dir)
             .map_err(|e| eprintln!("engine: no log file in {}: {e}", dir.display()))
             .ok()
     });

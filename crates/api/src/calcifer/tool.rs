@@ -1061,7 +1061,7 @@ pub fn retired_option_remedy(field: &str) -> &'static str {
 }
 
 /// Documented host/runtime envelope fields accepted alongside a callable's declared request
-/// schema across Calcifer, Engine, and `cozy-runtime` (`Owner decision 2026-12-22 / cr-455`).
+/// schema across Calcifer, Engine, and `gpu-worker` (`Owner decision 2026-12-22 / cr-455`).
 pub const RUNTIME_ENVELOPE_FIELDS: &[&str] = &[
     "profile",
     "attention_backend",

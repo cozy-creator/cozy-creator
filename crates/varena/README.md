@@ -2,7 +2,7 @@
 
 Varena is Cozy's pure-Rust GPU memory manager targeting the CUDA Driver API (2 MiB VMM slabs) and
 Apple Silicon Metal unified memory (`MTLResourceStorageModeShared`), statically linked by `strassen`
-and `cozy-runtime` (with pure-CPU `varena::ledger`, `host_cache`, `regime`, and `hooks` available
+and `gpu-worker` (with pure-CPU `varena::ledger`, `host_cache`, `regime`, and `hooks` available
 under `default-features = false`). See [ARCHITECTURE.md](ARCHITECTURE.md) for crate boundaries and
 [`docs/DESIGN.md` §4](../../docs/DESIGN.md#4-unified-vram-management-varenagpumemorymanager) for the
 full design specification.
@@ -49,7 +49,7 @@ ever calling `cuCtxSynchronize()`:
    plan first (Belady `LoopPlan`, fallback LRU), with active-loop fence pacing before disturbing
    caches.
 3. **`Rung3IdleScratchAndEphemera`:** Trim idle unprotected `ScratchArena` tails and invoke
-   `HookPriority::WarmCache` hooks registered by `cozy-runtime` (captured graphs, cuDNN scratch, cuBLAS
+   `HookPriority::WarmCache` hooks registered by `gpu-worker` (captured graphs, cuDNN scratch, cuBLAS
    workspace, LoRA caches, shared VAE).
 4. **`Rung4FenceWaitAndRetry`:** Wait on individual in-flight retirement fences (quarantining on any
    driver event error) and invoke `HookPriority::LastResort` hooks.

@@ -43,7 +43,7 @@ impl Drop for StandaloneDropSignal {
 }
 struct StandaloneWriter {
     /// Declared before `_signal` so `StoreWriter` drops before waking waiting `store()` callers.
-    writer: engine::in_process::SharedStoreWriter,
+    writer: runtime::in_process::SharedStoreWriter,
     _signal: StandaloneDropSignal,
 }
 type StandaloneSlot = (PathBuf, Weak<StandaloneWriter>, Arc<(Mutex<bool>, Condvar)>);
@@ -51,7 +51,7 @@ type StandaloneSlot = (PathBuf, Weak<StandaloneWriter>, Arc<(Mutex<bool>, Condva
 /// Who writes this computer's store: one at a time.
 #[derive(Default)]
 struct Writing {
-    machine: Option<engine::in_process::SharedStoreWriter>,
+    machine: Option<runtime::in_process::SharedStoreWriter>,
     /// The writer of a machine that is stopping: whoever still has it shares it.
     leaving: Weak<Mutex<StoreWriter>>,
     standalone: Option<StandaloneSlot>,
@@ -72,7 +72,7 @@ static MOVED: Condvar = Condvar::new();
 
 fn writing() -> std::sync::MutexGuard<'static, Writing> { WRITING.lock().unwrap_or_else(|e| e.into_inner()) }
 
-pub(crate) fn attach_shared_writer(writer: engine::in_process::SharedStoreWriter) {
+pub(crate) fn attach_shared_writer(writer: runtime::in_process::SharedStoreWriter) {
     let mut now = writing();
     (now.machine, now.leaving, now.standalone) = (Some(writer), Weak::new(), None);
     now.moves(false);
@@ -84,7 +84,7 @@ pub(crate) struct Handover;
 
 impl Handover {
     /// `leaving` is the writer of the machine that stops. Blocks until nothing here writes without a machine.
-    pub(crate) fn begin(leaving: Option<engine::in_process::SharedStoreWriter>) -> Self {
+    pub(crate) fn begin(leaving: Option<runtime::in_process::SharedStoreWriter>) -> Self {
         let (detached, standalone) = {
             let mut now = writing();
             now.moves(true);
@@ -114,22 +114,22 @@ fn wait_closed(closed: &(Mutex<bool>, Condvar)) {
     while !*done { done = closed.1.wait(done).unwrap_or_else(|e| e.into_inner()); }
 }
 #[cfg(test)]
-pub(crate) fn is_shared_writer(writer: &engine::in_process::SharedStoreWriter) -> bool {
+pub(crate) fn is_shared_writer(writer: &runtime::in_process::SharedStoreWriter) -> bool {
     writing().machine.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, writer))
 }
-fn shared_writer() -> Option<engine::in_process::SharedStoreWriter> { writing().machine.clone() }
+fn shared_writer() -> Option<runtime::in_process::SharedStoreWriter> { writing().machine.clone() }
 
 #[derive(Clone)]
 pub(crate) struct StoreHandle {
     /// Declared before `writer` so its cloned `Store`/`Arc<OwnerLock>` drops before the final
     /// `SharedStoreWriter` strong ref releases `<store>/owner.lock`.
     handle: WriterHandle,
-    writer: engine::in_process::SharedStoreWriter,
+    writer: runtime::in_process::SharedStoreWriter,
     _standalone: Option<Arc<StandaloneWriter>>,
 }
 
 impl StoreHandle {
-    fn from_shared(writer: engine::in_process::SharedStoreWriter) -> Self {
+    fn from_shared(writer: runtime::in_process::SharedStoreWriter) -> Self {
         let handle = writer.lock().unwrap_or_else(|e| e.into_inner()).handle();
         Self { handle, writer, _standalone: None }
     }
@@ -390,7 +390,7 @@ fn store_at(root: PathBuf) -> Result<StoreHandle, Error> {
         now = MOVED.wait(now).unwrap_or_else(|e| e.into_inner());
     }
     let handle = open_active_writer(root.clone()).map_err(unusable)?;
-    engine::in_process::share(handle.store(), None);
+    runtime::in_process::share(handle.store(), None);
     let closed = Arc::new((Mutex::new(false), Condvar::new()));
     let standalone = Arc::new(StandaloneWriter { writer: Arc::clone(&handle.writer), _signal: StandaloneDropSignal(Arc::clone(&closed)) });
     now.standalone = Some((root, Arc::downgrade(&standalone), closed));
@@ -1000,7 +1000,7 @@ mod writer_ownership_tests {
     #[tokio::test]
     async fn in_process_short_disk_upload_does_not_deadlock_store_writer() {
         use api::machine::capability::MlDsa65Keypair;
-        use engine::in_process::{InProcessMachine, LocalBootOptions};
+        use runtime::in_process::{InProcessMachine, LocalBootOptions};
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -1098,7 +1098,7 @@ mod writer_ownership_tests {
         raw_writer
             .complete_reconciliation(&BTreeSet::new(), &BTreeSet::new())
             .unwrap();
-        let writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(raw_writer));
+        let writer: runtime::in_process::SharedStoreWriter = Arc::new(Mutex::new(raw_writer));
         let handle = StoreHandle::from_shared(writer.clone());
 
         // Simulate `Service::reclaim_for` -> `free_executor_holds` -> `release_store_leases`,
@@ -1147,7 +1147,7 @@ mod writer_ownership_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut raw = StoreWriter::open_exclusive(dir.path()).unwrap();
         raw.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
-        let writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(raw));
+        let writer: runtime::in_process::SharedStoreWriter = Arc::new(Mutex::new(raw));
         let handle = StoreHandle::from_shared(writer);
 
         // 1. `hold_with` pins the admitted blob atomically under `gc_read` until `used()` lands.
@@ -1240,7 +1240,7 @@ mod writer_ownership_tests {
         //    panicked): store() must NOT hand out the stopped writer.
         let mut old_raw = StoreWriter::open_exclusive(dir.path().join("old-machine-store")).unwrap();
         old_raw.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
-        let old_writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(old_raw));
+        let old_writer: runtime::in_process::SharedStoreWriter = Arc::new(Mutex::new(old_raw));
         attach_shared_writer(Arc::clone(&old_writer));
 
         let handover = Handover::begin(Some(Arc::clone(&old_writer)));
@@ -1266,7 +1266,7 @@ mod writer_ownership_tests {
         let default_root = store_root().unwrap();
         let mut same_raw = StoreWriter::open_exclusive(&default_root).unwrap();
         same_raw.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
-        let same_writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(same_raw));
+        let same_writer: runtime::in_process::SharedStoreWriter = Arc::new(Mutex::new(same_raw));
         attach_shared_writer(Arc::clone(&same_writer));
         let handover = Handover::begin(Some(Arc::clone(&same_writer)));
         drop(handover);
@@ -1280,10 +1280,10 @@ mod writer_ownership_tests {
         // 3. attach_shared_writer() also clears `leaving` immediately.
         let mut w_a = StoreWriter::open_exclusive(dir.path().join("writer-a")).unwrap();
         w_a.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
-        let w_a: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(w_a));
+        let w_a: runtime::in_process::SharedStoreWriter = Arc::new(Mutex::new(w_a));
         let mut w_b = StoreWriter::open_exclusive(dir.path().join("writer-b")).unwrap();
         w_b.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
-        let w_b: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(w_b));
+        let w_b: runtime::in_process::SharedStoreWriter = Arc::new(Mutex::new(w_b));
 
         attach_shared_writer(Arc::clone(&w_a));
         let _handover = Handover::begin(Some(Arc::clone(&w_a)));

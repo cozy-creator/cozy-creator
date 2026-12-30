@@ -9,17 +9,17 @@ git grep -nE '\bunsafe ?(\{|fn |impl |extern |\()' -- '*.rs' | grep -vE '^[^:]+:
   | diff -u <(grep -v '^#' unsafe-boundaries.txt | sort) -
 
 # Owner decision (2026-12-17, cr-368): Structural VRAM reclamation lockdown.
-# - Model crates (`crates/models/`) and model apps (`crates/cozy-runtime/src/*_app.rs`) must NEVER
+# - Model crates (`crates/models/`) and model apps (`crates/gpu-worker/src/*_app.rs`) must NEVER
 #   invoke `reclaim_idle`, `reclaim_gpu_idle`, `reclaim_device_vram*`, or `reclaim_driver_room`;
-#   all VRAM reclamation in `cozy-runtime` routes exclusively through
-#   `crates/cozy-runtime/src/vram_authority.rs`.
-# - No crate outside `crates/cozy-runtime/src/vram_authority.rs` and `crates/varena/` may call
+#   all VRAM reclamation in `gpu-worker` routes exclusively through
+#   `crates/gpu-worker/src/vram_authority.rs`.
+# - No crate outside `crates/gpu-worker/src/vram_authority.rs` and `crates/varena/` may call
 #   `varena::reclaim_idle`.
 # - `reclaim_driver_room` and `strassen::internal::alloc` must remain absent workspace-wide.
 vram_reclaim_violations="$(
   git grep -nE '\b(reclaim_idle|reclaim_gpu_idle|reclaim_device_vram|reclaim_device_vram_with_cudnn|reclaim_driver_room)\b' -- \
     'crates/models/*.rs' \
-    'crates/cozy-runtime/src/*_app.rs' \
+    'crates/gpu-worker/src/*_app.rs' \
     | grep -vE '^[^:]+:[0-9]+:\s*//' || true
 )"
 if [[ -n "$vram_reclaim_violations" ]]; then
@@ -31,7 +31,7 @@ fi
 workspace_reclaim_violations="$(
   git grep -nE 'varena::reclaim_idle|\binternal::alloc\b|\breclaim_driver_room\b' -- \
     'crates/*.rs' \
-    ':!crates/cozy-runtime/src/vram_authority.rs' \
+    ':!crates/gpu-worker/src/vram_authority.rs' \
     ':!crates/varena/*' \
     | grep -vE '^[^:]+:[0-9]+:\s*//' || true
 )"

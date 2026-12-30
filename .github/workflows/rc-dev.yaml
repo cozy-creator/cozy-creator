@@ -1,7 +1,7 @@
 name: rc-dev
 # The open RC's unified `cozy` binary for dev homes and pods (cl-922, #4429): each push to
 # rc/<x.y.z> builds the Linux x86_64 unified `cozy` binary (Engine, Calcifer + embedded `web/`,
-# CLI, and `cozy-runtime` / `strassen` / `crates/models/*`), dev-build.yaml's build
+# CLI, and `gpu-worker` / `strassen` / `crates/models/*`), dev-build.yaml's build
 # (cozy <x.y.z>-rc.<N>+g<sha8>), and puts
 # it on the rolling GitHub prerelease `rc-<x.y.z>`, never latest, beside the newest earlier builds of each kind (KEEP of each), so
 # what a lock or a machine took minutes before still resolves. Its SHA256SUMS names every file there, the newest build of each kind first: each reader (Calcifer,
@@ -156,7 +156,7 @@ jobs:
           }
           build= runner=
           deps=$(closure cozy)
-          if moved cozy $deps crates/cozy-runtime crates/strassen crates/strassen-kernels crates/models crates/calcifer crates/engine; then
+          if moved cozy $deps crates/gpu-worker crates/strassen crates/strassen-kernels crates/models crates/calcifer crates/runtime; then
             build=cozy runner=linux-x64-16core
           elif moved cozy web; then
             build=cozy
@@ -468,7 +468,7 @@ jobs:
                 exit 1
               fi
             fi
-            "$bin" __cozy_runtime --print-kernel-pins | jq -e '.strict == true and (.pins | length) >= 8' >/dev/null \
+            "$bin" __gpu_worker --print-kernel-pins | jq -e '.strict == true and (.pins | length) >= 8' >/dev/null \
               || { echo "::error::RC cozy binary does not carry strict compiled-in KERNEL_PINS"; exit 1; }
             cozy_asset="cozy-$version-linux-x86_64"
             cp "$bin" "up/$cozy_asset"

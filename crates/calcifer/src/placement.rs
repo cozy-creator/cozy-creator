@@ -1025,7 +1025,7 @@ fn most_urgent(store: &crate::store::Store, machine: &str) -> v1::Priority {
 
 /// Why the built-in `package` won't do `request`, as `function`'s worker would say it once everything is downloaded (cr-760).
 pub(crate) fn request_refused(package: &str, function: &str, attention_kernel: &str, request: &serde_json::Value, files: &[v1::InputFile]) -> Option<v1::Reason> {
-    let message = engine::request_refused(package, function, attention_kernel, request, files)?;
+    let message = runtime::request_refused(package, function, attention_kernel, request, files)?;
     Some(v1::Reason { code: "invalid_request".into(), message, origin: "request".into(), ..Default::default() })
 }
 

@@ -655,7 +655,7 @@ where
 /// required by the `cozy` binary at `binary` for this host's detected local GPU(s) (`cr-404`).
 ///
 /// - CPU-only hosts: immediate no-op with zero network calls.
-/// - Queries `<binary> __cozy_runtime --print-kernel-pins` so the target `cozy` binary's exact
+/// - Queries `<binary> __gpu_worker --print-kernel-pins` so the target `cozy` binary's exact
 ///   pins are honored (never the old updater process's pins).
 /// - Stages and verifies every required kernel (`sha256` + header + `--check-sidecar-abi`) BEFORE
 ///   swapping any file on disk, reusing valid matching blobs from previous versioned sidecar dirs
@@ -707,7 +707,7 @@ where
 
     let mut pins_cmd = std::process::Command::new(candidate_binary);
     pins_cmd
-        .args(["__cozy_runtime", "--print-kernel-pins"])
+        .args(["__gpu_worker", "--print-kernel-pins"])
         .stdin(std::process::Stdio::null());
     let pins_out = platform::process::run_staged_command(&mut pins_cmd)
         .map_err(|e| local("query kernel pins from the new cozy binary", e))?;
@@ -717,7 +717,7 @@ where
             Kind::Validation,
             "kernel_pins_probe_failed",
             format!(
-                "{} __cozy_runtime --print-kernel-pins failed: {}",
+                "{} __gpu_worker --print-kernel-pins failed: {}",
                 candidate_binary.display(),
                 stderr.trim()
             ),
@@ -1301,7 +1301,7 @@ fn validate_pinned_kernel_file(
         return Ok(());
     }
     let mut cmd = std::process::Command::new(binary);
-    cmd.args(["__cozy_runtime", "--check-sidecar-abi"])
+    cmd.args(["__gpu_worker", "--check-sidecar-abi"])
         .arg(path)
         .stdin(std::process::Stdio::null());
     if !lib_dirs.is_empty() {
@@ -1696,13 +1696,13 @@ mod tests {
                echo \"cozy {version}\"\n\
                exit 0\n\
              fi\n\
-             if [ \"$1\" = \"__cozy_runtime\" ] && [ \"$2\" = \"--print-kernel-pins\" ]; then\n\
+             if [ \"$1\" = \"__gpu_worker\" ] && [ \"$2\" = \"--print-kernel-pins\" ]; then\n\
                cat <<'JSON'\n\
 {pins_json}\n\
 JSON\n\
                exit 0\n\
              fi\n\
-             if [ \"$1\" = \"__cozy_runtime\" ] && [ \"$2\" = \"--check-sidecar-abi\" ]; then\n\
+             if [ \"$1\" = \"__gpu_worker\" ] && [ \"$2\" = \"--check-sidecar-abi\" ]; then\n\
                if [ \"{abi_exit}\" != \"0\" ]; then echo \"bad abi\" >&2; fi\n\
                exit {abi_exit}\n\
              fi\n\
