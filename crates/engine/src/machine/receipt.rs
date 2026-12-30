@@ -87,6 +87,14 @@ impl Readiness {
     }
 }
 
+/// What an earlier start measured is no word of this one's.
+pub(crate) fn forget(facts: &std::path::Path) -> io::Result<()> {
+    match fs::remove_file(facts) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// One accelerator as the Runtime and Hub name it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Gpu {
