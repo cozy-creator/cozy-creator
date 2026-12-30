@@ -77,13 +77,14 @@ on:
         required: false
         default: ""
       build_profile:
-        description: "Cargo build profile when not testing a release binary (release, rc-dev, or debug)"
+        description: "Cargo build profile when not testing a release binary; usual: debug without a GPU, as the RC's own runs, whose cache holds that alone, and rc-dev with one"
         type: choice
         options:
+          - usual
           - rc-dev
           - release
           - debug
-        default: rc-dev
+        default: usual
       candidate_sidecar:
         description: "Optional candidate Strassen sidecar tag (strassen-*) or HTTPS URL to install on the pod via --strassen"
         type: string
@@ -229,7 +230,7 @@ jobs:
           TAG: ${{ inputs.tag || '' }}
           RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
           RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
-          BUILD_PROFILE: ${{ inputs.build_profile || 'debug' }}
+          BUILD_PROFILE: ${{ inputs.build_profile != 'usual' && inputs.build_profile || 'debug' }}
         run: |
           set -euo pipefail
           CAND_DIR="$RUNNER_TEMP/candidate-bin"
@@ -372,7 +373,7 @@ jobs:
           TAG: ${{ inputs.tag || '' }}
           RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
           RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
-          BUILD_PROFILE: ${{ inputs.build_profile || 'debug' }}
+          BUILD_PROFILE: ${{ inputs.build_profile != 'usual' && inputs.build_profile || 'debug' }}
         run: |
           set -euo pipefail
           CAND_DIR="$RUNNER_TEMP/candidate-bin"
@@ -550,7 +551,7 @@ jobs:
           RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
           RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
           CANDIDATE_SIDECAR: ${{ inputs.candidate_sidecar || '' }}
-          BUILD_PROFILE: ${{ inputs.build_profile || 'rc-dev' }}
+          BUILD_PROFILE: ${{ inputs.build_profile != 'usual' && inputs.build_profile || 'rc-dev' }}
         run: |
           set -euo pipefail
           CAND_DIR="$RUNNER_TEMP/candidate-bin"
