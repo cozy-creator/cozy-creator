@@ -1,4 +1,4 @@
-import { expect, type Page, type TestInfo } from "@playwright/test"
+import { expect, type Locator, type Page, type TestInfo } from "@playwright/test"
 import { execFileSync } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
@@ -358,4 +358,16 @@ export async function sampleElementPixelStddev(page: Page, selector: string): Pr
     const variance = Math.max(0, sumSq / count - mean * mean)
     return { width: w, height: h, stddev: Math.sqrt(variance) }
   }, selector)
+}
+
+/** Where `on` is once it has stood still for three looks: what lands, or a window of another size, moves the page once more a moment later. */
+export async function still(on: Locator) {
+  let was = "", looks = 0
+  await expect.poll(async () => {
+    const now = JSON.stringify(await on.boundingBox())
+    looks = now !== "null" && now === was ? looks + 1 : 1
+    was = now
+    return looks
+  }, { intervals: [150] }).toBeGreaterThanOrEqual(3)
+  return JSON.parse(was) as { x: number; y: number; width: number; height: number }
 }

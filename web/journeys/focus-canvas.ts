@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_TOOL, waitForCanvasReady } from "./harness"
+import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_TOOL, waitForCanvasReady } from "./harness"
 import { AS_WRITTEN } from "./video-verify"
 
 const OTHER_IMAGE_MODEL = "qwen-image-2"
@@ -806,8 +806,8 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
 
     // A take let go on the settings goes into the words, as on the picture.
     await page.setViewportSize({ width: 1440, height: 900 })
-    const from = (await focus.locator('.take[data-take="2"]').boundingBox())!
-    const onto = (await focus.locator(".fs-panel > b").boundingBox())!
+    const onto = await still(focus.locator(".fs-panel > b"))
+    const from = await still(focus.locator('.take[data-take="2"]'))
     await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2)
     await page.mouse.down()
     await page.mouse.move(from.x - 60, from.y + from.height / 2, { steps: 6 })
