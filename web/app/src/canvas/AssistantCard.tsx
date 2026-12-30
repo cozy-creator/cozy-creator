@@ -64,12 +64,28 @@ const TOP = 112
 export function AssistantCard({ project }: { project: string }) {
   const store = useCanvasStore()
   const open = useSignal(store.assistantOpen)
-  const [height, setHeight] = useState(loadAssistantHeight)
+  // In a picture's Focus its column says where it stands and how high.
+  const room = useSignal(store.chatRoom)
+  const where = room ? "focus" : "canvas"
+  const [heights, setHeights] = useState(() => ({ canvas: loadAssistantHeight("canvas"), focus: loadAssistantHeight("focus") }))
+  const height = heights[where]
+  const setHeight = (height: number | undefined) => {
+    setHeights({ ...heights, [where]: height })
+    if (room) store.chatPulled.set(height)
+  }
   const [pulling, setPulling] = useState(false)
   const element = useRef<HTMLElement>(null)
-  const within = (wanted: number) => Math.round(Math.max(LEAST, Math.min(wanted, innerHeight - TOP - 64)))
+  // It's seen opening and shutting, and has any other height at once.
+  const [stands, setStands] = useState(open)
+  useEffect(() => {
+    const done = setTimeout(() => setStands(open), 320)
+    return () => clearTimeout(done)
+  }, [open])
+  const top = room?.top ?? TOP
+  const size: React.CSSProperties & Record<`--${string}`, string> = room ? { top, "--h": `${room.height}px` } : height ? { "--wanted": `${height}px` } : {}
+  const within = (wanted: number) => Math.round(Math.max(LEAST, Math.min(wanted, innerHeight - top - 64)))
   const pull = (event: PointerEvent<HTMLDivElement>) => {
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) setHeight(within(event.clientY - TOP))
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) setHeight(within(event.clientY - top))
   }
   const step = (event: KeyboardEvent<HTMLDivElement>) => {
     const by = event.key === "ArrowUp" ? -24 : event.key === "ArrowDown" ? 24 : 0
@@ -77,12 +93,12 @@ export function AssistantCard({ project }: { project: string }) {
     event.preventDefault()
     const next = within((element.current?.offsetHeight ?? LEAST) + by)
     setHeight(next)
-    saveAssistantHeight(next)
+    saveAssistantHeight(where, next)
   }
   const letGo = () => {
     if (!pulling) return
     setPulling(false)
-    saveAssistantHeight(height)
+    saveAssistantHeight(where, height)
   }
   return (
     <aside
@@ -90,9 +106,9 @@ export function AssistantCard({ project }: { project: string }) {
       className="assistant canvas-control"
       aria-label="Assistant"
       data-open={open || undefined}
-      data-pulling={pulling || undefined}
+      data-turning={stands !== open || undefined}
       inert={!open}
-      style={height ? { "--wanted": `${height}px` } as React.CSSProperties : undefined}
+      style={size}
       onKeyDown={(event) => {
         // Its keys aren't the canvas's, but for Undo.
         if (!(event.metaKey || event.ctrlKey) || !["z", "y"].includes(event.key.toLowerCase())) event.stopPropagation()
@@ -119,8 +135,8 @@ export function AssistantCard({ project }: { project: string }) {
         onPointerMove={pull}
         onLostPointerCapture={letGo}
         onDoubleClick={() => {
+          saveAssistantHeight(where, undefined)
           setHeight(undefined)
-          saveAssistantHeight(undefined)
         }}
         onKeyDown={step}
       />
