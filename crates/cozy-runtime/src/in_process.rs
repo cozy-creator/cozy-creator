@@ -2341,7 +2341,7 @@ impl SealedVaultWorkerServer {
     pub fn booting(dir: &Path, seed: [u8; 32]) -> io::Result<(String, tokio::task::AbortHandle)> {
         let layout = crate::machine::grant::Layout::new(&dir.join("root"), None);
         let lifetime = crate::machine::identity::open_as(&layout, Some(&crate::machine::own::Own::new(seed)))?;
-        let readiness = crate::machine::receipt::Readiness::open(None, true)?;
+        let readiness = crate::machine::receipt::Readiness::open(None, true, false)?;
         let leaf = crate::api::Leaf::machine(None, true, crate::api::auth::Keys::fixed(vec![]), lifetime, readiness)?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;

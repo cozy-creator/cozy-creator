@@ -1249,7 +1249,7 @@ mod tests {
     fn only_a_machine_that_keeps_nothing_says_that_its_rental_ends() {
         for (keeps, code) in [(false, "machine_released"), (true, "machine_sleeps")] {
             let dir = tempfile::tempdir().unwrap();
-            let lifecycle = Lifecycle::open(dir.path().join("idle.json"), true, true, 900_000).unwrap();
+            let lifecycle = Lifecycle::open(dir.path().join("idle.json"), true, true, 900_000, false).unwrap();
             lifecycle.sleeps.store(keeps, Ordering::Release);
             let late = now_ms() + 1_000_000;
             assert!(lifecycle.claim_at(late).unwrap() && lifecycle.released());
