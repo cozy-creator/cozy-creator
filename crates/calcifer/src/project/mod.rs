@@ -3538,7 +3538,7 @@ fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
                             let why = || version.without.iter().find(|left| name_key(&left.piece) == name_key(name)).map_or_else(|| "no longer in the project".to_owned(), |left| left.why.clone());
                             cut.and_then(|clip| Some(Files::from([("file".to_owned(), clip.sha256.clone()?)]))).ok_or_else(why)
                         };
-                        tools::timeline_now(version.clips.clone(), version.fps, files, lock)
+                        tools::timeline_now(version.clips.clone(), version.fps, version.fields.as_ref().unwrap_or(&Map::new()), files, lock)
                     }),
                     failure: version.failure.clone(),
                 })
@@ -3598,7 +3598,7 @@ fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
                 let why = || if doc.find(name).is_some() { "no version yet" } else { "no longer in the project" }.to_owned();
                 read.map(|read| read.files.clone()).ok_or_else(why)
             };
-            tools::timeline_now(tools::clips(&asset.inputs, &standing.reads), Canvas::of(&asset.inputs, &mut vec![]).fps, files, lock)
+            tools::timeline_now(tools::clips(&asset.inputs, &standing.reads), Canvas::of(&asset.inputs, &mut vec![]).fps, &asset.inputs, files, lock)
         }),
         rendering: None,
         unseen: vec![],
@@ -8448,14 +8448,14 @@ impl Walk {
         }
         tools::past_end(&mut pieces, canvas.fps);
         let project = self.project.clone();
-        let (cut, fps) = (name.to_owned(), canvas.fps);
+        let cut = name.to_owned();
         let written = async {
             let (_, ffprobe) = self.host.ffmpeg().await?;
             let access = vault::admit_work(&project).await?;
             tokio::task::spawn_blocking(move || {
                 // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
                 let _access = access.here();
-                tools::timeline(&ffprobe, &project.folder, &pieces, fps, &cut)
+                tools::timeline(&ffprobe, &project.folder, &pieces, &canvas, &cut)
             }).await.map_err(|e| unfinished(&e, "edit_cut"))?
         }.await;
         if let Err(error) = written {

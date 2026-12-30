@@ -127,7 +127,7 @@ export function ProjectSettings() {
       <Name id={id} path={vault.path} encryptedOpen={vault.encrypted && !locked} />
       <Look id={id} locked={locked} />
       <Section title="Encryption"><VaultBody key={id} id={id} /></Section>
-      <Apps id={id} />
+      {!locked && <Apps id={id} />}
       {!locked && <LeftoverFiles key={`leftovers-${id}`} id={id} />}
       <Delete id={id} path={vault.path} joined={vault.joined} />
     </DrawerFrame>

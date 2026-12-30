@@ -58,7 +58,7 @@ import { homesFor } from "./homes"
 import { seen as clearNow } from "./room"
 import { counted, pastedAfter, type Pasted, pastedOf } from "./pasted"
 import { chatField, type Turn, turnsOf, wentOn } from "./chat"
-import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
+import { fieldsOf, fullRows, heldTo, isEdit, mainText, startingFields } from "./controls"
 import {
   angleOf,
   baseOf,
@@ -130,7 +130,7 @@ import {
 } from "./draftTakes"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
 import { indefiniteArticle, isEditPlate, mentionsIn, mentionsMoved, mentionsSaid, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
-import { clipOf, wire } from "./timeline/model"
+import { clipOf, cutFields, cutShape } from "./timeline/model"
 import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
@@ -1142,6 +1142,7 @@ export class CanvasStore {
     const fields = asset && makes(rec) ? fieldsOf(asset, tools) : []
     const control = fields.find((held) => held.type === "shape")
     if (!asset || !control) return {}
+    if (isEdit(asset)) return { ratio: ratioOf(cutShape(asset.timeline?.tracks[0]?.clips ?? [])) }
     if (!control.auto) return { ratio: heldTo(control, ratioOf(control.default) ?? 1) }
     const kind = lookupTool(tools, asset.tool, asset.kind)?.makes ?? asset.kind
     const shapeOf = (mention: string, media: string[]) => {
@@ -5943,7 +5944,7 @@ export class CanvasStore {
       const taken = given.flatMap((name) => clipOf(this, name, asset.timeline?.fps ?? 24) ?? [])
       if (taken.length < given.length) this.here("Only videos and images can go on a Timeline")
       if (!taken.length) return
-      void this.setFields(target, { timeline: wire([...clips, ...taken]) })
+      void this.setFields(target, cutFields(clips, [...clips, ...taken], this.valueOf(target, "aspect_ratio")))
       this.join(target)
       return
     }
@@ -6587,6 +6588,11 @@ export class CanvasStore {
 
   setShape(name: string, control: BoxField, width: number | undefined, shape: string) {
     const held = this.valueOf(name, control.field)
+    if (held === shape && width === undefined) {
+      this.patchUi(name, { shape: undefined })
+      this.reshape(name)
+      return
+    }
     const edit = width !== undefined ? this.step(`Reshaped ${name}`, [name], undefined, SCOPE_CANVAS, undefined, true) : this.stepNode(name, `Reshaped ${name}`)
     if (held !== shape) void this.setField(name, control.field, shape, edit)
     this.patchUi(name, { shape: undefined })

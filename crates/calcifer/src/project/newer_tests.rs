@@ -4,7 +4,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, path::Path, sync::Arc};
 
 use api::{
-    calcifer::{Agreed, On, goes, project::{AutoRouteLora, AutoRouteProvenance, By, Called, Card, Clip, Pickup, Returned}},
+    calcifer::{Agreed, On, goes, project::{AutoRouteLora, AutoRouteProvenance, By, Called, Card, Clip, Framing, Pickup, Returned}},
     error::{ErrorInner, Kind},
     ids::RunId,
 };
@@ -88,7 +88,7 @@ fn version(number: u32) -> Version {
         id: format!("take-{number}"), number, original_number: Some(number), created_at_ms: Some(1_000 + i64::from(number)), inputs: "0011223344556677".into(), files: BTreeMap::from([("still-1".into(), sha('1'))]),
         metadata: BTreeMap::from([("still-1".into(), Map::from_iter([("orbit".into(), json!({"yaw": 3}))]))]), seed: Some(9), imported: true, seams: Some(vec![24]), shot: Some(shot), of_shot: None, upscale_of: None,
         run: Some(4), run_id: Some(run_id()), execution_ms: 12, tool: Some("painter/image".into()), pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }), turn: Some(turn()),
-        clips: vec![Clip { clip: "<pier>".into(), first: Some(0), out: Some(9), frames: Some(9), sha256: Some(sha('2')) }], fps: 24.0,
+        clips: vec![Clip { clip: "<pier>".into(), first: Some(0), out: Some(9), frames: Some(9), framing: Some(Framing::Fit), sha256: Some(sha('2')) }], fps: 24.0,
         without: vec![Without { piece: "part_2".into(), why: "no version yet".into(), absent: true }], warnings: vec!["Soft.".into()], text: Some(format!("A lamp, {number}")),
         fields: Some(Map::from_iter([("prompt".into(), json!("A lamp"))])), with: Some("painter/upscale".into()), routed: Some(routed), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()], failure: Some(refusal()),
     }

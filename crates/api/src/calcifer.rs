@@ -2634,6 +2634,10 @@ pub struct Agreed {
     pub usd_micros_per_hour: i64,
 }
 
+/// What a rental costs from the moment its end is asked: its Hub charges until it has the request, not until the pod is gone.
+/// The page has it as `calcifer.ts` `ENDING_COSTS`, written from this.
+pub const ENDING_COSTS: &str = "It costs nothing more once TensorHub has the request to end it.";
+
 /// An hourly price as it's told: `$1.44`, or `$1.441` where the Hub's has a tenth of a cent. Never less than it is: nobody
 /// pays more than they were shown.
 pub fn usd_an_hour(micros: i64) -> String {
