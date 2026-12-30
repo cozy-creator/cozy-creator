@@ -12,21 +12,23 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::j8_rental_disk::{RENTAL, Rental, User, card, failed, until};
+use super::j8_rental_disk::{RENTAL, Rental, User, card, failed, install, until};
 use crate::harness::{CozyRunner, HarnessConfig, IsolatedHome, JourneyError, ScratchProject, free_loopback_port, random_hex, scan_dir_for_plaintext};
 
+/// A rental takes only a Hub behind TLS. None answers here.
+const NO_HUB: &str = "https://hub.invalid";
 const CHANGED: &str = "came back as a new machine";
 
 /// A Hub whose one rental is what `says` holds.
 async fn hub(says: Arc<Mutex<Value>>) -> Result<String, JourneyError> {
     let listen = TcpListener::bind("127.0.0.1:0").await?;
     let at = format!("http://{}", listen.local_addr()?);
-    let (one, all, origin, resource) = (says.clone(), says, at.clone(), at.clone());
+    let (one, all, resource) = (says.clone(), says, at.clone());
     let routes = Router::new()
         .route("/v1/rentals", get(move || async move { Json(json!({"rentals": [all.lock().expect("the Hub's word").clone()]})) }))
         .route("/v1/rentals/{id}", get(move || async move { Json(one.lock().expect("the Hub's word").clone()) }))
         .route("/v1/accounts/current", get(|| async { Json(json!({"name": "a", "user_id": "u", "orgs": []})) }))
-        .route("/v1/execution-environment", get(move || async move { Json(json!({"environment": {"TENSORHUB_ORIGIN": origin, "TENSORHUB_PUBLIC_ORIGIN": origin}})) }))
+        .route("/v1/execution-environment", get(|| async { Json(json!({"environment": {"TENSORHUB_ORIGIN": NO_HUB, "TENSORHUB_PUBLIC_ORIGIN": NO_HUB}})) }))
         .route("/.well-known/oauth-protected-resource", get(move || async move { Json(json!({"resource": resource, "authorization_servers": [], "authorization_details_types_supported": []})) }));
     tokio::spawn(async move { axum::serve(listen, routes).await });
     Ok(at)
@@ -113,6 +115,12 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     serves(format!("127.0.0.1:{}", first.port), known);
     echoes("after a restart at another address")?;
 
+    // A box of a project that uses the rental.
+    install(&home, &runner).await?;
+    runner.run_ok("its machine", &["machine", "use", RENTAL], &user.folder)?;
+    runner.run_ok_stdin("a box", &["apply", "-f", "-"], &user.folder, "lantern:\n  kind: image\n  journeys/shown/paint:\n    prompt: a paper lantern on a pier\n")?;
+    let made = || user.cozy(&["get", "lantern", "--takes"]).map(|got| got.to_string().contains("\"file\":"));
+
     let held = user.send(&spin, &given, &[])?;
     let is = |wanted: &str| user.states().map(|runs| runs.iter().any(|(name, state)| *name == held && state == wanted));
     until("a run that goes", || is("in_progress"))?;
@@ -127,8 +135,11 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     }
     let waits = || user.cozy(&["run", "ls"]).map(|listed| listed["runs"].as_array().into_iter().flatten().any(|run| run["name"] == held.as_str() && run["waiting"].as_str().is_some_and(|waiting| waiting.contains(CHANGED))));
     until("the waiting run's word of it", waits)?;
+    runner.run_ok("a render that waits", &["render", "lantern", "--detach"], &user.folder)?;
+    let queued = || runner.run_ok("status", &["status", "--full", "--json"], &user.folder).map(|shown| shown.stdout.contains("no_machine"));
+    until("the waiting render's word of it", queued)?;
     let (came_before, found) = (came.load(Ordering::SeqCst), scan_dir_for_plaintext(second.at, user.marker.as_bytes())?);
-    if came_before != 0 || !found.is_empty() {
+    if came_before != 0 || !found.is_empty() || made()? {
         return Err(failed(format!("the other machine should have heard nothing: {came_before} connections, {found:?}")));
     }
 
@@ -137,6 +148,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     if came.load(Ordering::SeqCst) == 0 || !shown()?["broken"].is_null() {
         return Err(failed("the run doesn't go on the new machine"));
     }
+    until("the waiting render", made)?;
     user.cozy(&["run", "cancel", &held])?;
     echoes("on the new machine")?;
     project.mark_succeeded();

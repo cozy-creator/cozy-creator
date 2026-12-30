@@ -105,7 +105,7 @@ function NumberedRun() {
         <span className={`dot ${statusClass(run)}`} />
         <b className="nm">{target(run)}</b>
         <span className="sp" />
-        <small>{canceling ? "Canceling" : statusWord(run)}</small>
+        <small>{canceling ? "Canceling" : waitsFor ? "Waiting" : statusWord(run)}</small>
       </div>
       <Failure error={cancel.error} lead="Couldn't cancel the run" />
       {run.status === "canceled" && !run.reason && <p className="muted">This run was canceled.</p>}
@@ -127,8 +127,8 @@ function NumberedRun() {
         </div>
       )}
       {waitsFor && <CameBack machine={waitsFor} />}
-      {live && !canceling && <Bar fraction={run.progress?.done_fraction} />}
-      {live && <p className="muted">{canceling ? "Canceling…" : progressWords(run, { includeEta: false })}</p>}
+      {live && !canceling && !waitsFor && <Bar fraction={run.progress?.done_fraction} />}
+      {live && !waitsFor && <p className="muted">{canceling ? "Canceling…" : progressWords(run, { includeEta: false })}</p>}
       <KV
         rows={[
           ["Machine", run.machine && <Link className="more" to={to(`machines/${encodeURIComponent(run.machine)}`)}>{run.machine}</Link>],

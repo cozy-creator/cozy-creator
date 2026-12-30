@@ -1,4 +1,9 @@
+import { useQuery } from "@tanstack/react-query"
 import { useRef } from "react"
+import { machinesQuery } from "../../api/queries"
+import { useConnection } from "../../app/Connection"
+import { CameBack } from "../../panels/machines/End"
+import { cameBackNew } from "../../panels/machines/words"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
@@ -127,6 +132,19 @@ export function hasStatusNotice(view: NodeRecord, will: string | null | undefine
   )
 }
 
+function NoMachineNotice({ line }: { line: string }) {
+  const store = useCanvasStore()
+  const { client } = useConnection()
+  const { data } = useQuery(machinesQuery(client))
+  const back = data?.machines.find((machine) => cameBackNew(machine) && line === machine.broken?.message)
+  if (back) return <CameBack machine={back} />
+  return (
+    <div className="status mak">
+      {line} <Act label="Machines" onClick={store.ports.askMachine} />
+    </div>
+  )
+}
+
 /** What it says under its media: how far an import or a run is, and what's wrong and what to do about it. Never a hash. */
 export function Status({ view, name }: { view: NodeRecord; name: string }) {
   const store = useCanvasStore()
@@ -174,11 +192,7 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
   if (view.ui.asks) return <AsksNotice key={view.ui.asks.missed?.line} name={name} asks={view.ui.asks} />
   // Its machines lack a GPU or memory for it (cl-1279, cl-1585): why, and where to get one that can run it.
   if (view.ui.noMachine) {
-    return (
-      <div className="status mak">
-        {view.ui.noMachine.line} <Act label="Machines" onClick={store.ports.askMachine} />
-      </div>
-    )
+    return <NoMachineNotice line={view.ui.noMachine.line} />
   }
   if (view.ui.queued || isRenderAsked(view)) return null
   // A failure is its toast; unavailable media is labelled by the media view.

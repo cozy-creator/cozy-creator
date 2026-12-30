@@ -545,7 +545,7 @@ async fn asked(runner: &CozyRunner, what: &str, given: Value) -> Result<(), Jour
 }
 
 /// A package a box can use, as every project's.
-async fn install(home: &IsolatedHome, runner: &CozyRunner) -> Result<(), JourneyError> {
+pub(super) async fn install(home: &IsolatedHome, runner: &CozyRunner) -> Result<(), JourneyError> {
     let dir = home.path().join("shown");
     std::fs::create_dir(&dir)?;
     std::fs::write(dir.join("module.wasm"), wat::parse_str(include_str!("paint.wat")).map_err(|e| failed(e.to_string()))?)?;

@@ -25,7 +25,7 @@ import "./MachineDrawer.css"
 function KeepRunning({ machine }: { machine: Machine }) {
   const { client } = useConnection()
   const ask = useAsk()
-  if (machine.kind !== "rental" || machine.state !== "ready") return null
+  if (machine.kind !== "rental" || machine.state !== "ready" || cameBackNew(machine)) return null
   return (
     <>
       <button type="button" className="tb" title="Restart its 15-minute idle timer" disabled={ask.busy} onClick={() => void ask.run(() => client.keepAlive(machine.name))}>
@@ -236,7 +236,7 @@ export function MachineDrawer() {
       )}
       <CameBack machine={machine} />
       {brokenWords(machine) && <p className="warn">{brokenWords(machine)}</p>}
-      {machine.unreachable && !ended && <p className="muted">It didn't respond just now ({machine.unreachable}), so this is from its last report.</p>}
+      {machine.unreachable && !ended && !cameBackNew(machine) && <p className="muted">It didn't respond just now ({machine.unreachable}), so this is from its last report.</p>}
       {machine.disk_full && <FullDisk machine={machine} full={machine.disk_full} />}
       {!ended && <Doing machine={machine} now={now} />}
       <div className="machine-actions">

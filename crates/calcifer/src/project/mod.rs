@@ -2205,8 +2205,9 @@ struct Walker {
     /// Jobs whose quote couldn't be had, by key: why, and whether its reads gave up (the job fails at its turn) or it goes unplanned
     /// to the first of its machines that takes it, as one its package can't say.
     unquoted: HashMap<String, Unquoted>,
-    /// Ready jobs every machine of which doesn't answer its frame while each is asked again, by key: they wait for one to.
-    waiting: HashSet<String>,
+    /// Ready jobs every machine of which doesn't answer its frame while each is asked again, by key: they wait for one to. Or for their
+    /// person's word on one, with what that machine says (`Machines::awaited`).
+    waiting: HashMap<String, Option<String>>,
     /// Jobs none of whose machines can run them, by key, with the offer that says why (`placement::unable`): no room on its disk for
     /// their weights (cl-1175), or no GPU (cl-1279); or that wait for a person's word (`HeldBack::asks`). They wait for one that can, that
     /// word or a rental, nothing of them sent or downloaded.
@@ -4147,6 +4148,9 @@ struct Terms<'a> {
 fn named_is_there(api: &Api, on: &[On]) -> Result<(), Error> {
     let gone: Option<Vec<String>> = on.iter().map(|on| if let On::Machine(name) = on { api.machines.gone(name) } else { None }).collect();
     let Some(gone) = gone.filter(|gone| !gone.is_empty()) else { return Ok(()) };
+    if let Some(refused) = on.iter().find_map(|on| if let On::Machine(name) = on { api.machines.another_refusal(name) } else { None }) {
+        return Err(refused);
+    }
     let why = gone.iter().map(|said| inner(said)).collect::<Vec<_>>().join("; ");
     Err(Error::new(Kind::Unavailable, "machines_unavailable", format!("{why}."))
         .remedy("Nothing was sent. Pick another machine, or name none to use any.")
@@ -4814,7 +4818,8 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
             }
         });
         let missed = walker.missed.get(&job.key).map(|missed| format!("{} ", missed.line)).unwrap_or_default();
-        let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: format!("{missed}{}", placement::unable_line(offer, "render")) });
+        let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: format!("{missed}{}", placement::unable_line(offer, "render")) })
+            .or_else(|| Some(NoMachine { needs: "your answer".into(), line: walker.waiting.get(&job.key)?.clone()? }));
         let rewriting = run.is_none_or(|run| run == 0) && project.rewriting.lock().expect("rewriting lock").contains(&job.key);
         let fetching = project.fetching.lock().expect("fetching lock").get(&job.key).cloned();
         Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, asks, rewriting, fetching }
@@ -5582,7 +5587,7 @@ struct Walk {
 /// How often what's landing tries a project that won't take it.
 const HELD_UP: std::time::Duration = std::time::Duration::from_secs(1);
 /// What a send refused for a machine that went meanwhile says (`Machines::reach`): the job is placed again (cl-920), this many times.
-pub(crate) const GONE: [&str; 3] = ["machine_ended", "machine_name_ended", "machine_ending"];
+pub(crate) const GONE: [&str; 4] = ["machine_ended", "machine_name_ended", "machine_ending", crate::machines::ANOTHER];
 const PLACED_AGAIN: u32 = 3;
 /// A shot of a video's timeline that no film came of, and no error of its own.
 const UNMADE: &str = "shot_unmade";
@@ -7023,7 +7028,7 @@ impl Walk {
                     Some(Unsent { id, key: job.key.clone(), asset: job.asset.clone(), ask: ask.id.clone(), target: target.clone(), with, made, needs: job.needs.clone(), ready: ready.contains(&id), priority, rewriter: rewriter_of(take, asset, &by_settings) })
                 })
                 .filter(|unsent| {
-                    if walker.unable.contains_key(&unsent.key) || walker.waiting.contains(&unsent.key) {
+                    if walker.unable.contains_key(&unsent.key) || walker.waiting.contains_key(&unsent.key) {
                         return true;
                     }
                     let alike = nearer.entry((unsent.ready, unsent.priority, unsent.target.on.clone())).or_default();
@@ -7171,7 +7176,7 @@ impl Walk {
         let mut alone: Vec<(&Unsent, &Vec<On>, Vec<Offer>)> = vec![];
         let mut walker = self.project.walker.lock().expect("walker lock");
         for (_, unsent) in unsent.iter().enumerate().filter(|(at, _)| !jobs.iter().any(|(planned, _)| planned == at)) {
-            walker.waiting.remove(&unsent.key);
+            rooms |= walker.waiting.remove(&unsent.key).flatten().is_some();
             rooms |= walker.unable.remove(&unsent.key).is_some();
         }
         // The models of what was sent to this computer already, or is just being sent: nobody is asked for them twice.
@@ -7205,6 +7210,15 @@ impl Walk {
                 match job.on.iter().find(able).filter(|_| !unsent.ready) {
                     Some(first) => ahead(&mut walker, first, false),
                     None => drop(walker.foreseen.remove(&unsent.key)),
+                }
+                // Its machine came back as another one, and none of its others takes it: it waits for its person's word on that one.
+                if unsent.ready && let Some(said) = api.machines.awaited(&job.on) {
+                    if walker.waiting.insert(unsent.key.clone(), Some(said.clone())).flatten().as_ref() != Some(&said) {
+                        rooms = true;
+                        roomless.push(Told::Warning { message: format!("{}: {said} It waits till you use that one (`cozy machine accept`) or end the rental.", unsent.asset), name: Some(unsent.asset.clone()) });
+                    }
+                    walker.unable.remove(&unsent.key);
+                    continue;
                 }
                 // None of its machines can run it: no room for its weights (cl-1175, Paul 11-17: "stop them from trying to download
                 // models they cannot fit"), or no GPU where nothing measured says it runs without one (cl-1279). It waits here, nothing
@@ -7253,7 +7267,7 @@ impl Walk {
                                 let silent = silent.into_iter().map(|(name, ..)| name).collect();
                                 walker.unquoted.insert(unsent.key.clone(), Unquoted { code: UNQUOTED, why: format!("none of the machines it can use is answering ({said})"), gave_up: true, silent });
                             }
-                            false => drop(walker.waiting.insert(unsent.key.clone())),
+                            false => drop(walker.waiting.insert(unsent.key.clone(), None)),
                         }
                         unplanned(&mut walker, &dir, &unsent.key, format!("none of its machines answers: {said}"));
                         continue;
@@ -7267,7 +7281,7 @@ impl Walk {
                 }
                 continue;
             };
-            walker.waiting.remove(&unsent.key);
+            rooms |= walker.waiting.remove(&unsent.key).flatten().is_some();
             let goes_here = well_placed(&api, &placement.offers, &chosen, None, "", now).machine.is_local();
             if goes_here {
                 let ask = walk.walk.asks.iter().find(|ask| ask.id == unsent.ask);
@@ -7387,7 +7401,7 @@ impl Walk {
         walker.items.retain(|(_, key), _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.foreseeing.retain(|key| unsent.iter().any(|unsent| unsent.key == *key));
         walker.unquoted.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
-        walker.waiting.retain(|key| unsent.iter().any(|unsent| unsent.key == *key));
+        walker.waiting.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         let Walker { routes, graph, .. } = &mut *walker;
         routes.retain(|key, _| graph.id(key).is_some_and(|id| !matches!(graph.jobs[id].state, walker::State::Ended(_))));
         let before = walker.unable.len();
@@ -7717,7 +7731,7 @@ impl Walk {
         {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let Walker { graph, readings, names, placed, quoting, waiting, unable, asked, .. } = &mut *walker;
-            let stuck = |key: &String| waiting.contains(key) || unable.contains_key(key) || asked.contains_key(key);
+            let stuck = |key: &String| waiting.contains_key(key) || unable.contains_key(key) || asked.contains_key(key);
             // One given its turn before, on its way there, is that one; so is one that may go nowhere else, though its quote is still being read.
             for (id, job) in graph.jobs.iter().enumerate() {
                 if ahead.is_empty() { break; }
@@ -7830,7 +7844,7 @@ impl Walk {
                     let id = *id;
                     *act = Act::Quoting { id };
                 } else if let Act::Send { id, key, .. } = act
-                    && (walker.waiting.contains(key.as_str()) || walker.unable.contains_key(key.as_str()) || walker.asked.contains_key(key.as_str()))
+                    && (walker.waiting.contains_key(key.as_str()) || walker.unable.contains_key(key.as_str()) || walker.asked.contains_key(key.as_str()))
                 {
                     let id = *id;
                     *act = Act::Held { id };
@@ -7997,7 +8011,9 @@ impl Walk {
                     }
                     // Its machine went as it was sent (a pod releasing itself that second, cl-920): placed again, never failed.
                     Err(error) if GONE.contains(&error.code.as_str()) && self.place_again(&key) => {
-                        self.say(Told::Said { message: format!("{name}: {}. Cozy is sending it to another machine.", inner(&error.message)), name: Some(name.clone()) });
+                        if error.code != crate::machines::ANOTHER {
+                            self.say(Told::Said { message: format!("{name}: {}. Cozy is sending it to another machine.", inner(&error.message)), name: Some(name.clone()) });
+                        }
                         // Asked again as it was: what it picks up from, and its seed.
                         let take = ask.takes.iter().find(|take| take.key == key).map(|take| Take { asset: name.clone(), ..take.clone() });
                         self.folder().update_walk(|walk| {

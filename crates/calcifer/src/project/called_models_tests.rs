@@ -278,7 +278,7 @@ fn stands(project: &Project) -> String {
         let on = |offer: Option<&crate::placement::Offer>| offer.map(|offer| offer.machine.to_string());
         format!("{} {:?}: placed {:?}, sent {:?}, held {:?}, unquoted {:?}, unplanned {:?}, quoted {}, quoting {}, waiting {}", job.asset, job.state, on(walker.placed.get(key).map(|placed| &placed.soonest)),
             on(walker.sent.get(key)), walker.unable.get(key).map(super::HeldBack::line), walker.unquoted.get(key).map(|unquoted| &unquoted.why), walker.unplanned.get(key),
-            walker.quotables.contains_key(key), walker.quoting.contains(key), walker.waiting.contains(key))
+            walker.quotables.contains_key(key), walker.quoting.contains(key), walker.waiting.contains_key(key))
     });
     format!("{}\nsilent {:?}\nerrors {:?}", jobs.collect::<Vec<_>>().join("\n"), walker.silent, project.jobs.board().errors)
 }

@@ -699,9 +699,14 @@ fn kind(m: &Machine) -> &'static str {
     }
 }
 
+/// Its rental came back with another certificate, and its person hasn't used it as a new machine yet.
+fn came_back(m: &Machine) -> bool {
+    m.broken.as_ref().is_some_and(|broken| broken.code == "machine_changed")
+}
+
 pub(crate) fn state_cell(m: &Machine) -> String {
     let mut cell = match m.state {
-        MachineState::Ready | MachineState::Booting if m.broken.as_ref().is_some_and(|b| b.code == "machine_changed") => "came back as a new machine".into(),
+        MachineState::Ready | MachineState::Booting if came_back(m) => "came back as a new machine".into(),
         MachineState::Ready | MachineState::Booting if m.broken.is_some() => format!("broken: {}", m.broken.as_ref().map_or("", |b| b.code.as_str())),
         MachineState::Booting => match &m.boot {
             Some(boot) => format!("booting · {boot}"),
@@ -732,7 +737,7 @@ pub(crate) fn state_cell(m: &Machine) -> String {
         cell += &format!(" · {stuck} stuck");
     }
     match m.unreachable_since_ms {
-        Some(at) if m.state == MachineState::Ready && unreachable_since(m).is_none() => {
+        Some(at) if m.state == MachineState::Ready && unreachable_since(m).is_none() && !came_back(m) => {
             cell += &format!(" (unreachable for {})", clock(now_ms() - at))
         }
         _ => {}

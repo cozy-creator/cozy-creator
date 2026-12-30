@@ -45,7 +45,7 @@ function RunRow({ run, now, box, waitsFor }: { run: Run; now: number; box?: stri
           {/* Its box, the function under it (cl-958); a run of no box here, its function. */}
           {box ? <span className="nm">{box}</span> : <span className="nm">{target(run)}</span>}
           <span className="sp" />
-          <small>{statusWord(run)}</small>
+          <small>{waitsFor ? "Waiting" : statusWord(run)}</small>
           {run.gpu_width != null && run.gpu_width > 0 && (
             <span className="gpu-tag" title={run.gpu ?? undefined}>
               {run.gpu_width}× GPU
@@ -57,7 +57,7 @@ function RunRow({ run, now, box, waitsFor }: { run: Run; now: number; box?: stri
         {box && <small className="under fn">{target(run)}</small>}
         {line && !waitsFor && <small className="under">{line}</small>}
         {run.stalled && <small className="under warn">{stalledWords(run.stalled, now)}</small>}
-        {live && !run.cancel_requested && <Bar fraction={run.progress?.done_fraction} />}
+        {live && !run.cancel_requested && !waitsFor && <Bar fraction={run.progress?.done_fraction} />}
       </Link>
       {waitsFor && <CameBack machine={waitsFor} />}
     </li>

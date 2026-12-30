@@ -1717,6 +1717,9 @@ impl Machines {
     /// A machine and its connection, which it has only once it has an endpoint.
     pub(crate) fn linked(&self, text: &str) -> Result<(MachineRow, Link), Error> {
         let row = self.live_named(text)?;
+        if let Some(refused) = self.another_refusal(&row.name) {
+            return Err(refused);
+        }
         match self.calcifer.link(&row.name) {
             Ok(Some(link)) => Ok((row, link)),
             Ok(None) => Err(Error::new(
@@ -3276,6 +3279,11 @@ impl Machines {
             On::Machine(name) => self.broken(name).filter(|broken| broken.code == ANOTHER).map(|broken| broken.message),
             _ => None,
         })
+    }
+
+    /// What's refused for `name` while its person hasn't taken the machine that its rental came back as.
+    pub(crate) fn another_refusal(&self, name: &str) -> Option<Error> {
+        self.broken(name).filter(|broken| broken.code == ANOTHER).map(|broken| broken_refusal(name, &broken))
     }
 
     /// Whether `name` ended or is no machine here: it leaves every project's chosen machines (cl-920).
