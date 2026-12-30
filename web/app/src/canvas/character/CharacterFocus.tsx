@@ -68,7 +68,7 @@ function References({ view, refs }: { view: NodeRecord; refs: FocusReferenceItem
           {pictures.map((name) => (
             <button key={name} type="button" role="menuitem" onClick={() => { shut(); addPhotos(store, view.id, [name]) }}>
               <span className="menu-picture"><Thumb sha256={shownOf(store.get(name)!)!.sha256} cardWidth={64} /></span>
-              {name}
+              <span>{name}</span>
             </button>
           ))}
           {!pictures.length && <p className="muted">There's no other picture in this project.</p>}

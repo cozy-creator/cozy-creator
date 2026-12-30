@@ -136,11 +136,15 @@
   grid-column: 1 / -1;
 }
 
+.asset-menu button:has(.menu-picture) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .menu-picture {
   flex: none;
-  width: 32px;
+  width: 48px;
   height: 32px;
-  margin-right: 8px;
   overflow: hidden;
   border-radius: 4px;
 }
