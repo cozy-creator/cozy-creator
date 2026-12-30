@@ -34,7 +34,10 @@ export function useRenderMachines() {
     const mine = ++asked
     keep(next)
     return client.setMachines(id, next).then(
-      ({ machines }) => { if (mine === asked) keep(machines) },
+      ({ machines, said }) => {
+        if (mine === asked) keep(machines)
+        if (said?.length) here(said.join(" "))
+      },
       (error) => {
         if (mine === asked) void queries.invalidateQueries({ queryKey: ["project", id] })
         here("Couldn't save where this project renders", error)
