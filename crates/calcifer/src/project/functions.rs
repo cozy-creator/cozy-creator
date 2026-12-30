@@ -15,7 +15,7 @@ use api::{
     calcifer::{
         Agreed, On,
         node::{self, Apply, Said},
-        project::{Asked, FunctionCall, FunctionDid, FunctionFile, Job, JobState, Made},
+        project::{Asked, FunctionCall, FunctionDid, FunctionFile, HistoryStepped, Job, JobState, Made},
         tool::{PLATFORM, Tool},
     },
     error::{Error, Kind},
@@ -39,7 +39,7 @@ use super::{
     folder::{self, Ask, NodeSnapshot},
     format::{self, TEXT},
     graph::{self, name_key},
-    history, keyed,
+    history, keyed, meant,
     nodes::{self, Shown},
     planned, render_scoped, vault,
     written::Boxed,
@@ -144,7 +144,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "write_box",
-            description: "Changes a box you have read, or makes a new one if no box has that name. Only what you give changes. When the person wants a box with a tool different, change its prompt or settings: its takes stay. A picture or clip without a tool was brought in: to change what it shows, its clothes, shape, size or background, make a new box, and mention the old one as <its_name>, in the prompt or in the tool's field for it. A tool sees only what is mentioned: if you describe it in words instead, somebody else comes out. Give only the fields the person's words ask for: length, shape, size, sound and seed are worked out when you leave them out. In a prompt, <name> stands for the picture, video or words of the box of that name; nothing else goes in < >. It renders nothing.",
+            description: "Changes a box you have read, or makes a new one if no box has that name. Only what you give changes. When the person wants a box with a tool different, change its prompt or settings: its takes stay. A picture or clip without a tool was brought in: to change what it shows, its clothes, shape, size or background, make a new box, and mention the old one as <its_name>, in the prompt or in the tool's field for it. The same goes for anybody or anything another box shows: a tool sees only what is mentioned, and from words alone somebody else comes out. <Ines.2> is her take 2, to keep that one and change one thing. Give only the fields the person's words ask for: length, shape, size, sound and seed are worked out when you leave them out. In a prompt, <name> stands for the picture, video or words of the box of that name; nothing else goes in < >. It renders nothing.",
             parameters: takes(
                 json!({
                     "name": {"type": "string", "description": "The box's name: letters, digits, _ and -"},
@@ -170,6 +170,15 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             does: "delete {}",
             tells: None,
             run: |at, args| Box::pin(delete_box(at, args)),
+        },
+        Function {
+            name: "undo",
+            description: "Takes back all that you did for one earlier message of the person: the newest that still stands, just as Undo in their page does. A deleted box is back with its takes. Call it when they want something undone, and again for the message before that. Writing a box anew is no undo.",
+            parameters: takes(json!({}), &[]),
+            asks: false,
+            does: "undo the last change",
+            tells: None,
+            run: |at, _| Box::pin(async move { undo(at) }),
         },
         Function {
             name: "render",
@@ -291,9 +300,10 @@ impl Seen {
     }
 }
 
-/// What a chat's model knows of the boxes, by name key, from its calls since a person last spoke.
+/// What a chat's model knows of the boxes, by name key, from its calls since a person last spoke, and what names the edits done for each message
+/// before that, the newest first.
 #[derive(Default)]
-pub(super) struct Known(HashMap<String, Seen>);
+pub(super) struct Known(HashMap<String, Seen>, pub Vec<String>);
 
 impl Known {
     /// After `did`, a call's.
@@ -354,6 +364,8 @@ enum Then {
     /// Box `name` as worked out. `unsure` of its fields may come out other than they were given; `None`, as it merged with someone's
     /// change, the whole box is to be read again.
     Write { name: String, worked: Box<Worked>, unsure: Option<Vec<String>> },
+    /// What was done for an earlier message, whose edits this names, taken back.
+    Undo { chat: String, edit: String },
     /// This box gone, while it's still what was read.
     Delete { name: String, id: String, etag: String },
     /// New takes of `names`, `n` each: `takes` in all, of `boxes`, and `said` of them.
@@ -416,11 +428,14 @@ pub(super) fn meant(name: &str, arguments: &Value) -> String {
 }
 
 /// What a call would take from a person: `does` that to the box `name`, of `kind`.
+#[derive(Default)]
 pub(super) struct Takes {
     /// `delete`, or `write over the prompt of`.
     pub does: String,
     pub name: String,
     pub kind: String,
+    /// The other boxes that what the person wrote fits as well.
+    pub like: Vec<String>,
 }
 
 impl Takes {
@@ -466,7 +481,8 @@ pub(super) fn still_there(project: &Project, named: impl Iterator<Item = String>
 
 /// What a call of `name` with `arguments` by a chat would take from a person, for its model to judge: a box deleted, or words in one written
 /// over, unless the chat made or wrote just that for the message it's answering, which `edit` names.
-pub(super) fn takes(project: &Project, edit: &str, name: &str, arguments: &Value) -> Result<Option<Takes>, Error> {
+/// `chat`: the chat's box.
+pub(super) fn takes(project: &Project, chat: &str, edit: &str, name: &str, arguments: &Value) -> Result<Option<Takes>, Error> {
     let Ok(args) = function(name).and_then(|function| Args::of(function, arguments)) else { return Ok(None) };
     let (folder, read) = (&project.folder, project.folder.node_snapshot()?);
     let Some(held) = args.named("name").and_then(|named| read.written.get(named)) else { return Ok(None) };
@@ -490,7 +506,8 @@ pub(super) fn takes(project: &Project, edit: &str, name: &str, arguments: &Value
         }
         _ => return Ok(None),
     };
-    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string() }))
+    let like = meant::rivals(&read, chat, edit.trim_start_matches("chat:"), held);
+    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string(), like }))
 }
 
 /// What a call of `edit_video_timeline` on `box_name` would take from a person: deleting existing
@@ -803,6 +820,7 @@ pub(super) fn timeline_takes(
         does,
         name: box_name.to_owned(),
         kind: "video".to_owned(),
+        like: vec![],
     })
 }
 
@@ -823,10 +841,28 @@ impl Doing {
         self.did.file.as_ref()
     }
 
+    /// Whether it's a step of Undo, which is no edit of its own.
+    pub(super) fn undoes(&self) -> bool {
+        matches!(self.then, Then::Undo { .. })
+    }
+
     /// Does it, with what `kept` says of it in the same transaction, or nothing.
     pub(super) async fn done(self, api: &Arc<Api>, project: &Arc<Project>, goes: Goes, kept: Kept<'_>) -> Result<(), Error> {
         let Self { mut did, then, .. } = self;
         let folder = &project.folder;
+        if let Then::Undo { chat, edit } = then {
+            let with = |back: &HistoryStepped| {
+                (kept.wanted)()?;
+                let did_it = back.entries.iter().map(|entry| entry.words.as_str()).collect::<Vec<_>>().join("; ");
+                let names: Vec<&str> = back.entries.iter().flat_map(|entry| &entry.names).map(String::as_str).collect();
+                let boxes = folder.reading_boxes(|written| names.iter().filter_map(|name| written.get(name)).map(|held| Made { box_id: held.id.clone(), name: held.name.clone(), takes: vec![] }).collect())?;
+                let lost = if back.lost.is_empty() { String::new() } else { format!(" What didn't come back: {}.", back.lost.join("; ")) };
+                let did = Did { output: format!("Taken back: {did_it}. The boxes are as they were before that, with the takes they had.{lost} Read a box again before you change it."), said: format!("Took back: {did_it}"), made: boxes, ..Did::default() };
+                (kept.came)(Came::Did(did))
+            };
+            let back = history::taken_back(api, project, &chat, &edit, &with).await?;
+            return if back.already { Err(wrong("That was taken back already.")) } else { Ok(()) };
+        }
         if let Then::Render { names, n, takes, boxes, said } = then {
             let with = |ask: &Ask| {
                 (kept.wanted)()?;
@@ -844,7 +880,7 @@ impl Doing {
         folder.act(|| {
             (kept.wanted)()?;
             match &then {
-                Then::Read | Then::Render { .. } => {}
+                Then::Read | Then::Render { .. } | Then::Undo { .. } => {}
                 Then::Write { name, worked, unsure } => {
                     worked.write(project)?;
                     let (id, etag) = folder.reading_boxes(|written| written.get(name).map(|held| (held.id.clone(), held.etag())))?.unwrap_or_default();
@@ -908,7 +944,7 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
     made.dedup();
     Ok(Some(match made.is_empty() {
         true => Did { made: of, ..Did::failed(lines.join("\n"), "Couldn't render") },
-        false => Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), made: of, ..Did::default() },
+        false => Did { output: format!("{}\nYou haven't seen them: look_at one before you say what it shows.", lines.join("\n")), said: format!("Rendered {}", history::listing(&made)), made: of, ..Did::default() },
     }))
 }
 
@@ -1501,6 +1537,16 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
         node.insert("rev".into(), rev.into());
     }
     let id = held.map(|held| held.id.clone());
+    // A chat's model that writes somebody's name alone gets somebody else.
+    let words = with.as_ref().zip(args.given.get("fields").and_then(Value::as_object)).map(|(with, fields)| {
+        let tool = json!(with.id);
+        let prose = folder.prose(Some(&tool));
+        fields.iter().filter(|(field, _)| prose.has(field)).filter_map(|(_, words)| words.as_str()).collect::<Vec<_>>().join("\n")
+    });
+    let (characters, pictures) = words.filter(|_| at.chat().is_some()).map(|words| meant::unmentioned(&read, &words, &name)).unwrap_or_default();
+    if !characters.is_empty() {
+        return Err(wrong(meant::mention(&characters)));
+    }
     let unnamed = unnamed(args.given.get("fields"), read.written.boxes.iter().map(|held| held.name.as_str()).chain(id.is_none().then_some(name.as_str())));
     drop(read);
     let worked = apply::worked(at.api, at.project, &Apply { nodes: Map::from_iter([(name.clone(), Value::Object(node))]), ..Apply::default() }).await?;
@@ -1527,6 +1573,9 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     let changed = changed.join(", ");
     let mut notes = [answer.warnings.as_slice(), &answer.notes, &answer.kept].iter().filter(|said| !said.is_empty()).map(|said| format!("\n{}", lines(said))).collect::<String>();
     notes += &unnamed;
+    if !pictures.is_empty() {
+        notes += &format!("\n{}", meant::may_mean(&pictures));
+    }
     // Words a model copies can be cut short on the way here: it's told how far they came.
     for about in ABOUT {
         if let Some(words) = args.words(about).filter(|words| !words.trim().is_empty()) {
@@ -1589,6 +1638,12 @@ async fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         words => format!(" It held: {words}"),
     };
     Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, then: Then::Delete { name, id, etag } })
+}
+
+fn undo(at: &At<'_>) -> Result<Doing, Error> {
+    let By::Chat(chat, known) = at.by else { return Err(wrong("Only a chat can take back what it did. Use the project's Undo.")) };
+    let (edit, _) = history::standing(&at.project.folder, &known.1).ok_or_else(|| wrong("Nothing that you did for an earlier message is left to take back."))?;
+    Ok(Doing { did: Did::default(), asks: None, then: Then::Undo { chat: chat.to_owned(), edit } })
 }
 
 async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {

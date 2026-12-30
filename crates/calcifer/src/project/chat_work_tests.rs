@@ -14,7 +14,7 @@ const IMAGE: &str = "qwen-image-2/image";
 
 /// All of Cozy's functions by name.
 fn all() -> Vec<&'static str> {
-    vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "delete_box", "render"]
+    vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "delete_box", "undo", "render"]
 }
 
 /// A project open over its own routes, whose runs wait for a rental, with a chat, and two shots.
@@ -373,6 +373,67 @@ fn a_lock_during_the_check_is_no_answer() {
         chat.till(|chat| chat.turn(&answer).undone().is_none()).await;
         let did = chat.turn(&answer).did;
         assert!(did.values().all(|did| !did.failed) && chat.field("shot_1", "prompt") == Value::Null, "{did:?}");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Words that fit two boxes delete neither and change neither: the person is asked which one. What tells them apart, or having it in sight, is enough.
+/// What was deleted comes back with the chat's own step back, one message after the other.
+#[test]
+fn what_fits_two_boxes_is_asked_first() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        for (name, prompt) in [("Ferry", "A white ferry in fog"), ("Ferry_night", "A ferry, its windows lit")] {
+            make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": prompt}})).await;
+        }
+        let before = chat.boxes();
+        let read = |name: &str| ("read_box", json!({"name": name}));
+        let deletes = |name: &str| ("delete_box", json!({"name": name}));
+        let green = ("write_box", json!({"name": "Ferry", "fields": {"prompt": "A green ferry in fog"}}));
+        let did = chat.does("Delete the ferry", &[read("Ferry"), deletes("Ferry")]).await;
+        assert_eq!((&*did[1].said, did[1].failed), ("Asks first: it could be Ferry or Ferry_night", true));
+        assert!(did[1].output.starts_with("Not deleted: the box Ferry is still there. What the person wrote fits more than one box: Ferry, Ferry_night."), "{}", did[1].output);
+        assert!(chat.judge.heard.lock().unwrap().is_empty(), "no model has a say in that");
+
+        *chat.judge.says.lock().unwrap() = Some(json!([]));
+        let did = chat.does("Paint the ferry green", &[read("Ferry"), green.clone()]).await;
+        assert_eq!(did[1].said, "Asks first: it could be Ferry or Ferry_night");
+        assert!(chat.judge.heard.lock().unwrap()[0].to_string().contains("(image). Their words may mean another as well: the box Ferry_night"));
+        assert_eq!(chat.boxes(), before);
+
+        *chat.judge.says.lock().unwrap() = None;
+        let did = chat.does("The ferry in the fog, green please", &[read("Ferry"), green]).await;
+        assert_eq!(did[1].said, "Changed Ferry: prompt");
+        let changed = chat.boxes();
+        let did = chat.does("Now delete the one at night", &[read("Ferry_night"), deletes("Ferry_night")]).await;
+        assert_eq!(did[1].said, "Deleted Ferry_night, an image box");
+
+        let did = chat.does("Undo that", &[("undo", json!({}))]).await;
+        assert_eq!((&*did[0].said, did[0].failed, chat.boxes()), ("Took back: Deleted Ferry_night", false, changed), "{did:?}");
+        assert_eq!(did[0].made.iter().map(|made| &*made.name).collect::<Vec<_>>(), ["Ferry_night"]);
+        let did = chat.does("And before that", &[("undo", json!({})), ("undo", json!({}))]).await;
+        assert_eq!((did[0].failed, chat.boxes()), (false, before), "{did:?}");
+        assert!(did[1].failed && did[1].output.contains("Nothing that you did for an earlier message is left"), "{did:?}");
+        let page = By { via: "page".into(), client: Some("tab".into()) };
+        assert!(chat.history().await.entries.iter().all(|entry| entry.by != page && !entry.words.contains("Brought back")), "a step back is no edit of its own");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A character is mentioned or the words aren't written; another box whose name a word is by chance is only pointed out.
+#[test]
+fn a_character_is_mentioned_and_not_only_named() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        chat.project.folder.edit(|written| {
+            written.boxes.push(super::written::Boxed { id: "mara".into(), name: "Mara".into(), fields: vec![("character".into(), json!({"looks": []}))], at: None });
+            written.boxes.push(super::written::Boxed { id: "leila".into(), name: "Leila".into(), fields: vec![("asset_type".into(), json!("character"))], at: None });
+            Ok(())
+        }).unwrap();
+        let write = |prompt: &str| ("write_box", json!({"name": "pier", "tool": IMAGE, "fields": {"prompt": prompt}}));
+        let did = chat.does("Mara on a pier", &[write("Mara and Leila wait on a pier."), write("<Mara> and <Leila> wait on a pier. Mara looks up.")]).await;
+        assert!(did[0].failed && did[0].output.contains("Mara and Leila are characters of this project, so write <Mara> and <Leila> for them"), "{}", did[0].output);
+        assert_eq!(did[1].said, format!("Made pier: {IMAGE}, prompt"), "{did:?}");
         chat.api.down().await.unwrap();
     });
 }
@@ -1178,7 +1239,7 @@ fn its_model_reads_what_each_call_did() {
         let (looked, rendered, listed) = (&said[6], &said[7], &said[8]);
         assert_eq!((&looked["call"], &looked["text"]["references"][0]["key"], &looked["text"]["references"][0]["file"]), (&json!("call_0"), &json!("sky"), &json!(sha256)), "{looked}");
         assert!(looked["text"]["text"].as_str().unwrap().contains("<sky>"));
-        assert!(rendered["text"].as_str().unwrap().contains("shot_2 take 1 is done.") && rendered["text"].as_str().unwrap().contains("shot_2 didn't render"), "{rendered}");
+        assert!(rendered["text"].as_str().unwrap().contains("shot_2 take 1 is done.") && rendered["text"].as_str().unwrap().contains("look_at one before") && rendered["text"].as_str().unwrap().contains("shot_2 didn't render"), "{rendered}");
         assert!(listed["text"].as_str().unwrap().contains("\"sky\""), "{listed}");
         // Nothing it reads says where a file is.
         assert!(!json!(said).to_string().contains(&chat.root.path().display().to_string()));
@@ -2325,6 +2386,13 @@ fn the_assistant_writes_and_renders_without_asking_back() {
         assert_eq!(chat.asks(reqwest::Method::DELETE, "assets/shot_2", Value::Null).await.0, 200);
         let news = told(Some(1));
         assert_eq!(news, "[New or changed among the boxes:\n<shot_1> (image): A fox in snow\n<shot_2> is gone\n]");
+        // Of those with takes, the one made last says so.
+        for (name, n, at) in [("shot_1", 5, 9_000), ("shot_3", 6, 8_000)] {
+            if name == "shot_3" { make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": "A crow"}})).await; }
+            Walk::new(&chat.api, &chat.project).record(None, name, "image", Version { id: id_of(n), number: 1, created_at_ms: Some(at), ..Default::default() }, "take", false, |_, _, _| {}).unwrap();
+        }
+        let list = told(None);
+        assert!(list.contains("<shot_1> (image, take 1, the last made): A fox in snow") && list.contains("<shot_3> (image, take 1): A crow"), "{list}");
         chat.api.down().await.unwrap();
     });
 }

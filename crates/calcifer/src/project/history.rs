@@ -1906,17 +1906,37 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     let body = body?;
     let asked: HistoryStep = if body.iter().all(u8::is_ascii_whitespace) { HistoryStep::default() } else { parse(&body)? };
     let project = api.projects.get(&api, &id)?;
+    Ok(Json(stepping(&api, &project, &asked, by_of(&headers), way, &|_| Ok(())).await?))
+}
+
+/// The newest of `edits`, a chat's messages by what names their edits, that still stands, and what it did in words.
+pub(super) fn standing(folder: &Folder, edits: &[String]) -> Option<(String, String)> {
+    let entries = book(folder).entries();
+    edits.iter().find_map(|edit| {
+        let entry = entries.iter().rev().find(|entry| entry.undone.is_none() && entry.edits.contains(edit))?;
+        Some((edit.clone(), entry.words.clone()))
+    })
+}
+
+/// All that chat `name` did for the message whose edits `edit` names, taken back as Undo takes it back. `with` is told of it in the same transaction.
+pub(super) async fn taken_back(api: &Arc<Api>, project: &Arc<Project>, name: &str, edit: &str, with: &(dyn Fn(&HistoryStepped) -> Result<(), Error> + Send + Sync)) -> Result<HistoryStepped, Error> {
+    let asked = HistoryStep { edit: Some(edit.to_owned()), ..HistoryStep::default() };
+    let by = By { via: CHAT.to_owned(), client: Some(name.to_owned()) };
+    stepping(api, project, &asked, by, Way::Back, with).await.map_err(|Refusal(why)| why)
+}
+
+async fn stepping(api: &Arc<Api>, project: &Arc<Project>, asked: &HistoryStep, by: By, way: Way, with: &(dyn Fn(&HistoryStepped) -> Result<(), Error> + Send + Sync)) -> Result<HistoryStepped, Refusal> {
     let book = book(&project.folder);
     let _one = book.stepping.lock().await;
-    let (answer, films) = stepped(&api, &project, &book, &asked, &headers, way).await?;
+    let (answer, films) = stepped(api, project, &book, asked, by, way, with).await?;
     if !films.is_empty() {
-        super::settle(&api, &project, &films.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        super::settle(api, project, &films.iter().map(String::as_str).collect::<Vec<_>>()).await;
     }
-    Ok(Json(answer))
+    Ok(answer)
 }
 
 /// The step itself, and the boxes whose approval or takes it changed: which film of an Edit stands depends on nothing else.
-async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &HistoryStep, headers: &HeaderMap, way: Way) -> Result<(HistoryStepped, Vec<String>), Refusal> {
+async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &HistoryStep, by: By, way: Way, with: &(dyn Fn(&HistoryStepped) -> Result<(), Error> + Send + Sync)) -> Result<(HistoryStepped, Vec<String>), Refusal> {
     let id = project.id.clone();
     let scope = asked.scope.as_deref().filter(|s| !s.is_empty());
     let already = |now: &Now| {
@@ -1926,7 +1946,6 @@ async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &Hi
     let now = Now::of(&project.folder, book.entries()).map_err(Refusal)?;
     let Some(chosen) = chosen(&now, asked, way).map_err(Refusal)? else { return Ok((already(&now), vec![])) };
     let named = asked.entry.is_some() || asked.edit.is_some();
-    let by = by_of(headers);
     // `walking` before any transaction, as every writer takes them: a rename put back follows a walk going. The gate, then `walking`,
     // then the writer: its read first, so its writes are granted beside it and never queue holding `walking`.
     let _read = super::vault::read_gate(&project.root).await.map_err(Refusal)?;
@@ -2020,6 +2039,7 @@ async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &Hi
         let answer = HistoryStepped { entries: vec![marked.listed()], already: false, lost, undo, redo };
         // Its answer is kept with it, in its transaction (cl-885).
         super::keyed::answering(StatusCode::OK, &answer);
+        with(&answer)?;
         Ok((Some((stands, marked)), moved_names, films, answer))
     });
     let (marked, moved_names, films, answer) = stepped.map_err(Refusal)?;

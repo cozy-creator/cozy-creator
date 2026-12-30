@@ -328,7 +328,11 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         })?;
         return Ok(true);
     }
-    if let Some(what) = functions::takes(project, &edit_of(project, name, answer)?, &call.name, &arguments)? {
+    if let Some(what) = functions::takes(project, name, &edit_of(project, name, answer)?, &call.name, &arguments)? {
+        // Which one to delete is never guessed.
+        if what.does == "delete" && !what.like.is_empty() {
+            return keep(project, answer, &call.id, did(Asked::No.not_done(&what, &[]))).map(|_| true);
+        }
         match now.work.asked.get(&call.id) {
             Some(Asked::Yes) => {}
             Some(asked) => {
@@ -354,7 +358,7 @@ async fn judged(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now)
     let name = &now.work.name;
     let (edit, mut takes) = (edit_of(project, name, answer)?, vec![]);
     for call in now.turn.own().filter(|call| !now.turn.did.contains_key(&call.id)) {
-        if let Some(what) = functions::takes(project, &edit, &call.name, &Value::String(call.arguments.clone()))? {
+        if let Some(what) = functions::takes(project, name, &edit, &call.name, &Value::String(call.arguments.clone()))? {
             takes.push((call.id.clone(), what));
         }
     }
@@ -389,6 +393,9 @@ async fn done(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, 
         Came::Started(started) => waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::End(started) })),
     };
     let kept = Kept { wanted: &wanted, came: &came, asked: None };
+    if doing.undoes() {
+        return doing.done(api, project, Goes::default(), kept).await;
+    }
     history::as_chat(name, edit_of(project, name, answer)?, doing.done(api, project, goes.unwrap_or_default(), kept)).await
 }
 
@@ -418,6 +425,7 @@ fn learned(project: &Project, name: &str, answer: &str) -> Result<(Known, BTreeS
         let (mut known, mut refused) = (Known::default(), BTreeSet::new());
         let Some((held, last)) = lock.asset(name).and_then(|held| Some((held, held.by_id(answer)?))) else { return (known, refused) };
         let line = chat::line(held, last).0;
+        known.1 = line.iter().filter(|(_, turn)| turn.asks()).skip(1).map(|(version, _)| format!("chat:{}", version.id)).collect();
         // It has read a box as long as it's still sent that.
         let summed = line.len() - chat::sent(&line, None).0.len();
         for (at, (_, turn)) in line.iter().rev().enumerate() {
