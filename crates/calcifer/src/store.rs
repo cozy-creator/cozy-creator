@@ -457,6 +457,11 @@ fn machine_failure(outcome: &v1::Outcome) -> bool {
     outcome.status == "failed" && outcome.reason.as_ref().is_some_and(|r| matches!(r.code.as_str(), "gpu_fault" | "gpu_lost" | RAM_TAKEN))
 }
 
+/// The machine was stopped under the run, and says so once it's up again.
+fn started_again(outcome: &v1::Outcome) -> bool {
+    outcome.status == "failed" && outcome.reason.as_ref().is_some_and(|r| matches!(r.code.as_str(), "machine_stopped" | "output_owner_lost"))
+}
+
 /// Which runs a listing answers, newest first.
 #[derive(Debug, Default)]
 pub(crate) struct RunFilter {
@@ -1684,6 +1689,13 @@ pub(crate) trait RunJournal {
                 };
                 let said = format!("failed on {machine}, the machine's fault ({}: {}): sent again {whither}", reason.code, reason.message);
                 return again(tx, &row, elsewhere, &said, &format!("{machine}'s GPU failed ({})", reason.code));
+            }
+            // Its rental started again under it: so does the run, there, once (cl-1921).
+            if row.kind == Kind::Call && tries == 1 && !row.cancel_requested && started_again(outcome)
+                && let Some(machine) = row.machine.as_deref()
+                && self.journal_rental(tx, machine)?
+            {
+                return again(tx, &row, false, &format!("stopped as {machine} started again: it starts again there"), &format!("{machine} started again"));
             }
             let mut outcome = std::borrow::Cow::Borrowed(outcome);
             let mut events = vec![];
