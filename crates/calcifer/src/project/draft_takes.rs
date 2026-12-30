@@ -214,11 +214,15 @@ fn next_number(held: &Boxed, lock: &Lock) -> u32 {
 /// What a machine wrote beside a draft since is no change of it: `drafts` without that.
 fn bare(drafts: &Value) -> Value {
     let mut bare = drafts.clone();
-    for draft in bare.get_mut(KEPT).and_then(Value::as_object_mut).into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut) {
-        [MADE, SAID].map(|part| draft.remove(part));
-        draft.get_mut("fields").and_then(Value::as_object_mut).map(|fields| fields.remove(ENHANCED));
-    }
+    bare.get_mut(KEPT).and_then(Value::as_object_mut).into_iter().flat_map(Map::values_mut).for_each(by_hand);
     bare
+}
+
+/// One draft without that.
+pub(super) fn by_hand(draft: &mut Value) {
+    let Some(draft) = draft.as_object_mut() else { return };
+    [MADE, SAID].map(|part| draft.remove(part));
+    draft.get_mut("fields").and_then(Value::as_object_mut).map(|fields| fields.remove(ENHANCED));
 }
 
 /// A box's drafts `now` with the step from `found` to `wanted` taken, as `crdt::taken_back`: but a draft goes whole, or stays whole if somebody

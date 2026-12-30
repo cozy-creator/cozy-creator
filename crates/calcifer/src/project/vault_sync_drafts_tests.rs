@@ -73,7 +73,7 @@ impl Run<'_> {
         let closed: Vec<(String, String)> = was.closed.clone().into_iter().collect();
         let any = (!closed.is_empty()).then(|| closed[self.dice.roll(closed.len())].clone());
         let shape = ["1:1", "3:2", "16:9"][self.dice.roll(3)];
-        let (what, asks): (String, Vec<(&str, String, Value)>) = match (self.dice.roll(14), any) {
+        let (what, asks): (String, Vec<(&str, String, Value)>) = match (self.dice.roll(16), any) {
             (0..=2, _) => {
                 let words = self.wrote(&was.says);
                 (format!("writes {words:?}"), vec![("PATCH", name, json!({"fields": {"prompt": words}}))])
@@ -105,6 +105,17 @@ impl Run<'_> {
                 let id = of.0.folder.reading_boxes(|written| written.get(&format!("s{at}")).unwrap().id.clone()).unwrap();
                 let way = if self.dice.roll(3) == 0 { "redo" } else { "undo" };
                 (way.into(), vec![("POST", format!("history/{way}"), json!({"scope": format!("node:{id}")}))])
+            }
+            // The open one, whose words are the box's own.
+            (14, _) if was.open.is_some() => { let open = was.open.clone().unwrap(); (format!("deletes the open {open}"), vec![("DELETE", format!("{name}/drafts/{open}"), Value::Null)]) }
+            // A take of one is there: that one goes, if it isn't open and says no more than its take.
+            (15, _) => {
+                let ids: Vec<&String> = was.closed.keys().chain(&was.open).collect();
+                if ids.is_empty() { return }
+                let (id, folder) = (ids[self.dice.roll(ids.len())], &of.0.folder);
+                let drafted = draft_takes::ask(&mut folder.written().unwrap(), &[format!("s{at}")], id).unwrap();
+                folder.act(|| draft_takes::landed(folder, &format!("s{at}"), &format!("take-{}", self.trails[at].len()), &drafted)).unwrap();
+                (format!("has a take of {id}"), vec![])
             }
             _ => return,
         };
@@ -181,7 +192,7 @@ async fn any_steps(seed: u64) -> Vec<String> {
     wrong
 }
 
-/// Whatever is written, set, opened, made, deleted and undone on two or three computers that sync in any order: they end with the same project, nothing
+/// Whatever is written, set, opened, made, deleted, rendered and undone on two or three computers that sync in any order: they end with the same project, nothing
 /// that was typed is gone but what somebody who had it took out, and no box is blank. Another seed: `any_steps(<seed>)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_written_in_a_draft_is_lost_whatever_is_done() {
