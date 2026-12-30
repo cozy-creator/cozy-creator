@@ -210,9 +210,12 @@ fn gather_rows_f32(
 /// out      = [cos(position * freqs), sin(position * freqs)]
 /// ```
 pub fn sinusoidal_embedding_1d(dim: usize, positions: &[f32]) -> Result<Vec<f32>> {
-    if dim == 0 || !dim.is_multiple_of(2) {
+    if dim == 0 {
+        return Ok(Vec::new());
+    }
+    if !dim.is_multiple_of(2) {
         return Err(Magi2Error::Shape(format!(
-            "sinusoidal_embedding_1d dim ({dim}) must be a positive even integer"
+            "sinusoidal_embedding_1d dim ({dim}) must be even"
         )));
     }
     let half = dim / 2;

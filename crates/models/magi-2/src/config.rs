@@ -407,7 +407,8 @@ impl Magi2EvalConfig {
             video_txt_guidance_scale: 2.0,
             audio_txt_guidance_scale: 5.0,
             refiner_noise_value: Some(220),
-            data_proxy: DataProxyConfig::preview_114b(),
+            // The refiner is never told the time.
+            data_proxy: DataProxyConfig { time_channel_dim: 0, ..DataProxyConfig::preview_114b() },
         }
     }
 }

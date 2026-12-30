@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audio_vae;
+pub mod caption;
 pub mod config;
 pub mod context;
 pub mod convert;
@@ -41,6 +42,7 @@ pub use audio_vae::{
     record_ear_vae_oobleck_encoder_ops, record_ear_vae_transformer_ops,
     record_stable_audio_oobleck_decoder_ops,
 };
+pub use caption::{caption_markdown, preview_pieces, preview_text};
 pub use config::{
     COZY_ARCH_EAR_VAE_AUDIO, COZY_ARCH_MAGI2_DIT, COZY_ARCH_MAGI2_PREVIEW,
     COZY_ARCH_MAGI2_REFINER, COZY_ARCH_MAGI2_TURBO_VAED, COZY_ARCH_STABLE_AUDIO_OPEN,
@@ -84,8 +86,7 @@ pub use pipeline::{
     Magi2GenerateReport, Magi2GenerateRequest, Magi2GpuBackend, Magi2KernelParityItem,
     Magi2KernelParityReport, Magi2LoadedModelInfo, Magi2QuantFormat, Magi2StepInput,
     Magi2StepOutput, UnwiredDitGpuBackend, UnwiredMagi2Converter, merge_cfg_step_velocities,
-    run_magi2_convert, run_magi2_generate, sample_gaussian_latents_f32,
-    trilinear_upsample_ncthw_align_corners_f32,
+    run_magi2_convert, run_magi2_generate, trilinear_upsample_ncthw_align_corners_f32,
 };
 pub use prompt::{
     AUDIO_PLACEHOLDER, DEFAULT_PREVIEW_NEGATIVE_PROMPT, FEATURE_DIM, FEATURE_LAYER,
@@ -106,7 +107,8 @@ pub use sampler::{
     DualStreamSchedule, EAR_VAE_HOP_SAMPLES, EAR_VAE_SAMPLE_RATE, MagCacheConfig,
     MagCacheController, MagCacheDecision, apply_refiner_noise_f32, cfg_merge_velocity_f32,
     euler_step_f32, hold_first_frame_i2v, latent_lengths, preview_latent_lengths, shift_sigma,
-    shifted_schedule, shifted_schedule_from, stream_seed, tail_frames, zero_snr_ddpm_sigma,
+    PREVIEW_SECONDS, StreamSolver, flagship_noise, preview_noise, preview_schedule,
+    shifted_schedule, stream_seed, tail_frames, zero_snr_ddpm_sigma,
 };
 pub use vae::{
     TurboVaedConfig, TurboVaedDecodedVideo, TurboVaedTemporalWindow, TurboVaedWindowShard,

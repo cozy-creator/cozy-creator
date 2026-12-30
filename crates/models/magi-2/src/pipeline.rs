@@ -28,8 +28,8 @@ use crate::media::{
 use crate::prompt::{PromptEncodeOptions, encode_prompt_or_load_file};
 use crate::sampler::{
     DualStreamSchedule, MagCacheConfig, MagCacheController, MagCacheDecision,
-    apply_refiner_noise_f32, cfg_merge_velocity_f32, euler_step_f32, latent_lengths,
-    preview_latent_lengths, stream_seed, tail_frames, zero_snr_ddpm_sigma,
+    apply_refiner_noise_f32, cfg_merge_velocity_f32, flagship_noise, latent_lengths,
+    preview_latent_lengths, preview_noise, tail_frames, zero_snr_ddpm_sigma,
 };
 use crate::vae::{
     TurboVaedConfig, TurboVaedWindowShard, decode_turbo_vaed_to_rgb8, load_turbo_vaed_weights,
@@ -366,43 +366,52 @@ impl Magi2GpuBackend for UnwiredDitGpuBackend {
 }
 
 // ============================================================================
-// Pure-Rust Latent Sampling & Trilinear Refiner Handoff Helpers
+// Start noise from a file and the refiner's enlarged latents
 // ============================================================================
 
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+fn read_noise(path: &Path, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    let file = crate::convert::SafetensorsFileReader::open(path)?;
+    let info = file
+        .tensor_info(name)
+        .ok_or_else(|| Magi2Error::Config(format!("{} has no {name}", path.display())))?;
+    if info.shape.iter().map(|&d| d as usize).ne(shape.iter().copied()) {
+        return Err(Magi2Error::Shape(format!("{name} is {:?}, the film needs {shape:?}", info.shape)));
     }
-
-    fn next_open01_f64(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
-        ((bits as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
-    }
+    file.read_f32(name)
 }
 
-/// Generate deterministic standard-normal `N(0, 1)` latent noise of length `len` using
-/// Box-Muller seeded by [`stream_seed`].
-pub fn sample_gaussian_latents_f32(seed: u64, stream: &str, len: usize) -> Vec<f32> {
-    let mut rng = SplitMix64(stream_seed(seed, stream));
-    let mut out = Vec::with_capacity(len);
-    let two_pi = std::f64::consts::TAU;
-    while out.len() < len {
-        let u1 = rng.next_open01_f64().max(1e-15);
-        let u2 = rng.next_open01_f64();
-        let r = (-2.0 * u1.ln()).sqrt();
-        let theta = two_pi * u2;
-        out.push((r * theta.cos()) as f32);
-        if out.len() < len {
-            out.push((r * theta.sin()) as f32);
-        }
+fn write_capture(path: &Path, tensors: &[(&str, &[usize], &[f32])]) -> Result<()> {
+    let bytes = strassen_model::adapters::encode_f32_safetensors(&Default::default(), tensors, usize::MAX)?;
+    Ok(std::fs::write(path, bytes)?)
+}
+
+/// First, last and three steps between, counted from 1.
+fn capture_steps(steps: usize) -> [usize; 5] {
+    [1, (steps / 4).max(1), (steps / 2).max(1), (3 * steps / 4).max(1), steps]
+}
+
+/// Each branch's velocity before guidance, with the latents and time it was given.
+fn capture_branches(dir: &Path, input: &Magi2StepInput<'_>, backend: &mut dyn Magi2GpuBackend) -> Result<()> {
+    let time = [input.video_t, input.audio_t];
+    let mut branch = |scale: f32| {
+        let mut one = input.clone();
+        (one.video_cfg, one.audio_cfg, one.magcache_skip_allowed) = (scale, scale, false);
+        backend.denoise_step(&one)
+    };
+    let cond = branch(1.0)?;
+    let uncond = if input.use_cfg { Some(branch(0.0)?) } else { None };
+    let mut t: Vec<(&str, &[usize], &[f32])> = vec![
+        ("time", &[2], &time),
+        ("video_latent", &input.video_shape, input.video_latent),
+        ("audio_latent", &input.audio_shape, input.audio_latent),
+        ("cond_video", &input.video_shape, &cond.video_velocity),
+        ("cond_audio", &input.audio_shape, &cond.audio_velocity),
+    ];
+    if let Some(u) = &uncond {
+        t.push(("uncond_video", &input.video_shape, &u.video_velocity));
+        t.push(("uncond_audio", &input.audio_shape, &u.audio_velocity));
     }
-    out
+    write_capture(&dir.join(format!("step_{:03}.safetensors", input.step_idx + 1)), &t)
 }
 
 /// Trilinear upsampling on `[C, T, H, W]` with `align_corners = true`, verbatim from
@@ -520,6 +529,12 @@ pub struct Magi2GenerateRequest {
     pub seconds: f64,
     pub fps: f64,
     pub seed: u64,
+    /// Start noise from a file (`video_noise [C,T,H,W]`, `audio_noise [L,C]`, for the refiner
+    /// `refiner_noise`) instead of the seed, to repeat a film of the original.
+    pub noise_path: Option<PathBuf>,
+    /// Folder that gets the start noise, both text features, the velocity of each branch at a few
+    /// steps and the last latents.
+    pub capture_dir: Option<PathBuf>,
     pub magcache: bool,
     pub attestation: Option<NonCommercialAttestation>,
 }
@@ -683,16 +698,38 @@ pub fn run_magi2_generate(
 
     let mut video_shape = [base_cfg.video_in_channels, video_t, latent_h, latent_w];
     let audio_shape = [audio_t, base_cfg.audio_in_channels];
-    let mut video_latent = sample_gaussian_latents_f32(
-        req.seed,
-        "base_video",
-        video_shape.iter().product(),
-    );
-    let mut audio_latent = sample_gaussian_latents_f32(
-        req.seed,
-        "base_audio",
-        audio_shape.iter().product(),
-    );
+    let (video_len, audio_len) = (video_shape.iter().product(), audio_shape.iter().product());
+    let (mut video_latent, mut audio_latent) = match &req.noise_path {
+        Some(p) => (
+            read_noise(p, "video_noise", &video_shape)?,
+            read_noise(p, "audio_noise", &audio_shape)?,
+        ),
+        None if req.variant == Magi2Variant::Flagship482B => (
+            flagship_noise(req.seed, "base_video", video_len),
+            flagship_noise(req.seed, "base_audio", audio_len),
+        ),
+        None => preview_noise(req.seed, video_len, audio_len),
+    };
+    let (mut video_solver, mut audio_solver) = schedule.solvers()?;
+
+    if let Some(dir) = &req.capture_dir {
+        std::fs::create_dir_all(dir)?;
+        let text = [prompt_embeds.seq_len, prompt_embeds.hidden_dim];
+        let null_text = [prompt_embeds.null_seq_len, prompt_embeds.hidden_dim];
+        let mut t: Vec<(&str, &[usize], &[f32])> = vec![
+            ("video_noise", &video_shape, &video_latent),
+            ("audio_noise", &audio_shape, &audio_latent),
+            ("prompt_embeds", &text, &prompt_embeds.prompt_embeds),
+        ];
+        if let Some(n) = &prompt_embeds.null_prompt_embeds {
+            t.push(("null_prompt_embeds", &null_text, n));
+        }
+        write_capture(&dir.join("inputs.safetensors"), &t)?;
+        std::fs::write(
+            dir.join("request.json"),
+            serde_json::to_vec_pretty(req).map_err(|e| Magi2Error::Io(e.to_string()))?,
+        )?;
+    }
 
     let t_base = Instant::now();
     let mut peak_vram_mib = backend.peak_vram_mib();
@@ -700,8 +737,6 @@ pub fn run_magi2_generate(
     for step_idx in 0..schedule.steps {
         let vt = schedule.video_sigmas[step_idx];
         let vt_next = schedule.video_sigmas[step_idx + 1];
-        let at = schedule.audio_sigmas[step_idx];
-        let at_next = schedule.audio_sigmas[step_idx + 1];
 
         let step_in = Magi2StepInput {
             step_idx,
@@ -711,8 +746,8 @@ pub fn run_magi2_generate(
             video_shape,
             audio_latent: &audio_latent,
             audio_shape,
-            video_t: vt,
-            audio_t: at,
+            video_t: schedule.video_times[step_idx],
+            audio_t: schedule.audio_times[step_idx],
             fps: req.fps,
             prompt_embeds: &prompt_embeds.prompt_embeds,
             prompt_seq_len: prompt_embeds.seq_len,
@@ -727,6 +762,11 @@ pub fn run_magi2_generate(
             topology: &topology,
             vram_cap_bytes,
         };
+        if let Some(dir) = &req.capture_dir
+            && capture_steps(schedule.steps).contains(&(step_idx + 1))
+        {
+            capture_branches(dir, &step_in, backend)?;
+        }
         let out = backend.denoise_step(&step_in)?;
         peak_vram_mib = peak_vram_mib.max(out.peak_vram_mib);
         if let Some(ref m) = out.dit_metrics {
@@ -771,11 +811,21 @@ pub fn run_magi2_generate(
             magcache.update_cached_delta(delta);
         }
 
-        euler_step_f32(&mut video_latent, &out.video_velocity, vt, vt_next)?;
-        euler_step_f32(&mut audio_latent, &out.audio_velocity, at, at_next)?;
+        video_solver.step(step_idx, &mut video_latent, &out.video_velocity)?;
+        audio_solver.step(step_idx, &mut audio_latent, &out.audio_velocity)?;
     }
     let base_denoise_ms = t_base.elapsed().as_secs_f64() * 1000.0;
     let base_per_step_ms = base_denoise_ms / (schedule.steps as f64);
+
+    if let Some(dir) = &req.capture_dir {
+        write_capture(
+            &dir.join("latents.safetensors"),
+            &[
+                ("video_latent", &video_shape, &video_latent),
+                ("audio_latent", &audio_shape, &audio_latent),
+            ],
+        )?;
+    }
 
     // 4. Optional Stage-2 1080p Refiner handoff (Preview 114B -> Refiner 7B)
     let mut output_width = req.width;
@@ -816,13 +866,17 @@ pub fn run_magi2_generate(
         let noise_val = ref_cfg.eval.refiner_noise_value.unwrap_or(220) as usize;
         if noise_val > 0 {
             let sigma = zero_snr_ddpm_sigma(noise_val)?;
-            let eps = sample_gaussian_latents_f32(req.seed, "refiner_video", video_latent.len());
+            let eps = match &req.noise_path {
+                Some(p) => read_noise(p, "refiner_noise", &video_shape)?,
+                None => preview_noise(req.seed.wrapping_add(1), video_latent.len(), 0).0,
+            };
             apply_refiner_noise_f32(&mut video_latent, &eps, sigma)?;
         }
 
         let ref_seq_len = ref_t * ref_h * ref_w + prompt_embeds.seq_len;
         let ref_topology = Magi2DistTopology::plan(req.gpus, &ref_cfg, ref_seq_len)?;
         let ref_schedule = DualStreamSchedule::from_config(&ref_cfg, vec![req.seed])?;
+        let (mut refiner_solver, _) = ref_schedule.solvers()?;
         let _loaded_ref = backend.load_model(
             Magi2Variant::Refiner7B,
             &ref_cfg,
@@ -845,7 +899,7 @@ pub fn run_magi2_generate(
                 video_shape,
                 audio_latent: &[],
                 audio_shape: [0, ref_cfg.audio_in_channels],
-                video_t: vt,
+                video_t: ref_schedule.video_times[step_idx],
                 audio_t: 0.0,
                 fps: req.fps * 2.0,
                 prompt_embeds: &prompt_embeds.prompt_embeds,
@@ -875,7 +929,7 @@ pub fn run_magi2_generate(
                     m.peak_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 );
             }
-            euler_step_f32(&mut video_latent, &out.video_velocity, vt, vt_next)?;
+            refiner_solver.step(step_idx, &mut video_latent, &out.video_velocity)?;
         }
         refiner_denoise_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
         refiner_steps_run = ref_schedule.steps;
@@ -889,7 +943,8 @@ pub fn run_magi2_generate(
 
     // 5. Video VAE Decode (`MAGI-2-TurboVAED` / `TurboV3-Wan22-TinyShallow_7_7`)
     let t_vvae = Instant::now();
-    let tail = tail_frames(output_fps);
+    // Only the Flagship repeats its last frame, at 25 frames a second.
+    let tail = if req.variant == Magi2Variant::Flagship482B { tail_frames(output_fps) } else { 0 };
     let video_decoded = if let Some(ref vae_path) = req.video_vae_path {
         let (store, mut vae_cfg) = load_turbo_vaed_weights(vae_path, "model")?;
         if req.variant == Magi2Variant::Preview114B {
@@ -944,10 +999,9 @@ pub fn run_magi2_generate(
             Magi2Variant::Flagship482B => {
                 let store = load_ear_vae_weights(audio_path, "model")?;
                 let ear_cfg = EarVaeConfig::canonical();
-                let stats = match req.audio_stats_path {
-                    Some(ref sp) => Some(load_audio_latent_stats(sp)?),
-                    None => None,
-                };
+                let stats = Some(load_audio_latent_stats(req.audio_stats_path.as_ref().ok_or_else(
+                    || Magi2Error::Config("the Flagship's sound needs its latent statistics (--audio-stats)".into()),
+                )?)?);
                 let (l, r) = decode_ear_vae_latents(
                     Arc::clone(&vae_engine),
                     store,
@@ -1141,12 +1195,5 @@ mod tests {
             Err(Magi2Error::LicenseGate(_))
         ));
 
-        // Deterministic Gaussian sampling matches across runs and differs across streams.
-        let a1 = sample_gaussian_latents_f32(42, "base_video", 64);
-        let a2 = sample_gaussian_latents_f32(42, "base_video", 64);
-        let b1 = sample_gaussian_latents_f32(42, "base_audio", 64);
-        assert_eq!(a1, a2);
-        assert_ne!(a1, b1);
-        assert!(a1.iter().all(|v| v.is_finite()));
     }
 }

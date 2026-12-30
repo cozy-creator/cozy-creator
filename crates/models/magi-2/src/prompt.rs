@@ -53,8 +53,11 @@ pub const QWEN35_27B_NUM_LAYERS: usize = 64;
 /// Qwen3.5-27B hidden width fed into `PreAdapter::text_embedder`.
 pub const FEATURE_DIM: usize = 5120;
 
-/// Maximum prompt-body tokens accepted by upstream `text_encoder.py`.
+/// The Flagship refuses a longer prompt.
 pub const MAX_PROMPT_TOKENS: usize = 16_384;
+
+/// The Preview cuts a prompt here.
+pub const PREVIEW_MAX_PROMPT_TOKENS: usize = 7_000;
 
 /// Qwen3.5 R2V reference video sampling rate (frames/sec) and cap.
 pub const QWEN_VIDEO_FPS: f64 = 2.0;
@@ -134,9 +137,19 @@ pub struct PromptEncodeOptions<'a> {
 /// Load deterministic MAGI-2 prompt embeddings (`[seq_len, 5120]` or `[1, seq_len, 5120]`) from a
 /// `.safetensors` file (accepting `prompt_embeds`, `text_embeds`, or `txt_feat`, plus optional
 /// `null_prompt_embeds` / `uncond_prompt_embeds`).
-pub fn load_prompt_embeds_safetensors(path: &Path) -> Result<Magi2PromptEmbeds> {
+///
+/// Features saved for the other model are refused: the two read the prompt in different forms.
+pub fn load_prompt_embeds_safetensors(path: &Path, raw_prompt: bool) -> Result<Magi2PromptEmbeds> {
     let archive = SafetensorsArchive::from_file(path)
         .map_err(|e| Magi2Error::Prompt(format!("read prompt embeds {}: {e}", path.display())))?;
+    let form = archive.metadata_str("prompt_form");
+    if form.is_some_and(|f| f != prompt_form(raw_prompt)) {
+        return Err(Magi2Error::Prompt(format!(
+            "{} holds text features for the other MAGI-2 model ({})",
+            path.display(),
+            form.unwrap_or_default()
+        )));
+    }
     let pos_view = archive
         .get(PROMPT_EMBEDS_KEY)
         .or_else(|| archive.get("text_embeds"))
@@ -194,6 +207,10 @@ pub fn load_prompt_embeds_safetensors(path: &Path) -> Result<Magi2PromptEmbeds> 
     })
 }
 
+const fn prompt_form(raw_prompt: bool) -> &'static str {
+    if raw_prompt { "magi-2-preview" } else { "magi-2-flagship" }
+}
+
 fn parse_2d_or_3d_embed_shape(name: &str, shape: &[usize]) -> Result<(usize, usize)> {
     let (seq, dim) = match shape {
         [s, d] => (*s, *d),
@@ -218,6 +235,7 @@ pub fn save_prompt_embeds_safetensors(
     path: &Path,
     embeds: &Magi2PromptEmbeds,
     prompt_text: &str,
+    raw_prompt: bool,
 ) -> Result<()> {
     if embeds.hidden_dim != FEATURE_DIM || embeds.prompt_embeds.len() != embeds.seq_len * FEATURE_DIM {
         return Err(Magi2Error::Shape(format!(
@@ -237,6 +255,7 @@ pub fn save_prompt_embeds_safetensors(
 
     let mut meta = BTreeMap::new();
     meta.insert("model".to_owned(), "qwen3.5-27b".to_owned());
+    meta.insert("prompt_form".to_owned(), prompt_form(raw_prompt).to_owned());
     meta.insert("feature_layer".to_owned(), FEATURE_LAYER.to_string());
     meta.insert("feature_dim".to_owned(), FEATURE_DIM.to_string());
     meta.insert("prompt_sha256".to_owned(), hex_digest);
@@ -274,7 +293,7 @@ pub fn encode_prompt_or_load_file(
     opts: &PromptEncodeOptions<'_>,
 ) -> Result<Magi2PromptEmbeds> {
     let mut result = if let Some(path) = opts.prompt_embeds_path {
-        load_prompt_embeds_safetensors(path)?
+        load_prompt_embeds_safetensors(path, opts.raw_prompt)?
     } else {
         let te = opts.text_encoder.ok_or_else(|| {
             Magi2Error::Prompt(
@@ -315,7 +334,7 @@ pub fn encode_prompt_or_load_file(
     }
 
     if let Some(save_path) = opts.save_prompt_embeds_path {
-        save_prompt_embeds_safetensors(save_path, &result, prompt)?;
+        save_prompt_embeds_safetensors(save_path, &result, prompt, opts.raw_prompt)?;
     }
 
     Ok(result)
@@ -329,16 +348,14 @@ fn encode_single_magi2_prompt(
     raw_prompt: bool,
 ) -> Result<(Vec<f32>, usize)> {
     let mut req = if raw_prompt {
-        // Verbatim `SandAI-org/MAGI-2-preview/inference/model/qwen35.py`: encode raw prompt text
-        // directly at `FEATURE_LAYER = 61` (`skip_layer = 2`), no ChatML wrapper or drop prefix.
-        TextEncodeRequest::new(prompt, MAX_PROMPT_TOKENS + 32)
+        // The Preview reads the bare text (`qwen35.py`), cut at its token limit.
+        TextEncodeRequest::new(crate::caption::preview_text(prompt), PREVIEW_MAX_PROMPT_TOKENS)
             .with_layer_indices(vec![FEATURE_LAYER as i32])
             .with_max_layer(FEATURE_LAYER + 1)
             .with_hf_hidden_state_index(false)
             .with_include_final_norm(false)
             .with_chat_template_tokens(false, false)
             .with_expected_hidden_dim(FEATURE_DIM)
-            .with_fail_on_overflow(true)
     } else {
         let msg = format_magi2_chat_message(prompt, references);
         if let Some(tok) = tokenizer {

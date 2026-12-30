@@ -318,13 +318,23 @@ struct GenerateArgs {
     #[arg(long)]
     refiner_width: Option<usize>,
 
-    /// Clip duration in seconds (default `5.0`).
-    #[arg(long, default_value_t = 5.0)]
+    /// Clip duration in seconds. The Preview makes 10 seconds only.
+    #[arg(long, default_value_t = 10.0)]
     seconds: f64,
 
     /// Base frame rate in fps (`12.5` or `25.0`; default `12.5`).
     #[arg(long, default_value_t = 12.5)]
     fps: f64,
+
+    /// Start noise from a `.safetensors` file (`video_noise`, `audio_noise`, `refiner_noise`)
+    /// instead of the seed.
+    #[arg(long, value_name = "PATH")]
+    noise: Option<PathBuf>,
+
+    /// Folder for start noise, text features, both branches' velocities at five steps and the
+    /// last latents.
+    #[arg(long, value_name = "DIR")]
+    capture: Option<PathBuf>,
 
     /// Deterministic PRNG seed (default `42`).
     #[arg(long, default_value_t = 42)]
@@ -622,6 +632,8 @@ fn cmd_generate(args: &GenerateArgs) -> Result<(), String> {
         seconds: args.seconds,
         fps: args.fps,
         seed: args.seed,
+        noise_path: args.noise.clone(),
+        capture_dir: args.capture.clone(),
         magcache: args.magcache,
         attestation: attestation.clone(),
     };

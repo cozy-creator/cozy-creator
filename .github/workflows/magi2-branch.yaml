@@ -1,0 +1,29 @@
+name: magi2-branch
+# Lives on fix/magi-2-against-the-original only and goes before a merge: tests of the MAGI-2 crate and the programs that
+# compare it with the original, built off the dev box on a free runner.
+on:
+  push:
+    branches: [fix/magi-2-against-the-original]
+permissions:
+  contents: read
+concurrency:
+  group: magi2-branch
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked -p magi-2 --lib
+      - run: cargo build --locked --profile rc-dev -p magi-2 --features cuda --example one_step
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: one_step
+          path: target/rc-dev/examples/one_step
+      - run: mkdir -p web/app/dist && cargo build --locked --profile rc-dev -p cozy-runtime --features cuda --bin magi2_run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: magi2_run
+          path: target/rc-dev/magi2_run

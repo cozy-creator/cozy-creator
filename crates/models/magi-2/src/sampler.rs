@@ -1,16 +1,19 @@
-//! Shifted Euler flow-matching schedules, CFG velocity merging, multi-seed batch scheduling,
-//! clip latent geometry, and Layer-1 residual-delta `MagCache` step-caching controller.
+//! Schedules, solvers, start noise, guidance and clip lengths.
 //!
-//! Verified verbatim against:
-//! - `SandAI-org/MAGI-2/inference/pipeline/pipeline.py` (`_shift`, `denoise`, `latent_lengths`,
-//!   `tail_frames`, `sample_noise`)
-//! - `SandAI-org/MAGI-2-preview/inference/pipeline/sampler.py` (`Magi2PreviewSampler::cfg_velocity`,
-//!   `_apply_cfg_rescale`)
-//! - `mesmerlord/ComfyUI-MAGI2Wrapper/backend/sampler.py` (`lengths`, `_noise`, `sample`)
+//! The two models sample differently:
+//! - **Flagship** (`SandAI-org/MAGI-2`, `inference/pipeline/pipeline.py`): Euler, 16 steps, no
+//!   guidance, the time given to the model is sigma itself, one noise stream each for picture and
+//!   sound.
+//! - **Preview and its refiner** (`SandAI-org/MAGI-2-preview`, `inference/pipeline/sampler.py`):
+//!   second-order UniPC, guidance, sigmas from 0.999, the time given to the model cut to whole
+//!   thousandths.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use strassen::prelude::{MultiStreamSampler, StreamUpdateSchedule};
+use strassen::author::sampler::{
+    Grid, PredictionKind, Sampler, SamplerKind, SigmaSpace, StepInfo, UniPcState, step_unipc_f32,
+};
+use strassen::toolkit::noise::Noise;
 
 use crate::config::{Magi2Config, Magi2Error, Magi2Variant, Result};
 
@@ -51,32 +54,64 @@ pub fn shifted_schedule(steps: usize, shift: f32) -> Result<Vec<f32>> {
     Ok(sigmas)
 }
 
-/// Build a shifted sigma schedule truncated to start at `start_sigma` (`(0, 1]`), used by
-/// `Refiner7B` (starting from `noise_value / 1000.0 = 0.22` with `shift = 5.0`, `steps = 5`).
-pub fn shifted_schedule_from(steps: usize, shift: f32, start_sigma: f32) -> Result<Vec<f32>> {
-    if steps == 0 {
-        return Err(Magi2Error::Sampler("steps must be >= 1".into()));
+/// `FlowUniPCMultistepScheduler.set_timesteps` of the Preview: `linspace(0.999, 0, steps + 1)`
+/// without its last value, shifted, then 0. Returns the sigmas (`steps + 1`) and the times given to
+/// the model (`steps`), whole thousandths as the original's `int64` timesteps are.
+pub fn preview_schedule(steps: usize, shift: f32) -> Result<(Vec<f32>, Vec<f32>)> {
+    if steps == 0 || !shift.is_finite() || shift <= 0.0 {
+        return Err(Magi2Error::Sampler(format!("invalid schedule: steps={steps} shift={shift}")));
     }
-    if !shift.is_finite() || shift <= 0.0 {
-        return Err(Magi2Error::Sampler(format!(
-            "shift must be positive and finite, got {shift}"
-        )));
-    }
-    if !start_sigma.is_finite() || start_sigma <= 0.0 || start_sigma > 1.0 {
-        return Err(Magi2Error::Sampler(format!(
-            "start_sigma must be in (0, 1], got {start_sigma}"
-        )));
-    }
+    let (top, shift) = (f64::from(1.0_f32 - 0.001_f32), f64::from(shift));
     let mut sigmas = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let linear_t = if i == steps {
-            0.0_f32
-        } else {
-            start_sigma * (1.0_f32 - (i as f32) / (steps as f32))
-        };
-        sigmas.push(shift_sigma(linear_t, shift));
+    let mut times = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let s = top + (i as f64) * (-top / steps as f64);
+        let s = shift * s / (1.0 + (shift - 1.0) * s);
+        times.push((s * 1000.0).trunc() as f32 / 1000.0);
+        sigmas.push(s as f32);
     }
-    Ok(sigmas)
+    sigmas.push(0.0);
+    Ok((sigmas, times))
+}
+
+/// Moves one stream (picture or sound) through its schedule.
+pub enum StreamSolver {
+    Euler(Vec<f32>),
+    UniPc { steps: Vec<StepInfo>, state: UniPcState },
+}
+
+impl StreamSolver {
+    fn unipc(sigmas: &[f32]) -> Result<Self> {
+        let sampler = Sampler::new(
+            SamplerKind::UniPc { order: 2, bh2: true },
+            Grid::sigmas(sigmas.to_vec(), SigmaSpace::Flow)?,
+            PredictionKind::Velocity,
+        )?;
+        Ok(Self::UniPc { steps: sampler.steps().collect(), state: UniPcState::new(2)? })
+    }
+
+    /// Advance `x` by step `i` with the (guided) velocity. Steps go in order from 0.
+    pub fn step(&mut self, i: usize, x: &mut [f32], velocity: &[f32]) -> Result<()> {
+        match self {
+            Self::Euler(sigmas) => euler_step_f32(x, velocity, sigmas[i], sigmas[i + 1]),
+            Self::UniPc { steps, state } => {
+                Ok(step_unipc_f32(x, velocity, steps[i].clone(), state)?)
+            }
+        }
+    }
+}
+
+/// The Flagship's start noise for one stream (`"base_video"`, `"base_audio"`), the same numbers as
+/// `pipeline.py::sample_noise`.
+pub fn flagship_noise(seed: u64, stream: &str, len: usize) -> Vec<f32> {
+    Noise::torch_cpu(stream_seed(seed, stream)).randn_f32(len)
+}
+
+/// The Preview's start noise, picture then sound from one generator. The original draws them on
+/// the GPU, so its numbers differ; pass its noise in a file to repeat one of its films.
+pub fn preview_noise(seed: u64, video_len: usize, audio_len: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut n = Noise::torch_cpu(seed);
+    (n.randn_f32(video_len), n.randn_f32(audio_len))
 }
 
 /// Copies of the last decoded video frame appended when saving a clip verbatim from
@@ -115,6 +150,9 @@ pub fn latent_lengths(seconds: f64, fps: f64, stride: usize) -> Result<(usize, u
     Ok((video, audio))
 }
 
+/// The only length the Preview was trained for and supports.
+pub const PREVIEW_SECONDS: f64 = 10.0;
+
 /// Compute `(video_latents, audio_latents)` for `Preview114B` verbatim from
 /// `SandAI-org/MAGI-2-preview/inference/pipeline/inference_engine.py::_resolve_lengths`:
 /// - `video_frame_length = round(seconds * fps * 2)` (at `fps = 12.5`: `seconds * 25.0`)
@@ -136,6 +174,11 @@ pub fn preview_latent_lengths(
     {
         return Err(Magi2Error::Sampler(format!(
             "invalid preview clip geometry: seconds={seconds}, fps={fps}, stride={temporal_stride}, audio_latent_fps={audio_latent_fps}"
+        )));
+    }
+    if seconds != PREVIEW_SECONDS {
+        return Err(Magi2Error::Sampler(format!(
+            "MAGI-2 Preview makes clips of {PREVIEW_SECONDS} seconds only, not {seconds}"
         )));
     }
     let video_frame_length = (seconds * fps * 2.0).round().max(1.0) as usize;
@@ -213,9 +256,8 @@ pub fn stream_seed(seed: u64, stream: &str) -> u64 {
     raw & ((1u64 << 63) - 1)
 }
 
-/// Dual-stream sampling schedule covering Flagship 482B (16 steps, no CFG, optional multi-seed
-/// batching `B = 1..=4`), Preview 114B (100 steps, CFG-merged single weight pass), and
-/// Refiner 7B (5 steps, CFG-merged).
+/// Sampling schedule of picture and sound: Flagship (Euler, 16 steps, no guidance), Preview
+/// (UniPC, 100 steps, guidance) and its refiner (UniPC, 5 steps, guidance).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DualStreamSchedule {
     pub variant: Magi2Variant,
@@ -224,6 +266,9 @@ pub struct DualStreamSchedule {
     pub audio_shift: f32,
     pub video_sigmas: Vec<f32>,
     pub audio_sigmas: Vec<f32>,
+    /// Time given to the model at each step, `0..1`.
+    pub video_times: Vec<f32>,
+    pub audio_times: Vec<f32>,
     pub use_cfg: bool,
     pub video_cfg: f32,
     pub audio_cfg: f32,
@@ -248,18 +293,17 @@ impl DualStreamSchedule {
             )));
         }
         let steps = cfg.eval.num_inference_steps;
-        let (video_sigmas, audio_sigmas) = if let Some(noise_val) = cfg.eval.refiner_noise_value {
-            let start = (noise_val as f32) / 1000.0;
-            (
-                shifted_schedule_from(steps, cfg.eval.shift, start)?,
-                shifted_schedule_from(steps, cfg.eval.audio_shift, start)?,
-            )
-        } else {
-            (
-                shifted_schedule(steps, cfg.eval.shift)?,
-                shifted_schedule(steps, cfg.eval.audio_shift)?,
-            )
+        let stream = |shift| -> Result<(Vec<f32>, Vec<f32>)> {
+            if cfg.variant == Magi2Variant::Flagship482B {
+                let sigmas = shifted_schedule(steps, shift)?;
+                let times = sigmas[..steps].to_vec();
+                Ok((sigmas, times))
+            } else {
+                preview_schedule(steps, shift)
+            }
         };
+        let (video_sigmas, video_times) = stream(cfg.eval.shift)?;
+        let (audio_sigmas, audio_times) = stream(cfg.eval.audio_shift)?;
         Ok(Self {
             variant: cfg.variant,
             steps,
@@ -267,6 +311,8 @@ impl DualStreamSchedule {
             audio_shift: cfg.eval.audio_shift,
             video_sigmas,
             audio_sigmas,
+            video_times,
+            audio_times,
             use_cfg: cfg.eval.use_cfg,
             video_cfg: cfg.eval.video_txt_guidance_scale,
             audio_cfg: cfg.eval.audio_txt_guidance_scale,
@@ -309,23 +355,16 @@ impl DualStreamSchedule {
         self.steps
     }
 
-    /// Convert into a Strassen [`MultiStreamSampler`] where stream `0` is video and stream `1` is
-    /// audio, using exact rectified-flow Euler `dt = sigma[i + 1] - sigma[i]` so
-    /// `x_next = x + dt * v = x - (sigma[i] - sigma[i + 1]) * v`.
-    pub fn to_strassen_multi_stream_sampler(&self) -> Result<MultiStreamSampler> {
-        let v_dts: Vec<f32> = self
-            .video_sigmas
-            .windows(2)
-            .map(|w| w[1] - w[0])
-            .collect();
-        let a_dts: Vec<f32> = self
-            .audio_sigmas
-            .windows(2)
-            .map(|w| w[1] - w[0])
-            .collect();
-        let v_sched = StreamUpdateSchedule::from_dts(v_dts)?;
-        let a_sched = StreamUpdateSchedule::from_dts(a_dts)?;
-        Ok(MultiStreamSampler::new(vec![v_sched, a_sched])?)
+    /// Fresh solvers for picture and sound.
+    pub fn solvers(&self) -> Result<(StreamSolver, StreamSolver)> {
+        let make = |sigmas: &[f32]| {
+            if self.variant == Magi2Variant::Flagship482B {
+                Ok(StreamSolver::Euler(sigmas.to_vec()))
+            } else {
+                StreamSolver::unipc(sigmas)
+            }
+        };
+        Ok((make(&self.video_sigmas)?, make(&self.audio_sigmas)?))
     }
 }
 
@@ -648,13 +687,6 @@ mod tests {
             assert!(w[0] > w[1]);
         }
 
-        // Strassen MultiStreamSampler conversion produces negative dt = sigma[i+1] - sigma[i].
-        let ms = sched.to_strassen_multi_stream_sampler().unwrap();
-        assert_eq!(ms.num_streams(), 2);
-        assert_eq!(ms.num_steps(), 16);
-        let dt0 = ms.stream_schedules()[0].dt_at(0).unwrap();
-        assert!((dt0 - (sched.video_sigmas[1] - sched.video_sigmas[0])).abs() < 1e-7);
-
         let preview = DualStreamSchedule::preview_114b(42).unwrap();
         assert_eq!(preview.steps, 100);
         assert!(preview.use_cfg);
@@ -667,8 +699,6 @@ mod tests {
         assert!(refiner.use_cfg);
         assert_eq!(refiner.video_cfg, 2.0);
         assert_eq!(refiner.audio_cfg, 5.0);
-        // start_sigma = 0.22 shifted with 5.0 -> (5 * 0.22) / (1 + 4 * 0.22) = 1.1 / 1.88
-        assert!((refiner.video_sigmas[0] - (1.1_f32 / 1.88_f32)).abs() < 1e-6);
         assert_eq!(refiner.video_sigmas[5], 0.0);
     }
 
@@ -718,7 +748,7 @@ mod tests {
         // Preview 114B clip lengths verbatim from inference_engine.py::_resolve_lengths:
         // 10s @ 12.5 fps, stride 8, audio_latent_fps 25.0 -> 32 video latents, 250 audio latents.
         assert_eq!(preview_latent_lengths(10.0, 12.5, 8, 25.0).unwrap(), (32, 250));
-        assert_eq!(preview_latent_lengths(5.0, 12.5, 8, 25.0).unwrap(), (16, 125));
+        assert!(preview_latent_lengths(5.0, 12.5, 8, 25.0).is_err());
 
         // ZeroSNR DDPM Refiner noise sigma at index 220 is strictly inside (0, 1) and monotone.
         let s0 = zero_snr_ddpm_sigma(0).unwrap();
