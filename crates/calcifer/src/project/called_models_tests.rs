@@ -1676,3 +1676,63 @@ fn an_edits_run_is_there_while_its_kind_is_chosen() {
         comes(&project, "its end", api.down()).await.unwrap();
     });
 }
+
+/// While the assistant's chat is open its models are made ready, on the machine that would answer and holds them, behind what the boxes ask for
+/// (cl-1936). Nothing is downloaded for that, and nothing made ready with the chat shut.
+#[test]
+fn the_assistants_models_are_made_ready_while_its_chat_is_open() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let dir = root.path().join("film");
+        std::fs::create_dir_all(&dir).unwrap();
+        super::made_new(&api, &dir, "Film", false).unwrap();
+        let project = api.projects.open(&api, &dir).unwrap();
+        rental(&api, "card", 1, Some(1 << 40));
+        let (qwen4, release) = crate::vlm::default_qwen4_checkpoint().split_once('@').unwrap();
+        let holds_release = |release: &str, held: u64| {
+            let checkpoint = v1::Checkpoint { release: release.into(), role: "model".into(), bytes: 20 * GB, held_bytes: held, complete: Some(held == 20 * GB), ..Default::default() };
+            let mut frame = api.machines.live_frame("card").unwrap();
+            frame.models = vec![v1::Model { model: qwen4.into(), checkpoints: vec![checkpoint], ..Default::default() }];
+            api.machines.stream_test_frame("card", frame);
+        };
+        let holds = |held: u64| holds_release(release, held);
+        let ahead = || super::assistant::ahead(&api, &project).map(|(machine, function, item)| (machine, function, item.spec.entrypoint, item.spec.models[0].model.clone()));
+        assert_eq!(ahead(), None, "it doesn't hold them");
+        assert!(!super::assistant::answers_here(&api, &project), "this computer's machine isn't started beside a rented one that's up");
+        holds(7);
+        assert_eq!(ahead(), None, "only a part of them is there");
+        holds_release("0.0.1", 20 * GB);
+        assert_eq!(ahead(), None, "another release is there, and this one would be downloaded");
+        holds(20 * GB);
+        let (function, _) = super::assistant::answers_with(&api, &api.machines.assistant()).unwrap();
+        assert_eq!(ahead(), Some(("card".into(), function.clone(), function.split('/').nth(1).unwrap().into(), qwen4.into())));
+
+        let made = async || super::guess::now(&api, &project).await.iter().map(|guess| (guess.chat, guess.machine.clone())).collect::<Vec<_>>();
+        assert_eq!(made().await, [], "its chat is shut");
+        project.chat_open.send_replace(true);
+        assert_eq!(made().await, [(true, "card".into())]);
+
+        // The machine says only later that it has them, as one that has just started does.
+        holds(7);
+        super::guess::keep(&api, &project);
+        let folder = project.folder.dir.to_string_lossy().into_owned();
+        let listed = async |wanted: bool| {
+            for _ in 0..200 {
+                if api.machines.lists.guesses_chat(&folder) == wanted {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!api.machines.lists.guesses_chat(&folder), "a part of them is there");
+        holds(20 * GB);
+        api.calcifer.machine_changed();
+        assert!(listed(true).await, "they came while the chat is open");
+        project.chat_open.send_replace(false);
+        assert!(listed(false).await, "the chat is shut");
+        api.down().await.unwrap();
+    });
+}

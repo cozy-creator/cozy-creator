@@ -177,7 +177,10 @@ function Foot({ now, talk, field, onSend }: { now: AssistantNow | undefined; tal
   const { containerProps, onDraft } = usePastedRanges({
     getText: () => store.toAssistant.get().text,
     getPasted: () => store.toAssistant.get().pasted,
-    onChange: (text, pasted) => store.toAssistant.set({ text, pasted }),
+    onChange: (text, pasted) => {
+      store.toAssistant.set({ text, pasted })
+      store.writesToAssistant()
+    },
   })
   const send = () => {
     if (!ready) return

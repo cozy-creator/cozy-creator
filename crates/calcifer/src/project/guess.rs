@@ -7,6 +7,7 @@
 //! (`"shown"`) or a server starts (`"a machine came"`). Skip already-rendered boxes whose latest/approved version already matches
 //! current inputs (`not_a_draft` without requiring `pin.is_some()`). Prefetch ONLY the 1 currently focused box with a tool attached
 //! (`POST /v1/projects/{id}/focus`), or else the 1 most-recently-edited active draft in this open session (`MAX_ACTIVE_GUESSES = 1`).
+//! While the assistant's chat is open, its model stands behind that one (cl-1936, `assistant::ahead`).
 //! Unfocusing, switching focus, rendering, or deleting the active box drops its guess immediately. Closed, its guesses end.
 //!
 //! A box's machine is the one placement would send its render to (`placement::soonest`, by what each machine has of it), of the
@@ -272,7 +273,8 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
     if project.guessing.swap(true, Ordering::AcqRel) {
         return;
     }
-    let (api, open, folder, mut focused) = (api.clone(), Arc::downgrade(project), project.folder.dir.to_string_lossy().into_owned(), project.focused.subscribe());
+    let (api, open, folder) = (api.clone(), Arc::downgrade(project), project.folder.dir.to_string_lossy().into_owned());
+    let (mut focused, mut chat) = (project.focused.subscribe(), project.chat_open.subscribe());
     runtime.spawn(async move {
         let (mut edits, mut closed) = (crate::events::edits(), CLOSED.subscribe());
         let (mut arrivals, mut machines) = (api.machines.arrivals.subscribe(), api.calcifer.machines_changed());
@@ -294,7 +296,7 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
                     why = Cow::Borrowed("edited");
                 }
                 match why.as_ref() {
-                    "shown" | "focused" => {}
+                    "shown" | "focused" | "its chat" => {}
                     "edited" if began.is_some_and(|at: Instant| at.elapsed() < SETTLE) => tokio::time::sleep(SETTLE).await,
                     "edited" => {}
                     _ => tokio::time::sleep(LOADS).await,
@@ -305,6 +307,7 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
                 arrivals.borrow_and_update();
                 machines.borrow_and_update();
                 focused.borrow_and_update();
+                chat.borrow_and_update();
                 read = super::revision(&project.folder.dir);
                 load = loads();
                 let now = Instant::now();
@@ -343,6 +346,10 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
                     Ok(()) => (stale, why) = (true, Cow::Borrowed("focused")),
                     Err(_) => break,
                 },
+                changed = chat.changed() => match changed {
+                    Ok(()) => (stale, why) = (true, Cow::Borrowed("its chat")),
+                    Err(_) => break,
+                },
                 changed = edits.changed() => match (changed, open.upgrade()) {
                     (Ok(()), Some(project)) => {
                         if super::revision(&project.folder.dir) != read {
@@ -360,6 +367,10 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
                 // to now. Any other move changes nothing here.
                 changed = machines.changed() => match changed {
                     Ok(()) if api.machines.lists.guess_left(&api.machines, &folder) => (stale, why) = (true, Cow::Borrowed("a machine it guessed on left")),
+                    // Its machine has just started, or its download is over.
+                    Ok(()) if open.upgrade().is_some_and(|project| *project.chat_open.borrow() && !api.machines.lists.guesses_chat(&folder) && super::assistant::ahead(&api, &project).is_some()) => {
+                        (stale, why) = (true, Cow::Borrowed("the assistant's model is here"));
+                    }
                     Ok(()) if loads() != load => {
                         if let Some(moved) = api.machines.lists.could_move(&folder, load, now_ms()) {
                             (stale, why) = (true, Cow::Owned(format!("load moved: {moved}")));
@@ -389,7 +400,21 @@ async fn guesses(api: &Arc<Api>, project: &Arc<Project>, touched: &Mutex<Touched
             return Some(vec![]);
         }
     };
-    crate::private_io::context(scope, guesses_in(api, project, touched, round, now, baseline)).await
+    let mut made = crate::private_io::context(scope, guesses_in(api, project, touched, round, now, baseline)).await?;
+    // With its chat open, the assistant's model as well, behind them.
+    if *project.chat_open.borrow()
+        && let Some((machine, function, item)) = super::assistant::ahead(api, project)
+    {
+        let hub = api.machines.hubs.default_origin();
+        made.push(Guess { project: Arc::downgrade(project), asset: String::new(), machine, hub, item, function, placed: Default::default(), draft: 0, touched: now, files: vec![], chat: true });
+    }
+    Some(made)
+}
+
+/// `project`'s guesses as it stands, as its page has just been shown.
+#[cfg(test)]
+pub(super) async fn now(api: &Arc<Api>, project: &Arc<Project>) -> Vec<Guess> {
+    guesses(api, project, &Mutex::default(), 1, Instant::now(), true).await.unwrap()
 }
 
 async fn guesses_in(api: &Arc<Api>, project: &Arc<Project>, touched: &Mutex<Touched>, round: u64, now: Instant, baseline: bool) -> Option<Vec<Guess>> {
@@ -550,7 +575,7 @@ async fn staged(api: &Arc<Api>, project: &Arc<Project>, host: &Host, hub: &str, 
         true => format!("{folder}: {name} guessed on {machine} in {} ms", took.as_millis()),
         false => format!("{folder}: {name} guessed on {machine} in {} ms: {}", took.as_millis(), lock(stages).said()),
     });
-    Guessed::Made(Box::new(Guess { project: Arc::downgrade(project), asset: name, machine: machine.clone(), hub: hub.to_owned(), item, function, placed, draft: draft(&with, &made), touched, files }), key)
+    Guessed::Made(Box::new(Guess { project: Arc::downgrade(project), asset: name, machine: machine.clone(), hub: hub.to_owned(), item, function, placed, draft: draft(&with, &made), touched, files, chat: false }), key)
 }
 
 /// A box's draft request, hashed: its tool and its fields. One edited is a new guess, which a failed one's doesn't stand in for.
@@ -643,7 +668,7 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
         })
         .collect();
     // Its key is its machine's list's to give (`Lists::key`).
-    Ok(Ok((v1::Predicted { key: String::new(), spec, interface: None, connected: encrypted }, package.name.clone() + "/" + &renderer.function, key, files)))
+    Ok(Ok((v1::Predicted { key: String::new(), spec, interface: None, connected: encrypted, soon: false }, package.name.clone() + "/" + &renderer.function, key, files)))
 }
 
 /// The digest `renderer`'s release must install (xs-196): the one this project's lock recorded at its first run of it, else its card's.

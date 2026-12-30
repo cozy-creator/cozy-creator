@@ -492,6 +492,8 @@ export class CanvasStore {
   /** What's typed to it and not sent. */
   readonly toAssistant = signal<{ readonly text: string; readonly pasted: Pasted }>({ text: "", pasted: [] })
   readonly telling = signal<readonly Telling[]>([])
+  /** When Calcifer was last told that somebody writes to it. */
+  private saidWriting = 0
   /** Whether the chat with it is open: on the canvas and in Focus alike. */
   readonly assistantOpen: Signal<boolean>
   /** Takes of the assistant's that were stopped, each with the one its card asked for instead and now shows. */
@@ -1005,6 +1007,7 @@ export class CanvasStore {
     this.initialViewed.clear()
     this.assistantName.set("")
     this.toAssistant.set({ text: "", pasted: [] })
+    this.saidWriting = 0
     this.telling.set([])
     this.tools.set(new Map())
     for (const listeners of this.subscribers.values()) for (const listener of listeners) listener()
@@ -3415,7 +3418,18 @@ export class CanvasStore {
   openAssistant(open: boolean) {
     this.assistantOpen.set(open)
     const project = this.projectId
-    if (!project || !saveAssistantShut(project, !open)) return
+    if (project && saveAssistantShut(project, !open)) this.sayAssistant(project, open)
+  }
+
+  /** Letters are typed to the assistant: this computer's machine starts for them, as it does when somebody opens the chat (cl-1936). Said once a
+   * minute at most, as the machine may have stopped since. */
+  writesToAssistant() {
+    if (!this.projectId || Date.now() - this.saidWriting < 60_000) return
+    this.saidWriting = Date.now()
+    this.sayAssistant(this.projectId, true)
+  }
+
+  private sayAssistant(project: string, open: boolean) {
     this.outbox.add({ view: `${project} assistant`, send: (once, action) => this.client.patchProjectView(project, { assistant_shut: !open }, { once, action }) })
   }
 

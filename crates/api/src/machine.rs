@@ -1547,6 +1547,10 @@ pub struct Predicted {
     /// follows it again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub connected: bool,
+    /// Somebody is about to ask for it, so its models are read into free RAM also on a computer that the machine shares (`machine.mode`), where
+    /// nothing else is loaded ahead (cl-1936).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub soon: bool,
 }
 
 // ---- Estimate -------------------------------------------------------------------------------

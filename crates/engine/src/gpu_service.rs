@@ -10374,6 +10374,28 @@ mod option_b_pool_tests {
         let wait_idle = || wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && !o.busy && o.worker_pid.is_some())));
         wait_idle();
 
+        // 0. This computer is shared: only what somebody is about to ask for is made ready, and nothing of it on the GPU (cl-1936).
+        let (draft, chat, actor) = ("cozy:prepare:draft", "cozy:prepare:chat", "shared");
+        crate::ahead::lists(actor, &[draft, chat]);
+        for (caller, soon) in [(draft, false), (chat, true)] {
+            pool.predict(&engine, Predicted {
+                caller: crate::execution::RunName::of(caller), actor: actor.into(), project: None, held: catalog.resolve("44444444444444444444444444444444").unwrap(),
+                plan: make_plan(&held_strassen, &format!("c-{caller}"), &blob_a.sha256, 4096), build: vec![], soon,
+            });
+        }
+        wait_pred(Box::new(|| pool.readiness(actor, chat).is_some_and(|ready| ready.reason == load_ahead::SHARED)));
+        assert!(pool.readiness(actor, draft).is_none(), "a draft isn't");
+        assert!(pool.level("c-cozy:prepare:chat").is_none() && lease_counts(&writer) == (0, 0), "nothing went to the GPU");
+        crate::ahead::lists(actor, &[]);
+        pool.unlist(actor);
+        // While a call runs there, nothing is read ahead: it may live off the page cache.
+        assert!(!pool.gives_way(&engine));
+        let runs = acquire_grant(Priority::Interactive, "c-runs");
+        assert!(!pool.loading_call(&engine) && pool.gives_way(&engine));
+        runs.finish(true, "");
+        wait_idle();
+        assert!(!pool.gives_way(&engine));
+
         // 1. Prewarm failure releases lease immediately -> 0 leases leaked.
         assert!(pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-prewarm-fail", &blob_a.sha256, 4096), acquire_grant(Priority::Batch, "c-prewarm-fail"), &[]).is_err());
         assert_eq!(lease_counts(&writer), (0, 0));

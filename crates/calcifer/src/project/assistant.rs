@@ -6,6 +6,7 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 use api::{
     calcifer::project::{AssistantNow, AssistantSay, LookedAt, MessageNow},
     error::{Error, Kind},
+    machine as v1,
 };
 use axum::{
     Json,
@@ -61,6 +62,71 @@ pub(crate) fn answers_with(api: &Api, model: &str) -> Result<(String, String), E
     let talks = interface.callables.iter().find(|callable| chat::prompt_of(&callable.request).is_some());
     let talks = talks.ok_or_else(|| refused(format!("{title} holds no conversation, so it can't be the assistant.")))?;
     Ok((format!("{model}/{}", talks.name), title))
+}
+
+/// What an answer needs: the function, its package and name, and its models, `(slot, checkpoint)`.
+struct Needs {
+    tool: String,
+    package: String,
+    function: String,
+    models: Vec<(String, String)>,
+}
+
+impl Needs {
+    fn now(api: &Api) -> Option<Self> {
+        let (tool, _) = answers_with(api, &api.machines.assistant()).ok()?;
+        let (package, _, function, interface) = vlm_routes::resolve_tool_interface(api, &tool)?;
+        let callable = interface.callables.iter().find(|callable| callable.name == function)?;
+        let models = callable.models.iter().filter(|slot| !slot.on_demand).map(|slot| Some((slot.param.clone(), slot.default.clone()?))).collect::<Option<_>>()?;
+        Some(Self { tool, package, function, models })
+    }
+
+    /// Whether all of its models are among `held`, whole and in the release it names: another would have to be downloaded.
+    fn held(&self, held: &[v1::Model]) -> bool {
+        let whole = |held: &v1::Checkpoint| held.complete != Some(false) && held.held_bytes >= held.bytes;
+        self.models.iter().all(|(_, checkpoint)| {
+            let (model, release) = checkpoint.split_once('@').unwrap_or((checkpoint, ""));
+            held.iter().any(|held| held.model == model && held.checkpoints.iter().any(|held| whole(held) && (release.is_empty() || held.release == release)))
+        })
+    }
+}
+
+/// What the machine that a message would be answered on gets ready as the chat is open (cl-1936): the assistant's models, read into its RAM where
+/// there's room. None: none is up, or it doesn't hold them, as nothing is downloaded for that.
+pub(super) fn ahead(api: &Arc<Api>, project: &Project) -> Option<(String, String, v1::Predicted)> {
+    let needs = Needs::now(api)?;
+    let machine = super::director_loop::ready_machine(api, project, &[]).ok()?.name?;
+    needs.held(&api.machines.frame(&machine)?.models).then(|| {
+        let models = needs.models.iter().map(|(slot, checkpoint)| (slot.as_str(), checkpoint.as_str()));
+        let item = crate::prefetch::models_item(&needs.package, &needs.function, models);
+        (machine, needs.tool.clone(), v1::Predicted { soon: true, ..item })
+    })
+}
+
+/// Somebody opened the chat themselves, or writes in it: this computer's machine starts, if the answer would be made here and nothing has to be
+/// downloaded for that. A rented one is never woken.
+pub(super) fn wanted(api: &Arc<Api>, project: &Arc<Project>) {
+    if !answers_here(api, project) {
+        return;
+    }
+    let Some(needs) = Needs::now(api).filter(|needs| !needs.models.is_empty()) else { return };
+    let api = api.clone();
+    tokio::spawn(async move {
+        if !needs.held(&api.machines.models_here().await) {
+            return;
+        }
+        let home = api.machines.hubs.home().clone();
+        let ready = tokio::task::spawn_blocking(move || engine::card_is_ready(&home, platform::exe::running().ok().as_deref()));
+        if ready.await.unwrap_or(false) && let Err(error) = api.machines.local_up().await {
+            tracing::warn!("this computer's machine didn't start for the assistant: {}", error.message);
+        }
+    });
+}
+
+/// Whether a message would be answered by this computer's machine, which isn't up yet.
+pub(super) fn answers_here(api: &Arc<Api>, project: &Project) -> bool {
+    let another = super::director_loop::ready_machine(api, project, &[]).ok().and_then(|there| there.name).is_some_and(|name| name != "local");
+    !another && super::director_loop::comes_up(api, project, &[])
 }
 
 /// Its box by name, made if there's none yet, and set to answer with `tool`.

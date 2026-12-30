@@ -20,7 +20,12 @@ pub(crate) struct Predicted {
     pub plan: Plan,
     /// Its on-demand models its request reads (by parameter).
     pub build: Vec<String>,
+    /// `api::machine::Predicted::soon`.
+    pub soon: bool,
 }
+
+/// Why nothing goes on the GPU ahead on a person's own computer.
+pub(super) const SHARED: &str = "other programs use this computer's GPU as well";
 
 #[derive(Default)]
 pub(super) struct Ahead {
@@ -36,6 +41,9 @@ struct Item {
     predicted: Predicted,
     /// What its call reads up front, in bytes.
     need: u64,
+    /// On a computer it shares: the swap that was free as this was listed.
+    swap: Option<u64>,
+    swapped: std::sync::atomic::AtomicBool,
     state: Mutex<ItemState>,
 }
 
@@ -56,7 +64,18 @@ struct Loading {
     halted: Option<Instant>,
 }
 
+/// Swap that may fill while an item is read ahead, as any computer writes a little.
+const SWAPPED: u64 = 64 << 20;
+
 impl Item {
+    /// The computer has swapped other programs out since this was listed: nothing more is read for it.
+    fn swaps(&self) -> bool {
+        if self.swap.is_some_and(|free| host_memory::swap().1 + SWAPPED < free) {
+            self.swapped.store(true, Ordering::Relaxed);
+        }
+        self.swapped.load(Ordering::Relaxed)
+    }
+
     fn selected(&self) -> Vec<(String, Vec<String>)> {
         let predicted = &self.predicted;
         let built = |slot: &&PlanSlot| {
@@ -83,9 +102,13 @@ pub(super) fn gib(bytes: u64) -> String {
 }
 
 impl Pool {
+    /// On a computer it shares, the machine gets only that ready which somebody is about to ask for (`soon`), and in RAM alone: its GPU's memory
+    /// is the other programs' as well.
+    fn loads_ahead(&self, soon: bool) -> bool { soon || self.config.host.mode == HostMode::Dedicated }
+
     /// `predicted`'s weights are here: schedule background staging and GPU preload via `NodeScheduler`.
     pub(crate) fn predict(self: &Arc<Self>, engine: &Arc<Engine>, predicted: Predicted) {
-        if self.config.host.mode != HostMode::Dedicated
+        if !self.loads_ahead(predicted.soon)
             || predicted.plan.degree == 0
             || predicted.plan.slots.is_empty()
         {
@@ -115,6 +138,8 @@ impl Pool {
             items.push(Arc::new(Item {
                 predicted,
                 need,
+                swap: (self.config.host.mode == HostMode::Shared).then(|| host_memory::swap().1),
+                swapped: false.into(),
                 state: Mutex::default(),
             }));
         }
@@ -173,8 +198,8 @@ impl Pool {
     }
 
     /// Whether `actor`'s `caller` has not yet been planned for load-ahead since boot or relist.
-    pub(crate) fn plans_again(&self, actor: &str, caller: &str) -> bool {
-        self.config.host.mode == HostMode::Dedicated
+    pub(crate) fn plans_again(&self, actor: &str, caller: &str, soon: bool) -> bool {
+        self.loads_ahead(soon)
             && self
                 .ahead
                 .planned
@@ -338,17 +363,23 @@ impl Pool {
         self.stage_next(engine, &items) || changed
     }
 
-    fn loading_call(&self, engine: &Engine) -> bool {
+    pub(super) fn loading_call(&self, engine: &Engine) -> bool {
         gpu_request_queued(engine, None) || self.active_gpu_loading()
     }
 
+    /// Whether nothing is read ahead now. On a computer it shares, neither while a call runs: that may take its weights from the page cache again
+    /// and again, and what's read ahead would push them out.
+    pub(super) fn gives_way(&self, engine: &Engine) -> bool {
+        self.loading_call(engine) || (self.config.host.mode == HostMode::Shared && self.scheduler.gpu_occupancy().iter().any(|gpu| gpu.busy))
+    }
+
     fn stage_next(self: &Arc<Self>, engine: &Arc<Engine>, items: &[Arc<Item>]) -> bool {
-        if self.loading_call(engine) {
+        if self.gives_way(engine) {
             return false;
         }
         let mut before = 0u64;
         for item in items {
-            if self.level(&item.predicted.plan.construction) == Some(Level::Gpu) {
+            if self.level(&item.predicted.plan.construction) == Some(Level::Gpu) || item.swaps() {
                 continue;
             }
             let held_back = {
@@ -379,9 +410,9 @@ impl Pool {
                 let calls = |pool: Arc<Pool>| {
                     wakes
                         .upgrade()
-                        .is_some_and(|engine| !pool.loading_call(&engine))
+                        .is_some_and(|engine| !pool.gives_way(&engine))
                 };
-                listed.strong_count() > 0 && looks.upgrade().is_some_and(calls)
+                listed.upgrade().is_some_and(|item| !item.swaps()) && looks.upgrade().is_some_and(calls)
             };
             let (caller, construction) = (
                 item.predicted.caller.clone(),
@@ -433,6 +464,9 @@ impl Pool {
 
     /// Submit one speculative background GPU load (`Priority::Batch`) to `NodeScheduler`.
     fn try_load(self: &Arc<Self>, engine: &Arc<Engine>, item: &Arc<Item>) -> Result<(), (String, bool)> {
+        if self.config.host.mode != HostMode::Dedicated {
+            return Err((SHARED.into(), false));
+        }
         let plan = &item.predicted.plan;
         let absent = merged(plan.slots.iter().filter(|slot| !slot.on_demand))
             .into_iter()

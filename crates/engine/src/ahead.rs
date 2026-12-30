@@ -103,6 +103,8 @@ struct Listed {
     space: Option<String>,
     /// It's kept only while its caller lists it and follows this machine (`v1::Predicted::connected`): once that's over, its run ends.
     connected: bool,
+    /// `v1::Predicted::soon`.
+    soon: bool,
 }
 
 impl Listed {
@@ -115,6 +117,9 @@ impl Lists {
     pub(crate) fn unwritten(&self, id: &str) -> bool {
         hidden(id) && lock(&self.items).get(id).is_none_or(|item| item.connected)
     }
+
+    /// Whether what `id` is of is read into RAM on a shared computer too.
+    pub(crate) fn soon(&self, id: &str) -> bool { lock(&self.items).get(id).is_some_and(|item| item.soon) }
 
     pub(crate) fn named(&self, id: &str, name: &str) -> Option<(String, i64)> {
         let shares = lock(&self.items).get(id)?.shares();
@@ -302,6 +307,12 @@ pub(crate) fn admits_none() -> std::sync::MutexGuard<'static, ()> {
     lock(&ADMITTING)
 }
 
+/// `actor`'s prepare list, as if put.
+#[cfg(test)]
+pub(crate) fn lists(actor: &str, ids: &[&str]) {
+    lock(&LISTED).insert((actor.to_owned(), PREPARE), ids.iter().map(|id| (*id).to_owned()).collect());
+}
+
 /// Whether list item `id`'s request is held here.
 #[cfg(test)]
 pub(crate) fn remembers(id: &str) -> bool {
@@ -339,9 +350,9 @@ pub(crate) fn put(
 ) -> Result<(), Error> {
     let (mut identities, mut values, mut marked) = (vec![], vec![], vec![]);
     let requests: Vec<v1::RunRequest> = (items.into_iter())
-        .map(|v1::Predicted { key, spec, interface: _, connected: while_connected }| {
+        .map(|v1::Predicted { key, spec, interface: _, connected: while_connected, soon }| {
             let id = format!("{prefix}{key}");
-            marked.push((id.clone(), Listed { actor, space: crate::sealed_vault::current_scope(), connected: while_connected }));
+            marked.push((id.clone(), Listed { actor, space: crate::sealed_vault::current_scope(), connected: while_connected, soon }));
             identities.push((id.clone(), crate::runs::identity(spec.clone()).unwrap_or_default()));
             values.extend(crate::runs::identity_value(spec.clone()).map(|value| (id.clone(), value)));
             // Its Hub's transport for TensorFS too, as a run's spec carries it.
@@ -559,7 +570,7 @@ fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests:
         let signer = crate::runs::actor_id(actor);
         for ((id, spec), admitted) in ids.iter().zip(specs).zip(admitted) {
             if let Ok((false, state)) = admitted {
-                if state.state == "succeeded" && pool.plans_again(&signer, id) {
+                if state.state == "succeeded" && pool.plans_again(&signer, id, runs.service.engine.lists.soon(id)) {
                     runs.replan(actor, state.number.to_string(), spec);
                 }
             }
