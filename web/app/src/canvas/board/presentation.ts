@@ -22,6 +22,7 @@ import { type NodeState, viewState } from "../StateDot"
 import { aspectOf, COLLAPSED_BODY_HEIGHT, HEAD, makes, orbitOf, sentPictures, shownOf, valueIn, valuesOf, whyFailed } from "../shown"
 import { streamedWords } from "../streamed"
 import { clock, lineAt, mentionsIn } from "../text"
+import { filmMs } from "../timeline/model"
 import { pickedUpscale, versionIn } from "../versions"
 
 export interface RunContext {
@@ -230,7 +231,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     unused,
     toolFields: tool?.fields,
     progress,
-    duration: shown?.duration_ms ? clock(shown.duration_ms) : "",
+    duration: asset?.timeline ? clock(filmMs(store, asset)) : shown?.duration_ms ? clock(shown.duration_ms) : "",
     orbit: shown?.field === "video" && !shown.absent && orbitOf(shown) !== null,
     more: !onItsWay && actionsOn(view, tools).length > 0,
     plainNote: asset?.kind === "text" && !asset.tool,

@@ -1,6 +1,6 @@
 // An Edit as the box holds it: clips end to end on one track, every point a whole frame at the edit's rate. No gaps and no overlaps
 // can be written, since a clip has no place of its own: where it sits is the sum of what's before it. Time runs left to right at one scale.
-import type { Asset, Clip, ClipNow, Framing, TimelineNow } from "../../api/calcifer"
+import type { Asset, Clip, ClipNow, Framing, MainFile, TimelineNow } from "../../api/calcifer"
 import type { CanvasStore } from "../CanvasStore"
 import { baseOf, frameParts, frameRate, framesIn } from "../ranges"
 import { ratioWords } from "../ratios"
@@ -199,11 +199,16 @@ export function marks(scale: number, fps: number, room = 96): { major: number; m
   return { major, minor }
 }
 
-/** A ruler's label: `m:ss` on a second, and `m:ss:ff` on a mark between seconds. */
+/** A frame's time as people read it: `0:10`. */
+export function clockAt(frame: number, fps: number): string {
+  const { totalSeconds, seconds } = frameParts(frame, fps)
+  return `${Math.floor(totalSeconds / 60)}:${String(seconds).padStart(2, "0")}`
+}
+
+/** The same where it falls between two seconds, on a ruler's mark or at a cut: `0:10.5`. */
 export function rulerLabel(frame: number, fps: number): string {
-  const { totalSeconds, seconds, frames } = frameParts(frame, fps)
-  const said = `${Math.floor(totalSeconds / 60)}:${String(seconds).padStart(2, "0")}`
-  return frames ? `${said}:${String(frames).padStart(2, "0")}` : said
+  const between = (frameParts(frame, fps).frames / frameRate(fps)).toFixed(2).slice(1).replace(/\.?0+$/, "")
+  return clockAt(frame, fps) + between
 }
 
 /** What's known of an asset dropped in, until Calcifer has read the Edit that holds it. */
@@ -225,6 +230,26 @@ export function clipOf(store: CanvasStore, name: string, fps: number): ClipNow |
     holds: field === "video" && (shown?.frames || shown?.duration_ms) ? framesIn(shown, fps) : undefined,
     missing: shown ? undefined : UNMADE,
   }
+}
+
+/** All that decides how a film of `cut` looks. */
+const lookOf = (cut: TimelineNow | null | undefined) =>
+  JSON.stringify([
+    cut?.fps, cut?.aspect_ratio ?? null, cut?.resolution ?? null, cut?.framing ?? "fill",
+    (cut?.tracks[0]?.clips ?? []).flatMap((clip) => (clip.missing ? [] : [[clip.sha256, clip.in || 0, clip.out ?? null, clip.frames ?? null, clip.framing ?? null]])),
+  ])
+
+/** Whether a film of `cut` is one of the Timeline as `asset` has it now. */
+export const isCutNow = (cut: TimelineNow | null | undefined, asset: Asset | undefined) => Boolean(cut && lookOf(cut) === lookOf(asset?.timeline))
+
+/** The film of `asset`'s cut as it is now, if it's put together. */
+export const standingFilm = (asset: Asset): MainFile | undefined =>
+  [...(asset.prefixes ?? [])].reverse().find((version) => version.main && isCutNow(version.timeline, asset))?.main ?? undefined
+
+/** How long the film of a Timeline is, with the shots that aren't made yet as long as their boxes ask for: the one length it's said to have. */
+export function filmMs(store: CanvasStore, asset: Asset): number {
+  const fps = asset.timeline?.fps ?? 24
+  return (lay(withPlans(store, asset.timeline?.tracks[0]?.clips ?? [], fps), fps, 1).frames / fps) * 1000
 }
 
 /** The files the film of `asset`'s cut would be put together from now, when its newest film is of others: a shot has got its take, a clip another one.

@@ -411,7 +411,7 @@ test("a Timeline opens its shots' boxes and leads back, and a shot that isn't ma
     await page.goto(`${scratch.url}/nodes/film`)
     await expect(placed("Pier")).toHaveAttribute("data-frames", "192")
     await placed("Pier").click()
-    await expect(film.getByText("Pier isn't made yet")).toBeVisible()
+    await expect(film.getByRole("region", { name: "Pier isn't made yet" })).toBeVisible()
     await shots.snap(page, "planned")
 
     // To the shot's box, and back to where the timeline was.
@@ -455,20 +455,18 @@ test("a clip's frames, zoomed in and straight out again, are never drawn from an
     const drawn = () => frames.evaluateAll((all) => all.map((one) => (one as HTMLImageElement).naturalWidth > 0))
     // Calcifer makes them first, and on a busy computer that takes a while.
     await expect.poll(drawn, { timeout: 90_000 }).toEqual([true])
-    const zoom = (value: number) =>
-      page.getByLabel("Timeline zoom").evaluate((slider: HTMLInputElement, value) => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider, String(value))
-        slider.dispatchEvent(new Event("input", { bubbles: true }))
-      }, value)
+    const zoom = async (way: "in" | "out") => {
+      for (let i = 0; i < 6; i++) await page.getByRole("button", { name: `Zoom ${way} timeline` }).click()
+    }
     // The other frames are asked for, and on their way for longer than they're wanted.
     await page.route(/strip=/, async (route) => {
       await new Promise((done) => setTimeout(done, 2000))
       await route.continue().catch(() => {})
     })
     const others = page.waitForRequest(/strip=/)
-    await zoom(2.2)
+    await zoom("in")
     await others
-    await zoom(0)
+    await zoom("out")
     await page.waitForTimeout(3000)
     await expect.poll(drawn).toEqual([true])
     health.assertClean("at the end")

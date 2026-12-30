@@ -456,8 +456,9 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     showToolLine: Boolean(here && !isCropping && !isTimeline && asset && !cut && (asset.tool ? isEditingWords : wantsModel(asset))),
     showTakeDetails,
     inspectedVersion: showTakeDetails ? (failedTake?.number ?? shown?.number) : undefined,
-    showShapeLine: Boolean(here && !isCropping && !isTimeline && asset && asset.kind !== "image" && !isEditingWords && !looking),
-    showTakesRail: Boolean(here && asset && (asset.kind !== "text" || asset.tool)),
+    showShapeLine: Boolean(here && !isCropping && !isTimeline && !cut && asset && asset.kind !== "image" && !isEditingWords && !looking),
+    // A Timeline's older cuts have a place of their own (`AssetsPanel`).
+    showTakesRail: Boolean(here && !cut && asset && (asset.kind !== "text" || asset.tool)),
     showStandaloneSlowNotice: Boolean(here && !isCropping && !isTimeline && asset && !under && view.ui.slowOpen),
     showUnder: Boolean(under && asset),
     showUnderBody: Boolean(asset && (asset.kind !== "text" || asset.tool)),

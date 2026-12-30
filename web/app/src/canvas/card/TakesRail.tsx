@@ -18,7 +18,7 @@ import { activeTakeOf, makingShape, shownOf, takeScope, toolName, viewedFailedVe
 import type { NodeRecord } from "../state"
 import { projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
-import { chipWords, rowsIn, took, withMentions } from "../text"
+import { chipWords, clock, rowsIn, took, withMentions } from "../text"
 
 type Version = NonNullable<NonNullable<NodeRecord["asset"]>["prefixes"]>[number]
 
@@ -404,6 +404,8 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                 {version.main && !version.main.absent ? (
                   <TakeThumb main={version.main} width={width} />
                 ) : null}
+                {/* Cuts of one film often begin alike: their lengths tell them apart. */}
+                {asset.timeline && version.main?.duration_ms ? <span className="tl-lasts">{clock(version.main.duration_ms)}</span> : null}
                 {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
               </button>
               <UpscaleSign name={name} take={version} />

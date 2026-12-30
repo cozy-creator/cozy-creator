@@ -119,6 +119,22 @@ describe("A Timeline's shape", () => {
     assert.deepEqual(broughtBack(first, { fps: 24, aspect_ratio: "9:16", framing: "fill" }), {}, "nothing's said that's so already")
     assert.deepEqual(broughtBack({ fps: 30, tracks: [] }, {}), { fps: 30 })
   })
+  it("has one film for each way it's cut: the one of now stands, whatever else was cut since or before", async () => {
+    const { isCutNow, standingFilm } = await load("canvas/timeline/model")
+    const made = (sha256, more) => ({ clip: "<a>", sha256, ...more })
+    const cut = (clips, more) => ({ fps: 24, tracks: [{ clips }], ...more })
+    const film = (number, timeline) => ({ number, timeline, main: { path: `${number}.mp4` } })
+    const now = cut([made("a", { in: 0 }), { clip: "<b>", missing: "no version yet" }], { framing: "fill" })
+    const asset = { timeline: now, prefixes: [film(1, cut([made("a")])), film(2, cut([made("a")], { resolution: "720p" })), film(3, cut([made("a", { out: 5 })])), film(4, cut([made("c")]))] }
+    assert.equal(standingFilm(asset).path, "1.mp4")
+    assert.equal(standingFilm({ ...asset, timeline: cut([made("a")], { framing: "fit" }) }), undefined)
+    assert.equal(isCutNow(asset.prefixes[1].timeline, asset), false, "another size is another film")
+  })
+  it("says a time as people read it", async () => {
+    const { clockAt, rulerLabel } = await load("canvas/timeline/model")
+    assert.deepEqual([0, 47, 1512].map((frame) => clockAt(frame, 24)), ["0:00", "0:01", "1:03"])
+    assert.deepEqual([24, 36, 25].map((frame) => rulerLabel(frame, 24)), ["0:01", "0:01.5", "0:01.04"])
+  })
   it("keeps a clip's own way as the clip is cut in two and written", async () => {
     const { split, wire } = await load("canvas/timeline/model")
     const cut = split([clip(720, 1280, { framing: "fit" }), clip(1344, 768)], 24, 20)
