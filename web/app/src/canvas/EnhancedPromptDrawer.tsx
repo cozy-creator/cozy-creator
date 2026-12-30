@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import type { EnhancingNow } from "../api/calcifer"
+import { createPortal } from "react-dom"
 import { useConnection } from "../app/Connection"
 import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
@@ -16,6 +17,7 @@ import {
 import { fieldsOf } from "./controls"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
+import { useFocusLayer } from "./FocusFrame"
 import { formatInferredParamChips, madeAsWritten } from "./inferredParams"
 import { valuesOf } from "./shown"
 
@@ -214,6 +216,7 @@ export function EnhancedPromptDrawer({
   const { client } = useConnection()
   const tools = useSignal(store.tools)
   const panelId = useId()
+  const layer = useFocusLayer()
 
   const { enhancerMode, skips, entry, activeModelKey, activeRaw, tool, rawModels } = useRewrite(name, view)
   const off = enhancerMode === "off"
@@ -409,7 +412,8 @@ export function EnhancedPromptDrawer({
     : []
   const skippedPill = !off ? skippedRefsPillText(omittedRefs) : null
 
-  return (
+  // In the new frame it stands below the settings, never over the picture (cl-1927).
+  const drawer = (
     <div className="enhanced-drawer canvas-control" data-enhanced-drawer={name} data-enhance-phase={presentation.phase}>
       <button
         type="button"
@@ -533,4 +537,5 @@ export function EnhancedPromptDrawer({
       )}
     </div>
   )
+  return layer?.belowEnd ? createPortal(drawer, layer.belowEnd) : drawer
 }

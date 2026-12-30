@@ -1861,15 +1861,17 @@ export class CanvasStore {
     } else {
       const hasEditTarget = this.editTargetOf(rec.localName) != null
       const editMention = `<edit:${SELF}.${number}>`
+      // Typed by its own name it's the box itself too.
+      const own = `(?:${SELF}|${rec.localName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`
+      const [edits, plain] = [new RegExp(`<edit:${own}\\.\\d+>`, "i"), new RegExp(`<${own}\\.\\d+>`, "i")]
+      const alone = (which: RegExp) => words.trim().replace(which, "") === ""
       const freshSelf = hasEditTarget ? `<${SELF}.${number}>` : editMention
       if (!words.trim()) {
         next = `${freshSelf} `
-      } else if (/<edit:self\.\d+>/i.test(words)) {
-        const replaced = words.replace(/<edit:self\.\d+>/i, editMention)
-        next = /^\s*<edit:self\.\d+>\s*$/i.test(words) ? `${replaced.trim()} ` : replaced
-      } else if (/<self\.\d+>/i.test(words)) {
-        const replaced = words.replace(/<self\.\d+>/i, freshSelf)
-        next = /^\s*<self\.\d+>\s*$/i.test(words) ? `${replaced.trim()} ` : replaced
+      } else if (edits.test(words)) {
+        next = alone(edits) ? `${editMention} ` : words.replace(edits, editMention)
+      } else if (plain.test(words)) {
+        next = alone(plain) ? `${freshSelf} ` : words.replace(plain, freshSelf)
       } else {
         next = `${freshSelf} ${words}`
       }

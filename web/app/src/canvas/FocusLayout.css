@@ -66,7 +66,16 @@
   translate: none;
   transform: none;
 }
-.focus-below:has(> div > :nth-child(n + 3)) {
+/* Its menus open over the picture, so it only cuts what stands out where it has to scroll. */
+.focus-below[data-scrolls] {
+  overflow-y: auto;
+}
+.focus-below .active-models {
+  max-height: 124px;
+  overflow-y: auto;
+}
+.focus-below .enhanced-drawer-body {
+  max-height: 160px;
   overflow-y: auto;
 }
 /* The references: a picture and a name each. */
@@ -238,4 +247,60 @@
   font-size: 15px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* A draft: a sheet in the picture's shape with its words on it, and what's edited pale behind them, calmer where they stand (cl-1927). */
+.framed .image-editing {
+  box-sizing: border-box;
+  border: 2px dashed var(--line2);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.framed .edit-target-backdrop {
+  border-radius: 10px;
+  background: var(--panel);
+}
+.framed .edit-target-source img {
+  opacity: 0.27;
+  filter: saturate(0.65);
+}
+.framed .edit-target-source,
+.framed .edit-target-source.is-framed {
+  opacity: 1;
+}
+.framed .edit-target-crop-scrim {
+  background: color-mix(in srgb, var(--panel) 70%, transparent);
+}
+.framed .image-editing > .in-frame > .mention-text {
+  --veil: color-mix(in srgb, var(--panel) 52%, transparent);
+  flex: 0 1 auto;
+  margin: 18px 26px 0;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--veil);
+  box-shadow: 0 0 22px 18px var(--veil);
+  backdrop-filter: blur(7px);
+  font-size: 20px;
+  line-height: 1.62;
+}
+@media (max-width: 1399px) {
+  .framed .image-editing > .in-frame > .mention-text {
+    font-size: 18px;
+  }
+}
+.focus-below-end:empty {
+  display: none;
+}
+.focus-below-end > .enhanced-drawer {
+  width: auto;
+  margin: 10px 0 0;
+}
+/* A tall sheet is narrow: its words get what room there is. */
+@container focus-frame (max-width: 360px) {
+  .framed .image-editing > .in-frame > .mention-text {
+    margin: 10px 10px 0;
+    padding: 8px;
+    font-size: 17px;
+    line-height: 1.5;
+  }
 }

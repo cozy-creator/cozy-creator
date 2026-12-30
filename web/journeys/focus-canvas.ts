@@ -686,3 +686,68 @@ test("a thousand assets scroll beside a Timeline, and only those in view are dra
     scratch.cleanup()
   }
 })
+
+test("a picture's Focus: nothing lies over anything, a take has its signs, and a draft that waits is opened before it's rendered", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("picture-frame", info)
+  const scratch = createScratchProject("picture_frame")
+  try {
+    const [red, teal] = ["red", "teal"].map((color) => filed(scratch, color, "image", `color=c=${color}:size=1280x720`).split("takes:\n")[1])
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Dusk", "image", "color=c=orange:size=640x360")}shore:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: "<edit:shore.1> It's evening now, in the light of <Dusk>."\n  takes:\n${red}${teal}`)
+    await page.goto(`${scratch.url}/nodes/shore`)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="shore"]')
+    const words = focus.locator(".in-frame .mention-text")
+    const render = focus.getByRole("button", { name: "Render", exact: true })
+    const signs = focus.getByRole("toolbar", { name: "What to do with take 1" })
+    const apart = async (size: { width: number; height: number }) => {
+      await page.setViewportSize(size)
+      await page.waitForTimeout(400)
+      const over = await focus.evaluate((held) => {
+        const rects = [".focus-heading", ".focus-references", ".focus-frame", ".focus-below", ".here-side"].flatMap((name) => {
+          const rect = held.querySelector(name)?.getBoundingClientRect()
+          return rect?.width && rect.height ? [{ name, rect }] : []
+        })
+        const out = rects.filter(({ rect }) => rect.right > innerWidth || rect.bottom > innerHeight).map(({ name }) => `${name} leaves the window`)
+        return [...out, ...rects.flatMap((a, i) => rects.slice(i + 1).filter((b) => Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left) > 6 && Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top) > 1).map((b) => `${a.name} over ${b.name}`))]
+      })
+      expect(over, `${size.width} x ${size.height}`).toEqual([])
+    }
+    await focus.locator('.take[data-take="1"]').click()
+    await page.mouse.move(5, 400)
+    await expect(signs).toHaveCSS("opacity", "0")
+    await focus.locator(".focus-frame").hover()
+    await expect(signs).toHaveCSS("opacity", "1")
+    await shots.snap(page, "take")
+    await page.mouse.move(5, 400)
+    await signs.getByRole("button", { name: "Go on" }).focus()
+    await expect(signs).toHaveCSS("opacity", "1")
+
+    // Going on, what's edited is said once, though its words name the box itself.
+    await page.keyboard.press("Enter")
+    await expect(words).toBeVisible()
+    expect(((await words.textContent()) ?? "").match(/Edit|Self|shore/g)).toEqual(["Edit"])
+    await expect(focus.locator(".focus-below .enhanced-drawer")).toBeVisible()
+    for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
+      await apart(size)
+      await shots.snap(page, `draft_${size.width}`)
+    }
+    await focus.getByRole("button", { name: /^Model:/ }).click()
+    await focus.getByRole("button", { name: /Checkpoint and LoRAs/ }).click()
+    await expect(focus.locator(".model-picker")).toBeInViewport({ ratio: 1 })
+    await page.keyboard.press("Escape")
+    await focus.getByLabel("Shape").selectOption("9:16")
+    await apart({ width: 1280, height: 720 })
+    await shots.snap(page, "tall")
+
+    // On a take beside it, Render leads to the draft and renders nothing unseen.
+    await focus.locator('.take[data-take="2"]').click()
+    await expect(words).toHaveCount(0)
+    await render.click()
+    await expect(words).toBeVisible()
+    await expect(focus.locator(".take.making")).toHaveCount(0)
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})

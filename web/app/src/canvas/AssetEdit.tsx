@@ -133,6 +133,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
         label={label}
         missing={missing}
         focus={focus}
+        placeholder={isPrimaryPrompt && isFramed(view.asset) ? "What's in the picture?" : undefined}
         thumbs={!inFrame}
         onDraft={bound.draft}
         onSave={bound.save}
@@ -819,10 +820,10 @@ export function TextAsset({ name, view }: { name: string; view: NodeRecord }) {
 export function RenderButton({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const { drafts } = useDraftTakes(name)
-  // On a finished take it makes one more, but not past a draft that waits to be rendered.
+  // On a finished take it makes one more. A draft that waits is looked at first: nothing is rendered unseen.
   const again = isFramed(view.asset) && Boolean(view.asset?.tool) && !view.ui.hereWords
   if (!again && !shouldShowRenderButton(view)) return null
-  const why = again && drafts.length ? "Open the draft to render it" : undefined
+  const waiting = again ? [...drafts].sort((a, b) => b.number - a.number)[0] : undefined
   return (
     <span className="render-at">
       <RenderTime name={name} view={view} />
@@ -830,9 +831,8 @@ export function RenderButton({ name, view }: { name: string; view: NodeRecord })
         type="button"
         className="run canvas-control"
         aria-label="Render"
-        disabled={Boolean(why)}
-        title={why ? why : again ? `Render another ${view.asset!.noun}` : view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
-        onClick={() => store.run(name)}
+        title={waiting ? "Opens the draft that waits to be rendered" : again ? `Render another ${view.asset!.noun}` : view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
+        onClick={() => (waiting ? store.selectDraftTake(name, waiting.id) : store.run(name))}
       >
         <Icon name="play" />
         Render

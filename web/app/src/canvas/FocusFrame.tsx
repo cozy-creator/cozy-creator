@@ -25,6 +25,8 @@ export interface CropStageTransform {
 export interface FocusLayer {
   overlay: HTMLElement | null
   cropBar: HTMLElement | null
+  /** The end of the panel below the frame: null where there's none. */
+  belowEnd: HTMLElement | null
   scale(): number
   setCropStage(stage: CropStageTransform | null): void
 }
@@ -83,6 +85,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
   const underEl = useRef<HTMLDivElement>(null)
   const belowEl = useRef<HTMLDivElement>(null)
   const [belowHeight, setBelowHeight] = useState(0)
+  const [belowEnd, setBelowEnd] = useState<HTMLDivElement | null>(null)
   const [overlay, setOverlay] = useState<HTMLDivElement | null>(null)
   const [cropBar, setCropBar] = useState<HTMLDivElement | null>(null)
   const [cropBarHeight, setCropBarHeight] = useState(0)
@@ -145,7 +148,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     })
   }, [bound])
   const reset = useCallback(() => setCamera({ scale: 1, x: 0, y: 0 }), [])
-  const layer = useMemo<FocusLayer>(() => ({ overlay, cropBar, scale: () => cameraNow.current.scale, setCropStage }), [overlay, cropBar])
+  const layer = useMemo<FocusLayer>(() => ({ overlay, cropBar, belowEnd, scale: () => cameraNow.current.scale, setCropStage }), [overlay, cropBar, belowEnd])
   const startResize = useCallback((): FocusResizeStage | null => {
     if (unmountedRef.current) return null
     const viewerEl = element.current
@@ -263,7 +266,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
   useLayoutEffect(() => {
     const held = belowEl.current
     if (!hangs || !held) return setBelowHeight(0)
-    const measure = () => setBelowHeight(held.scrollHeight)
+    const measure = () => setBelowHeight(Math.ceil((held.firstElementChild ?? held).getBoundingClientRect().height))
     measure()
     const observer = new ResizeObserver(measure)
     for (const child of [held, ...held.children]) observer.observe(child)
@@ -425,8 +428,11 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
       </div>
       {under && <div ref={underEl} className="focus-under canvas-control" style={full ? undefined : { width: width || "100%" }}>{under}</div>}
       {below != null && !full && (
-        <div ref={belowEl} className="focus-below canvas-control" style={{ width: belowWidth(width, room.width) || "100%", maxHeight: room.height * BELOW_MOST || undefined }}>
-          <div>{below}</div>
+        <div ref={belowEl} className="focus-below canvas-control" data-scrolls={belowHeight > room.height * BELOW_MOST || undefined} style={{ width: belowWidth(width, room.width) || "100%", maxHeight: room.height * BELOW_MOST || undefined }}>
+          <div>
+            {below}
+            <div ref={setBelowEnd} className="focus-below-end" />
+          </div>
         </div>
       )}
       {cropping && <div ref={setCropBar} className="focus-crop-bar canvas-control" />}
