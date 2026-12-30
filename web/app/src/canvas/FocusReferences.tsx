@@ -12,7 +12,7 @@ const KIND_ICON: Record<ReferenceMediaKind, IconName> = {
   file: "package",
 }
 
-const FocusReferenceRow = memo(function FocusReferenceRow({ item, remove }: { item: FocusReferenceItem; remove?: (mention: string) => void }) {
+const FocusReferenceRow = memo(function FocusReferenceRow({ item, signs, remove }: { item: FocusReferenceItem; signs?: boolean; remove?: (mention: string) => void }) {
   const store = useCanvasStore()
   // Subscribe to target element updates so live renders/renames refresh the reference tile immediately.
   useElement(item.targetName)
@@ -32,8 +32,7 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item, remove }: { it
   const hasThumb = Boolean(item.sha256 && (item.kind === "image" || item.kind === "video" || item.kind === "audio"))
   const showKindBadge = !hasThumb
   const hasAnyBadge = Boolean(
-    item.roleLabel ||
-      showKindBadge ||
+    (!signs && (item.roleLabel || showKindBadge)) ||
       item.making ||
       item.missing ||
       (!item.missing && item.unused) ||
@@ -57,18 +56,24 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item, remove }: { it
             <Icon name="play" />
           </span>
         )}
+        {signs && item.roleLabel && (
+          <span className="focus-ref-sign">
+            <Icon name={item.role === "edit" ? "edit" : "brush"} />
+          </span>
+        )}
       </span>
       <span className="focus-ref-meta">
         <span className="focus-ref-name">{item.displayName}</span>
+        {signs && item.roleLabel && <span className="sr-only">{item.roleLabel}</span>}
         {item.snippet && <span className="focus-ref-snippet">{item.snippet}</span>}
         {hasAnyBadge && (
           <span className="focus-ref-badges">
-            {item.roleLabel && (
+            {!signs && item.roleLabel && (
               <span className={`focus-ref-badge role ${item.role === "edit" ? "is-edit" : item.role === "slot" ? "is-slot" : ""}`}>
                 {item.roleLabel}
               </span>
             )}
-            {showKindBadge && <span className="focus-ref-badge kind">{item.kindLabel}</span>}
+            {!signs && showKindBadge && <span className="focus-ref-badge kind">{item.kindLabel}</span>}
             {item.making && <span className="focus-ref-badge state making">Making</span>}
             {item.missing && <span className="focus-ref-badge state missing">Missing</span>}
             {!item.missing && item.unused && <span className="focus-ref-badge state unused">Unused</span>}
@@ -117,7 +122,7 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item, remove }: { it
  * Dedicated vertical column to the left of the Focus card displaying every non-edit reference
  * asset (`<name>`, `<name.N>`, `<slot:name>`, `<ref:name>`). Hidden cleanly when 0 exist.
  */
-export function FocusReferences({ refs, children, remove }: { refs: FocusReferenceItem[]; children?: ReactNode; remove?: (mention: string) => void }) {
+export function FocusReferences({ refs, signs, children, remove }: { refs: FocusReferenceItem[]; /** A use of its own is a sign on its picture, not a word. */ signs?: boolean; children?: ReactNode; remove?: (mention: string) => void }) {
   if (!refs.length && !children) return null
   return (
     <aside
@@ -131,7 +136,7 @@ export function FocusReferences({ refs, children, remove }: { refs: FocusReferen
       </div>
       <ul className="focus-references-list">
         {refs.map((item) => (
-          <FocusReferenceRow key={item.key} item={item} remove={remove} />
+          <FocusReferenceRow key={item.key} item={item} signs={signs} remove={remove} />
         ))}
       </ul>
       {children}

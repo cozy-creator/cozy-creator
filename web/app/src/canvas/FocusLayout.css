@@ -1,0 +1,241 @@
+/* The frame of Focus (cl-1927): the references left of the picture, the picture as large as it gets with its settings below it, its takes at the
+   right. Nothing lies over anything. */
+.focus-viewport.framed {
+  inset: 60px 16px 14px;
+  gap: 8px;
+}
+.focus-viewport.framed .focus-heading {
+  min-height: 44px;
+  gap: 10px;
+}
+.focus-viewport.framed .card.focus-card {
+  --takes-rail-w: 164px;
+  --column-w: 208px;
+  --body: 16.5px;
+  --small: 15px;
+  --tiny: 14px;
+  grid-template-rows: minmax(0, 1fr);
+  gap: 16px;
+}
+.focus-viewport.framed .focus-heading-actions .run {
+  width: 124px;
+  height: 42px;
+  justify-content: center;
+}
+.focus-viewport.framed .card.focus-card.has-refs {
+  grid-template-columns: var(--column-w) minmax(0, 1fr) var(--takes-rail-w);
+}
+.focus-viewport.framed .card.focus-card.has-refs.has-no-takes {
+  grid-template-columns: var(--column-w) minmax(0, 1fr);
+}
+@media (max-width: 1399px) {
+  .focus-viewport.framed .card.focus-card {
+    --takes-rail-w: 132px;
+    --column-w: 184px;
+  }
+}
+/* The picture hangs from the top, its settings right below it. */
+.focus-viewer[data-hangs] {
+  align-items: flex-start;
+  overflow: visible;
+}
+.focus-viewer[data-hangs] .focus-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+.focus-viewer[data-hangs] .focus-frame {
+  container: focus-frame / inline-size;
+}
+.focus-viewer[data-hangs][data-zoomed] .focus-image-transform {
+  clip-path: none;
+}
+.focus-viewer[data-hangs][data-zoomed] .focus-frame {
+  overflow: hidden;
+}
+.focus-below {
+  flex: none;
+  overflow: visible;
+}
+.focus-viewport.framed .focus-below .image-controls.take-details {
+  position: static;
+  inset: auto;
+  width: 100%;
+  margin: 0;
+  translate: none;
+  transform: none;
+}
+.focus-below:has(> div > :nth-child(n + 3)) {
+  overflow-y: auto;
+}
+/* The references: a picture and a name each. */
+.framed .focus-references {
+  align-self: start;
+  max-height: 100%;
+  padding: 8px;
+  gap: 2px;
+  border: 1.5px solid var(--line2);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: none;
+}
+.framed .focus-references-head {
+  padding: 2px 6px 4px;
+  border: 0;
+}
+.framed .focus-references-title {
+  font: 700 16.5px / 1.3 var(--sans);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--ink);
+}
+.framed .focus-references-count {
+  display: none;
+}
+.framed .focus-references-list {
+  gap: 0;
+}
+.framed .focus-ref-card {
+  min-height: 48px;
+  padding: 4px 6px;
+  gap: 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  box-shadow: none;
+}
+.framed .focus-ref-thumb {
+  width: 60px;
+  height: 36px;
+  overflow: visible;
+  border: 0;
+}
+.framed .focus-ref-thumb > img {
+  border-radius: 6px;
+}
+.framed .focus-ref-name {
+  font: 15px / 1.3 var(--mono);
+}
+.focus-ref-sign {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 1.5px solid var(--line2);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--ink);
+}
+.focus-ref-sign .icon {
+  width: 12px;
+  height: 12px;
+}
+/* The takes: each as wide as the column, its number on it. */
+.framed .focus-card > .takes-toggle {
+  display: none;
+}
+.focus-viewport.framed .focus-card > .here-side {
+  width: calc(100% + 8px);
+  margin: -4px;
+  padding: 4px;
+  overflow-x: hidden;
+}
+.framed .here-side.media-history .takes {
+  gap: 12px;
+  padding: 0;
+}
+.framed .here-side .take-new-btn {
+  width: 100%;
+  height: 38px;
+  min-height: 0;
+  border: 2px dashed var(--line2);
+  border-radius: 9px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 16.5px / 1 var(--sans);
+}
+.framed .here-side.media-history .media-version-entry {
+  position: relative;
+  display: block;
+  width: 100%;
+}
+.focus-viewport.framed .here-side.media-history .media-version-entry .variant-number {
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  z-index: 2;
+  width: auto;
+  min-width: 0;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 10px;
+  background: #161616c4;
+  color: #fff;
+  font: 13px / 20px var(--sans);
+  pointer-events: none;
+}
+.framed .here-side.media-history .media-version-entry > .take {
+  box-sizing: border-box;
+  width: 100%;
+  height: auto;
+  margin: 0;
+  border-radius: 7px;
+  aspect-ratio: var(--take-ratio, 1.78);
+}
+.framed .here-side.media-history .media-version-entry > .take.on {
+  border-color: transparent;
+  box-shadow: 0 0 0 4px var(--ember);
+}
+.framed .here-side.media-history .take.take-draft {
+  padding: 32px 8px 6px;
+}
+.framed .here-side .take-draft-head {
+  position: absolute;
+  left: 40px;
+  right: 6px;
+  top: 6px;
+  height: 20px;
+}
+.framed .here-side .take-draft-tool {
+  display: none;
+}
+.framed .here-side .take.take-draft.on::before {
+  display: none;
+}
+.framed .here-side.media-history .take img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.focus-viewport.framed .focus-card > .here-side.media-history .media-version-entry > .take-off {
+  position: absolute;
+  right: 6px;
+  top: 6px;
+  width: 26px;
+  min-width: 0;
+  height: 26px;
+  min-height: 0;
+  margin: 0;
+  opacity: 0;
+}
+.focus-viewport.framed .focus-card > .here-side .take-at:is(:hover, :focus-within) > .take-off,
+.focus-viewport.framed .focus-card > .here-side .take-at:has(> .making) > .take-off {
+  opacity: 1;
+}
+@media (hover: none) {
+  .focus-viewport.framed .focus-card > .here-side .take-at > .take-off {
+    opacity: 1;
+  }
+}
+.framed .here-side .take-draft-summary {
+  display: block;
+  overflow: hidden;
+  font-size: 15px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -622,7 +622,7 @@
 }
 
 /* Hide the floating Edit badge while cropping so it never obscures the bottom-right handle. */
-.focus-viewer[data-cropping] .image-edit-action {
+.focus-viewer[data-cropping] .take-signs {
   display: none;
 }
 

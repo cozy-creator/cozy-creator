@@ -75,8 +75,36 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
   if (number !== undefined) {
     return (
       <Menu x={x} y={y} label={`${name}.${number}'s menu`} close={close}>
+        {asset?.tool && asset.kind === "image" && !asset.fields?.character && view?.ui.here && (
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              close()
+              store.beginImageEdit(name, number)
+            }}
+          >
+            Go on from this take
+          </button>
+        )}
         <TakeActions name={name} number={number} x={x} y={y} close={close} />
         {download}
+        {asset?.prefixes?.some((take) => take.number === number) && (
+          <>
+            <hr className="asset-menu-sep" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              className="danger"
+              onClick={() => {
+                store.discardTake(name, number)
+                close()
+              }}
+            >
+              Delete this take
+            </button>
+          </>
+        )}
       </Menu>
     )
   }

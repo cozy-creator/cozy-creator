@@ -1,5 +1,5 @@
 /* Post-generation prompt bar, expandable enhanced prompt, and Take Details inspector in Focus mode (cl-1411, cl-1629). */
-.focus-card > .image-controls.take-details {
+.focus-card .image-controls.take-details {
   --small: 13px;
   --tiny: 12px;
   display: flex;
@@ -12,7 +12,7 @@
   background: transparent;
   box-shadow: none;
 }
-.focus-card > .image-controls.take-details:has(> .take-details-room) {
+.focus-card .image-controls.take-details:has(> .take-details-room) {
   z-index: 30;
 }
 
@@ -167,7 +167,7 @@
   pointer-events: none;
 }
 @supports (bottom: anchor(top)) {
-  .focus-card > .image-controls.take-details {
+  .focus-card .image-controls.take-details {
     position: static;
     anchor-name: --take-details;
   }

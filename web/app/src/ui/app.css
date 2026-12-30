@@ -3288,18 +3288,6 @@ a.tab:hover {
   justify-self: center;
   margin-top: 3px;
 }
-.image-edit-action {
-  position: absolute;
-  right: 14px;
-  bottom: 12px;
-  z-index: 9;
-  padding: 6px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--round);
-  background: var(--panel);
-  color: var(--ink);
-  font-size: 18px;
-}
 .tool:active {
   cursor: grabbing;
 }

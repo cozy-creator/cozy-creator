@@ -9,7 +9,8 @@ import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { isAutoTool, lookupTool } from "./autoRoute"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
-import { useCanvasStore, useElement } from "./context"
+import { isFramed } from "./cardViewModel"
+import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { EnhancedPromptDrawer } from "./EnhancedPromptDrawer"
 import { collectHiddenInferableOverrides } from "./inferredParams"
@@ -817,7 +818,11 @@ export function TextAsset({ name, view }: { name: string; view: NodeRecord }) {
 /** Render. Shown only inside an unrendered draft take slot (Owner decision 2026-12-18). */
 export function RenderButton({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
-  if (!shouldShowRenderButton(view)) return null
+  const { drafts } = useDraftTakes(name)
+  // On a finished take it makes one more, but not past a draft that waits to be rendered.
+  const again = isFramed(view.asset) && Boolean(view.asset?.tool) && !view.ui.hereWords
+  if (!again && !shouldShowRenderButton(view)) return null
+  const why = again && drafts.length ? "Open the draft to render it" : undefined
   return (
     <span className="render-at">
       <RenderTime name={name} view={view} />
@@ -825,7 +830,8 @@ export function RenderButton({ name, view }: { name: string; view: NodeRecord })
         type="button"
         className="run canvas-control"
         aria-label="Render"
-        title={view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
+        disabled={Boolean(why)}
+        title={why ? why : again ? `Render another ${view.asset!.noun}` : view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
         onClick={() => store.run(name)}
       >
         <Icon name="play" />

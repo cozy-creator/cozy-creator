@@ -436,7 +436,7 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vmImported.surface.canOutpaint, false)
   })
 
-  it("6. image_editing exposes editTarget backdrop, savedFramePill (crop vs edit frame vs locked outpaint), Corner, ToolLine, and 320px footerRoom", () => {
+  it("6. image_editing exposes editTarget backdrop, savedFramePill (crop vs edit frame vs locked outpaint), Corner and ToolLine in the new frame", () => {
     const target = makeEditTarget({ width: 1000, height: 1000 })
     const outpaintRect = { x: -0.25, y: 0, w: 1.5, h: 1 }
     const node = makeNode({
@@ -476,7 +476,8 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vm.showToolLine, true)
     assert.equal(vm.showAssetEdit, true)
     assert.equal(vm.showUnder, true)
-    assert.equal(vm.footerRoom, 320)
+    assert.equal(vm.footerRoom, 0)
+    assert.equal(vm.framed, true)
     assert.equal(vm.inFrameMode, "in_frame")
 
     // Pure crop rect without edit target uses shown dims for savedFramePill and suppresses identity crop
@@ -801,12 +802,12 @@ describe("deriveCardViewModel: strict mode precedence and guards", () => {
 })
 
 describe("deriveCardViewModel: footerRoom, showApproved, cardClassName, and orthogonal flags", () => {
-  it("footerRoom covers all 4 tiers: 0 (cut/cropping/idle), 160 (slowOpen), 220 (non-image/video fielded), 320 (image/video fielded)", () => {
+  it("footerRoom is 0 in the new frame of a picture, and else by what stands under the box", () => {
     const imgEditing = makeNode({
       asset: makeAsset({ kind: "image", tool: IMAGE_TOOL.id }),
       ui: { here: true, hereWords: true },
     })
-    assert.equal(derive(imgEditing).footerRoom, 320)
+    assert.equal(derive(imgEditing).footerRoom, 0)
 
     const textEditing = makeNode({
       asset: makeAsset({ kind: "text", tool: TEXT_TOOL.id }),
@@ -824,7 +825,7 @@ describe("deriveCardViewModel: footerRoom, showApproved, cardClassName, and orth
       ui: { here: true, hereWords: false, slowOpen: true },
     })
     const vmSlow = derive(slowViewing)
-    assert.equal(vmSlow.footerRoom, 160)
+    assert.equal(vmSlow.footerRoom, 0)
     assert.equal(vmSlow.showStandaloneSlowNotice, true)
     assert.equal(vmSlow.showUnder, false)
 
