@@ -57,7 +57,8 @@ jobs:
       - run: bash web/journeys/tour/run.sh
         env: {COZY_BIN: "${{ github.workspace }}/target/debug/cozy", OUT: "${{ runner.temp }}/out/tour"}
       - if: always()
-        run: mkdir -p "$RUNNER_TEMP/out" && cp target/debug/cozy target/debug/cozy-journeys "$RUNNER_TEMP/out/"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: {name: programs, path: "target/debug/cozy\ntarget/debug/cozy-journeys", if-no-files-found: ignore}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: {name: cli, path: "${{ runner.temp }}/out", if-no-files-found: ignore}
