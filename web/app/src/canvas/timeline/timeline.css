@@ -6,25 +6,20 @@
   grid-column: 1;
   grid-row: 2;
 }
-/* The project's videos and pictures beside the film, the timeline under both. */
-.card.focus-card.edits:has(> .tl-assets) {
-  grid-template-columns: auto minmax(0, 1fr) var(--takes-rail-w);
+/* The film, the project's videos and pictures right of it, the timeline under both. */
+.focus-viewport.framed .card.focus-card.edits {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr) auto auto;
 }
-.card.focus-card.edits.has-no-takes:has(> .tl-assets) {
-  grid-template-columns: auto minmax(0, 1fr);
+.focus-viewport .focus-card.edits > .focus-viewer {
+  grid-column: 1;
 }
-.focus-card.edits:has(> .tl-assets) > .focus-viewer {
-  grid-column: 2;
-}
-.focus-card.edits:has(> .tl-assets) > .tl {
-  grid-column: 1 / 3;
-}
-.focus-viewport .focus-card.edits:has(> .tl-assets) > .here-side {
-  grid-column: 3;
+.focus-viewport .focus-card.edits > .tl {
+  grid-column: 1 / -1;
 }
 .tl-assets {
   position: relative;
-  grid-column: 1;
+  grid-column: 2;
   grid-row: 1;
   min-height: 0;
   display: flex;
@@ -98,9 +93,21 @@
   background: color-mix(in srgb, var(--ember) 14%, transparent);
   color: var(--ink);
 }
-.tl-assets > header select {
-  height: 28px;
-  margin: 0 8px 0 auto;
+.tl-find {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tl-assets .tl-find > .field {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+.tl-find > select {
+  flex: none;
+  max-width: 96px;
+  height: 36px;
   border: 0;
   background: none;
   color: var(--mute);
@@ -114,7 +121,7 @@
 .tl-widen {
   position: absolute;
   top: 0;
-  right: -6px;
+  left: -6px;
   bottom: 0;
   width: 12px;
   cursor: ew-resize;
@@ -503,35 +510,213 @@
 .tl-bar .sp {
   flex: 1;
 }
-/* Its tool's fields, its rate, shape and size, in its bar as large as its tools; short of room they wrap, the zoom staying. */
-.tl-fields {
+/* The picked clip's name and tools at the left, play in the middle, the zoom at the right. */
+.tl-picked,
+.tl-zooms {
+  flex: 1 1 0;
   min-width: 0;
-  margin-left: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
-.tl-fields .edit-parameters {
-  gap: 6px 20px;
-  padding-block: 0;
+.tl-zooms {
+  justify-content: flex-end;
 }
-.tl-fields .slide,
-.tl-fields .field {
-  font-size: 18px;
+.tl-picked-name {
+  overflow: hidden;
+  font: 17px / 1.3 var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.tl-fields .field {
-  min-height: 40px;
+.tl-play {
+  flex: none;
 }
-.tl-fields .seg {
-  min-height: 40px;
-  padding: 4px 14px;
-  font-size: 18px;
+.tl-play .tl-transport {
+  background: none;
 }
-.tl-fields .reset {
-  font-size: 17px;
+/* The timeline is where one goes to another moment, and M or the speaker is enough here. */
+.tl-play :is(.tl-scrub, .tl-vol) {
+  display: none;
 }
-.tl-zoom {
-  width: 160px;
-  height: 28px;
+/* A shot that isn't made yet, in the film's place and on the track: what it's to show. */
+.tl-sheet {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 24px 28px;
+  border: 2px dashed var(--line2);
+  border-radius: inherit;
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 19px;
+  line-height: 1.55;
+  cursor: auto;
+}
+.tl-sheet > header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: var(--body);
+}
+.tl-sheet > header > b {
+  margin-right: auto;
+  font: 700 19px / 1.3 var(--mono);
+}
+.tl-sheet .run {
+  height: 40px;
+  padding: 0 16px;
+  font-size: var(--body);
+}
+.tl-sheet > p {
+  flex: 1;
+  min-height: 0;
   margin: 0;
-  accent-color: var(--ember);
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+/* Nothing on the timeline yet: the same pale sheet. */
+.tl-nothing {
+  border: 2px dashed var(--line2);
+  border-radius: var(--round2);
+  background: var(--panel);
+  color: var(--mute);
+}
+.tl-sheet > .mention-text,
+.tl-sheet > :not(header, .tl-waits) {
+  flex: 1;
+  min-height: 0;
+}
+.tl-sheet .mention-text {
+  margin: 0 -8px;
+  padding: 4px 8px;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  font-size: inherit;
+  line-height: inherit;
+}
+/* An older cut on the screen says so. */
+.tl-older {
+  position: absolute;
+  left: 12px;
+  bottom: 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 14px;
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: var(--body);
+}
+.focus-viewer[data-full] .tl-older {
+  display: none;
+}
+.tl-lost {
+  max-width: 46ch;
+  color: var(--ood);
+}
+.tl-cuts {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+.tl-cuts > .takes-toggle,
+.tl-sheet .enhanced-drawer {
+  display: none;
+}
+/* The takes of any box, two beside each other as the assets are. */
+.framed .tl-cuts .here-side.media-history {
+  position: static;
+  width: 100%;
+  height: auto;
+  transform: none;
+  overflow: visible;
+  mask-image: none;
+}
+.framed .tl-cuts .here-side.media-history .takes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: 12px;
+  padding: 4px;
+}
+.framed .tl-cuts .here-side.media-history .media-version-entry > .take-off {
+  position: absolute;
+  right: 6px;
+  top: 6px;
+  width: 26px;
+  min-width: 0;
+  height: 26px;
+  margin: 0;
+  opacity: 0;
+}
+.framed .tl-cuts .here-side.media-history .take-at:is(:hover, :focus-within) > .take-off,
+.framed .tl-cuts .here-side.media-history .take-at:has(> .making) > .take-off {
+  opacity: 1;
+}
+.tl-planned-words {
+  margin: 31px 10px 0;
+  max-height: 63px;
+  overflow: hidden;
+  font: 15px / 1.4 var(--sans);
+  text-align: left;
+  color: var(--mute);
+}
+.tl-film-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.tl-export-at {
+  position: relative;
+}
+.tl-export {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 20;
+  width: 356px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border: 1.5px solid var(--line2);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+.tl-export > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.tl-export .in-place-close {
+  position: static;
+}
+.tl-export .edit-parameters {
+  display: grid;
+  gap: 8px;
+  padding: 0;
+}
+.tl-export .edit-parameters .slide {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr) auto;
+  gap: 8px;
+}
+.tl-export p {
+  margin: 0;
+}
+.tl-lacks {
+  line-height: 1.4;
+  color: var(--ood);
+}
+.focus-viewport.framed .focus-heading-actions .tl-export .run {
+  width: 100%;
+  justify-content: center;
 }
 .tl-scroll {
   overflow-x: auto;
@@ -734,9 +919,6 @@
 }
 /* Not made yet: a place as long as its box asks for, with nothing in it. */
 .tl-clip.planned {
-  height: 66px;
-  align-items: center;
-  justify-content: center;
   background: none;
   color: var(--mute);
 }

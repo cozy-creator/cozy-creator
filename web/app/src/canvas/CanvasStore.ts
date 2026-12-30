@@ -3871,7 +3871,8 @@ export class CanvasStore {
     })
   }
 
-  join(name: string) {
+  /** Puts the film of Timeline `name` together. `refused`: who is told why it wasn't begun, instead of the person here. */
+  join(name: string, refused?: (error: unknown) => void) {
     const rec = this.get(name)
     if (!rec?.asset?.timeline || !this.projectId) return
     const id = rec.id
@@ -3888,7 +3889,8 @@ export class CanvasStore {
       },
       refused: (error) => {
         settle()
-        if (error !== CANCELED) this.here(`Couldn't put ${name}'s video together`, error, name)
+        if (refused) refused(error)
+        else if (error !== CANCELED) this.here(`Couldn't put ${name}'s video together`, error, name)
       },
     })
   }

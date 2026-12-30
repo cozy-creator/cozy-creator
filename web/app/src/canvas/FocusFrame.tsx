@@ -1,4 +1,5 @@
 import { createContext, type PointerEvent, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import { isControl, isTextInput } from "../ui/press"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
@@ -62,9 +63,10 @@ const MOST = 8
  *  `zooms` false: a player that's its own control (an Edit's cut, cl-957) is only fitted. `wheelZoom` `"modifier"` requires Ctrl/Meta
  *  (pinch or Ctrl/Cmd+wheel) to zoom so plain wheel scrolling passes through to an enclosing scroll container. `full`: it plays, and goes
  *  full screen (cl-1080), letterboxed on black at its own aspect, what's `under` it over its bottom.
+ *  `underIn`: where that is instead while it isn't full screen, a Timeline's bar.
  *  `below`: a panel under the frame and as wide as it (cl-1927). The frame then hangs from the top, has the height the panel leaves, and what's
  *  zoomed in it is seen through it alone. */
-export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms = true, wheelZoom = "always", full: plays = !zooms, cropping = false, under, below, children }: { aspect: number; active?: boolean; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; wheelZoom?: "always" | "modifier"; full?: boolean; cropping?: boolean; under?: ReactNode; below?: ReactNode; children: ReactNode }) {
+export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms = true, wheelZoom = "always", full: plays = !zooms, cropping = false, under: given, underIn, below, children }: { aspect: number; active?: boolean; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; wheelZoom?: "always" | "modifier"; full?: boolean; cropping?: boolean; under?: ReactNode; underIn?: HTMLElement | null; below?: ReactNode; children: ReactNode }) {
   const zoomable = fitted && zooms && !cropping
   const store = useCanvasStore()
   const element = useRef<HTMLDivElement>(null)
@@ -93,6 +95,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
   const player = plays && canFull()
   const showing = useSignal(fullElement)
   const full = showing !== null && showing === element.current
+  const under = full || underIn === undefined ? given : undefined
   const [offered, setOffered] = useState(false)
   const offers = useRef(0)
   const offer = useCallback(() => {
@@ -437,6 +440,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
           <button type="button" className="tb" aria-label="Zoom in image" disabled={camera.scale >= most} onClick={() => zoom(1.25, true)}>+</button>
         </div>}
       </div>
+      {given && !full && underIn && createPortal(given, underIn)}
       {under && <div ref={underEl} className="focus-under canvas-control" style={full ? undefined : { width: width || "100%" }}>{under}</div>}
       {below != null && !full && (
         <div ref={belowEl} className="focus-below canvas-control" style={{ width: belowWidth(width, room.width) || "100%", maxHeight: room.height * BELOW_MOST || undefined }}>

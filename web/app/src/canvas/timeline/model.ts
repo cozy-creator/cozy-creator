@@ -1,9 +1,11 @@
 // An Edit as the box holds it: clips end to end on one track, every point a whole frame at the edit's rate. No gaps and no overlaps
 // can be written, since a clip has no place of its own: where it sits is the sum of what's before it. Time runs left to right at one scale.
-import type { Asset, Clip, ClipNow, Framing, TimelineNow } from "../../api/calcifer"
+import type { Asset, Clip, ClipNow, Framing, MainFile, TimelineNow, VersionPrefix } from "../../api/calcifer"
 import type { CanvasStore } from "../CanvasStore"
+import { nameKey } from "../names"
 import { baseOf, frameParts, frameRate, framesIn } from "../ranges"
 import { ratioWords } from "../ratios"
+import { playsOf, versionIn } from "../versions"
 import { displayAspect, isRatio, ratioOf, shownOf, valueIn } from "../shown"
 
 /** How long a still lasts until a handle says otherwise, as Calcifer reads one with no `frames`. */
@@ -11,7 +13,7 @@ export const STILL_S = 3
 
 /** How long a video is asked for when its box doesn't say. */
 const PLANNED_S = 5
-const UNMADE = "no version yet"
+export const UNMADE = "no version yet"
 export const GONE = "no longer in the project"
 
 /** `planned`: a video that isn't made yet stands there for as long as its box asks for. The film goes on without it. */
@@ -199,11 +201,16 @@ export function marks(scale: number, fps: number, room = 96): { major: number; m
   return { major, minor }
 }
 
-/** A ruler's label: `m:ss` on a second, and `m:ss:ff` on a mark between seconds. */
+/** A frame's time as people read it: `0:10`. */
+export function clockAt(frame: number, fps: number): string {
+  const { totalSeconds, seconds } = frameParts(frame, fps)
+  return `${Math.floor(totalSeconds / 60)}:${String(seconds).padStart(2, "0")}`
+}
+
+/** The same where it falls between two seconds, on a ruler's mark or at a cut: `0:10.5`. */
 export function rulerLabel(frame: number, fps: number): string {
-  const { totalSeconds, seconds, frames } = frameParts(frame, fps)
-  const said = `${Math.floor(totalSeconds / 60)}:${String(seconds).padStart(2, "0")}`
-  return frames ? `${said}:${String(frames).padStart(2, "0")}` : said
+  const between = (frameParts(frame, fps).frames / frameRate(fps)).toFixed(2).slice(1).replace(/\.?0+$/, "")
+  return clockAt(frame, fps) + between
 }
 
 /** What's known of an asset dropped in, until Calcifer has read the Edit that holds it. */
@@ -225,6 +232,58 @@ export function clipOf(store: CanvasStore, name: string, fps: number): ClipNow |
     holds: field === "video" && (shown?.frames || shown?.duration_ms) ? framesIn(shown, fps) : undefined,
     missing: shown ? undefined : UNMADE,
   }
+}
+
+/** All that decides how a film of `cut` looks. */
+export const lookOf = (cut: TimelineNow | null | undefined) =>
+  JSON.stringify([
+    cut?.fps, cut?.aspect_ratio ?? null, cut?.resolution ?? null, cut?.framing ?? "fill",
+    (cut?.tracks[0]?.clips ?? []).flatMap((clip) => (clip.missing ? [] : [[clip.sha256, clip.in || 0, clip.out ?? null, clip.frames ?? null, clip.framing ?? null]])),
+  ])
+
+/** Whether a film of `cut` is one of the Timeline as `asset` has it now. */
+export const isCutNow = (cut: TimelineNow | null | undefined, asset: Asset | undefined) => Boolean(cut && lookOf(cut) === lookOf(asset?.timeline))
+
+/** A version of a Timeline that has its film. */
+export type Film = VersionPrefix & { main: MainFile }
+
+/** The film of a cut that looks like `look`, if it's put together: one that's on this computer first. */
+export function filmOf(asset: Asset, look: string): Film | undefined {
+  const films = [...(asset.prefixes ?? [])].reverse().filter((version): version is Film => Boolean(version.main && version.timeline && lookOf(version.timeline) === look))
+  return films.find((film) => !film.main.absent) ?? films[0]
+}
+
+/** The clips a film was put together without though each has a take, as one whose file can't be read: a sentence each. */
+export function leftOut(film: VersionPrefix | undefined, asset: Asset): string[] {
+  const missing = new Set((asset.timeline?.tracks[0]?.clips ?? []).filter((clip) => clip.missing).map((clip) => nameKey(named(clip))))
+  return (film?.without ?? []).map((line) => /^(.+?): (.+)$/s.exec(line)).flatMap((said) => (said && !missing.has(nameKey(said[1])) ? [`${said[1]} was left out: ${said[2]}`] : []))
+}
+
+/** `clips` of an older cut, each held to the take it was cut with where its box shows another by now; `gone`: those whose file no take plays
+ *  any more, by name; `since`: those it was cut without, made by now. A clip can name a take but no size of it, so another size picked since is
+ *  among the gone. */
+export function heldToTakes(store: CanvasStore, clips: ClipNow[]): { clips: ClipNow[]; gone: string[]; since: string[] } {
+  const gone = new Set<string>()
+  const since = new Set<string>()
+  const held = clips.map((clip) => {
+    const box = store.get(boxOf(clip))
+    if (box && clip.missing === UNMADE && shownOf(box, true)?.sha256) since.add(box.localName)
+    if (!clip.sha256 || clip.missing || !box?.asset) return clip
+    const pinned = named(clip) !== boxOf(clip)
+    const picked = shownOf(box, true)
+    if (!pinned && (picked?.sha256 === clip.sha256 || playsOf(versionIn(box.asset, picked?.number ?? 0))?.sha256 === clip.sha256)) return clip
+    const take = box.asset.prefixes?.find((version) => playsOf(version)?.sha256 === clip.sha256)
+    if (take) return pinned ? clip : { ...clip, clip: mention(`${box.localName}.${take.number}`) }
+    gone.add(box.localName)
+    return clip
+  })
+  return { clips: held, gone: [...gone], since: [...since] }
+}
+
+/** How long the film of a Timeline is, with the shots that aren't made yet as long as their boxes ask for: the one length it's said to have. */
+export function filmMs(store: CanvasStore, asset: Asset): number {
+  const fps = asset.timeline?.fps ?? 24
+  return (lay(withPlans(store, asset.timeline?.tracks[0]?.clips ?? [], fps), fps, 1).frames / fps) * 1000
 }
 
 /** The files the film of `asset`'s cut would be put together from now, when its newest film is of others: a shot has got its take, a clip another one.

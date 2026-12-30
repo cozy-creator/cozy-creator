@@ -9,16 +9,20 @@ import { percentOf } from "../../panels/format"
 import { useSignal } from "../../ui/signal"
 import { carriedAt, LET_GO, type LetGo } from "../carry"
 import { CornerResize } from "../card/CornerResize"
+import { TakesRail } from "../card/TakesRail"
 import { useCanvasStore, useElement } from "../context"
 import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
 import { displayAspect, isRatio, valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
 import { AssetsPanel, heldOf } from "./AssetsPanel"
-import { boxOf, broughtBack, clipAt, clipOf, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, indexAt, isStill, lay, mention, moved, named, plannedOf, type Placed, split, timecode, trimmedIn, trimmedOut, withPlans, xOf } from "./model"
+import { isJoining } from "./exportFilm"
+import { boxOf, broughtBack, clipAt, clockAt, clipOf, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, heldToTakes, indexAt, isCutNow, isStill, lay, mention, moved, named, plannedOf, type Placed, rulerLabel, split, trimmedIn, trimmedOut, withPlans, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
 import { Preview } from "./Preview"
+import { FilmActions } from "./FilmActions"
+import { PlannedWords } from "./ShotSheet"
 import "./timeline.css"
 
 const NONE: ClipNow[] = []
@@ -106,6 +110,7 @@ const Clip = memo(function Clip({
     return (
       <div className={`tl-clip planned ${selected ? "on" : ""} ${lifted ? "lifted" : ""}`} style={{ transform: `translateX(${x}px)`, width: place.w }} title={`${name} isn't made yet. The film goes on without it.`} {...common}>
         <span className="tl-name">{name}</span>
+        <PlannedWords clip={clip} />
       </div>
     )
   }
@@ -118,7 +123,7 @@ const Clip = memo(function Clip({
     )
   }
   return (
-    <div className={`tl-clip ${selected ? "on" : ""} ${lifted ? "lifted" : ""}`} style={{ transform: `translateX(${x}px)`, width: place.w }} title={`${name} · ${timecode(place.frames, fps)}`} {...common}>
+    <div className={`tl-clip ${selected ? "on" : ""} ${lifted ? "lifted" : ""}`} style={{ transform: `translateX(${x}px)`, width: place.w }} title={`${name} · ${clockAt(place.frames, fps)}`} {...common}>
       <div className="tl-picture">
         <Strip place={place} scale={scale} />
         <span className="tl-name">{name}</span>
@@ -172,9 +177,9 @@ function SplitButton({ preview, clips, fps, onSplit }: { preview: Preview; clips
  * track of clips on a time ruler, each as long as it lasts, its frames and its sound, snapped end to end. Drag to reorder, pull an end to trim,
  * S splits at the playhead, Delete takes a clip out with Undo. It plays in the page with no render; a moment after the cut changes it's joined
  * here, free, into the box's next version. What it writes is `fields.timeline`; a version's `timeline` is what made it, which an edit carries on from.
- * Its tool's other fields (`settings`: its rate, shape and size) sit in its bar, where their keys aren't the timeline's.
+ * Its tool's other fields (`settings`: its rate and size) are the film's, asked for as it's exported (`actions`: where that button is).
  */
-export function VideoEditor({ name, settings }: { name: string; settings?: ReactNode }) {
+export function VideoEditor({ name, settings, actions }: { name: string; settings?: ReactNode; actions?: HTMLElement | null }) {
   const store = useCanvasStore()
   const { client } = useConnection()
   const view = useElement(name)
@@ -306,7 +311,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       joining.current = undefined
       // An empty cut has no film to make.
       const targetName = resolveName()
-      if (targetName && current.current.some((clip) => !clip.missing)) store.join(targetName)
+      if (targetName && current.current.some((clip) => !clip.missing) && !isJoining(store, targetName)) store.join(targetName)
     }, JOIN_MS)
   }, [cut, owed, coming, resolveName, store])
   useEffect(
@@ -314,7 +319,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       if (joining.current === undefined && !waits.current) return
       clearTimeout(joining.current)
       const targetName = resolveName()
-      if (targetName && current.current.some((clip) => !clip.missing)) store.join(targetName)
+      if (targetName && current.current.some((clip) => !clip.missing) && !isJoining(store, targetName)) store.join(targetName)
     },
     [resolveName, store],
   )
@@ -372,8 +377,10 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       if (!gesture.current) begin()
       gesture.current = false
       awaited.current = null
-      setDraft(next)
       const { viewed, from } = carrying.current
+      // An older cut is that one again: its clips keep the takes it was cut with.
+      if (viewed) next = heldToTakes(store, next).clips
+      setDraft(next)
       const targetName = resolveName()
       const now = targetName ? valuesOf(store.get(targetName)) : {}
       pendingWrite.current = { ...pendingWrite.current, ...(viewed && broughtBack(viewed, now)), ...cutFields(current.current, next, shaped.current), ...change }
@@ -687,7 +694,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   }
 
   const key = (event: KeyboardEvent) => {
-    if ((event.target as Element).closest("input, .tl-fields, .tl-shape")) return
+    if ((event.target as Element).closest("input, .tl-shape, .tl-sheet, .tl-older")) return
     const held = () => {
       event.preventDefault()
       event.stopPropagation()
@@ -737,6 +744,16 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     if ((event.key === "Delete" || event.key === "Backspace") && !(event.target as Element).closest("input")) key(event)
   }
 
+  // Looked at, and not the Timeline as it is now.
+  const older = Boolean(viewed && !draft && !isCutNow(viewed, asset))
+  const { gone, since } = heldToTakes(store, older ? clips : [])
+  const show = (shot: string) => {
+    const at = layout.placed.find((held) => boxOf(held.clip) === shot)
+    if (!at) return
+    setSelected(at.index)
+    preview.seek(at.at)
+  }
+  const [playAt, setPlayAt] = useState<HTMLElement | null>(null)
   const picked = selected === null ? undefined : clips[selected]
   const pickedSaid = picked && (picked.name ?? named(picked))
   const lost = picked?.missing && !plannedOf(picked) ? (picked.missing === GONE ? `${pickedSaid} isn't in the project any more` : `${pickedSaid} is missing (${picked.missing})`) : ""
@@ -744,7 +761,8 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const pulled = trim ? layout.placed[trim.index] : undefined
   return (
     <>
-      <AssetsPanel name={name} clips={clips} open={assetsOpen} toggle={toggleAssets} panel={assets} onKeyDown={keyInAssets} onAdd={addHeld} onNewShot={() => addShot(selected, SLOT_S)} />
+      {asset && actions && <FilmActions name={name} asset={asset} clips={clips} film={older && version?.main ? version : undefined} settled={!draft && !Object.keys(sentFieldsOf(view) ?? {}).length} settings={settings} slot={actions} onShow={show} />}
+      <AssetsPanel name={name} clips={clips} cuts={view && asset && (asset.prefixes ?? []).filter((held) => held.main).length > 1 ? <TakesRail view={view} name={name} width={160} /> : undefined} open={assetsOpen} toggle={toggleAssets} panel={assets} onKeyDown={keyInAssets} onAdd={addHeld} onNewShot={() => addShot(selected, SLOT_S)} />
       {slotMenu && (
         <Menu x={slotMenu.x} y={slotMenu.y} label="Add a clip" close={closeSlotMenu}>
           {heldOf(store, name, store.tools.get()).length > 0 && (
@@ -796,7 +814,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
           event.target.value = ""
         }}
       />
-      <FocusFrame aspect={aspect} zooms={false} under={<Transport playback={preview} frames={layout.frames} fps={fps} />}>
+      <FocusFrame aspect={aspect} zooms={false} under={<Transport playback={preview} frames={layout.frames} fps={fps} said={clockAt} />} underIn={playAt}>
         <div className="tl-player" style={{ aspectRatio: aspect }} tabIndex={-1} onKeyDown={key}>
           <Monitor preview={preview} layout={layout} empty={!clips.length} framing={framing} aspect={aspect} />
           {view && (
@@ -811,6 +829,19 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
               <CornerResize name={name} view={view} width={room} shape={shape} onShape={from ? (to) => commit(clips, { aspect_ratio: to }) : undefined} />
             </div>
           )}
+          {older && version && (
+            <div className="tl-older canvas-control">
+              <span>Cut {version.number}</span>
+              {gone.length > 0 && <span className="tl-lost">{gone.length > 2 ? `${gone.length} clips` : gone.join(" and ")} will look different: the take or size it had is gone or no longer picked</span>}
+              {since.length > 0 && <span className="tl-lost">{since.length > 2 ? `${since.length} shots` : since.join(" and ")} will be in it: made since then</span>}
+              <button type="button" className="tb" title="The timeline is cut like this again" onClick={() => commit(clips)}>
+                Make it the film
+              </button>
+              <button type="button" className="tb" onClick={() => store.view(name)}>
+                Back
+              </button>
+            </div>
+          )}
           {asset?.rendering != null && (
             <div className="tl-joining" role="progressbar" aria-label="Putting the video together" aria-valuenow={percentOf(asset.rendering)}>
               <i style={{ transform: `translateX(${percentOf(asset.rendering) - 100}%)` }} />
@@ -820,32 +851,40 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       </FocusFrame>
       <div ref={box} className="tl canvas-control" tabIndex={0} aria-label="Timeline" aria-description="Up and Down pick a clip, Enter opens it" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
         <div className="tl-bar" role="toolbar" aria-label="Timeline tools">
-          <button type="button" className="tb" title="Opens this clip's box (Enter, or double-click the clip)" disabled={selected === null || !clips[selected] || !store.get(boxOf(clips[selected]))} onClick={() => selected !== null && open(selected)}>
-            Open
-          </button>
-          <SplitButton preview={preview} clips={clips} fps={fps} onSplit={cutHere} />
-          <button type="button" className="tb" aria-label="Delete clip" title="Delete clip (Delete)" disabled={selected === null || !clips[selected]} onClick={() => {
-              box.current?.focus({ preventScroll: true })
-              if (selected !== null) remove(selected)
-            }}>
-            <Icon name="trash" />
-            Delete
-          </button>
-          <span role="status" className={lost ? "tl-lost" : "sr-only"} title={lost || undefined}>
-            {lost || pickedSaid}
-          </span>
-          {settings && <div className="tl-fields">{settings}</div>}
-          <span className="sp" />
-          <button type="button" className="tb tl-zoom-step" aria-label="Zoom out timeline" title="Zoom out (−)" disabled={zoom <= 1} onClick={() => zoomTo(zoom / 1.5)}>
-            <Icon name="minus" />
-          </button>
-          <input className="tl-zoom" type="range" aria-label="Timeline zoom" min={0} max={Math.log(MOST_ZOOM)} step={0.01} value={Math.log(zoom)} onChange={(event) => zoomTo(Math.exp(Number(event.target.value)))} />
-          <button type="button" className="tb tl-zoom-step" aria-label="Zoom in timeline" title="Zoom in (+)" disabled={zoom >= MOST_ZOOM} onClick={() => zoomTo(zoom * 1.5)}>
-            <Icon name="plus" />
-          </button>
-          <button type="button" className="tb" aria-label="Fit timeline" title="Fit the whole cut" disabled={zoom === 1} onClick={() => zoomTo(1)}>
-            Fit
-          </button>
+          <div className="tl-picked">
+            <span role="status" className={lost ? "tl-lost" : "tl-picked-name"} title={lost || pickedSaid || undefined}>
+              {lost || pickedSaid}
+            </span>
+            {picked && selected !== null && (
+              <>
+                <button type="button" className="tb" title="Opens this clip's box (Enter, or double-click the clip)" disabled={!store.get(boxOf(picked))} onClick={() => open(selected)}>
+                  Open
+                </button>
+                <SplitButton preview={preview} clips={clips} fps={fps} onSplit={cutHere} />
+                <button
+                  type="button"
+                  className="tb"
+                  aria-label="Delete clip"
+                  title="Delete clip (Delete)"
+                  onClick={() => {
+                    box.current?.focus({ preventScroll: true })
+                    remove(selected)
+                  }}
+                >
+                  <Icon name="trash" />
+                </button>
+              </>
+            )}
+          </div>
+          <div ref={setPlayAt} className="tl-play" />
+          <div className="tl-zooms">
+            <button type="button" className="tb tl-zoom-step" aria-label="Zoom out timeline" title="Zoom out (−)" disabled={zoom <= 1} onClick={() => zoomTo(zoom / 1.5)}>
+              <Icon name="minus" />
+            </button>
+            <button type="button" className="tb tl-zoom-step" aria-label="Zoom in timeline" title="Zoom in (+)" disabled={zoom >= MOST_ZOOM} onClick={() => zoomTo(zoom * 1.5)}>
+              <Icon name="plus" />
+            </button>
+          </div>
         </div>
         <div ref={scroller} className="tl-scroll">
           <div ref={track} className="tl-track" style={{ width: Math.max(room, layout.width + SLOT + (caret === null ? 0 : GAP)) }}>
@@ -887,7 +926,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
             </div>
             {pulled && trim && (
               <span className="tl-bubble" style={{ transform: `translateX(${trim.side === "in" ? pulled.x : pulled.x + pulled.w}px) translateX(-50%)` }}>
-                {isStill(pulled.clip) ? `${timecode(pulled.frames, fps)}, ${pulled.frames} f` : `${trim.side === "in" ? "In" : "Out"} ${timecode(trim.side === "in" ? pulled.in : pulled.out, fps)}, ${pulled.frames} f`}
+                {rulerLabel(pulled.frames, fps)}
               </span>
             )}
             {layout.frames > 0 && <Playhead playback={preview} scale={layout.scale} />}

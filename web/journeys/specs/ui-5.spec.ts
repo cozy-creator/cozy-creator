@@ -487,8 +487,6 @@ test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out o
         await expect.poll(() => (saved("") as Array<{ name: string; approved: number | null }>).find((box) => box.name === name)?.approved, { message: `${name}: its file is in the project` }).toBe(1)
         await expect.poll(clips, { message: `${name}, in the project` }).toEqual(want.map((one) => one.split(" ")[0]))
         await expect.poll(shown, { message: `${name}, saved` }).toEqual(want)
-        // After the first changes the page has the Edit joined, and its takes come beside it. The timeline gets narrower by them: under a drag, it would be let go on the takes.
-        await expect(page.getByLabel("Takes", { exact: true })).toBeVisible()
       }
       await expect(page.locator(".image-tool"), "a Timeline has no model to take off").toHaveCount(0)
       await shots.snap(page, `clips_${when}`)

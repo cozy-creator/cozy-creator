@@ -81,12 +81,21 @@ export class Preview {
     return video
   }
 
+  /** Which picture belongs at the playhead: a file, and its second. */
+  private due(): string {
+    const place = clipAt(this.layout, this.frame.get())
+    return place ? `${fileOf(place.clip)} ${isStill(place.clip) ? "" : timeOf(place, this.frame.get(), this.fps)}` : ""
+  }
+
   edit(layout: Layout, fps: number) {
+    const was = this.due()
     this.layout = layout
     this.fps = fps
     const last = Math.max(0, layout.frames - 1)
     if (this.frame.get() > last) this.frame.set(last)
     if (!this.playing.get()) this.showing.set(clipAt(layout, this.frame.get())?.index ?? null)
+    // Another cut has another picture there.
+    if (!this.playing.get() && was && this.due() !== was) this.seek(this.frame.get())
   }
 
   private place(): Placed | undefined {

@@ -21,6 +21,7 @@ export function Transport({
   remember,
   pictured,
   pinFrame,
+  said = timecode,
 }: {
   playback: Playback
   frames: number
@@ -28,6 +29,8 @@ export function Transport({
   remember?: () => void
   pictured?: boolean
   pinFrame?: ReactNode
+  /** How it says a time. */
+  said?: (frame: number, fps: number) => string
 }) {
   const frame = useSignal(playback.frame)
   const playing = useSignal(playback.playing)
@@ -63,7 +66,7 @@ export function Transport({
         <Icon name={playing ? "pause" : "play"} />
       </button>
       <span className="tl-time" aria-label="Playhead">
-        {timecode(Math.min(frame, frames), fps)} <span className="tl-of">/ {timecode(frames, fps)}</span>
+        {said(Math.min(frame, frames), fps)} <span className="tl-of">/ {said(frames, fps)}</span>
       </span>
       <input className="tl-scrub" type="range" aria-label="Scrub" min={0} max={last} step={1} value={Math.min(frame, last)} disabled={!frames} onChange={(event) => playback.seek(Number(event.target.value))} />
       {pinFrame}
