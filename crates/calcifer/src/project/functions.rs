@@ -871,6 +871,19 @@ impl Doing {
     }
 }
 
+/// The boxes render `started` is of, with the takes it began, landed or not. By each box's id: it may have another name by now.
+pub(super) fn makes(folder: &folder::Folder, started: &Started) -> Result<Vec<Made>, Error> {
+    let mut of: Vec<Made> = vec![];
+    for (take, name) in &started.jobs {
+        let id = folder.reading_boxes(|written| written.get(name).map(|held| held.id.clone()))?.unwrap_or_default();
+        match of.iter_mut().find(|made| made.box_id == id) {
+            Some(made) => made.takes.push(take.clone()),
+            None => of.push(Made { box_id: id, name: name.clone(), takes: vec![take.clone()] }),
+        }
+    }
+    Ok(of)
+}
+
 /// What render `started` came to. None: it still goes.
 pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<Did>, Error> {
     let folder = &project.folder;
@@ -890,15 +903,7 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
         }
     };
     let lines: Vec<String> = jobs.iter().map(said).chain(started.said.iter().cloned()).collect();
-    // By each box's id: it may have another name by now.
-    let mut of: Vec<Made> = vec![];
-    for job in &jobs {
-        let id = folder.reading_boxes(|written| written.get(&job.asset).map(|held| held.id.clone()))?.unwrap_or_default();
-        match of.iter_mut().find(|made| made.box_id == id) {
-            Some(made) => made.takes.push(job.id.clone()),
-            None => of.push(Made { box_id: id, name: job.asset.clone(), takes: vec![job.id.clone()] }),
-        }
-    }
+    let of = makes(folder, started)?;
     let mut made: Vec<&str> = jobs.iter().filter(|job| job.state == JobState::Done).map(|job| job.asset.as_str()).collect();
     made.dedup();
     Ok(Some(match made.is_empty() {

@@ -50,7 +50,7 @@ fn found(written: &Written) -> Option<&Boxed> {
 }
 
 /// Whether chat `name` is the assistant's.
-fn is(folder: &Folder, name: &str) -> Result<bool, Error> {
+pub(super) fn is(folder: &Folder, name: &str) -> Result<bool, Error> {
     folder.reading_boxes(|written| found(written).is_some_and(|held| name_key(&held.name) == name_key(name)))
 }
 

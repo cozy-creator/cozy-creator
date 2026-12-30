@@ -2288,6 +2288,21 @@ fn the_assistant_writes_and_renders_without_asking_back() {
         let answer = chat.turn(&id_of(1));
         assert_eq!(answer.did.values().flat_map(|did| &did.made).map(|made| (&*made.box_id, &*made.name)).collect::<Vec<_>>(), [(&*ids[0], "shot_1")]);
 
+        // Stopped, it ends the take it began, which its call still names. A render of its person's own goes on.
+        let own = serde_json::from_value(json!({"names": ["shot_2"], "on": ["rental"], "no_enhance": true})).unwrap();
+        super::render(&chat.api, &chat.project.id, own).await.map_err(|refused| refused.0).unwrap();
+        let going = |name: &str| {
+            let walk = chat.project.folder.walk_now().unwrap();
+            walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.asset == name) || walk.pending.values().any(|pending| pending.asset == name && !pending.stopped)
+        };
+        assert!(going("shot_1") && going("shot_2"));
+        assert_eq!(chat.asks(reqwest::Method::POST, "cancel", json!({"takes": [id_of(1)]})).await.0, 200);
+        chat.till(|chat| chat.work().is_empty() && !going("shot_1")).await;
+        assert!(going("shot_2"), "nobody stopped that one");
+        let stopped = chat.turn(&id_of(1));
+        let named: Vec<_> = stopped.did.values().filter(|did| did.said == "Stopped rendering").flat_map(|did| &did.made).map(|made| (&*made.name, made.takes.len())).collect();
+        assert_eq!((named, &*stopped.ended), (vec![("shot_1", 1)], "You stopped it."));
+
         chat.answers_after(None, "Five more", &[render(5)]);
         chat.till(|chat| chat.asked().is_some()).await;
         assert_eq!(chat.asked().unwrap().what, "render shot_1 (5 takes)");

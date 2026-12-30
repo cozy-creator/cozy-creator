@@ -527,18 +527,24 @@ fn ended(project: &Project, answer: &str, why: &str, said: &str) -> Result<bool,
 }
 
 /// No more is done of what answer `answer` calls for, as its model reads by `why` and a person by `said`, if there's anything to say to
-/// them. A render they agreed to goes on, as any they ask for does.
+/// them. A render they agreed to goes on, as any they ask for does; one of the assistant's was stopped with it (`started`).
 pub(super) fn halted(folder: &Folder, answer: &str, why: &str, said: &str) -> Result<(), Error> {
     folder.act(|| {
         let Some(work) = folder.walk_now()?.walk.works.remove(answer) else { return Ok(()) };
-        if let Some(Waits { what: Waited::End(started), .. }) = &work.waits {
+        let mut left = None;
+        if let Some(Waits { call, what: Waited::End(started) }) = &work.waits {
+            let (output, said) = match why == STOPPED.0 && assistant::is(folder, &work.name)? {
+                true => (format!("Not done: {why}."), "Stopped rendering"),
+                false => ("Still rendering.".to_owned(), "Left rendering"),
+            };
+            left = Some((call, Did { output, said: said.into(), made: functions::makes(folder, started)?, ..Did::default() }));
             functions::forgets(folder, started)?;
         }
         folder.update_lock(|lock| {
             lock.walk.works.remove(answer);
             let Some(turn) = turn_of(lock, &work.name, answer) else { return };
-            if let Some(Waits { call, what: Waited::End(_) }) = &work.waits {
-                turn.did.entry(call.clone()).or_insert_with(|| Did { output: "Still rendering.".into(), said: "Left rendering".into(), ..Did::default() });
+            if let Some((call, did)) = left {
+                turn.did.entry(call.clone()).or_insert(did);
             }
             turn.halted(why, said);
         })
@@ -576,6 +582,20 @@ pub(super) fn stopped_after(lock: &mut Lock, name: &str, answer: &str) {
     if let Some(turn) = turn_of(lock, name, answer).filter(|turn| turn.own().next().is_some()) {
         STOPPED.1.clone_into(&mut turn.ended);
     }
+}
+
+/// The takes the assistant's answers that `wanted` names have under way: stopped, it ends those too, where another chat leaves what its person
+/// agreed to.
+pub(super) fn started(folder: &Folder, lock: &Lock, wanted: &dyn Fn(&str, &str) -> bool) -> Result<Vec<String>, Error> {
+    let mut takes = vec![];
+    for (_, work) in lock.walk.works.iter().filter(|(answer, work)| wanted(&work.name, answer)) {
+        if let Some(Waits { what: Waited::End(started), .. }) = &work.waits
+            && assistant::is(folder, &work.name)?
+        {
+            takes.extend(started.jobs.iter().map(|(take, _)| take.clone()));
+        }
+    }
+    Ok(takes)
 }
 
 /// `takes`, and what the chat went on to by itself from any of them by now: stopped at an answer it has just gone on from, it stops there
