@@ -127,7 +127,7 @@ impl Drop for Disk {
 }
 
 /// The two halves of `marker`, as text may be cut, each as text, UTF-16, hex, base64, and the numbers a list of bytes is written in.
-fn spelled(marker: &str) -> Vec<(&'static str, Vec<u8>)> {
+pub(super) fn spelled(marker: &str) -> Vec<(&'static str, Vec<u8>)> {
     let (first, second) = marker.split_at(marker.len() / 2);
     [first, second].iter().flat_map(|half| {
         let bytes = half.as_bytes();
@@ -160,6 +160,8 @@ pub(super) struct Rental<'a> {
     pub at: &'a Path,
     pub driver: PathBuf,
     pub port: String,
+    /// What it's started with beside `--rental`.
+    pub flags: Vec<String>,
     pub engine: Option<Child>,
 }
 
@@ -185,7 +187,7 @@ impl Rental<'_> {
     pub(super) fn start(&mut self) -> Result<(), JourneyError> {
         let log = std::fs::File::options().create(true).append(true).open(self.at.join("serve.log"))?;
         let mut serve = Command::new(self.cozy);
-        serve.args(["machine", "serve", "--rental"]).current_dir(self.at).env_clear();
+        serve.args(["machine", "serve", "--rental"]).args(&self.flags).current_dir(self.at).env_clear();
         serve.envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
         serve.env("HOME", self.at).env("TMPDIR", self.at.join("tmp")).env("COZY_WORKER_ID", "w-journey").env("COZY_WORKER_INTERNAL_PORT", &self.port);
         serve.env("TENSORHUB_ORIGIN", "https://hub.invalid").env("LD_LIBRARY_PATH", &self.driver).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
@@ -231,6 +233,8 @@ pub(super) struct User<'a> {
     /// What its files in and out have instead, and what its own packages have.
     pub files: String,
     pub package: String,
+    /// The machine its runs are asked on.
+    pub on: &'static str,
 }
 
 impl User<'_> {
@@ -240,7 +244,7 @@ impl User<'_> {
 
     /// Whether the run of `target`, `given` this, was taken, and ended well if this waits for its end.
     pub(super) fn run(&self, target: &str, given: &str, more: &[&str]) -> Result<bool, JourneyError> {
-        let args = [&["run", target, given, "--on", RENTAL], more, &["--json"]].concat();
+        let args = [&["run", target, given, "--on", self.on], more, &["--json"]].concat();
         self.runner.run_raw(target, &args, &self.folder).map(|ran| ran.exit_code == 0)
     }
 
@@ -266,24 +270,24 @@ impl User<'_> {
 
     /// Its own packages: `echo`, `spin` and `wrong`, and `paint`.
     pub(super) fn packages(&self) -> Result<(), JourneyError> {
+        self.package(include_str!("echo.wat"), &[("echo", "input", "str"), ("spin", "input", "str"), ("wrong", "input", "{ asset = \"image\" }")])?;
+        self.package(include_str!("paint.wat"), &[("paint", "image", "{ asset = \"image\" }")])
+    }
+
+    /// A package of its own named after its first function: each has a name, and its output's name and type.
+    pub(super) fn package(&self, module: &str, functions: &[(&str, &str, &str)]) -> Result<(), JourneyError> {
         let package = &self.package;
-        for (module, functions) in [
-            (include_str!("echo.wat"), [("echo", "input", "str"), ("spin", "input", "str"), ("wrong", "input", "{ asset = \"image\" }")].as_slice()),
-            (include_str!("paint.wat"), &[("paint", "image", "{ asset = \"image\" }")]),
-        ] {
-            let name = format!("{}-{package}", functions[0].0);
-            let folder = self.folder.join(&name);
-            std::fs::create_dir(&folder)?;
-            std::fs::write(folder.join("module.wasm"), wat::parse_str(module).map_err(|e| failed(e.to_string()))?)?;
-            let mut about = format!("[package]\nname = \"journeys/{name}\"\nversion = \"0.1.0\"\nsummary = \"{package} summary\"\n");
-            for (name, output, kind) in functions {
-                let kind = if kind.starts_with('{') { (*kind).to_owned() } else { format!("\"{kind}\"") };
-                about += &format!("\n[[functions]]\nname = \"{name}\"\naccelerator = false\n[functions.request]\nfields = [{{ name = \"input\", type = \"str\", wire = \"required\" }}, {{ name = \"file\", type = {{ asset = \"image\" }}, wire = \"optional\" }}]\n[functions.result]\nfields = [{{ name = \"{output}\", type = {kind} }}]\n");
-            }
-            std::fs::write(folder.join("cozy.toml"), about)?;
-            self.cozy(&["package", "build", &folder.to_string_lossy()])?;
+        let name = format!("{}-{package}", functions[0].0);
+        let folder = self.folder.join(&name);
+        std::fs::create_dir(&folder)?;
+        std::fs::write(folder.join("module.wasm"), wat::parse_str(module).map_err(|e| failed(e.to_string()))?)?;
+        let mut about = format!("[package]\nname = \"journeys/{name}\"\nversion = \"0.1.0\"\nsummary = \"{package} summary\"\n");
+        for (name, output, kind) in functions {
+            let kind = if kind.starts_with('{') { (*kind).to_owned() } else { format!("\"{kind}\"") };
+            about += &format!("\n[[functions]]\nname = \"{name}\"\naccelerator = false\n[functions.request]\nfields = [{{ name = \"input\", type = \"str\", wire = \"required\" }}, {{ name = \"file\", type = {{ asset = \"image\" }}, wire = \"optional\" }}]\n[functions.result]\nfields = [{{ name = \"{output}\", type = {kind} }}]\n");
         }
-        Ok(())
+        std::fs::write(folder.join("cozy.toml"), about)?;
+        self.cozy(&["package", "build", &folder.to_string_lossy()]).map(drop)
     }
 
     /// Its packages, and runs that end, with files in and out.
@@ -444,7 +448,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     Rental::prepare(&disk.at, &key)?;
     let driver = home.path().join("driver");
     card(&driver)?;
-    let mut rental = Rental { cozy: &config.cozy_bin, at: &disk.at, driver, port: free_loopback_port()?.to_string(), engine: None };
+    let mut rental = Rental { cozy: &config.cozy_bin, at: &disk.at, driver, port: free_loopback_port()?.to_string(), flags: vec![], engine: None };
     rental.start()?;
     let cert = rental.certificate()?;
     let cert: String = cert.lines().skip(1).take_while(|line| !line.starts_with("---")).collect();
@@ -463,8 +467,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let view = made["view"].as_str().ok_or_else(|| failed(format!("no view: {made}")))?;
     let (marked, id) = (|of: &str| format!("{of}{}", random_hex(12)), |made: &Value| made["id"].as_str().unwrap_or_default().to_owned());
     let of_encrypted = marked("e");
-    let encrypted = User { runner: &runner, id: id(&made), folder: view.into(), files: of_encrypted.clone(), package: of_encrypted.clone(), marker: of_encrypted };
-    let other = User { runner: &runner, id: id(&bare), folder: plain.path.clone(), files: marked("f"), package: marked("q"), marker: marked("p") };
+    let encrypted = User { runner: &runner, id: id(&made), folder: view.into(), files: of_encrypted.clone(), package: of_encrypted.clone(), marker: of_encrypted, on: RENTAL };
+    let other = User { runner: &runner, id: id(&bare), folder: plain.path.clone(), files: marked("f"), package: marked("q"), marker: marked("p"), on: RENTAL };
     let mut searched = vec![];
     let pictures = std::cell::RefCell::new(vec![]);
     let mut clean = |when: &str| match disk.find(&[&encrypted.marker, &other.marker], &pictures.borrow())? {

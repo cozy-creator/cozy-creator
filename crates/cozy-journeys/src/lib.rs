@@ -45,7 +45,7 @@ pub enum Scope {
     Cpu,
     /// GPU journeys requiring a local GPU or `--on <machine>` (J3, J4, J5, J6a, J6b, J7b).
     Gpu,
-    /// Every CLI journey (J1–J9).
+    /// Every CLI journey but J10 and J11, which are asked for by name.
     All,
 }
 
