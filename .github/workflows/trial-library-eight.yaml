@@ -1,0 +1,60 @@
+name: trial-library-eight
+on:
+  push:
+    branches: ['claude/trial-ui-library-eight']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: ./.github/actions/ffmpeg
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: {key: unit-tests-calcifer, save-if: false}
+      - run: |
+          set +e; sudo fallocate -l 16G /mnt/more && sudo chmod 600 /mnt/more && sudo mkswap /mnt/more > /dev/null && sudo swapon /mnt/more
+          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=2 CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"; mkdir -p "$RUNNER_TEMP/h"
+          HOME="$RUNNER_TEMP/h" cargo test --locked --no-fail-fast -p calcifer --lib; a=$?; echo "RESULT tests: $a"
+          # Without the rule in state.rs the new test has to fail.
+          sed -i 's/if was.as_ref().is_some_and(|was| crate::project::vault::open_at(Path::new(&was.path), id)) {/if false {/' crates/calcifer/src/state.rs; git diff --stat
+          HOME="$RUNNER_TEMP/h" cargo test --locked -p calcifer --lib a_copy_s_folder_leaves; echo "RESULT without: $?"; exit $a
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: {node-version: 24}
+      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
+        with: {package-json-file: web/app/package.json, install: false}
+      - uses: ./.github/actions/ffmpeg
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: {shared-key: none, save-if: false}
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends fuse2fs qemu-utils > /dev/null
+          bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+      - run: |
+          pnpm --dir web/app install --frozen-lockfile --silent; pnpm --dir web/app build > /dev/null; cargo build --locked --bin cozy --bin cozy-journeys
+          pnpm --dir web/journeys install --silent; pnpm --dir web/journeys exec playwright install chromium --with-deps > /dev/null
+      - run: bash web/journeys/tour/ways.sh "$PWD/target/debug/cozy"
+      - run: bash web/journeys/tour/run.sh
+        env: {COZY_BIN: "${{ github.workspace }}/target/debug/cozy", OUT: "${{ runner.temp }}/out/after"}
+      - run: |
+          set +e; sudo swapoff -a; target/debug/cozy-journeys --scope cpu --isolated-home --cozy-bin "$PWD/target/debug/cozy" --git-sha "$(git rev-parse HEAD)" --artifacts "$RUNNER_TEMP/out/cli"; a=$?; echo "RESULT cli journeys: $a"
+          H=$(mktemp -d); mkdir -p "$H/run" "$H/.cozy"; chmod 700 "$H/run" "$H/.cozy"; export COZY_BIN="$PWD/target/debug/cozy" PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright" HOME="$H" XDG_RUNTIME_DIR="$H/run" COZY_JOURNEY_ARTIFACTS="$RUNNER_TEMP/out/web"
+          export COZY_UI_URL=$("$COZY_BIN" open --port 18918 --json | jq -r .url | sed 's#/*$##')
+          pnpm --dir web/journeys test:cpu; b=$?; echo "RESULT web journeys: $b"; COZY_JOURNEY_ARTIFACTS="$RUNNER_TEMP/out/rewrite" pnpm --dir web/journeys smoke:rewrite; c=$?; echo "RESULT rewrite: $c"; exit $((a + b + c))
+      - if: always()
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          set +e; gh release download rc-0.30.0 -p 'cozy-0.30.0-rc.827+gb95d6839-linux-x86_64' -O rc-cozy; chmod +x rc-cozy; REAL="$HOME"; export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"; port=18930
+          for w in this rc; do port=$((port + 1)); H=$(mktemp -d); mkdir -p "$H/run" "$H/.cozy"; chmod 700 "$H/run" "$H/.cozy"; export HOME="$H" XDG_RUNTIME_DIR="$H/run" COZY_JOURNEY_ARTIFACTS="$RUNNER_TEMP/out/twice-$w" COZY_BIN="$PWD/target/debug/cozy"; [ $w = rc ] && COZY_BIN="$PWD/rc-cozy"
+            export COZY_UI_URL=$("$COZY_BIN" open --port $port --json | jq -r .url | sed 's#/*$##')
+            pnpm --dir web/journeys exec playwright test specs/ui-11.spec.ts --repeat-each 5 > "$RUNNER_TEMP/$w-a.txt" 2>&1; pnpm --dir web/journeys exec playwright test --config rewrite.config.ts -g "a shot comes into the film" --repeat-each 6 > "$RUNNER_TEMP/$w-b.txt" 2>&1
+            for x in a b; do echo "RESULT again $w $x: $(grep -cE '^ +✓' "$RUNNER_TEMP/$w-$x.txt") passed, $(grep -cE '^ +✘' "$RUNNER_TEMP/$w-$x.txt") failed"; grep -E '^    > |Received:' "$RUNNER_TEMP/$w-$x.txt" | sort | uniq -c | head -6; done; export HOME="$REAL"; done; exit 0
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: {name: cli, path: "${{ runner.temp }}/out", if-no-files-found: ignore}
