@@ -20,9 +20,12 @@ pub struct ProjectView {
     /// The takes that cards show in place of the one that stands, as a person looked at them last, by id.
     #[serde(default)]
     pub viewed: Vec<String>,
-    /// The chat with the assistant is shut in this project. None: it has yet to be shown over its boxes, and is open.
+    /// The chat with the assistant is shut in this project. A new project says that it's open; none, one from before there was a chat: it's shut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_shut: Option<bool>,
+    /// The assistant's takes that a person stopped and then asked for after all: each with the take they got.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retaken: BTreeMap<String, String>,
 }
 
 /// Supplied view fields replace the corresponding saved fields.
@@ -37,6 +40,8 @@ pub struct ProjectViewPatch {
     pub viewed: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_shut: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retaken: Option<BTreeMap<String, String>>,
 }
 
 /// A canvas position and zoom level.

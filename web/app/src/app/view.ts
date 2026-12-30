@@ -33,6 +33,7 @@ function updateProjectView(id: string, patch: ProjectViewPatch): boolean {
     selection: patch.selection ?? view.selection,
     viewed: patch.viewed ?? view.viewed,
     assistant_shut: patch.assistant_shut ?? view.assistant_shut,
+    retaken: patch.retaken ?? view.retaken,
   })
   return true
 }
@@ -92,6 +93,9 @@ export const saveSelection = (id: string, names: string[]) => updateProjectView(
 /** The takes that cards show in place of the one that stands (`ProjectView`). */
 export const loadViewed = (id: string | null) => id ? views.get(id)?.viewed ?? [] : []
 export const saveViewed = (id: string, takes: string[]) => updateProjectView(id, { viewed: takes })
-/** The chat with the assistant is as it was left in a project. None: it has yet to be shown over its boxes, and is open. */
-export const loadAssistantShut = (id: string | null) => (id ? views.get(id)?.assistant_shut : undefined) ?? undefined
+/** The chat with the assistant is open in a new project, then as it was left there. One from before there was a chat opens without it. */
+export const loadAssistantShut = (id: string | null) => Boolean(id && views.has(id) && views.get(id)!.assistant_shut !== false)
 export const saveAssistantShut = (id: string, shut: boolean) => updateProjectView(id, { assistant_shut: shut })
+/** The assistant's stopped takes that were asked for after all, each with the one it got (`ProjectView`). */
+export const loadRetaken = (id: string | null) => new Map(Object.entries((id && views.get(id)?.retaken) || {}))
+export const saveRetaken = (id: string, retaken: Record<string, string>) => updateProjectView(id, { retaken })

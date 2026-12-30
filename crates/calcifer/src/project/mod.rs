@@ -2767,7 +2767,7 @@ fn new_database_with(dir: &FsPath, mut written: written::Written, identified: im
     let creation=keyed::claimed();
     let io = |e: std::io::Error| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display()));
     let made = db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[], creation.as_ref())
-        .and_then(|mut conn| identified(&mut conn, &part).and_then(|()| db::whole(conn, &part)))
+        .and_then(|mut conn| identified(&mut conn, &part).and_then(|()| view::of_new(&conn, &part)).and_then(|()| db::whole(conn, &part)))
         .and_then(|()| std::fs::rename(&part, dir.join(db::DB)).map_err(io));
     // One that couldn't be finished goes, so the folder can be tried again. One that was there before isn't this one's to remove.
     made.inspect_err(|error| if error.code != "project_db_exists" {

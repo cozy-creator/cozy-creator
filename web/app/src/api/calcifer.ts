@@ -3423,14 +3423,18 @@ export type ProjectView = { viewport: ProjectViewport | null, selection: Array<s
  */
 viewed: Array<string>,
 /**
- * The chat with the assistant is shut in this project. None: it has yet to be shown over its boxes, and is open.
+ * The chat with the assistant is shut in this project. A new project says that it's open; none, one from before there was a chat: it's shut.
  */
-assistant_shut?: boolean | null, };
+assistant_shut?: boolean | null,
+/**
+ * The assistant's takes that a person stopped and then asked for after all: each with the take they got.
+ */
+retaken?: { [key in string]: string }, };
 
 /**
  * Supplied view fields replace the corresponding saved fields.
  */
-export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, viewed?: Array<string> | null, assistant_shut?: boolean | null, };
+export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, viewed?: Array<string> | null, assistant_shut?: boolean | null, retaken?: { [key in string]: string } | null, };
 
 /**
  * A canvas position and zoom level.

@@ -146,7 +146,7 @@ import {
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf, pickedUpscale } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
-import { loadAssistantShut, plainProject, saveAssistantShut, saveViewed } from "../app/view"
+import { loadAssistantShut, loadRetaken, plainProject, saveAssistantShut, saveRetaken, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
 import {
   EMPTY_SET,
@@ -494,10 +494,8 @@ export class CanvasStore {
   readonly telling = signal<readonly Telling[]>([])
   /** Whether the chat with it is open: on the canvas and in Focus alike. */
   readonly assistantOpen: Signal<boolean>
-  /** Somebody has seen the chat over this project's boxes, or shut it, before this page. */
-  readonly assistantDecided: boolean
   /** Takes of the assistant's that were stopped, each with the one its card asked for instead and now shows. */
-  readonly retaken = signal<ReadonlyMap<string, string>>(new Map())
+  readonly retaken: Signal<ReadonlyMap<string, string>>
   /** The caret goes to its field as that's shown next. */
   readonly assistantCaret = signal(false)
 
@@ -607,7 +605,7 @@ export class CanvasStore {
     this.outbox = outbox
     this.projectId = projectId
     this.assistantOpen = signal(!loadAssistantShut(projectId))
-    this.assistantDecided = loadAssistantShut(projectId) !== undefined
+    this.retaken = signal<ReadonlyMap<string, string>>(loadRetaken(projectId))
     this.ports = { ...DEFAULT_PORTS, ...ports }
     this.history = new PageHistory(client, () => this.projectId, () => outbox.edits(), (id) => Boolean(this.getById(id as NodeId)))
     this.focusedName.subscribe(() => {
@@ -3870,7 +3868,11 @@ export class CanvasStore {
   /** Makes the assistant's take `stopped` of box `name` after all. */
   retake(name: string, stopped: string) {
     const take = newTakeId()
-    this.retaken.set(new Map(this.retaken.get()).set(stopped, take))
+    const retaken = new Map(this.retaken.get()).set(stopped, take)
+    this.retaken.set(retaken)
+    const project = this.projectId
+    const patch = { retaken: Object.fromEntries(retaken) }
+    if (project && saveRetaken(project, patch.retaken)) this.outbox.add({ view: `${project} retaken`, send: (once, action) => this.client.patchProjectView(project, patch, { once, action }) })
     this.run(name, { take })
   }
 
