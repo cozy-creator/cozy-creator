@@ -1559,7 +1559,7 @@ impl Planning<'_> {
         let known = self.written.boxes.iter().map(|held| held.name.as_str());
         let fix = node::near(read.name, known)
             .map_or_else(String::new, |near| format!(": did you mean <{}{near}{}>?", read.written_prefix(), read.suffix(mention)));
-        self.told.warn(path, format!("<{mention}> names nothing in the project{fix}; Cozy will warn and continue without it"));
+        self.told.warn(path, format!("<{mention}> names nothing in the project{fix}; a render of it is refused until that's changed"));
     }
 
     /// A value both sides may have changed: the file's, the rev's and the project's now, merged. Where they conflict, said, the

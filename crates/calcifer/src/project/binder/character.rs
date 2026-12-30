@@ -38,7 +38,7 @@ impl Binder<'_> {
         takes: &[&str],
         state: &mut PromptBindState,
     ) -> Result<String, String> {
-        if let Some(why) = self.unusable(takes, "image") {
+        if let Some(why) = self.unusable(&self.call.doc.assets[j].name, takes, "image") {
             return Err(why);
         }
         let asset = &self.call.doc.assets[j];

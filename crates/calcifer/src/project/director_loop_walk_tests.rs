@@ -187,7 +187,7 @@ fn an_accepted_shot_that_somebody_is_taken_over_into_is_made_again() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let film = Film::of(root.path()).await;
-        film.changes(|plan| plan["shots"][1]["prompt"] = json!("<Mara> feeds the gulls over the bay.")).await;
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara feeds the gulls over the bay.")).await;
         proposes(&film, &[S1, "s2"]).await;
         let mara = calls("extract_subject_anchor", json!({"shot_id": S1, "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": ["s2"]}));
         let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), render("s2"), watch("s2"), accept("s2"), and(accept(S1), mara), render("s2"), watch("s2"), accept("s2")]);
