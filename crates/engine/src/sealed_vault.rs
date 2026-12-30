@@ -451,6 +451,8 @@ pub(crate) struct UnlockedScope {
     closing: AtomicBool,
     /// Serializes disk writes of `journal.sealed` without holding `journal` across encryption/fsync.
     flush_lock: Mutex<()>,
+    /// Held while something is written to `packages/`, or cleared from it.
+    packages_lock: Mutex<()>,
     journal: Mutex<JournalState>,
     /// `journal`'s id, which no other has.
     workspace: String,
@@ -508,6 +510,7 @@ impl UnlockedScope {
             key,
             closing: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
+            packages_lock: Mutex::new(()),
             records: journal.records(),
             workspace: journal.workspace_id().to_owned(),
             journal: Mutex::new(JournalState {
@@ -1006,7 +1009,9 @@ impl UnlockedScope {
     pub(crate) fn keep_package(&self, identity: &str, files: &[(String, Vec<u8>)]) -> io::Result<()> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         let (path, name) = self.package_path(identity);
-        if path.try_exists()? {
+        let _writing = self.packages_lock.lock().unwrap();
+        // One that doesn't open is written again.
+        if self.kept_package(identity).is_ok_and(|kept| kept.is_some()) {
             return Ok(());
         }
         let folder = self.dir.join(SUB_PACKAGES);
@@ -1026,38 +1031,34 @@ impl UnlockedScope {
         written.and_then(|()| Ok(platform::durable::sync_dir(&folder)?))
     }
 
-    /// Every installation kept here that opens, as `keep_package` was given it.
-    pub(crate) fn kept_packages(&self) -> io::Result<Vec<(String, Vec<(String, Vec<u8>)>)>> {
+    /// The files of the installation `identity` as `keep_package` was given them. None: it isn't kept.
+    pub(crate) fn kept_package(&self, identity: &str) -> io::Result<Option<Vec<(String, Vec<u8>)>>> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        let key = self.subkey(SUB_PACKAGES)?;
-        let entries = match fs::read_dir(self.dir.join(SUB_PACKAGES)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-            entries => entries?,
+        let (path, name) = self.package_path(identity);
+        let file = match File::open(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            file => file?,
         };
-        let mut kept = vec![];
-        for path in entries.flatten().map(|entry| entry.path()) {
-            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-            if name.starts_with('.') {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-            let read = || -> io::Result<(String, Vec<(String, Vec<u8>)>)> {
-                let mut plain = Zeroizing::new(Vec::new());
-                open_stream(&key, self.package_context(name), File::open(&path)?, &mut *plain).map_err(vault_io_error)?;
-                let (identity, files): (String, Vec<(String, String)>) = serde_json::from_slice(&plain)?;
-                let files = files.into_iter().map(|(name, bytes)| Ok((name, STANDARD.decode(bytes).map_err(io::Error::other)?)));
-                Ok((identity, files.collect::<io::Result<_>>()?))
-            };
-            match read() {
-                Ok(package) => kept.push(package),
-                Err(error) => tracing::warn!("a package kept for the next start doesn't open, and is installed again: {}", crate::private_io::kind(&error)),
-            }
-        }
-        Ok(kept)
+        let mut plain = Zeroizing::new(Vec::new());
+        open_stream(&self.subkey(SUB_PACKAGES)?, self.package_context(&name), file, &mut *plain).map_err(vault_io_error)?;
+        let (_, files): (String, Vec<(String, String)>) = serde_json::from_slice(&plain)?;
+        files.into_iter().map(|(name, bytes)| Ok((name, STANDARD.decode(bytes).map_err(io::Error::other)?))).collect::<io::Result<_>>().map(Some)
     }
 
-    pub(crate) fn drop_package(&self, identity: &str) {
-        let _ = fs::remove_file(self.package_path(identity).0);
+    /// Deletes what's kept of installations that `named` doesn't name, and what a write that broke off left. `named` is asked after the look
+    /// at what's here, so one that's installed meanwhile stays.
+    pub(crate) fn keep_only_packages(&self, named: impl FnOnce() -> io::Result<std::collections::HashSet<String>>) -> io::Result<std::collections::HashSet<String>> {
+        let _writing = self.packages_lock.lock().unwrap();
+        let there: Vec<PathBuf> = match fs::read_dir(self.dir.join(SUB_PACKAGES)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => vec![],
+            entries => entries?.map(|entry| Ok(entry?.path())).collect::<io::Result<_>>()?,
+        };
+        let named = named()?;
+        let kept: std::collections::HashSet<PathBuf> = named.iter().map(|identity| self.package_path(identity).0).collect();
+        for path in there.iter().filter(|path| !kept.contains(*path)) {
+            let _ = fs::remove_file(path);
+        }
+        Ok(named)
     }
 
     /// Opens an encrypted result artifact file as an O(1)-seekable `Part::Encrypted`.

@@ -170,9 +170,10 @@ impl Service {
         let in_memory = match (keeps, engine.sealed_vault()) {
             (false, _) => None,
             (true, None) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "--identity needs encrypted projects (machine.encrypt_objects)")),
+            // Without memory to keep files in it could run nothing of a project: it doesn't start.
             (true, Some(vault)) => {
                 vault.keep();
-                Some(vault.memory_root().unwrap_or(vault.scratch_root()).join("generations"))
+                Some(vault.need_memory()?.join("generations"))
             }
         };
         let generations = in_memory.as_deref().unwrap_or(generations);
@@ -663,9 +664,9 @@ impl Service {
     }
     fn measure_usage(&self) {
         let publisher = self.publisher.lock().unwrap().clone();
-        let generations = self.catalog.root();
         if let Some(publisher) = publisher {
-            let engine = generations.parent().unwrap_or(generations);
+            // Installations that lie in memory take none of the disk.
+            let engine = self.engine.root.parent().unwrap_or(&self.engine.root);
             let (idle, loaded) = self.letting();
             let released = crate::reclaim::every_idle(&loaded);
             let letting = crate::reclaim::Letting { ended: &idle, loaded: &loaded, released: &released };
@@ -717,15 +718,20 @@ impl Service {
         if !self.begins_empty() {
             return Ok(());
         }
-        let scope = self.engine.active_scope()?;
-        let named = self.engine.read_journal(|journal| journal.bound_generations())?;
-        for (identity, files) in scope.kept_packages()? {
-            match named.contains(&identity) {
-                true => crate::published::put_back(&self.catalog, &identity, &files)?,
-                false => scope.drop_package(&identity),
+        for identity in self.engine.active_scope()?.keep_only_packages(|| self.engine.read_journal(|journal| journal.bound_generations()))? {
+            if let Err(error) = self.put_back(&identity) {
+                tracing::warn!("a package kept for the next start doesn't open, and has to be installed again: {}", crate::private_io::kind(&error));
             }
         }
         Ok(())
+    }
+
+    /// Puts back the installation `identity`, if the project that's open keeps it.
+    fn put_back(&self, identity: &str) -> io::Result<()> {
+        match self.engine.active_scope()?.kept_package(identity)? {
+            Some(files) => crate::published::put_back(&self.catalog, identity, &files),
+            None => Ok(()),
+        }
     }
 
     /// Deletes projects' own packages that nothing here names any more. One that can't be deleted is the sweep's (`reclaim`).
@@ -1598,7 +1604,7 @@ impl Service {
             return found;
         }
         // Its project opened just now, and what it had installed isn't all back yet.
-        self.bring_back_installed()?;
+        self.put_back(&record.invocation.generation)?;
         self.catalog.resolve(&record.invocation.generation)
     }
     /// The plan `record` runs: its journaled preparation's, else a weightless call's.
@@ -1913,8 +1919,15 @@ mod tests {
             assert!(there(&named) && !there(&unnamed) && !there(&planted));
             assert_eq!(std::fs::read(service.catalog.directory(&named).unwrap().join("module.wasm")).unwrap(), b"\0asm as installed");
             // What nothing names any more isn't kept for ever.
-            let kept: Vec<String> = service.engine.active_scope().unwrap().kept_packages().unwrap().into_iter().map(|(identity, _)| identity).collect();
-            assert_eq!(kept, [named.clone()]);
+            let scope = service.engine.active_scope().unwrap();
+            assert!(scope.kept_package(&named).unwrap().is_some() && scope.kept_package(&unnamed).unwrap().is_none());
+            // One that doesn't open any more is kept anew as it's installed again.
+            let kept = std::fs::read_dir(scope.dir.join("packages")).unwrap().next().unwrap().unwrap().path();
+            std::fs::remove_file(&kept).unwrap();
+            std::fs::write(&kept, "something else").unwrap();
+            assert!(scope.kept_package(&named).is_err());
+            service.keep_installed(&named);
+            assert!(scope.kept_package(&named).unwrap().is_some());
         });
 
         // On the disk it's encrypted, its name too.

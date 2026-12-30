@@ -455,7 +455,7 @@ fn run_machine(
     {
         let devices: Vec<String> = gpus.iter().map(|g| g.device_index.to_string()).collect();
         // Where nothing that lies in the machine's folders is run: the card's compiled programs begin anew with each start too.
-        let programs = hosted.then(|| service.engine.memory_root().unwrap_or(service.engine.run_data_root()).join("programs"));
+        let programs = service.engine.memory_root().filter(|_| hosted).map(|memory| memory.join("programs"));
         let home = if let Some(programs) = &programs {
             programs.join("executor-home")
         } else if zero_trace {
