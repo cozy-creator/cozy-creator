@@ -745,7 +745,7 @@ pub struct AskedPrompt {
     pub with: Option<AskedWith>,
     /// The draft of a box that it makes a take of: asked again there, of the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub draft: Option<AskedDraft>,
+    pub draft: Option<Box<AskedDraft>>,
 }
 
 /// A take asked of one of a box's drafts (`project::Runs::draft`), as its run keeps it.
@@ -754,6 +754,8 @@ pub struct AskedPrompt {
 pub struct AskedDraft {
     pub box_id: String,
     pub draft: String,
+    /// What the draft said, for when it's gone by then: another take of it is there, or somebody deleted it.
+    pub with: project::With,
 }
 
 /// A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.

@@ -9,7 +9,7 @@ use std::{
 };
 
 use api::{
-    calcifer::{AskedDraft, project::{AssetPatch, Draft, DraftPatch, DraftPatched, Drafts, Typed}},
+    calcifer::{AskedDraft, project::{AssetPatch, Draft, DraftPatch, DraftPatched, Drafts, Typed, With}},
     error::{Error, Kind},
 };
 use axum::{
@@ -135,9 +135,10 @@ pub(crate) struct Drafted {
     pub(crate) said: String,
 }
 
-/// `take`'s draft as its run keeps it, to be asked again of the same.
-pub(super) fn asked_of(box_id: &str, take: Option<&super::folder::Take>) -> Option<AskedDraft> {
-    Some(AskedDraft { box_id: box_id.to_owned(), draft: take?.draft.as_ref()?.id.clone() })
+/// `take`'s draft as its run keeps it, to be asked again of the same. Box `i` of `doc`, the render's own copy, says that one.
+pub(super) fn asked_of(doc: &super::Doc, i: usize, take: Option<&super::folder::Take>) -> Option<Box<AskedDraft>> {
+    let draft = take?.draft.as_ref()?.id.clone();
+    Some(Box::new(AskedDraft { box_id: doc.assets[i].id.clone(), draft, with: With { tool: doc.target(i), fields: doc.authoring_fields(i), of: None } }))
 }
 
 /// The one box in `names`, in `written`, a render's or an estimate's own copy of the project, says what its draft `id` does.

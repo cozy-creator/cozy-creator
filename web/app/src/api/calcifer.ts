@@ -168,7 +168,11 @@ board: Board, };
 /**
  * A take asked of one of a box's drafts (`project::Runs::draft`), as its run keeps it.
  */
-export type AskedDraft = { box_id: string, draft: string, };
+export type AskedDraft = { box_id: string, draft: string,
+/**
+ * What the draft said, for when it's gone by then: another take of it is there, or somebody deleted it.
+ */
+with: With, };
 
 /**
  * How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).

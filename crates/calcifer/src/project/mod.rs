@@ -4866,9 +4866,12 @@ async fn retry(
         let gone = || Refusal(Error::new(Kind::NotFound, "asset_unknown", format!("The box {name} was for isn't in this project any more.")));
         Ok::<_, Refusal>(project.folder.written().map_err(Refusal)?.boxes.into_iter().find(|held| held.id == box_id).ok_or_else(gone)?.name)
     };
-    // Its own draft's again, whatever the box says.
+    // Its own draft's again, whatever the box says. Is that gone, with what it said.
     if let Some(asked) = prompt.asked.draft {
-        let again = Runs { seeds: seed.into_iter().collect(), rewriter: prompt.asked.rewriter, draft: Some(asked.draft), ..chat_work::runs(vec![named(&asked.box_id)?], 1, vec![]) };
+        let named = named(&asked.box_id)?;
+        let there = project.folder.reading_boxes(|written| written.get(&named).is_some_and(|held| draft_takes::list(held).iter().any(|draft| draft.id == asked.draft))).map_err(Refusal)?;
+        let (draft, with) = if there { (Some(asked.draft), None) } else { (None, Some(asked.with)) };
+        let again = Runs { seeds: seed.into_iter().collect(), rewriter: prompt.asked.rewriter, draft, with, ..chat_work::runs(vec![named], 1, vec![]) };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, again).await?)).into_response());
     }
     if let Some(asked) = prompt.asked.with {
@@ -9033,7 +9036,7 @@ impl Walk {
                 omitted_references: omitted_references.clone(),
                 shot: None,
                 with: take_with::kept(doc, i, next.take.as_ref(), &model_key, active_enhanced.as_ref()),
-                draft: draft_takes::asked_of(&doc.assets[i].id, next.take.as_ref()),
+                draft: draft_takes::asked_of(doc, i, next.take.as_ref()),
             };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);

@@ -1474,20 +1474,28 @@ fn a_draft_goes_with_the_take_made_of_it() {
 
         lands(&api, &project, &takes[0]).await;
         assert!(drafts().contains_key(&night), "the other is on its way");
-        fails(&api, &project, &takes[1]).await;
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        let retried = async |run: u64| {
+            let path = Path((project.id.clone(), run.to_string()));
+            let answer = super::retry(State(api.clone()), path, crate::api::IdempotencyKey(format!("again {run}"))).await.map_err(|refusal| refusal.0).unwrap();
+            let again: Value = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap();
+            let again = again["takes"][0].as_str().unwrap().to_owned();
+            let run = store.run_by_number(sent(&project, &again).await.run).unwrap().unwrap();
+            let payload: Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+            (again, payload["prompt"]["text"].as_str().unwrap().to_owned(), payload["seed"].as_u64())
+        };
+        let failed = fails(&api, &project, &takes[1]).await;
         assert_eq!(drafts(), BTreeMap::from([(mine.clone(), true)]), "gone with what's left of it");
+        // The one that failed is asked again with what the draft said, though that's gone.
+        let (again, words, seed) = retried(failed).await;
+        assert_eq!((words.as_str(), seed), ("The same platform at night.", Some(2)));
+        fails(&api, &project, &again).await;
 
         let noon = write("The same platform at noon.");
         let failed = fails(&api, &project, &ask(&noon, &[3]).await[0]).await;
         // Again from its run: this draft's, though the box says another.
-        let path = Path((project.id.clone(), failed.to_string()));
-        project.folder.set_machines(&["rental".into()]).unwrap();
-        let answer = super::retry(State(api.clone()), path, crate::api::IdempotencyKey("again".into())).await.map_err(|refusal| refusal.0).unwrap();
-        let again: Value = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap();
-        let again = again["takes"][0].as_str().unwrap().to_owned();
-        let run = store.run_by_number(sent(&project, &again).await.run).unwrap().unwrap();
-        let payload: Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
-        assert_eq!((&payload["prompt"]["text"], &payload["seed"]), (&json!("The same platform at noon."), &json!(3)));
+        let (again, words, seed) = retried(failed).await;
+        assert_eq!((words.as_str(), seed), ("The same platform at noon.", Some(3)));
         fails(&api, &project, &again).await;
         let canceled = ask(&noon, &[4]).await.remove(0);
         sent(&project, &canceled).await;
