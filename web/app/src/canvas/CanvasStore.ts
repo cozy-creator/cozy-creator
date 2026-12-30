@@ -6347,12 +6347,14 @@ export class CanvasStore {
     nodeId?: NodeId,
     touchesAsset: boolean = scope !== SCOPE_CANVAS,
   ): string {
+    const onCanvas = scope !== SCOPE_CANVAS && !this.focusedName.get()
     const before = this.early.get(edit) ?? []
     this.early.delete(edit)
     this.history.did({
       edit,
       scope,
       nodeId,
+      onCanvas,
       touchesAsset,
       words,
       before: [

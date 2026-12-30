@@ -663,7 +663,7 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     assert.deepEqual(collectHiddenInferableOverrides(H3_GENERATE.fields, store.get(nodeName)?.asset?.fields), [])
   })
 
-  it("a tool put on a closed box, and a star, are undone by Undo, and make no notice", async () => {
+  it("what's done to a box from the canvas is undone there, then done again, and makes no notice", async () => {
     const { past } = await vite.ssrLoadModule("/src/ui/notes.ts")
     const before = past.get()
     const { store, queue, undone } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat", duration_s: 12 })
@@ -671,14 +671,16 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     store.putTool("shot", H3_GENERATE)
     assert.equal(store.get("shot").asset.tool, H3_GENERATE.id)
     const { edit } = queue.shift()
-    assert.equal(store.history.nextUndo(), undefined, "the canvas has nothing to undo")
-    store.focusedName.set("shot")
-    assert.match(store.history.nextUndo(store.activeHistoryScope()).words, /^Switched shot to /)
+    assert.match(store.history.nextUndo().words, /^Switched shot to /)
     store.undo()
     assert.equal(store.get("shot").asset.tool, LTX_GENERATE.id)
     assert.equal(store.valueOf("shot", "duration_s"), 12)
     await queue.shift().send("u1", "a2", 2)
     assert.deepEqual(undone[0].target.edit, edit)
+    assert.equal(store.history.nextUndo(), undefined)
+    store.redo()
+    assert.equal(store.get("shot").asset.tool, H3_GENERATE.id)
+    queue.shift()
 
     store.star("shot", true)
     const star = queue.shift()

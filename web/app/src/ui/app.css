@@ -81,6 +81,11 @@ html.carrying * {
 }
 
 /* At `/` with no project open, what to do, over the empty canvas; and a new project made in place, the + 's or a first drop's (cl-980). */
+.home-line {
+  margin: 0;
+  color: var(--mute);
+  font-size: var(--title);
+}
 .home {
   position: fixed;
   inset: var(--top) 0 0;

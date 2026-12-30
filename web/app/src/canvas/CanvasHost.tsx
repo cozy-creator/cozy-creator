@@ -256,7 +256,7 @@ function BackToContent({ onFit }: { onFit: () => void }) {
   )
 }
 
-/** One line, and pressed, it picks files. At `/`, with no project open, a new one (cl-980). */
+/** One line, and it does what it says when clicked too. At `/`, with no project open, what to do instead (cl-980). */
 function Empty({ choose }: { choose: () => void }) {
   const store = useCanvasStore()
   useSignal(store.names)
@@ -264,7 +264,7 @@ function Empty({ choose }: { choose: () => void }) {
   const home = useMatch({ path: "/", end: true })
   const making = useSignal(asked)
   if (!empty || (store.projectId && !store.hasRead) || !store.empty) return null
-  if (home && !store.projectId) return making ? null : <div className="empty-canvas"><button type="button" onClick={() => asked.set({ by: "plus" })}>New project</button></div>
+  if (home && !store.projectId) return making ? null : <div className="empty-canvas"><p className="home-line">No project is open. Pick one above, or press + to start one.</p></div>
   return (
     <div className="empty-canvas">
       <button type="button" onClick={choose}>
