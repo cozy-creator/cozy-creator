@@ -1,5 +1,4 @@
 import { execFileSync } from "node:child_process"
-import fs from "node:fs"
 import path from "node:path"
 import { expect, type Page, test } from "@playwright/test"
 import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_TOOL, waitForCanvasReady } from "./harness"
@@ -433,14 +432,7 @@ test("a Timeline takes the project's assets by a drag and by a click, and its fi
         return at - Math.round(frames / 2)
       })
     })
-    const data = await page.evaluate(async (file) => {
-      const project = performance.getEntriesByType("resource").map(({ name }) => /\/v1\/projects\/(project-[0-9a-f]+)\//.exec(name)?.[1]).find(Boolean)
-      const bytes = new Uint8Array(await (await fetch(`/v1/projects/${project}/${file}`)).arrayBuffer())
-      return btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""))
-    }, takes()[0].file!)
-    const saved = path.join(scratch.supportDir, "film.mp4")
-    fs.writeFileSync(saved, Buffer.from(data, "base64"))
-    const inFilm = (frame: number) => [...execFileSync("ffmpeg", ["-v", "error", "-i", saved, "-vf", `select=eq(n\\,${frame}),crop=2:2`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])].slice(0, 3)
+    const inFilm = (frame: number) => [...execFileSync("ffmpeg", ["-v", "error", "-i", takes()[0].file!, "-vf", `select=eq(n\\,${frame}),crop=2:2`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])].slice(0, 3)
     const order = ["Brick", "Plum", "Lagoon"]
     for (const [n, color] of Object.values(colors).entries()) {
       const name = Object.keys(colors)[n]

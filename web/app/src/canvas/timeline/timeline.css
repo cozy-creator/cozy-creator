@@ -98,9 +98,9 @@
   background: color-mix(in srgb, var(--ember) 14%, transparent);
   color: var(--ink);
 }
-.tl-kinds select {
+.tl-assets > header select {
   height: 28px;
-  margin-left: auto;
+  margin: 0 8px 0 auto;
   border: 0;
   background: none;
   color: var(--mute);

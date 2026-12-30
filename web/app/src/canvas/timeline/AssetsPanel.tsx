@@ -119,6 +119,13 @@ export function AssetsPanel({ name, clips, open, toggle, first, onAdd, onNewShot
     <section className="tl-assets canvas-control" aria-label="Assets" style={{ width: view.width }}>
       <header>
         <b>Assets</b>
+        <select aria-label="Sort assets" value={view.order} onChange={(event) => change({ order: event.target.value as AssetsView["order"] })}>
+          {Object.entries(ORDERS).map(([order, { said }]) => (
+            <option key={order} value={order}>
+              {said}
+            </option>
+          ))}
+        </select>
         <button type="button" className="tb" aria-expanded aria-label="Hide assets" title="Hide" onClick={toggle}>
           <Icon name="back" />
         </button>
@@ -152,13 +159,6 @@ export function AssetsPanel({ name, clips, open, toggle, first, onAdd, onNewShot
         <button type="button" className="tl-kind" aria-pressed={view.unused} onClick={() => change({ unused: !view.unused })}>
           Not used
         </button>
-        <select aria-label="Sort assets" value={view.order} onChange={(event) => change({ order: event.target.value as AssetsView["order"] })}>
-          {Object.entries(ORDERS).map(([order, { said }]) => (
-            <option key={order} value={order}>
-              {said}
-            </option>
-          ))}
-        </select>
       </div>
       <List shown={shown} first={first} onAdd={onAdd} none={all.length ? "Nothing found" : "Nothing here yet"} />
       <i className="tl-widen" onPointerDown={widen} />
