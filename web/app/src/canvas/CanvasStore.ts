@@ -2536,8 +2536,12 @@ export class CanvasStore {
         ? cur.asset
         : deriveEffectiveAsset(asset, nextOverlay, cur.localName)
     let nextViewed = renderRes.viewedChange ? renderRes.viewedChange.value : cur.ui.viewed
-    // A take made since it was looked at is the newer thing to see.
-    if (nextViewed !== undefined && !cur.ui.here && nextViewed < (latest?.number ?? 0) && (prevLatest?.number ?? 0) < (latest?.number ?? 0)) nextViewed = undefined
+    // A take made since it was looked at is the newer thing to see: at once on the canvas, and in Focus once it's left.
+    let nextNewer = nextViewed === cur.ui.viewed && cur.ui.newer
+    if (nextViewed !== undefined && nextViewed < (latest?.number ?? 0) && (prevLatest?.number ?? 0) < (latest?.number ?? 0)) {
+      if (cur.ui.here) nextNewer = true
+      else nextViewed = undefined
+    }
     if (
       nextViewed !== undefined &&
       ((!asset.fields?.character && nextViewed === asset.version) ||
@@ -2611,6 +2615,7 @@ export class CanvasStore {
       cur.ui.fetching !== nextFetching ||
       warningsChanged ||
       cur.ui.viewed !== nextViewed ||
+      Boolean(cur.ui.newer) !== Boolean(nextNewer) ||
       cur.ui.hereWords !== nextHereWords ||
       cur.ui.slid !== nextSlid ||
       cur.ui.tabBadge !== nextTabBadge
@@ -2634,6 +2639,7 @@ export class CanvasStore {
             fetching: nextFetching,
             ...(warningsChanged ? { warnings: nextWarnings } : {}),
             viewed: nextViewed,
+            newer: nextNewer || undefined,
             hereWords: nextHereWords,
             slid: nextSlid,
             tabBadge: nextTabBadge,
@@ -3122,7 +3128,7 @@ export class CanvasStore {
   }
 
   view(name: string, number?: number) {
-    this.patchUi(name, { viewed: number })
+    this.patchUi(name, { viewed: number, newer: undefined })
     this.reshape(name)
   }
 

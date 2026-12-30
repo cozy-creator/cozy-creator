@@ -207,6 +207,8 @@ export interface NodeUiState {
   readonly fetching?: string
   readonly warnings?: string[]
   readonly viewed?: number
+  /** A take was made while that one was looked at in Focus: the card shows the newer one afterwards. */
+  readonly newer?: boolean
   readonly characterLook?: string
   readonly characterDraft?: boolean
   readonly characterPreview?: string

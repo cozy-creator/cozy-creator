@@ -149,10 +149,10 @@ export function useFocusCameraController({
     fallbackRef.current = undefined
   }, [])
 
-  /** The take a person looked at stays the one that shows, as Focus opens and closes. */
+  /** The take a person looked at stays the one that shows, as Focus opens and closes, unless a newer one was made meanwhile. */
   const stays = useCallback((name: string) => {
     const rec = store.get(name)
-    store.view(name, rec && viewedTake(rec)?.number)
+    store.view(name, rec && !rec.ui.newer ? viewedTake(rec)?.number : undefined)
   }, [store])
 
   const releaseStoreFocus = useCallback(() => {

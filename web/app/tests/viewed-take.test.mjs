@@ -75,3 +75,15 @@ it("shows a take made since then in place of the one looked at, and not one that
   read(made(take(1), take(2), take(3, { failure: { code: "x", message: "x" } }), take(4)))
   assert.equal(shows("shot"), 4)
 })
+
+it("notes a take made while an older one is looked at in Focus, until another is picked", () => {
+  view.rememberProjectView("p", { viewport: null, selection: [], viewed: [] })
+  const made = (...takes) => ({ ...card("shot", ...takes), approved: undefined, pinned: false, version: takes.length })
+  const { store, read, shows } = open(made(take(1), take(2)))
+  store.patchUi("shot", { here: true })
+  store.pickTake("shot", 1)
+  read(made(take(1), take(2), take(3)))
+  assert.deepEqual([shows("shot"), store.get("shot").ui.newer], [1, true])
+  store.pickTake("shot", 2)
+  assert.deepEqual([shows("shot"), store.get("shot").ui.newer], [2, undefined])
+})
