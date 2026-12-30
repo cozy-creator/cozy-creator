@@ -421,6 +421,9 @@ test("a Timeline takes the project's assets by a drag and by a click, and its fi
     await one("Lagoon").focus()
     await page.keyboard.press("Enter")
     await expect.poll(clips).toEqual(["Brick", "Lagoon"])
+    // What was said of the clips taken out lies over the first ones.
+    const said = page.getByRole("button", { name: "Dismiss", exact: true })
+    while (await said.count()) await said.first().click()
     await drag("Plum", (await film.locator('.tl-clip[data-name="Lagoon"]').boundingBox())!.x + 6)
     await expect.poll(clips).toEqual(["Brick", "Plum", "Lagoon"])
     await expect(film.locator(".tl-slot")).toHaveCount(1)
@@ -480,6 +483,8 @@ test("a shot comes into the film and among the assets once it has its take, and 
     const clip = filed(scratch, "Harbor", "video", "testsrc2=size=640x360:rate=24")
     const planned = (name: string, seconds: number) => `${name}:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: "A pier in the fog."\n    duration_s: ${seconds}\n`
     runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}${planned("Pier", 8)}${planned("Quay", 6)}film:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<Harbor>"\n            - clip: "<Pier>"\n            - clip: "<Quay>"\n`)
+    /** The box `name` written again, as somebody else would. */
+    const again = (name: string, box: string) => runCozy(["apply", "-f", "-"], scratch.projectDir, `${box}  rev: "${/rev: "?([\w-]+)"?/.exec(runCozy(["get", name], scratch.projectDir))?.[1]}"\n`)
     const focus = (name: string) => page.locator(`section.focus-viewport[data-focused-asset="${name}"]`)
     const film = focus("film")
     const placed = (name: string) => film.locator(`.tl-clip[data-name="${name}"]`)
@@ -496,7 +501,7 @@ test("a shot comes into the film and among the assets once it has its take, and 
     await expect.poll(lasts, { timeout: 60_000 }).toBe(5)
 
     // Another length asked for elsewhere is the place's length here.
-    runCozy(["apply", "-f", "-"], scratch.projectDir, planned("Pier", 10))
+    again("Pier", planned("Pier", 10))
     await expect(placed("Pier")).toHaveAttribute("data-frames", "240")
 
     // The keys pick a clip and open its box.
@@ -511,7 +516,7 @@ test("a shot comes into the film and among the assets once it has its take, and 
     if (!(await film.getByRole("region", { name: "Assets" }).isVisible())) await film.getByRole("button", { name: "Assets", exact: true }).click()
     await expect(asset("Harbor")).toBeVisible()
     await expect(asset("Pier")).toHaveCount(0)
-    runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "Pier", "video", "color=c=teal:size=640x360:rate=24"))
+    again("Pier", filed(scratch, "Pier", "video", "color=c=teal:size=640x360:rate=24"))
     await expect(placed("Pier")).not.toHaveClass(/planned/)
     await expect(asset("Pier")).toBeVisible()
     await expect.poll(lasts, { timeout: 60_000 }).toBe(10)
@@ -523,7 +528,7 @@ test("a shot comes into the film and among the assets once it has its take, and 
     await expect(placed("Quay")).toHaveClass(/\bon\b/)
     await page.keyboard.press("Enter")
     await expect(focus("Quay")).toBeVisible()
-    runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "Quay", "video", "color=c=maroon:size=640x360:rate=24"))
+    again("Quay", filed(scratch, "Quay", "video", "color=c=maroon:size=640x360:rate=24"))
     await focus("Quay").getByRole("button", { name: "film", exact: true }).click()
     await expect.poll(lasts, { timeout: 60_000 }).toBe(15)
     const made = takes().length
