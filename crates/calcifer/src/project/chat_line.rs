@@ -343,7 +343,7 @@ pub(super) fn locked(api: &Api, project: &Project) -> Result<(), Error> {
         let run = store.as_ref().and_then(|store| store.run_by_number(run).ok()?);
         run.is_some_and(|run| run.settled_at_ms.is_some() || api.calcifer.live_text(&run.id).iter().any(|event| matches!(event, Event::OutputTextDelta { .. })))
     };
-    project.folder.act(|| {
+    project.folder.act_beside(|| {
         let walk = project.folder.walk_now()?;
         let mut asked: Vec<(&str, &str, Question, Option<String>, &Target)> = vec![];
         for (key, pending) in walk.pending.iter().filter(|(_, pending)| !pending.stopped && !answered(pending.run)) {

@@ -233,9 +233,12 @@ pub(crate) struct Projects {
     submits:Mutex<HashMap<PathBuf,usize>>,
 }
 
-pub(super) struct RequestActivity {api:Arc<Api>,root:PathBuf,submit:bool}
+pub(super) struct RequestActivity {api:Arc<Api>,root:PathBuf,submit:bool,
+    /// Open till the answer: a project that closes with its last user would open again for each step of one request (cl-1915).
+    project:Option<Arc<Project>>}
 impl Drop for RequestActivity {
     fn drop(&mut self) {
+        drop(self.project.take());
         let projects=&self.api.projects;
         let mut requests=if self.submit { projects.submits.lock() } else { projects.requests.lock() }.expect("project requests");
         let Some(count)=requests.get_mut(&self.root) else { return };
@@ -254,13 +257,13 @@ impl Projects {
     fn track_request(&self,api:&Arc<Api>,root:&FsPath)->RequestActivity {
         let root=vault::logical(root);
         *self.requests.lock().expect("project requests").entry(root.clone()).or_default()+=1;
-        RequestActivity {api:api.clone(),root,submit:false}
+        RequestActivity {api:api.clone(),root,submit:false,project:None}
     }
     /// A run submission being answered: it may wait for its run's machine, so it's no request a vault's lock waits for (cl-1082).
     fn track_submit(&self,api:&Arc<Api>,root:&FsPath)->RequestActivity {
         let root=vault::logical(root);
         *self.submits.lock().expect("project requests").entry(root.clone()).or_default()+=1;
-        RequestActivity {api:api.clone(),root,submit:true}
+        RequestActivity {api:api.clone(),root,submit:true,project:None}
     }
 }
 

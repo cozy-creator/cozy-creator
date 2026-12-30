@@ -127,6 +127,8 @@ pub(crate) struct Stored {
     /// Whether project.db's rows are what this holds, their digest checked as they were read or kept as they were written: a write then
     /// writes only what it changed of them.
     pub(super) rows_held: bool,
+    /// Those rows are another build's, which reads the same (`ROWS_FORM`): what's written into the document never begins from them (`Folder::act`).
+    pub(super) borrowed: bool,
     /// The ids of the rows that were told apart as they were read (`crdt::second_rows`): the document has them otherwise, until the next write.
     pub(super) mended: Vec<String>,
     pub seq: u64,
@@ -646,10 +648,10 @@ fn made_at(at: &Path, mut rows: BTreeMap<String, Asset>) -> BTreeMap<String, Ass
     rows
 }
 
-/// `load` in one read transaction, and the `data_version` it's of.
-pub(crate) fn read(conn: &Connection, at: &Path) -> Result<(i64, Stored), Error> {
+/// `load` in one read transaction, all of it from `document` if that's as the document stands, and the `data_version` it's of.
+pub(crate) fn read(conn: &Connection, at: &Path, document: Option<&Arc<crdt::Document>>) -> Result<(i64, Stored), Error> {
     let tx = conn.unchecked_transaction().map_err(|e| sql(at, e))?;
-    let stored = load(&tx, at)?;
+    let stored = load_from(&tx, at, document)?;
     Ok((data_version(&tx), stored))
 }
 
@@ -657,9 +659,16 @@ pub(crate) fn read(conn: &Connection, at: &Path) -> Result<(i64, Stored), Error>
 /// left them (`rows_kept`); else the document, decoded, as when another writer set a document in its place or changed a row, or it holds
 /// what its rows can't (two boxes of one name).
 pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
-    let (mut stored, from_doc) = match rows_kept(conn, at)?.filter(Kept::is_ours) {
+    load_from(conn, at, None)
+}
+
+fn load_from(conn: &Connection, at: &Path, document: Option<&Arc<crdt::Document>>) -> Result<Stored, Error> {
+    let stands = document_at(conn, at)?.0;
+    let document = document.filter(|doc| doc.heads().into_iter().collect::<std::collections::BTreeSet<_>>() == stands);
+    let (mut stored, from_doc) = match rows_kept(conn, at)?.filter(Kept::reads_alike) {
+        _ if let Some(doc) = document => (from_document(doc.clone())?, true),
         Some(kept) => match read_rows(conn, at) {
-            Ok((rows, read)) if read == kept.digest => (rows, false),
+            Ok((rows, read)) if read == kept.digest => (Stored { borrowed: !kept.is_ours(), ..rows }, false),
             Ok(_) => {
                 tracing::warn!("a project: its rows aren't as its last commit left them; it's read from its document, and its next write writes them again");
                 (from_document(read_document(conn, at)?)?, true)
@@ -674,6 +683,8 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
     let mut lock = read_lock(conn, at)?;
     let others = crdt::second_rows(&lock.assets, &stored.written);
     if !others.is_empty() {
+        // Mended from the document alone, never from another build's rows.
+        if stored.borrowed { return load_from(conn, at, Some(&Arc::new(read_document(conn, at)?))); }
         // Rows of a Cozy before cl-1873: what the box made since it came back is in them, and not in the document.
         let rows = made_at(at, crdt::part_rows(&mut lock.assets, others));
         let mut doc = match &stored.crdt {
@@ -749,12 +760,17 @@ fn save_walk(tx: &Transaction<'_>, walk: &WalkFile) -> rusqlite::Result<()> {
 /// What a commit's rows say the document stood at as they were written (its heads, and the length of its stream), and their digest.
 const ROWS_AT: &str = "rows_at";
 
+/// What a build reads in a document, as a digest of what it reads in the one of `the_rows_form_is_what_a_document_reads_as`, which says what
+/// this has to be once that changed: builds that read the same take each other's rows (cl-1915).
+const ROWS_FORM: &str = "2f93c01f2d790ff9";
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RowsAt {
     heads: std::collections::BTreeSet<String>,
     bytes: i64,
     rows: String,
-    /// The Cozy that wrote them. Another may read more in the document than that one put into its rows (cl-1692).
+    /// The Cozy that wrote them: its `ROWS_FORM` and commit. One with another form may read more in the document than that one put into its
+    /// rows (cl-1692).
     #[serde(default)]
     by: String,
 }
@@ -767,11 +783,15 @@ struct Kept {
 
 impl Kept {
     fn ours(digest: Digest) -> Self {
-        Self { digest, by: api::commit().to_owned() }
+        Self { digest, by: format!("{ROWS_FORM} {}", api::commit()) }
+    }
+
+    fn reads_alike(&self) -> bool {
+        self.by.split(' ').next() == Some(ROWS_FORM)
     }
 
     fn is_ours(&self) -> bool {
-        self.by == api::commit()
+        self.by == Self::ours(self.digest).by
     }
 }
 
@@ -901,7 +921,8 @@ fn rows_written(tx: &Transaction, at: &Path, written: &Written, digest: Digest) 
 }
 
 /// The project as its document says, decoded: what its rows say when they stand.
-fn from_document(doc: crdt::Document) -> Result<Stored, Error> {
+fn from_document(doc: impl Into<Arc<crdt::Document>>) -> Result<Stored, Error> {
+    let doc = doc.into();
     let (heads, conflicts) = (doc.heads(), doc.conflicts());
     let mut stored = doc.into_stored()?;
     (stored.heads, stored.conflicts) = (Arc::new(heads), Arc::new(conflicts));
@@ -1009,6 +1030,12 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
     Ok((stored, digest))
 }
 
+/// The canonical document of the project at `at`, decoded once its file is closed again: that takes seconds for a large one, and a lock waits for the file.
+pub(super) fn document_in(at: &Path) -> Result<crdt::Document, Error> {
+    let read = stream(&connect(at, true)?, at)?;
+    decoded(read, at)
+}
+
 /// The canonical document, decoded: what a write, a merge or history needs, and what `integrity` holds the rows to.
 pub(super) fn document(conn: &Connection, at: &Path) -> Result<crdt::Document, Error> {
     read_document(conn, at)
@@ -1064,7 +1091,7 @@ pub(crate) fn integrity(conn: &Connection, at: &Path) -> Result<Vec<String>, Err
             return Ok(found);
         }
         // A read takes the document: another Cozy's rows aren't read, and may hold other columns.
-        Some(kept) if !kept.is_ours() => return Ok(found),
+        Some(kept) if !kept.reads_alike() => return Ok(found),
         // A read takes the document, and the rows are said as they differ.
         Some(kept) if kept.digest != read => found.push(format!("rows changed past Calcifer: their digest is {}, their last commit's {}", read.hex(), kept.digest.hex())),
         Some(_) => {}
@@ -1151,7 +1178,16 @@ fn stream(conn: &Connection, at: &Path) -> Result<Stream, Error> {
 }
 
 fn read_document(conn: &Connection, at: &Path) -> Result<crdt::Document, Error> {
-    let Stream { format, bytes, heads, added } = stream(conn, at)?;
+    decoded(stream(conn, at)?, at)
+}
+
+/// Which projects' documents were decoded, one entry each time.
+#[cfg(test)]
+pub(super) static DECODED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(vec![]);
+
+fn decoded(Stream { format, bytes, heads, added }: Stream, at: &Path) -> Result<crdt::Document, Error> {
+    #[cfg(test)]
+    DECODED.lock().unwrap().push(at.to_owned());
     if !matches!(format, WHOLE | TAILED) {
         return Err(err(at, format!("it uses storage format {format}, which this version of Cozy doesn't know. Update Cozy")));
     }
@@ -1306,19 +1342,11 @@ fn file_record(file: &File) -> String {
 /// A write to the project's run journal made in an act (`Folder::join_act`): it commits with the act, or not at all.
 pub(crate) type Joined = Box<dyn FnOnce(&Transaction<'_>) -> Result<(), Error>>;
 
-/// `after` written over `before`, row by row, with `extra` and the journal writes `joined`, as one transaction: the new revision, or
-/// none when nothing differed. `locked` runs once it holds the write lock. `before_commit` runs only at the final
-/// SQLite commit, allowing the caller to publish its held view without a reload gap.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &mut Stored, extra: &Extra, joined: Vec<Joined>, locked: impl FnOnce(), before_commit: impl FnOnce()) -> Result<Option<u64>, Error> {
-    let e = |error: rusqlite::Error| sql(at, error);
+/// Whether what `after` and `extra` change goes into the document. Host-local state (files, runs, walk, measured, tried, failed, local
+/// `Version.run`) stays outside: a change of that alone leaves it untouched and undecoded.
+pub(super) fn documented(before: &Stored, after: &mut Stored, extra: &Extra) -> bool {
     crdt::identify(before, after);
-    if !Arc::ptr_eq(&before.lock, &after.lock) {
-        Arc::make_mut(&mut after.lock).mark_rows();
-    }
-    // Host-local state (files, runs, walk, measured, tried, failed, local Version.run) stays outside
-    // Automerge: mutations to those alone leave the document untouched and undecoded.
-    let documented = !before.mended.is_empty()
+    !before.mended.is_empty()
         || !Arc::ptr_eq(&before.written, &after.written)
         || !Arc::ptr_eq(&before.canvas, &after.canvas)
         || !extra.ops.is_empty()
@@ -1326,7 +1354,19 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
         || !extra.director_turns.is_empty()
         || !extra.director_turns_gone.is_empty()
         || !extra.director_turn_ids_gone.is_empty()
-        || (!Arc::ptr_eq(&before.lock, &after.lock) && crdt::canonical_assets_changed(&before.lock, &after.lock));
+        || (!Arc::ptr_eq(&before.lock, &after.lock) && crdt::canonical_assets_changed(&before.lock, &after.lock))
+}
+
+/// `after` written over `before`, row by row, with `extra` and the journal writes `joined`, as one transaction: the new revision, or
+/// none when nothing differed. `locked` runs once it holds the write lock. `before_commit` runs only at the final
+/// SQLite commit, allowing the caller to publish its held view without a reload gap.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &mut Stored, extra: &Extra, joined: Vec<Joined>, locked: impl FnOnce(), before_commit: impl FnOnce()) -> Result<Option<u64>, Error> {
+    let e = |error: rusqlite::Error| sql(at, error);
+    let documented = documented(before, after, extra);
+    if !Arc::ptr_eq(&before.lock, &after.lock) {
+        Arc::make_mut(&mut after.lock).mark_rows();
+    }
     // Read from the file just now, and long: written whole before the first edit on it. An edit that decodes it itself, below, leaves that to the next.
     if documented
         && let Some(doc) = before.crdt.as_deref().filter(|doc| doc.added > FOLD)

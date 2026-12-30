@@ -103,7 +103,9 @@ fn film() -> Version {
 fn upscale() -> Version {
     let of = UpscaleOf { take: "take-1".into(), size: "2K".into(), nth: 1 };
     // The rest of a version is gone through in the others: each place more is a Calcifer started more.
-    Version { id: format!("take-{}", FILMS + 2), number: FILMS + 2, upscale_of: Some(of), ..Version::default() }
+    Version {
+        id: format!("take-{}", FILMS + 2), number: FILMS + 2, created_at_ms: Some(1_900), files: BTreeMap::from([("still-1".into(), sha('1'))]), upscale_of: Some(of), ..Version::default()
+    }
 }
 
 fn boxes() -> Vec<Boxed> {
@@ -159,8 +161,8 @@ fn walk() -> WalkFile {
     }
 }
 
-/// A project with all of its own that one can keep, in the folder `dir`.
-fn full(dir: &Path) {
+/// A project with all of its own that one can keep, in the folder `dir`: a field left empty here is seen by no test that goes by it.
+pub(super) fn full(dir: &Path) {
     let asset = Asset {
         id: "box-1".into(), name: BOX.into(), kind: "image".into(), versions: vec![version(1)], numbered: 3, discarded: vec![version(2)], films: vec![film(), upscale()], tried: Some(Tried { inputs: "00".into(), seed: 9 }),
         failed: Some(Failed { inputs: Some("00".into()), error: refusal(), run: Some(4) }), upscales_failed: BTreeMap::from([("take-1".into(), api::calcifer::project::UpscaleFailed { id: "take-9".into(), error: refusal(), run: Some(5) })]), deleted_ms: None, held: Some(sha('4')), held_media: BTreeSet::from([sha('5')]), unread: vec![],
@@ -208,6 +210,8 @@ enum Way {
 struct Visit {
     way: Way,
     at: Option<usize>,
+    /// At each place in one go.
+    all: bool,
     seen: Vec<String>,
     /// Where something new is, and how often.
     found: BTreeMap<String, usize>,
@@ -235,7 +239,7 @@ impl Visit {
     /// Whether this is the place.
     fn here(&mut self, place: &str) -> bool {
         self.seen.push(place.to_owned());
-        self.at == Some(self.seen.len() - 1)
+        self.all || self.at == Some(self.seen.len() - 1)
     }
 
     fn object(&mut self, map: &mut Map<String, Value>, place: &str) {
@@ -245,7 +249,7 @@ impl Visit {
         let named = names(map);
         if !named && self.way == Way::Field && self.here(place) {
             map.insert(NEW.into(), json!({"kept": true}));
-            return;
+            if !self.all { return; }
         }
         for (key, value) in map.iter_mut().filter(|(key, _)| *key != NEW) {
             self.value(value, &format!("{place}.{}", step(key)));
@@ -286,7 +290,7 @@ impl Visit {
         if !list && !named && self.way == Way::Field && self.here(place) {
             let new = doc.put_object(object, NEW, ObjType::Map).unwrap();
             doc.put(&new, "kept", true).unwrap();
-            return;
+            if !self.all { return; }
         }
         for key in keys {
             let at = match &key { automerge::Prop::Seq(_) => format!("{place}[]"), automerge::Prop::Map(key) if key == NEW => continue, automerge::Prop::Map(key) => format!("{place}.{}", step(key)) };
@@ -316,7 +320,7 @@ impl Visit {
                     if table == "meta" && list("SELECT value FROM meta WHERE key IN ('rows_at', 'conflicts')").contains(&was) { continue }
                     let mut text = was.clone();
                     self.text(&mut text, &format!("{table}.{column}"));
-                    if text != was && self.at.is_some() {
+                    if text != was && (self.all || self.at.is_some()) {
                         conn.execute(&format!("UPDATE {table} SET {column} = ?1 WHERE CAST({column} AS TEXT) = ?2"), [&text, &was]).unwrap();
                     }
                 }
@@ -325,7 +329,7 @@ impl Visit {
         let mut doc = db::document(&conn, &at).unwrap().doc;
         self.document(&mut doc, &ROOT, "document");
         // The rows stand at the document they were made of.
-        if self.at.is_some() && doc.pending_ops() > 0 {
+        if (self.all || self.at.is_some()) && doc.pending_ops() > 0 {
             doc.commit();
             db::set_document(&conn, &mut doc);
             conn.execute("DELETE FROM meta WHERE key = 'rows_at'", []).unwrap();
@@ -335,7 +339,12 @@ impl Visit {
 }
 
 fn visit(way: Way, at: Option<usize>, dir: &Path) -> Visit {
-    Visit { way, at, seen: vec![], found: BTreeMap::new() }.project(dir)
+    Visit { way, at, all: false, seen: vec![], found: BTreeMap::new() }.project(dir)
+}
+
+/// A field that no Cozy knows in each object of the project in `dir`.
+pub(super) fn new_everywhere(dir: &Path) {
+    drop(Visit { way: Way::Field, at: None, all: true, seen: vec![], found: BTreeMap::new() }.project(dir));
 }
 
 /// The project in `dir`, opened as a person's is, and each record of it changed as the edits of one are.
@@ -512,6 +521,63 @@ async fn the_rows_another_cozy_wrote_arent_taken_for_the_document() {
     project.folder.update_lock(|lock| drop(lock.makes.insert("painter/film".into(), "video".into()))).unwrap();
     let facts: i64 = Connection::open(&at).unwrap().query_row("SELECT COUNT(*) FROM facts WHERE kind = 'newer'", [], |row| row.get(0)).unwrap();
     assert_eq!(facts, 1, "a kind of fact this Cozy doesn't write isn't its to delete");
+}
+
+/// Our project, its rows written by another build that reads the same in a document, but lacking something of it.
+fn of_another_build(temp: &Path) -> (Arc<crate::api::Api>, Arc<super::Project>, std::path::PathBuf) {
+    opened(temp, |dir| {
+        let conn = Connection::open(dir.join(db::DB)).unwrap();
+        conn.execute("UPDATE versions SET record = json_remove(record, '$.routed')", []).unwrap();
+        conn.execute("UPDATE meta SET value = json_set(value, '$.by', substr(json_extract(value, '$.by'), 1, 17) || 'another build') WHERE key = 'rows_at'", []).unwrap();
+    })
+}
+
+/// Another build's rows are read as they are if it reads the same in a document (cl-1915). Should they lack something of the document all the
+/// same, nothing written loses it: that begins from the document, be it an edit or a take that lands. What the walk notes needs none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rows_of_a_build_that_reads_the_same_serve_a_look_and_no_save() {
+    for lands in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (_api, project, dir) = of_another_build(temp.path());
+        let by = || record(&dir, "SELECT value FROM meta WHERE key = 'rows_at'")["by"].as_str().unwrap().to_owned();
+        let routed = || project.folder.lock().unwrap().asset(BOX).unwrap().versions[0].routed.is_some();
+        assert!(!routed() && by().ends_with("another build"));
+        project.folder.update_walk(|walk| walk.walk.asked.clear()).unwrap();
+        assert!(!routed() && by().ends_with("another build"), "it isn't read for that");
+        match lands {
+            true => project.folder.update_lock(|lock| lock.asset_mut(BOX, "image").versions.push(version(5))).unwrap(),
+            false => drop(project.folder.edit(|written| written.set("cut", &Map::from_iter([("fps".into(), json!(25))]))).unwrap()),
+        }
+        assert!(routed() && by().ends_with(api::commit()));
+        assert_eq!(record(&dir, "SELECT record FROM versions WHERE number = 1")["routed"]["tool"], "painter/image");
+        assert_eq!(in_the_document(&dir)["take-1"]["routed"]["tool"], "painter/image");
+        assert_eq!(in_the_document(&dir).get("take-5").is_some(), lands);
+        assert!(project.folder.integrity().unwrap().is_empty());
+    }
+}
+
+/// A note of the walk's that began on another build's rows, and ends once the project is read from its document, leaves it read from that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_of_the_walk_puts_no_borrowed_rows_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_api, project, _dir) = of_another_build(temp.path());
+    let routed = || project.folder.lock().unwrap().asset(BOX).unwrap().versions[0].routed.is_some();
+    let ((began, begun), (go, wait)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let folder = &project.folder;
+    std::thread::scope(|scope| {
+        let note = scope.spawn(move || folder.update_walk(|walk| {
+            began.send(()).unwrap();
+            wait.recv().unwrap();
+            walk.walk.asked.clear();
+        }));
+        begun.recv().unwrap();
+        assert!(!routed());
+        folder.document().unwrap();
+        assert!(routed());
+        go.send(()).unwrap();
+        note.join().unwrap().unwrap();
+    });
+    assert!(routed() && folder.walk_now().unwrap().walk.asked.is_empty());
 }
 
 /// What a person sends is another thing: a field with a slip in its name is said, and nothing is written.
