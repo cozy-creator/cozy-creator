@@ -2516,6 +2516,11 @@ impl SealedVaultWorkerServer {
         self.runs.service.engine.sealed_vault().map(|vault| vault.unlocked_scopes()).unwrap_or_default()
     }
 
+    /// Where `scope`'s runs keep their files, which is there while it's open.
+    pub fn run_root(&self, scope: &str) -> io::Result<std::path::PathBuf> {
+        self.runs.service.engine.sealed_vault().ok_or_else(|| io::Error::other("no vault"))?.run_root(scope)
+    }
+
     /// [`Self::over`] in the open `scope`.
     pub fn over_in(&self, scope: &str, key: &::api::machine::capability::MlDsa65VerifyingKey, id: &str, file: Option<(&str, &[u8])>) -> io::Result<()> {
         crate::sealed_vault::within_scope(scope.to_owned(), || self.over(key, id, file))

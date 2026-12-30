@@ -3994,7 +3994,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
             .collect(),
         others: vec![],
         kept_alive_ms: (frame.kept_alive_unix_ms > 0).then_some(frame.kept_alive_unix_ms),
-        locked_projects: frame.vault_scopes.iter().filter(|scope| scope.locked && scope.scope.starts_with("project:")).count() as u32,
+        locked_projects: frame.vault_scopes.iter().filter(|scope| scope.locked && scope.scope.starts_with("project:") && !scope.scope.starts_with(project_vault::wrap::NO_PROJECT)).count() as u32,
         takes_no_encrypted: String::new(),
     }
 }
