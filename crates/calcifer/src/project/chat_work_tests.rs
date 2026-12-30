@@ -309,6 +309,7 @@ fn a_chat_makes_a_character_and_leaves_what_a_person_asked_of_it() {
         assert_eq!((&read["photos"], &read["instruction"]), (&json!(["shot_1", "shot_2"]), &json!("no beard")), "{read}");
         let held = chat.field("Mara", "character");
         assert_eq!((&held["raws"], &held["looks"][0]["prompt"]), (&json!(["<shot_1>", "<shot_2>"]), &json!("no beard")), "{held}");
+        assert_eq!(chat.field("Mara", "asset_type"), "character");
 
         let mut own = held.clone();
         own["looks"][0]["prompt"] = json!("a red scarf");

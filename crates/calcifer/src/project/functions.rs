@@ -1473,6 +1473,8 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
         }
         touched.extend([photos.is_some().then_some("photos"), instruction.is_some().then_some("instruction")].into_iter().flatten().map(str::to_owned));
         node.insert("character".into(), character::asked(held.and_then(|held| held.get("character")), photos, instruction));
+        node.insert("kind".into(), "image".into());
+        node.insert("asset_type".into(), "character".into());
     }
     if let Some(kind) = args.named("kind") {
         node.insert("kind".into(), kind.into());
