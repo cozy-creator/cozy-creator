@@ -698,7 +698,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen4",
     function: "caption",
     title: "Qwen4",
-    summary: "What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask.",
+    summary: "A detailed, literal description of the pictures and videos the box mentions: this package's question, then the box's own words. Its box and sampling are Write's.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -1385,27 +1385,19 @@ export interface Qwen4AskRequest {
   draft_policy?: string | null;
 }
 
-/** Request payload for `qwen4/caption`: What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask. */
+/** Request payload for `qwen4/caption`: A detailed, literal description of the pictures and videos the box mentions: this package's question, then the box's own words. Its box and sampling are Write's. */
 export interface Qwen4CaptionRequest {
-  prompt?: string;
-  images?: ModelMediaInput[];
-  videos?: ModelMediaInput[];
-  prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
-  system?: string;
+  prompt?: ModelPromptInput;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
-  max_tokens?: number;
-  temperature?: number;
-  top_p?: number;
-  seed?: number;
-  presence_penalty?: number;
-  stop?: string[];
-  fps?: number | null;
-  min_frames?: number | null;
-  max_frames?: number | null;
-  max_edge?: number | null;
-  video_end?: number | null;
+  system?: string;
+  max_tokens?: number | null;
+  temperature?: number | null;
+  top_p?: number | null;
+  top_k?: number | null;
+  presence_penalty?: number | null;
+  seed?: number | null;
   draft_policy?: string | null;
 }
 

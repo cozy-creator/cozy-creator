@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{
     EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec,
-    QuantizePlanSpec, RecipeSpec, RuntimeKind, SlotKind, SlotSpec, WorkflowSpec, entrypoint_spec,
+    QuantizePlanSpec, RecipeSpec, RuntimeKind, SlotKind, SlotSpec, entrypoint_spec,
 };
 use serde_json::Value;
 
@@ -21,19 +21,19 @@ pub struct CaptionInput {
     #[cozy(default = false, advanced)]
     pub thinking: bool,
     /// How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`.
-    #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), advanced)]
+    #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), hidden)]
     pub reasoning_effort: Option<String>,
-    #[cozy(default = "", max_length = 1048576, prose, advanced)]
+    #[cozy(default = "", max_length = 1048576, prose, advanced, extra_json = "{\"label\":\"Instructions\"}")]
     pub system: String,
-    #[cozy(range(1..=32768), advanced, type_json = OPT_INT_TYPE_JSON)]
+    #[cozy(range(1..=32768), hidden, type_json = OPT_INT_TYPE_JSON)]
     pub max_tokens: Option<i64>,
-    #[cozy(range(0.0..=2.0), advanced, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(range(0.0..=2.0), hidden, type_json = OPT_FLOAT_TYPE_JSON)]
     pub temperature: Option<f64>,
-    #[cozy(gt = 0.0, le = 1.0, advanced, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(gt = 0.0, le = 1.0, hidden, type_json = OPT_FLOAT_TYPE_JSON)]
     pub top_p: Option<f64>,
-    #[cozy(ge = 0, advanced, type_json = OPT_INT_TYPE_JSON)]
+    #[cozy(ge = 0, hidden, type_json = OPT_INT_TYPE_JSON)]
     pub top_k: Option<i64>,
-    #[cozy(range(-2.0..=2.0), advanced, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(range(-2.0..=2.0), hidden, type_json = OPT_FLOAT_TYPE_JSON)]
     pub presence_penalty: Option<f64>,
     #[cozy(advanced)]
     pub seed: Option<u64>,
@@ -53,19 +53,19 @@ pub struct WriteInput {
     #[cozy(default = false, advanced)]
     pub thinking: bool,
     /// How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`.
-    #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), advanced)]
+    #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), hidden)]
     pub reasoning_effort: Option<String>,
-    #[cozy(default = "", max_length = 1048576, prose, advanced)]
+    #[cozy(default = "", max_length = 1048576, prose, advanced, extra_json = "{\"label\":\"Instructions\"}")]
     pub system: String,
-    #[cozy(range(1..=32768), advanced, type_json = OPT_INT_TYPE_JSON)]
+    #[cozy(range(1..=32768), hidden, type_json = OPT_INT_TYPE_JSON)]
     pub max_tokens: Option<i64>,
-    #[cozy(range(0.0..=2.0), advanced, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(range(0.0..=2.0), hidden, type_json = OPT_FLOAT_TYPE_JSON)]
     pub temperature: Option<f64>,
-    #[cozy(gt = 0.0, le = 1.0, advanced, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(gt = 0.0, le = 1.0, hidden, type_json = OPT_FLOAT_TYPE_JSON)]
     pub top_p: Option<f64>,
-    #[cozy(ge = 0, advanced, type_json = OPT_INT_TYPE_JSON)]
+    #[cozy(ge = 0, hidden, type_json = OPT_INT_TYPE_JSON)]
     pub top_k: Option<i64>,
-    #[cozy(range(-2.0..=2.0), advanced, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(range(-2.0..=2.0), hidden, type_json = OPT_FLOAT_TYPE_JSON)]
     pub presence_penalty: Option<f64>,
     #[cozy(advanced)]
     pub seed: Option<u64>,
@@ -110,8 +110,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_ephemeral_outputs(true)
         .with_no_enhance(true)
         .with_tool("Caption", "caption")
-        .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Caption", "prompt", &["image", "video"], "Says in words what it shows") }])
-        // A chat describes a picture when it's asked to. A box that is one already goes on.
+        // Qwen4 captions now, so a caption needs no other model than the chat. A box that is one already goes on.
         .with_hidden_in_palette(true)
         .with_result_json(TEXT_RESULT_JSON),
     quantize_entrypoint(Q4K_Q80_WEIGHTS_OUTPUTS),
@@ -121,6 +120,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_no_enhance(true)
         .with_tool("Chat", "chat")
+        .with_ordinary()
         .with_result_json(TEXT_RESULT_JSON),
 ];
 

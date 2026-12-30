@@ -20,6 +20,8 @@ export interface Look {
   prompt: string
   takes: CharacterTake[]
   approved?: string
+  /** On its way out, till Calcifer has taken it off the list. */
+  deleted?: boolean
   /** User edits belong to the Look. Historical takes retain the generated caption. */
   description?: string
 }
@@ -69,7 +71,7 @@ export function characterOf(value: unknown): Character | undefined {
     && typeof (look as Look).prompt === "string" && Array.isArray((look as Look).takes)
     && (look as Look).takes.every((take) => take && typeof take === "object" && typeof take.id === "string" && digest(take.body)
       && digest(take.face) && typeof take.description === "string" && typeof take.prompt === "string"))) return
-  return { raws, rawPins: normalizedPins, looks: looks as Look[] }
+  return { raws, rawPins: normalizedPins, looks: (looks as Look[]).filter((look) => !look.deleted) }
 }
 
 const reserved = new Set(["image", "video", "audio", "file", "cleaned", "default", "body", "face"])

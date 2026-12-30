@@ -15,7 +15,7 @@ import { Thumb } from "../Media"
 import { useAssetVersions } from "../useAssetVersions"
 import { nameKey } from "../names"
 import type { FocusReferenceItem } from "../referenceColumn"
-import { failureInView, newTakeId, shownOf, takeScope, valueIn, watched } from "../shown"
+import { failureInView, newTakeId, shownOf, takeScope, takingOf, valueIn, watched } from "../shown"
 import { projectNodeTakes } from "../takeOrder"
 import { addPhotos, editLook, importRaws, removeRaw, update } from "./edit"
 import { characterReferences, rawTargetNames } from "./references"
@@ -196,6 +196,8 @@ function Focus({ name, view, character }: Props & { character: Character }) {
   const canPrepare = isBase
     ? refs.length > 0 && refs.every((ref) => !ref.missing && Boolean(ref.sha256))
     : Boolean(hasSource && look.prompt.trim())
+  const madeFromIt = character.looks.find((other) => other.sourceLookId === look.id)
+  const making = takingOf(view).some((taking) => (taking.characterLook ?? "default") === look.id)
   const save = () => void store.save(name)
   const change = (mutate: (current: Look) => Look, typing = false) =>
     update(store, view.id, editLook(look.id, mutate), typing)
@@ -264,6 +266,9 @@ function Focus({ name, view, character }: Props & { character: Character }) {
           ))}
           {!isBase && <button type="button" className="iconb" aria-label="Rename Look" title="Rename Look"
             onClick={() => setRenaming(look.id)}><Icon name="edit" /></button>}
+          {!isBase && <button type="button" className="iconb" aria-label="Delete Look" disabled={Boolean(madeFromIt) || making}
+            title={madeFromIt ? `${madeFromIt.name} is made from it` : making ? "It's being made" : "Delete Look"}
+            onClick={() => store.dropLook(name, look.id)}><Icon name="trash" /></button>}
           {selected && <button type="button" className="tb" title="The same person in other clothes" onClick={addLook}><Icon name="plus" />New look</button>}
         </div>}
 

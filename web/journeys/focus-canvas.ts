@@ -157,8 +157,13 @@ test("a box is never an empty page in Focus: its model picked, undone and back, 
     await shots.snap(page, "asks_for_a_model")
     await redo(page).click()
     await expect(prompt).toBeVisible()
-    await expect(focus.getByRole("button", { name: "Render", exact: true })).toBeVisible()
+    // Nothing is made of nothing: Render waits for a word.
+    const render = focus.getByRole("button", { name: "Render", exact: true })
+    await expect(render).toBeDisabled()
     await shots.snap(page, "its_words")
+    await prompt.click()
+    await page.keyboard.type("A red lighthouse")
+    await expect(render).toBeEnabled()
     health.assertClean("at the end")
   } finally {
     await page.close()
@@ -228,7 +233,9 @@ test("a take is looked at, approved and discarded, and Undo in Focus brings it b
     const approved = async () => (await Promise.all([1, 2].map((n) => take(n).getAttribute("aria-current")))).indexOf("true") + 1
     const was = await approved()
     const other = was === 2 ? 1 : 2
-    await take(other).dblclick()
+    const use = page.getByRole("menuitem", { name: "Use this take" })
+    await take(other).click({ button: "right" })
+    await use.click()
     await expect.poll(approved).toBe(other)
     await shots.snap(page, "approved")
     await leave()
@@ -241,12 +248,23 @@ test("a take is looked at, approved and discarded, and Undo in Focus brings it b
     await take(gone).hover()
     await focus.getByRole("button", { name: new RegExp(`^Discard \\w+ ${gone}$`) }).click()
     await expect(take(gone)).toHaveCount(0)
+    await expect(take(other)).not.toHaveAttribute("aria-current", "true")
     await shots.snap(page, "discarded")
     await leave()
     await page.keyboard.press("ControlOrMeta+z")
     await expect(take(gone)).toBeVisible()
     await expect(take(gone).locator("img, canvas, video")).not.toHaveCount(0)
     await shots.snap(page, "back")
+
+    // Delete takes out the take that's looked at, and the box stays.
+    await take(gone).click()
+    await expect(take(gone)).toHaveAttribute("aria-pressed", "true")
+    await page.keyboard.press("Delete")
+    await expect(take(gone)).toHaveCount(0)
+    await expect(focus).toBeVisible()
+    await expect(take(other)).toBeVisible()
+    await page.keyboard.press("ControlOrMeta+z")
+    await expect(take(gone)).toBeVisible()
     health.assertClean("at the end")
   } finally {
     await page.close()

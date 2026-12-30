@@ -50,7 +50,7 @@ import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
-import { type Acting, type TakeAction, takeActions, takeIn } from "./finished"
+import { type Acting, finishes, type TakeAction, takeActions, takeIn } from "./finished"
 import { asKind, modelFor, paletteEntries, toolFitsNode } from "./palette"
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
@@ -143,7 +143,7 @@ import {
   type ToolStep,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf, pickedUpscale } from "./versions"
-import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
+import { edits, endTrimmed, listed as listedCharacter, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
 import { plainProject, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
@@ -4045,6 +4045,21 @@ export class CanvasStore {
     return () => file?.take ?? number
   }
 
+  /** Look `id` of the Character `name` goes with its takes, one step to undo. */
+  dropLook(name: string, id: string) {
+    const rec = this.get(name)
+    const character = characterOf(valueIn(rec, "character"))
+    const look = character?.looks.find((held) => held.id === id)
+    if (!rec?.asset || !character || !look || id === "default") return
+    const key = rec.localName
+    const edit = this.stepNode(key, `Deleted the look ${look.name} of ${key}`)
+    const own = (rec.asset.prefixes ?? []).filter((take) => (take.failure ? take.character_look === id : look.takes.some((held) => held.id === take.id)))
+    for (const take of own) this.dropTake(key, take.number, edit)
+    const now = characterOf(valueIn(this.get(key), "character")) ?? character
+    this.patchUi(key, { characterLook: look.sourceLookId ?? "default", characterDraft: false, characterPreview: undefined, viewed: undefined })
+    this.putOn(key, { character: listedCharacter({ ...now, looks: now.looks.map((held) => (held.id === id ? { ...held, deleted: true } : held)) }) }, edit)
+  }
+
   discardTake(name: string, number: number) {
     const rec = this.get(name)
     const asset = rec?.asset
@@ -4441,15 +4456,18 @@ export class CanvasStore {
     this.setFields(rec.localName, { [field]: words })
   }
 
-  /** A box of `action`'s tool beside `name`, on its take `number` alone: filled in, nothing rendered, one step to undo. It opens, as it's what comes next. */
+  /** A box of `action`'s tool beside `name`, on its take `number` alone. It opens, and what needs nothing but the take renders at once. */
   makeFromTake(name: string, number: number | undefined, action: TakeAction) {
     const rec = this.get(name)
     if (!rec?.asset) return
     const from = rec.localName
     // A Character is meant by its name, whichever of its sheets is shown.
     const take = number === undefined || rec.asset.fields?.character ? `<${from}>` : `<${from}.${number}>`
-    const made = this.placeBeside(from, action.tool, asName(`${from} ${action.label.toLowerCase()}`), takeIn(action.tool, action.field, take, action.sets))
-    if (made) this.ports.openHere(made)
+    const fields = takeIn(action.tool, action.field, take, action.sets)
+    const made = this.placeBeside(from, action.tool, asName(`${from} ${action.label.toLowerCase()}`), fields)
+    if (!made) return
+    this.ports.openHere(made)
+    if (finishes(action.tool) && !action.tool.fields.some((field) => field.required && field.default == null && fields[field.field] == null)) this.run(made)
   }
 
   /** A new video beside the Timeline `name`, with the model the newest video has, `seconds` long. Its name. */

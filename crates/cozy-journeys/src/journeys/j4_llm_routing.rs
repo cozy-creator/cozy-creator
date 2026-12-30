@@ -176,7 +176,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     )?;
 
     // 4. `qwen4/caption` on the generated take1 image.
-    let img_arg = format!("images={}", take1.path.display());
+    let img_arg = format!("prompt.references.0.file={}", take1.path.display());
     let cap_out = runner.run_json(
         "qwen4/caption on generated image",
         &[
@@ -186,7 +186,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             &machine,
             "--file",
             &img_arg,
-            "prompt=Describe this image in one concise sentence.",
+            r#"prompt:={"text":"Describe <a> in one concise sentence.","references":[{"key":"a","type":"image"}]}"#,
             "max_tokens=96",
             "--json",
         ],

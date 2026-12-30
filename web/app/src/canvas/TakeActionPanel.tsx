@@ -8,7 +8,7 @@ import { useSignal } from "../ui/signal"
 import { type Bound, FieldControl } from "./AssetEdit"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
-import { type Acting, takeIn, upscales } from "./finished"
+import { type Acting, sizeField, takeIn, upscales } from "./finished"
 import { isFieldRelevant } from "./fieldOptions"
 import { FPS } from "./ranges"
 import { CloseInPlace, useClosesInPlace } from "./RenderOnNew"
@@ -44,12 +44,16 @@ function Panel({ name, number, action, x, y }: Acting) {
   const main = version?.main
   // An upscale asks for its size alone.
   const larger = upscales(tool)
+  const size = larger ? sizeField(tool) : undefined
+  const oneSize = size?.options?.length === 1 ? size.words?.[String(size.options[0])] : undefined
   const frames = Math.round(((main?.duration_ms ?? 0) / 1000) * FPS)
   const part = frames > 0 && PART.every((name) => tool.fields.some((field) => field.field === name))
-  const fields = takeIn(tool, takes, `<self.${number}>`, { ...(part && { start_s: 0, end_s: frames / FPS }), ...action.sets, ...typed })
+  const fields = takeIn(tool, takes, `<self.${number}>`, { ...(part && { start_s: 0, end_s: frames / FPS }), ...action.sets, ...(size && { [size.field]: size.default }), ...typed })
   const drawn = tool.fields.filter((field) =>
     DRAWN.includes(field.type) && !(larger && TEXT.includes(field.type) && !field.required) && !field.hidden && field.field !== "seed" && !(part && PART.includes(field.field)) &&
     (field.field !== takes || field.type === "prompt") && isFieldRelevant(field, tool.fields, fields))
+    .filter((field) => !(oneSize && field.field === size?.field))
+    .map((field) => (field.field === size?.field ? size : field))
     .map((field) => (field.field in action.sets ? { ...field, default: action.sets[field.field] as ToolField["default"] } : field))
   const made: With = { tool: tool.id, fields, ...(larger && { of: version?.id }) }
   const missing = tool.fields.find((field) => field.required && field.default == null && fields[field.field] == null)
@@ -104,7 +108,7 @@ function Panel({ name, number, action, x, y }: Acting) {
     >
       <header>
         <h2>{action.label}</h2>
-        <span className="muted">{view.localName} v{number}</span>
+        <span className="muted">{view.localName} v{number}{oneSize && ` to ${oneSize}`}</span>
       </header>
       {part && (
         <ClipRange sha256={main.sha256} frames={frames} fps={FPS} width={320} label="Part to make anew"

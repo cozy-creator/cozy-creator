@@ -206,7 +206,7 @@ const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
 ];
 const IMAGE_SLOTS: &[SlotSpec] = &[
     EXPANDER_I2I_SLOT, EXPANDER_T2I_SLOT, MODEL_SLOT_WITH_FUN_ACC, TEXT_ENCODER_SLOT,
-    turbo_lora_slot(false, Some("request.turbo")), VAE_SLOT,
+    SlotSpec { visible_when: Some("turbo"), ..turbo_lora_slot(false, Some("request.turbo")) }, VAE_SLOT,
 ];
 const UPSCALE_SLOTS: &[SlotSpec] = &[
     MODEL_SLOT_WITH_FUN_ACC, RESTORE_LORA_SLOT, TEXT_ENCODER_SLOT, turbo_lora_slot(true, None), VAE_SLOT,

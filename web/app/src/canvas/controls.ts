@@ -3,8 +3,9 @@ import type { Media } from "../types"
 import { lookupTool } from "./autoRoute"
 import { PLATFORM_FIELDS } from "./platformFields"
 import { ratioWords } from "./ratios"
-import { ratioOf } from "./shown"
-import { type Row, rowsIn } from "./text"
+import { ratioOf, valueIn } from "./shown"
+import type { NodeRecord } from "./state"
+import { type Row, rowsIn, textsIn } from "./text"
 
 /** Words with a name, which whatever mentions them reads: in the tool list, and no function of any package. */
 export const TEXT_TOOL: Tool = { id: "text", package: "cozy", package_title: "Cozy", function: "", release: "", name: "text", label: "Text", makes: "text", fields: [] }
@@ -71,6 +72,15 @@ export function fieldsOf(asset: Asset, tools: Map<string, Tool>): ToolField[] {
     return { ...field, default: value, auto: Boolean(field.auto && !fixed), ...(field.members ? { members: visible(field.members) } : {}) }
   })
   return visible(tool ? asked(tool, asset, tools) : fromFields(asset.fields ?? {}))
+}
+
+/** Whether box `node` has words to write and nothing in them, nor a picture or anything else to make something from. */
+export function asksNothing(node: NodeRecord, tools: Map<string, Tool>): boolean {
+  if (!node.asset || node.asset.timeline) return false
+  const fields = fieldsOf(node.asset, tools)
+  const main = mainText(fields)
+  const holds = (field: ToolField) => textsIn(valueIn(node, field.field) ?? field.default).some((text) => text.trim())
+  return Boolean(main) && !fields.some((field) => (field === main || field.type === "slot" || field.type === "group") && holds(field))
 }
 
 /** Of a model, what the function takes that its box's words ask for now (`asset.runs`), its words always; the file they mention for it is in them. */

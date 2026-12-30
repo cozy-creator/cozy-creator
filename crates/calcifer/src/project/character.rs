@@ -273,6 +273,14 @@ fn preserve_takes(old: Option<&Value>, value: &mut Value) -> Result<(), Error> {
         return Err(invalid("The default Look must be first."));
     }
     let previous = old.and_then(|v| v["looks"].as_array()).map_or(&[][..], Vec::as_slice);
+    // A Look goes only when it's said to: one that's merely missing is an older tab's list.
+    let gone: Vec<Value> = looks.extract_if(.., |look| look["deleted"] == true).map(|look| look["id"].clone()).collect();
+    if !looks.first().is_some_and(|look| look["id"] == "default") {
+        return Err(invalid("The default Look can't be deleted."));
+    }
+    if let Some(made) = looks.iter().find(|look| gone.contains(&look["sourceLookId"])) {
+        return Err(invalid(&format!("Look {} is made from it. Delete that one first.", made["name"].as_str().unwrap_or_default())));
+    }
     let mut ids = std::collections::BTreeSet::new();
     for look in looks {
         let id = look["id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| invalid("Give the Look an id."))?;
@@ -337,7 +345,7 @@ fn preserve_takes(old: Option<&Value>, value: &mut Value) -> Result<(), Error> {
             fields.remove("description");
         }
     }
-    if previous.iter().any(|look| !ids.contains(look["id"].as_str().unwrap_or_default())) {
+    if previous.iter().any(|look| !gone.contains(&look["id"]) && !ids.contains(look["id"].as_str().unwrap_or_default())) {
         return Err(invalid("A saved Look is missing. Reload this Character before editing it."));
     }
     Ok(())

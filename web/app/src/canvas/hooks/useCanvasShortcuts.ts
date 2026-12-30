@@ -10,7 +10,8 @@ import { copyBoxes, ownCopy } from "../copy"
 import { isFocusedRenameShortcut } from "../focusedRename"
 import { inMemory } from "../pageFiles"
 import type { Placer } from "../place"
-import { isDraftMode, shownOf, takeScope, viewedFailedVersion } from "../shown"
+import { isDraftMode, shownOf, takeScope, viewedFailedVersion, watched } from "../shown"
+import { projectNodeTakes } from "../takeOrder"
 import { isVideoTimelineNode } from "../timeline/opens"
 
 export interface UseCanvasShortcutsOptions {
@@ -68,6 +69,23 @@ function shortcutContext(entry: ShortcutEntry, ctx: ShortcutContext): boolean {
   if (ctx.transitioning && !entry.allowWhileTransitioning) return false
   if (ctx.typingTarget && !entry.allowWhileTyping) return false
   return entry.match(ctx)
+}
+
+/** Delete in Focus takes out what's looked at, a take or a draft, and leaves the box: true. False for a box that has nothing else, which goes itself. */
+function takeOut(store: CanvasStore, name: string, held: boolean): boolean {
+  const view = store.get(name)
+  if (!view || store.chatOf(name)) return held
+  // The key held down takes out one, not the row.
+  if (held || watched(view)) return true
+  const draft = isDraftMode(view) ? store.activeDraftIdOf(name) : null
+  if (draft && projectNodeTakes(view, store.draftTakesOf(name)).items.length > 1) {
+    store.discardDraftTake(name, draft)
+    return true
+  }
+  const number = isDraftMode(view) ? undefined : (shownOf(view) ?? viewedFailedVersion(view))?.number
+  if (number === undefined) return false
+  store.discardTake(name, number)
+  return true
 }
 
 const SHORTCUTS: readonly ShortcutEntry[] = [
@@ -137,15 +155,16 @@ const SHORTCUTS: readonly ShortcutEntry[] = [
   },
   {
     id: "delete-or-backspace",
-    // What's selected goes, with Undo; inside Focus require Delete or Cmd/Ctrl+Backspace so an accidental Backspace never deletes the box. A take goes by its own ✕ or menu.
-    // Open, a Timeline never goes by a key: there it's its clips that are deleted, wherever the keys are.
+    // What's selected goes, with Undo; inside Focus require Delete or Cmd/Ctrl+Backspace so an accidental Backspace deletes nothing.
+    // Open, a Timeline never goes by a key: there it's its clips or shots that are deleted, wherever the keys are.
     match: (ctx) =>
       (ctx.event.key === "Delete" || (ctx.event.key === "Backspace" && (ctx.here ? ctx.command : !ctx.command))) &&
-      !(ctx.here && isEdit(ctx.store.get(ctx.here)?.asset)),
+      !(ctx.here && (isEdit(ctx.store.get(ctx.here)?.asset) || isVideoTimelineNode(ctx.store.get(ctx.here)))),
     run: (ctx) => {
       const names = ctx.here ? [ctx.here] : ctx.chosen()
       if (!names.length) return
       ctx.event.preventDefault()
+      if (ctx.here && takeOut(ctx.store, ctx.here, ctx.event.repeat)) return
       if (ctx.here) ctx.leaveHere()
       ctx.store.remove(names)
     },

@@ -78,6 +78,25 @@ export function actionsOn(view: NodeRecord, tools: Map<string, Tool>, number?: n
   return found
 }
 
+/** What a picture or a video of so many pixels is called, as on the take once it's made (Calcifer's `size_called`): `2K`. None below that. */
+export function sizeCalled(pixels: number): string | undefined {
+  const wide = Math.sqrt((pixels * 16) / 9)
+  return wide >= 2900 ? `${Math.floor((wide + 512) / 1024)}K` : wide >= 2000 ? "2K" : undefined
+}
+
+/** The size an upscale by `tool` asks for, offered as 2K and 4K, as far as the tool goes: some count in lines, some in megapixels. */
+export function sizeField(tool: Tool): ToolField | undefined {
+  const field = tool.fields.find((held) => ["resolution", "to", "megapixels"].includes(held.field) && (held.type === "choice" || held.type === "number"))
+  if (!field) return undefined
+  const pixels = (option: unknown) => (typeof option === "number" ? option * 1e6 : Number.parseInt(String(option), 10) ** 2 * (16 / 9))
+  const all = field.type === "choice" ? (field.options ?? []) : [4, 8].filter((size) => size >= (field.min ?? 0) && size <= (field.max ?? size))
+  const named = all.flatMap((option) => (sizeCalled(pixels(option)) ? [[option, sizeCalled(pixels(option))!] as const] : []))
+  if (!named.length) return field
+  const options = named.map(([option]) => option) as NonNullable<ToolField["options"]>
+  const words = Object.fromEntries(named.map(([option, word]) => [String(option), word]))
+  return { ...field, type: "choice", label: "Size", options, words, unit: undefined, default: options.some((option) => option === field.default) ? field.default : options[0] }
+}
+
 /** `take` in `field` of `tool`, with what was typed there: a mention before the words of a prompt. */
 export function takeIn(tool: Tool, field: string, take: string, typed: Record<string, unknown> = {}): Record<string, unknown> {
   const prompt = tool.fields.find((held) => held.field === field)?.type === "prompt"

@@ -324,9 +324,10 @@ pub(crate) fn picking(id: &str) -> serde_json::Map<String, serde_json::Value> {
     serde_json::Map::from_iter([("id".to_owned(), id.into())])
 }
 
-/// What a person calls a picture or video of this size.
+/// What a person calls a picture or video of this size: by its pixels, as wide as they'd be at 16:9, so that one asked for as 2K is called that in any shape.
+/// The page says the same before it's made (`finished.ts` `sizeCalled`).
 fn size_called(width: u64, height: u64) -> String {
-    match width.max(height) {
+    match (width * height * 16 / 9).isqrt() {
         long @ 2900.. => format!("{}K", (long + 512) / 1024),
         2000.. => "2K".into(),
         _ => format!("{}p", width.min(height)),

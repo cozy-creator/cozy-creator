@@ -35,6 +35,18 @@ const title = (value: string) =>
 export function visibleSlotsOf(tool: Tool | undefined): PickerSlot[] {
   return slotsOf(tool).filter((slot) => !slot.hidden)
 }
+/** Of a tool's slots, those that what the box says now uses: with Turbo on, not the model that only runs without it. A model set in another one stays there
+ *  until it's used again. */
+export function usedSlotsOf(store: ReturnType<typeof useCanvasStore>, name: string, tool: Tool | undefined): PickerSlot[] {
+  const view = store.get(name)
+  const unset = Object.fromEntries((tool?.fields ?? []).map((field) => [field.field, field.default]))
+  const values = { ...unset, ...Object.fromEntries(Object.entries(valuesOf(view)).filter(([, value]) => value != null)) } as Record<string, unknown>
+  const mentions = view ? store.mentionsOf(view) : []
+  const hasImageRefs = store.mentionedPictures(name).length > 0 || (typeof values.image === "string" && values.image.trim().length > 0)
+  const hasEditRef = mentions.some((mention) => mentionRoleOf(mention).kind === "edit")
+  const hasRefs = mentions.length > 0 || hasImageRefs
+  return visibleSlotsOf(tool).filter((slot) => matchesVisibleWhen(slot.visible_when, { hasImageRefs, hasEditRef, hasRefs, values }))
+}
 const isPrimarySlot = (slot: PickerSlot, models: Entry) => {
   if (slot.primary) return true
   const held = entryOf(models[slot.slot])
@@ -102,14 +114,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
   close.current = onClose
   const [showNsfw] = useShowNsfw()
   const tool = lookupTool(tools, view?.asset?.tool, view?.asset?.kind)
-  const values = valuesOf(view)
-  const mentions = view ? store.mentionsOf(view) : []
-  const hasImageRefs = store.mentionedPictures(name).length > 0 || (typeof values.image === "string" && values.image.trim().length > 0)
-  const hasEditRef = mentions.some((mention) => mentionRoleOf(mention).kind === "edit")
-  const hasRefs = mentions.length > 0 || hasImageRefs
-  const slots = visibleSlotsOf(tool).filter((slot) =>
-    matchesVisibleWhen(slot.visible_when, { hasImageRefs, hasEditRef, hasRefs, values }),
-  )
+  const slots = usedSlotsOf(store, name, tool)
   const incompatibleModels = new Set(
     slots.flatMap((slot) => (slot.incompatible_models ?? []).map((id) => identityOf(id).toLowerCase())),
   )

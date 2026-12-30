@@ -176,8 +176,8 @@ const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
     EXPANDER_SLOT,
 ];
 const IMAGE_SLOTS: &[SlotSpec] = &[
-    klein_slot("full", BASE_REF, false, Some("!request.turbo"), Some("Full model")),
-    klein_slot("model", TURBO_REF, false, Some("request.turbo"), Some("Fast model")),
+    SlotSpec { visible_when: Some("!turbo"), ..klein_slot("full", BASE_REF, false, Some("!request.turbo"), Some("Full model")) },
+    SlotSpec { visible_when: Some("turbo"), ..klein_slot("model", TURBO_REF, false, Some("request.turbo"), Some("Fast model")) },
     TEXT_ENCODER_SLOT,
     EXPANDER_SLOT,
 ];
