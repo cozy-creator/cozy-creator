@@ -6023,13 +6023,17 @@ fn undeleted(folder: &FsPath, why: impl std::fmt::Display) -> Error {
     error("vault_cleanup_pending", format!("the folder {} couldn't be deleted{readable}: {}. The project holds everything in it, so delete it yourself", folder.display(), why.trim_end_matches('.')))
 }
 
-/// Deletes `folder` of Cozy's own, also with a read-only one in it: a project's keep their modes.
+/// Deletes `folder` of Cozy's own, also with a read-only one in it: a project's keep their modes. If a part stays of one that was encrypted,
+/// it still says so: [`readable_part`] would take that part for files that need no keys (cl-1930).
 fn delete(folder: &FsPath) -> std::io::Result<()> {
-    match fs::remove_dir_all(folder) {
+    let sealed = [BACKING, KEYBAG_FILE].iter().any(|sign| folder.join(sign).exists());
+    let deleted = match fs::remove_dir_all(folder) {
         #[cfg(unix)]
-        Err(why) if why.kind() == std::io::ErrorKind::PermissionDenied => { open_up(folder)?; fs::remove_dir_all(folder) }
+        Err(why) if why.kind() == std::io::ErrorKind::PermissionDenied => open_up(folder).and_then(|()| fs::remove_dir_all(folder)),
         deleted => deleted,
-    }
+    };
+    if sealed && deleted.is_err() { let _ = fs::create_dir(folder.join(BACKING)); }
+    deleted
 }
 
 /// Lets this user write in each folder of `folder`, which goes. It follows no link.

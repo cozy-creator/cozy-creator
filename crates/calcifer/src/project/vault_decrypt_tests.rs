@@ -2787,6 +2787,30 @@ pub(super) fn ways() -> &'static [bool] {
     &[false]
 }
 
+/// A disk lists a folder in an order of its own, and deleting goes by it: here what can't be deleted comes after what says that the folder was
+/// encrypted, which is gone by then.
+#[cfg(unix)]
+#[test]
+fn what_stays_of_an_encrypted_folder_is_not_taken_for_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() { return; }
+    let home = tempfile::tempdir().unwrap();
+    // The first folder in which this disk lists the closed one last, whether it goes by the names or by who came first.
+    let closed = (0..4096).flat_map(|i| [(i, false), (i, true)]).find_map(|(i, first)| {
+        let mut both = [BACKING.to_owned(), format!("closed{i}")].map(|name| home.path().join(format!("{i}-{first}")).join(name));
+        if first { both.reverse(); }
+        both.iter().for_each(|at| fs::create_dir_all(at).unwrap());
+        fs::read_dir(both[0].parent().unwrap()).unwrap().last().unwrap().ok().map(|entry| entry.path()).filter(|last| !last.ends_with(BACKING))
+    }).unwrap();
+    let part = closed.parent().unwrap();
+    fs::write(closed.join("owner"), "someone's").unwrap();
+    fs::set_permissions(&closed, PermissionsExt::from_mode(0o300)).unwrap();
+    assert!(delete(part).is_err() && closed.exists() && !readable_part(part));
+    fs::set_permissions(&closed, PermissionsExt::from_mode(0o700)).unwrap();
+    delete(part).unwrap();
+    assert!(!part.exists());
+}
+
 /// Once a decryption is through, or an encryption undone, a folder of it that can't be deleted keeps nobody out of the project. It moves
 /// out if it can, encrypted as it is, and the project's status names it for as long as it's there.
 #[cfg(unix)]
