@@ -1289,7 +1289,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         local: false,
         installs: None,
         source: None,
-        lacks_cozy: interface.cozy.as_deref().and_then(|req| crate::package_manifest::lacked_cozy(req, crate::RELEASE)),
+        lacks_cozy: interface.cozy.as_deref().and_then(|req| crate::package_manifest::lacked_cozy(req, crate::release())),
         fields,
         pickup: pickup(&callable.request),
         any_length: callable.goes_on.is_some(),

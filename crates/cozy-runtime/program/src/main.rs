@@ -14,5 +14,6 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    build_stamp::hand_down();
     cozy_runtime::run_from_args(std::env::args_os().skip(1))
 }

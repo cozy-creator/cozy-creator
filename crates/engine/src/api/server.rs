@@ -341,8 +341,8 @@ pub(crate) fn booting(
         node: super::v1::NodeStatus {
             protocol_version: super::v1::NODE_PROTOCOL_VERSION,
             worker_id: identity.authority.worker_id.clone(),
-            version: ::api::VERSION.into(),
-            commit: api::COMMIT.into(),
+            version: ::api::version().into(),
+            commit: api::commit().into(),
             phase: super::v1::NodePhase::Booting,
             capabilities: vec![super::v1::node_cap::FINGERPRINT_AUTH_V1.into()],
             ..Default::default()

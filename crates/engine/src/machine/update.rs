@@ -19,11 +19,11 @@ use std::{
     },
 };
 use crate::{origin::Machine, stop::Stop};
+// This binary's release, which an update's `from` and `to` name as `cozy`.
+use ::api::version;
 
 /// The service's exit status asking its parent to start the service again on the new binary/settings.
 pub(crate) const REPLACE_EXIT: i32 = 75;
-/// This binary's release, which an update's `from` and `to` name as `cozy`.
-const VERSION: &str = ::api::VERSION;
 /// A dev binary's: a debug build with its debug info.
 const MAX_BINARY_BYTES: u64 = 2 << 30;
 /// A dev binary's file name where it is staged.
@@ -426,7 +426,7 @@ pub(crate) fn rollback_pending(paths: &Paths, cause: &str) -> io::Result<Recover
 
 /// `pair` as this binary runs it.
 fn this_binary(pair: Pair) -> Pair {
-    Pair { cozy: VERSION.into(), ..pair }
+    Pair { cozy: version().into(), ..pair }
 }
 
 /// Whether the file at this process's launch path is not this image.
@@ -461,8 +461,8 @@ pub(crate) fn recover_activation(paths: &Paths) -> io::Result<Recovered> {
         }
         // A state a newer binary wrote, before a rollback to this one.
         state => {
-            tracing::warn!("update state {state} is unknown to cozy {VERSION}: rolling it back");
-            rollback_pending(paths, &format!("machine_restarted: cozy {VERSION} does not know update state {state}"))
+            tracing::warn!("update state {state} is unknown to cozy {}: rolling it back", version());
+            rollback_pending(paths, &format!("machine_restarted: cozy {} does not know update state {state}", version()))
         }
     }
 }
@@ -944,7 +944,7 @@ impl Updates {
         if let Some(launch) = &pending.binary {
             let marker = self.paths.engine.join(DEV);
             match pending.dev {
-                true => fs::write(&marker, VERSION)?,
+                true => fs::write(&marker, version())?,
                 // A release binary again: the dev record and its release copy go.
                 false => {
                     for path in [marker, super::binary::release(launch)] {
@@ -956,7 +956,7 @@ impl Updates {
                 }
             }
             match pending.manual_engine {
-                true => write_marker(&self.paths, MANUAL_ENGINE_OVERRIDE, VERSION)?,
+                true => write_marker(&self.paths, MANUAL_ENGINE_OVERRIDE, version())?,
                 false => remove_marker(&self.paths, MANUAL_ENGINE_OVERRIDE)?,
             }
             if !pending.manual_engine && !pending.manual_strassen && status.build.is_none() {
@@ -1702,9 +1702,9 @@ impl Updates {
         }
         let Some(launch) = super::binary::launch().filter(|l| l.swapped()) else {
             return match &request.cozy {
-                Some(named) if named != VERSION => Err(coded(
+                Some(named) if named != version() => Err(coded(
                     "binary_mismatch",
-                    format!("this machine runs cozy {VERSION} from its launch path, not {named}: `cozy machine update <machine> --engine {named}` fetches it"),
+                    format!("this machine runs cozy {} from its launch path, not {named}: `cozy machine update <machine> --engine {named}` fetches it", version()),
                 )),
                 _ => Ok(None),
             };
@@ -1728,7 +1728,7 @@ impl Updates {
             return Err(self.unrecoverable(launch));
         }
         super::binary::keep_running(&previous).map_err(|e| {
-            let message = format!("cannot keep this cozy {VERSION} at {} to roll back to: {e}", previous.display());
+            let message = format!("cannot keep this cozy {} at {} to roll back to: {e}", version(), previous.display());
             io::Error::other(Coded { code: "binary_unrecoverable", message })
         })
     }
@@ -1756,8 +1756,9 @@ impl Updates {
         io::Error::other(Coded {
             code: "binary_unrecoverable",
             message: format!(
-                "{path} ({said}) was replaced outside `cozy update` and {} is missing, so there is nothing to roll back to and this machine stays on cozy {VERSION}, taking no update. {remedy}",
-                previous.display()
+                "{path} ({said}) was replaced outside `cozy update` and {} is missing, so there is nothing to roll back to and this machine stays on cozy {}, taking no update. {remedy}",
+                previous.display(),
+                version()
             ),
         })
     }
@@ -1970,7 +1971,7 @@ impl Updates {
                         .sidecar_context
                         .get()
                         .and_then(|ctx| {
-                            let ver = candidate_version.unwrap_or(VERSION);
+                            let ver = candidate_version.unwrap_or(version());
                             super::local_sidecars::resolve_dirs_for_version(&self.paths, &ctx.home, ver)
                                 .ok()
                                 .map(|d| d.lib_dir)
@@ -1997,7 +1998,7 @@ impl Updates {
             // Pre-drain OS/arch + glibc + `--version` / ABI+schema verification.
             let mut lib_dir_bufs = vec![staging_dir.clone()];
             if let Some(ctx) = self.sidecar_context.get() {
-                let ver = candidate_version.unwrap_or(VERSION);
+                let ver = candidate_version.unwrap_or(version());
                 if let Ok(dirs) =
                     super::local_sidecars::resolve_dirs_for_version(&self.paths, &ctx.home, ver)
                 {
@@ -2689,7 +2690,7 @@ mod tests {
         let updates = Updates::open(paths.clone(), engine, None, None).unwrap();
 
         write_marker(&paths, STRASSEN_SHA256, &"a".repeat(64)).unwrap();
-        write_marker(&paths, MANUAL_ENGINE_OVERRIDE, VERSION).unwrap();
+        write_marker(&paths, MANUAL_ENGINE_OVERRIDE, version()).unwrap();
         assert!(updates.has_manual_strassen_override());
         assert!(updates.has_manual_engine_override());
 
@@ -2741,7 +2742,7 @@ mod tests {
 
         // Enabling `dev = true` (via binary-dev marker) permits exact CUDA sidecar filenames
         // while still rejecting non-exact sidecars and path traversal.
-        fs::write(engine_dir.join(DEV), VERSION).unwrap();
+        fs::write(engine_dir.join(DEV), version()).unwrap();
         assert!(updates.allow_dev_sidecar_upload());
         for exact in ["libstrassen_kernels_sm89.so", "libstrassen_kernels_sm120.so", "strassen_kernels_sm120.dll"] {
             let (sha, len) = updates
@@ -2879,7 +2880,7 @@ mod tests {
     }
 
     fn noop_cozy_request(operation: &str) -> Request {
-        Request { operation: operation.into(), cozy: Some(VERSION.into()), ..empty_request() }
+        Request { operation: operation.into(), cozy: Some(version().into()), ..empty_request() }
     }
 
     fn queued_entry(operation: &str, state: &str) -> Queued {

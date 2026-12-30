@@ -195,7 +195,7 @@ async fn sent(case: String, mut ask: Value, how: How) -> Value {
             let mut files = vec![];
             files_under(root.path(), &mut files);
             let other = |text: &str| {
-                if text.contains(api::RELEASE) { return Some(text.replace(api::RELEASE, "this release")) }
+                if text.contains(api::release()) { return Some(text.replace(api::release(), "this release")) }
                 if text.contains(root.path().to_str().unwrap()) { return Some("a path here".to_owned()) }
                 let hex = text.strip_prefix("sha256:").filter(|_| !own.iter().any(|held| held == text))?;
                 let film = files.iter().find(|file| std::fs::read(file).is_ok_and(|bytes| hex::encode(Sha256::digest(&bytes)) == hex))?;

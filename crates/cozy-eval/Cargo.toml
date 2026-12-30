@@ -22,6 +22,7 @@ cuda = ["strassen/cuda"]
 [dependencies]
 api = { workspace = true, features = ["hub"] }
 base64.workspace = true
+build-stamp.workspace = true
 clap.workspace = true
 hex.workspace = true
 jiff.workspace = true

@@ -55,6 +55,7 @@ impl Commands {
 }
 
 fn main() -> ExitCode {
+    build_stamp::hand_down();
     match run_cli_with(Cli::parse()) {
         Ok(code) => code,
         Err(err) => {
