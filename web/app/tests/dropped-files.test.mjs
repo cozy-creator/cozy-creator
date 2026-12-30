@@ -115,7 +115,7 @@ describe("While a dropped file is on its way to Calcifer", () => {
         return { etag: etags.get(name) ?? "none", was, fields: said, heads: [`h${made}`] }
       },
       newAsset: async (_, __, { name, fields }) => (sent.push(`new ${name}: ${fields.prompt ?? ""}`), { name, etag: `e${++made}` }),
-      render: async (_, names, __, ___, { question, pickup, video_makes }) => (gone(), sent.push(`render ${names}${video_makes ? ` making ${video_makes.join()}` : ""}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
+      render: async (_, names, __, ___, { question, pickup, video_makes, with: made }) => (gone(), sent.push(`render ${names}${made ? ` with ${made.tool} ${Object.values(made.fields).join(" ")}` : ""}${video_makes ? ` making ${video_makes.join()}` : ""}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
       chatWork: async (_, name, { say, answer }) => (gone(), await worked?.promise, sent.push(`${name}: ${say} ${answer}`), asked),
       refuseWork: async (_, name, { answer }) => (sent.push(`${name}: refuse ${answer}`), []),
       cancelRun: async ({ run }) => (sent.push(`cancel run ${run}`), {}),
@@ -321,6 +321,78 @@ describe("While a dropped file is on its way to Calcifer", () => {
     store.remove(["shot"])
     await landed()
     assert.deepEqual(sent, ["import ref", "import ref_2"], "nor one whose card is gone")
+  })
+
+  it("asks another tool for a take by the name a picture has then, and not without it", async () => {
+    const retake = (prompt) => ({ with: { tool: "minimax-h3/retake", fields: { video: "<self.1>", prompt } }, asking: store.askingOf("shot", 1, "minimax-h3/retake") })
+    called = (name) => `${name}_2`
+    await drop()
+    store.setAsking(store.askingOf("shot", 1, "minimax-h3/retake"), "shot", { prompt: "as in <ref>" })
+    const typed = () => store.asking.get().get(store.askingOf("shot", 1, "minimax-h3/retake"))?.fields.prompt
+    store.run("shot", retake("as in <ref>"))
+    await settled()
+    assert.deepEqual([sent, typed()], [[], "as in <ref>"], "it waits, and what's typed is kept")
+    await landed()
+    assert.deepEqual([sent, typed()], [["import ref", "render shot with minimax-h3/retake <self.1> as in <ref_2>"], undefined])
+    // Its file can't be saved: nothing goes out without it, and the words are there to be asked with again.
+    sent = []
+    await drop()
+    store.setAsking(store.askingOf("shot", 1, "minimax-h3/retake"), "shot", { prompt: "as in <ref> at night" })
+    store.run("shot", retake("as in <ref> at night"))
+    refusal = new ApiError(507, { kind: "capacity", code: "disk_full", message: "The disk is full" })
+    await landed()
+    assert.deepEqual([sent.filter((line) => line.startsWith("render")), String(typed()).includes("at night")], [[], true])
+  })
+
+  it("keeps what's typed for a take that Calcifer refuses, and lets it go with the box", async () => {
+    const at = store.askingOf("shot", 1, "minimax-h3/retake")
+    const typed = () => store.asking.get().get(at)?.fields.prompt
+    store.setAsking(at, "shot", { prompt: "The lantern goes out" })
+    assets = undefined
+    client.render = async () => { throw new ApiError(409, { kind: "conflict", code: "render_plan_changed", message: "Changed" }) }
+    store.run("shot", { with: { tool: "minimax-h3/retake", fields: { prompt: typed() } }, asking: at })
+    await settled()
+    assert.equal(typed(), "The lantern goes out")
+    store.remove(["shot"])
+    await settled()
+    assert.equal(typed(), undefined)
+  })
+
+  it("opens a failed take's words again, but never over newer ones", async () => {
+    const take = (number, more) => ({ number, id: `t${number}`, prefix: "aa", main: { ...hero, field: "image", output: "image", path: "x" }, ...more })
+    open({ ...card("shot", "a cat"), prefixes: [take(1), { number: 2, id: "t2", prefix: "", with: "acme/trace", failure: { kind: "internal", code: "x", message: "No" } }], versions: 2 })
+    const slot = { field: "image", type: "slot", accept: "image", required: true }, words = { field: "prompt", type: "prompt", required: true }
+    const tool = (fields, field) => ({ id: "acme/trace", package: "acme", function: "trace", label: "Trace", makes: "image", fields, workflows: [{ function: "trace", makes: "image", keyword: "Trace", field, kinds: ["image"], on_take: true }] })
+    const opened = async (fields) => {
+      client.asset = async () => ({ versions: [{ number: 2, fields }] })
+      await store.askAnew("shot", store.get("shot").asset.prefixes[1], { x: 0, y: 0 })
+      return store.asking.get().get(store.askingOf("shot", 1, "acme/trace"))?.fields
+    }
+    store.tools.set(new Map([["acme/trace", tool([slot, words], "image")]]))
+    assert.deepEqual(await opened({ image: "<self.1>", prompt: "in ink", seed: 7 }), { prompt: "in ink" })
+    assert.equal(store.acting.get().number, 1)
+    store.setAsking(store.askingOf("shot", 1, "acme/trace"), "shot", { prompt: "in charcoal" })
+    assert.deepEqual(await opened({ image: "<self.1>", prompt: "in ink" }), { prompt: "in charcoal" })
+    // One that has the take in its words.
+    store.setAsking(store.askingOf("shot", 1, "acme/trace"), "shot")
+    store.tools.set(new Map([["acme/trace", tool([words], "prompt")]]))
+    assert.deepEqual(await opened({ prompt: "<self.1> in ink" }), { prompt: "in ink" })
+  })
+
+  it("brings back what a cancel ended, each as it was asked, whichever window asked for it", async () => {
+    const again = { tool: "minimax-h3/retake", fields: { video: "<self.1>" } }
+    const undone = async (...takes) => {
+      open({ ...card("shot", "a cat"), takes, making: takes.map(({ run }) => run) })
+      const offers = []
+      store.note = (_said, _error, offer) => offers.push(offer)
+      store.cancelRender("shot")
+      await settled()
+      offers.at(-1).action.run()
+      await settled()
+      return sent.splice(0)
+    }
+    assert.deepEqual(await undone({ id: "one", run: 12, with: again }), ["cancel shot", "render shot with minimax-h3/retake <self.1>"], "not the box's own words")
+    assert.deepEqual(await undone({ id: "one", run: 12 }, { id: "two", run: 13, with: again }), ["cancel shot", "render shot", "render shot with minimax-h3/retake <self.1>"])
   })
 
   it("Retry on a timeline makes the shots its button names, and nothing on its own", async () => {

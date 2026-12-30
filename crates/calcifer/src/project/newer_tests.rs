@@ -90,7 +90,7 @@ fn version(number: u32) -> Version {
         run: Some(4), run_id: Some(run_id()), execution_ms: 12, tool: Some("painter/image".into()), pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }), turn: Some(turn()),
         clips: vec![Clip { clip: "<pier>".into(), first: Some(0), out: Some(9), frames: Some(9), sha256: Some(sha('2')) }], fps: 24.0,
         without: vec![Without { piece: "part_2".into(), why: "no version yet".into(), absent: true }], warnings: vec!["Soft.".into()], text: Some(format!("A lamp, {number}")),
-        fields: Some(Map::from_iter([("prompt".into(), json!("A lamp"))])), routed: Some(routed), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()], failure: Some(refusal()),
+        fields: Some(Map::from_iter([("prompt".into(), json!("A lamp"))])), with: Some("painter/upscale".into()), routed: Some(routed), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()], failure: Some(refusal()),
     }
 }
 
@@ -104,6 +104,7 @@ fn boxes() -> Vec<Boxed> {
     let rewrite = EnhancedPrompt {
         prompt: Some("A brass lamp glows in sea fog.".into()), negative_prompt: Some("rain".into()), active: true, basis: Some("0123".into()), rewriter: Some("qwen4".into()),
         rewriter_label: Some("Qwen-4".into()), checkpoint: Some("qwen4".into()), reused: Some(true), timing_ms: Some(7), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()], pinned_references: vec!["pier".into()],
+        workflow: Some(api::workflow::WorkflowChoice { keyword: "Edit".into(), on: Some("pier".into()) }),
     };
     let timeline = json!({
         "version": 1, "fps": {"num": 24, "den": 1}, "frames": 240, "source": {"at": 0, "in": 0, "out": 120, "take_id": "take-1", "sha256": sha('1')},
@@ -128,7 +129,7 @@ fn walk() -> WalkFile {
     let next = chat::Next { field: "prompt".into(), after: Some("take-0".into()), asks: true, pasted: vec![(0, 1)], waited: true, returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], again: true, refused: Some((compaction::Room { tokens: 9, fits: 8, target: 7, short_of_ram: true }, Some(summed()))) };
     let take = |key: &str| Take {
         key: key.into(), asset: BOX.into(), number: 3, created_at_ms: Some(1_003), asked_as: "0123".into(), reads: BTreeSet::from(["take-0".into()]), target: target(), approve: true, pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }),
-        chat: Some(next.clone()), character_look: Some("look-1".into()), video_shot: Some("shot-1".into()), video_span: Some("span-1".into()), seed: Some(4), rewriter: Some("off".into()), no_enhance: true, roomless: 1,
+        chat: Some(next.clone()), character_look: Some("look-1".into()), with: Some(api::calcifer::project::With { tool: "painter/upscale".into(), fields: Map::from_iter([("image".into(), json!("<self.1>"))]) }), video_shot: Some("shot-1".into()), video_span: Some("span-1".into()), seed: Some(4), rewriter: Some("off".into()), no_enhance: true, roomless: 1,
     };
     let landed = RunFile { id: "row-2".into(), run_id: Some(run_id()), run: 4, function: "painter/image".into(), output: "image".into(), sha256: sha('1') };
     let work = |waits| chat_work::Work { name: BOX.into(), target: target(), waits: Some(chat_work::Waits { call: "call-1".into(), what: waits }), asked: BTreeMap::from([("call-1".into(), chat_asked::Asked::Yes)]) };
@@ -162,7 +163,7 @@ fn full(dir: &Path) {
     let lock = Lock {
         files: BTreeMap::from(['1', '2', '3', '4', '5'].map(file)), assets: BTreeMap::from([(BOX.into(), asset)]),
         runs: vec![RunFile { id: "row-1".into(), run_id: Some(run_id()), run: 4, function: "painter/image".into(), output: "image".into(), sha256: sha('1') }],
-        reserved: BTreeMap::from([("painter".into(), vec!["glow".into()])]), makes: BTreeMap::from([("painter/image".into(), "image".into())]), releases: BTreeMap::from([("painter@1 hub".into(), "digest".into())]), ..Lock::default()
+        reserved: BTreeMap::from([("painter".into(), vec!["glow".into()])]), makes: BTreeMap::from([("painter/image".into(), "image".into())]), releases: BTreeMap::from([("painter@1 hub".into(), "digest".into())]), workflows: BTreeMap::from([("painter".into(), api::workflow::Workflows { ordinary: BTreeMap::from([("image".into(), "image".into())]), flows: vec![], files: vec!["first_frame".into()], slots: BTreeMap::new() })]), ..Lock::default()
     };
     let card = Card { x: 1.0, y: 2.0, w: Some(3.0), attached_to: Some("pier".into()), collapsed: true };
     let written = Written { head: vec![("defaults".into(), json!({"image": {"tone-1": "warm"}}))], boxes: boxes() };

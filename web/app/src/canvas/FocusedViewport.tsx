@@ -8,6 +8,7 @@ import { Icon } from "../ui/Icon"
 import { ACCORDION_TRANSITION } from "../ui/motion"
 import { LET_GO, type LetGo } from "./carry"
 import type { CarriedFile } from "./CanvasStore"
+import { actionsOn } from "./finished"
 import { downloadable } from "./Media"
 import { lookupTool } from "./autoRoute"
 import { fieldsOf, optionWord } from "./controls"
@@ -119,7 +120,6 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
       // (Paul, 11-12). Over its background, Wander behind, it's copied there.
       else if (load.take && own(event.target as Element)) event.stopPropagation()
       else if (load.take) { event.stopPropagation(); onCopyVersion(load.take, x, y) }
-      else if (load.tool) { event.stopPropagation(); store.putTool(name, load.tool) }
     }
     held.addEventListener(LET_GO, drop)
     return () => held.removeEventListener(LET_GO, drop)
@@ -369,6 +369,21 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
           >
             <Icon name="download" />
             {video && valueIn(view, "video_timeline") ? "Download take" : "Download"}
+          </button>
+        )}
+        {!writing && !failedTake && actionsOn(view, tools).length > 0 && (
+          <button
+            type="button"
+            className="tb focus-more"
+            aria-label="What can be done with this take"
+            title="What can be done with it"
+            aria-haspopup="menu"
+            onClick={(event) => {
+              const at = event.currentTarget.getBoundingClientRect()
+              store.menu.set({ name, x: at.left, y: at.bottom + 6 })
+            }}
+          >
+            <Icon name="more" />
           </button>
         )}
         {!writing && !failedTake && version !== undefined && view.asset && !view.asset.timeline && <CompareButton view={view} asset={view.asset} number={version} />}

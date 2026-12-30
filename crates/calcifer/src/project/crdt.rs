@@ -2387,6 +2387,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "warnings": version.warnings,
         "text": asset.text_of(version.number),
         "fields": version.fields,
+        "with": version.with,
         "routed": version.routed,
         "inferred_params": version.inferred_params,
         "selected_references": version.selected_references,
@@ -2563,6 +2564,9 @@ fn known_version(
     map.insert("warnings".into(), encoded(&version.warnings));
     map.insert("text".into(), encoded(&full_text));
     map.insert("fields".into(), encoded(&version.fields));
+    if version.with.is_some() {
+        map.insert("with".into(), encoded(&version.with));
+    }
     map.insert("routed".into(), encoded(&version.routed));
     if !version.inferred_params.is_empty() {
         map.insert("inferred_params".into(), encoded(&version.inferred_params));

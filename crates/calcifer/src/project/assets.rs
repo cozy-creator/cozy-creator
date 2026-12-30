@@ -42,7 +42,7 @@ fn own_lines(name: &str) -> Error {
 }
 
 /// What `tool` makes, as the project last read it, else as reading it now says: none when it can't be read, which refuses nothing.
-async fn made_by(api: &Arc<Api>, folder: &folder::Folder, tool: &str) -> Option<String> {
+pub(super) async fn made_by(api: &Arc<Api>, folder: &folder::Folder, tool: &str) -> Option<String> {
     let plain = format::plain_tool(tool, folder);
     if tool::is_auto(&plain) {
         return None;
@@ -471,10 +471,14 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                     let package = Host::new(&api).foreseen(&hub, &doc.target(i), &project.folder.dir, &on).await?;
                     let function = package.maker()?.map(|maker| maker.function).unwrap_or_default();
                     let callable = package.callable(&function).ok_or_else(|| Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {function}.", package.name)))?;
-                    let (fields, reserved, stand, title) = (doc.inputs_for(i, &callable), package.reserved(), &model.stand, package.title());
+                    let (mut fields, reserved, stand, title) = (doc.inputs_for(i, &callable), package.reserved(), &model.stand, package.title());
+                    let enhanced = doc.enhanced_in_force(i, stand);
+                    if enhanced.is_none() {
+                        fields = doc.told_fields(i, fields);
+                    }
                     // Missing/deleted references warn and still bind the call (Owner decision 2026-12-18);
                     // bare `<self>` remains refused and is reported in `call_warnings`.
-                    let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[], enhanced: doc.enhanced_in_force(i, stand) };
+                    let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[], enhanced };
                     let bound = binder::bind(&call)?;
                     let unused = bound.unused.iter().map(|unused| unused.line(&asset.name));
                     Ok::<_, Error>((bound.payload, bound.warnings.into_iter().chain(unused).collect::<Vec<String>>()))

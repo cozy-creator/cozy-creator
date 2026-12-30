@@ -63,7 +63,8 @@ registerHooks({
 
 const { findAutoTool, lookupTool, resolvePrimaryModelSlot, toolMapKey } = await import("../src/canvas/autoRoute.ts")
 const { isFieldRelevant, matchesVisibleWhen } = await import("../src/canvas/fieldOptions.ts")
-const { modelSwitcherOptions, operationOf, paletteEntries, toolFitsNode } = await import("../src/canvas/palette.ts")
+const { modelFor, modelSwitcherOptions, paletteEntries, toolFitsNode } = await import("../src/canvas/palette.ts")
+const { takeActions, takeIn } = await import("../src/canvas/finished.ts")
 const { clientWords, operationName, runName } = await import("../src/panels/machines/activity.ts")
 const { workWords } = await import("../src/panels/runs/words.ts")
 
@@ -84,59 +85,67 @@ function sampleTool(overrides = {}) {
 }
 
 describe("manifest-driven palette, auto lookup, visibility predicates, and display_label", () => {
-  it("routes palette categories and hidden_in_palette purely from manifest hints including audio", () => {
-    const audioTool = sampleTool({
-      id: "acme/music/compose",
-      package: "acme/music",
-      function: "compose",
-      label: "Compose",
-      package_title: "Acme Music",
-      makes: "audio",
-      category: "audio",
-    })
-    const hiddenUtility = sampleTool({
-      id: "acme/internal/helper",
-      package: "acme/internal",
-      function: "helper",
-      makes: "image",
-      hidden_in_palette: true,
-    })
-    const customUpscaler = sampleTool({
-      id: "acme/sharp/enhance",
-      package: "acme/sharp",
-      function: "enhance",
-      makes: "image",
-      role: "upscale",
-      category: "upscale_image",
-    })
+  const model = (id, makes, more) => sampleTool({ id, package: id, function: "", label: "Image", package_title: id, makes, ...more })
+  const flow = (keyword, field, kinds, more) => ({ function: "f", makes: "image", gets: "field", keyword, does: `${keyword} it`, field, kinds, on_take: true, ...more })
+  const file = (accept) => ({ field: accept, type: "slot", accept, label: accept, required: true })
+  const cutout = sampleTool({ id: "birefnet/remove", package: "birefnet", function: "remove", label: "Remove background", fields: [file("image")], workflows: [flow("Cutout", "image", ["image"], { sets: { output_mode: "rgba" } })] })
+  const orbit = sampleTool({ id: "orbit/orbit", package: "orbit", function: "orbit", label: "Orbit", makes: "video", workflows: [flow("Orbit", "prompt", ["image", "character"], { makes: "video" })] })
+  const retake = sampleTool({ id: "h3/retake", package: "h3", function: "retake", label: "Retake", makes: "video", hidden_in_palette: true, fields: [file("video")], workflows: [flow("Retake", "video", ["video"], { makes: "video" })] })
+  const upscale = sampleTool({ id: "seed/upscale", package: "seed", function: "upscale", label: "Upscale", role: "upscale", fields: [file("image")], workflows: [flow("Upscale", "image", ["image"])] })
+  const theirs = sampleTool({ id: "acme/ink/trace", package: "acme/ink", function: "trace", label: "Trace", package_title: "Acme Ink", fields: [file("image")] })
 
-    assert.equal(operationOf(audioTool), "audio")
-    assert.equal(operationOf(hiddenUtility), null)
-    assert.equal(toolFitsNode(hiddenUtility, { kind: "image" }), false)
-    assert.equal(operationOf(customUpscaler), "upscale_image")
-
-    // Audio group appears automatically when an audio tool is installed and stays omitted otherwise.
-    assert.equal(paletteEntries([customUpscaler]).some((entry) => entry.key === "audio"), false)
-    const withAudio = paletteEntries([customUpscaler, audioTool])
-    const audioGroup = withAudio.find((entry) => entry.key === "audio")
-    assert.ok(audioGroup)
-    assert.equal(audioGroup.variants.length, 1)
-    assert.equal(audioGroup.variants[0].id, "acme/music/compose")
+  it("lists kinds of boxes and no tool, audio only while something makes it", () => {
+    const image = model("qwen-image-2", "image"), edit = sampleTool({ id: "qwen-image-2/edit", function: "edit", hidden_in_palette: true })
+    const tools = [image, edit, cutout, orbit, upscale, theirs, retake]
+    const labels = (tools) => paletteEntries(tools).map(({ label }) => label)
+    assert.deepEqual(labels(tools), ["Image", "Video", "Character", "Chat", "Text", "Timeline"])
+    assert.deepEqual(labels([...tools, model("ace", "audio")]), ["Image", "Video", "Audio", "Character", "Chat", "Text", "Timeline"])
+    assert.deepEqual(paletteEntries(tools)[0].models.map(({ id }) => id), ["qwen-image-2"], "what works on something finished is no model")
+    assert.deepEqual([cutout, edit, theirs, image].map((tool) => toolFitsNode(tool, { kind: "image" })), [false, false, false, true])
   })
 
-  it("lists a tool that makes text by its own name, and never one that isn't offered", () => {
-    const text = (name, overrides) => sampleTool({ id: `acme/${name}`, package: "acme", function: name, label: name, package_title: `Acme ${name}`, makes: "text", ...overrides })
-    const chat = text("Chat", { category: "chat", fields: [{ field: "messages", type: "json", label: "Messages", role: "chat_history" }] })
-    const caption = text("Caption", { category: "text_tool", hidden_in_palette: true })
-    // Its package's title says nothing of what it does.
-    const haiku = text("Haiku", { category: "text_tool", package_title: "My VLM" })
-    const rhyme = text("Rhyme", { package_title: "My VLM" })
-    const entry = (tools) => paletteEntries(tools).find(({ key }) => key === "text_tool")
-    assert.equal(entry([chat, caption]), undefined)
-    assert.equal(entry([chat, caption, haiku]).label, "My VLM · Haiku")
-    assert.deepEqual([entry([haiku, rhyme]).label, ...entry([haiku, rhyme]).labels.values()], ["Text Tools", "My VLM · Haiku", "My VLM · Rhyme"])
-    // A box that holds one already can change to another, not back.
-    assert.deepEqual(modelSwitcherOptions({ kind: "text", tool: caption.id }, [chat, caption, haiku]).map(({ label }) => label), ["Acme Chat", "My VLM · Haiku"])
+  it("holds the model of the project's newest such box, else the best ranked", () => {
+    const tools = [model("a", "image"), model("b", "image", { router_priority: 5 }), model("both", "video", { kind_fields: { image: [], video: [] } })]
+    const [image, video] = paletteEntries(tools)
+    assert.equal(modelFor(image, []).id, "b")
+    assert.equal(modelFor(image, [{ kind: "image", tool: "b" }, { kind: "image", tool: "a/edit" }, { kind: "video", tool: "both" }, { kind: "image" }]).id, "a")
+    assert.deepEqual([modelFor(video, []).id, image.models.some(({ id }) => id === "both")], ["both", true])
+    assert.equal(modelFor(paletteEntries([])[0], []), undefined)
+  })
+
+  it("puts what a chat can be in Chat, one that talks first", () => {
+    const text = (name, more) => sampleTool({ id: `acme/${name}`, function: name, label: name, package_title: "My VLM", makes: "text", ...more })
+    const chat = text("Chat", { fields: [{ field: "prompt", type: "prompt", label: "Prompt" }, { field: "messages", type: "json", label: "Messages", role: "chat_history" }] })
+    const haiku = text("Haiku")
+    const models = (tools) => paletteEntries(tools).find(({ key }) => key === "chat").models.map(({ id }) => id)
+    assert.deepEqual([models([haiku, chat]), models([haiku])], [["acme/Chat"], ["acme/Haiku"]], "after a box of another text tool Chat is a chat all the same")
+    assert.deepEqual(modelSwitcherOptions({ kind: "text", tool: chat.id }, [chat, haiku]).map(({ label }) => label).sort(), ["My VLM", "My VLM · Haiku"])
+  })
+
+  it("offers on something finished what works on it, another maker's too, and what makes another take first", () => {
+    const tools = [orbit, theirs, retake, cutout, upscale, model("qwen-image-2", "image")]
+    const said = (kind) => takeActions(kind, tools).map(({ label, same }) => [label, same])
+    assert.deepEqual(said("image"), [["Acme Ink · Trace", true], ["Remove background", true], ["Orbit", false]])
+    assert.deepEqual(said("video"), [["Retake", true]])
+    assert.deepEqual(said("character"), [["Orbit", false]])
+    assert.deepEqual(takeActions("image", [cutout])[0].sets, { output_mode: "rgba" }, "what its package gives it")
+    // Two that do the same are one button: the box's own maker's first, then the better ranked.
+    const other = { ...cutout, id: "acme/cut", package: "acme", router_priority: 3 }
+    assert.deepEqual(takeActions("image", [cutout, other]).map(({ tool }) => tool.id), ["acme/cut"])
+    assert.deepEqual(takeActions("image", [other, cutout], "birefnet").map(({ tool }) => tool.id), ["birefnet/remove"])
+  })
+
+  it("lets a video from its first picture be a model and a button, and a package that needs a picture be a button as a model too", () => {
+    const moves = sampleTool({ id: "acme/move/go", package: "acme/move", function: "go", label: "Go", package_title: "Acme Move", makes: "video", fields: [file("image")] })
+    assert.equal(toolFitsNode(moves, { kind: "video" }), true)
+    assert.deepEqual(takeActions("image", [moves]).map(({ label, same }) => [label, same]), [["Acme Move · Go", false]])
+    const cut = { ...model("acme/cut", "image"), package_title: "Acme Cut", fields: [file("image")] }
+    assert.deepEqual([takeActions("image", [cut]).length, toolFitsNode(cut, { kind: "image" })], [1, true])
+  })
+
+  it("gives the tool exactly the take looked at, before any words", () => {
+    assert.deepEqual(takeIn(cutout, "image", "<self.3>", { edge: 2 }), { edge: 2, image: "<self.3>" })
+    assert.deepEqual(takeIn(orbit, "prompt", "<harbour.3>", { prompt: " slowly " }), { prompt: "<harbour.3> slowly" })
   })
 
   it("looks up unified Calcifer cozy/auto descriptor per kind and falls back safely offline or on older Calcifer", () => {

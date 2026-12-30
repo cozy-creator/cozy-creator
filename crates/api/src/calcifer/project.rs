@@ -198,6 +198,26 @@ pub enum Retried {
     Run(Box<crate::calcifer::Submitted>),
 }
 
+/// Which function a box's words ask its model for (`workflow::Runs`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct BoxRuns {
+    /// `minimax-h3/edit`. Empty where its words can't be made.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
+    /// What decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<crate::workflow::By>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyword: Option<String>,
+    /// The mention the keyword is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// Why its words can't be made, and what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
 /// One thing an ask queued, and the names ahead of it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -394,6 +414,9 @@ pub struct TakeNow {
     /// A Character's: the destination Look id (`"default"` or a named Look's id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
     /// Queued, and none of the machines it may go to can run it, or what it waits for: why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -1086,6 +1109,9 @@ pub struct VersionPrefix {
     /// A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face: Option<MainFile>,
+    /// The tool it was asked with in place of its box's own (`Runs.with`), for this take alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<String>,
     /// What its run said of it, a line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<String>,
@@ -1278,6 +1304,9 @@ pub struct Asset {
     /// The tool that makes it. None for a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// Which function of it a render runs, as its words are now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<BoxRuns>,
     /// How many it has.
     pub versions: u32,
     /// The highest number a take of it was given, landed or not: the next one's is past it.
@@ -1845,6 +1874,19 @@ pub struct Runs {
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
+    /// Made with this tool and these fields in place of all the box's own, which stay as they are: one box's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
+}
+
+/// What one take of a box is made with in place of the box's own tool and fields (cl-1912).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct With {
+    pub tool: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
+    pub fields: Map<String, Value>,
 }
 
 impl Runs {
@@ -1865,6 +1907,9 @@ fn one() -> u32 {
 pub struct FitAsk {
     #[serde(default)]
     pub names: Vec<String>,
+    /// As a render asked with it (`Runs.with`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
 }
 
 /// How this computer would do what a render asks: each tool it would do poorly. Empty: well enough, or nothing says otherwise.

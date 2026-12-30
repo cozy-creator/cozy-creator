@@ -582,6 +582,8 @@ pub(super) fn resolve_tool_interface(
     };
     let ep_name = parsed
         .function
+        // A model: what makes a new one of the kind it's for.
+        .or_else(|| ::api::workflow::Workflows::of(&iface).main().map(str::to_owned))
         .or_else(|| iface.callables.first().map(|c| c.name.clone()))?;
     if !iface.callables.iter().any(|c| c.name == ep_name) {
         return None;
@@ -718,6 +720,9 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
             || asset.kind == format::TEXT
         {
             return Ok(json!({ "status": "off" }));
+        }
+        if let Some(refused) = asset.refusal() {
+            return Ok(json!({ "status": "skipped", "note": refused.into_message() }));
         }
         let Some((package, title, entrypoint, iface)) =
             resolve_tool_interface(&api, tool_id)

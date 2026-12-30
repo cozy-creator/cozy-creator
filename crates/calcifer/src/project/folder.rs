@@ -412,6 +412,9 @@ pub(crate) struct Version {
     /// The actual structured generation request, retained independently of its run's history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The tool it was asked with in place of its box's own (`Runs::with`); `fields` are that one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<String>,
     /// Auto-routing provenance when this version was generated via `cozy/auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<api::calcifer::project::AutoRouteProvenance>,
@@ -818,6 +821,9 @@ pub(crate) struct Lock {
     /// What each tool outputs, `image`, `video` or `audio`, as its interface last said, for what `defaults` fill before it has a version.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub makes: BTreeMap<String, String>,
+    /// What each package of others declares of its boxes' words, by the name a box holds it by (`api::workflow`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflows: BTreeMap<String, api::workflow::Workflows>,
     /// Each published release the project ran, `org/pkg@release <hub>`, and its digest at its first run (xs-196): every later run of it
     /// installs exactly those files, on any computer the project goes to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -853,7 +859,7 @@ impl RunFile {
 
 impl Default for Lock {
     fn default() -> Self {
-        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: OnItsWay::default(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
+        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: OnItsWay::default(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), workflows: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
     }
 }
 
@@ -1199,6 +1205,9 @@ pub(crate) struct Take {
     /// The destination of a generated Character take, independent of later edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// Another tool than its box's own makes it (`Runs::with`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<api::calcifer::project::With>,
     /// One shot of its box's timeline alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_shot: Option<String>,

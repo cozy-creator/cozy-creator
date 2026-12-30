@@ -85,6 +85,9 @@ mod keyed;
 mod media_refs;
 mod character;
 mod video_timeline;
+mod take_with;
+#[cfg(test)]
+mod take_with_tests;
 #[cfg(test)]
 mod character_tests;
 mod view;
@@ -137,6 +140,7 @@ mod edits;
 mod values;
 mod vlm_routes;
 mod walker;
+pub(crate) mod workflows;
 mod written;
 pub(crate) mod vault;
 pub(crate) mod vault_operation;
@@ -172,7 +176,7 @@ use api::{
     calcifer::project::{
         Approve, Approved, Asked, Asset as Row, Cancel, Cancelled, Cut, File as Listing, Import, Imported, Job, JobState, Known, Machines as ProjectMachines, AppearanceKept as ProjectAppearance, Moved as ProjectMoved, Name as ProjectName, MainFile, Open, Opened,
         Asks, Downloads, MissedRental, NO_BUDGET, NoMachine, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
-        TakeNow, Unused, VersionPrefix, Warning as ProjectWarning,
+        TakeNow, Unused, VersionPrefix, Warning as ProjectWarning, With,
     },
 };
 use serde::Deserialize;
@@ -2188,6 +2192,8 @@ struct Walker {
     placeless: Vec<(String, String)>,
     /// Jobs whose sending found out what their package makes: they have their turn again, read knowing that.
     again: HashSet<String>,
+    /// Those of them that had it for what their package declares: once each, as two releases of one package may each find the other's kept.
+    declared: HashSet<String>,
     /// Jobs behind the nearest, which the last plan didn't look at, by id: they have no turn yet, and nothing is fetched ahead for them (cl-1791).
     past: HashSet<usize>,
     /// The assets the project names now, as of its stamp.
@@ -2961,6 +2967,10 @@ fn known_packages(api: &Arc<Api>, doc: &Doc, dir: &FsPath) -> HeardOf {
 /// What asset `i`'s text mentions that its tool can't use, as its binder finds it: none until its package is heard of.
 fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
     let Reading { doc, lock, stand, known, .. } = *reading;
+    // Its words can't be made at all, which is said by itself (`box_runs`).
+    if doc.assets[i].refused.is_some() {
+        return vec![];
+    }
     let target = doc.target(i);
     let Some((heard, callable)) = known.get(&target).filter(|_| doc.makes(i) && doc.tool(i).is_none()).and_then(|heard| Some((heard, heard.callable.as_ref()?))) else {
         return vec![];
@@ -3045,8 +3055,15 @@ fn heard_of(api: &Arc<Api>, with: &str, dir: &FsPath) -> Option<Arc<Package>> {
     entry.package.clone()
 }
 
-/// Keeps `package`'s tags, and what its function outputs, in the lock for what reads the project. Whether that says what asset `i` is for the first time.
-fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Package) -> bool {
+/// The open projects are read again, as a package came: a word that nothing knew may be its.
+pub(crate) fn package_came(api: &Api) {
+    api.projects.heard_changes.fetch_add(1, Ordering::Relaxed);
+    api.projects.now_open().iter().for_each(|project| crate::events::project_settled(&project.folder.dir));
+}
+
+/// Keeps `package`'s tags, what its function outputs and what it declares, in the lock for what reads the project. Whether asset `i` has to be read
+/// again knowing it: for what it declares only where `first` says so.
+fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Package, installed: bool, first: impl FnOnce() -> bool) -> bool {
     let (key, tags, makes) = (doc.assets[i].tool.clone().unwrap_or_default(), package.reserved(), package.named_kind());
     let same = lock.reserved.get(&key) == Some(&tags) && (makes.is_none() || lock.makes.get(&key) == makes.as_ref());
     if !same
@@ -3057,7 +3074,16 @@ fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Packag
     {
         crate::private_io::warn_of(&folder.dir, "what a box makes isn't kept", || format!("{key}: {error}"));
     }
-    !doc.assets[i].tool_makes && makes.is_some()
+    // A box that holds a package, or runs one by a word: which function that is is what the package declares, as it's read now. A built-in's are
+    // known, and an installed one's are read with the project (`workflows::learns`).
+    let key = match &package.named {
+        Some(function) => key.strip_suffix(function.as_str()).and_then(|held| held.strip_suffix('/')).unwrap_or_default().to_owned(),
+        None => key,
+    };
+    let reads = package.named.is_none() || lock.workflows.contains_key(&key);
+    let flows = (reads && !installed && ::api::builtins::find(&package.name).is_none()).then(|| ::api::workflow::Workflows::of(&package.interface()));
+    let learned = flows.filter(|flows| lock.workflows.get(&key) != Some(flows)).is_some_and(|flows| folder.update_lock(|lock| drop(lock.workflows.insert(key.clone(), flows.clone()))).is_ok());
+    learned && first() || !doc.assets[i].tool_makes && makes.is_some()
 }
 
 /// The line that says an asset's tool names a package and no function.
@@ -3329,6 +3355,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
         let lines = project.walker.lock().expect("walker lock").held_back(id).into_iter().map(|(job, line)| format!("{}: {line}", job.asset)).collect::<Vec<_>>();
         Some(lines.join(" ")).filter(|why| !why.is_empty())
     };
+    let withs: HashMap<&str, &With> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.with.as_ref()?))).collect();
     let numbers: HashMap<&str, u32> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| (take.key.as_str(), take.number)).collect();
     let times: HashMap<&str, i64> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.created_at_ms?))).collect();
     let mut list = |asset: &str, id: &str| {
@@ -3355,6 +3382,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 asked: asked.map(chat::shown),
                 after,
                 character_look,
+                with: pending.and_then(|pending| pending.take.as_ref()?.with.clone()).or_else(|| withs.get(id).map(|with| (*with).clone())),
                 why: held(id),
                 summing: sums.of(id),
                 summary: pending.and_then(|pending| chat::summary(&pending.version)),
@@ -3427,7 +3455,8 @@ fn row(reading: &Reading, i: usize) -> Row {
         takes: vec![],
         kind: asset.kind.clone(),
         noun: noun.into(),
-        tool: doc.makes(i).then(|| doc.target(i)),
+        tool: doc.makes(i).then(|| asset.named().to_owned()),
+        runs: asset.box_runs(),
         versions: held.map_or(0, |held| held.versions.len() as u32),
         last_number: held.map_or(0, folder::Asset::last_number),
         prefixes: (held.into_iter().flat_map(|held| &held.versions))
@@ -3456,6 +3485,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     run: version.run,
                     main: main_file(folder, lock, version),
                     character_look: character_look_of(asset, version),
+                    with: version.with.clone(),
                     face: character_face(folder, lock, asset, version),
                     said: version.warnings.iter().map(|line| line.strip_prefix(&format!("{}: ", asset.name)).unwrap_or(line).to_owned()).collect(),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
@@ -4349,6 +4379,10 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     }
     let question = asked.question.as_deref().or((!asked.returned.is_empty() || how.goes_on.is_some()).then_some(""));
     let target_shot = asked.target_video_shot().map(str::to_owned);
+    if let Some(with) = &asked.with {
+        take_with::alone(&asked).map_err(Refusal)?;
+        take_with::put(&api, &project.folder, &asked.names, with, &mut written).await.map_err(Refusal)?;
+    }
     let (digest, snapshot, asks) = match (question, asked.character_look.as_deref()) {
         (None, None) if target_shot.is_some() => {
             video_timeline::prepare_snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, target_shot.as_deref()).map_err(Refusal)?;
@@ -4381,7 +4415,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             (digest, snapshot, None)
         }
     };
-    let doc = Doc::asked(&project.folder, &written).map_err(Refusal)?;
+    let doc = workflows::asked(&api, &project.folder, &written).map_err(Refusal)?;
     let target = Target { on, hub, any };
     let lock = project.folder.lock().map_err(Refusal)?;
     let stand = doc.stand(&lock);
@@ -4487,6 +4521,11 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             say(doc.nothing_to_make(i));
             continue;
         }
+        if let Some(why) = asset.refusal() {
+            say(why.message.clone());
+            first.get_or_insert(why);
+            continue;
+        }
         if n > 1 && asked.seeds.is_empty()
             && let Some(fixed_seed) = doc.inputs_of(i).get("seed").and_then(Value::as_u64)
         {
@@ -4516,6 +4555,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             pickup: pickup.clone(),
             chat: chat.clone(),
             character_look: asked.character_look.clone(),
+            with: asked.with.clone(),
             video_shot: asked.video_shot.clone(),
             video_span: asked.video_span.clone(),
             seed: asked.seeds.get(idx as usize).copied(),
@@ -4728,6 +4768,14 @@ async fn retry(
     if prompt.asked.shot.is_some() {
         return Err(shot_again());
     }
+    // Another tool's take of a box: with that tool again, whatever the box is made with. One canceled left no version to read it from.
+    let seed = crate::runs::asked(&row, &prompt).and_then(|sent| sent.input.get("seed")?.as_u64());
+    if let Some(asked) = prompt.asked.with {
+        let gone = || Refusal(Error::new(Kind::NotFound, "asset_unknown", format!("The box {name} was for isn't in this project any more.")));
+        let named = project.folder.written().map_err(Refusal)?.boxes.into_iter().find(|held| held.id == asked.box_id).ok_or_else(gone)?.name;
+        let again = Runs { seeds: seed.into_iter().collect(), rewriter: prompt.asked.rewriter, with: Some(asked.with), ..chat_work::runs(vec![named], 1, vec![]) };
+        return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, again).await?)).into_response());
+    }
     let lock = project.folder.lock().map_err(Refusal)?;
     let made = lock.assets.values().find_map(|held| {
         let version = held.versions.iter().find(|version| (version.is_failed() || version.stopped()) && version.run == Some(row.number));
@@ -4754,7 +4802,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false };
+        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false, with: None };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -5744,8 +5792,12 @@ pub(super) struct Asking {
 impl Asking {
     /// `folder` as it stands, each box as a render of it would be asked. None: it can't be read.
     pub(super) fn of(api: &Api, folder: &Folder) -> Option<Self> {
+        Self::of_written(api, folder, folder.written().ok()?)
+    }
+
+    /// The same, `folder`'s boxes being `written`.
+    pub(super) fn of_written(api: &Api, folder: &Folder, mut written: written::Written) -> Option<Self> {
         let lock = folder.lock().ok()?;
-        let mut written = folder.written().ok()?;
         for held in &mut written.boxes {
             // A timeline that can't be rendered yet leaves its box as it is.
             let _ = video_timeline::shoot(api, held);
@@ -5787,12 +5839,16 @@ impl Asking {
     fn with_call<T>(&self, name: &str, package: &Package, function: &str, inspect: impl FnOnce(binder::Call<'_>) -> T) -> Option<T> {
         let i = find(&self.doc, name).ok()?;
         let callable = package.callable(function)?;
-        let (fields, reserved, title, tool) = (self.doc.inputs_for(i, &callable), package.reserved(), package.title(), self.doc.target(i));
+        let enhanced = self.doc.enhanced_in_force(i, &self.stand);
+        let mut fields = self.doc.inputs_for(i, &callable);
+        if enhanced.is_none() {
+            fields = self.doc.told_fields(i, fields);
+        }
+        let (reserved, title, tool) = (package.reserved(), package.title(), self.doc.target(i));
         let gone = BTreeSet::new();
         let call = binder::Call {
             name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc: &self.doc,
-            own: Some(i), lock: &self.lock, stand: &self.stand, gone: &gone, pickup: None, inline: &[],
-            enhanced: self.doc.enhanced_in_force(i, &self.stand),
+            own: Some(i), lock: &self.lock, stand: &self.stand, gone: &gone, pickup: None, inline: &[], enhanced,
         };
         Some(inspect(call))
     }
@@ -6757,7 +6813,7 @@ impl Walk {
             // With `any`, or none placed yet, where isn't known.
             let Some(machine @ On::Machine(_)) = machine else { continue };
             let with = reading.doc.target(job.node);
-            if api::calcifer::tool::is_auto(&with) {
+            if api::calcifer::tool::is_auto(&with) || asset.refused.is_some() {
                 continue;
             }
             let wanted = Wanted { machine, hub: target.hub.clone(), with, kind: asset.kind.clone(), made: asset.made.clone(), ask: ask.id.clone(), asset: asset.name.clone() };
@@ -8414,6 +8470,9 @@ impl Walk {
                         .remedy(format!("{again}, take {of} out of {name}, or bring the file back from a computer that still has it.")));
                 }
             }
+            if let Some(why) = doc.assets[i].refusal() {
+                return Err(why);
+            }
             let with = doc.target(i);
             let is_auto = api::calcifer::tool::is_auto(&with);
             let mut auto_plan: Option<crate::router::AutoRoutePlan> = None;
@@ -8519,7 +8578,8 @@ impl Walk {
             }
             // What it outputs says what `defaults` fill, and so its key: planned again knowing that.
             // Never record a concrete routed tool's tags/makes under multi-kind `cozy/auto`.
-            if !is_auto && read_tags(doc, self.folder(), lock, i, &package) {
+            let first = || self.project.walker.lock().expect("walker lock").declared.insert(key.clone());
+            if !is_auto && read_tags(doc, self.folder(), lock, i, &package, self.host.installed(&package.name), first) {
                 self.project.walker.lock().expect("walker lock").again.insert(key.clone());
                 return Ok(());
             }
@@ -8595,6 +8655,15 @@ impl Walk {
             };
             if let Some(why) = self.refused_as_bound(&as_typed, &package, &maker.function, lock) {
                 return Err(Error::new(Kind::Validation, "invalid_request", why.message));
+            }
+            // A checkpoint that was chosen is never left for another one: what it can't make with it is said, and nothing is sent.
+            let lacks = {
+                let walker = self.project.walker.lock().expect("walker lock");
+                let models = walker.quotables.get(&key).map(|job| job.models.as_slice()).unwrap_or_default();
+                models.iter().find(|model| !model.lacks.is_empty()).map(|model| (model.model.clone(), model.lacks.join(" and ")))
+            };
+            if let Some((model, parts)) = lacks {
+                return Err(Error::new(Kind::Validation, "model_choice_unloadable", format!("{name}: {model} has no {parts}, which this needs.")).remedy("Choose another checkpoint under Models & LoRAs, or take this one off."));
             }
             // Two-layer memoized prompt enhancement (cl-1454 Phase 1B, cl-1629):
             // Owner decision (2026-12-25): prompt enhancement is ON by default for all image/video
@@ -8751,7 +8820,7 @@ impl Walk {
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
-                                    if !pickup_adds_inferable {
+                                    if !pickup_adds_inferable && next.take.as_ref().is_none_or(|take| take.with.is_none()) {
                                         let _ = vlm_routes::persist_enhanced_prompt(
                                             self.folder(),
                                             &name,
@@ -8821,6 +8890,9 @@ impl Walk {
             let pasted = next.take.as_ref().and_then(|take| take.chat.as_ref()).map_or(&[][..], |asked| &asked.pasted);
             let marked = chat.and_then(|prompt| Some((prompt, chat::marked(&self.project.id, doc, i, prompt, pasted, &reserved)?)));
             let mut fields = std::borrow::Cow::Borrowed(&fields);
+            if active_enhanced.is_none() {
+                fields = std::borrow::Cow::Owned(doc.told_fields(i, fields.into_owned()));
+            }
             if let Some((prompt, marked)) = &marked {
                 fields.to_mut().insert((*prompt).to_owned(), marked.text.clone().into());
             }
@@ -8839,6 +8911,7 @@ impl Walk {
                 selected_references: selected_references.clone(),
                 omitted_references: omitted_references.clone(),
                 shot: None,
+                with: take_with::kept(doc, i, next.take.as_ref(), &model_key, active_enhanced.as_ref()),
             };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
@@ -8999,7 +9072,7 @@ impl Walk {
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
             let created_at_ms = next.take.as_ref().and_then(|take| take.created_at_ms).or_else(|| Some(now_ms()));
-            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, selected_references, omitted_references, ..Default::default() };
+            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), with: next.take.as_ref().and_then(|take| Some(take.with.as_ref()?.tool.clone())), routed: routed_provenance, inferred_params, selected_references, omitted_references, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
@@ -9016,6 +9089,7 @@ impl Walk {
                 // Else the seed its draft was predicted with (cl-1123): the request its machine made ready is the one it is sent, and
                 // that item stays listed for it, whatever the box is guessed as before it is sent.
                 version.seed = Some(tried.unwrap_or_else(|| {
+                    if version.with.is_some() { return new_seed() }
                     self.host.api().machines.lists.taking(&self.folder().dir.to_string_lossy(), &name);
                     self.project.take_draft_seed(&name)
                 }));

@@ -740,6 +740,17 @@ pub struct AskedPrompt {
     /// The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shot: Option<String>,
+    /// The box it makes a take of with another tool than that box's own: asked again there, with the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<AskedWith>,
+}
+
+/// A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AskedWith {
+    pub box_id: String,
+    pub with: project::With,
 }
 
 impl AskedPrompt {
@@ -750,6 +761,7 @@ impl AskedPrompt {
             && self.selected_references.is_empty()
             && self.omitted_references.is_empty()
             && self.shot.is_none()
+            && self.with.is_none()
     }
 }
 

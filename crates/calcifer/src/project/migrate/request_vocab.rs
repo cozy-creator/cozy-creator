@@ -3,6 +3,7 @@
 //! an existing picture or latent `denoise`, as `strength` is a LoRA's weight (Paul, 2026-12-21).
 //! Step 3 splits H3's `audio`, which some builds of 2026-12-25 had, into its two switches (cr-611).
 //! Step 4 calls H3's quickest `quality` `fast`, which was `draft` (xs-222).
+//! Step 5 has a box name its model instead of one of its functions (cl-1912).
 //! The stamp counts the steps a document is written after. It travels with the document and
 //! frozen asks, unlike local SQLite metadata or the undo history (evicted after 200 edits).
 use std::collections::{BTreeMap, HashMap};
@@ -18,7 +19,7 @@ use crate::project::{
 
 const TAG: &str = "migration:request_vocab_v1";
 const VOCAB: &str = "request_vocab";
-const CURRENT: u64 = 4;
+const CURRENT: u64 = 5;
 
 impl Written {
     /// How many renaming steps its fields are written after: 0 before xs-282.
@@ -136,6 +137,12 @@ fn plain(tool: &str) -> &str {
     path.strip_prefix("_/").unwrap_or(path)
 }
 
+/// The built-in model whose boxes' words lead to the function `tool` names.
+pub(in crate::project) fn model_of(tool: &str) -> Option<&str> {
+    let (package, function) = plain(tool).rsplit_once('/')?;
+    api::workflow::Workflows::builtin(package)?.leads(function).then_some(package)
+}
+
 struct Boxes {
     after: Written,
     names: Vec<String>,
@@ -179,6 +186,10 @@ fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
             needs_stamp = true;
         }
         needs_stamp |= default_quality && held.get("quality").is_none() && makes.get(plain(&tool)).is_some_and(|kind| kind == "video");
+        if step < 5 && let Some(model) = model_of(&tool) {
+            held.set("tool", model.into());
+            needs_stamp = true;
+        }
         if needs_stamp { names.push(held.name.clone()); }
     }
     Boxes { after, names, defaults: default_quality, warnings }

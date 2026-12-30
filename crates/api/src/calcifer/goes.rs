@@ -729,7 +729,12 @@ fn sentence(text: &str) -> String {
 
 /// `template` with each `{name}` as `of` says it. A line whose names all come to nothing has "N/A" in their place.
 fn filled(template: &str, of: impl Fn(&str) -> String) -> String {
-    let line = |line: &str| {
+    filled_lines(template, of).map(|(line, said)| if said { line } else { format!("{line} N/A") }).collect::<Vec<_>>().join("\n")
+}
+
+/// Each line of `template` with each `{name}` as `of` says it, and whether any of them says something.
+pub(crate) fn filled_lines(template: &str, of: impl Fn(&str) -> String) -> impl Iterator<Item = (String, bool)> {
+    template.lines().map(move |line| {
         let (mut out, mut rest, mut said) = (String::new(), line, false);
         while let Some((before, after)) = rest.split_once('{') {
             let Some((name, after)) = after.split_once('}') else { break };
@@ -740,10 +745,8 @@ fn filled(template: &str, of: impl Fn(&str) -> String) -> String {
             rest = after;
         }
         out.push_str(rest);
-        let out = out.trim_end();
-        if said { out.to_owned() } else { format!("{out} N/A") }
-    };
-    template.lines().map(line).collect::<Vec<_>>().join("\n")
+        (out.trim_end().to_owned(), said)
+    })
 }
 
 #[cfg(test)]
