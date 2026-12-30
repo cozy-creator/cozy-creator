@@ -4187,7 +4187,12 @@ no_enhance?: boolean,
 /**
  * Made with this tool and these fields in place of all the box's own, which stay as they are: one box's.
  */
-with?: With | null, };
+with?: With | null,
+/**
+ * One box's draft, by its id: its takes are made of this one, whichever is open. Once one of them has landed and none is on its way, the draft is
+ * gone, unless it was changed since.
+ */
+draft?: string | null, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -4454,6 +4459,10 @@ character_look?: string | null,
  * What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
  */
 with?: With | null,
+/**
+ * The draft it's made of (`Runs::draft`), which stays while it's on its way.
+ */
+draft?: string | null,
 /**
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */
