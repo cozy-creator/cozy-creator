@@ -737,7 +737,8 @@ export class Client {
 
   /** An upscale discarded, or with `back` beside its take again. */
   moveUpscale(id: string, name: string, upscale: string, back = false): Promise<unknown> {
-    return this.write(back ? "POST" : "DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, back ? {} : undefined)
+    if (back) return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, {})
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, undefined)
   }
 
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
