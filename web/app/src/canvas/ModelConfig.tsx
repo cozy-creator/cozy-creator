@@ -6,7 +6,7 @@ import { useSignal } from "../ui/signal"
 import type { Tool } from "../api/calcifer"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { useCanvasStore, useElement } from "./context"
-import { modelChoiceLabel, type PickerSlot, slotsOf, withTriggers } from "./ModelPicker"
+import { modelChoiceLabel, type PickerSlot, slotsOf, usedSlotsOf, withTriggers } from "./ModelPicker"
 import { insertAtCaret } from "./triggers"
 import "./ModelConfig.css"
 
@@ -24,11 +24,13 @@ function rowsOf(value: unknown, slot: string, declared: PickerSlot | undefined):
   return [...primary, ...entries(held.lora).flatMap((adapter, index) => typeof adapter.ref === "string" ? [{ ref: adapter.ref, slot, lora: true, strength: adapter.strength, at: { slot, index } }] : [])]
 }
 
-/** All explicit user-configured model and LoRA override rows for a box. */
+/** The model and LoRA override rows of a box that its next render uses. */
 export function activeModelRows(store: CanvasStore, name: string, _view: NodeRecord | undefined, tool: Tool | undefined): Row[] {
-  const slots = slotsOf(tool)
+  const all = slotsOf(tool)
+  const used = new Set(usedSlotsOf(store, name, tool).map((slot) => slot.slot))
+  const slots = all.filter((slot) => slot.hidden || used.has(slot.slot))
   const models = entryOf(store.valueOf(name, "models"))
-  const chosen = new Set(slots.map((slot) => slot.slot))
+  const chosen = new Set(all.map((slot) => slot.slot))
   const rows = [
     ...slots.flatMap((slot) => rowsOf(models[slot.slot], slot.slot, slot)),
     ...Object.entries(models).filter(([key]) => !chosen.has(key)).flatMap(([key, value]) => rowsOf(value, key, undefined)),
