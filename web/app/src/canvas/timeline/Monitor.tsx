@@ -72,7 +72,7 @@ export function Monitor({ preview, layout, empty }: { preview: Preview; layout: 
       <canvas ref={still} className={drawn ? "" : "off"} />
       {/* One for the box, there only while it holds its slot: what plays is whatever it holds now. */}
       <div ref={holder} className={`tl-video ${videoReady ? "" : "off"}`} />
-      {empty && <p className="tl-empty">Drop videos and images on the timeline</p>}
+      {empty && <p className="tl-empty">Drag a video or picture onto the timeline, or click one</p>}
       {unmade && clip && <p className="tl-empty">{clip.name ?? named(clip)} isn't made yet</p>}
       {failed && <p className="tl-empty">{failed}</p>}
     </div>

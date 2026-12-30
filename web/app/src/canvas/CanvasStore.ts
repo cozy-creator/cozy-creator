@@ -4597,11 +4597,13 @@ export class CanvasStore {
     if (made) this.ports.openHere(made)
   }
 
-  /** A new video beside the Timeline `name`, with the model the newest video has. Its name. */
-  addShot(name: string): string | undefined {
-    const tool = this.modelOf("video")
-    if (!tool) return void this.note("No model for videos is installed")
-    return this.placeBeside(name, asKind(tool, "video"), "Shot")
+  /** A new video beside the Timeline `name`, with the model the newest video has, `seconds` long. Its name. */
+  addShot(name: string, seconds?: number): string | undefined {
+    const model = this.modelOf("video")
+    if (!model) return void this.note("No model for videos is installed")
+    const tool = asKind(model, "video")
+    const lasts = tool.fields.find((field) => field.role === "duration")
+    return this.placeBeside(name, tool, "Shot", seconds && lasts ? { [lasts.field]: seconds } : {})
   }
 
   /** Focus goes from the Timeline `name` to `shot`'s box, which leads back to where it was. */

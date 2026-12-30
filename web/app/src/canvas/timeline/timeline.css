@@ -6,6 +6,176 @@
   grid-column: 1;
   grid-row: 2;
 }
+/* The project's videos and pictures beside the film, the timeline under both. */
+.card.focus-card.edits:has(> .tl-assets) {
+  grid-template-columns: auto minmax(0, 1fr) var(--takes-rail-w);
+}
+.card.focus-card.edits.has-no-takes:has(> .tl-assets) {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.focus-card.edits:has(> .tl-assets) > .focus-viewer {
+  grid-column: 2;
+}
+.focus-card.edits:has(> .tl-assets) > .tl {
+  grid-column: 1 / 3;
+}
+.focus-viewport .focus-card.edits:has(> .tl-assets) > .here-side {
+  grid-column: 3;
+}
+.tl-assets {
+  position: relative;
+  grid-column: 1;
+  grid-row: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line2);
+  border-radius: var(--round2);
+  background: var(--panel);
+  font-size: var(--body);
+}
+.tl-assets.folded {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.tl-assets .tb {
+  height: 34px;
+  padding: 0 8px;
+}
+.tl-assets > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.tl-new {
+  flex: none;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.tl-new > button {
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 2px dashed var(--line2);
+  border-radius: 8px;
+  background: none;
+  color: var(--ink);
+  font-size: inherit;
+}
+.tl-new > button:hover {
+  border-color: var(--ember);
+}
+.tl-assets .field {
+  flex: none;
+  width: 100%;
+  height: 36px;
+  font-size: inherit;
+}
+.tl-kinds {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 15px;
+}
+.tl-kind {
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: none;
+  color: var(--mute);
+  font: inherit;
+}
+.tl-kind[aria-pressed="true"] {
+  border-color: var(--ember);
+  background: color-mix(in srgb, var(--ember) 14%, transparent);
+  color: var(--ink);
+}
+.tl-kinds select {
+  height: 28px;
+  margin-left: auto;
+  border: 0;
+  background: none;
+  color: var(--mute);
+  font: inherit;
+}
+.tl-assets-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+.tl-widen {
+  position: absolute;
+  top: 0;
+  right: -6px;
+  bottom: 0;
+  width: 12px;
+  cursor: ew-resize;
+  touch-action: none;
+}
+.tl-one {
+  position: absolute;
+  left: 0;
+  top: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: 15px / 1.4 var(--mono);
+  text-align: left;
+  cursor: grab;
+}
+.tl-one-picture {
+  position: relative;
+  display: block;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--stage);
+}
+.tl-one-picture img,
+.tl-one-picture video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.tl-one:hover .tl-one-picture {
+  box-shadow: 0 0 0 2px var(--select);
+}
+.tl-one-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tl-used,
+.tl-lasts {
+  position: absolute;
+  z-index: 1;
+  padding: 0 6px;
+  border-radius: 10px;
+  color: #fff;
+  font: 13px / 20px var(--sans);
+}
+.tl-used {
+  left: 4px;
+  top: 4px;
+  background: #33502f;
+}
+.tl-lasts {
+  right: 4px;
+  bottom: 4px;
+  background: var(--veil);
+}
 .focus-card.edits > .image-controls {
   grid-row: 3;
 }
@@ -351,18 +521,28 @@
   margin-top: 8px;
   touch-action: none;
 }
-.tl-hint {
+/* Where the next clip goes: an invitation, part of no film. */
+.tl-slot {
   position: absolute;
-  inset: 0;
-  margin: 0;
+  left: 0;
+  top: 0;
+  height: 100px;
   display: flex;
   align-items: center;
-  padding: 0 14px;
-  border: 1px dashed var(--line2);
-  border-radius: 6px;
+  justify-content: center;
+  border: 2px dashed var(--line2);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--field) 50%, transparent);
   color: var(--mute);
-  font-size: 18px;
-  pointer-events: none;
+  cursor: pointer;
+}
+.tl-slot .icon {
+  width: 22px;
+  height: 22px;
+}
+.tl-slot:hover {
+  border-color: var(--ember);
+  color: var(--ink);
 }
 .tl-clip {
   position: absolute;

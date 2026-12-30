@@ -1,18 +1,21 @@
 import { type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useConnection } from "../../app/Connection"
+import { loadAssetsOpen, saveAssetsOpen } from "../../app/view"
 import type { ClipNow } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
+import { Menu } from "../../ui/Menu"
 import { say } from "../../ui/notes"
 import { percentOf } from "../../panels/format"
 import { useSignal } from "../../ui/signal"
 import type { DropTarget } from "../CanvasStore"
-import { LET_GO, type LetGo } from "../carry"
+import { carriedAt, LET_GO, type LetGo } from "../carry"
 import { useCanvasStore, useElement } from "../context"
 import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
 import { valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
 import { mergeValue } from "../words"
+import { AssetsPanel } from "./AssetsPanel"
 import { boxOf, clipOf, frameAt, indexAt, isStill, lay, mention, moved, named, plannedOf, type Placed, split, timecode, trimmedIn, trimmedOut, wire, withPlans, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
@@ -20,8 +23,11 @@ import { Preview } from "./Preview"
 import "./timeline.css"
 
 const NONE: ClipNow[] = []
-/** Room past the last clip, to drop after it. */
-const ROOM_AFTER = 48
+/** The place for the next clip, past the last one: an invitation, in no film. */
+const SLOT = 132
+/** An empty Timeline shows this long, in slots of a shot each. */
+const EMPTY_S = 15
+const SLOT_S = 5
 /** The clips part this far for what's being dragged in. */
 const GAP = 64
 const MOST_ZOOM = 64
@@ -269,7 +275,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   )
 
   const total = useMemo(() => lay(clips, fps, 1).frames, [clips, fps])
-  const fit = total > 0 ? Math.max(1, room - ROOM_AFTER) / total : 1
+  const fit = total > 0 ? Math.max(1, room - SLOT) / total : Math.max(1, room) / (EMPTY_S * fps)
   const scale = frozen ?? fit * zoom
   const shown = useMemo(() => (lift ? moved(clips, lift.from, lift.to) : clips), [clips, lift])
   const layout = useMemo(() => lay(shown, fps, scale), [shown, fps, scale])
@@ -526,16 +532,39 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     [preview, resolveName, store],
   )
 
-  /** A new video behind the selected clip, else at the end. */
-  const addShot = useCallback(() => {
-    const targetName = resolveName()
-    const shot = targetName && store.addShot(targetName)
-    if (!shot) return
-    const now = current.current
-    const at = selected === null || !now[selected] ? now.length : selected + 1
-    commit([...now.slice(0, at), clipOf(store, shot, fps) ?? { clip: mention(shot), name: shot }, ...now.slice(at)])
-    setSelected(at)
-  }, [commit, fps, resolveName, selected, store])
+  /** `clip` behind the selected one, else at the end. */
+  const putBehind = useCallback(
+    (clip: ClipNow, after: number | null) => {
+      const now = current.current
+      const at = after === null || !now[after] ? now.length : after + 1
+      commit([...now.slice(0, at), clip, ...now.slice(at)])
+      setSelected(at)
+    },
+    [commit],
+  )
+  const addShot = useCallback(
+    (after: number | null, seconds?: number) => {
+      const targetName = resolveName()
+      const shot = targetName && store.addShot(targetName, seconds)
+      if (shot) putBehind(clipOf(store, shot, fps) ?? { clip: mention(shot), name: shot }, after)
+    },
+    [fps, putBehind, resolveName, store],
+  )
+  const addHeld = useCallback(
+    (held: string) => {
+      const clip = clipOf(store, held, fps)
+      if (clip) putBehind(clip, selected)
+    },
+    [fps, putBehind, selected, store],
+  )
+  const [assetsOpen, setAssetsOpen] = useState(() => !written.length || loadAssetsOpen())
+  const toggleAssets = () => {
+    saveAssetsOpen(!assetsOpen)
+    setAssetsOpen(!assetsOpen)
+  }
+  const firstAsset = useRef<HTMLButtonElement>(null)
+  const [slotMenu, setSlotMenu] = useState<{ x: number; y: number } | null>(null)
+  const closeSlotMenu = useCallback(() => setSlotMenu(null), [])
 
   const target = useMemo<DropTarget>(() => ({ over: (_, x) => setCaret(indexAt(place.current, xAt(x))), drop: putIn }), [putIn, xAt])
   useEffect(() => {
@@ -550,11 +579,17 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       putIn([load.name], x)
     }
     held.addEventListener(LET_GO, heard)
+    const over = carriedAt.subscribe(() => {
+      const at = carriedAt.get()
+      const rect = held.getBoundingClientRect()
+      setCaret(at && at.x >= rect.left && at.x <= rect.right && at.y >= rect.top && at.y <= rect.bottom ? indexAt(place.current, xAt(at.x)) : null)
+    })
     return () => {
+      over()
       store.dropTargets.delete(held)
       held.removeEventListener(LET_GO, heard)
     }
-  }, [store, target, putIn])
+  }, [store, target, putIn, xAt])
   // Nothing's being dragged over it any more.
   const hot = Boolean(view?.ui.hot)
   useEffect(() => {
@@ -621,6 +656,33 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const pulled = trim ? layout.placed[trim.index] : undefined
   return (
     <>
+      <AssetsPanel name={name} clips={clips} open={assetsOpen} toggle={toggleAssets} first={firstAsset} onAdd={addHeld} onNewShot={() => addShot(selected, SLOT_S)} />
+      {slotMenu && (
+        <Menu x={slotMenu.x} y={slotMenu.y} label="Add a clip" close={closeSlotMenu}>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setSlotMenu(null)
+              setSelected(null)
+              setAssetsOpen(true)
+              requestAnimationFrame(() => firstAsset.current?.focus())
+            }}
+          >
+            Choose an asset
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setSlotMenu(null)
+              addShot(null, SLOT_S)
+            }}
+          >
+            Make a new shot, {SLOT_S} s
+          </button>
+        </Menu>
+      )}
       <FocusFrame aspect={aspect} zooms={false} under={<Transport playback={preview} frames={layout.frames} fps={fps} />}>
         <div className="tl-player" style={{ aspectRatio: aspect }} tabIndex={-1} onKeyDown={key}>
           <Monitor preview={preview} layout={layout} empty={!clips.length} />
@@ -633,10 +695,6 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       </FocusFrame>
       <div ref={box} className="tl canvas-control" data-drop-target="" tabIndex={0} aria-label="Timeline" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
         <div className="tl-bar" role="toolbar" aria-label="Timeline tools">
-          <button type="button" className="tb" title="Adds a new video to the timeline" onClick={addShot}>
-            <Icon name="plus" />
-            Add a shot
-          </button>
           <button type="button" className="tb" title="Opens this clip's box (Enter, or double-click the clip)" disabled={selected === null || !clips[selected] || !store.get(boxOf(clips[selected]))} onClick={() => selected !== null && open(selected)}>
             Open
           </button>
@@ -659,9 +717,9 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
           </button>
         </div>
         <div ref={scroller} className="tl-scroll">
-          <div ref={track} className="tl-track" style={{ width: Math.max(room, layout.width + ROOM_AFTER + (caret === null ? 0 : GAP)) }}>
+          <div ref={track} className="tl-track" style={{ width: Math.max(room, layout.width + SLOT + (caret === null ? 0 : GAP)) }}>
             <div className="tl-rail" onPointerDown={scrub}>
-              <Ruler frames={layout.frames} scale={layout.scale} width={layout.width} fps={fps} from={seen.from} to={seen.to} />
+              <Ruler frames={layout.frames || EMPTY_S * fps} scale={layout.scale} width={layout.width || room} fps={fps} from={seen.from} to={seen.to} />
             </div>
             <div className={`tl-clips ${trim || rescaled ? "pulling" : ""}`} onPointerDown={scrub}>
               {layout.placed.map((held) => (
@@ -677,7 +735,22 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
                   onHandle={onHandle}
                 />
               ))}
-              {!clips.length && <p className="tl-hint">Drop videos and pictures here, or add a shot</p>}
+              {(clips.length ? [layout.width + (caret !== null ? GAP : 0)] : Array.from({ length: EMPTY_S / SLOT_S }, (_, n) => n * SLOT_S * fps * scale)).map((x) => (
+                <button
+                  key={x}
+                  type="button"
+                  className="tl-slot"
+                  aria-label="Add a clip"
+                  style={{ transform: `translateX(${x + 3}px)`, width: (clips.length ? SLOT : SLOT_S * fps * scale) - 6 }}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    const at = event.currentTarget.getBoundingClientRect()
+                    setSlotMenu({ x: at.left + 12, y: at.top + 12 })
+                  }}
+                >
+                  <Icon name="plus" />
+                </button>
+              ))}
               {caret !== null && <i className="tl-caret" style={{ transform: `translateX(${caret < layout.placed.length ? layout.placed[caret].x : layout.width}px)` }} />}
             </div>
             {pulled && trim && (
