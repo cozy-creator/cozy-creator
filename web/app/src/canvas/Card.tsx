@@ -84,12 +84,13 @@ function renderMediaInFrame(
 ): ReactNode {
   const { view, name, width, vm, renderInFrame, toggleCrop, clearEditFrame } = ctx
   const pill = options.savedFramePill ?? null
+  const file = shownOf(view)
   return (
     <FocusFrame
       aspect={vm.frameAspect}
       pixels={vm.framePixels}
       fitted={options.fitted ?? true}
-      zooms
+      zooms={Boolean(file && !file.absent && (file.field === "image" || file.field === "video")) || Boolean(vm.editing && view.asset?.tool)}
       full={options.full ?? false}
       cropping={options.cropping ?? false}
       under={options.under}
@@ -333,7 +334,6 @@ const CardBody = memo(function CardBody({
     cropping,
     editTargetImg,
     pictureInFrame: store.pictureInFrame(name),
-    draftCount: cardDrafts.length,
     hasRefs: focusRefs.length > 0,
   })
 
@@ -417,7 +417,6 @@ const CardBody = memo(function CardBody({
           canCrop={vm.canCrop}
           saving={vm.saving}
           cropping={vm.isCropping}
-          editMode={vm.editMode}
           onToggleCrop={toggleCrop}
           actionsSlot={actionsSlot}
         />

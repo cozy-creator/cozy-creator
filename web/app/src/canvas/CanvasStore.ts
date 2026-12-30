@@ -67,7 +67,7 @@ import { homesFor } from "./homes"
 import { seen as clearNow } from "./room"
 import { counted, pastedAfter, type Pasted, pastedOf } from "./pasted"
 import { chatField, type Turn, turnsOf, wentOn } from "./chat"
-import { fieldsOf, fullRows, heldTo, isEdit, mainText, startingFields } from "./controls"
+import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
   angleOf,
   baseOf,
@@ -145,7 +145,6 @@ import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
   addOnsOn,
-  comingOff,
   goingOn,
   hiddenFieldsClearedOnSwitch,
   holdsPictures,
@@ -1148,12 +1147,17 @@ export class CanvasStore {
   /** The shape a render makes while none is set: the one the words ask for, else its own. */
   private autoOf(rec: NodeRecord): { ratio?: number; from?: string; unread?: boolean } {
     const usual = this.usualShapeOf(rec)
-    const control = rec.asset && fieldsOf(rec.asset, this.tools.get()).find((held) => held.type === "shape")
+    const fields = rec.asset ? fieldsOf(rec.asset, this.tools.get()) : []
+    const control = fields.find((held) => held.type === "shape")
     const mode = resolveEnhancerMode(valueIn(rec, "rewriter"), this.rewriter)
     if (!usual.ratio || !control?.inferable || mode === "off") return usual
     const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
     const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
-    if (!rewrite) return { ...usual, unread: true }
+    if (!rewrite) {
+      // While what's typed is unread, the frame stays as the words before it had it, and the prompt where it is.
+      const typing = !usual.from && rec.ui.autoFrom === "your words" && textsIn(valueIn(rec, mainText(fields)?.field ?? "")).some((text) => text.trim())
+      return typing && rec.ui.auto ? { ratio: heldTo(control, rec.ui.auto), from: rec.ui.autoFrom, unread: true } : { ...usual, unread: true }
+    }
     const read = ratioOf(rewrite.inferred_params?.[control.field])
     return read ? { ratio: heldTo(control, read), from: "your words" } : usual
   }
@@ -4585,19 +4589,6 @@ export class CanvasStore {
     )
   }
 
-  takeToolOff(name: string) {
-    const rec = this.get(name)
-    if (!rec?.asset || isEdit(rec.asset)) return
-    const key = rec.localName
-    this.setDrafts(rec.id, EMPTY_NODE_DRAFTS, [])
-    void this.keepDrafts(rec.id)
-    void this.save(key)
-    const before = rec.asset.tool ?? ""
-    const known = lookupTool(this.tools.get(), before, rec.asset.kind)
-    const word = known ? toolName(known) : isAutoTool(before) ? "Auto" : "the tool"
-    this.retool(rec.id, key, comingOff(rec.asset, valuesOf(rec), known), `Took ${word} off ${name}`)
-  }
-
   private retool(id: NodeId, key: string, step: ToolStep, words: string): void {
     const edit = this.stepNode(key, words)
     const touched = new Set([...Object.keys(step.fields), ...Object.keys(step.row.fields ?? {})])
@@ -4615,7 +4606,6 @@ export class CanvasStore {
         },
       },
     )
-    if (!step.row.tool) this.patchUiById(id, { hereWords: undefined })
     this.reshape(key)
   }
 

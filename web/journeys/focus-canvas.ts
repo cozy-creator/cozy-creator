@@ -136,6 +136,36 @@ test("Undo in Focus takes back the box's own edits, its model too, and on the ca
   }
 })
 
+test("a box is never an empty page in Focus: its model picked, undone and back, it asks for one or shows its words", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("never-empty", info)
+  const scratch = createScratchProject("never_empty")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, "shore:\n  kind: image\n")
+    await page.goto(scratch.url)
+    await waitForCanvasReady(page)
+    const { focus, prompt, model, leave } = await opened(page, "shore")
+    await expect(model).toHaveAccessibleName("Model: Choose a model")
+    await model.click()
+    await focus.locator(`[data-tool-option="${OTHER_IMAGE_MODEL}"]`).click()
+    await expect(prompt).toBeVisible()
+    await expect(focus.locator("[data-take-draft]")).toHaveCount(1)
+    await leave()
+    await undo(page).click()
+    await expect(model).toHaveAccessibleName("Model: Choose a model")
+    await expect(focus.locator("[data-take-draft]")).toHaveCount(0)
+    await shots.snap(page, "asks_for_a_model")
+    await redo(page).click()
+    await expect(prompt).toBeVisible()
+    await expect(focus.getByRole("button", { name: "Render", exact: true })).toBeVisible()
+    await shots.snap(page, "its_words")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 test("each draft keeps its own words, after a reload too", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("drafts", info)

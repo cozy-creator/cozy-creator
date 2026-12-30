@@ -216,7 +216,7 @@ test("size and shape are read from the words, and what's set by hand counts", as
     // Nobody has read the words yet, so nothing says what they'll make.
     state.chosen = { aspect_ratio: "16:9", megapixels: 7.91015625 }
     await expect(corner).toHaveText("Auto")
-    await expect(size).toHaveText("Auto")
+    await expect(size).toHaveText("Auto MP")
     await prompt.click()
     await page.keyboard.type("A red lighthouse, wide, in 4K.")
     await expect(chips).toHaveText(["16:9", "8 MP"])
