@@ -96,6 +96,11 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
           await expect(panel).toHaveCount(0)
         }
         expect(await saved(/^Export without Shot_1$/, shut), "it goes on with its panel shut").toBe("1280,720,240")
+        // The page joins a changed timeline by itself as well: not the cut that an export has joined.
+        await expect.poll(() => node(scratch, "film").takes[0].number).toBe(2)
+        await page.waitForTimeout(2_000)
+        const cuts = JSON.parse(runCozy(["get", "film", "--takes", "--json"], scratch.projectDir)).nodes.film.takes
+        expect(cuts.map(({ width }: { width: number }) => width), "one cut for each size").toEqual([640, 1280])
 
         // Clip tools are a picked clip's. Taken out and brought back by Undo.
         await expect(page.getByRole("button", { name: "Delete clip" })).toHaveCount(0)

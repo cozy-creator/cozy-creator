@@ -329,6 +329,25 @@ describe("While a dropped file is on its way to Calcifer", () => {
       assert.deepEqual([saved, said(), row(), sent], [["film: files/film.mp4"], [], [], ["render film"]])
     })
 
+    it("waits for a film that's being put together already, and has it put together once", async () => {
+      const { isJoining } = exporting
+      read([film({ standing: "making" })])
+      press()
+      await settled()
+      assert.deepEqual([sent, row()], [[], ["edit film"]])
+      assert.equal(isJoining(store, "film"), true, "the page joins no second one")
+      read([film({ standing: "current", prefixes: [joined] })])
+      await settled()
+      assert.deepEqual([saved, sent, isJoining(store, "film")], [["film: files/film.mp4"], [], false])
+
+      read([film({ standing: "making", timeline: cut("net"), prefixes: [joined] })])
+      press({ look: lookOf(cut("net")) })
+      read([film({ standing: "making", timeline: cut("boat", "net"), prefixes: [joined] })])
+      assert.equal(isJoining(store, "film"), false, "a cut changed since is joined as ever")
+      read([film({ standing: "current", timeline: cut("boat", "net"), prefixes: [joined] })])
+      await settled()
+    })
+
     it("ends in a word when the cut that was asked for was never put together", async () => {
       press()
       await settled()

@@ -16,6 +16,7 @@ import { Thumb } from "../Media"
 import { displayAspect, isRatio, valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
 import { AssetsPanel, heldOf } from "./AssetsPanel"
+import { isJoining } from "./exportFilm"
 import { boxOf, broughtBack, clipAt, clockAt, clipOf, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, heldToTakes, indexAt, isCutNow, isStill, lay, mention, moved, named, plannedOf, type Placed, rulerLabel, split, trimmedIn, trimmedOut, withPlans, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
@@ -310,7 +311,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       joining.current = undefined
       // An empty cut has no film to make.
       const targetName = resolveName()
-      if (targetName && current.current.some((clip) => !clip.missing)) store.join(targetName)
+      if (targetName && current.current.some((clip) => !clip.missing) && !isJoining(store, targetName)) store.join(targetName)
     }, JOIN_MS)
   }, [cut, owed, coming, resolveName, store])
   useEffect(
@@ -318,7 +319,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       if (joining.current === undefined && !waits.current) return
       clearTimeout(joining.current)
       const targetName = resolveName()
-      if (targetName && current.current.some((clip) => !clip.missing)) store.join(targetName)
+      if (targetName && current.current.some((clip) => !clip.missing) && !isJoining(store, targetName)) store.join(targetName)
     },
     [resolveName, store],
   )

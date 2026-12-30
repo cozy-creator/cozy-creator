@@ -7,10 +7,17 @@ import type { CanvasStore, NodeId } from "../CanvasStore"
 import { isRenderAsked, sentFieldsOf } from "../state"
 import { type Film, filmOf, leftOut, lookOf } from "./model"
 
-/** The Timelines whose film is being exported. */
-export const exports = signal<ReadonlySet<NodeId>>(new Set())
+/** The Timelines whose film is being exported, each with how that film looks (`lookOf`) once that's known. */
+export const exports = signal<ReadonlyMap<NodeId, string | undefined>>(new Map())
 
-const hold = (id: NodeId, on: boolean) => exports.set(new Set([...exports.get()].filter((held) => held !== id).concat(on ? [id] : [])))
+const hold = (id: NodeId, look?: string) => exports.set(new Map(exports.get()).set(id, look))
+const over = (id: NodeId) => exports.set(new Map([...exports.get()].filter(([held]) => held !== id)))
+
+/** Whether an export is putting together the very cut that Timeline `name` has now: joined once more it would be there twice. */
+export function isJoining(store: CanvasStore, name: string): boolean {
+  const rec = store.get(name)
+  return Boolean(rec && exports.get().get(rec.id) === lookOf(rec.asset?.timeline))
+}
 
 const elsewhere = ({ machine }: MainFile) => new Error(machine ? `Its file is on ${machine}` : "Its file is on another computer")
 
@@ -19,11 +26,11 @@ const elsewhere = ({ machine }: MainFile) => new Error(machine ? `Its file is on
 function filmNow(store: CanvasStore, id: NodeId, look: string | undefined, signal: AbortSignal): Promise<Film> {
   return new Promise((done, refused) => {
     let joins = 0
-    let over = false
+    let ended = false
     let off = () => {}
     const end = (act: () => void) => {
-      if (over) return
-      over = true
+      if (ended) return
+      ended = true
       off()
       signal.removeEventListener("abort", stopped)
       act()
@@ -42,6 +49,7 @@ function filmNow(store: CanvasStore, id: NodeId, look: string | undefined, signa
         // Calcifer's answer to the join holds what was saved before it.
         if (isRenderAsked(rec) || sentFieldsOf(rec)) return
         look = lookOf(asset.timeline)
+        hold(id, look)
       }
       // It's there as soon as it's made, though a later cut may be on its way by then.
       const film = filmOf(asset, look)
@@ -50,6 +58,7 @@ function filmNow(store: CanvasStore, id: NodeId, look: string | undefined, signa
       if (film) return end(() => refused(elsewhere(film.main)))
       // Calcifer joins the cut a Timeline has: the one before it comes no more.
       if (look !== lookOf(asset.timeline)) return end(() => refused(new Error("It was changed before this film was put together. Export it again")))
+      if (!joins) return join()
       const why = asset.prefixes?.at(-1)?.failure ?? asset.failure
       if (why) return end(() => refused(why))
       if (joins < 2) return join()
@@ -58,7 +67,9 @@ function filmNow(store: CanvasStore, id: NodeId, look: string | undefined, signa
     }
     signal.addEventListener("abort", stopped)
     off = store.sceneRevision.subscribe(see)
-    join()
+    // What's still being saved is saved before the join. A cut that's known may be on its way to a film already.
+    if (look === undefined) join()
+    else see()
   })
 }
 
@@ -71,7 +82,7 @@ export async function exportFilm(store: CanvasStore, client: Client, name: strin
   const now = () => store.getById(id)?.localName ?? name
   const save = ({ main }: VersionPrefix) => main && client.download(client.file(project, main.path), now())
   if (film?.main) return film.main.absent ? here(`${now()} wasn't exported`, elsewhere(film.main), { project }) : void save(film)
-  hold(id, true)
+  hold(id, look)
   try {
     const made = await exporting(name, project, store.signal, (signal) => filmNow(store, id, look, signal))
     save(made)
@@ -84,6 +95,6 @@ export async function exportFilm(store: CanvasStore, client: Client, name: strin
     if (tookBack(error)) return
     here(`${now()} wasn't exported`, error instanceof Error ? error : new ApiError(0, error as ErrorBody), { project })
   } finally {
-    hold(id, false)
+    over(id)
   }
 }
