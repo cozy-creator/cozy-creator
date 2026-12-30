@@ -323,6 +323,41 @@ async fn character_discard_non_approved_take_undo_and_redo_are_atomic() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_goes_when_it_is_said_to_and_comes_back_with_undo() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, ..) = stage_character_with_looks(root.path(), true).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
+    let routes = super::routes(&api).with_state(api.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let http = reqwest::Client::new();
+    let held = || project.folder.written().unwrap().get("Actor").unwrap().get("character").unwrap().clone();
+    let looks = || held()["looks"].as_array().unwrap().iter().map(|look| look["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let was = held();
+    let saves = async |character: &Value| http.patch(format!("{at}/assets/Actor")).json(&json!({"fields": {"character": character}})).send().await.unwrap().status();
+
+    let mut missing = was.clone();
+    missing["looks"].as_array_mut().unwrap().pop();
+    assert_eq!(saves(&missing).await, reqwest::StatusCode::BAD_REQUEST, "an older tab's list");
+    let mut default = was.clone();
+    default["looks"][0]["deleted"] = json!(true);
+    assert_eq!(saves(&default).await, reqwest::StatusCode::BAD_REQUEST);
+    let mut parent = was.clone();
+    parent["looks"].as_array_mut().unwrap().push(json!({"id": "scarf", "name": "Scarf", "takes": [], "sourceLookId": "winter", "prompt": ""}));
+    parent["looks"][1]["deleted"] = json!(true);
+    assert_eq!(saves(&parent).await, reqwest::StatusCode::BAD_REQUEST, "another is made from it");
+    assert_eq!(held(), was);
+
+    let mut gone = was.clone();
+    gone["looks"][1]["deleted"] = json!(true);
+    assert!(saves(&gone).await.is_success());
+    assert_eq!(looks(), ["Default"]);
+    assert!(http.post(format!("{at}/history/undo")).send().await.unwrap().status().is_success());
+    assert_eq!(held(), was, "with its takes");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn character_discard_approved_take_clears_approval_and_undo_restores() {
     let root = tempfile::tempdir().unwrap();
     let (api, project, _raw, ids, _faces) = stage_character_with_looks(root.path(), true).await;

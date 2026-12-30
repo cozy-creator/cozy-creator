@@ -143,7 +143,7 @@ import {
   type ToolStep,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf, pickedUpscale } from "./versions"
-import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
+import { edits, endTrimmed, listed as listedCharacter, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
 import { plainProject, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
@@ -4043,6 +4043,21 @@ export class CanvasStore {
   private numberOf(rec: NodeRecord, number: number): () => number {
     const file = this.files.get(rec.asset?.prefixes?.find((held) => held.number === number)?.main?.sha256)
     return () => file?.take ?? number
+  }
+
+  /** Look `id` of the Character `name` goes with its takes, one step to undo. */
+  dropLook(name: string, id: string) {
+    const rec = this.get(name)
+    const character = characterOf(valueIn(rec, "character"))
+    const look = character?.looks.find((held) => held.id === id)
+    if (!rec?.asset || !character || !look || id === "default") return
+    const key = rec.localName
+    const edit = this.stepNode(key, `Deleted the look ${look.name} of ${key}`)
+    const own = (rec.asset.prefixes ?? []).filter((take) => (take.failure ? take.character_look === id : look.takes.some((held) => held.id === take.id)))
+    for (const take of own) this.dropTake(key, take.number, edit)
+    const now = characterOf(valueIn(this.get(key), "character")) ?? character
+    this.patchUi(key, { characterLook: look.sourceLookId ?? "default", characterDraft: false, characterPreview: undefined, viewed: undefined })
+    this.putOn(key, { character: listedCharacter({ ...now, looks: now.looks.map((held) => (held.id === id ? { ...held, deleted: true } : held)) }) }, edit)
   }
 
   discardTake(name: string, number: number) {
