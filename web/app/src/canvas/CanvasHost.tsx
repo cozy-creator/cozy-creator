@@ -30,7 +30,7 @@ import { useFocusPrefetcher } from "./hooks/useFocusPrefetcher"
 import { ACCEPT, useProjectDropHandler } from "./hooks/useProjectDropHandler"
 import { useViewportPersistence } from "./hooks/useViewportPersistence"
 import { Placer } from "./place"
-import { room } from "./room"
+import { seen } from "./room"
 import { Dots, Sheet } from "./Sheet"
 import { bandOf, madeHere } from "./shown"
 import { isControl, pressBeganOutside } from "../ui/press"
@@ -357,7 +357,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
   // The middle of what's visible: the canvas between whatever floats over it.
   const visibleCentre = useCallback(() => {
     const box = stage.current!.getBoundingClientRect()
-    const { left, right } = room()
+    const { left, right } = seen()
     return flow.screenToWorld({ x: (left + right) / 2, y: box.top + box.height / 2 })
   }, [flow])
 

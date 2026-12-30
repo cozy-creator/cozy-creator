@@ -4765,8 +4765,12 @@ p.warn.slow {
 
 /* Clear of an open drawer, where there's room beside it. */
 @media (min-width: 760px) {
-  .shell:not([data-drawer="none"]) :is(.zoom, .tools) {
+  .shell:not([data-drawer="none"]) .zoom {
     right: calc(var(--drawn) + 16px);
+  }
+  /* Never out of the window: where there's no room beside it, the drawer lies over it. */
+  .shell:not([data-drawer="none"]) .tools {
+    right: min(calc(var(--drawn) + 16px), calc(100vw - var(--tools-w) - 8px));
   }
   .shell:not([data-drawer="none"]) .back-to-content {
     left: calc(50% - var(--drawn) / 2);
