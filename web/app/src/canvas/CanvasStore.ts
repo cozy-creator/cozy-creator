@@ -5476,7 +5476,7 @@ export class CanvasStore {
     if (typed && this.typing?.id === id && this.typing.fields === said && this.history.latest(scope)?.edit === this.typing.edit) {
       return this.typing.edit
     }
-    const edit = this.stepNode(key, `Set ${this.fieldLabels(fields)} on ${key}`)
+    const edit = this.stepNode(key, `Set ${this.fieldLabels(fields)} on ${key}`, undefined, typed)
     this.typing = typed ? { id, fields: said, edit } : null
     return edit
   }
@@ -6346,8 +6346,8 @@ export class CanvasStore {
     scope: string = SCOPE_CANVAS,
     nodeId?: NodeId,
     touchesAsset: boolean = scope !== SCOPE_CANVAS,
+    onCanvas = scope !== SCOPE_CANVAS && !this.focusedName.get(),
   ): string {
-    const onCanvas = scope !== SCOPE_CANVAS && !this.focusedName.get()
     const before = this.early.get(edit) ?? []
     this.early.delete(edit)
     this.history.did({
@@ -6365,8 +6365,9 @@ export class CanvasStore {
     return edit
   }
 
-  private stepNode(name: string, words: string, edit?: string): string {
-    return this.step(words, [name], edit, this.nodeScopeFor(name), this.idOf(name), true)
+  /** A step inside box `name`. What was typed in Focus may be saved only once that's shut: it's no step of the canvas. */
+  private stepNode(name: string, words: string, edit?: string, typed?: boolean): string {
+    return this.step(words, [name], edit, this.nodeScopeFor(name), this.idOf(name), true, !typed && !this.focusedName.get())
   }
 
   newStep(words: string, names: string[] = [], edit?: string, scope: string = SCOPE_CANVAS, nodeId?: NodeId, touchesAsset: boolean = scope !== SCOPE_CANVAS): string {
