@@ -138,9 +138,9 @@ pub fn recommended_source_alignment(
 }
 
 /// Coarse per-pixel-frame active-edit spacetime mask derived from final-latent `z_gen` vs `z_src`
-/// (`M_dit(t, y, x)`, `cr-768`), clamping post-VAE Video Snapback `alpha == 0` strictly outside
-/// genuinely changed 3D latent regions while skipping Lab/Lanczos CPU work on untouched frames
-/// and scanlines.
+/// (`M_dit(t, y, x)`, `cr-768`). It says where an edit begins: what touches none of its cells stays the
+/// source's, and an edit goes on past them as far as the picture differs from the source (`cr-815`).
+/// Untouched frames and scanlines need no Lab/Lanczos CPU work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DitActiveSpacetimeMask {
     /// Number of pixel frames (`active.len() == num_frames * grid_h * grid_w`).
@@ -317,6 +317,14 @@ enum MeasurementDecodedRoi {
 }
 
 impl MeasurementDecodedRoi {
+    /// How far a place lies from what wasn't decoded.
+    fn to_border(self, x: usize, y: usize, mw: usize, mh: usize) -> f32 {
+        let Self::Cropped([y0, y1, x0, x1]) = self else { return f32::INFINITY };
+        let [x, y] = [x, y].map(|v| v as f32);
+        let sides = [(x0 > 0, x + 1.0 - x0 as f32), (x1 < mw, x1 as f32 - x), (y0 > 0, y + 1.0 - y0 as f32), (y1 < mh, y1 as f32 - y)];
+        sides.iter().filter(|side| side.0).fold(f32::INFINITY, |least, side| least.min(side.1.max(0.0)))
+    }
+
     #[inline]
     fn contains(self, x: usize, y: usize) -> bool {
         match self {
@@ -724,6 +732,8 @@ struct PerFrameRaw {
     raw_soft: Vec<f32>,
     cleaned_core: Vec<bool>,
     de_corr: Vec<f32>,
+    /// Where an edit goes on without a break as far as the picture differs from the source, also past the latent mask's cells ([`goes_on_from`]).
+    reach: Vec<bool>,
     /// `[3, h, w]` each (Lab): the source, and the generated picture without the grade's part of its drift.
     labs: [Vec<f32>; 2],
     dit_active: Option<Vec<bool>>,
@@ -812,6 +822,20 @@ fn steady(goes: &mut [f32], alpha: &[u8], frame: &PerFrameRaw, before: &[f32], f
             }
             row[x] += (best.1 - row[x]) * STAYS * fades(best.0, SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E);
         }
+    });
+}
+
+/// Where neither the source nor the generated picture has changed since the frame before, the edit doesn't come or go at once either: a light whose strength lies just
+/// at the limit would blink (`cr-815`).
+fn settle(alpha: &mut [u8], frame: &PerFrameRaw, before: &[u8], frame_before: &PerFrameRaw) {
+    /// So much of the way at most in one frame.
+    const STEP: f32 = 255.0 / 8.0;
+    let hw = alpha.len();
+    if frame.labs[1].len() != 3 * hw || frame_before.labs[1].len() != 3 * hw || before.len() != hw || cut_between(frame_before, frame) { return; }
+    alpha.par_iter_mut().zip(before).enumerate().filter(|(_, (alpha, before))| f32::from(alpha.abs_diff(**before)) > STEP).for_each(|(i, (alpha, &before))| {
+        let moved = [0, 1].map(|k| apart([0, 1, 2].map(|c| frame.labs[k][c * hw + i]), [0, 1, 2].map(|c| frame_before.labs[k][c * hw + i])));
+        let step = STEP + (255.0 - STEP) * (1.0 - fades(moved[0].max(moved[1]), SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E));
+        *alpha = (f32::from(before) + (f32::from(*alpha) - f32::from(before)).clamp(-step, step)).round() as u8;
     });
 }
 
@@ -921,6 +945,26 @@ fn prune_small_components(src: &[bool], w: usize, h: usize, min_area: usize) -> 
         }
     }
     out
+}
+
+/// What one gets to from `edit` without leaving where the picture differs from the source by more than `still` (`cr-815`).
+fn goes_on_from(edit: impl Fn(usize) -> bool, delta_e: &[f32], still: f32, roi: MeasurementDecodedRoi, w: usize, h: usize) -> Vec<bool> {
+    let mut reach = vec![false; w * h];
+    let mut next: Vec<usize> = (0..w * h).filter(|&i| edit(i)).collect();
+    next.iter().for_each(|&i| reach[i] = true);
+    while let Some(i) = next.pop() {
+        let (x, y) = (i % w, i / w);
+        for yy in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+            for xx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                let n = yy * w + xx;
+                if !reach[n] && delta_e[n] > still && roi.contains(xx, yy) {
+                    reach[n] = true;
+                    next.push(n);
+                }
+            }
+        }
+    }
+    reach
 }
 
 #[inline]
@@ -1176,6 +1220,7 @@ fn analyze_measurement_frame(
             raw_soft: vec![0.0_f32; hw],
             cleaned_core: vec![false; hw],
             de_corr: vec![0.0_f32; hw],
+            reach: vec![false; hw],
             labs: [Vec::new(), Vec::new()],
             dit_active,
             safe_roi,
@@ -1450,13 +1495,16 @@ fn analyze_measurement_frame(
         safe_roi,
     );
 
-    // 5. Soft edit confidence + noise-cleaned core for temporal mask smoothing (gated by M_dit).
+    // 5. Soft edit confidence + noise-cleaned core for temporal mask smoothing. M_dit says where an edit begins; the pixels say where it ends (`cr-815`).
     let delta_span = (cfg.changed_delta_e - cfg.still_delta_e).max(1.0);
     let low_de = cfg.still_delta_e + 0.35 * delta_span;
     let high_de = cfg.changed_delta_e + 0.35 * delta_span;
+    let clean = |core: Vec<bool>| if mw.max(mh) >= 64 { prune_small_components(&core, mw, mh, MIN_COMPONENT_AREA) } else { core };
+    let changed = clean((0..hw).map(|i| de_corr[i] > cfg.changed_delta_e && safe_roi.contains(i % mw, i / mw)).collect());
+    let reach = goes_on_from(|i| changed[i] && dit_active.as_ref().is_none_or(|m| m[i]), &de_corr, cfg.still_delta_e, safe_roi, mw, mh);
+    let dit_active = dit_active.map(|m| m.iter().zip(&reach).map(|(&active, &on)| active || on).collect::<Vec<bool>>());
     let inv_span = 1.0 / (high_de - low_de).max(1e-3);
     let mut raw_soft = vec![0.0_f32; hw];
-    let mut raw_core = vec![false; hw];
     for y in 0..mh {
         let row = y * mw;
         for x in 0..mw {
@@ -1466,14 +1514,9 @@ fn analyze_measurement_frame(
             }
             let d = de_corr[i];
             raw_soft[i] = smoothstep01((d - low_de) * inv_span);
-            raw_core[i] = d > cfg.changed_delta_e;
         }
     }
-    let cleaned_core = if mw.max(mh) >= 64 {
-        prune_small_components(&raw_core, mw, mh, MIN_COMPONENT_AREA)
-    } else {
-        raw_core
-    };
+    let cleaned_core = clean((0..hw).map(|i| changed[i] && dit_active.as_ref().is_none_or(|m| m[i])).collect());
 
     Ok(PerFrameRaw {
         orig_rgb,
@@ -1482,6 +1525,7 @@ fn analyze_measurement_frame(
         raw_soft,
         cleaned_core,
         de_corr,
+        reach,
         labs: [orig_lab, corr_lab],
         dit_active,
         safe_roi,
@@ -1649,9 +1693,9 @@ fn finalize_window_frame(
     }
 
     // 3. Exact 2D L2 EDT + compact-support C¹ cubic smoothstep feather (`cr-667` math).
-    //    When `M_dit` is present, strictly guarantee `alpha == 0` outside `M_dit` and smoothly
-    //    taper any feather reaching the `M_dit` boundary over `border_taper` so no grid-step edge
-    //    can ever appear.
+    //    When `M_dit` is present, `alpha == 0` outside of it and of what goes on from it (`reach`), and a feather
+    //    that gets to that border fades out over `border_taper`. What goes on past the mask's cells has no
+    //    border there: it ends as its change does, and fades only before what wasn't decoded.
     let dist_sq = euclidean_distance_transform_sq(&core, mw, mh);
     let total_reach = (2.0 * cfg.grow_fraction.max(0.0) * f64::from(long_meas)) as f32;
     let core_pad = total_reach * 0.25;
@@ -1668,12 +1712,12 @@ fn finalize_window_frame(
         }
     });
     let border_taper = (feather * 0.5).clamp(1.0, 6.0);
-    let border_taper_sq = border_taper * border_taper;
 
     let mut alpha_u8 = vec![0u8; hw];
     let mut alpha_sum = 0.0_f64;
     if total_reach > 0.0 && feather > 0.0 {
         let inv_feather = 1.0 / feather;
+        let delta_span = (cfg.changed_delta_e - cfg.still_delta_e).max(1.0);
         for i in 0..hw {
             if cur.dit_active.as_ref().is_some_and(|m| !m[i]) {
                 continue;
@@ -1687,11 +1731,14 @@ fn finalize_window_frame(
             } else {
                 0.0_f32
             };
-            if a > 0.0
-                && let Some(ref bdist) = dit_border_dist_sq
-                && bdist[i] < border_taper_sq
-            {
-                a *= smoothstep01(bdist[i].sqrt() / border_taper);
+            let border = if cur.reach[i] {
+                a = a.max(smoothstep01((cur.de_corr[i] - cfg.still_delta_e) / delta_span));
+                cur.safe_roi.to_border(i % mw, i / mw, mw, mh)
+            } else {
+                dit_border_dist_sq.as_ref().map_or(f32::INFINITY, |d| d[i].sqrt())
+            };
+            if a > 0.0 && border < border_taper {
+                a *= smoothstep01(border / border_taper);
             }
             alpha_u8[i] = (a * 255.0 + 0.5) as u8;
             alpha_sum += f64::from(a);
@@ -1970,7 +2017,8 @@ impl<'a> Pass1Runner<'a> {
         let first = self.next_to_finalize;
         let results: Vec<_> = (first..ready_end).into_par_iter().map(|center| finalize_window_frame(slice, center, mw, mh, &cfg)).collect();
         let mut parts = Vec::with_capacity(results.len());
-        for (center, (alpha, mut part, grade, ring, efrac)) in (first..).zip(results) {
+        for (center, (mut alpha, mut part, grade, ring, efrac)) in (first..).zip(results) {
+            if let Some(before) = self.alpha_maps.last().filter(|_| center > 0) { settle(&mut alpha, &slice[center], before, &slice[center - 1]); }
             if center > 0 { steady(&mut part, &alpha, &slice[center], &self.part_before, &slice[center - 1], mw, mh); }
             self.part_before.clone_from(&part);
             parts.push(part);
@@ -2495,8 +2543,7 @@ pub fn composite_video_rgb8_frames(
 }
 
 /// Variant of [`composite_video_rgb8_frames`] accepting an optional 3D latent active spacetime
-/// mask (`M_dit(t, y, x)`, `cr-768`) that strictly guarantees `alpha == 0` outside active regions
-/// and skips Lab/Lanczos work on untouched frames and scanlines.
+/// mask (`M_dit(t, y, x)`, `cr-768`, [`DitActiveSpacetimeMask`]).
 pub fn composite_video_rgb8_frames_with_dit_mask(
     orig_frames: &[&[u8]],
     orig_dims: (u32, u32),
@@ -6400,6 +6447,65 @@ mod tests {
                 &out_frames[f][p_ed..p_ed + 3]
             );
         }
+    }
+
+    /// `cr-815`: the latent mask misses the upper part of a new thing before a wall that stays. All of it is the edit's, up to its outline.
+    #[test]
+    fn a_new_thing_that_the_mask_found_in_part_is_whole() {
+        let (w, h, n) = (384usize, 192usize, 3usize);
+        let wall = vec![150u8; w * h * 3];
+        let mut with = wall.clone();
+        for i in (0..w * h).filter(|i| (140..240).contains(&(i % w)) && i / w >= 60) { with[i * 3..i * 3 + 3].copy_from_slice(&[120, 25, 30]); }
+        let (gh, gw) = (h / 16, w / 16);
+        let cells: Vec<bool> = (0..gh * gw).map(|i| i / gw >= 6 && (8..16).contains(&(i % gw))).collect();
+        let mask = DitActiveSpacetimeMask::from_latent_grid(&cells, 1, gh, gw, std::slice::from_ref(&(0..n)), n).unwrap();
+        let (source, generated) = (vec![wall.as_slice(); n], vec![with.as_slice(); n]);
+        let dims = (w as u32, h as u32);
+        let out = composite_video_rgb8_frames_with_dit_mask(&source, dims, &generated, dims, &VideoCompositeConfig::forced(), Some(&mask)).unwrap().0.unwrap();
+        for (x, y) in [(142, 62), (190, 61), (238, 62), (190, 90)] {
+            assert_eq!(out[1][(y * w + x) * 3..][..3], [120, 25, 30], "at {x}, {y}");
+        }
+        assert_eq!(out[1][(20 * w + 20) * 3], 150);
+    }
+
+    /// `cr-815`: the latent mask finds a light only from the fifth frame on, though it has been there all the time. It comes slowly, not at once.
+    #[test]
+    fn a_light_that_the_mask_finds_late_comes_slowly() {
+        let (w, h, n) = (384usize, 192usize, 16usize);
+        let wall = vec![120u8; w * h * 3];
+        let light = |x: usize| 40.0 * smoothstep01((x as f32 - 200.0) / 100.0);
+        let mut lit: Vec<u8> = (0..w * h * 3).map(|i| (120.0 + light(i / 3 % w)).round() as u8).collect();
+        for i in (0..w * h).filter(|i| (30..80).contains(&(i % w)) && (60..120).contains(&(i / w))) { lit[i * 3..i * 3 + 3].copy_from_slice(&[150, 30, 30]); }
+        let (gh, gw) = (h / 16, w / 16);
+        let cells: Vec<bool> = (0..2 * gh * gw).map(|i| i % gw < 6 || (i >= gh * gw && i % gw >= 16)).collect();
+        let mask = DitActiveSpacetimeMask::from_latent_grid(&cells, 2, gh, gw, &[0..4, 4..n], n).unwrap();
+        let (source, generated) = (vec![wall.as_slice(); n], vec![lit.as_slice(); n]);
+        let dims = (w as u32, h as u32);
+        let out = composite_video_rgb8_frames_with_dit_mask(&source, dims, &generated, dims, &VideoCompositeConfig::forced(), Some(&mask)).unwrap().0.unwrap();
+        let there: Vec<i32> = out.iter().map(|frame| i32::from(frame[(h / 2 * w + 350) * 3])).collect();
+        assert_eq!((there[3], there[n - 1]), (120, 160), "{there:?}");
+        assert!(there.windows(2).all(|two| (two[1] - two[0]).abs() <= 8), "{there:?}");
+        assert!(out.iter().all(|frame| frame[(90 * w + 55) * 3] == 150), "what was asked for is there from the first frame on");
+    }
+
+    /// `cr-815`: H3 lights a wall; the light ends softly, far beyond the last cell that the latent mask found.
+    #[test]
+    fn a_new_light_that_ends_softly_has_no_step_at_the_masks_edge() {
+        let (w, h, n) = (384usize, 192usize, 3usize);
+        let wall = vec![120u8; w * h * 3];
+        let light = |x: usize| 45.0 * smoothstep01((x as f32 - 200.0) / 130.0);
+        let lit: Vec<u8> = (0..w * h * 3).map(|i| (120.0 + light(i / 3 % w)).round() as u8).collect();
+        let (gh, gw) = (h / 16, w / 16);
+        let cells: Vec<bool> = (0..gh * gw).map(|i| i % gw >= 18).collect();
+        let mask = DitActiveSpacetimeMask::from_latent_grid(&cells, 1, gh, gw, std::slice::from_ref(&(0..n)), n).unwrap();
+        let (source, generated) = (vec![wall.as_slice(); n], vec![lit.as_slice(); n]);
+        let dims = (w as u32, h as u32);
+        let (out, report) = composite_video_rgb8_frames_with_dit_mask(&source, dims, &generated, dims, &VideoCompositeConfig::forced(), Some(&mask)).unwrap();
+        assert!(!report.bypassed);
+        let row = &out.unwrap()[1][h / 2 * w * 3..][..w * 3];
+        let step = (0..w - 8).map(|x| (i32::from(row[(x + 8) * 3]) - i32::from(row[x * 3])).abs()).max().unwrap();
+        assert!(step <= 16, "a step of {step} within 8 px; the light itself has 4");
+        assert_eq!((row[100 * 3], row[350 * 3]), (120, 165), "the wall beside it is the source's, the light H3's");
     }
 
     #[test]
