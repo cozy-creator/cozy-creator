@@ -23,7 +23,7 @@ use ml_kem::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     AES_256_GCM_NONCE_BYTES, AES_256_GCM_TAG_BYTES, Error, ML_KEM_1024_CIPHERTEXT_BYTES,
@@ -53,6 +53,8 @@ const WRAPPED_STORE_KEY_CIPHERTEXT_BYTES: usize = STORE_KEY_BYTES + AES_256_GCM_
 /// Redacted, zeroizing 32-byte store key `K_S`.
 #[derive(Clone)]
 pub struct StoreKey(Zeroizing<[u8; STORE_KEY_BYTES]>);
+
+impl ZeroizeOnDrop for StoreKey {}
 
 impl fmt::Debug for StoreKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -130,7 +132,14 @@ impl WrappedStoreSlot {
         if bytes.len() > MAX_STORE_ENVELOPE_BYTES {
             return Err(Error::Format("wrapped store slot exceeds maximum size"));
         }
-        let slot: Self = serde_json::from_slice(bytes)
+        let value: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|_| Error::Format("invalid wrapped store slot JSON"))?;
+        if value.get("version").and_then(serde_json::Value::as_u64)
+            != Some(u64::from(STORE_EXCHANGE_VERSION))
+        {
+            return Err(Error::Unsupported);
+        }
+        let slot: Self = serde_json::from_value(value)
             .map_err(|_| Error::Format("invalid wrapped store slot JSON"))?;
         slot.validate()?;
         Ok(slot)
@@ -181,7 +190,14 @@ impl EphemeralStoreOpen {
         if bytes.len() > MAX_STORE_ENVELOPE_BYTES {
             return Err(Error::Format("ephemeral store open exceeds maximum size"));
         }
-        let open: Self = serde_json::from_slice(bytes)
+        let value: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|_| Error::Format("invalid ephemeral store open JSON"))?;
+        if value.get("version").and_then(serde_json::Value::as_u64)
+            != Some(u64::from(STORE_EXCHANGE_VERSION))
+        {
+            return Err(Error::Unsupported);
+        }
+        let open: Self = serde_json::from_value(value)
             .map_err(|_| Error::Format("invalid ephemeral store open JSON"))?;
         open.validate()?;
         Ok(open)

@@ -15,7 +15,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use ml_kem::{DecapsulationKey, KeyExport as _, MlKem1024, Seed as KemSeed};
+use ml_kem::{DecapsulationKey, EncapsulationKey, Key as KemKey, KeyExport as _, MlKem1024, Seed as KemSeed};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -118,23 +118,48 @@ impl Argon2Params {
 
 /// Decrypted secret payload stored inside each slot of `owner.bundle.v1.json`.
 ///
-/// Every field is zeroized on drop and redacted in `Debug`.
-#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-#[serde(deny_unknown_fields)]
+/// Every field is zeroized on drop and redacted in `Debug`. Intentionally does not implement
+/// `Serialize` or `Deserialize` so callers cannot inadvertently serialize raw secret seeds.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct OwnerBundlePlaintext {
     pub version: u32,
     /// 32-byte workspace master key (`mk_owner`).
-    #[serde(with = "zeroizing_hex_32")]
     pub mk_owner: [u8; 32],
     /// 32-byte FIPS 204 `ML-DSA-65` seed (`xi`).
-    #[serde(with = "zeroizing_hex_32")]
     pub dsa_owner_seed: [u8; ML_DSA_65_SEED_BYTES],
     /// 64-byte FIPS 203 `ML-KEM-1024` seed (`d || z`).
-    #[serde(with = "zeroizing_hex_64")]
     pub kem_owner_seed: [u8; ML_KEM_1024_SEED_BYTES],
     /// Optional `xs-304` pinned workspace machine identity fingerprint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known_workspace_pin: Option<String>,
+}
+
+/// Private wire serializer for [`OwnerBundlePlaintext`] (borrows secrets with zero copies).
+#[derive(Serialize)]
+struct OwnerBundlePlaintextWireRef<'a> {
+    version: u32,
+    #[serde(with = "zeroizing_hex_32")]
+    mk_owner: &'a [u8; 32],
+    #[serde(with = "zeroizing_hex_32")]
+    dsa_owner_seed: &'a [u8; ML_DSA_65_SEED_BYTES],
+    #[serde(with = "zeroizing_hex_64")]
+    kem_owner_seed: &'a [u8; ML_KEM_1024_SEED_BYTES],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    known_workspace_pin: Option<&'a str>,
+}
+
+/// Private wire deserializer for [`OwnerBundlePlaintext`] (zeroized on drop).
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+struct OwnerBundlePlaintextWire {
+    version: u32,
+    #[serde(with = "zeroizing_hex_32")]
+    mk_owner: [u8; 32],
+    #[serde(with = "zeroizing_hex_32")]
+    dsa_owner_seed: [u8; ML_DSA_65_SEED_BYTES],
+    #[serde(with = "zeroizing_hex_64")]
+    kem_owner_seed: [u8; ML_KEM_1024_SEED_BYTES],
+    #[serde(default)]
+    known_workspace_pin: Option<String>,
 }
 
 impl fmt::Debug for OwnerBundlePlaintext {
@@ -157,6 +182,8 @@ pub struct OwnerKeys {
     kem_public_key: Box<[u8]>,
     dsa_key_id: String,
 }
+
+impl ZeroizeOnDrop for OwnerKeys {}
 
 impl fmt::Debug for OwnerKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -411,7 +438,8 @@ impl OwnerBundleFile {
         Ok(bytes)
     }
 
-    /// Decodes the raw 1568-byte FIPS 203 `ML-KEM-1024` public key.
+    /// Decodes and validates the raw 1568-byte FIPS 203 `ML-KEM-1024` public key (including the
+    /// FIPS 203 modulus check).
     pub fn kem_public_key_bytes(&self) -> Result<Vec<u8>> {
         let bytes = URL_SAFE_NO_PAD
             .decode(&self.kem_public_key)
@@ -419,6 +447,12 @@ impl OwnerBundleFile {
         if bytes.len() != ML_KEM_1024_PUBLIC_KEY_BYTES {
             return Err(Error::InvalidKemPublicKey);
         }
+        let ek_arr: &KemKey<EncapsulationKey<MlKem1024>> = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidKemPublicKey)?;
+        let _ = EncapsulationKey::<MlKem1024>::new(ek_arr)
+            .map_err(|_| Error::InvalidKemPublicKey)?;
         Ok(bytes)
     }
 
@@ -552,14 +586,27 @@ fn unlock_with_recovery_inner(
 }
 
 /// Re-wraps the passphrase slot with `new_passphrase` after authenticating with either the
-/// existing passphrase or the recovery key, preserving identical `mk_owner`, `DSA_owner`,
-/// `KEM_owner`, and `recovery_slot`.
+/// existing passphrase or the recovery key, preserving the existing slot's [`Argon2Params`] as
+/// well as identical `mk_owner`, `DSA_owner`, `KEM_owner`, and `recovery_slot`.
 pub fn rotate_passphrase(
     bundle: &OwnerBundleFile,
     credential: BundleCredential<'_>,
     new_passphrase: &str,
 ) -> Result<OwnerBundleFile> {
-    rotate_passphrase_inner(bundle, credential, new_passphrase, Argon2Params::default(), true)
+    let existing_params = bundle.passphrase_kdf_params();
+    rotate_passphrase_with_params(bundle, credential, new_passphrase, existing_params)
+}
+
+/// Re-wraps the passphrase slot with `new_passphrase` and explicitly validated [`Argon2Params`]
+/// after authenticating with either the existing passphrase or the recovery key, preserving
+/// identical `mk_owner`, `DSA_owner`, `KEM_owner`, and `recovery_slot`.
+pub fn rotate_passphrase_with_params(
+    bundle: &OwnerBundleFile,
+    credential: BundleCredential<'_>,
+    new_passphrase: &str,
+    new_params: Argon2Params,
+) -> Result<OwnerBundleFile> {
+    rotate_passphrase_inner(bundle, credential, new_passphrase, new_params, true)
 }
 
 fn rotate_passphrase_inner(
@@ -642,9 +689,18 @@ fn validate_passphrase(passphrase: &str) -> Result<()> {
 }
 
 fn encode_plaintext(plaintext: &OwnerBundlePlaintext) -> Result<Zeroizing<Vec<u8>>> {
-    let encoded = Zeroizing::new(
-        serde_json::to_vec(plaintext).map_err(|_| Error::Format("cannot serialize plaintext"))?,
-    );
+    let wire = OwnerBundlePlaintextWireRef {
+        version: plaintext.version,
+        mk_owner: &plaintext.mk_owner,
+        dsa_owner_seed: &plaintext.dsa_owner_seed,
+        kem_owner_seed: &plaintext.kem_owner_seed,
+        known_workspace_pin: plaintext.known_workspace_pin.as_deref(),
+    };
+    // Pre-allocate full max payload capacity so `serde_json` never reallocates and frees an
+    // unzeroized intermediate heap buffer containing secret hex material.
+    let mut encoded = Zeroizing::new(Vec::with_capacity(MAX_PLAINTEXT_PAYLOAD_BYTES));
+    serde_json::to_writer(&mut *encoded, &wire)
+        .map_err(|_| Error::Format("cannot serialize plaintext"))?;
     if encoded.len() > MAX_PLAINTEXT_PAYLOAD_BYTES {
         return Err(Error::Format("bundle plaintext payload exceeds maximum size"));
     }
@@ -722,11 +778,18 @@ fn derive_argon2id_kek(
 }
 
 fn decode_and_verify_keys(bundle: &OwnerBundleFile, pt_bytes: &[u8]) -> Result<OwnerKeys> {
-    let plaintext: OwnerBundlePlaintext =
+    let mut wire: OwnerBundlePlaintextWire =
         serde_json::from_slice(pt_bytes).map_err(|_| Error::Unlock)?;
-    if plaintext.version != OWNER_BUNDLE_VERSION {
+    if wire.version != OWNER_BUNDLE_VERSION {
         return Err(Error::Unlock);
     }
+    let plaintext = OwnerBundlePlaintext {
+        version: wire.version,
+        mk_owner: wire.mk_owner,
+        dsa_owner_seed: wire.dsa_owner_seed,
+        kem_owner_seed: wire.kem_owner_seed,
+        known_workspace_pin: wire.known_workspace_pin.take(),
+    };
     let keys = OwnerKeys::from_plaintext(plaintext).map_err(|_| Error::Unlock)?;
     let expected_dsa_pk = bundle.dsa_public_key_bytes().map_err(|_| Error::Unlock)?;
     let expected_kem_pk = bundle.kem_public_key_bytes().map_err(|_| Error::Unlock)?;

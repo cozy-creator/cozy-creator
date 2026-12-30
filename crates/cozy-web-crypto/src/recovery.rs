@@ -8,7 +8,7 @@ use std::fmt;
 
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{Error, Result, fill_random};
 
@@ -29,6 +29,8 @@ pub struct RecoveryKey {
     bytes: Zeroizing<[u8; 32]>,
     formatted: Zeroizing<String>,
 }
+
+impl ZeroizeOnDrop for RecoveryKey {}
 
 impl fmt::Debug for RecoveryKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -65,6 +67,9 @@ impl RecoveryKey {
                 return Err(Error::InvalidRecoveryKey);
             }
             if !ch.is_ascii_whitespace() && ch != '-' {
+                if compact.len() >= 77 {
+                    return Err(Error::InvalidRecoveryKey);
+                }
                 compact.push(ch.to_ascii_lowercase());
             }
         }

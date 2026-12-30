@@ -22,7 +22,7 @@ pub mod wasm;
 
 use std::fmt;
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
 
 /// FIPS 204 `ML-DSA-65` deterministic keypair seed length in bytes.
 pub const ML_DSA_65_SEED_BYTES: usize = 32;
@@ -86,6 +86,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Owned, Debug-redacted, zeroizing UTF-8 secret string.
 #[derive(Clone)]
 pub struct SecretString(Zeroizing<String>);
+
+impl ZeroizeOnDrop for SecretString {}
 
 impl SecretString {
     /// Wraps an owned string in a zeroizing secret container.
@@ -168,9 +170,11 @@ pub(crate) fn hkdf_sha256_32(
     salt: &[u8],
     info: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>> {
-    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(salt), ikm);
+    let (mut prk, hk) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(salt), ikm);
     let mut okm = Zeroizing::new([0u8; 32]);
-    hk.expand(info, &mut *okm).map_err(|_| Error::Kdf)?;
+    let res = hk.expand(info, &mut *okm);
+    prk.zeroize();
+    res.map_err(|_| Error::Kdf)?;
     Ok(okm)
 }
 
@@ -186,7 +190,8 @@ pub use bundle::{
     OWNER_BUNDLE_AAD_DOMAIN, OWNER_BUNDLE_FILE, OWNER_BUNDLE_SUITE, OWNER_BUNDLE_VERSION,
     OwnerBundleFile, OwnerBundlePlaintext, OwnerKeys, WORKSPACE_RECOVERY_INFO, WrappedSlot,
     create_bundle, create_bundle_with_params, kem_public_key_from_seed, rotate_passphrase,
-    rotate_recovery_key, unlock_with_passphrase, unlock_with_recovery,
+    rotate_passphrase_with_params, rotate_recovery_key, unlock_with_passphrase,
+    unlock_with_recovery,
 };
 pub use recovery::{RECOVERY_PREFIX, RecoveryKey, RecoverySecret};
 pub use store_unwrap::{

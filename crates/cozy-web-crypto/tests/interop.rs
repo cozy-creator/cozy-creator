@@ -8,15 +8,17 @@ use aws_lc_rs::{
     signature::{KeyPair as _, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey},
 };
 use cozy_web_crypto::{
-    BundleCredential, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_LANES, DEFAULT_ARGON2_MEMORY_KIB,
-    EphemeralStoreOpen, Error, ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES,
-    ML_KEM_1024_CIPHERTEXT_BYTES, ML_KEM_1024_PUBLIC_KEY_BYTES, OwnerBundleFile, RecoveryKey,
-    SecretString, StoreKey, StoreKeyContext, WrappedStoreSlot, create_bundle,
+    Argon2Params, BundleCredential, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_LANES,
+    DEFAULT_ARGON2_MEMORY_KIB, EphemeralStoreOpen, Error, ML_DSA_65_PUBLIC_KEY_BYTES,
+    ML_DSA_65_SIGNATURE_BYTES, ML_KEM_1024_CIPHERTEXT_BYTES, ML_KEM_1024_PUBLIC_KEY_BYTES,
+    OwnerBundleFile, OwnerBundlePlaintext, OwnerKeys, RecoveryKey, SecretString, StoreKey,
+    StoreKeyContext, WrappedStoreSlot, create_bundle, create_bundle_with_params,
     decapsulate_ephemeral_store_open_with_shared_secret, dsa_public_key_from_seed,
     kem_public_key_from_seed, mlkem1024_decapsulate, mlkem1024_encapsulate, rotate_passphrase,
-    rotate_recovery_key, session_challenge_transcript, sign_session_challenge,
-    unlock_with_passphrase, unlock_with_recovery, unwrap_and_reencapsulate_store_key,
-    verify_session_challenge, wrap_store_key_with_shared_secret,
+    rotate_passphrase_with_params, rotate_recovery_key, session_challenge_transcript,
+    sign_session_challenge, unlock_with_passphrase, unlock_with_recovery,
+    unwrap_and_reencapsulate_store_key, verify_session_challenge,
+    wrap_store_key_with_shared_secret,
 };
 
 #[test]
@@ -375,5 +377,103 @@ fn mlkem1024_rejects_invalid_public_keys_and_tampered_ciphertexts() {
     assert_eq!(
         cozy_web_crypto::unwrap_store_key(&owner_seed, &slot, &ctx, None).unwrap_err(),
         Error::Unwrap
+    );
+
+    // Future version envelopes with extra fields return Error::Unsupported (not Format).
+    let future_v2 = br#"{"version": 2, "future_field": true}"#;
+    assert_eq!(
+        WrappedStoreSlot::from_bytes(future_v2).unwrap_err(),
+        Error::Unsupported
+    );
+    assert_eq!(
+        EphemeralStoreOpen::from_bytes(future_v2).unwrap_err(),
+        Error::Unsupported
+    );
+}
+
+#[test]
+fn zeroize_on_drop_kem_modulus_validation_and_argon2_param_preservation() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<OwnerKeys>();
+    assert_zeroize_on_drop::<OwnerBundlePlaintext>();
+    assert_zeroize_on_drop::<RecoveryKey>();
+    assert_zeroize_on_drop::<StoreKey>();
+    assert_zeroize_on_drop::<SecretString>();
+
+    // Custom stronger Argon2id params are preserved by `rotate_passphrase` (no silent downgrade).
+    let custom_params = Argon2Params {
+        memory_kib: DEFAULT_ARGON2_MEMORY_KIB,
+        iterations: 5,
+        lanes: 1,
+    };
+    let (bundle, recovery, created) =
+        create_bundle_with_params("strong-pw-1", None, custom_params).unwrap();
+    assert_eq!(bundle.passphrase_kdf_params(), custom_params);
+
+    // Outer `kem_public_key` with invalid FIPS 203 modulus bytes is rejected by `from_bytes` pre-unlock.
+    let mut bad_kem_bundle = bundle.clone();
+    bad_kem_bundle.kem_public_key = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        [0xFFu8; ML_KEM_1024_PUBLIC_KEY_BYTES],
+    );
+    assert_eq!(
+        OwnerBundleFile::from_bytes(&serde_json::to_vec(&bad_kem_bundle).unwrap()).unwrap_err(),
+        Error::InvalidKemPublicKey
+    );
+
+    // `rotate_passphrase` keeps `iterations = 5` instead of downgrading to default `4`.
+    let rotated = rotate_passphrase(
+        &bundle,
+        BundleCredential::Recovery(&recovery),
+        "strong-pw-2",
+    )
+    .unwrap();
+    assert_eq!(rotated.passphrase_kdf_params(), custom_params);
+    assert_eq!(
+        unlock_with_passphrase(&rotated, "strong-pw-2")
+            .unwrap()
+            .mk_owner(),
+        created.mk_owner()
+    );
+
+    // `rotate_passphrase_with_params` applies validated updates and rejects out-of-bounds params.
+    let updated_params = Argon2Params {
+        memory_kib: DEFAULT_ARGON2_MEMORY_KIB,
+        iterations: 3,
+        lanes: 2,
+    };
+    let upgraded = rotate_passphrase_with_params(
+        &rotated,
+        BundleCredential::Recovery(&recovery),
+        "strong-pw-3",
+        updated_params,
+    )
+    .unwrap();
+    assert_eq!(upgraded.passphrase_kdf_params(), updated_params);
+    assert_eq!(
+        unlock_with_passphrase(&upgraded, "strong-pw-3")
+            .unwrap()
+            .mk_owner(),
+        created.mk_owner()
+    );
+    assert!(matches!(
+        rotate_passphrase_with_params(
+            &upgraded,
+            BundleCredential::Recovery(&recovery),
+            "strong-pw-4",
+            Argon2Params {
+                memory_kib: 1024,
+                iterations: 1,
+                lanes: 1,
+            },
+        ),
+        Err(Error::Format(_))
+    ));
+
+    // Overlong pasted recovery key fails closed without buffer reallocation.
+    let overlong = format!("cozy1-{}", "a".repeat(200));
+    assert_eq!(
+        RecoveryKey::parse(&overlong).unwrap_err(),
+        Error::InvalidRecoveryKey
     );
 }
