@@ -1796,13 +1796,14 @@ fn with_a_part() -> (Replacing, PathBuf, BTreeMap<PathBuf, Option<[u8; 32]>>) {
     (project, part, held)
 }
 
-/// It goes out in two, each called what it is, also if the one of the view is `closed`.
+/// It goes out in two, each called what it is, also if both are `closed`.
 #[cfg(unix)]
 fn a_part_goes_out_in_two(locks: bool, closed: bool) {
     use std::os::unix::fs::PermissionsExt as _;
     let (project, part, held) = with_a_part();
     let mode = |at: &FsPath, mode| fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
-    if closed { mode(&part.join(format!("{LEAVING}one")), 0o300); }
+    if closed { for at in [&part.join(format!("{LEAVING}one")), &part] { mode(at, 0o300); } }
+    assert!(status(&project.root).kept.iter().any(|said| said.contains(part.to_str().unwrap()) && said.contains("unencrypted")), "{:?}", status(&project.root).kept);
     if locks { take_in_before_lock(&project.api, &project.root, &mut Progress::quiet()); }
     else {
         project.close();
@@ -1822,31 +1823,49 @@ fn a_part_goes_out_in_two(locks: bool, closed: bool) {
     assert!(project.kept().exists() && contents(&project.kept()) == held && !part.exists() && readable_beside(&project.root).is_none(), "{told:?}");
 }
 
-/// One that can't be listed stays, named as what may need no keys, and its project opens.
+/// One that can't be moved stays, named as unencrypted, and its project opens.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_part_that_can_t_be_listed_stays() {
+async fn a_part_that_can_t_go_stays() {
     use std::os::unix::fs::PermissionsExt as _;
     if rustix::process::geteuid().is_root() { return; }
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let mode = |at: &FsPath, mode| fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
+    let named = |root: &FsPath, part: &FsPath| status(root).kept.iter().any(|said| said.contains(part.to_str().unwrap()) && said.contains("unencrypted"));
     let (project, part, held) = with_a_part();
-    // Beside one that can be, so that both are looked at.
-    fs::create_dir(project.root.join(".cozy-vault-stage-other")).unwrap();
-    fs::write(project.root.join(".cozy-vault-stage-other/clip.mp4"), CLIP).unwrap();
-    let mode = |mode| fs::set_permissions(&part, fs::Permissions::from_mode(mode)).unwrap();
-    mode(0o300);
+    let view = part.join(format!("{LEAVING}one"));
+    mode(&view, 0o100);
     project.close();
     recover_opening(&project.root).unwrap();
-    let named = || status(&project.root).kept.iter().any(|said| said.contains(part.to_str().unwrap()) && said.contains("unencrypted"));
-    assert!(part.exists() && named() && !all_encrypted(&project.root), "{:?}", status(&project.root).kept);
-    project.open();
-    take_in_before_lock(&project.api, &project.root, &mut Progress::quiet());
-    assert!(part.exists() && named(), "{:?}", status(&project.root).kept);
-    mode(0o700);
-    take_in_before_lock(&project.api, &project.root, &mut Progress::quiet());
-    assert!(!part.exists() && status(&project.root).kept.iter().any(|said| said.contains(TAKEN_IN)), "{:?}", status(&project.root).kept);
-    let taken = project.view.join(TAKEN_IN);
-    assert!(fs::read_dir(taken).unwrap().any(|entry| contents(&entry.unwrap().path()) == held));
+    assert!(view.exists() && named(&project.root, &part) && !all_encrypted(&project.root), "{:?}", status(&project.root).kept);
+    mode(&view, 0o700);
+    recover_opening(&project.root).unwrap();
+    assert!(!part.exists() && contents(&project.aside()) == held, "{:?}", status(&project.root).kept);
+
+    // Nor does one keep anybody out whose inside can't be read.
+    let (project, part, _) = with_a_part();
+    let runtime = part.join(RUNTIME_DIR);
+    fs::create_dir(&runtime).unwrap();
+    for at in [&runtime, &part.join(BACKING), &part.join(format!("{LEAVING}one"))] { mode(at, 0); }
+    project.close();
+    recover_opening(&project.root).unwrap();
+    assert!(part.exists() && named(&project.root, &part), "{:?}", status(&project.root).kept);
+    for at in [&runtime, &part.join(BACKING), &part.join(format!("{LEAVING}one"))] { mode(at, 0o700); }
+
+    // The side of a copy that goes, where it's settled.
+    let project = Replacing::new(true);
+    leaving_in(&project.record.staged, &project.id);
+    fs::write(project.root.join(BACKING).join("more"), CLIP).unwrap();
+    let mut record = project.record.clone();
+    record.source_files = encrypted_files(&project.root).unwrap();
+    save_conversion(&record).unwrap();
+    let copy = Replacing::copied(&project);
+    fs::write(copy.root.join(BACKING).join("more"), "used since").unwrap();
+    let view = copy.record.staged.join(format!("{LEAVING}one"));
+    mode(&view, 0o100);
+    recover_opening(&copy.root).unwrap();
+    assert!(view.exists() && copy.original_is_whole(&copy.root) && !receipt_path(&copy.root).exists() && named(&copy.root, &copy.record.staged), "{:?}", status(&copy.root).kept);
+    mode(&view, 0o700);
 }
 
 #[cfg(unix)]

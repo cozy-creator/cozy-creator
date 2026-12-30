@@ -5025,7 +5025,7 @@ pub(super) fn recover_conversion(root: &FsPath) -> Result<(), Error> {
 }
 
 pub(super) fn recover_opening(root: &FsPath) -> Result<(), Error> {
-    if !exists(&receipt_path(root))? && !stray_parts(root).iter().any(|part| holds_files(part).unwrap_or(false)) { return Ok(()); }
+    if !exists(&receipt_path(root))? && !stray_parts(root).iter().any(|part| holds_files(part).unwrap_or(true)) { return Ok(()); }
     recover(root, true)
 }
 
@@ -5075,13 +5075,17 @@ fn recover_under_guards(root: &FsPath, opening: bool) -> Result<(), Error> {
 /// Moves the [`stray_parts`] out beside the project. One that can't be moved stays, and the project's status names it.
 fn parts_out(root: &FsPath) -> Result<(), Error> {
     for part in stray_parts(root) {
-        if !holds_files(&part).unwrap_or(true) { continue; }
-        match put_aside(root, &part, &[], true) {
-            Err(why) if ["vault_runtime", "vault_cleanup_pending"].contains(&&*why.code) => once(root, "part", &why.code, || format!("a project: a part of it stays in its folder: {}", why.code)),
-            moved => moved?,
-        }
+        if holds_files(&part).unwrap_or(true) { part_out(root, &part, &[])?; }
     }
     Ok(())
+}
+
+/// [`put_aside`] of a part that the project is whole without: it stays if it can't be moved, and keeps nobody out.
+fn part_out(root: &FsPath, part: &FsPath, files: &[(PathBuf, [u8; 32])]) -> Result<(), Error> {
+    match put_aside(root, part, files, true) {
+        Err(why) if ["vault_runtime", "vault_cleanup_pending", "vault_io", "vault_provider"].contains(&&*why.code) => { once(root, "part", &why.code, || format!("a project: a part of it stays in its folder: {}", why.code)); Ok(()) }
+        moved => moved,
+    }
 }
 
 fn finish_conversion(root: &FsPath) -> Result<(), Error> {
@@ -5252,7 +5256,7 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
         // Empty if this was stopped once that was out.
         if holds_files(&homes[0])? { set_aside(&root, &homes[0], |path, id| KeptCopy { older: true, ..KeptCopy::new(path, id, false, false) })?; }
         else { remove_folders(&homes[0])?; }
-    } else if side == 0 && checked && !switched { remove_stage(&homes[1])?; } else { put_aside(&root, &homes[1 - side], &lists[1 - side], true)?; }
+    } else if side == 0 && checked && !switched { remove_stage(&homes[1])?; } else { part_out(&root, &homes[1 - side], &lists[1 - side])?; }
     if let Some(plain) = record.plain.as_ref().filter(|_| side == 1) { crate::private_io::descriptor_for_mounted(&root, &plain.project_id, plain.generation)?; }
     clear_conversion(&record)?;
     Ok(None)
@@ -5530,7 +5534,7 @@ fn holds_files(at: &FsPath) -> Result<bool, Error> {
 fn put_aside(root: &FsPath, from: &FsPath, files: &[(PathBuf, [u8; 32])], part: bool) -> Result<(), Error> {
     if !exists(from)? { return Ok(()); }
     // Unseen it isn't called encrypted: it stays, and the status names it.
-    let views = leaving(from).map_err(|why| error("vault_cleanup_pending", format!("Cozy can't look into {}: {}", from.display(), why.message)))?;
+    let views = leaving(from).or_else(|_| { directory_id(from)?; platform::durable::set_mode(from, 0o700).map_err(provider)?; leaving(from) }).map_err(|why| error("vault_cleanup_pending", format!("Cozy can't look into {}: {}", from.display(), why.message)))?;
     retire_views(from, |view| set_aside(root, view, KeptCopy::opened))?;
     for view in views { set_aside(root, &view, KeptCopy::opened)?; }
     if let Some(base) = runtime_base(from)? {
@@ -5904,7 +5908,7 @@ const LEAVING: &str = ".vault-view-";
 /// The folders of that in `part`, but for empty ones.
 fn leaving(part: &FsPath) -> Result<Vec<PathBuf>, Error> {
     let entries = fs::read_dir(part).and_then(Iterator::collect::<std::io::Result<Vec<_>>>).map_err(io)?;
-    Ok(entries.into_iter().filter(|entry| entry.file_name().to_string_lossy().starts_with(LEAVING) && !emptied(&entry.path()).unwrap_or(false)).map(|entry| entry.path()).collect())
+    Ok(entries.into_iter().filter(|entry| entry.file_name().to_string_lossy().starts_with(LEAVING) && entry.file_type().is_ok_and(|kind| kind.is_dir()) && !emptied(&entry.path()).unwrap_or(false)).map(|entry| entry.path()).collect())
 }
 
 fn readable_part(part: &FsPath) -> bool {
