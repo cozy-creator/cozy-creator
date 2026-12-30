@@ -1048,7 +1048,7 @@ mod tests {
             .output()
             .unwrap();
         let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
-        assert!(ran.status.success() && said.contains("panicked at crates/engine/src/serve.rs"), "{said}");
+        assert!(ran.status.success() && said.contains(&format!("panicked at {}", file!())), "{said}");
         assert!(!said.contains("field"), "{said}");
     }
 
