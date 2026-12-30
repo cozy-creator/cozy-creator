@@ -24,10 +24,15 @@ pub enum DevTarget {
 
 pub const DEV_SOURCE: &str = "cozy-source.zip";
 pub const DEV_SOURCE_LIMIT: u64 = 64 << 20;
+/// What Cargo builds the workspace with. A checkout from before it has none.
+pub const DEV_BUILD_SETTINGS: &str = ".cargo/config.toml";
 
 /// The inputs to the two worker products. Web sources, model fixtures, local
 /// configuration, arbitrary documents and build output never belong in a ZIP.
 pub fn dev_source_file(name: &str) -> bool {
+    if name == DEV_BUILD_SETTINGS {
+        return true;
+    }
     if name.contains(['\\', ':']) || name.chars().any(char::is_control)
         || name.split('/').any(|p| p.is_empty() || p.starts_with('.') || p.ends_with(['.', ' '])
             || matches!(p, "target" | "node_modules" | "dist" | "__pycache__"))
@@ -2962,6 +2967,7 @@ mod tests {
     #[test]
     fn dev_source_file_includes_strassen_kernels_spec_pins_cmake_and_headers() {
         for required in [
+            DEV_BUILD_SETTINGS,
             "crates/strassen-kernels/csrc/include/strassen_kernels_abi.h",
             "crates/strassen-kernels/UPSTREAM-PINS.toml",
             "crates/strassen-kernels/TOOLCHAIN-PINS.toml",
@@ -2982,5 +2988,6 @@ mod tests {
         }
         assert!(!dev_source_file("crates/strassen-kernels/target/debug/foo.rs"));
         assert!(!dev_source_file("web/app/package.json"));
+        assert!(!dev_source_file(".cargo/credentials.toml") && !dev_source_file("crates/api/.cargo/config.toml"));
     }
 }

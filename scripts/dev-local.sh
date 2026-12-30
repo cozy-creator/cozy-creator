@@ -84,7 +84,7 @@ vite() {
     ' "$cfg"
 }
 
-sources=(crates Cargo.toml Cargo.lock rust-toolchain.toml)
+sources=(crates .cargo Cargo.toml Cargo.lock rust-toolchain.toml)
 vite || sources+=(web)
 # What this checkout is compiled from that its RC doesn't have, by file: edits, committed or not. None: GitHub's builds serve it.
 # A merge by hand writes the files first, then the index and HEAD: until it's done they'd all look like edits.

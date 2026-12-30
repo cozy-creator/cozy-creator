@@ -440,6 +440,7 @@ if [[ $mode == watch ]]; then
         --watch Cargo.toml
         --watch Cargo.lock
         --watch rust-toolchain.toml
+        --watch .cargo
         --watch crates
     )
     replay=("$root/scripts/dev-remote.sh" "$machine" --once --cozy "$cozy_bin")
