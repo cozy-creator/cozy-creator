@@ -2,7 +2,7 @@
 //! draft, or both opened one, the merge has put words of two drafts into the same fields. What each side's box says is taken here as the draft's
 //! that was open there; then each draft is put together by itself, and the box says the one that's open now. The same where the two sides keep their
 //! drafts in two maps, each made without knowing of the other, of which the merge has one alone.
-use super::super::{draft_takes::{KEPT, OF_BOX, OPEN}, edits::{Merged, merged}, format::PROMPT};
+use super::super::{draft_takes::{KEPT, OF_BOX, OPEN}, edits::{Merged, anew as written_anew, merged}, format::PROMPT};
 use super::two_tools::{Seen, all, said_in};
 use super::*;
 
@@ -188,7 +188,7 @@ impl Document {
             };
             let says = open.as_ref().map(|open| its[open].clone()).or_else(|| none.clone()).unwrap_or_else(as_it_is);
             // Written while none was open, where another computer has one open now.
-            if let Some(none) = none.filter(|none| open.is_some() && !left.iter().any(|(id, left)| (id == NONE || its.contains_key(id)) && alike(left, none)) && !words(none).is_empty()) {
+            if let Some(none) = none.filter(|none| open.is_some() && !left.iter().any(|(id, left)| (id == NONE || its.get(id).is_some_and(|is| !written_anew(words(left), words(is)))) && alike(left, none)) && !words(none).is_empty()) {
                 apart(&mut its, none);
             }
             let mut fields: Map<String, Value> = is.iter().filter(|(field, _)| OF_BOX.contains(&field.as_str()) && *field != format::DRAFTS).map(|(field, value)| (field.clone(), value.clone())).collect();
