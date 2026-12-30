@@ -21,7 +21,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
       - run: |
-          pnpm --dir web/app install --frozen-lockfile --silent; pnpm --dir web/app build > /dev/null; pnpm --dir web/app test 2>&1 | grep -E "^# (pass|fail)"; cargo build --locked --bin cozy 2>&1 | tail -1; cp target/debug/cozy /tmp/new-cozy
+          pnpm --dir web/app install --frozen-lockfile --silent; pnpm --dir web/app build > /dev/null; pnpm --dir web/app test 2>&1 | grep -E "(pass|fail) [0-9]|✖" | head -20 || true; cargo build --locked --bin cozy 2>&1 | tail -1; cp target/debug/cozy /tmp/new-cozy
           timeout 1500 bash /tmp/trial/prove.sh /tmp/new-cozy
       - run: |
           pnpm --dir web/journeys install --silent; pnpm --dir web/journeys exec playwright install chromium --with-deps > /dev/null
