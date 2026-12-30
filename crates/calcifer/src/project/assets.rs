@@ -476,8 +476,6 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                     if enhanced.is_none() {
                         fields = doc.told_fields(i, fields);
                     }
-                    // Missing/deleted references warn and still bind the call (Owner decision 2026-12-18);
-                    // bare `<self>` remains refused and is reported in `call_warnings`.
                     let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[], enhanced };
                     let bound = binder::bind(&call)?;
                     let unused = bound.unused.iter().map(|unused| unused.line(&asset.name));

@@ -1528,13 +1528,11 @@ impl Doc {
     /// What is said of a name that is nothing in the project, and no tag of `tags`.
     /// What's said of `mention` in a box's text, which names nothing and is no tag of `tags`.
     pub(super) fn not_there(&self, mention: &str, tags: &[String], lock: &Lock) -> String {
-        self.no_longer(mention, tags, lock)
+        self.no_longer(mention, tags, lock, OUT)
     }
 
-    /// Why `mention` could not be resolved during binding: bare `<self>`, a deleted/failed/missing
-    /// fixed version, a missing extra output part, a deleted box, or a box no longer in the project
-    /// (with typo suggestion).
-    pub(super) fn missing_reason(&self, own: Option<usize>, mention: &str, tags: &[String], lock: &Lock) -> String {
+    /// Why `mention` names nothing, and what helps. `out`: how it's taken out, `Take it out of the prompt`.
+    pub(super) fn missing_reason(&self, own: Option<usize>, mention: &str, tags: &[String], lock: &Lock, out: &str) -> String {
         if is_bare_self(mention) {
             return no_bare_self(mention);
         }
@@ -1548,17 +1546,22 @@ impl Doc {
                 if let Some(number) = read.version
                     && self.live_version_files(j, number, lock).is_none()
                 {
-                    return self.version_gone_reason(j, number, mention, lock);
+                    return self.version_gone_reason(j, number, lock, out);
                 }
                 if let Some(part) = read.part {
-                    return format!("<{mention}>: {} has no `{part}` output", self.assets[j].name);
+                    return format!("{} has no `{part}`. {out}.", self.assets[j].name);
                 }
             }
         }
-        self.no_longer(mention, tags, lock)
+        self.no_longer(mention, tags, lock, out)
     }
 
-    fn no_longer(&self, name: &str, tags: &[String], lock: &Lock) -> String {
+    /// Whether `mention`, which names nothing now, is a name that was one: of a box that was deleted, or of a take that a box here has no more.
+    pub(super) fn was_named(&self, mention: &str, lock: &Lock) -> bool {
+        graph::mention(mention).is_some_and(|read| name_key(read.name) == SELF || self.find(read.name).is_some() || lock.was_deleted(read.name, super::now_ms()))
+    }
+
+    fn no_longer(&self, name: &str, tags: &[String], lock: &Lock, out: &str) -> String {
         let read = graph::mention(name);
         if is_bare_self(name) {
             return no_bare_self(name);
@@ -1566,23 +1569,18 @@ impl Doc {
         let named = read.map_or(name, |read| read.name);
         // A box deleted is named as deleted until Undo brings it back (cl-919): no other box stands in for it.
         if lock.was_deleted(named, super::now_ms()) {
-            return format!("<{name}> was deleted");
+            return format!("{named} was deleted. {out}, or bring it back with Undo.");
         }
-        let close = self.near(named, tags).map(|close| match read {
-            Some(read) => format!("{}{close}{}", read.written_prefix(), read.suffix(name)),
-            None => format!("{close}{}", &name[named.len()..]),
-        });
-        match close {
-            Some(close) => format!("<{name}> is no longer in the project (did you mean <{close}>?)"),
-            None => format!("<{name}> is no longer in the project"),
+        match self.near(named, tags) {
+            Some(close) => format!("There's no {named} in this project. Did you mean {close}?"),
+            None => format!("There's no {named} in this project. {out}, or add a box with that name."),
         }
     }
 
     /// Bare `<self>` cycle guard error, if asset `i` mentions `<self>` without a fixed version.
-    /// Other missing or deleted references warn and let inference proceed (Owner decision 2026-12-18).
     pub(crate) fn bare_self_error(&self, i: usize, tags: &[String]) -> Option<String> {
         let mut said: Vec<String> = vec![];
-        for mention in self.mentions_of_nothing(i, tags).filter(|mention| is_bare_self(mention)) {
+        for mention in self.unread_of(i, tags).filter(|mention| is_bare_self(mention)) {
             let line = no_bare_self(mention);
             if !said.contains(&line) {
                 said.push(line);
@@ -1591,21 +1589,19 @@ impl Doc {
         (!said.is_empty()).then(|| format!("{}: {}", self.assets[i].name, said.join("; ")))
     }
 
-    /// What asset `i` mentions that names nothing or a missing version, given its package's `tags`.
-    /// Used for UI warnings and plan notes; bare `<self>` remains a cycle-guard refusal while missing
-    /// or deleted references warn and proceed with inference (Owner decision 2026-12-18).
+    /// What asset `i` mentions that names nothing or a missing version, given its package's `tags`, which a render of it is refused for.
     pub(crate) fn missing_inputs(&self, i: usize, tags: &[String], lock: &Lock) -> Option<String> {
         let mut said: Vec<String> = vec![];
-        let nothing = self.mentions_of_nothing(i, tags).map(|mention| self.no_longer(mention, tags, lock));
+        let nothing = self.mentions_of_nothing(i, tags, lock).map(|mention| self.no_longer(mention, tags, lock, OUT));
         nothing.chain(self.versions_gone(i, lock).into_iter().map(|(_, why)| why)).for_each(|line| if !said.contains(&line) { said.push(line) });
-        (!said.is_empty()).then(|| format!("{}: {}", self.assets[i].name, said.join("; ")))
+        (!said.is_empty()).then(|| format!("{}: {}", self.assets[i].name, said.join(" ")))
     }
 
     /// The names in `missing_inputs`, each once.
     pub(crate) fn missing_names(&self, i: usize, tags: &[String], lock: &Lock) -> Vec<String> {
         let mut names: Vec<String> = vec![];
         let gone = self.versions_gone(i, lock);
-        self.mentions_of_nothing(i, tags).chain(gone.iter().map(|(mention, _)| *mention)).for_each(|name| if !names.iter().any(|there| there == name) { names.push(name.to_owned()) });
+        self.mentions_of_nothing(i, tags, lock).chain(gone.iter().map(|(mention, _)| *mention)).for_each(|name| if !names.iter().any(|there| there == name) { names.push(name.to_owned()) });
         names
     }
 
@@ -1622,28 +1618,33 @@ impl Doc {
             if self.live_version_files(read.asset, number, lock).is_some() {
                 continue;
             }
-            let why = self.version_gone_reason(read.asset, number, &read.said, lock);
+            let why = self.version_gone_reason(read.asset, number, lock, OUT);
             gone.push((read.said.as_str(), why));
         }
         gone
     }
 
-    fn version_gone_reason(&self, j: usize, number: u32, said: &str, lock: &Lock) -> String {
+    fn version_gone_reason(&self, j: usize, number: u32, lock: &Lock, out: &str) -> String {
         let of = &self.assets[j];
         let held = self.held(j, lock);
         let deleted = held.is_some_and(|held| held.discarded.iter().any(|version| version.number == number));
         let failed = held.is_some_and(|held| held.version(number).is_some_and(folder::Version::is_failed));
         let listed: Vec<String> = held.into_iter().flat_map(folder::Asset::succeeded_versions).map(|version| version.number.to_string()).collect();
         match (deleted, failed, listed.as_slice()) {
-            (true, _, _) => format!("<{said}> was deleted. It's in the project's history, and Undo brings back {}'s {number}", of.name),
-            (_, true, _) => format!("<{said}>: {}'s version {number} failed and has no output", of.name),
-            (_, _, []) => format!("<{said}>: {} has no versions yet", of.name),
-            (_, _, listed) => format!("<{said}>: {} has no version {number}, only {}", of.name, listed.join(", ")),
+            (true, _, _) => format!("{}.{number} was deleted. {out}, or bring it back with Undo.", of.name),
+            (_, true, _) => format!("{}.{number} failed, so there's nothing of it. Name another take.", of.name),
+            (_, _, []) => format!("{} has no takes yet. Render it first.", of.name),
+            (_, _, listed) => format!("{} has no take {number}, only {}. Name one of those.", of.name, listed.join(", ")),
         }
     }
 
-    fn mentions_of_nothing<'a>(&'a self, i: usize, tags: &'a [String]) -> impl Iterator<Item = &'a str> {
+    fn unread_of<'a>(&'a self, i: usize, tags: &'a [String]) -> impl Iterator<Item = &'a str> {
         self.unread.iter().filter(move |(asset, mention)| *asset == i && !is_tag(tags, mention)).map(|(_, mention)| mention.as_str())
+    }
+
+    /// A chat's own words may hold angle brackets (`binder::asks_for_words`).
+    fn mentions_of_nothing<'a>(&'a self, i: usize, tags: &'a [String], lock: &'a Lock) -> impl Iterator<Item = &'a str> {
+        self.unread_of(i, tags).filter(move |mention| self.assets[i].kind != TEXT || self.was_named(mention, lock))
     }
 
     /// What is said ahead of a run of asset `i`, given its package's `tags`. A pin runs nothing, so it says nothing, whatever its text says.
@@ -2151,6 +2152,9 @@ pub(crate) fn is_bare_self(mention: &str) -> bool {
         || name_key(mention) == SELF
 }
 
+/// How a name is taken out, where nobody knows which of a box's words has it.
+pub(super) const OUT: &str = "Take it out";
+
 fn no_bare_self(said: &str) -> String {
     let prefix = graph::strip_role(said).0.written_prefix();
     format!("<{said}> would read its own newest version, which changes with every render. Write <{prefix}self.1> to name the version to start from.")
@@ -2478,8 +2482,8 @@ mod tests {
         assert_eq!(reads[0].at, vec!["prompt".to_owned()]);
 
         // Typo suggestion and bare `<edit:self>` preserve `edit:`
-        assert!(doc_edit.not_there("edit:studo", &[], &lock).contains("did you mean <edit:studio>?"));
-        assert!(doc_edit.not_there("edit:studo.1", &[], &lock).contains("did you mean <edit:studio.1>?"));
+        assert!(doc_edit.not_there("edit:studo", &[], &lock).contains("Did you mean studio?"));
+        assert!(doc_edit.not_there("edit:studo.1", &[], &lock).contains("Did you mean studio?"));
         let self_doc = make_doc("studio", "<edit:self> warm sunlight");
         assert!(self_doc.warnings.iter().any(|w| w.message.contains("<edit:self>") && w.message.contains("<edit:self.1>")));
     }
@@ -2540,8 +2544,8 @@ mod tests {
         assert_eq!(doc_ff.upstream[s_ff], vec![doc_ff.find("opening").unwrap()]);
 
         // Typo suggestion and bare `<first-frame:self>` preserve the slot prefix
-        assert!(doc_ff.not_there("first-frame:openng", &[], &lock).contains("did you mean <first-frame:opening>?"));
-        assert!(doc_ff.not_there("last-frame:openng.1", &[], &lock).contains("did you mean <last-frame:opening.1>?"));
+        assert!(doc_ff.not_there("first-frame:openng", &[], &lock).contains("Did you mean opening?"));
+        assert!(doc_ff.not_there("last-frame:openng.1", &[], &lock).contains("Did you mean opening?"));
         let self_doc = make_doc("opening", "<first-frame:self> camera pans");
         assert!(self_doc.warnings.iter().any(|w| w.message.contains("<first-frame:self>") && w.message.contains("<first-frame:self.1>")));
     }

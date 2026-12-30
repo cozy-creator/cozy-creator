@@ -130,9 +130,13 @@ async fn sent(case: String, mut ask: Value, how: How) -> Value {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("project");
     zip::ZipArchive::new(std::io::Cursor::new(SAVED)).unwrap().extract(&dir).unwrap();
-    if let Some(held) = serde_json::from_str::<Value>(BOXES).unwrap()["others"].get(&case) {
-        let (tool, fields) = held.as_object().unwrap().iter().next().unwrap();
-        super::folder::Folder::at(&dir).edit(|written| written.added(&case, tool, fields.as_object().unwrap())).unwrap();
+    let others = &serde_json::from_str::<Value>(BOXES).unwrap()["others"];
+    if let Some(held) = others.get(&case) {
+        let said = held.to_string();
+        for (name, held) in others.as_object().unwrap().iter().filter(|(name, _)| **name == case || said.contains(&format!("<{name}>"))) {
+            let (tool, fields) = held.as_object().unwrap().iter().next().unwrap();
+            super::folder::Folder::at(&dir).edit(|written| written.added(name, tool, fields.as_object().unwrap())).unwrap();
+        }
     }
     let mut held = vec![];
     files_under(&dir, &mut held);

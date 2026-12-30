@@ -101,9 +101,44 @@ pub(crate) struct Bound {
     pub omitted_references: Vec<String>,
 }
 
-/// How many references a prompt takes, in words.
-fn at_most(max: usize) -> String {
-    format!("at most {max} reference{}", if max == 1 { "" } else { "s" })
+/// How many files `spec`'s prompt takes, in words: `at most 4 pictures`.
+fn at_most(spec: &PromptSpec, max: usize) -> String {
+    let what = match spec.kinds() { [one] => noun(one), _ => "file" };
+    format!("at most {max} {what}{}", if max == 1 { "" } else { "s" })
+}
+
+/// `code` of a call whose words name something that isn't there, or that can't be used where it's written.
+pub(crate) const BROKEN: &str = "reference_broken";
+
+/// Of what binding a call refuses, what its box says at rest too: a name in its words is at fault, not something still to be chosen.
+const SAID_AHEAD: [&str; 13] = [
+    BROKEN, "character_reference", "malformed_edit_mention", "malformed_slot_mention", "unknown_slot_mention", "slot_kind_mismatch", "multiple_slot_targets", "slot_conflict",
+    "edit_text_unsupported", "edit_unsupported", "multiple_edit_targets", "mention_not_orbit", "reference_unbound",
+];
+
+/// A name in a box's words that doesn't work.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Broken {
+    /// As written, without its brackets. Empty: it's about several.
+    pub mention: String,
+    /// What's wrong and what helps, for people.
+    pub why: String,
+    /// The box it names, which has nothing yet: no fault once that's being made.
+    pub empty: Option<String>,
+}
+
+impl Broken {
+    /// All that's wrong, as one line.
+    pub(crate) fn said(broken: &[Self]) -> String {
+        broken.iter().map(|one| one.why.as_str()).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Why a value isn't cut: it can't be, or its file isn't measured yet, as one that's still arriving.
+#[derive(Debug)]
+enum Uncut {
+    Never(String),
+    NotYet(String),
 }
 
 /// A box a mention names, as a function is sent it.
@@ -196,6 +231,8 @@ struct Binder<'a> {
     character_error: Option<String>,
     /// A required reference (e.g. `minimax-h3/edit` swap donor or `orbit`) was dropped by an enhanced plan.
     reference_error: Option<String>,
+    /// What's named here and doesn't work, each a sentence with what helps.
+    broken: Vec<Broken>,
     /// The first box named here whose file can't be had, and why: what a person put in is never left out of a run.
     lost: Option<(String, String)>,
     selected_looks: HashMap<usize, (String, bool)>,
@@ -226,18 +263,33 @@ impl<'a> Binder<'a> {
             inline_overflow: None,
             character_error: None,
             reference_error: None,
+            broken: vec![],
             lost: None,
             selected_looks: HashMap::new(),
         }
     }
 }
 
-/// What `call`'s text mentions that its tool can't use, where, and why: what a box shows struck through. It binds as a run would, sending nothing.
-pub(crate) fn unused(call: &Call) -> Vec<Unused> {
+/// What `call`'s words name that its tool can't use, which its box shows struck through, and all that a render of it would be refused for. It binds
+/// as a run would, sending nothing.
+pub(crate) fn judged(call: &Call) -> (Vec<Unused>, Vec<Broken>) {
     let mut binder = Binder::new(call, false);
-    // Only a pickup refuses here, and a box at rest has none.
-    let _ = binder.fields();
-    binder.bound.unused
+    let bound = binder.bind();
+    let unused = bound.as_ref().map_or(&binder.bound, |bound| bound).unused.clone();
+    let broken = match bound {
+        Err(why) if why.code == BROKEN => std::mem::take(&mut binder.broken),
+        Err(why) if SAID_AHEAD.contains(&why.code.as_str()) => {
+            let said = why.message.strip_prefix(&format!("{}: ", call.name)).unwrap_or(&why.message).to_owned();
+            vec![Broken { why: why.remedy.clone().map_or(said.clone(), |remedy| format!("{said} {remedy}")), ..Broken::default() }]
+        }
+        _ => vec![],
+    };
+    (unused, broken)
+}
+
+/// `broken` of box `name`, as a render is refused. None: nothing is.
+pub(crate) fn refusal(name: &str, broken: &[Broken]) -> Option<Error> {
+    (!broken.is_empty()).then(|| Error::new(Kind::Validation, BROKEN, format!("{name}: {}", Broken::said(broken))))
 }
 
 /// Retired per-model pixel-preservation toggle keys that must be refused on direct `cozy run` /
@@ -323,16 +375,24 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     {
         return Err(Error::new(Kind::Unavailable, "request_migration_pending", "Reopen the project to finish upgrading its request fields."));
     }
-    let mut binder = Binder::new(call, false);
+    Binder::new(call, false).bind()
+}
+
+impl Binder<'_> {
+fn bind(&mut self) -> Result<Bound, Error> {
+    let (call, binder) = (self.call, self);
     binder.scan_edited();
     binder.fields()?;
-    if let Some(message) = binder.character_error {
+    if let Some(message) = binder.character_error.take() {
         return Err(Error::new(Kind::Validation, "character_reference", message));
     }
-    if let Some(message) = binder.reference_error {
+    if let Some(message) = binder.reference_error.take() {
         return Err(Error::new(Kind::Validation, "reference_required", message));
     }
-    if let Some((name, message)) = binder.lost {
+    if let Some(refused) = refusal(call.name, &binder.broken) {
+        return Err(refused);
+    }
+    if let Some((name, message)) = binder.lost.take() {
         return Err(Error::new(Kind::NotFound, "file_missing", message).remedy(format!("Render {name} again, or take it out of {}.", call.name)));
     }
     binder.apply_slot_bindings();
@@ -476,8 +536,6 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
         return Err(Error::new(Kind::Validation, "multiple_edit_targets", msg)
             .remedy("Keep `<edit:name>` on the single asset you are editing and change the others to `<name>`."));
     }
-    // Bare `<self>` (no fixed version) remains refused as a cycle guard; missing/deleted assets
-    // and versions warn and proceed with inference instead (Owner decision 2026-12-18).
     if !binder.nothing.is_empty() {
         let said: Vec<String> = binder.nothing.iter().map(|mention| call.doc.not_there(mention, call.reserved, call.lock)).collect();
         let refused = Error::new(Kind::Validation, "input_missing", format!("{}: {}", call.name, said.join("; ")));
@@ -533,7 +591,8 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
         }
     }
     binder.bound.warnings.dedup();
-    Ok(binder.bound)
+    Ok(std::mem::take(&mut binder.bound))
+}
 }
 
 /// What a render of `call` would send, foreseen before anything is (cl-1103): bound as `bind` binds it, nothing refused, and a mention
@@ -1146,11 +1205,11 @@ impl<'a> Binder<'a> {
         let Type::Prompt(spec) = field.ty.plain() else { return Err(refused()) };
         if let Some(max) = spec.max && call.inline.len() > max {
             return Err(Error::new(Kind::Validation, "reference_unbound",
-                format!("{}: {at} takes {}, got {}.", call.name, at_most(max), call.inline.len()))
+                format!("{}: {at} takes {}, got {}.", call.name, at_most(spec, max), call.inline.len()))
                 .remedy("Remove excess references or use a tool that accepts more attachments."));
         }
         let takes: Vec<_> = spec.kinds().iter().map(String::as_str).collect();
-        if call.inline.iter().any(|file| self.unusable(&takes, &file.kind).is_some()) {
+        if call.inline.iter().any(|file| self.unusable(&file.name, &takes, &file.kind).is_some()) {
             return Err(refused());
         }
         let prompt = self.bound.payload.get_mut(at).and_then(Value::as_object_mut).ok_or_else(refused)?;
@@ -1255,21 +1314,47 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
-    /// Why a mention of `kind`, written where `takes` is what's taken, isn't used: None, it is. Words take words (`text`); a slot
-    /// of `file` takes any file. What's said names the tool, and `here` when another of its fields would take it (Paul, 11-16: "does
-    /// not support this reference": `SDXL doesn't support reference images`). The page's `<` offers only what this uses (Unsupported.tsx
-    /// `usable`, the same rule).
-    fn unusable(&self, takes: &[&str], kind: &str) -> Option<String> {
+    /// Why `inner`, which is `kind`, can't be used where `takes` is what's taken: None, it can. Words take words (`text`); a slot of `file` takes any
+    /// file. The page's `<` offers only what this uses (Unsupported.tsx `usable`, the same rule).
+    fn unusable(&self, inner: &str, takes: &[&str], kind: &str) -> Option<String> {
         if takes.contains(&kind) || (takes.contains(&"file") && MEDIA.contains(&kind)) {
             return None;
         }
-        let here = if declares(&self.call.callable.request, kind) { " here" } else { "" };
-        let kinds = match kind {
-            "image" => "images",
-            "video" => "videos",
-            other => other,
-        };
-        Some(format!("{} doesn't support reference {kinds}{here}", self.call.title))
+        let here = if declares(&self.call.callable.request, kind) { " there" } else { "" };
+        let takes: Vec<String> = takes.iter().filter(|kind| **kind != TEXT).map(|kind| format!("{}s", noun(kind))).collect();
+        let only = if takes.is_empty() { "words".to_owned() } else { takes.join(" and ") };
+        Some(format!("{} is {}, and {} takes only {only}{here}", graph::strip_role(inner).1, a(kind), self.call.title))
+    }
+
+    /// `inner`, written at `at`, can't be used, for `why`: struck through there, and what a render is refused for.
+    fn refused(&mut self, at: &str, inner: &str, why: String) {
+        let helps = format!("{why}. {}, or choose another model.", self.out(at));
+        self.left_out(at, inner, why);
+        self.broke(inner, helps, None);
+    }
+
+    /// What's written of `inner` doesn't work: `why`, with what helps. `empty`: the box that has nothing yet, which is no fault while it's being made.
+    /// Before anything is sent (`foreseen`), nothing is refused.
+    fn broke(&mut self, inner: &str, why: String, empty: Option<String>) {
+        if !self.foreseen && !self.broken.iter().any(|held| held.why == why) {
+            self.broken.push(Broken { mention: inner.to_owned(), why, empty });
+        }
+    }
+
+    /// `inner`, written at `at`, names nothing.
+    fn missing(&mut self, at: &str, inner: &str) {
+        let why = self.call.doc.missing_reason(self.call.own, inner, self.call.reserved, self.call.lock, &self.out(at));
+        self.broke(inner, why, None);
+    }
+
+    fn out(&self, at: &str) -> String {
+        let prompt = self.call.callable.request.fields.iter().any(|field| field.name == at && matches!(field.ty.plain(), Type::Prompt(_)));
+        if prompt { "Take it out of the prompt".to_owned() } else { format!("Take it out of its {}", at.replace('_', " ")) }
+    }
+
+    /// Whether `inner`, which names nothing, is just a word in angle brackets (`asks_for_words`). A name that was one, of a deleted box or take, isn't.
+    fn is_a_word(&self, inner: &str) -> bool {
+        asks_for_words(self.call.callable) && !self.call.doc.was_named(inner, self.call.lock)
     }
 
     /// `inner`, written at `at`, left out for `why`.
@@ -1397,28 +1482,8 @@ impl<'a> Binder<'a> {
         Ok(out)
     }
 
-    fn missing_warning(&self, inner: &str, tail: &str) -> String {
-        let why = self.call.doc.missing_reason(self.call.own, inner, self.call.reserved, self.call.lock);
-        if why.contains(". ") {
-            format!("{}: {why}. Cozy {tail}.", self.call.name)
-        } else {
-            format!("{}: {why}, so Cozy {tail}.", self.call.name)
-        }
-    }
-
-    fn missing_slot_warning(&self, at: &str, inner: &str) -> String {
-        let why = self.call.doc.missing_reason(self.call.own, inner, self.call.reserved, self.call.lock);
-        if why.contains(". ") {
-            format!("{}'s {at}: {why}. Cozy left it empty.", self.call.name)
-        } else {
-            format!("{}'s {at}: {why}, so Cozy left it empty.", self.call.name)
-        }
-    }
-
     /// Words: each text box is in them already, a version of words goes as its words, a tag stays, and any other box goes as its name, left out.
-    /// On a project box, missing or deleted mentions warn and are stripped cleanly (Owner decision 2026-12-18); bare `<self>` stays refused.
     fn words(&mut self, at: &str, text: &str) -> String {
-        let mut said = vec![];
         let mut nothing = vec![];
         // A multimodal ask receives positional image labels in its already
         // formatted prompt and system instructions. It has a separate images
@@ -1448,26 +1513,26 @@ impl<'a> Binder<'a> {
                     }
                     return PromptAction::Keep;
                 }
-                if !self.foreseen {
-                    said.push(self.missing_warning(inner, "continued without it"));
+                if self.is_a_word(inner) {
+                    return PromptAction::Keep;
                 }
+                self.missing(at, inner);
                 return PromptAction::Strip;
             };
             if self.text_box(&mention) {
                 return PromptAction::Keep;
             }
-            if let Some(why) = self.unusable(&["text"], &kind) {
-                self.left_out(at, inner, why);
+            if let Some(why) = self.unusable(inner, &[TEXT], &kind) {
+                self.refused(at, inner, why);
                 return PromptAction::Words(mention.name.to_owned());
             }
             let words = self.named(&mention).flatten().filter(|named| named.kind == TEXT).and_then(|named| self.words_of(&named));
             if words.is_none() {
-                said.extend(self.no_file(at, &mention, "Cozy sends its name instead"));
+                self.no_file(at, inner, &mention);
             }
             PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()))
         });
         let text = render_tokenized_prompt(tokens, &HashMap::new());
-        said.into_iter().for_each(|line| self.warn(line));
         self.nothing.extend(nothing);
         text
     }
@@ -1585,9 +1650,7 @@ impl<'a> Binder<'a> {
                     }
                     return PromptAction::Keep;
                 }
-                if !self.foreseen {
-                    state.said.push(self.missing_warning(inner, &format!("left {slot_name} empty")));
-                }
+                self.missing(at, inner);
                 state.missing_keys.insert(mention.spelled(&name_key(mention.name)).to_ascii_lowercase());
                 return PromptAction::Strip;
             };
@@ -1646,7 +1709,7 @@ impl<'a> Binder<'a> {
                         });
                     }
                 } else {
-                    state.said.extend(self.no_file(&slot_name, &mention, "Cozy left it empty"));
+                    self.no_file(at, inner, &mention);
                 }
                 return PromptAction::Strip;
             };
@@ -1687,8 +1750,14 @@ impl<'a> Binder<'a> {
                 }
                 return PromptAction::Keep;
             }
-            if !self.foreseen {
-                state.said.push(self.missing_warning(inner, "continued without it"));
+            if self.is_a_word(inner) {
+                return PromptAction::Keep;
+            }
+            // A run outside a project has no box that it could name.
+            if self.call.own.is_none() && self.call.doc.assets.is_empty() {
+                state.said.push(format!("{}: there's no {} here, so Cozy left it out.", self.call.name, mention.name));
+            } else {
+                self.missing(at, inner);
             }
             state.missing_keys.insert(mention.spelled(&name_key(mention.name)).to_ascii_lowercase());
             return PromptAction::Strip;
@@ -1708,8 +1777,8 @@ impl<'a> Binder<'a> {
         if carried_only && kind == TEXT {
             return PromptAction::Keep;
         }
-        if let Some(why) = self.unusable(takes, &kind) {
-            self.left_out(at, inner, why);
+        if let Some(why) = self.unusable(inner, takes, &kind) {
+            self.refused(at, inner, why);
             return PromptAction::Words(mention.name.to_owned());
         }
         if mention.is_edit() {
@@ -1749,15 +1818,12 @@ impl<'a> Binder<'a> {
                     }
                 }
             }
-            let should_warn = is_edited || mention.version.is_some() || self.box_has_takes(&mention);
-            if should_warn {
-                state.said.extend(self.no_file(at, &mention, "Cozy sends its name instead"));
-            }
+            self.no_file(at, inner, &mention);
             return PromptAction::Words(mention.name.to_owned());
         };
         // A part that couldn't be cut is sent whole, which may be a kind this can't use.
-        if let Some(why) = self.unusable(takes, &named.kind) {
-            self.left_out(at, inner, why);
+        if let Some(why) = self.unusable(inner, takes, &named.kind) {
+            self.refused(at, inner, why);
             return PromptAction::Words(mention.name.to_owned());
         }
         if named.kind == TEXT {
@@ -1772,7 +1838,7 @@ impl<'a> Binder<'a> {
             }
             let words = self.words_of(&named);
             if words.is_none() {
-                state.said.extend(self.no_file(at, &mention, "Cozy sends its name instead"));
+                self.no_file(at, inner, &mention);
             }
             return PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()));
         }
@@ -1805,6 +1871,13 @@ impl<'a> Binder<'a> {
             }
         }
         PromptAction::BoundRef { key: named.key }
+    }
+
+    /// `spec` takes fewer than the `count` a person named. A run's own files are refused as they're bound (`inline_overflow`).
+    fn too_many(&mut self, at: &str, spec: &PromptSpec, count: usize) {
+        let Some(max) = spec.max.filter(|max| count > *max && self.call.inline.is_empty()) else { return };
+        let out = self.out(at).replace("it out", &format!("{} out", count - max));
+        self.broke("", format!("{} takes {}; this has {count}. {out}.", self.call.title, at_most(spec, max)), None);
     }
 
     /// A prompt: its text, rendered once via the manifest's `labels` rules (`xs-253`), and each box
@@ -1848,6 +1921,7 @@ impl<'a> Binder<'a> {
             let orig_tokens = tokenize_prompt_mentions(original, &mut |inner| {
                 self.bind_prompt_mention(at, ptr, &takes, inner, true, &mut state)
             });
+            self.too_many(at, spec, state.references.len());
             let ep = self.call.enhanced;
             let pinned_refs: &[String] = ep.map_or(&[], |e| e.pinned_references.as_slice());
             let available_assets = available_assets_from_references(&state.references, pinned_refs);
@@ -1963,7 +2037,7 @@ impl<'a> Binder<'a> {
             // inside Stage 3 (never refusing a valid Qwen-4 subset already pruned to `<= spec.max`).
             if let Some(max_refs) = spec.max {
                 for id in &bound_plan.truncated_ids {
-                    self.left_out(at, id, format!("{} takes {}", self.call.title, at_most(max_refs)));
+                    self.left_out(at, id, format!("{} takes {}", self.call.title, at_most(spec, max_refs)));
                 }
             }
 
@@ -2108,10 +2182,11 @@ impl<'a> Binder<'a> {
         {
             if !state.characters.is_empty() {
                 self.character_error.get_or_insert_with(|| format!(
-                    "{}: {} takes {}, and a Character counts as two, its face and body sheets.", self.call.name, self.call.title, at_most(max_refs)
+                    "{}: {} takes {}, and a Character counts as two, its face and body sheets.", self.call.name, self.call.title, at_most(spec, max_refs)
                 ));
                 return Value::Null;
             }
+            self.too_many(at, spec, state.references.len());
             let dropped = state.references.split_off(max_refs);
             let dropped_keys: Vec<&str> = dropped.iter().filter_map(|r| r.get("key").and_then(Value::as_str)).collect();
             if !self.call.inline.is_empty() {
@@ -2120,12 +2195,12 @@ impl<'a> Binder<'a> {
                     "{}: {} takes {}, so it goes without {}.",
                     self.call.name,
                     self.call.title,
-                    at_most(max_refs),
+                    at_most(spec, max_refs),
                     said.join(", ")
                 ));
             } else {
                 for key in dropped_keys {
-                    self.left_out(at, key, format!("{} takes {}", self.call.title, at_most(max_refs)));
+                    self.left_out(at, key, format!("{} takes {}", self.call.title, at_most(spec, max_refs)));
                 }
             }
         }
@@ -2171,8 +2246,8 @@ impl<'a> Binder<'a> {
         Value::Object(request)
     }
 
-    /// What's said of the box `mention` names at `at` that has no file yet, and what is done `instead`. One that had a file is `lost`.
-    fn no_file(&mut self, at: &str, mention: &graph::Mention, instead: &str) -> Option<String> {
+    /// The box `mention` names at `at` has no file yet, or had one that can't be had (`lost`).
+    fn no_file(&mut self, at: &str, inner: &str, mention: &graph::Mention) {
         let (name, call) = (mention.spelled(mention.name), self.call);
         if self.box_has_takes(mention) {
             let file = self.found(mention).flatten().and_then(|named| call.lock.files.get(&named.file));
@@ -2189,9 +2264,16 @@ impl<'a> Binder<'a> {
             };
             let message = format!("{}: <{name}>'s {what} {why}.", call.name);
             self.lost.get_or_insert((mention.name.to_owned(), message));
-            return None;
+            return;
         }
-        Some(format!("{}'s {at}: <{name}> has no file yet, so {instead}.", call.name))
+        let Some((j, asset)) = self.box_of(mention).map(|j| (j, &call.doc.assets[j])) else { return };
+        // Its box holds a file that hasn't come here yet, as from another computer.
+        if asset.pin.is_some() {
+            return self.warn(format!("{}'s {at}: <{name}> hasn't arrived yet, so Cozy sends its name instead.", call.name));
+        }
+        let first = if call.doc.makes(j) { "Render it first" } else { "Add one first" };
+        let (why, of) = (format!("{} has no {} yet. {first}, or {}.", asset.name, noun(&asset.kind), lower(&self.out(at))), asset.name.clone());
+        self.broke(inner, why, Some(of));
     }
 
     /// The words a version of words holds (xs-204): what a mention of it says in place, as a Text box's do. None: its file isn't here.
@@ -2267,7 +2349,10 @@ impl<'a> Binder<'a> {
             }
             Ok(None) => self.unturned.push(named.key.clone()),
             Err(why) => {
-                self.warn(format!("{}: <{}> {why}, so Cozy sends all of it.", self.call.name, named.key));
+                match why {
+                    Uncut::Never(why) => self.broke(&named.key.clone(), format!("{} {why}", named.key), None),
+                    Uncut::NotYet(why) => self.warn(format!("{}: <{}> {why}, so Cozy sends all of it.", self.call.name, named.key)),
+                }
                 if let Some(j) = self.box_of(mention) {
                     named.key = graph::Mention { span: None, ..*mention }.spelled(&self.call.doc.assets[j].name);
                 }
@@ -2332,9 +2417,9 @@ impl<'a> Binder<'a> {
     }
 
     /// Frames `from` to `to` of a video, to be cut: past its end, to its end.
-    fn range(&mut self, named: &Named, from: u32, to: Option<u32>) -> Result<String, String> {
+    fn range(&mut self, named: &Named, from: u32, to: Option<u32>) -> Result<String, Uncut> {
         if named.kind != "video" {
-            return Err(format!("is {}, and only a video can take a range", a(&named.kind)));
+            return Err(Uncut::Never(format!("is {}, and only a video can take a range. Name it whole.", a(&named.kind))));
         }
         let frames = self.call.lock.files.get(&named.file).map_or(0, |file| file.frames as u32);
         let to = match (to, frames) {
@@ -2345,16 +2430,16 @@ impl<'a> Binder<'a> {
             (to, _) => to,
         };
         if to.is_some_and(|to| to <= from) || (frames > 0 && from >= frames) {
-            return Err(format!("names none of its {frames} frames"));
+            return Err(Uncut::Never(format!("has only {frames} frames. Name another part of it.")));
         }
         Ok(self.cut(&named.file, Range::Frames { from, to }))
     }
 
     /// Single frame of a canvas video (`<Video1:7.2s>`, `<Video1:172>`, `<Video1:last>`),
     /// extracted on demand as a PNG image without creating stray canvas nodes (`cl-1845` §2.4).
-    fn single_frame(&mut self, named: &Named, span: Span) -> Result<String, String> {
+    fn single_frame(&mut self, named: &Named, span: Span) -> Result<String, Uncut> {
         if named.kind != "video" {
-            return Err(format!("is {}, and only a video can select a single frame", a(&named.kind)));
+            return Err(Uncut::Never(format!("is {}, and only a video has frames. Name it whole.", a(&named.kind))));
         }
         let file = self.call.lock.files.get(&named.file);
         let measured = file.map_or(0, |f| match f.frames {
@@ -2380,7 +2465,7 @@ impl<'a> Binder<'a> {
                     if self.foreseen {
                         0
                     } else {
-                        return Err("isn't measured yet, so no timestamp frame of it can be found".into());
+                        return Err(Uncut::NotYet("isn't measured yet, so no timestamp frame of it can be found".into()));
                     }
                 } else {
                     let raw = (sec * fps).round();
@@ -2401,7 +2486,7 @@ impl<'a> Binder<'a> {
                     if self.foreseen {
                         0
                     } else {
-                        return Err("isn't measured yet, so its last frame can't be found".into());
+                        return Err(Uncut::NotYet("isn't measured yet, so its last frame can't be found".into()));
                     }
                 } else {
                     frames - 1
@@ -2415,11 +2500,11 @@ impl<'a> Binder<'a> {
     /// An orbit's frame at an angle, as a picture, or its turn from one angle to another, as a clip, to be cut, with the kind it is. An angle
     /// is the frame `floor(angle / degrees × frames) mod frames`, as the page shows it, and a turn the frames shown while turning. A looping
     /// orbit's angles wrap, and its turn may cross 0°; another's are held to its turn, said. None: the video isn't an orbit.
-    fn turned(&mut self, named: &Named, span: Span) -> Result<Option<(String, String)>, String> {
+    fn turned(&mut self, named: &Named, span: Span) -> Result<Option<(String, String)>, Uncut> {
         /// Below a frame's rounding, so 120° of 48 frames is frame 16.
         const EVEN: f64 = 1e-9;
         if named.kind != "video" {
-            return Err(format!("is {}, and only an orbit video can take an angle", a(&named.kind)));
+            return Err(Uncut::Never(format!("is {}, and only an orbit video can take an angle. Name it whole.", a(&named.kind))));
         }
         let Some(orbit) = named.metadata.get("orbit").and_then(Value::as_object) else { return Ok(None) };
         let degrees = orbit.get("degrees").and_then(Value::as_f64).filter(|degrees| degrees.is_finite() && *degrees > 0.0).unwrap_or(360.0);
@@ -2430,7 +2515,7 @@ impl<'a> Binder<'a> {
         });
         let frames = u32::try_from(measured).unwrap_or(u32::MAX);
         if frames == 0 {
-            return Err("isn't measured yet, so no angle of it can be found".into());
+            return Err(Uncut::NotYet("isn't measured yet, so no angle of it can be found".into()));
         }
         let at = |angle: f64| angle * f64::from(frames) / degrees;
         let first = |angle: f64| (at(angle) + EVEN).floor() as u32;
@@ -2451,7 +2536,7 @@ impl<'a> Binder<'a> {
             Span::Turn(from, to) if loops => {
                 let turn = if to - from >= degrees { degrees } else { (to - from).rem_euclid(degrees) };
                 if turn <= 0.0 {
-                    return Err(format!("names no part of its {degrees}° turn"));
+                    return Err(Uncut::Never(format!("has no such part of its {degrees}° turn. Name another.")));
                 }
                 let mut start = from.rem_euclid(degrees);
                 if start >= degrees || first(start) >= frames {
@@ -2472,7 +2557,7 @@ impl<'a> Binder<'a> {
                 }
                 let (start, stop) = (from.clamp(0.0, degrees), to.clamp(0.0, degrees));
                 if stop <= start {
-                    return Err(format!("names no part of its {degrees}° turn, which doesn't loop past 0°"));
+                    return Err(Uncut::Never(format!("has no such part of its {degrees}° turn, which doesn't loop past 0°. Name another.")));
                 }
                 let from = first(start).min(frames - 1);
                 let to = end(stop).clamp(from + 1, frames);
@@ -2511,7 +2596,7 @@ impl<'a> Binder<'a> {
                 }
                 match self.call.lock.matching(&text.trim_start_matches("sha256:").to_ascii_lowercase()).as_slice() {
                     [file] if kind != "file" && file.media().is_some_and(|media| media != kind) => {
-                        self.warn(format!("{}'s {at} takes {}, but {text} is {}, so Cozy left it empty.", self.call.name, a(kind), a(file.media().unwrap_or_default())));
+                        self.broke(text, format!("Its {} takes {}, and what's there is {}. Choose another.", at.replace('_', " "), a(kind), a(file.media().unwrap_or_default())), None);
                     }
                     [file] => found.push(Named { key: String::new(), kind: file.media().unwrap_or(kind).to_owned(), file: file.sha256.clone(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
                     _ => found.push(Named { key: String::new(), kind: kind.to_owned(), file: text.to_owned(), files: Files::new(), description: String::new(), metadata: Map::new(), made_by: String::new(), own: false, asset_type: None }),
@@ -2523,14 +2608,13 @@ impl<'a> Binder<'a> {
                 let Some(held) = self.kind_of(&mention) else {
                     if is_bare_self(inner) {
                         self.nothing.push(inner.to_owned());
-                    } else if !self.foreseen {
-                        let msg = self.missing_slot_warning(at, inner);
-                        self.warn(msg);
+                    } else {
+                        self.missing(at, inner);
                     }
                     continue;
                 };
-                if let Some(why) = self.unusable(&[kind], &held) {
-                    self.left_out(at, inner, why);
+                if let Some(why) = self.unusable(inner, &[kind], &held) {
+                    self.refused(at, inner, why);
                     continue;
                 }
                 match self.named(&mention).flatten() {
@@ -2545,20 +2629,17 @@ impl<'a> Binder<'a> {
                         own: false,
                         asset_type: self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.clone()),
                     }),
-                    None => {
-                        let said = self.no_file(at, &mention, "Cozy left it empty");
-                        said.into_iter().for_each(|line| self.warn(line));
-                    }
+                    None => self.no_file(at, inner, &mention),
                     Some(named) if kind != "file" && named.kind != kind => {
-                        let why = self.unusable(&[kind], &named.kind).unwrap_or_default();
-                        self.left_out(at, inner, why);
+                        let why = self.unusable(inner, &[kind], &named.kind).unwrap_or_default();
+                        self.refused(at, inner, why);
                     }
                     Some(named) => found.push(named),
                 }
             }
         }
         if !many && found.len() > 1 {
-            self.warn(format!("{}'s {at} takes one file, but {} were given, so Cozy used the first.", self.call.name, found.len()));
+            self.broke("", format!("Its {} takes one file; this has {}. Keep one of them.", at.replace('_', " "), found.len()), None);
             found.truncate(1);
         }
         for named in &found {
@@ -2786,6 +2867,11 @@ fn declares(request: &Struct, kind: &str) -> bool {
     request.fields.iter().any(|field| takes(&field.ty, kind))
 }
 
+/// Whether `callable` is asked in words that may hold angle brackets of their own: a chat is asked about `<div>`, a voice is told to `<laugh>`.
+pub(crate) fn asks_for_words(callable: &Callable) -> bool {
+    callable.field(super::chat::MESSAGES).is_some() || !MEDIA.iter().any(|kind| declares(&callable.request, kind))
+}
+
 fn takes(ty: &Type, kind: &str) -> bool {
     match ty {
         Type::Prompt(spec) => spec.kinds().iter().any(|held| held == kind),
@@ -2812,10 +2898,10 @@ fn either(words: &[String]) -> String {
     }
 }
 
-/// `an image`, `a video`, `a sound`, `text`.
+/// `a picture`, `a video`, `a sound`, `text`.
 fn a(kind: &str) -> String {
     match kind {
-        "image" => "an image".into(),
+        "image" => "a picture".into(),
         "video" => "a video".into(),
         "audio" => "a sound".into(),
         "text" => "text".into(),
@@ -2823,6 +2909,18 @@ fn a(kind: &str) -> String {
         other => format!("its {other}"),
     }
 }
+
+/// What people call a file of `kind`.
+fn noun(kind: &str) -> &str {
+    match kind {
+        "image" => "picture",
+        "audio" => "sound",
+        other => other,
+    }
+}
+
+/// A sentence as the rest of another.
+fn lower(sentence: &str) -> String { sentence[..1].to_lowercase() + &sentence[1..] }
 
 enum PromptAction {
     Keep,
@@ -3431,12 +3529,11 @@ mod tests {
             })
         };
         let refused = run("<Alice>").unwrap_err();
-        assert_eq!(refused.message, "turn: Orbit takes at most 1 reference, and a Character counts as two, its face and body sheets.");
-        let bound = run("<hero> <back_view>").unwrap();
-        let sent: Vec<_> = bound.payload["prompt"]["references"].as_array().unwrap().iter().map(|held| held["file"].clone()).collect();
+        assert_eq!(refused.message, "turn: Orbit takes at most 1 picture, and a Character counts as two, its face and body sheets.");
+        let refused = run("<hero> <back_view>").unwrap_err();
+        assert_eq!((refused.code.as_str(), refused.message.as_str()), (BROKEN, "turn: Orbit takes at most 1 picture; this has 2. Take 1 out of the prompt."));
+        let sent: Vec<_> = run("<hero>").unwrap().payload["prompt"]["references"].as_array().unwrap().iter().map(|held| held["file"].clone()).collect();
         assert_eq!(sent, [json!(hash('c'))]);
-        let said: Vec<_> = bound.unused.iter().map(|unused| (unused.mention.as_str(), unused.why.as_str())).collect();
-        assert_eq!(said, [("back_view", "Orbit takes at most 1 reference")]);
     }
 
     #[test]
@@ -4590,7 +4687,7 @@ mod tests {
         assert_eq!(bound.payload["last_frame"], json!(ending_orig));
         assert_eq!(bound.payload["prompt"]["text"], json!("The camera glides smoothly forward."));
         assert_eq!(bound.payload["prompt"]["references"], json!([]));
-        assert!(unused(&h3_call!(&fields_fl2va)).is_empty());
+        assert_eq!(judged(&h3_call!(&fields_fl2va)), (vec![], vec![]));
         for (first, last) in [("FirstFrame", "LastFrame"), ("first_frame", "LAST_FRAME")] {
             let mut aliases = fields_fl2va.clone();
             aliases.insert("prompt".into(), json!(format!("<{first}:opening> <{last}:ending> The camera glides smoothly forward.")));
@@ -4662,7 +4759,8 @@ mod tests {
         assert_eq!(err_unknown.kind, Kind::Validation);
         assert_eq!(err_unknown.code, "unknown_slot_mention");
         assert!(err_unknown.message.contains("first_frame"));
-        assert_eq!(unused(&h3_call!(&fields_unknown_slot)).len(), 1);
+        let (unused, broken) = judged(&h3_call!(&fields_unknown_slot));
+        assert_eq!((unused.len(), broken.len()), (1, 1), "{broken:?}");
 
         // 8. Wrong media kind (video or text) for image slot fails loudly with `slot_kind_mismatch`.
         let fields_video_in_image: Map<String, Value> = serde_json::from_value(json!({
@@ -4672,7 +4770,8 @@ mod tests {
         let err_vid = bind(&h3_call!(&fields_video_in_image)).unwrap_err();
         assert_eq!(err_vid.kind, Kind::Validation);
         assert_eq!(err_vid.code, "slot_kind_mismatch");
-        assert_eq!(unused(&h3_call!(&fields_video_in_image)).len(), 1);
+        let (unused, broken) = judged(&h3_call!(&fields_video_in_image));
+        assert_eq!((unused.len(), broken.len()), (1, 1), "{broken:?}");
 
         let fields_text_in_image: Map<String, Value> = serde_json::from_value(json!({
             "prompt": "<first-frame:style> Pan left."
@@ -5929,7 +6028,7 @@ mod tests {
     }
 
     #[test]
-    fn unrendered_character_mention_falls_back_quietly_while_missing_take_warns() {
+    fn a_mention_of_a_box_without_a_picture_or_whose_picture_is_lost_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let written = Written {
             head: vec![],
@@ -5972,10 +6071,10 @@ mod tests {
         let qwen = api::builtins::find("qwen-image-2").unwrap().interface();
         let callable = qwen.callables.iter().find(|c| c.name == "image").unwrap();
 
-        // 1. Mentioning unrendered character `<mio>` (0 takes) falls back to its name with no noisy warning.
+        // 1. `<mio>` has no picture yet.
         let fields_mio: Map<String, Value> =
             serde_json::from_value(json!({ "prompt": "Design sheet of <mio>" })).unwrap();
-        let bound_mio = bind(&Call {
+        let refused = bind(&Call {
             name: "mio_sheet",
             tool: "qwen-image-2/image",
             package: "_/qwen-image-2",
@@ -5992,9 +6091,9 @@ mod tests {
             inline: &[],
             enhanced: None,
         })
+        .err()
         .unwrap();
-        assert_eq!(bound_mio.payload["prompt"]["text"], json!("Design sheet of mio"));
-        assert!(bound_mio.warnings.is_empty(), "expected no warning for zero-take character node, got {:?}", bound_mio.warnings);
+        assert_eq!((refused.code.as_str(), refused.message.as_str()), (BROKEN, "mio_sheet: mio has no picture yet. Add one first, or take it out of the prompt."));
 
         // 2. `<vega>` had a picture, and no machine has it any more: nothing is sent without it.
         let fields_vega: Map<String, Value> =
@@ -6022,10 +6121,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_and_deleted_mentions_warn_and_proceed_while_bare_self_is_refused() {
-        // Owner decision (2026-12-18): Instead of erroring out (`input_missing`) when a referenced
-        // asset or version is missing/deleted, emit a warning and run inference anyway; keep bare
-        // `<self>` refused as a cycle guard.
+    fn missing_and_deleted_mentions_are_refused_with_what_helps() {
         let dir = tempfile::tempdir().unwrap();
         let sha1 = format!("sha256:{}", "1".repeat(64));
         let sha2 = format!("sha256:{}", "2".repeat(64));
@@ -6107,14 +6203,13 @@ mod tests {
         let h3_callable = h3.callables.iter().find(|c| c.name == "generate").unwrap();
         let h3_upscale = h3.callables.iter().find(|c| c.name == "upscale").unwrap();
 
-        // (a) Deleted `<style>` mention warns, strips cleanly without double spaces or `<...>`,
-        //     and does NOT fail `bare_self_error` or `bind`.
+        // (a) A deleted box.
         assert_eq!(doc.bare_self_error(1, &[]), None);
         let fields_style: Map<String, Value> = serde_json::from_value(json!({
             "prompt": "A portrait in <style> lighting"
         }))
         .unwrap();
-        let bound_style = bind(&Call {
+        let refused = bind(&Call {
             name: "shot",
             tool: "qwen-image-2/image",
             package: "_/qwen-image-2",
@@ -6131,24 +6226,15 @@ mod tests {
             inline: &[],
             enhanced: None,
         })
-        .expect("deleted <style> must warn and bind cleanly");
-        assert_eq!(bound_style.payload["prompt"]["text"], json!("A portrait in lighting"));
-        assert_eq!(bound_style.payload["prompt"]["references"], json!([]));
-        assert!(
-            bound_style
-                .warnings
-                .iter()
-                .any(|w| w.contains("<style> was deleted") && w.contains("continued without it")),
-            "expected deleted <style> warning, got {:?}",
-            bound_style.warnings
-        );
+        .unwrap_err();
+        assert_eq!((refused.code.as_str(), refused.message.as_str()), (BROKEN, "shot: style was deleted. Take it out of the prompt, or bring it back with Undo."));
 
-        // Missing (never-existed) `<ghost>` in a direct run (`own: None`) also warns and strips cleanly.
+        // (b) A name that never was one, in a run of its own in this project.
         let fields_ghost: Map<String, Value> = serde_json::from_value(json!({
             "prompt": "<ghost> waves cheerfully"
         }))
         .unwrap();
-        let bound_ghost = bind(&Call {
+        let refused = bind(&Call {
             name: "qwen-image-2/image",
             tool: "qwen-image-2/image",
             package: "_/qwen-image-2",
@@ -6165,24 +6251,15 @@ mod tests {
             inline: &[],
             enhanced: None,
         })
-        .expect("missing <ghost> must warn and bind cleanly");
-        assert_eq!(bound_ghost.payload["prompt"]["text"], json!("waves cheerfully"));
-        assert!(
-            bound_ghost
-                .warnings
-                .iter()
-                .any(|w| w.contains("<ghost> is no longer in the project") && w.contains("continued without it")),
-            "expected missing <ghost> warning, got {:?}",
-            bound_ghost.warnings
-        );
+        .unwrap_err();
+        assert_eq!((refused.code.as_str(), refused.message.as_str()), (BROKEN, "qwen-image-2/image: There's no ghost in this project. Take it out of the prompt, or add a box with that name."));
 
-        // (c) Deleted version `<foo.2>` (in `discarded`) and nonexistent version `<foo.9>` warn,
-        //     omit the missing version, do NOT silently attach the deleted file, and keep live `<foo.1>`.
+        // (c) A deleted version, and one that never was.
         let fields_ver: Map<String, Value> = serde_json::from_value(json!({
             "prompt": "Blend <foo.1> with <foo.2> and <foo.9>"
         }))
         .unwrap();
-        let bound_ver = bind(&Call {
+        let refused = bind(&Call {
             name: "shot",
             tool: "qwen-image-2/image",
             package: "_/qwen-image-2",
@@ -6199,45 +6276,17 @@ mod tests {
             inline: &[],
             enhanced: None,
         })
-        .expect("deleted/missing <foo.N> must warn and bind cleanly");
-        let ver_refs = bound_ver.payload["prompt"]["references"].as_array().unwrap();
-        assert_eq!(ver_refs.len(), 1, "only live <foo.1> must be attached: {ver_refs:?}");
-        assert_eq!(ver_refs[0]["key"], json!("foo.1"));
-        assert_eq!(ver_refs[0]["file"], json!(sha1));
-        assert!(
-            !bound_ver.payload["prompt"]["text"]
-                .as_str()
-                .unwrap()
-                .contains("<foo.2>"),
-            "deleted <foo.2> must be stripped from prompt text: {:?}",
-            bound_ver.payload["prompt"]["text"]
-        );
-        assert!(
-            bound_ver
-                .warnings
-                .iter()
-                .any(|w| w.contains("<foo.2> was deleted") && w.contains("continued without it")),
-            "expected deleted <foo.2> warning, got {:?}",
-            bound_ver.warnings
-        );
-        assert!(
-            bound_ver
-                .warnings
-                .iter()
-                .any(|w| w.contains("<foo.9>") && w.contains("has no version 9")),
-            "expected missing <foo.9> warning, got {:?}",
-            bound_ver.warnings
-        );
+        .unwrap_err();
+        assert_eq!((refused.code.as_str(), refused.message.as_str()), (BROKEN, "shot: foo.2 was deleted. Take it out of the prompt, or bring it back with Undo. foo has no take 9, only 1. Name one of those."));
 
-        // (d) Missing `<first-frame:deleted>` slot mention and dedicated slot field `last_frame: "<style>"`
-        //     warn and leave those optional slots empty without failing.
+        // (d) In a slot, written in the prompt or in its own field.
         let fields_slot: Map<String, Value> = serde_json::from_value(json!({
             "prompt": "<first-frame:deleted> Camera pushes forward through mist.",
             "last_frame": "<style>",
             "duration_s": 5
         }))
         .unwrap();
-        let bound_slot = bind(&Call {
+        let refused = bind(&Call {
             name: "shot",
             tool: "minimax-h3/generate",
             package: "_/minimax-h3",
@@ -6254,29 +6303,8 @@ mod tests {
             inline: &[],
             enhanced: None,
         })
-        .expect("missing optional slot mentions must warn and leave slots empty");
-        assert!(!bound_slot.payload.contains_key("first_frame"));
-        assert!(!bound_slot.payload.contains_key("last_frame"));
-        assert_eq!(
-            bound_slot.payload["prompt"]["text"],
-            json!("Camera pushes forward through mist.")
-        );
-        assert!(
-            bound_slot
-                .warnings
-                .iter()
-                .any(|w| w.contains("<first-frame:deleted>") && w.contains("left first_frame empty")),
-            "expected missing slot warning, got {:?}",
-            bound_slot.warnings
-        );
-        assert!(
-            bound_slot
-                .warnings
-                .iter()
-                .any(|w| w.contains("<style> was deleted") && w.contains("left it empty")),
-            "expected dedicated slot warning, got {:?}",
-            bound_slot.warnings
-        );
+        .unwrap_err();
+        assert_eq!((refused.code.as_str(), refused.message.as_str()), (BROKEN, "shot: There's no deleted in this project. Take it out of the prompt, or add a box with that name. style was deleted. Take it out of its last frame, or bring it back with Undo."));
 
         // (e) Bare `<self>`, `<edit:self>`, and `<first-frame:self>` cycle guard MUST stay refused with `input_missing`.
         for (prompt, callable, tool, pkg, title) in [
