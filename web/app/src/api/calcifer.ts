@@ -515,22 +515,22 @@ phase?: string | null, started_at_ms?: number | null, last_progress_at_ms?: numb
 replaced?: Replaced | null, };
 
 /**
- * One LoRA selected by the `cozy/auto` router for a take.
- */
-export type AutoRouteLora = { model: string, strength?: number | null, };
-
-/**
  * The model that would have suited a take better, where Auto took another: that one isn't on its computer, or has no room there.
  */
 export type AutoBetter = { tool: string, 
 /**
  * What a person reads of it: `MiniMax-H3-Image would suit this better and takes 57 GB.`
  */
-line: string, 
+line: string,
 /**
  * Why it suits better, in the router's words.
  */
 rationale?: string | null, };
+
+/**
+ * One LoRA selected by the `cozy/auto` router for a take.
+ */
+export type AutoRouteLora = { model: string, strength?: number | null, };
 
 /**
  * Full routing provenance recorded on a take generated via `cozy/auto`.

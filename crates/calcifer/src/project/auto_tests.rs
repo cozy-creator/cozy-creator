@@ -63,9 +63,12 @@ async fn answers(api: &Arc<Api>, project: &Project, answer: &str) -> RunRow {
 /// The run that makes the box, and what's kept with its take.
 async fn made(api: &Arc<Api>, project: &Project, n: usize) -> (RunRow, AutoRouteProvenance) {
     let run = nth(api, project, n).await;
-    let walk = project.folder.walk_now().unwrap();
-    let pending = walk.pending.values().find(|pending| pending.asset == "Box" && pending.run == run.number).expect("its take is on its way");
-    (run, pending.version.routed.clone().expect("Auto chose for it"))
+    let routed = soon(async { loop {
+        let walk = project.folder.walk_now().unwrap();
+        if let Some(pending) = walk.pending.values().find(|pending| pending.asset == "Box" && pending.run == run.number) { return pending.version.routed.clone() }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    } }).await;
+    (run, routed.expect("Auto chose for it"))
 }
 
 /// The second model Qwen4 named makes it where the first has no room; its take says which would have suited better, and Qwen4 is asked once.

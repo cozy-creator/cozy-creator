@@ -1154,7 +1154,7 @@ pub(crate) fn validate_and_finalize_plans(
         None => {
             ranked = fixed_order(candidates);
             if !raw.tool.trim().is_empty() {
-                warnings.push(format!("Router picked unavailable tool `{}`; fell back to `{}`.", raw.tool.trim(), ranked[0].id));
+                warnings.push(format!("Router picked unavailable tool `{}`; falling back to the default order.", raw.tool.trim()));
             }
         }
     }
@@ -1165,7 +1165,7 @@ pub(crate) fn validate_and_finalize_plans(
                 0 => raw.clone(),
                 _ => RawRouteDecision { params: raw.params.clone(), ..Default::default() },
             };
-            finalized(raw, if at == 0 { warnings.clone() } else { vec![] }, router_model.clone(), input, chosen, catalog, full_tools)
+            finalized(raw, if at == 0 || first.is_none() { warnings.clone() } else { vec![] }, router_model.clone(), input, chosen, catalog, full_tools)
         })
         .collect();
     Ok(Ranked { plans, judged: first.is_some() })

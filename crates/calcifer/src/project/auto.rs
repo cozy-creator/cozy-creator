@@ -69,9 +69,8 @@ pub(crate) async fn settle(api: &Arc<Api>, hub: &str, on: &[On], ranked: Ranked,
         true => Some(AutoBetter { tool: plans[0].tool.clone(), line: better(&plans[0].title, lacks(api, &hub, on, &all[0]).await), rationale: plans[0].provenance.rationale.take() }),
         false => None,
     };
-    let warnings = std::mem::take(&mut plans[0].provenance.warnings);
     let mut plan = plans.swap_remove(at);
-    (plan.provenance.better, plan.provenance.warnings) = (better, warnings);
+    plan.provenance.better = better;
     plan
 }
 
