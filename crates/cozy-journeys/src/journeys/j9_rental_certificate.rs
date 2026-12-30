@@ -1,12 +1,12 @@
 //! J9 (`cpu`) — Cozy remembers a rental's certificate.
 //!
-//! Two rentals' engines run here, and a Hub that says where the rental is. Moved before anything was sent to it, it's followed. After a restart at another address with its key the rental's
-//! work goes on by itself. Once the Hub names the other engine for it, nobody connects to that one, and what waits stays, until its person
-//! takes it as a new machine; then the waiting run goes on there.
+//! Two rentals' engines run here, and a Hub that says where the rental is. Moved before anything was sent to it, it's followed, and so
+//! it is after a restart at another address with its key. Once the Hub names the other engine for it, nobody connects to that one: a run
+//! and a render wait until its person takes it as a new machine, and go on there.
 use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 
 use api::machine::capability::{ML_DSA_65_ALG, MlDsa65Keypair};
-use axum::{Json, Router, routing::get};
+use axum::{Json, Router, extract::Path, routing::get};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -20,13 +20,21 @@ use crate::harness::{CozyRunner, HarnessConfig, IsolatedHome, JourneyError, Scra
 const NO_HUB: &str = "https://hub.invalid";
 const CHANGED: &str = "came back as a new machine";
 
-/// A Hub whose one rental is what `says` holds.
+/// The release of Qwen4 that every rental is told to fetch.
+fn qwen4() -> Option<String> {
+    let ask = api::builtins::find("qwen4")?.interface().callables.into_iter().find(|callable| callable.name == "ask")?;
+    let checkpoint = ask.models.into_iter().find(|slot| slot.param == "model")?.default?;
+    checkpoint.split_once('@').map(|(_, release)| release.to_owned())
+}
+
+/// A Hub whose one rental is what `says` holds. Its models are public.
 async fn hub(says: Arc<Mutex<Value>>) -> Result<String, JourneyError> {
     let listen = TcpListener::bind("127.0.0.1:0").await?;
     let at = format!("http://{}", listen.local_addr()?);
     let (one, all, resource) = (says.clone(), says, at.clone());
     let routes = Router::new()
         .route("/v1/rentals", get(move || async move { Json(json!({"rentals": [all.lock().expect("the Hub's word").clone()]})) }))
+        .route("/v1/models/{org}/{name}", get(|Path((org, name)): Path<(String, String)>| async move { Json(json!({"model": {"org": org, "name": name}, "releases": qwen4().into_iter().map(|version| json!({"version": version, "visibility": "public"})).collect::<Vec<_>>()})) }))
         .route("/v1/rentals/{id}", get(move || async move { Json(one.lock().expect("the Hub's word").clone()) }))
         .route("/v1/accounts/current", get(|| async { Json(json!({"name": "a", "user_id": "u", "orgs": []})) }))
         .route("/v1/execution-environment", get(|| async { Json(json!({"environment": {"TENSORHUB_ORIGIN": NO_HUB, "TENSORHUB_PUBLIC_ORIGIN": NO_HUB}})) }))
