@@ -22,7 +22,7 @@ import { MentionText } from "./MentionText"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
 import { useClosesInPlace } from "./RenderOnNew"
 import { RenderTime } from "./RenderTime"
-import { activeTakeOf, makes, makingRun, valuesOf, watched } from "./shown"
+import { activeTakeOf, makes, makingRun, shownOf, valuesOf, watched } from "./shown"
 import { shouldShowRenderButton } from "./takeOrder"
 import { isEditPlate, mentionsIn, type Row, rowsIn } from "./text"
 import { UNSUPPORTED, UnsupportedNote } from "./Unsupported"
@@ -825,7 +825,7 @@ export function RenderButton({ name, view }: { name: string; view: NodeRecord })
   if (target)
     return (
       <span className="render-at">
-        <button type="button" className="run stops canvas-control" aria-label="Stop" title="Stop this take" onClick={() => store.cancelTake(name, target)}>
+        <button type="button" className="run stops canvas-control" aria-label="Stop" title="Stop this take" onClick={(event) => event.detail < 2 && store.cancelTake(name, target)}>
           <Icon name="stop" />
           Stop
         </button>
@@ -834,16 +834,23 @@ export function RenderButton({ name, view }: { name: string; view: NodeRecord })
   // On a finished take it makes one more. A draft that waits is looked at first: nothing is rendered unseen.
   const again = isFramed(view.asset) && Boolean(view.asset?.tool) && !view.ui.hereWords
   if (!again && !shouldShowRenderButton(view)) return null
+  const looked = again ? shownOf(view)?.number : undefined
   const waiting = again ? [...drafts].sort((a, b) => b.number - a.number)[0] : undefined
   return (
     <span className="render-at">
-      <RenderTime name={name} view={view} />
+      {!again && <RenderTime name={name} view={view} />}
       <button
         type="button"
         className="run canvas-control"
         aria-label="Render"
         title={waiting ? "Opens the draft that waits to be rendered" : again ? `Render another ${view.asset!.noun}` : view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
-        onClick={() => (waiting ? store.selectDraftTake(name, waiting.id) : store.run(name))}
+        onClick={(event) => {
+          // Stop and Render change over in one place: the rest of a double click is for neither.
+          if (event.detail > 1) return
+          if (waiting) store.selectDraftTake(name, waiting.id)
+          else if (again && looked !== undefined) void store.again(name, looked)
+          else store.run(name)
+        }}
       >
         <Icon name="play" />
         Render

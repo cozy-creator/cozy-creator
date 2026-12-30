@@ -38,7 +38,7 @@ export const useFocusLayer = () => useContext(LayerContext)
 const UNDER = 44
 /** Between the frame and what's below it. */
 const GAP = 16
-/** What's below the frame has at most this much of the room, and scrolls past it. */
+/** What's below the frame has at most this much of the room: its last part scrolls past it, never what its menus open from. */
 const BELOW_MOST = 0.5
 /** Narrower than this its rows don't fit: a tall picture's settings are wider than it. */
 const BELOW_LEAST = 560
@@ -116,7 +116,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
   )
   const roomWidth = cropping ? Math.max(0, room.width - CROP_SIDE_PAD) : room.width
   const hangs = below != null
-  const belowRoom = belowHeight && !full ? Math.min(belowHeight, room.height * BELOW_MOST) + GAP : 0
+  const belowRoom = belowHeight && !full ? belowHeight + GAP : 0
   const roomHeight = Math.max(0, room.height - belowRoom - (under && !full ? UNDER : 0) - (cropping && !full ? cropVerticalPad : 0))
   const fitWidth = fitted && roomWidth && roomHeight ? Math.min(roomWidth, roomHeight * aspect) : roomWidth
   const fitHeight = fitted && fitWidth ? fitWidth / aspect : roomHeight
@@ -266,12 +266,12 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
   useLayoutEffect(() => {
     const held = belowEl.current
     if (!hangs || !held) return setBelowHeight(0)
-    const measure = () => setBelowHeight(Math.ceil((held.firstElementChild ?? held).getBoundingClientRect().height))
+    const measure = () => setBelowHeight(held.firstElementChild?.scrollHeight ?? 0)
     measure()
     const observer = new ResizeObserver(measure)
     for (const child of [held, ...held.children]) observer.observe(child)
     return () => observer.disconnect()
-  }, [hangs])
+  }, [hangs, full])
   useLayoutEffect(() => {
     if (cropping) reset()
     else {
@@ -428,7 +428,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
       </div>
       {under && <div ref={underEl} className="focus-under canvas-control" style={full ? undefined : { width: width || "100%" }}>{under}</div>}
       {below != null && !full && (
-        <div ref={belowEl} className="focus-below canvas-control" data-scrolls={belowHeight > room.height * BELOW_MOST || undefined} style={{ width: belowWidth(width, room.width) || "100%", maxHeight: room.height * BELOW_MOST || undefined }}>
+        <div ref={belowEl} className="focus-below canvas-control" style={{ width: belowWidth(width, room.width) || "100%", maxHeight: room.height * BELOW_MOST || undefined }}>
           <div>
             {below}
             <div ref={setBelowEnd} className="focus-below-end" />

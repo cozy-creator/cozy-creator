@@ -1859,25 +1859,26 @@ export class CanvasStore {
     const asset = rec?.asset
     if (!rec || !asset?.tool) return
     const { field, slot } = this.selfOf(asset)
-    const said = this.valueOf(rec.localName, field)
-    const words = typeof said === "string" ? said : ""
+    const held = this.valueOf(rec.localName, field)
+    const words = typeof held === "string" ? held : ""
     let next: string
     if (slot) {
       next = `<${SELF}.${number}>`
     } else {
       const hasEditTarget = this.editTargetOf(rec.localName) != null
       const editMention = `<edit:${SELF}.${number}>`
-      // Typed by its own name it's the box itself too.
-      const own = `(?:${SELF}|${rec.localName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`
-      const [edits, plain] = [new RegExp(`<edit:${own}\\.\\d+>`, "i"), new RegExp(`<${own}\\.\\d+>`, "i")]
-      const alone = (which: RegExp) => words.trim().replace(which, "") === ""
+      // Typed by its own name it's the box itself too, whichever way that's spelled.
+      const own = mentionsIn(words).filter((mention) => [SELF, nameKey(rec.localName)].includes(nameKey(baseOf(mention).replace(/\.\d+$/, ""))))
+      const edits = own.find(isEditMention)
+      const plain = own.find((mention) => mentionRoleOf(mention).kind === "reference")
+      const said = (mention: string, now: string) => (words.trim() === `<${mention}>` ? `${now} ` : words.replace(`<${mention}>`, now))
       const freshSelf = hasEditTarget ? `<${SELF}.${number}>` : editMention
       if (!words.trim()) {
         next = `${freshSelf} `
-      } else if (edits.test(words)) {
-        next = alone(edits) ? `${editMention} ` : words.replace(edits, editMention)
-      } else if (plain.test(words)) {
-        next = alone(plain) ? `${freshSelf} ` : words.replace(plain, freshSelf)
+      } else if (edits) {
+        next = said(edits, editMention)
+      } else if (plain) {
+        next = said(plain, freshSelf)
       } else {
         next = `${freshSelf} ${words}`
       }
@@ -4360,6 +4361,24 @@ export class CanvasStore {
     if (step.lost.length) this.here(`${toolName(tool)} doesn't take ${step.lost.join(" or ")}`, undefined, key)
     this.syncActiveDraftFromLive(rec.id)
     if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
+  }
+
+  /** One more of take `number`: its own words, model and settings, whatever the box says by now, with a new seed. A file nobody rendered has
+   *  none, so its next take is written first. */
+  async again(name: string, number: number) {
+    const id = this.idOf(name)
+    if (!id) return
+    const inputs = (await this.fetchVersionInputs(id)).get(number)
+    const rec = this.getById(id)
+    if (!this.active || !rec?.asset || !canDraftNewTake(rec.asset)) return
+    if (!inputs?.fields) return void this.newDraftTake(rec.localName)
+    const { seed: _, ...fields } = inputs.fields
+    const source = resolveInheritedVersionState({ ...inputs, fields }, this.liveSeedFor(rec), this.tools.get())
+    const created = createDraftTake(this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS, source, undefined, undefined, this.highestTakeNumberOf(rec))
+    this.draftTakes.set(id, created.state)
+    this.switchTo(id, created.draft)
+    this.updateRecord(id, (cur) => ({ ...cur, render: clearWatchOverlay(cur.render), ui: { ...cur.ui, hereWords: true } }))
+    this.run(rec.localName)
   }
 
   /** The words before a mention that box `name` can say: its model's, and what works on something finished, of any package, each once. */

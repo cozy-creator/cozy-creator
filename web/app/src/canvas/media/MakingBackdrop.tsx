@@ -327,8 +327,9 @@ function Making({ view, name, run, cardWidth }: { view: NodeRecord; name: string
   const own = typed ?? valueIn(view, control.field)
   const asked = run !== undefined && !isError && typed === undefined
   const words = asked ? textOf(data?.request?.input[control.field]) : typeof own === "string" ? own : null
-  const edited = watch && typeof own === "string" ? mentionsIn(own).find(isEditMention) : undefined
-  const pictures = watch
+  // The picture that's edited, by the words it was asked with. One asked elsewhere has only its run to tell.
+  const edited = watch && !asked && typeof own === "string" ? mentionsIn(own).find(isEditMention) : undefined
+  const pictures = watch && !asked
     ? [edited && store.fileOf(edited, name)?.sha256].filter((sha256): sha256 is string => Boolean(sha256))
     : asked
     ? (sentPictures(data?.request?.input) ?? [])

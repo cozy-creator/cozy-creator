@@ -5,6 +5,7 @@ import { Menu } from "../ui/Menu"
 import { useSignal } from "../ui/signal"
 import { useBoard } from "./board/context"
 import { useCanvasStore, useElement } from "./context"
+import { isFramed } from "./cardViewModel"
 import { actionsOn, upscales } from "./finished"
 import { downloadable } from "./Media"
 import { shownOf } from "./shown"
@@ -73,9 +74,10 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
     </button>
   )
   if (number !== undefined) {
+    const framed = isFramed(asset) && view?.ui.here
     return (
       <Menu x={x} y={y} label={`${name}.${number}'s menu`} close={close}>
-        {asset?.tool && asset.kind === "image" && !asset.fields?.character && view?.ui.here && (
+        {framed && asset?.tool && file && (
           <button
             type="button"
             role="menuitem"
@@ -89,7 +91,7 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
         )}
         <TakeActions name={name} number={number} x={x} y={y} close={close} />
         {download}
-        {asset?.prefixes?.some((take) => take.number === number) && (
+        {framed && asset?.prefixes?.some((take) => take.number === number) && (
           <>
             <hr className="asset-menu-sep" role="separator" />
             <button
@@ -101,7 +103,7 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
                 close()
               }}
             >
-              Delete this take
+              {asset.tool || asset.prefixes.filter((take) => !take.failure).length > 1 ? "Delete this take" : "Delete this picture and its box"}
             </button>
           </>
         )}

@@ -735,10 +735,14 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
       await apart(size)
       await shots.snap(page, `draft_${size.width}`)
     }
+    await focus.locator(".enhanced-drawer-toggle").click()
+    await apart({ width: 1280, height: 720 })
     await focus.getByRole("button", { name: /^Model:/ }).click()
+    await expect(focus.locator(".tool-switcher-menu")).toBeInViewport({ ratio: 1 })
     await focus.getByRole("button", { name: /Checkpoint and LoRAs/ }).click()
     await expect(focus.locator(".model-picker")).toBeInViewport({ ratio: 1 })
     await page.keyboard.press("Escape")
+    await focus.locator(".enhanced-drawer-toggle").click()
     await focus.getByLabel("Shape").selectOption("9:16")
     await apart({ width: 1280, height: 720 })
     await shots.snap(page, "tall")
@@ -755,3 +759,67 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
     scratch.cleanup()
   }
 })
+
+test("one more of an older take is asked for with its own words, a double click asks once, and each tile has its own menu", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("picture-again", info)
+  const scratch = createScratchProject("picture_again")
+  try {
+    const [red, teal] = ["red", "teal"].map((color) => filed(scratch, color, "image", `color=c=${color}:size=1280x720`).split("takes:\n")[1])
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `boat:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: "A green boat."\n  takes:\n${red}${teal}`)
+    // Nothing is rendered here, so what its takes were made with, and that a third one failed, is put on what Calcifer answers.
+    await page.addInitScript(() => {
+      const own = window.fetch
+      const marked = (value: unknown): unknown => {
+        if (Array.isArray(value)) return value.map(marked)
+        if (!value || typeof value !== "object") return value
+        const held = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, marked(inner)])) as Record<string, unknown>
+        if (Array.isArray(held.versions)) held.versions = held.versions.map((take: { number: number; fields?: object }) => ({ ...take, fields: { ...take.fields, seed: 7, prompt: take.number === 1 ? "A red boat." : "A green boat." } }))
+        if (held.name === "boat" && Array.isArray(held.prefixes) && !held.prefixes.some((take: { number: number }) => take.number === 3))
+          held.prefixes = [...held.prefixes, { number: 3, id: "project-0123456789abcdef0123456789abcdef", prefix: "", run: 7, failure: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory." } }]
+        return held
+      }
+      window.fetch = async (...asked) => {
+        const answer = await own(...asked)
+        if (!answer.ok || !answer.url.includes("/v1/projects/") || !answer.headers.get("Content-Type")?.includes("application/json")) return answer
+        const body = await answer.text()
+        return new Response(body ? JSON.stringify(marked(JSON.parse(body))) : null, answer)
+      }
+    })
+    const runs: string[] = []
+    page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/runs")) runs.push(request.postData() ?? "") })
+    await page.goto(`${scratch.url}/nodes/boat`)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="boat"]')
+    const tile = (number: number) => focus.locator(`.take[data-take="${number}"]`)
+    const render = focus.getByRole("button", { name: "Render", exact: true })
+    const stop = focus.getByRole("button", { name: "Stop", exact: true })
+    for (const off of await focus.locator(".take-draft-close").all()) await off.click({ force: true })
+
+    // The menu is of the tile that's pressed, not of the take in view. A tile without a take has none.
+    await tile(1).click()
+    await tile(3).click({ button: "right" })
+    const menu = page.getByRole("menu", { name: "boat.3's menu" })
+    await expect(menu.getByRole("menuitem")).toHaveText(["Delete this take"])
+    await page.keyboard.press("Escape")
+    await focus.locator(".takes").click({ button: "right", position: { x: 4, y: 2 } })
+    await expect(page.getByRole("menu")).toHaveCount(0)
+
+    await expect(tile(1)).toHaveAttribute("aria-pressed", "true")
+    await render.dblclick()
+    await expect(stop).toBeVisible()
+    await expect(focus.locator(".making-words")).toHaveText("A red boat.")
+    await expect.poll(() => runs.length).toBe(1)
+    await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/A red boat\./)
+    expect(runCozy(["get", "boat"], scratch.projectDir)).not.toMatch(/seed: 7/)
+    await shots.snap(page, "asked")
+    await stop.dblclick()
+    await expect(stop).toHaveCount(0)
+    await page.waitForTimeout(1500)
+    expect(runs, "the second click on Stop asks for nothing").toHaveLength(1)
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+

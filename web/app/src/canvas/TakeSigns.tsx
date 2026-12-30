@@ -52,19 +52,19 @@ export function TakeSigns({ name, view, crop }: { name: string; view: NodeRecord
       )}
       {take && <UpscaleSign name={name} take={take} />}
       {crop && (
-        <button type="button" onClick={crop}>
+        <button type="button" title="Crop or expand it" onClick={crop}>
           <Icon name="crop" />
           Crop
         </button>
       )}
       {compare && (
-        <button type="button" aria-haspopup="dialog" onClick={compare}>
+        <button type="button" title="Compare it with another take" aria-haspopup="dialog" onClick={compare}>
           <Icon name="compare" />
           Compare
         </button>
       )}
       {saves && (
-        <button type="button" onClick={() => client.download(client.file(store.projectId!, shown.path), number === undefined ? view.localName : `${view.localName}.${number}`)}>
+        <button type="button" title="Download it" onClick={() => client.download(client.file(store.projectId!, shown.path), number === undefined ? view.localName : `${view.localName}.${number}`)}>
           <Icon name="download" />
           Download
         </button>
