@@ -2574,7 +2574,7 @@ mod tests {
                     vault.unlocked_scope("project:kept").unwrap()
                 };
                 let vault = open();
-                let (path, ..) = opens(&vault).seal_result_stream("a-run", 0, &b"a picture"[..], true).unwrap();
+                let (.., path) = opens(&vault).seal_result_stream("a-run", 0, &b"a picture"[..], true).unwrap();
                 end(&vault);
                 drop(vault);
                 let there = dir.path().join("vault-scopes").exists() && opens(&open()).result_path(&path).is_file();
