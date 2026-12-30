@@ -5138,11 +5138,10 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
 }
 
 /// The runs of the jobs that `wanted` names, not yet ended, each told to stop at its machine now, and their numbers: what cancels or deletes them
-/// waits for the project's writer, which a run's own progress may hold, or the disk that this very run keeps busy (cl-1906). None while another
-/// program has the project's file: that may not be saved at all, and what's refused ends nothing.
+/// waits for the project's writer, which a run's own progress or another program may hold, or the disk that this very run keeps busy (cl-1906).
+/// None of that keeps a render going.
 fn stop_at_machines(api: &Arc<Api>, project: &Project, lock: &folder::Lock, wanted: &dyn Fn(&str, &str) -> bool) -> Vec<u64> {
     let (mut told, Ok(store)) = (vec![], api.calcifer.project_store(&project.id)) else { return vec![] };
-    if project.folder.held_elsewhere() == Some(true) { return told }
     for (_, pending) in lock.pending.iter().filter(|(key, pending)| pending.run > 0 && wanted(&pending.asset, pending.job_of(key))) {
         if let Ok(Some(row)) = store.run_by_number(pending.run) && row.state != crate::store::State::Settled {
             api.calcifer.stop_at_machine(&row.id);

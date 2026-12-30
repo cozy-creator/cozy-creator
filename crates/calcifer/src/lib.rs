@@ -1942,15 +1942,12 @@ impl Calcifer {
             // Asked from inside the project's own edit (a cancel, or a delete of what the run makes), which holds its writer until it
             // commits: the request is written in that edit's transaction, kept with it or not at all, and nothing sends the run
             // meanwhile (its send waits on that writer). Its machine is told now, as its driver may itself be waiting on that writer
-            // to keep the run's progress; once the edit ends, its driver looks again. With the project's file another program's, the edit
-            // may not be saved, and its machine is told once it is.
-            let canceling = (!store.held_elsewhere()).then(|| Canceling::new(self, id));
-            if canceling.is_some() { self.stop_at_machine(id); }
-            let (me, run) = (self.clone(), id.clone());
+            // to keep the run's progress; once the edit ends, its driver looks again.
+            let canceling = Canceling::new(self, id);
+            self.stop_at_machine(id);
             if store.cancel_in_act(id.as_str(), move |events| {
-                me.publish(&run, events);
-                me.wake(&run);
-                if canceling.is_none() { me.stop_at_machine(&run); }
+                canceling.calcifer.publish(&canceling.id, events);
+                canceling.calcifer.wake(&canceling.id);
             }) {
                 return Ok(None);
             }
@@ -1959,18 +1956,17 @@ impl Calcifer {
         if past.contains(id) {
             return Err(Error::Refused(::api::error::Error::conflict("operation_goes_on", "This can't be stopped once it began.")));
         }
-        // Its machine hears it before it's written down: that write may wait for a disk that this very run keeps busy (cl-1906). Not while
-        // another program has the project's file: then it may not be written at all, and ends nothing.
-        let ahead = !matches!(&self.run_store(id.as_str())?, store::RunStore::Project(store) if store.held_elsewhere());
+        // Its machine hears it before it's written down: that write may wait for a disk that this very run keeps busy (cl-1906), or for another
+        // program that has the project's file.
         let there = |row: &Option<RunRow>| row.as_ref().filter(|row| should_stop_at_machine(row.state)).map(|row| row.attempt);
-        let told = if ahead { there(&self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?) } else { None };
+        let told = there(&self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?);
         if told.is_some() { self.stop_at_machine(id); }
         let events = self.with_run_store(id.as_str(), |store| store.request_cancel(id.as_str()))?;
         drop(past);
         self.publish(id, events);
         self.wake(id);
         let row = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
-        // One that was sent meanwhile, or wasn't told: its driver may be blocked on attach/send/retry.
+        // One that was sent meanwhile: its driver may be blocked on attach/send/retry.
         if there(&row).is_some_and(|attempt| told != Some(attempt)) { self.stop_at_machine(id); }
         Ok(match row {
             Some(row) => Some(self.record(&row)?),

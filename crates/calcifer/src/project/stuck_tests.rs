@@ -91,34 +91,27 @@ fn a_stop_reaches_its_machine_while_a_save_waits_for_the_disk() {
     });
 }
 
-/// While another program has the project's file, a stop is refused and ends nothing. Once the file is free, the same stop goes through.
+/// While another program has the project's file, no stop can be saved, and whoever asks is told so. Its machine hears it all the same.
 #[test]
-fn a_stop_that_is_refused_ends_nothing() {
+fn a_stop_that_cant_be_saved_reaches_its_machine() {
     deep(async {
-        let root = tempfile::tempdir().unwrap();
-        let going = Going::new(root.path()).await;
-        let (project, at, run, http) = (&going.project, &going.at, &going.run, Client::new());
-        let other = rusqlite::Connection::open(project.folder.db()).unwrap();
-        other.busy_timeout(Duration::from_secs(5)).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let stops = [
-            http.post(format!("{at}/runs/{}/cancel", run.id)),
-            http.post(format!("{at}/cancel")).json(&json!({"names": ["Boat"]})),
-            http.delete(format!("{at}/assets/Boat")),
-        ];
-        for stop in &stops {
-            let refused = stop.try_clone().unwrap().header("idempotency-key", hex::encode(crate::random())).send().await.unwrap();
-            assert!(refused.status().is_server_error(), "{}: {}", refused.status(), refused.text().await.unwrap());
+        for what in ["the run", "its box"] {
+            let root = tempfile::tempdir().unwrap();
+            let going = Going::new(root.path()).await;
+            let (project, at, run, http) = (&going.project, &going.at, &going.run, Client::new());
+            let other = rusqlite::Connection::open(project.folder.db()).unwrap();
+            other.busy_timeout(Duration::from_secs(5)).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let stop = match what {
+                "the run" => http.post(format!("{at}/runs/{}/cancel", run.id)),
+                _ => http.post(format!("{at}/cancel")).json(&json!({"names": ["Boat"]})),
+            };
+            let refused = stop.header("idempotency-key", hex::encode(crate::random())).send().await.unwrap();
+            assert!(refused.status().is_server_error(), "{what}, {}: {}", refused.status(), refused.text().await.unwrap());
+            going.hears(what).await;
+            other.execute_batch("ROLLBACK").unwrap();
+            going.api.down().await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(going.told.canceled.lock().unwrap().is_empty(), "{:?}", going.told.canceled.lock().unwrap());
-        other.execute_batch("ROLLBACK").unwrap();
-        run_that("it goes on", &going.api, project, |now| now.id == run.id && now.state == State::Accepted && !now.cancel_requested).await;
-
-        let [_, its_box, _] = stops;
-        answered(its_box).await;
-        going.hears("its box").await;
-        going.api.down().await.unwrap();
     });
 }
 
