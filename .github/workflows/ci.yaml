@@ -187,6 +187,9 @@ jobs:
             lib_only_packages: ""
             packages: >-
               -p calcifer
+            # It starts a Calcifer for each place in a project where a newer Cozy may write, and what they hold stays: up to 10 GB. In one
+            # process with the others that fills the runner's 16 GB, and the runner is ended.
+            alone: project::newer_tests::a_word_this_cozy_doesnt_know_never_keeps_a_project_shut
           - shard: runtime-image
             description: image & utility model crates
             lib_only_label: cozy-runtime
@@ -220,7 +223,17 @@ jobs:
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           COZY_D5_HOME="$(mktemp -d)"
           trap 'rm -rf "$COZY_D5_HOME"' EXIT
-          HOME="$COZY_D5_HOME" cargo test --locked --no-fail-fast --lib --tests ${{ matrix.packages }}
+          HOME="$COZY_D5_HOME" cargo test --locked --no-fail-fast --lib --tests ${{ matrix.packages }} ${{ matrix.alone && format('-- --skip {0}', matrix.alone) }}
+      - name: Run the test that needs a process of its own
+        if: ${{ !cancelled() && matrix.alone }}
+        run: |
+          set -euo pipefail
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          COZY_D5_HOME="$(mktemp -d)"
+          trap 'rm -rf "$COZY_D5_HOME"' EXIT
+          HOME="$COZY_D5_HOME" cargo test --locked --lib ${{ matrix.packages }} -- --exact ${{ matrix.alone }} | tee alone.txt
+          grep -q "1 passed" alone.txt || { echo "::error::${{ matrix.alone }} didn't run: was it renamed?"; exit 1; }
       - name: Run strassen integration tests requiring test-hooks feature
         if: matrix.shard == 'strassen'
         run: |
