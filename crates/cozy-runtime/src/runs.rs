@@ -4622,7 +4622,7 @@ mod model_need_tests {
             let (dir, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let (runs, released, spec) = models_at_a_hub(signer, dir.path(), at.path());
             let engine = runs.service.engine.clone();
-            let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
+            let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000, false).unwrap();
             let item = v1::Predicted { key: "guess".into(), spec, connected, ..Default::default() };
             let prepared = |runs: &Arc<Runs>, item: v1::Predicted| {
                 let id = format!("{}{}", crate::ahead::PREPARE, item.key);
@@ -4697,7 +4697,7 @@ mod model_need_tests {
         store.share_disk(1, std::time::Duration::MAX, |_| true);
         let mut plain = with_lora.clone();
         plain.models[0].adapters.clear();
-        let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
+        let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000, false).unwrap();
         // Lists them, and waits until their runs have ended.
         let listed = |list: &'static str, items: &[(&str, &v1::RunSpec)]| {
             let predicted = items.iter().map(|(key, spec)| v1::Predicted { key: (*key).into(), spec: (*spec).clone(), ..Default::default() }).collect();

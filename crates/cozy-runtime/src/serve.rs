@@ -256,7 +256,7 @@ fn run_machine(
     let lifetime = identity::open_as(&layout, told.as_ref())?;
     let hosted = told.is_some();
     let rental = grant.lifetime == Lifetime::Rental;
-    let readiness = receipt::Readiness::open_with_arbiter(
+    let readiness = receipt::Readiness::open(
         Some(layout.bootstrap.join("readiness.json")),
         rental,
         gpu_arbiter_socket.is_some(),
@@ -290,7 +290,7 @@ fn run_machine(
     api.set_nonblocking(true)?;
     let booting = runtime.spawn(crate::api::booting(api.try_clone()?, &identity, boot.clone(), hosted)?);
     boot.at("store");
-    let lifecycle = crate::machine::lifecycle::Lifecycle::open_with_arbiter(
+    let lifecycle = crate::machine::lifecycle::Lifecycle::open(
         layout.state.join("idle.json"),
         rental,
         fresh,

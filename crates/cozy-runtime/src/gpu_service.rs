@@ -11310,7 +11310,7 @@ mod option_b_pool_tests {
         const GIB: u64 = 1 << 30;
         let machine = OneGpu::new();
         let engine = &machine.service.engine;
-        let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), true, true, 900_000).unwrap();
+        let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), true, true, 900_000, false).unwrap();
         let (holding, activity) = (lifecycle.clone(), Arc::downgrade(engine));
         machine.service.hold_while(move || holding.holding());
         lifecycle.on_change(move || activity.upgrade().iter().for_each(|engine| engine.notify_activity()));
@@ -12746,7 +12746,7 @@ mod option_b_pool_tests {
             runs.open_scope(vault, SCOPE, KEY, "u").unwrap();
         };
         let locks = |machine: &OneGpu, runs: &crate::runs::Runs| {
-            let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000).unwrap();
+            let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000, false).unwrap();
             machine.service.engine.sealed_vault().unwrap().let_go(|_, _| true);
             assert!(!runs.lock_unused(&lifecycle));
         };
@@ -12800,7 +12800,7 @@ mod option_b_pool_tests {
             objects: Arc::new(crate::objects::Objects::new(engine.clone())), publisher: crate::published::Publisher::new(origin), service: service.clone(),
             own_hub: None, contexts: Default::default(), projection: Default::default(), wasm_memo: Default::default(), need_fetches: Default::default(),
         });
-        let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000).unwrap();
+        let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000, false).unwrap();
         let payload = api::machine::Json::parse(r#"{"prompt":"a field"}"#.to_owned()).unwrap();
         let item = api::machine::WarmItem { entrypoint: "most".into(), level: api::machine::WarmLevel::Gpu, payload: Some(payload.clone()), ..Default::default() };
         let kept = KeptMember {

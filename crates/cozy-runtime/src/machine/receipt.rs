@@ -30,13 +30,9 @@ struct State {
 
 impl Readiness {
     /// `path` None keeps the facts in memory (development front doors).
-    pub(crate) fn open(path: Option<PathBuf>, rental: bool) -> io::Result<Arc<Self>> {
-        Self::open_with_arbiter(path, rental, false)
-    }
-
-    /// Opens persisted readiness facts, recording whether `--gpu-arbiter-socket` manages dynamic
-    /// GPU placement across park/wake restarts.
-    pub(crate) fn open_with_arbiter(
+    /// When `arbiter_managed` is `true` (`--gpu-arbiter-socket`), physical GPU reassignment across
+    /// park/wake restarts is expected and logged at INFO instead of WARN.
+    pub(crate) fn open(
         path: Option<PathBuf>,
         rental: bool,
         arbiter_managed: bool,
@@ -333,13 +329,6 @@ impl Measured<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GpuAttestationDiff {
-    Identical,
-    ArbiterReassignedSameModel,
-    Changed,
-}
-
 /// The attested facts, as compared across a same-boot restart.
 fn same_attestation(
     before: &[u8],
@@ -347,83 +336,45 @@ fn same_attestation(
     refresh_local_gpu: bool,
     arbiter_managed: bool,
 ) -> io::Result<bool> {
-    struct ParsedFacts {
-        fields: BTreeMap<&'static str, String>,
-        models: Vec<String>,
-    }
-    fn facts(raw: &[u8]) -> io::Result<ParsedFacts> {
+    fn facts(raw: &[u8]) -> io::Result<BTreeMap<&'static str, String>> {
         #[derive(serde::Deserialize)]
-        struct GpuFact {
+        struct Uuid {
             device_uuid: String,
-            #[serde(default)]
-            device_name: String,
         }
         #[derive(serde::Deserialize)]
         struct Attested {
             pod_boot_id: String,
             tls_certificate_der_base64: String,
             #[serde(default)]
-            runtime_gpus: Vec<GpuFact>,
+            runtime_gpus: Vec<Uuid>,
         }
         let a: Attested = serde_json::from_slice(raw)?;
-        let mut gpus: Vec<_> = a.runtime_gpus.iter().map(|g| g.device_uuid.clone()).collect();
+        let mut gpus: Vec<_> = a.runtime_gpus.into_iter().map(|g| g.device_uuid).collect();
         gpus.sort();
-        let mut models: Vec<_> = a.runtime_gpus.into_iter().map(|g| g.device_name).collect();
-        models.sort();
-        Ok(ParsedFacts {
-            fields: BTreeMap::from([
-                ("boot", a.pod_boot_id),
-                ("leaf", a.tls_certificate_der_base64),
-                ("gpus", gpus.join(",")),
-            ]),
-            models,
-        })
+        Ok(BTreeMap::from([
+            ("boot", a.pod_boot_id),
+            ("leaf", a.tls_certificate_der_base64),
+            ("gpus", gpus.join(",")),
+        ]))
     }
     let before = facts(before).map_err(|_| invalid("retained readiness facts are unreadable"))?;
     let after = facts(after).map_err(|_| invalid("current readiness facts are unreadable"))?;
-    let same_gpus = before.fields.get("gpus") == after.fields.get("gpus");
-    let same_gpu_models = !before.models.is_empty()
-        && before.models.iter().all(|name| !name.is_empty())
-        && before.models == after.models;
-    let diff = if same_gpus {
-        GpuAttestationDiff::Identical
-    } else if arbiter_managed && same_gpu_models {
-        GpuAttestationDiff::ArbiterReassignedSameModel
-    } else {
-        GpuAttestationDiff::Changed
-    };
+    let same_gpus = before.get("gpus") == after.get("gpus");
     // A rental's facts are served as measured: a GPU lost since costs that GPU, and Status says so.
-    // Under `--gpu-arbiter-socket`, waking onto a different physical GPU of the same model and
-    // count on a multi-GPU host is expected, so log that case at INFO instead of WARN.
-    if !refresh_local_gpu {
-        match diff {
-            GpuAttestationDiff::Identical => {}
-            GpuAttestationDiff::ArbiterReassignedSameModel => {
-                tracing::info!(
-                    target: crate::config::MACHINE,
-                    "this machine's physical GPU assignment changed across wake (GPU count and model match what this boot attested)"
-                );
-            }
-            GpuAttestationDiff::Changed => {
-                tracing::warn!(
-                    target: crate::config::MACHINE,
-                    "this machine's GPUs differ from what this boot attested"
-                );
-            }
+    // Under `--gpu-arbiter-socket`, waking onto a different physical GPU is expected.
+    if !same_gpus && !refresh_local_gpu {
+        if arbiter_managed {
+            tracing::info!(target: crate::config::MACHINE, "this machine's GPUs differ from what this boot attested");
+        } else {
+            tracing::warn!(target: crate::config::MACHINE, "this machine's GPUs differ from what this boot attested");
         }
     }
-    let different: Vec<_> = before
-        .fields
-        .iter()
-        .filter_map(|(key, value)| {
-            (after.fields.get(key) != Some(value) && *key != "gpus").then_some(*key)
-        })
-        .collect();
+    let different: Vec<_> = before.iter().filter_map(|(key, value)|
+        (after.get(key) != Some(value) && *key != "gpus").then_some(*key)).collect();
     if !different.is_empty() {
         // Names only: the leaf, owner key and token hashes are never included in diagnostics.
         return Err(invalid(&format!(
-            "this boot attested different facts before restarting: {}",
-            different.join(", ")
+            "this boot attested different facts before restarting: {}", different.join(", ")
         )));
     }
     Ok(same_gpus || !refresh_local_gpu)
@@ -442,133 +393,4 @@ pub(crate) fn boot_id(payload: &[u8]) -> Option<String> {
 
 fn invalid(detail: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail.to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tracing::Level;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    struct CaptureLayer {
-        events: Arc<Mutex<Vec<(Level, String)>>>,
-    }
-
-    struct MessageVisitor(String);
-    impl tracing::field::Visit for MessageVisitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0 = format!("{value:?}");
-            }
-        }
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            if field.name() == "message" {
-                self.0 = value.to_owned();
-            }
-        }
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let mut visitor = MessageVisitor(String::new());
-            event.record(&mut visitor);
-            self.events
-                .lock()
-                .unwrap()
-                .push((*event.metadata().level(), visitor.0));
-        }
-    }
-
-    fn make_gpu(index: u32, name: &str, uuid: &str, bus: &str) -> Gpu {
-        Gpu {
-            device_index: index,
-            device_name: name.into(),
-            device_uuid: uuid.into(),
-            driver_version: "615.71.10".into(),
-            memory_bytes: 96 << 30,
-            pci_bus_id: bus.into(),
-            compute_cap: "12.0".into(),
-            memory_class: "discrete".into(),
-        }
-    }
-
-    fn make_payload(gpus: Vec<Gpu>) -> Vec<u8> {
-        Measured {
-            boot_id: "boot-1",
-            worker_port: 8080,
-            cert_der: b"leaf-cert-der",
-            gpus,
-            listener_bound: true,
-            foreign_credential_refused: true,
-            webrtc_port: None,
-        }
-        .payload()
-    }
-
-    fn capture_same_attestation(
-        before: &[u8],
-        after: &[u8],
-        arbiter_managed: bool,
-    ) -> (bool, Vec<(Level, String)>) {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::registry().with(CaptureLayer {
-            events: Arc::clone(&events),
-        });
-        let kept = tracing::subscriber::with_default(subscriber, || {
-            same_attestation(before, after, false, arbiter_managed).expect("same_attestation ok")
-        });
-        let captured = events.lock().unwrap().clone();
-        (kept, captured)
-    }
-
-    #[test]
-    fn cross_gpu_wake_downgrades_warning_only_when_arbiter_managed_and_model_matches() {
-        let before = make_payload(vec![make_gpu(
-            0,
-            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-            "GPU-aaa",
-            "0000:01:00.0",
-        )]);
-        let after_same_model = make_payload(vec![make_gpu(
-            0,
-            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-            "GPU-bbb",
-            "0000:02:00.0",
-        )]);
-        let after_diff_model = make_payload(vec![make_gpu(
-            0,
-            "NVIDIA GeForce RTX 5090",
-            "GPU-ccc",
-            "0000:03:00.0",
-        )]);
-        let after_diff_count = make_payload(vec![
-            make_gpu(0, "NVIDIA RTX PRO 6000 Blackwell Server Edition", "GPU-bbb", "0000:02:00.0"),
-            make_gpu(1, "NVIDIA RTX PRO 6000 Blackwell Server Edition", "GPU-ddd", "0000:04:00.0"),
-        ]);
-
-        // 1. Arbiter-managed + same count & model name (only UUID/PCI changed): INFO, zero WARN.
-        let (kept, events) = capture_same_attestation(&before, &after_same_model, true);
-        assert!(kept);
-        assert!(events.iter().any(|(lvl, _)| *lvl == Level::INFO), "expected INFO log: {events:?}");
-        assert!(!events.iter().any(|(lvl, _)| *lvl == Level::WARN), "unexpected WARN log: {events:?}");
-
-        // 2. Non-arbiter (arbiter_managed = false): keeps WARN even when model name matches.
-        let (kept, events) = capture_same_attestation(&before, &after_same_model, false);
-        assert!(kept);
-        assert!(events.iter().any(|(lvl, _)| *lvl == Level::WARN), "expected WARN without arbiter: {events:?}");
-
-        // 3. Arbiter-managed + different GPU model name: keeps WARN.
-        let (kept, events) = capture_same_attestation(&before, &after_diff_model, true);
-        assert!(kept);
-        assert!(events.iter().any(|(lvl, _)| *lvl == Level::WARN), "expected WARN on model change: {events:?}");
-
-        // 4. Arbiter-managed + different GPU count: keeps WARN.
-        let (kept, events) = capture_same_attestation(&before, &after_diff_count, true);
-        assert!(kept);
-        assert!(events.iter().any(|(lvl, _)| *lvl == Level::WARN), "expected WARN on count change: {events:?}");
-    }
 }
