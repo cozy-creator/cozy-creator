@@ -6569,14 +6569,14 @@ impl Walk {
         }
     }
 
-    /// Build `v1::Source::Release` for `renderer`, staging a locally installed `.wasm` so Engine
+    /// The release that `renderer` runs from, staging a locally installed `.wasm` so Engine
     /// can run completely offline.
     fn release_source(
         &self,
         hub: &str,
         renderer: &Renderer,
         staged: &mut Vec<StagedInput>,
-    ) -> Result<v1::Source, Error> {
+    ) -> Result<v1::Release, Error> {
         let host_api = self.host.api();
         if let Some(installed) = host_api.packages.resolve_installed(&renderer.package) {
             // One's own changes as it's worked on; one from a Hub is held to what this project used first.
@@ -6586,14 +6586,14 @@ impl Walk {
             };
             let (card_digest, wasm_inputs) = installed.stage_card()?;
             staged.extend(wasm_inputs);
-            return Ok(v1::Source::Release(v1::Release {
+            return Ok(v1::Release {
                 package: renderer.package.clone(),
                 release: installed.version,
                 digest,
                 card: card_digest,
-            }));
+            });
         }
-        Ok(v1::Source::Release(v1::Release::of(&renderer.package, &renderer.release, &self.pinned(hub, renderer)?)))
+        Ok(v1::Release::of(&renderer.package, &renderer.release, &self.pinned(hub, renderer)?))
     }
 
     /// What has landed, measured: a cut and a function read those sizes, and a film is judged by its frames.
@@ -10174,7 +10174,8 @@ impl Walk {
             }
             _ => soonest,
         };
-        let source = self.release_source(&hub, &renderer, &mut staged).map_err(named)?;
+        let source = v1::Source::Release(self.release_source(&hub, &renderer, &mut staged).map_err(named)?);
+        let calls = self.host.releases_called(&hub, &renderer, &placed, &mut staged, |callee, staged| self.release_source(&hub, callee, staged)).await.map_err(named)?;
         let mut spec = v1::RunSpec {
             kind: v1::RunKind::Call,
             source: Some(source),
@@ -10191,6 +10192,7 @@ impl Walk {
             On::Machine(machine) => self.host.api().machines.lists.predicted(machine, &self.folder().dir.to_string_lossy(), &name, key, &spec),
             _ => None,
         };
+        spec.calls = calls;
         let submit = SubmitRun { project: Some(self.project.id.clone()),
             on: placed,
             hub,

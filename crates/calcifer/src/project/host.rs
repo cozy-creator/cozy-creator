@@ -9,7 +9,7 @@ use std::{
 };
 
 use api::{
-    calcifer::{MachineState, On, OutputItem, Run, Status as RunStatus, SubmitRun},
+    calcifer::{MachineState, On, OutputItem, Run, StagedInput, Status as RunStatus, SubmitRun},
     error::{Error, Kind},
     ids::{Digest, RunId},
     interface::{Call, Interface, Slot},
@@ -353,6 +353,58 @@ impl Host {
         let Resolved::Release { package, function, card, wasm, .. } = crate::stages::stage("release", target::published(&self.api, &hub, with, Some(on), false)).await?;
         let found = Package::of_card(package, function, &card, wasm.is_some());
         self.packages.lock().expect("packages lock").insert(at, found.clone());
+        Ok(found)
+    }
+
+    /// The releases that a run of `renderer` may come to call (`RunSpec::calls`), theirs too: each as `source` has it, with its card and files
+    /// where this computer holds them, so its machine asks no Hub for them. One that can't be read here is left as it's listed.
+    pub(crate) async fn releases_called(&self, hub: &str, renderer: &Renderer, on: &On, staged: &mut Vec<StagedInput>,
+        source: impl Fn(&Renderer, &mut Vec<StagedInput>) -> Result<v1::Release, Error>) -> Result<Vec<v1::Release>, Error> {
+        let mut found: Vec<v1::Release> = vec![];
+        let mut seen = BTreeSet::new();
+        let mut callers = vec![renderer.clone()];
+        while let Some(caller) = callers.pop() {
+            for call in &caller.calls {
+                let package = call.package.trim();
+                if api::builtins::is_builtin(package) {
+                    continue;
+                }
+                let own = package == caller.package;
+                let listed = call.release.as_deref().filter(|_| !own).map(str::trim).filter(|release| !release.is_empty());
+                let release = listed.unwrap_or(if own { &caller.release } else { "" });
+                if !seen.insert((package.to_owned(), release.to_owned(), call.function.clone())) {
+                    continue;
+                }
+                let with = v1::Release { package: package.to_owned(), release: release.to_owned(), ..Default::default() }.name();
+                let digest = call.release_digest.as_deref().filter(|_| !own).unwrap_or_default();
+                let mut callee = match self.read_published(hub, &with, on).await.and_then(|read| read.function(&call.function)) {
+                    Ok(callee) => callee,
+                    Err(_) if own || digest.is_empty() => continue,
+                    Err(_) => {
+                        found.push(v1::Release::of(package, release, digest));
+                        continue;
+                    }
+                };
+                if !own && !found.iter().any(|known| known.package == callee.package && known.release == callee.release) {
+                    if !digest.is_empty() {
+                        callee.digest = digest.to_owned();
+                    }
+                    let mut release = source(&callee, staged)?;
+                    if release.card.is_empty() {
+                        let origin = crate::runs::hub(&self.api, hub);
+                        match crate::hub::held::sent(&self.api, &origin, &release.package, &release.release).filter(|(_, held, _)| *held == release.digest) {
+                            Some((card, _, files)) => {
+                                release.card = card;
+                                staged.extend(files);
+                            }
+                            None => crate::hub::held::keep_behind(&self.api, &origin, &release.package, &release.release),
+                        }
+                    }
+                    found.push(release);
+                }
+                callers.push(callee);
+            }
+        }
         Ok(found)
     }
 

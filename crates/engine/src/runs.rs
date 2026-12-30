@@ -84,6 +84,8 @@ pub(crate) struct Spec {
     pub downloads: api::machine::Allowed,
     /// Project authority scope for isolating cross-request KV prefix caches across projects.
     pub project_scope: Option<String>,
+    /// `RunSpec::calls`; a child has its root's.
+    pub calls: Arc<[api::machine::Release]>,
     pub gpus: u32,
     /// The main model's lane; empty, and every other slot: the Hub's pick for the hardware. A
     /// model-only upload's commit lane.
@@ -498,6 +500,8 @@ pub(crate) struct RunContext {
     pub(crate) attention_kernel: String,
     pub(crate) attention_capture: String,
     pub(crate) project_scope: Option<String>,
+    /// `RunSpec::calls`.
+    pub(crate) releases: Arc<[api::machine::Release]>,
     pub(crate) gpus: u32,
     pub(crate) lane: String,
     pub(crate) models: Vec<stored::ModelChoice>,
@@ -945,6 +949,7 @@ fn child_package_call_source(
     package: &str,
     release: Option<&str>,
     digest: Option<&str>,
+    card: &str,
 ) -> Source {
     match matching_install {
         Some(inst) => Source::Installation(inst.alias),
@@ -957,10 +962,16 @@ fn child_package_call_source(
                 package: package.to_owned(),
                 release: release.to_owned(),
                 digest: digest.unwrap_or_default().to_owned(),
-                card: String::new(),
+                card: card.to_owned(),
             }
         }
     }
+}
+
+/// The release of `package` that its run came with (`RunSpec::calls`), where a call names no other `release` or `digest`.
+fn came_with<'a>(calls: &'a [api::machine::Release], package: &str, release: Option<&str>, digest: Option<&str>) -> Option<&'a api::machine::Release> {
+    let same = |asked: Option<&str>, came: &str| asked.is_none_or(|asked| asked == came);
+    calls.iter().find(|came| canonical_child_package(&came.package) == package && same(release, &came.release) && same(digest, &came.digest))
 }
 
 impl Runs {
@@ -1191,10 +1202,12 @@ impl Runs {
             }
         }
         // A release's install card its controller sent, and the wheels it names (cl-1127).
-        if let Source::Release { card, .. } = &spec.source {
-            if !card.is_empty() {
-                references.extend(crate::published::card_objects(&self.objects, actor, card)?);
-            }
+        let own = match &spec.source {
+            Source::Release { card, .. } => Some(card),
+            _ => None,
+        };
+        for card in own.into_iter().chain(spec.calls.iter().map(|called| &called.card)).filter(|card| !card.is_empty()) {
+            references.extend(crate::published::card_objects(&self.objects, actor, card)?);
         }
         // cr-359 / N6: refuse retired fields loudly, fold/validate aliases, and enforce staged-input
         // allowlist synchronously at admission whenever the callable's interface is already locally
@@ -2375,6 +2388,7 @@ impl Runs {
                 attention_kernel: spec.attention_kernel.clone(),
                 attention_capture: spec.attention_capture.clone(),
                 project_scope: spec.project_scope.clone(),
+                releases: spec.calls.clone(),
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
                 models: spec.models.clone(),
@@ -2868,6 +2882,11 @@ impl Runs {
         stop: Option<&Stop>,
     ) -> Result<crate::published::Prepared, Refused> {
         let card = release.as_ref().map(|(_, _, _, card)| card.clone()).unwrap_or_default();
+        let unpinned = |(package, _, digest, _): &&Published| held.is_none() && digest.is_empty() && !api::builtins::is_builtin(package);
+        if let Some((package, version, ..)) = release.as_ref().filter(unpinned).filter(|_| self.service.begins_empty()) {
+            let said = format!("This machine runs a package only by its digest, and none came for {}@{version}. Update Cozy on the computer that sent the run.", api::names::shown(package));
+            return Err(refused("release_unpinned", said));
+        }
         let mut request = self.request(id, held, release, hub, asker, entrypoint, choices, lane, input);
         request.card = self.sent_card(actor, &card)?;
         request.module = request.card.as_deref().and_then(|card| self.sent_module(actor, card));
@@ -3214,7 +3233,10 @@ impl Runs {
         let caller = (held.record.package.as_str(), held.record.version.as_str());
         let listed = listed_call(&held.record.interface, caller, &parent.invocation.entrypoint, &canonical_pkg, release, entrypoint)?;
         let said = |key: &str| listed.and_then(|call| call[key].as_str()).map(str::trim).filter(|said| !said.is_empty());
-        let release = said("release");
+        let releases = context.as_ref().map(|c| c.releases.clone()).unwrap_or_default();
+        let came = came_with(&releases, &canonical_pkg, said("release"), said("release_digest"));
+        let release = said("release").or(came.map(|came| came.release.as_str()));
+        let digest = said("release_digest").or(came.map(|came| came.digest.as_str()).filter(|digest| !digest.is_empty()));
 
         // Prefer a matching local actor installation if present (enabling `.wasm` -> `.wasm`
         // and offline local-package child calls without requiring a Hub round-trip).
@@ -3226,10 +3248,10 @@ impl Runs {
                 inst.package == package
                     && release.is_none_or(|rel| rel.is_empty() || inst.release == rel)
                     && !self.is_builtin(inst)
-                    && self.is_pinned(inst, said("release_digest"))
+                    && self.is_pinned(inst, digest)
             }),
         };
-        let source = child_package_call_source(matching_install, package, release, said("release_digest"));
+        let source = child_package_call_source(matching_install, package, release, digest, came.map_or("", |came| &came.card));
         let expected_schema_hash = said("schema_hash").and_then(api::registry::normalize_schema_hash);
 
         let spec = Spec {
@@ -3253,6 +3275,7 @@ impl Runs {
                 .unwrap_or_default(),
             downloads: Default::default(),
             project_scope: context.as_ref().and_then(|c| c.project_scope.clone()),
+            calls: releases.clone(),
             gpus: context.as_ref().map_or(0, |c| c.gpus),
             lane: String::new(),
             priority: parent.invocation.priority,
@@ -3446,16 +3469,14 @@ impl Runs {
             return Err(refused("child_undeclared", format!("{caller}/{function} names a model for {requested_pkg}/{entrypoint}. A package can only hand on a model it was given.")));
         }
 
-        let pinned_release = matched_declared_call
-            .and_then(|c| c.get("release").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .or_else(|| target.release.clone().filter(|s| !s.trim().is_empty()));
-        let pinned_digest = matched_declared_call
-            .and_then(|c| c.get("release_digest").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .or_else(|| target.digest.clone().filter(|s| !s.trim().is_empty()));
+        // As the caller's manifest lists it, else as its run came with it, else as it's installed.
+        let listed = |key: &str| matched_declared_call.and_then(|call| call[key].as_str()).map(str::trim).filter(|said| !said.is_empty());
+        let came = came_with(&context.releases, &requested_pkg, listed("release"), listed("release_digest")).cloned().unwrap_or_default();
+        let first = |listed: Option<&str>, came: &str, target: &Option<String>| {
+            listed.into_iter().chain([came]).chain(target.as_deref()).find(|said| !said.trim().is_empty()).map(str::to_owned)
+        };
+        let pinned_release = first(listed("release"), &came.release, &target.release);
+        let pinned_digest = first(listed("release_digest"), &came.digest, &target.digest);
         let expected_schema_hash = matched_declared_call
             .and_then(|c| c.get("schema_hash").and_then(Value::as_str))
             .and_then(api::registry::normalize_schema_hash)
@@ -3537,7 +3558,7 @@ impl Runs {
                 package: requested_pkg.clone(),
                 release: pinned_release.unwrap_or_default(),
                 digest: pinned_digest.unwrap_or_default(),
-                card: String::new(),
+                card: came.card,
             };
             (
                 requested_pkg,
@@ -3573,6 +3594,7 @@ impl Runs {
             attention_capture: context.attention_capture,
             downloads: Default::default(),
             project_scope: context.project_scope,
+            calls: context.releases,
             // The caller's count caps a child's group, else the GPUs its root took; the child's own
             // declaration picks within it.
             gpus: match context.gpus {
@@ -4233,7 +4255,7 @@ mod model_need_tests {
         Spec {
             local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
             entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
-            attention_capture: String::new(), downloads: Default::default(), project_scope: None, gpus: 0, lane: String::new(),
+            attention_capture: String::new(), downloads: Default::default(), project_scope: None, calls: Default::default(), gpus: 0, lane: String::new(),
             priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: destination.into(),
             owner: String::new(), by_owner, application: String::new(), expected_schema_hash: None, digest: String::new(), journaled: vec![],
         }
@@ -5901,6 +5923,40 @@ mod model_need_tests {
         fetch_stopped_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_machine_that_keeps_projects_runs_a_package_only_by_its_digest() {
+        for keeps in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::storage::open(&dir.path().join("store")).unwrap();
+            let machine = crate::origin::Machine::new(store.clone(), None).unwrap();
+            let service = crate::service::Service::open_with_options(
+                &dir.path().join("engine"), &dir.path().join("gens"), 1, store, true, api::config::EncryptObjects::Ephemeral, false, crate::sealed_vault::no_swap, keeps,
+            ).unwrap();
+            service.engine.sealed_vault().unwrap().unlock_scope("project:a", [1; 32], "actor").unwrap();
+            let runs = Runs {
+                objects: Arc::new(crate::objects::Objects::new(service.engine.clone())),
+                publisher: crate::published::Publisher::new(machine),
+                service,
+                own_hub: None,
+                contexts: Default::default(),
+                projection: Default::default(),
+                wasm_memo: Default::default(),
+                need_fetches: Default::default(),
+            };
+            let asker = Asker { owner: String::new(), providers: Default::default(), gpus: 0, order: 0 };
+            let refused = |digest: &str| {
+                let release = ("acme/tool".to_owned(), "1.0.0".to_owned(), digest.to_owned(), String::new());
+                crate::sealed_vault::within_scope("project:a".into(), || {
+                    runs.resolve("actor", "a-run", None, Some(release), None, &asker, "run", &[], "", &json!({}), None, None).err().unwrap().code
+                })
+            };
+            assert_eq!(refused("") == "release_unpinned", keeps);
+            // With one it's asked for at its Hub, which this run has none of.
+            assert_ne!(refused(&format!("sha256:{}", "a".repeat(64))), "release_unpinned");
+        }
+    }
+
     #[test]
     fn cl1497_wasm_to_wasm_child_spec_resolution_cycle_depth_allowlist_and_actor_isolation() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6174,6 +6230,28 @@ mod model_need_tests {
         let released = crate::published::release_digest(&gens_dir.join(&child.generation)).unwrap();
         assert!(runs.is_pinned(&child, None) && runs.is_pinned(&child, Some(&released)) && !runs.is_pinned(&child, Some(&format!("sha256:{}", "b".repeat(64)))));
 
+        // What its run came with fills in what the list leaves out: the installed one serves only if it's that release.
+        let key = service.engine.run_key(&root_a.id);
+        let came = |package: &str, release: &str, digest: &str| {
+            let card = format!("sha256:{}", "c".repeat(64));
+            let release = api::machine::Release { package: package.into(), release: release.into(), digest: digest.into(), card };
+            runs.contexts.lock().unwrap().get_mut(&key).unwrap().releases = Arc::new([release]);
+        };
+        let spec_of = |target: &ChildTarget, function: &str| runs.child_spec("alice", &root_a.id, target, function, json!({}), vec![], "d-came", &[]).unwrap();
+        let (listed, other) = (format!("sha256:{}", "b".repeat(64)), format!("sha256:{}", "d".repeat(64)));
+        came("acme/child-filter", "0.2.0", &released);
+        assert!(matches!(spec_of(&target, "apply").source, Source::Installation(ref alias) if alias == "inst-child"));
+        came("acme/child-filter", "0.3.0", &other);
+        let spec = spec_of(&target, "apply");
+        assert!(matches!(&spec.source, Source::Release { release, digest, card, .. } if release == "0.3.0" && *digest == other && card.ends_with("cc")));
+        assert_eq!(spec.calls.len(), 1, "a call has its run's");
+        // What the list says itself stays.
+        came("acme/remote-pkg", "0.3.0", &other);
+        assert!(matches!(&spec_of(&remote_target, "render").source, Source::Release { digest, card, .. } if *digest == listed && card.is_empty()));
+        came("acme/remote-pkg", "0.3.0", &listed);
+        assert!(matches!(&spec_of(&remote_target, "render").source, Source::Release { digest, card, .. } if *digest == listed && card.ends_with("cc")));
+        runs.contexts.lock().unwrap().get_mut(&key).unwrap().releases = Default::default();
+
         // A model is handed on by its checkpoint, never named: not here, nor as a LoRA or a source.
         let choice = |set: fn(&mut stored::ModelChoice)| {
             let mut choice = stored::ModelChoice { parameter: "image.models.model".into(), ..Default::default() };
@@ -6333,28 +6411,28 @@ mod model_need_tests {
             _ => panic!("expected Source::Release for unpinned _/flux.3-klein child"),
         }
 
-        match child_package_call_source(None, "_/flux.3-klein", None, None) {
+        match child_package_call_source(None, "_/flux.3-klein", None, None, "") {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
                 assert_eq!(release, api::release());
             }
             _ => panic!("expected Source::Release for unpinned built-in child_package_call"),
         }
-        match child_package_call_source(None, "flux.3-klein", Some("  "), None) {
+        match child_package_call_source(None, "flux.3-klein", Some("  "), None, "") {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
                 assert_eq!(release, api::release());
             }
             _ => panic!("expected blank release on built-in alias to default to embedded release"),
         }
-        match child_package_call_source(None, "_/flux.3-klein", Some("9.9.9"), None) {
+        match child_package_call_source(None, "_/flux.3-klein", Some("9.9.9"), None, "") {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
                 assert_eq!(release, api::release());
             }
             _ => panic!("a built-in is this Cozy's own, whatever release is asked"),
         }
-        match child_package_call_source(None, "acme/custom-pkg", None, None) {
+        match child_package_call_source(None, "acme/custom-pkg", None, None, "") {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "acme/custom-pkg");
                 assert!(release.is_empty());
@@ -6369,6 +6447,7 @@ mod model_need_tests {
             "_/flux.3-klein",
             None,
             None,
+            "",
         ) {
             Source::Installation(alias) => assert_eq!(alias, "inst-local"),
             _ => panic!("local installation must win over Source::Release"),

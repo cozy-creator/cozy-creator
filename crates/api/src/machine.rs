@@ -879,6 +879,10 @@ pub struct RunSpec {
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
+    /// The releases that its package's manifest lists as called, and those that they list in turn, as the caller knows them: with their
+    /// digests, and their cards where it holds them. A call that names no digest takes the one here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Release>,
 }
 
 /// The caller's provider tokens, for models a run makes from a provider source.

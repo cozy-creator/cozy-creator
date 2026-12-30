@@ -689,7 +689,7 @@ impl Service {
         (idle, self.pool().map(|pool| pool.idle_models()).unwrap_or_default())
     }
     /// Whether what's installed here is gone with each start.
-    fn begins_empty(&self) -> bool {
+    pub(crate) fn begins_empty(&self) -> bool {
         self.engine.sealed_vault().is_some_and(|vault| vault.keeps())
     }
 
