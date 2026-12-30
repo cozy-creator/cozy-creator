@@ -26,7 +26,7 @@ use super::{
     crdt::{Prose, split_field_path},
     edits::{Merged, merged},
     folder::Lock,
-    format::{ASSET_TYPE, DRAFTS, ENHANCED, NODE_KIND, PROMPT, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, VIDEO_TIMELINE, digest, end_trimmed},
+    format::{ASSET_TYPE, DRAFTS, ENHANCED, EnhancedPrompt, NODE_KIND, PROMPT, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, VIDEO_TIMELINE, digest, end_trimmed},
     unseen::{id_of, key_of},
     written::{Boxed, TOOL, Written},
 };
@@ -170,6 +170,43 @@ pub(super) fn ask(written: &mut Written, names: &[String], id: &str) -> Result<D
     let draft = list(held).into_iter().find(|draft| draft.id == id).ok_or_else(|| unknown(name))?;
     load(written, name, id)?;
     Ok(Drafted { id: id.to_owned(), said: says(draft.tool.as_deref(), &draft.fields) })
+}
+
+/// What the making of draft `id`'s plan goes by, to be stopped or taken over: the open one's is its box's.
+pub(super) fn slot(held: &Boxed, id: &str) -> String {
+    if is_open(held, id) { id_of(held) } else { closed_slot(held, id) }
+}
+
+fn closed_slot(held: &Boxed, id: &str) -> String {
+    format!("{}/{id}", id_of(held))
+}
+
+/// All that a plan of box `held` can be made by now: its own words', and each of its drafts'.
+pub(super) fn slots(held: &Boxed) -> Vec<String> {
+    kept(held).into_iter().flat_map(Map::keys).map(|id| closed_slot(held, id)).chain([id_of(held)]).collect()
+}
+
+/// What `drafted` was rewritten to for `model` is kept with it, unless it says something else by now. Whether it was.
+pub(super) fn keep_rewrite(folder: &Folder, name: &str, drafted: &Drafted, model: &str, basis: Option<&str>, rewrite: EnhancedPrompt) -> Result<bool, Error> {
+    folder.act(|| {
+        let draft = folder.reading_boxes(|written| {
+            let held = written.get(name)?;
+            let draft = list(held).into_iter().find(|draft| draft.id == drafted.id)?;
+            Some((draft.active, draft))
+        })?;
+        let Some((open, mut draft)) = draft else { return Ok(false) };
+        if open {
+            return super::vlm_routes::persist_enhanced_prompt(folder, name, model, basis, rewrite);
+        }
+        if says(draft.tool.as_deref(), &draft.fields) != drafted.said {
+            return Ok(false);
+        }
+        draft.fields.insert(ENHANCED.to_owned(), json!({ model: rewrite.to_value() }));
+        folder.edit(|written| {
+            put_in(written.get_mut(name)?, &draft);
+            Ok(true)
+        })
+    })
 }
 
 /// What take `take` is made of a draft of, as its ask says while it's there.
@@ -515,11 +552,15 @@ pub(super) struct DraftWrite {
     pub open: bool,
 }
 
-/// Every one of `writes` or, if one is refused, none: one act, one step of Undo. Each draft's id and number.
+/// Every one of `writes` or, if one is refused, none: one act, one step of Undo. Each draft's id and number. Their plans are made from here.
 #[allow(dead_code)] // As `DraftWrite`.
-pub(super) fn write(project: &Project, writes: &[DraftWrite]) -> Result<Vec<(String, u32)>, Error> {
+pub(super) fn write(api: &Arc<Api>, project: &Arc<Project>, writes: &[DraftWrite]) -> Result<Vec<(String, u32)>, Error> {
     writes.iter().map(|write| write.name.as_str()).map(|name| project.folder.reading_boxes(|written| written.get(name).map(drop))?.ok_or_else(|| gone(name))).collect::<Result<Vec<()>, _>>()?;
-    project.folder.act(|| writes.iter().map(|write| act(project, &write.name, |written, lock| written_in(written, lock, write))).collect())
+    let ids: Vec<(String, u32)> = project.folder.act(|| writes.iter().map(|write| act(project, &write.name, |written, lock| written_in(written, lock, write))).collect::<Result<_, Error>>())?;
+    let drafts: Vec<(String, String)> = writes.iter().zip(&ids).map(|(write, (id, _))| (write.name.clone(), id.clone())).collect();
+    let (api, its) = (api.clone(), project.clone());
+    project.folder.then(move |_| drafts.iter().for_each(|(name, draft)| super::vlm_routes::plan_ahead(&api, &its, name, draft)));
+    Ok(ids)
 }
 
 fn gone(name: &str) -> Error {
@@ -665,10 +706,12 @@ pub(super) async fn patch(State(api): State<Arc<Api>>, Path((id, name, draft)): 
     };
     let drafts = told(&project, &name).map_err(Refusal)?;
     let (fields, heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
-    if words || asked.active.is_some() {
-        let held = folder.reading_boxes(|written| written.get(&name).filter(|held| is_open(held, &draft)).map(id_of)).map_err(Refusal)?;
-        held.map(|held| api.enhancer.cancel_box(&project.id, &held));
-    }
+    // A plan of what it said before isn't made to its end. One that's only opened goes on.
+    let stale = folder.reading_boxes(|written| written.get(&name).map(|held| {
+        let its = words.then(|| closed_slot(held, &draft));
+        its.into_iter().chain((is_open(held, &draft) && (words || asked.active.is_some())).then(|| id_of(held))).collect::<Vec<_>>()
+    })).map_err(Refusal)?;
+    stale.iter().flatten().for_each(|slot| drop(api.enhancer.cancel_box(&project.id, slot)));
     Ok(Json(DraftPatched { drafts, etag, was, warnings, fields, heads }))
 }
 
@@ -870,10 +913,12 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, name, draft)):
     let _view = api.projects.store(&api, &id).await.map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
     project.require_view().map_err(Refusal)?;
-    act(&project, &name, |written, _| {
-        changed(written.get_mut(&name)?, |_, drafts| drop(drafts.remove(&draft)));
-        Ok(())
+    let slot = act(&project, &name, |written, _| {
+        let held = written.get_mut(&name)?;
+        changed(held, |_, drafts| drop(drafts.remove(&draft)));
+        Ok(closed_slot(held, &draft))
     }).map_err(Refusal)?;
+    api.enhancer.cancel_box(&project.id, &slot);
     Ok(Json(told(&project, &name).map_err(Refusal)?))
 }
 

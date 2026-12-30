@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
-use super::{Doc, binder, folder, format, graph, thumbs, vault};
+use super::{Doc, binder, draft_takes, folder, format, graph, thumbs, vault};
 use crate::{
     api::{Api, Refusal, parse},
     enhance::{EnhanceOutcome, Place, PromptFor, compile_project_bundle},
@@ -525,6 +525,9 @@ pub(super) async fn caption_asset(
 
 #[derive(Default, Deserialize)]
 struct EnhanceAssetRequest {
+    /// The box's draft it's for, by its id. None: what the box says itself.
+    #[serde(default, skip_deserializing)]
+    draft: Option<String>,
     /// Optional mode override (`"qwen4"`, `"official"`, `"off"`); defaults to global Settings.
     #[serde(default)]
     mode: Option<String>,
@@ -640,12 +643,44 @@ pub(super) async fn enhance_asset(
     Path((id, name)): Path<(String, String)>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<Value>, Refusal> {
-    let raw_body = body?;
+    enhance_asked(api, id, name, None, &body?).await
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/drafts/{draft}/plan`: the same of one of its drafts, open or not.
+pub(super) async fn plan_draft(
+    State(api): State<Arc<Api>>,
+    Path((id, name, draft)): Path<(String, String, String)>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<Value>, Refusal> {
+    enhance_asked(api, id, name, Some(draft), &body?).await
+}
+
+/// `DELETE` of the same: no longer made.
+pub(super) async fn cancel_plan(State(api): State<Arc<Api>>, Path((id, name, draft)): Path<(String, String, String)>) -> Result<StatusCode, Refusal> {
+    let project = api.projects.get(&api, &id)?;
+    let _access = vault::admit_root(project.folder_root()).await.map_err(Refusal)?;
+    project.require_view().map_err(Refusal)?;
+    let slot = project.folder.reading_boxes(|written| written.get(&name).map(|held| draft_takes::slot(held, &draft))).map_err(Refusal)?;
+    slot.map(|slot| api.enhancer.cancel_box(&project.id, &slot));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Draft `draft` of box `name` was written: its plan is made on a machine that's ready, before anybody renders it. A render meanwhile waits for this one.
+pub(super) fn plan_ahead(api: &Arc<Api>, project: &super::Project, name: &str, draft: &str) {
+    let asked = EnhanceAssetRequest { draft: Some(draft.to_owned()), speculative: true, ..Default::default() };
+    match crate::private_io::of_path(&project.folder.dir) {
+        Ok(scope) => drop(tokio::spawn(crate::private_io::context(scope, Box::pin(enhance(api.clone(), project.id.clone(), name.to_owned(), asked))))),
+        Err(error) => tracing::warn!(code = %error.code, "a draft's plan is made at its render"),
+    }
+}
+
+async fn enhance_asked(api: Arc<Api>, id: String, name: String, draft: Option<String>, raw_body: &Bytes) -> Result<Json<Value>, Refusal> {
     let asked: EnhanceAssetRequest = if raw_body.iter().all(u8::is_ascii_whitespace) {
         EnhanceAssetRequest::default()
     } else {
-        parse(&raw_body)?
+        parse(raw_body)?
     };
+    let asked = EnhanceAssetRequest { draft, ..asked };
     if !asked.speculative {
         let project = api.projects.get(&api, &id)?;
         let _asked = api.projects.track_submit(&api, &project.root);
@@ -683,7 +718,14 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
             .map_err(Refusal)?;
         project.require_view().map_err(Refusal)?;
 
-        let doc = Doc::load(&project.folder).map_err(Refusal)?;
+        // Only the draft itself is read: its words, settings and what they mention.
+        let mut written = project.folder.written().map_err(Refusal)?;
+        let slot = asked.draft.as_ref().and_then(|draft| Some(draft_takes::slot(written.get(&name)?, draft)));
+        let drafted = match &asked.draft {
+            Some(draft) => Some(draft_takes::ask(&mut written, std::slice::from_ref(&name), draft).map_err(Refusal)?),
+            None => None,
+        };
+        let doc = Doc::asked(&project.folder, &written).map_err(Refusal)?;
         let lock = project.folder.lock().map_err(Refusal)?;
         let stand = doc.stand(&lock);
 
@@ -696,10 +738,10 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
         })?;
         let asset = &doc.assets[i];
         let canonical_name = asset.name.clone();
-        let box_id = if asset.id.is_empty() {
-            format!("name:{}", graph::name_key(&asset.name))
-        } else {
-            asset.id.clone()
+        let box_id = match slot {
+            Some(slot) => slot,
+            None if asset.id.is_empty() => format!("name:{}", graph::name_key(&asset.name)),
+            None => asset.id.clone(),
         };
 
         let mode = asked
@@ -836,6 +878,7 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
             made,
             fields,
             explicit_fields,
+            drafted,
         )
     };
     let (
@@ -854,6 +897,7 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
         made,
         fields,
         explicit_fields,
+        drafted,
     ) = prepared;
     let callable = iface
         .callables
@@ -1039,13 +1083,16 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
         EnhanceOutcome::Enhanced(res) => {
             if let Ok(_access) = vault::admit_root(project.folder_root()).await {
                 let entry = res.to_crdt_entry(current_basis.clone());
-                let _ = persist_enhanced_prompt(
-                    &project.folder,
-                    &canonical_name,
-                    &model_key,
-                    current_basis.as_deref(),
-                    entry,
-                );
+                let _ = match &drafted {
+                    Some(drafted) => draft_takes::keep_rewrite(&project.folder, &canonical_name, drafted, &model_key, current_basis.as_deref(), entry),
+                    None => persist_enhanced_prompt(
+                        &project.folder,
+                        &canonical_name,
+                        &model_key,
+                        current_basis.as_deref(),
+                        entry,
+                    ),
+                };
             }
             let mut reply = json!({
                 "status": "enhanced",
