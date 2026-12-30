@@ -5,7 +5,7 @@ import { projectsQuery } from "../api/queries"
 import { projectPath } from "../app/project"
 import { useByUse } from "../app/projectUse"
 import { useConnection } from "../app/Connection"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { DrawerFrame } from "./Drawer"
 
 /** Past this many, a field searches them by name or folder. */
@@ -22,7 +22,7 @@ export function Projects() {
     void queries.invalidateQueries({ queryKey: ["projects"] })
   }, [queries])
   useEffect(() => {
-    if (error) say("Couldn't list projects", error)
+    if (error) here("Couldn't list projects", error)
   }, [error])
 
   const all = useByUse(data?.projects ?? [])

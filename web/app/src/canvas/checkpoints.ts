@@ -1,5 +1,5 @@
 import type { FoundModel, Tool } from "../api/calcifer"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { signal } from "../ui/signal"
 import { isNsfw } from "../ui/Tags"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
@@ -115,10 +115,10 @@ export function letGo(store: CanvasStore, x: number, y: number) {
   if (!held) return false
   store.setHot(null)
   const name = boxAt(store, x, y)
-  if (typeof held.canvas === "string" && !name) say(held.canvas)
+  if (typeof held.canvas === "string" && !name) here(held.canvas)
   if (!name) return held.canvas !== true
   const why = held.whyNot(name, store.get(name), store.tools.get())
-  if (why) say(why)
+  if (why) here(why)
   else held.put(store, name)
   return true
 }
@@ -152,7 +152,7 @@ export const carrying = (found: FoundModel, tools: Map<string, Tool>): Carried =
   put(store, name) {
     const lora = store.valueOf(name, "lora")
     const models = store.valueOf(name, "models")
-    if (addOnsOf(lora, models).some((addOn) => addOn.ref === found.model)) return void say(`${wordOf(found.model)} is already on ${name}`)
+    if (addOnsOf(lora, models).some((addOn) => addOn.ref === found.model)) return void here(`${wordOf(found.model)} is already on ${name}`)
     // The slot the picker offers it in, as the picker writes it (H3's segments' base_model as one), its one model replaced.
     const slot = pickerSlots(store.tools.get().get(store.get(name)?.asset?.tool ?? "")).find((model) => model.kind !== "lora" && fitsSlot(found, found.model, model, "weights"))
     if (found.kind === "lora") {

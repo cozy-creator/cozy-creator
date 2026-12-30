@@ -15,7 +15,7 @@ import {
 import { useConnection } from "../../app/Connection"
 import type { ClipNow, ShotFilm } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import type { CanvasStore, NodeRecord } from "../CanvasStore"
 import { LET_GO, type LetGo } from "../carry"
@@ -26,7 +26,7 @@ import { useFullScreen } from "../FullScreen"
 import { Thumb } from "../Media"
 import { MentionText } from "../MentionText"
 import type { Pasted } from "../pasted"
-import { FPS, formatFramePoint, framePointToken, framesIn } from "../ranges"
+import { FPS, framePointToken, framesIn } from "../ranges"
 import { orbitOf, shownOf, takingOf, valueIn } from "../shown"
 import { isRenderAsked } from "../state"
 import { mentionsIn } from "../text"
@@ -637,7 +637,7 @@ function TimelineWorkspace({
       if (!current || !store.active) return false
       const currentPersisted = valueIn(current, FIELD)
       if (!draft && !deepEqualDraftValue(currentPersisted, saved)) {
-        say("This timeline has changed. Review the latest version before editing.")
+        here("This timeline has changed. Review the latest version before editing.")
         return false
       }
       const isEmptyPayload = Boolean(
@@ -650,7 +650,7 @@ function TimelineWorkspace({
       )
       const long = next && tooLong(next)
       if (long) {
-        say(`${shotDisplayLabel(long)} is longer than 15 seconds. Until it's shorter it can't be split or continued, and it takes no references or pinned pictures.`)
+        here(`${shotDisplayLabel(long)} is longer than 15 seconds. Until it's shorter it can't be split or continued, and it takes no references or pinned pictures.`)
         return false
       }
       const persisted = isEmptyPayload ? null : next
@@ -694,7 +694,6 @@ function TimelineWorkspace({
         })
         if (commitPlan(added.plan)) {
           selectClipAndShot(added.clipId, added.plan)
-          say(`Attached ${dropped.localName} on Edit Source + created matching V1 shot`)
         }
       } else if (kind === "audio") {
         const durS = file.duration_ms ? file.duration_ms / 1000 : 15
@@ -704,12 +703,10 @@ function TimelineWorkspace({
           sourceMention: `<${dropped.localName}>`,
         })
         if (!res.ok) {
-          say(res.reason)
+          here(res.reason)
           return
         }
-        if (commitPlan(res.plan)) {
-          say(`Added ${dropped.localName} to Audio lane ${res.lane + 1}`)
-        }
+        commitPlan(res.plan)
       } else if (kind === "image" || kind === "character") {
         if (selectedShot) {
           if (kind === "character") {
@@ -717,7 +714,7 @@ function TimelineWorkspace({
           } else {
             const res = pinKeyframe(plan, selectedShot.id, { image: `<${dropped.localName}>`, at_s: 0 })
             if (res.ok) commitPlan(res.plan)
-            else say(res.reason)
+            else here(res.reason)
           }
         } else {
           const added = addShotAndClip(plan, {
@@ -729,7 +726,6 @@ function TimelineWorkspace({
           })
           if (commitPlan(added.plan)) {
             selectClipAndShot(added.clipId, added.plan)
-            say(kind === "character" ? `Created Shot 1 with <${dropped.localName}> in References` : `Created Shot 1 with <${dropped.localName}> pinned at 0:00`)
           }
         }
       }
@@ -785,20 +781,11 @@ function TimelineWorkspace({
       const readyFile = captured.png.then((blob) => new File([blob], filename, { type: "image/png" }))
       store.ports.placeFiles(
         { name: filename, aspect: captured.aspect, ready: readyFile },
-        {
-          saved: (savedName) => {
-            if (!store.active || store.projectId !== project) return
-            const sha256 = store.get(savedName)?.asset?.sha256
-            say(`Exported <${savedName}> to canvas`, undefined, {
-              project,
-              picture: sha256 ? { project, sha256 } : undefined,
-            })
-          },
-        },
+        { saved: (saved) => here(`It's on the canvas as ${saved}`, undefined, { project, passing: true }) },
         name,
       )
     } catch (error) {
-      if (store.active) say("Couldn't export this frame", error, { project })
+      if (store.active) here("Couldn't export this frame", error, { project })
     }
   }, [store, name, direct, player, preview, take])
 
@@ -816,11 +803,11 @@ function TimelineWorkspace({
     const sourceShot = shotById(plan, sourceShotId)
     if (!sourceShot) return
     if (sourceShot.frames < 22) {
-      say("Source shot must be at least 22 frames to continue motion.")
+      here("Source shot must be at least 22 frames to continue motion.")
       return
     }
     if (isEditShot(plan, sourceShot.id)) {
-      say("Edit Source shots cannot be continued directly.")
+      here("Edit Source shots cannot be continued directly.")
       return
     }
     const v1Slices = clipsForShot(plan, sourceShot.id).filter((c) => (c.track ?? "V1") === "V1")
@@ -849,7 +836,7 @@ function TimelineWorkspace({
   const handleRazorSplit = (clipId: string, splitFrame: number) => {
     const clip = clipById(plan, clipId)
     if (clip && isEditShot(plan, clip.shot_id)) {
-      say("Edit Source shots stay frame-locked 1:1 to their source clip and cannot be razor-split.")
+      here("Edit Source shots stay frame-locked 1:1 to their source clip and cannot be razor-split.")
       return
     }
     const res = razorSplitClip(plan, clipId, splitFrame)
@@ -865,12 +852,12 @@ function TimelineWorkspace({
       (c) => currentFrame > c.at && currentFrame < c.at + (c.out - c.in),
     )
     if (hit && isEditShot(plan, hit.shot_id)) {
-      say("Edit Source shots stay frame-locked 1:1 to their source clip and cannot be razor-split.")
+      here("Edit Source shots stay frame-locked 1:1 to their source clip and cannot be razor-split.")
       return
     }
     const res = razorSplitAtFrame(plan, currentFrame)
     if (!res) {
-      say("Move the playhead inside a clip to split it.")
+      here("Move the playhead inside a clip to split it.")
       return
     }
     if (commitPlan(res.plan)) {
@@ -884,26 +871,22 @@ function TimelineWorkspace({
     if (!res) return
     if (commitPlan(res.plan)) {
       selectClipAndShot(clipId, res.plan)
-      say(`Detached slice into independent ${shotDisplayLabel(shotById(res.plan, res.newShotId) ?? { id: res.newShotId, frames: 1, prompt: "" })}`)
     }
   }
 
   const handleToggleSeam = (prevClipId: string, nextClipId: string) => {
     const res = toggleSeamContinuity(plan, prevClipId, nextClipId)
     if (!res.ok) {
-      if (res.message) say(res.message)
+      if (res.message) here(res.message)
       return
     }
-    if (commitPlan(res.plan) && res.message) {
-      say(res.message)
-    }
+    commitPlan(res.plan)
   }
 
   const handleRemoveEditSource = (editSourceId: string) => {
     const next = removeEditSource(plan, editSourceId)
     if (commitPlan(next)) {
       if (selectedEditSourceId === editSourceId) setSelectedEditSourceId(null)
-      say("Removed source video (Ctrl+Z to undo)")
     }
   }
 
@@ -911,7 +894,6 @@ function TimelineWorkspace({
     const next = removeAudioTrack(plan, audioId)
     if (commitPlan(next)) {
       if (selectedAudioId === audioId) setSelectedAudioId(null)
-      say("Removed sound track (Ctrl+Z to undo)")
     }
   }
 
@@ -923,7 +905,7 @@ function TimelineWorkspace({
     if (parsed.invalid) return
     const live = parsed.plan
     const at = shotRefIndex(live, shotId, ref)
-    if (at < 0) return void say("Not replaced: that reference was changed meanwhile.")
+    if (at < 0) return void here("Not replaced: that reference was changed meanwhile.")
     const next = change(live, at)
     if (canonicalPlanJson(next) === canonicalPlanJson(live)) return
     setRefSaveCount((n) => n + 1)
@@ -932,57 +914,49 @@ function TimelineWorkspace({
 
   const handlePinAsRef = (targetShotId: string, frame: ActivePinFrame) => {
     if (frame.shotId && wouldCreateCycle(plan, { fromShot: frame.shotId, toShot: targetShotId })) {
-      say("Cannot pin this frame: it would create a dependency loop.")
+      here("Cannot pin this frame: it would create a dependency loop.")
       return
     }
     const ref: ShotRef = frame.shotId
       ? { kind: "shot_frame", shot_id: frame.shotId, selector: frame.selector }
       : { kind: "mention", mention: `<${framePointToken(frame.sourceBase, frame.selector)}>` }
-    if (commitPlan(addShotRef(plan, targetShotId, ref))) {
-      say(`Added ${frame.label} · ${formatFramePoint(frame.selector)} to References`)
-    }
+    commitPlan(addShotRef(plan, targetShotId, ref))
   }
 
   const handlePinAsKeyframe = (targetShotId: string, frame: ActivePinFrame, atS: number) => {
     if (frame.shotId && wouldCreateCycle(plan, { fromShot: frame.shotId, toShot: targetShotId })) {
-      say("Cannot pin keyframe: it would create a dependency loop.")
+      here("Cannot pin keyframe: it would create a dependency loop.")
       return
     }
     const token = `<${framePointToken(frame.sourceBase, frame.selector)}>`
     const res = pinKeyframe(plan, targetShotId, { image: token, at_s: atS })
     if (!res.ok) {
-      say(res.reason)
+      here(res.reason)
       return
     }
     if (commitPlan(res.plan)) {
       const targetClip = clipsForShot(res.plan, targetShotId)[0]
       if (targetClip) selectClipAndShot(targetClip.id, res.plan)
       else selectShotOnly(targetShotId, res.plan)
-      say(`Pinned ${frame.label} · ${formatFramePoint(frame.selector)} as keyframe at ${formatDurationClean(atS)}`)
     }
   }
 
   const handlePinImageKeyframe = (targetShotId: string, imageMention: string, atS: number) => {
     const parsed = parseShotFrameRef(plan, imageMention)
     if (parsed && wouldCreateCycle(plan, { fromShot: parsed.shot.id, toShot: targetShotId })) {
-      say("Cannot pin keyframe: it would create a dependency loop.")
+      here("Cannot pin keyframe: it would create a dependency loop.")
       return
     }
     const res = pinKeyframe(plan, targetShotId, { image: imageMention, at_s: atS })
     if (!res.ok) {
-      say(res.reason)
+      here(res.reason)
       return
     }
-    if (commitPlan(res.plan)) {
-      say(`Pinned ${imageMention} as keyframe at ${formatDurationClean(atS)}`)
-    }
+    commitPlan(res.plan)
   }
 
   const handleBreakEdge = (edge: DepEdge) => {
-    const next = removeDependencyEdge(plan, edge)
-    if (commitPlan(next)) {
-      say("Loop unlinked (Ctrl+Z to undo)")
-    }
+    commitPlan(removeDependencyEdge(plan, edge))
   }
 
   const handleJumpToShotFrame = (shotId: string, selector: FrameSelector) => {
@@ -1016,7 +990,7 @@ function TimelineWorkspace({
   const renderVideoTitle = !hasTimelineContent ? "Add a shot to render video" : blockedNode ? "Render in progress" : wholeVideo.title
 
   const handleRenderVideo = () => {
-    if (wholeVideo.refused) say(wholeVideo.refused)
+    if (wholeVideo.refused) here(wholeVideo.refused)
     else store.run(name, { videoMakes: wholeVideo.makes })
   }
 
@@ -1039,7 +1013,7 @@ function TimelineWorkspace({
         store.ports.readAgain([served], true)
       })
       .catch((error) => {
-        say("Couldn't switch shot film", error)
+        here("Couldn't switch shot film", error)
       })
   }
 
@@ -1053,10 +1027,9 @@ function TimelineWorkspace({
       .then(() => {
         store.newStep(`Deleted shot film on ${name}`, [name], edit, store.nodeScopeFor(name), view.id, true)
         store.ports.readAgain([served], true)
-        say("Shot film deleted (Ctrl+Z to undo)")
       })
       .catch((error) => {
-        say("Couldn't delete shot film", error)
+        here("Couldn't delete shot film", error)
       })
   }
 
@@ -1217,11 +1190,8 @@ function TimelineWorkspace({
 
     const result = reorderClipWithSeamRepair(plan, d.clipId, d.currentAt, d.currentTrack)
     if (commitPlan(result.plan)) {
-      for (const cleared of result.clearedSeams) {
-        say(cleared.reason)
-      }
       if (result.remainingCycle) {
-        say("Dependency cycle detected — click ⚠ Cycle on the timeline to unlink.")
+        here("Dependency cycle detected — click ⚠ Cycle on the timeline to unlink.")
       }
     }
   }
@@ -1585,7 +1555,7 @@ function TimelineWorkspace({
           onCommitMove={(idx, nextAtS) => {
             const res = moveKeyframe(plan, shot.id, idx, nextAtS)
             if (res.ok) commitPlan(res.plan)
-            else say(res.reason)
+            else here(res.reason)
           }}
           onRemove={(idx) => {
             commitPlan(removeKeyframe(plan, shot.id, idx))
@@ -2377,7 +2347,7 @@ function TimelineWorkspace({
             onUpdateKeyframeTime={(idx, atS) => {
               const res = moveKeyframe(plan, selectedShot.id, idx, atS)
               if (res.ok) commitPlan(res.plan)
-              else say(res.reason)
+              else here(res.reason)
             }}
             onRemoveKeyframe={(idx) => {
               commitPlan(removeKeyframe(plan, selectedShot.id, idx))

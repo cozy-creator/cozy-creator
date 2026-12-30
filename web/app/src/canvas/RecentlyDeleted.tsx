@@ -6,7 +6,7 @@ import { useAskedImage } from "../app/media"
 import { leftWords, span } from "../panels/format"
 import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
 import "./RecentlyDeleted.css"
@@ -77,7 +77,7 @@ export function RecentlyDeleted() {
     try {
       await go()
     } catch (error) {
-      say(what, error, { project: project ?? undefined })
+      here(what, error, { project: project ?? undefined })
     }
   }
   const settle = async () => {
@@ -88,7 +88,7 @@ export function RecentlyDeleted() {
   const restore = async (item: DeletedItem) => {
     await act(`Couldn't bring back ${called(item)}`, async () => {
       const back = await client.restoreDeleted(project!, item.id, { edit: crypto.randomUUID(), action: crypto.randomUUID() })
-      if (back.was) say(`${back.was} is back as ${back.name}, as there's another ${back.was} now.`, undefined, { project: project ?? undefined })
+      if (back.was) here(`${back.was} is back as ${back.name}, as there's another ${back.was} now.`, undefined, { project: project ?? undefined })
     })
     await settle()
   }

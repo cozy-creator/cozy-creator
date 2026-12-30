@@ -8,9 +8,9 @@ import { diskBytes } from "../panels/format"
 import { Order } from "../panels/machines/Rent"
 import { order, place } from "../panels/machines/order"
 import { useRemovable } from "../panels/machines/removable"
-import { called, cards, stableName } from "../panels/machines/words"
+import { called, stableName } from "../panels/machines/words"
 import type { Project } from "../types"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
 import { type Card, NewRental } from "./RenderOnNew"
@@ -157,17 +157,16 @@ function RentFor({ name, again, onRented }: { name: string; again?: Card; onRent
   const id = store.projectId ?? ""
   const { data: only } = useQuery({ ...projectQuery(client, stream, id), enabled: Boolean(id), select: pinned })
   const quote = useCallback((card: Card) => store.renderQuote(name, card, store.held(name)), [store, name])
-  const rented = async ({ machine }: Rented, sku?: string) => {
+  const rented = async ({ machine }: Rented) => {
     const rental = stableName(machine)
-    const card = sku ? `the new ${cards(sku)}` : "the new rental"
     void queries.invalidateQueries({ queryKey: ["machines"] })
     onRented()
     try {
       // A project that renders on chosen machines alone renders on this one too.
-      if (only?.length) await client.setMachines(id, [...only, rental])
-      say(`${name} renders on ${card} once it's up. If none is to be had, the box says so within a few minutes.`)
+      const { said } = only?.length ? await client.setMachines(id, [...only, rental]) : {}
+      if (said?.length) here(said.join(" "), undefined, { box: name })
     } catch (error) {
-      say(`${called(machine)} is rented, but this project doesn't render on it yet`, error)
+      here(`${called(machine)} is rented, but this project doesn't render on it yet`, error)
     }
   }
   if (now.state !== "idle") return <Order onRented={(machine) => void rented(machine)} />
@@ -177,7 +176,7 @@ function RentFor({ name, again, onRented }: { name: string; again?: Card; onRent
       first={again}
       onAgree={(card, _, quote) => {
         order.set({ state: "quoted", order: { sku: card.on.slice("new:".length), gpus: card.gpus }, quote, key: `rent-${crypto.randomUUID()}` })
-        void place(client).then((machine) => machine && rented(machine, card.on.slice("new:".length)))
+        void place(client).then((machine) => machine && rented(machine))
       }}
     />
   )

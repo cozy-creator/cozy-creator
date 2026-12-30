@@ -2,21 +2,3 @@
   color: var(--faint);
   cursor: default;
 }
-.tool-panel-footer {
-  padding: 8px 6px 4px;
-  border-top: 1px solid var(--line);
-}
-.tool-install-link {
-  display: flex;
-  align-items: center;
-  min-height: 28px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  color: var(--mute);
-  font-size: var(--body);
-  text-decoration: none;
-}
-.tool-install-link:hover {
-  color: var(--ink);
-  background: var(--tint);
-}
