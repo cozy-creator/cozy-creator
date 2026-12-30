@@ -7,7 +7,7 @@ import { useConnection } from "../app/Connection"
 import { useTo } from "../app/project"
 import { useNow } from "../panels/common"
 import { anchorOf, boxWaitWords, type Installing, useInstalling, useRewriter, useWaitsOn, waitingWords } from "../panels/machines/activity"
-import { rentingWords } from "../panels/machines/words"
+import { rentingWords, waitsForNew } from "../panels/machines/words"
 import { ordinal } from "../panels/format"
 import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
@@ -81,6 +81,8 @@ export interface Seen {
   view: NodeRecord
   run?: Run
   machine?: Machine
+  /** It waits for its person's word on a machine that came back as a new one. */
+  cameBack?: boolean
   /** What its run waits on there: its package's install or its weights. */
   on?: Operation
   /** Its package installing before its run is sent, and on which machine. */
@@ -209,7 +211,7 @@ function faceNow(seen: Seen): Face {
   }
   const waiting = waitReason(run.waiting, seen.boxOf, run.name)
   if (!run.machine) {
-    if (waiting.includes(" came back as a new machine")) return face("queued", waitFor(run.waiting))
+    if (seen.cameBack) return face("queued", waitFor(run.waiting))
     const renting = waiting?.match(/^renting (.+)$/)
     return renting ? face("renting", "Placing the order", `Renting ${renting[1]}`) : run.queue_position != null ? face("queued", "Queued,", where, `${ordinal(run.queue_position)} in line`) : face("queued", "Queued")
   }
@@ -283,7 +285,7 @@ export function RunFace({ view, name, number, whole = false, above = false }: { 
   // Its clock ticks while it has an estimate or live elapsed time across any active phase.
   const now = useNow(run !== undefined && (leftOf(run) !== undefined || !settled(run) || run.status === "completed"))
   const slot = faceSlot(name, whole, later ? number : undefined)
-  const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, rewriter, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: isRenderCanceling(view), whole, boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
+  const face = faceOf({ view, run, machine, cameBack: Boolean(run && waitsForNew(run, machines?.machines ?? [])), on, installing: installing?.operation, installingOn: installing?.machine, rewriter, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: isRenderCanceling(view), whole, boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
   // A phase held back is drawn once it has lasted, though nothing else changes by then.
   const settles = faceSettles(slot, store.projectId)
   const [, wake] = useState(0)

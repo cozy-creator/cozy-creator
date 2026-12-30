@@ -23,7 +23,7 @@ export function CameBack({ machine }: { machine: Machine }) {
     <div className="came-back">
       <p>{machine.broken?.message}</p>
       <div className="machine-actions">
-        <button type="button" className="tb" disabled={ask.busy} onClick={() => void ask.run(async () => keep(await client.acceptMachine(stableName(machine))))}>
+        <button type="button" className="tb" title="Results that were only on the machine before are gone" disabled={ask.busy} onClick={() => void ask.run(async () => keep(await client.acceptMachine(stableName(machine))))}>
           Use as a new machine
         </button>
         <End machine={machine} label="End rental" />

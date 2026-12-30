@@ -1,12 +1,12 @@
 //! J9 (`cpu`) — Cozy remembers a rental's certificate.
 //!
-//! Two rentals' engines run here, and a Hub that says where the rental is. Moved before anything was sent to it, it's followed, and so
-//! it is after a restart at another address with its key. Once the Hub names the other engine for it, nobody connects to that one: a run
-//! and a render wait until its person takes it as a new machine, and go on there.
+//! Two rentals' engines run here, and a Hub that says where the rental is. After a restart at another address with its key it's followed.
+//! Once the Hub names the other engine for it, nobody connects to that one: a run it held, one asked on it meanwhile and a render wait
+//! until its person takes it as a new machine, and go on there.
 use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 
 use api::machine::capability::{ML_DSA_65_ALG, MlDsa65Keypair};
-use axum::{Json, Router, extract::Path, routing::get};
+use axum::{Json, Router, routing::get};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -20,21 +20,13 @@ use crate::harness::{CozyRunner, HarnessConfig, IsolatedHome, JourneyError, Scra
 const NO_HUB: &str = "https://hub.invalid";
 const CHANGED: &str = "came back as a new machine";
 
-/// The release of Qwen4 that every rental is told to fetch.
-fn qwen4() -> Option<String> {
-    let ask = api::builtins::find("qwen4")?.interface().callables.into_iter().find(|callable| callable.name == "ask")?;
-    let checkpoint = ask.models.into_iter().find(|slot| slot.param == "model")?.default?;
-    checkpoint.split_once('@').map(|(_, release)| release.to_owned())
-}
-
-/// A Hub whose one rental is what `says` holds. Its models are public.
+/// A Hub whose one rental is what `says` holds.
 async fn hub(says: Arc<Mutex<Value>>) -> Result<String, JourneyError> {
     let listen = TcpListener::bind("127.0.0.1:0").await?;
     let at = format!("http://{}", listen.local_addr()?);
     let (one, all, resource) = (says.clone(), says, at.clone());
     let routes = Router::new()
         .route("/v1/rentals", get(move || async move { Json(json!({"rentals": [all.lock().expect("the Hub's word").clone()]})) }))
-        .route("/v1/models/{org}/{name}", get(|Path((org, name)): Path<(String, String)>| async move { Json(json!({"model": {"org": org, "name": name}, "releases": qwen4().into_iter().map(|version| json!({"version": version, "visibility": "public"})).collect::<Vec<_>>()})) }))
         .route("/v1/rentals/{id}", get(move || async move { Json(one.lock().expect("the Hub's word").clone()) }))
         .route("/v1/accounts/current", get(|| async { Json(json!({"name": "a", "user_id": "u", "orgs": []})) }))
         .route("/v1/execution-environment", get(|| async { Json(json!({"environment": {"TENSORHUB_ORIGIN": NO_HUB, "TENSORHUB_PUBLIC_ORIGIN": NO_HUB}})) }))
@@ -100,16 +92,6 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let shown = || runner.run_json("machine show", &["machine", "show", RENTAL, "--json"], home.path());
     let listed = || runner.run_raw("machine ls", &["machine", "ls", "--json"], home.path()).map(|list| list.stdout.contains(RENTAL));
 
-    // Its Hub moves it before anything was sent to it: followed without a question.
-    serves(format!("127.0.0.1:{}", second.port), second.certificate()?);
-    until("the rental", || Ok(listed()? && shown()?["status"].is_object()))?;
-    second.kill();
-    *says.lock().expect("the Hub's word") = json!({
-        "rental_id": "r-journey", "name": RENTAL, "machine_name": RENTAL, "state": "acquiring",
-        "boot": {"attempt": 2, "state": "replanning", "replanned_from": {"attempt": 1, "failure_code": "host_link_slow"}},
-    });
-    until("word that it moves", || Ok(shown()?["state"] == "booting"))?;
-    second.start()?;
     let known = first.certificate()?;
     serves(format!("127.0.0.1:{}", first.port), known.clone());
 
@@ -123,10 +105,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         true => Ok(()),
         false => Err(failed(format!("a run {when} didn't end well"))),
     };
-    until("the rental at its new host", || {
-        let now = shown()?;
-        Ok(now["status"].is_object() && now["broken"].is_null())
-    })?;
+    until("the rental", || Ok(listed()? && shown()?["status"].is_object()))?;
     echoes("on the rental")?;
 
     // Parked and woken, or restarted: another address, its own key.
@@ -150,6 +129,11 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     until("a run that goes", || is("in_progress"))?;
     let (address, came) = counted(second.port.clone()).await?;
     first.kill();
+    // One more is asked on it while it's on its way back, and waits.
+    *says.lock().expect("the Hub's word") = json!({"rental_id": "r-journey", "name": RENTAL, "machine_name": RENTAL, "state": "acquiring"});
+    let later = user.send(&echo, &given, &[])?;
+    let row = |name: &str| user.cozy(&["run", "ls"]).map(|listed| listed["runs"].as_array().into_iter().flatten().find(|run| run["name"] == name).cloned().unwrap_or_default());
+    until("the later run's wait", || row(&later).map(|run| run["accepted_at_ms"].is_null() && run["waiting"].is_string()))?;
     serves(address, second.certificate()?);
     until("word of another machine", || Ok(shown()?["broken"]["code"] == "machine_changed"))?;
     let refused = runner.run_raw("a run for it", &["run", &echo, &given, "--on", RENTAL, "--json"], &user.folder)?;
@@ -157,8 +141,9 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     if refused.exit_code != 6 || !said.contains(CHANGED) || !said.contains("cozy machine accept") {
         return Err(failed(format!("a run for it should be refused, with what to do: {} {said}", refused.exit_code)));
     }
-    let waits = || user.cozy(&["run", "ls"]).map(|listed| listed["runs"].as_array().into_iter().flatten().any(|run| run["name"] == held.as_str() && run["waiting"].as_str().is_some_and(|waiting| waiting.contains(CHANGED))));
-    until("the waiting run's word of it", waits)?;
+    for name in [&held, &later] {
+        until("the waiting runs' word of it", || row(name).map(|run| run["waiting"].as_str().is_some_and(|waiting| waiting.contains(CHANGED))))?;
+    }
     runner.run_ok("a render that waits", &["render", "lantern", "--detach"], &user.folder)?;
     let (calcifer, token) = calcifer(&runner)?;
     let asks = http_client()?.get(format!("{calcifer}/v1/projects/{}", user.id)).bearer_auth(&token);
@@ -177,8 +162,9 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     if came.load(Ordering::SeqCst) == 0 || !shown()?["broken"].is_null() {
         return Err(failed("the run doesn't go on the new machine"));
     }
-    until("the waiting render", made)?;
     user.cozy(&["run", "cancel", &held])?;
+    until("the later run, on the new machine", || row(&later).map(|run| run["status"] == "completed" && run["machine"] == RENTAL))?;
+    until("the waiting render", made)?;
     echoes("on the new machine")?;
     project.mark_succeeded();
     Ok(json!({"connections_before": came_before, "connections_after": came.load(Ordering::SeqCst)}))

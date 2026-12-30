@@ -2311,10 +2311,11 @@ impl Calcifer {
 
     /// A rental its Hub is placing on another host (th-405): what its last host held returns to Calcifer's queue as from a machine
     /// lost, saying `why`. The rental stays, booting.
-    /// `stays`: `RunJournal::requeue_from`.
-    pub(crate) fn machine_replaced(&self, name: &str, why: &str, stays: bool) -> Result<(), Error> {
-        let events = self.store.requeue_from(name, why, stays, &|id| self.unkept(id))?;
-        self.requeued(name, events, why, stays)?;
+    /// Another machine goes on under this name: `RunJournal::requeue_from`. Refused if a project can't take its part now: its runs would
+    /// be asked of a machine that has none of them.
+    pub(crate) fn machine_replaced(&self, name: &str, why: &str) -> Result<(), Error> {
+        let events = self.store.requeue_from(name, why, true, &|id| self.unkept(id))?;
+        self.requeued(name, events, why, true)?;
         Ok(())
     }
 
@@ -2322,13 +2323,16 @@ impl Calcifer {
     /// and nothing dials the address it had. A project whose requeue errs is said and passed over: its runs' drivers, woken by the
     /// machine's change, settle them (`drive`'s ended machine).
     fn requeued(&self, name: &str, mut events: Vec<(RunId, Event)>, why: &str, stays: bool) -> Result<HashSet<RunId>, Error> {
+        let mut kept = false;
         for owner in self.owners() {
             // Tried, as every project is: one under a lock keeps its runs as they were.
-            if let Ok(store) = owner.try_store() {
-                match store.requeue_from(name, why, stays, &|id| self.unkept(id)) {
-                    Ok(left) => events.extend(left),
-                    Err(e) => warn!(machine = name, "a project's runs on it, back to the queue: {e}"),
+            match owner.try_store().map(|store| store.requeue_from(name, why, stays, &|id| self.unkept(id))) {
+                Ok(Ok(left)) => events.extend(left),
+                Ok(Err(e)) => {
+                    warn!(machine = name, "a project's runs on it, back to the queue: {e}");
+                    kept = true;
                 }
+                Err(_) => kept = true,
             }
         }
         let mut woken = HashSet::new();
@@ -2344,6 +2348,9 @@ impl Calcifer {
             entry.changed.send_replace(());
         }
         self.machine_changed();
+        if stays && kept {
+            return Err(Error::new(Kind::Unavailable, "project_busy", format!("A project with runs on {name} can't be written right now.")).remedy("Try again in a moment."));
+        }
         Ok(woken)
     }
 
@@ -2572,15 +2579,28 @@ impl Calcifer {
 
     /// Returns the run to Calcifer's queue, its machine lost (`Store::requeue`, cl-1132); `unsent`: only one never sent.
     fn requeue(&self, id: &RunId, why: &str, unsent: bool) {
+        if unsent && self.run_store(id.as_str()).and_then(|store| store.run(id.as_str())).ok().flatten().is_some_and(|run| self.stays_there(&run)) {
+            return;
+        }
         match self.with_run_store(id.as_str(), |store| store.requeue(id.as_str(), why, unsent, &|id| self.unkept(id))) {
             Ok(events) => self.publish(id, events),
             Err(e) => warn!(run = %id, "{e}"),
         }
     }
 
+    /// Whether unsent `run` waits for its machine though that takes nothing now: its rental came back as another machine, and it was asked
+    /// on that (`--on`) or is its own job. Its person says what becomes of it (`Machines::accept`).
+    fn stays_there(&self, run: &RunRow) -> bool {
+        (run.pinned || run.kind != ::api::calcifer::Kind::Call)
+            && run.machine.as_deref().zip(self.machines()).is_some_and(|(name, machines)| machines.another_refusal(name).is_some())
+    }
+
     /// An unsent run whose machine can't take it now (`why`): a call returns to Calcifer's queue (cl-1132); a machine's own job fails
     /// `code`, as it was for that machine.
     fn left_unsent(&self, run: &RunRow, why: &str, code: &str) {
+        if self.stays_there(run) {
+            return;
+        }
         if run.kind == ::api::calcifer::Kind::Call {
             return self.requeue(&run.id, why, true);
         }
@@ -3760,18 +3780,16 @@ impl Calcifer {
             }
             // Broken (cl-977): an unsent run leaves it now, as from one ending. One it holds is followed on: it settles there (its
             // GPUs out of service fail it, to be placed again) or with the machine's end.
-            // Its rental came back as another machine: what this one held, or what is for it alone, waits till its person takes that one or
-            // ends it.
-            let said = self.broken(&name);
-            let another = said.as_ref().is_some_and(|broken| broken.code == machines::ANOTHER);
             if run.state == State::Queued
-                && let Some(broken) = &said
-                && !(another && (run.pinned || run.kind != ::api::calcifer::Kind::Call))
+                && !self.stays_there(&run)
+                && let Some(broken) = self.broken(&name)
             {
-                self.left_unsent(&run, &machines::not_working(&name, broken), "machine_broken");
+                self.left_unsent(&run, &machines::not_working(&name, &broken), "machine_broken");
                 continue;
             }
-            if let Some(broken) = said.filter(|_| another) {
+            // Its rental came back as another machine: what this one held, and what stays there, waits till its person takes that one or
+            // ends it.
+            if let Some(broken) = self.broken(&name).filter(|broken| broken.code == machines::ANOTHER) {
                 self.waiting(id, broken.message);
                 tokio::select! {
                     _ = changed.changed() => {}
@@ -4075,19 +4093,11 @@ impl Calcifer {
                     let scratch_secret = self
                         .machines()
                         .and_then(|m| crate::machine_client::load_scratch_secret(m.hubs.home()));
-                    let first = row.rental_id.clone().map(|id| {
-                        let machines = self.machines().map(|machines| Arc::downgrade(&machines));
-                        machine_client::First::new(move || {
-                            let machines = machines.as_ref().and_then(Weak::upgrade).ok_or("Cozy is starting or stopping")?;
-                            machines.store().sends_to(&id).map_err(|e| e.to_string())
-                        })
-                    });
                     let link = Link::new(
                         endpoint,
                         key,
                         row.kind == ::api::calcifer::MachineKind::Rental,
                         scratch_secret,
-                        first,
                     )
                     .map_err(|e| e.to_string())?;
                     entry.link = Some((endpoint.clone(), link.clone()));

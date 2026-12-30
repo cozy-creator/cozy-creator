@@ -1102,14 +1102,6 @@ pub(crate) fn default_qwen4_prepare_item() -> Option<v1::Predicted> {
     })
 }
 
-/// Whether `items` are nothing but what Cozy has every rental fetch by itself, with no access of this account's.
-pub(crate) fn told_to_every_rental(items: &[v1::Predicted]) -> bool {
-    items.iter().all(|item| {
-        let mut bare = v1::Predicted { key: String::new(), ..item.clone() };
-        bare.spec.hub.take().is_none_or(|hub| hub.capability.is_empty()) && Some(bare) == default_qwen4_prepare_item()
-    })
-}
-
 /// Maximum number of idle peer machines that receive speculative walk-demand prefetch for a single
 /// model/request identity so queuing jobs on one pod never broadcasts giant downloads everywhere.
 const MAX_DEMAND_PEERS_PER_ITEM: usize = 1;

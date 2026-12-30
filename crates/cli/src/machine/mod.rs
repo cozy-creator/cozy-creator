@@ -84,7 +84,7 @@ enum Verb {
         force: bool,
     },
     /// Use a rental that came back as a new machine.
-    #[command(long_about = "Use a rental that came back as a new machine. Cozy remembers each rental's certificate and sends nothing to a machine that answers with another one, until you use it as a new machine here or end the rental. What waited for it goes on.")]
+    #[command(long_about = "Use a rental that came back as a new machine. Cozy remembers each rental's certificate and sends nothing to a machine that answers with another one, until you use it as a new machine here or end the rental. What waited for it goes on. Results that were only on the machine before are gone.")]
     Accept {
         /// Rental name or ID.
         name: String

@@ -155,8 +155,6 @@ const ENDED_KEPT_MS: i64 = 60_000;
 /// A run this much older than the measurements kept, still not settled, never will be: `drop_measurements` goes past it.
 const GIVEN_UP_MS: i64 = 30 * 24 * 3600 * 1000;
 /// The newest run number whose measurements `drop_measurements` has gone past.
-/// The rentals nothing has been sent to since they first had an address (`Store::sends_to`). One that isn't here may have been sent anything.
-const RENTALS_UNTOUCHED: &str = "CREATE TABLE IF NOT EXISTS rentals_untouched (rental_id TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;";
 const MEASUREMENTS_DROPPED: &str = "CREATE TABLE IF NOT EXISTS measurements_dropped (through INTEGER NOT NULL) STRICT;";
 /// Each name a rental had before its current one (cl-1125): a project's run keeps the name it was sent by, and an order replanned onto
 /// another host is named again.
@@ -2344,7 +2342,6 @@ impl Store {
     pub(crate) fn machine_ended(&self, machine: &str, reason: &str, said: Said<'_>) -> Result<Vec<(RunId, Event)>> {
         self.machine(machine)?.ok_or_else(|| StoreError::UnknownMachine(machine.into()))?;
         self.write(|tx| {
-            tx.execute("DELETE FROM rentals_untouched WHERE rental_id = (SELECT rental_id FROM machines WHERE name = ?1)", [machine])?;
             tx.execute("UPDATE machines SET state = 'ended', reason = ?2, ended_at = coalesce(ended_at, ?3) WHERE name = ?1", params![machine, reason, now_ms()])?;
             // Its warm set goes; the jobs it ran stay with it, what it did, until it goes (cl-1028).
             tx.execute("DELETE FROM machine_warm WHERE machine = ?1", [machine])?;
@@ -2435,7 +2432,6 @@ impl Store {
         writer.execute_batch(ANSWERS)?;
         writer.execute_batch(MEASUREMENTS_DROPPED)?;
         writer.execute_batch(MACHINE_NAMES)?;
-        writer.execute_batch(RENTALS_UNTOUCHED)?;
         writer.execute_batch(crate::project::journal::PLACEMENTS)?;
         writer.execute_batch(crate::project::journal::WORDS)?;
         writer.execute_batch(crate::project::journal::RETRIES)?;
@@ -2741,19 +2737,6 @@ impl Store {
 
     pub(crate) fn put_machine(&self, machine: &MachineRow) -> Result<()> {
         self.write(|tx| put_machine_in(tx, machine))
-    }
-
-    /// Notes, on the disk before it returns, that something is about to be sent to rental `id`.
-    pub(crate) fn sends_to(&self, id: &str) -> Result<()> {
-        if !self.untouched(id)? {
-            return Ok(());
-        }
-        self.write(|tx| Ok(tx.execute("DELETE FROM rentals_untouched WHERE rental_id = ?1", [id]).map(drop)?))
-    }
-
-    /// Whether nothing was ever sent to rental `id`, as far as this computer is sure of it.
-    pub(crate) fn untouched(&self, id: &str) -> Result<bool> {
-        self.read(|conn| Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM rentals_untouched WHERE rental_id = ?1)", [id], |r| r.get(0))?))
     }
 
     /// Persists updated candidate `addresses` (JSON array) for a machine without touching its other fields.
@@ -3235,15 +3218,6 @@ fn put_machine_in(tx: &Transaction, machine: &MachineRow) -> Result<()> {
         None => (None, None, None, "[]".to_owned()),
     };
     let tier = machine.tier.map(PeerTier::as_str);
-    // Its first address: nothing was sent there before it's recorded.
-    if let (Some(id), MachineKind::Rental) = (&machine.rental_id, machine.kind) {
-        let had: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM machines WHERE rental_id = ?1 AND address IS NOT NULL)", [id], |r| r.get(0))?;
-        match machine.state == MachineState::Ended || machine.endpoint.is_none() {
-            true => tx.execute("DELETE FROM rentals_untouched WHERE rental_id = ?1", [id])?,
-            false if !had => tx.execute("INSERT OR IGNORE INTO rentals_untouched (rental_id) VALUES (?1)", [id])?,
-            false => 0,
-        };
-    }
     // A new machine under an ended one's name keeps none of its lines.
     if machine.state != MachineState::Ended {
         tx.execute(
@@ -3825,7 +3799,7 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, stays: bo
         params![id, attempt, row.pinned && stays],
     )?;
     let text = match taken {
-        true if row.pinned && stays => format!("attempt {tried} stopped: {why}; attempt {} of {ATTEMPTS} goes there", tried + 1),
+        _ if row.pinned && stays => format!("{why}, so it starts again there"),
         true => format!("attempt {tried} stopped: {why}; attempt {} of {ATTEMPTS} goes wherever it finishes soonest", tried + 1),
         false => format!("{why} before it took {run}; Cozy places it again, wherever it finishes soonest"),
     };

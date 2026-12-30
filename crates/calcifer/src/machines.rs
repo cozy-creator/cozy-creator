@@ -138,9 +138,8 @@ pub(crate) struct Seen {
     /// When its last frame came, else (none came since this Calcifer started) its first failed attempt (unix ms).
     heard: Option<i64>,
     /// This computer's word that it is broken: silent since an update restarted it (cl-977). Cleared when it answers.
-    pub(crate) silent: Option<v1::Broken>,
-    /// Another machine serves this rental now, by its Hub's word: nothing goes there before its person takes it (`accept`). `silent`
-    /// says so.
+    silent: Option<v1::Broken>,
+    /// Another machine serves this rental now, by its Hub's word: nothing goes there before its person takes it (`accept`).
     pub(crate) another: Option<Endpoint>,
     unreachable: Option<String>,
     /// Since when it has not answered (unix ms).
@@ -1025,7 +1024,6 @@ impl Machines {
             signing_key,
             false,
             scratch_secret,
-            None,
         )
         .map_err(|e| {
             Error::new(
@@ -2534,7 +2532,7 @@ impl Machines {
             if ask && tokio::time::Instant::now() >= hub_at {
                 hub_pause = (hub_pause * 2).clamp(Duration::from_secs(5), Duration::from_secs(60));
                 hub_at = tokio::time::Instant::now() + hub_pause;
-                if let Some(Word::Gone(_) | Word::Moved | Word::Replaced) = self.hub_word(&name).await {
+                if let Some(Word::Gone(_) | Word::Moved) = self.hub_word(&name).await {
                     return;
                 }
             }
@@ -3030,8 +3028,8 @@ impl Machines {
         match word {
             Some(Word::Gone(cause)) => return Err(ended_refusal(&name, &cause)),
             Some(Word::Closing(reason)) => return Err(closing_refusal(&name, &reason)),
-            Some(Word::Moved | Word::Booting | Word::Replaced) => return Ok(()),
-            Some(Word::Another(broken)) => return Err(broken_refusal(&name, &broken)),
+            Some(Word::Moved | Word::Booting) => return Ok(()),
+            Some(Word::Another) => return Err(broken_refusal(&name, &another(&name))),
             Some(Word::Up) | None => {}
         }
         // Its stream's failure may have been a moment's: one connect of its own.
@@ -3462,7 +3460,7 @@ pub(crate) async fn fresh(machines: &Arc<Machines>, text: &str, projects: &[Stri
             return Err(match machines.hub_word(&row.name).await {
                 Some(Word::Gone(cause)) => ended_refusal(&row.name, &cause),
                 Some(Word::Closing(reason)) => closing_refusal(&row.name, &reason),
-                Some(Word::Another(broken)) => broken_refusal(&row.name, &broken),
+                Some(Word::Another) => broken_refusal(&row.name, &another(&row.name)),
                 _ => unavailable(e),
             });
         }
@@ -4290,7 +4288,7 @@ fn ended_refusal(name: &str, reason: &str) -> Error {
 fn broken_in(name: &str, seen: &Seen) -> Option<v1::Broken> {
     // Stopped, this computer's machine's last word is not what it is now: its next start checks again.
     if seen.another.is_some() {
-        return seen.silent.clone();
+        return Some(another(name));
     }
     let said = seen.frame.as_ref().filter(|_| !(seen.stopped && name == "local")).and_then(|frame| frame.broken.clone());
     said.or_else(|| seen.silent.clone())
@@ -4298,6 +4296,10 @@ fn broken_in(name: &str, seen: &Seen) -> Option<v1::Broken> {
 
 /// The code of a rental that came back as another machine (`Machines::another`), of its state and of what's refused for it.
 pub(crate) const ANOTHER: &str = "machine_changed";
+
+fn another(name: &str) -> v1::Broken {
+    v1::Broken { code: ANOTHER.into(), message: format!("{name} came back as a new machine, probably after a restart. Nothing has been sent to it yet.") }
+}
 
 /// That `name` is `broken`, as its runs say it.
 pub(crate) fn not_working(name: &str, broken: &v1::Broken) -> String {

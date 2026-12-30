@@ -1341,33 +1341,13 @@ impl Machines {
             }
             Some(_) => Some(Word::Up),
             None if rental.state == "ready" => Some(Word::Up),
-            // Its Hub is placing it on another host (th-405: its host's link measured under the floor). The address it had is no
-            // machine's now: what that host held returns to Calcifer's queue, and its new boot is followed to its new address. Once
-            // something was sent to it, it's known by its certificate: what comes at the new address says whether it's the same.
-            None if row.endpoint.is_some()
-                && rental.boot.as_ref().is_some_and(|boot| boot.replanned_from.is_some())
-                && self.store().untouched(&id).unwrap_or(false) =>
-            {
-                (row.endpoint, row.state) = (None, MachineState::Booting);
-                if let Err(e) = self.calcifer.put_machine(&row) {
-                    warn!(machine = name, "recording that its Hub is placing it on another host: {e}");
-                    return Some(Word::Booting);
-                }
-                self.rebooting(name, boot_phase(&rental), attempt(&rental));
-                if let Err(e) = self.calcifer.machine_replaced(name, &replaced_why(name, &rental), false) {
-                    warn!(machine = name, "returning what its last host held to the queue: {e}");
-                }
-                self.follow_boot(row);
-                Some(Word::Replaced)
-            }
+            // On its way to a host, whether it had one or not: what comes at its address says by its certificate whether it's the same.
             None => Some(Word::Booting),
         }
     }
 
     /// `name` is another machine now, at `endpoint`. The certificate it's known by stays, so nothing reaches that one.
     fn another(&self, name: &str, endpoint: Endpoint) -> Word {
-        let message = format!("{name} came back as a new machine, probably after a restart. Nothing has been sent to it yet.");
-        let broken = ::api::machine::Broken { code: crate::machines::ANOTHER.into(), message };
         let new = {
             let mut seen = lock(&self.seen);
             // Taken meanwhile (`accept`, which clears this once it's kept).
@@ -1375,7 +1355,6 @@ impl Machines {
                 return Word::Up;
             }
             let seen = seen.entry(name.to_owned()).or_default();
-            seen.silent = Some(broken.clone());
             seen.another.replace(endpoint.clone()) != Some(endpoint)
         };
         if new {
@@ -1383,7 +1362,7 @@ impl Machines {
             self.calcifer.touch(name);
             self.calcifer.machine_changed();
         }
-        Word::Another(broken)
+        Word::Another
     }
 
     /// Takes the machine that serves rental `text` now (`another`) as a new one: it's known by its certificate from here on, and what the
@@ -1395,7 +1374,7 @@ impl Machines {
         };
         row.endpoint = Some(endpoint);
         // While nothing goes there yet.
-        self.calcifer.machine_replaced(&row.name, &format!("{} came back as a new machine", row.name), true).map_err(internal)?;
+        self.calcifer.machine_replaced(&row.name, &format!("{} came back as a new machine", row.name))?;
         self.calcifer.put_machine(&row).map_err(internal)?;
         self.rebooting(&row.name, None, None);
         self.calcifer.touch(&row.name);
@@ -2074,20 +2053,8 @@ pub(crate) enum Word {
     Up,
     /// Its Hub says it is on its way, with no address yet.
     Booting,
-    /// Its Hub is placing it on another host: the address it had is forgotten, its runs are back in the queue, and its boot is
-    /// followed (th-405).
-    Replaced,
     /// It serves with another certificate: its person decides (`accept`).
-    Another(::api::machine::Broken),
-}
-
-/// Why a rental's runs left the host its Hub replaced, as their logs say it (`Store::requeue_machine`).
-fn replaced_why(name: &str, rental: &types::Rental) -> String {
-    match rental.boot.as_ref().and_then(|boot| boot.replanned_from.as_ref()).map(|from| from.failure_code.as_str()) {
-        Some(SLOW_LINK) => format!("{name}'s host downloaded too slowly, so its Hub is moving it to another"),
-        Some(code) => format!("{name}'s Hub is moving it to another host ({code})"),
-        None => format!("{name}'s Hub is moving it to another host"),
-    }
+    Another,
 }
 
 /// The Hub's code for an attempt whose machine measured its first download under the floor (th-405).
@@ -3384,22 +3351,6 @@ pub(crate) mod tests {
         let known = || store.machine("ryuk").unwrap().unwrap().endpoint.unwrap();
         assert_eq!(known().pin, rental.pin);
 
-        // Asked only how it is, nothing was sent to it; from the first call that says anything, something was.
-        let link = calcifer.link("ryuk").unwrap().unwrap();
-        link.status().await.unwrap();
-        assert!(store.untouched("rental-1").unwrap());
-        // Nor is it with what every rental is told.
-        let own = crate::prefetch::default_qwen4_prepare_item().unwrap();
-        let _ = link.prepare(&::api::machine::Prepare { items: vec![own.clone()] }).await;
-        assert!(store.untouched("rental-1").unwrap());
-        let private = ::api::machine::HubAccess { capability: "signed".into(), ..Default::default() };
-        let its = |spec| ::api::machine::Predicted { spec, ..own.clone() };
-        for said in [its(::api::machine::RunSpec { hub: Some(private), ..own.spec.clone() }), its(::api::machine::RunSpec { payload: Some(::api::machine::Json::parse("\"a prompt\"").unwrap()), ..own.spec.clone() })] {
-            assert!(!crate::prefetch::told_to_every_rental(&[own.clone(), said]));
-        }
-        let _ = link.keepalive().await;
-        assert!(!store.untouched("rental-1").unwrap());
-
         // Another address, the same certificate. It answers nothing more, as a machine that's gone.
         rental.silent.store(true, Ordering::Release);
         let address = known().address.replace("127.0.0.1", "localhost");
@@ -3422,7 +3373,7 @@ pub(crate) mod tests {
             let new = lock(&other.says)[part].clone();
             lock(&rental.says)[part] = new;
         }
-        assert!(matches!(machines.hub_word("ryuk").await, Some(Word::Another(_))));
+        assert!(matches!(machines.hub_word("ryuk").await, Some(Word::Another)));
         assert_eq!(known().pin, rental.pin);
         let refused = machines.reach("ryuk").await.err().unwrap();
         assert_eq!((refused.kind, refused.code.as_str()), (Kind::Conflict, "machine_changed"));
