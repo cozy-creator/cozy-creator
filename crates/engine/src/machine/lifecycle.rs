@@ -816,7 +816,7 @@ impl Drop for LifecycleExitGuard {
 /// Reads the journal's jobs at each activity and deadline, and releases the rental once 15
 /// minutes passed with none. Returns when the Hub accepted the release, or when the rental ended
 /// itself at its provider (`provider`, else by stopping) so billing stops: released, it takes no
-/// more work, and the Hub has not ended it (`on_its_own`).
+/// more work, and the Hub has not ended it (`on_its_own`). One that keeps projects asks for no release: it returns, and so leaves.
 pub(crate) async fn release_when_idle(
     lifecycle: Arc<Lifecycle>,
     hub: Arc<Hub>,
@@ -824,6 +824,8 @@ pub(crate) async fn release_when_idle(
     engine: Arc<crate::execution::Engine>,
     kill_runtimes: impl Fn(&str) -> usize,
 ) {
+    // It only leaves. Its rental goes on, with what its projects have here, until its person ends it: whoever started it starts it again.
+    let keeps = engine.sealed_vault().is_some_and(|vault| vault.keeps());
     let _exit_guard = LifecycleExitGuard(lifecycle.clone());
     let (mut next_ask, mut unanswered, mut unread) = (0, 2_500, false);
     let mut nvml_watchdog = NvmlWedgeWatchdog::new();
@@ -879,6 +881,13 @@ pub(crate) async fn release_when_idle(
                 lifecycle.claim()
             };
             match claimed {
+                Ok(true) if keeps => {
+                    match lifecycle.broken.get() {
+                        Some(Broken { message: why, .. }) => tracing::error!(target: crate::config::MACHINE, "broken ({why}): this machine leaves, and keeps its projects"),
+                        None => tracing::info!(target: crate::config::MACHINE, "{} minutes without a job: this machine leaves, and keeps its projects", lifecycle.grace / 60_000),
+                    }
+                    return;
+                }
                 Ok(true) => match hub.release(lifecycle.broken.get().map(|why| why.code.as_str())).await {
                     Ok(()) => {
                         match lifecycle.broken.get() {

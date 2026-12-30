@@ -680,7 +680,7 @@ fn run_machine(
                     )
                     .await;
                 });
-                // The Hub accepted the release, or the rental ended itself: wipe ephemeral run data and exit.
+                // The Hub accepted the release, or the rental ended itself: wipe ephemeral run data and exit. One that keeps projects closes them.
                 service.engine.wipe_ephemeral();
                 crate::machine::supervise::leave(0);
             })?;

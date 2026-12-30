@@ -2202,8 +2202,13 @@ impl SealedVaultManager {
     }
 
     /// True rental teardown: immediately drops and zeroizes every key in RAM, THEN deletes
-    /// `<engine_root>/vault-scopes/` and `<engine_root>/scratch-ephemeral/` from disk.
+    /// `<engine_root>/vault-scopes/` and `<engine_root>/scratch-ephemeral/` from disk. On a machine that keeps projects they're only closed:
+    /// whatever ends it, what they have here is theirs.
     pub(crate) fn wipe_all(&self) {
+        if self.keeps() {
+            self.flush_and_lock_all();
+            return self.clear_memory();
+        }
         self.flush_wake.shutdown();
         let entries: Vec<Arc<ScopeEntry>> = {
             let mut scopes = self
@@ -2549,6 +2554,33 @@ mod tests {
             mgr.unlocked_scope(&scope_2).unwrap().open_object(&p2_obj).unwrap(),
             p2_canary
         );
+    }
+
+    /// However a machine that keeps projects ends, a result nobody has fetched is there afterwards. One that doesn't leaves nothing.
+    #[test]
+    fn a_machine_that_keeps_projects_deletes_none_as_it_ends() {
+        type End = fn(&SealedVaultManager);
+        let ends: [(&str, End); 3] = [("released", SealedVaultManager::wipe_all), ("restarted", SealedVaultManager::flush_and_lock_all), ("dropped", |_| {})];
+        for keeps in [true, false] {
+            for (how, end) in ends {
+                let dir = tempfile::tempdir().unwrap();
+                let open = || {
+                    let vault = SealedVaultManager::open(dir.path(), false, no_swap).unwrap();
+                    if keeps { vault.keep(); }
+                    vault
+                };
+                let opens = |vault: &Arc<SealedVaultManager>| {
+                    vault.unlock_scope("project:kept", [7; 32], "actor").unwrap();
+                    vault.unlocked_scope("project:kept").unwrap()
+                };
+                let vault = open();
+                let (.., path) = opens(&vault).seal_result_stream("a-run", 0, &b"a picture"[..], true).unwrap();
+                end(&vault);
+                drop(vault);
+                let there = dir.path().join("vault-scopes").exists() && opens(&open()).result_path(&path).is_file();
+                assert_eq!(there, keeps || how != "released", "{how}, keeps projects: {keeps}");
+            }
+        }
     }
 
     #[test]
