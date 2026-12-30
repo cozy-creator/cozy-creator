@@ -12,7 +12,6 @@ mod assistant;
 mod canvas;
 mod copies;
 mod chat;
-mod chat_asked;
 mod chat_fit;
 mod check_files;
 pub(crate) use assistant::answers_with;

@@ -17,10 +17,10 @@ use serde_json::{Map, Value, json};
 use super::{
     Project,
     apply::{self, Worked},
-    folder::{self, Folder, Lock, NodeSnapshot},
+    folder::{Folder, Lock, NodeSnapshot},
     format,
-    graph::{self, Graph, name_key},
-    history, nodes, tools, vlm_routes,
+    graph::{self, name_key},
+    history, nodes, tools,
     written::{Boxed, Written},
 };
 use crate::{
@@ -275,7 +275,7 @@ fn boxed<'a>(written: &'a Written, name: &str) -> Option<&'a Boxed> {
 
 /// The shots and the film of `asked` as they're meant, with what there is to know of that: a shot called as the film is gets a name of its own, a box
 /// that's no shot is shown as it is, and how long a clip plays is said of its shot.
-fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str, fps: f64) -> (Vec<ShotAsked>, Option<Vec<ClipAsked>>, Vec<String>) {
+fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<ShotAsked>, Option<Vec<ClipAsked>>, Vec<String>) {
     let NodeSnapshot { written, lock, .. } = read;
     let (mut shots, mut film, mut notes) = (asked.shots.clone(), asked.film.clone(), vec![]);
     let same = |a: &str, b: &str| name_key(&as_name(a)) == name_key(&as_name(b));
@@ -301,7 +301,12 @@ fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str, fps: f64
             // A picture stands as long as it's told to.
             (None, _, Some((true, _))) => continue,
             (None, Some(held), made) if version.is_none() && !no_shot(held) && made.is_none_or(|(_, most)| from + seconds > most + 0.05) => shots.push(ShotAsked { shot: held.name.clone(), prompt: None, seconds: Some(seconds) }),
-            (None, Some(_), Some((false, most))) => clip.to_s = Some((from + seconds).min(most)),
+            (None, Some(held), Some((false, most))) => {
+                if from + seconds > most + 0.05 {
+                    notes.push(format!("{} ends after {most:.1} s, as long as it is.", held.name));
+                }
+                clip.to_s = Some((from + seconds).min(most));
+            }
             _ => continue,
         }
         clip.seconds = None;
@@ -322,7 +327,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
     let (rev, fps) = (node::rev_of(heads), held.map_or(EDIT_FPS as f64, fps_of));
     let before = held.map(clips_of).unwrap_or_default();
     let shape = asked.aspect_ratio.clone().map(Value::from).or_else(|| held?.get("aspect_ratio").filter(|shape| !shape.is_null()).cloned());
-    let (shots, film, notes) = meant(api, read, asked, &timeline, fps);
+    let (shots, film, mut notes) = meant(api, read, asked, &timeline);
     let (mut nodes, mut wrongs) = (Map::new(), vec![]);
     let (mut made, mut changed): (Vec<String>, Vec<String>) = (vec![], vec![]);
     // The shots of this call: the name each has, and its frames in the film.
@@ -347,7 +352,11 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             block.insert(words.field.clone(), prompt.into());
         }
         let most = length.longest.or(length.max).unwrap_or(f64::MAX);
-        let seconds = shot.seconds.filter(|seconds| *seconds > 0.0).or(there.is_none().then_some(USUAL_S)).map(|seconds| seconds.min(most));
+        let seconds = shot.seconds.filter(|seconds| *seconds > 0.0).or(there.is_none().then_some(USUAL_S));
+        if seconds.is_some_and(|seconds| seconds > most) {
+            notes.push(format!("{name} is {most} s, the longest its model makes."));
+        }
+        let seconds = seconds.map(|seconds| seconds.min(most));
         if let Some(seconds) = seconds {
             // Shorter than its model makes, it's made at that length and cut in the film.
             block.insert(length.field.clone(), json!(seconds.max(length.min.unwrap_or(0.0))));

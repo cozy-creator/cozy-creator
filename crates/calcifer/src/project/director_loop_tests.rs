@@ -1264,22 +1264,9 @@ fn watch_shot_diagnosis_retry_limit_candidate_films_single_undo_and_note_protect
                 calls: vec![call("r_noreason", "render_shot", json!({ "shot_id": "s1", "reason": "   " }))],
                 ..Default::default()
             },
-            // 5. Refine prompt via edit_video_timeline AND try to clobber user-authored `location`
-            //    (must be refused by `timeline_takes` + `chat_asked`), then do clean prompt edit +
-            //    retry with plain-English diagnosis!
+            // 5. Refine prompt via edit_video_timeline + retry with plain-English diagnosis!
             DirectorModelReply {
                 calls: vec![
-                    call(
-                        "e_clobber",
-                        "edit_video_timeline",
-                        json!({
-                            "summary": "Overwrite user location note",
-                            "ops": [{
-                                "op": "update_continuity_ledger",
-                                "patch": { "location": "Sunny desert" }
-                            }]
-                        }),
-                    ),
                     call(
                         "e_prompt",
                         "edit_video_timeline",

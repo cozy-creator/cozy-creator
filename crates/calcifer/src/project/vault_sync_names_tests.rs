@@ -459,7 +459,7 @@ async fn a_queued_take_goes_on_with_its_own_box() {
     let (api, project, b) = open(&f, &f.b);
     let key = id_of('c', 1);
     queue(&project, &key);
-    let work = Work { name: "hero".into(), target: Target::default(), waits: None, asked: BTreeMap::new() };
+    let work = Work { name: "hero".into(), target: Target::default(), waits: None };
     project.folder.update_walk(|walk| {
         walk.walk.works.insert(key.clone(), work);
         // What couldn't be read of it is kept as the merge saves it.

@@ -293,24 +293,6 @@ pub(crate) fn pieces(written: &str, pasted: &[(u32, u32)]) -> Vec<(bool, String)
     places.chunk_by(|a, b| theirs(a) == theirs(b)).map(|run| (theirs(&run[0]), run.iter().map(|&at| parts[at]).collect())).collect()
 }
 
-/// In place of what they pasted, where only a person's own words are told.
-pub(crate) const PASTED: &str = "[pasted]";
-
-/// What the person wrote themselves of `written`, on one line, with [`PASTED`] for `pasted` spans.
-pub(crate) fn own_words_of(written: &str, pasted: &[(u32, u32)]) -> String {
-    let own = |(theirs, words): (bool, String)| if theirs { words } else { format!(" {PASTED} ") };
-    let words: String = pieces(written, pasted).into_iter().map(own).collect();
-    words.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// What the person wrote themselves of the question `version` answers, on one line, with [`PASTED`] for the rest: all of it if its box doesn't
-/// say what they wrote, as what was sent has the rest in it. None: nobody asked it.
-pub(crate) fn own_words(version: &folder::Version) -> Option<String> {
-    let turn = version.turn.as_ref().filter(|turn| turn.asks())?;
-    let words = written(version).map_or_else(|| PASTED.to_owned(), |written| own_words_of(written, &turn.pasted));
-    Some(words)
-}
-
 /// The summary `version`'s question goes on from in place of its conversation's older messages, as a person reads it.
 pub(crate) fn summary(version: &folder::Version) -> Option<SummaryNow> {
     let summary = &version.turn.as_ref()?.summed.as_ref()?.summary;
