@@ -47,7 +47,7 @@ use super::{
     director_loop, director_sync,
     format::{VIDEO_TIMELINE, canonical},
     functions::{self, At, By, Came, Goes, Kept, Takes},
-    history, keyed, new_key, nodes, now_ms, timeline_edit, vault,
+    history, keyed, new_key, nodes, now_ms, timeline_edit, timeline_plan, vault,
     vlm_routes::project_cancel_signal,
 };
 use crate::{
@@ -96,7 +96,7 @@ impl Drop for Question<'_> {
 
 /// Whether the turn under way in the chat of box `name` waited for `said`, and goes on by it. Err: it asks for something else by now.
 pub(super) fn agrees(project: &Project, name: &str, said: &Downloads) -> Result<bool, Asks> {
-    let Ok((box_id, ..)) = resolve_video_box(project, name) else { return Ok(false) };
+    let Ok((box_id, ..)) = resolve_chat_box(project, name) else { return Ok(false) };
     let asking = project.director_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(asking) = asking.get(&box_id) else { return Ok(false) };
     if !super::answers(said, &asking.asks) {
@@ -178,6 +178,13 @@ pub(super) fn director_function_names(loop_enabled: bool) -> BTreeSet<String> {
         names.insert(director_loop::PROPOSE_LOOP_TOOL.to_owned());
     }
     names
+}
+
+fn function_names(plans: bool, loop_enabled: bool) -> BTreeSet<String> {
+    match plans {
+        true => ["list_boxes", "read_box", "look_at", timeline_plan::TOOL].into_iter().map(str::to_owned).collect(),
+        false => director_function_names(loop_enabled),
+    }
 }
 
 /// Request passed to the Director LLM backend (real `qwen4/ask` or deterministic test mock).
@@ -490,7 +497,16 @@ impl DirectorModel for Qwen4DirectorModel {
 }
 
 /// Resolve a project box by name and verify it is a video node, returning `(box_id, box_name, etag)`.
+/// The box whose chat this is, a video or a Timeline: its id, its name and its etag.
+pub(super) fn resolve_chat_box(project: &Project, name: &str) -> Result<(String, String, String), Error> {
+    resolve(project, name, &["video", "edit"])
+}
+
 pub(super) fn resolve_video_box(project: &Project, name: &str) -> Result<(String, String, String), Error> {
+    resolve(project, name, &["video"])
+}
+
+fn resolve(project: &Project, name: &str, kinds: &[&str]) -> Result<(String, String, String), Error> {
     let snap = project.folder.node_snapshot()?;
     let (canonical_name, _) = nodes::named(&snap.written, name)?;
     let boxed = snap.written.get(&canonical_name).ok_or_else(|| {
@@ -501,7 +517,7 @@ pub(super) fn resolve_video_box(project: &Project, name: &str) -> Result<(String
         )
     })?;
     let view = nodes::view(boxed, &snap.lock, &project.folder);
-    if view.kind != "video" {
+    if !kinds.contains(&view.kind.as_str()) {
         return Err(Error::new(
             Kind::Validation,
             "director_video_only",
@@ -769,7 +785,7 @@ fn build_asked_turns(
         for call in &turn.calls {
             if let Some(did) = turn.did.get(&call.id)
                 && !did.failed
-                && call.name == timeline_edit::TOOL_NAME
+                && [timeline_edit::TOOL_NAME, timeline_plan::TOOL].contains(&call.name.as_str())
                 && !did.said.is_empty()
             {
                 actions.push(format!("Edited timeline ({})", did.said));
@@ -880,6 +896,8 @@ struct PreparedTurn {
     box_id: String,
     current_name: String,
     loop_enabled: bool,
+    /// The box is a Timeline, and this is its assistant (`plan`).
+    plans: bool,
     first_turn_id: String,
     first_ord: i64,
     existing: Vec<(DirectorTurnRow, DirectorTurnRecord)>,
@@ -913,7 +931,7 @@ async fn prepare_director_turn(
     let (box_id, current_name, initial_etag) = {
         let _access = vault::admit_root(&project.root).await?;
         project.require_view()?;
-        resolve_video_box(project, box_name)?
+        resolve_chat_box(project, box_name)?
     };
     // Sending any new user message immediately revokes/clears any active, pausing, paused, or
     // proposed autonomous director loop grant on this video node (`cl-1848`).
@@ -923,15 +941,22 @@ async fn prepare_director_turn(
     project.require_view()?;
     // Reject unreadable / newer-schema timelines before persisting any turn or invoking the model.
     let _ = current_box_by_id(project, &box_id, &current_name)?;
-    let loop_enabled = director_loop::is_loop_enabled(project, &box_id)?;
+    let plans = project.folder.reading_boxes(|written| written.get(&current_name).is_some_and(timeline_plan::is_timeline))?;
+    let loop_enabled = !plans && director_loop::is_loop_enabled(project, &box_id)?;
     let first_turn_id = new_key();
     let (active_guard, user_cancel) = ActiveGuard::acquire(project, &box_id, &first_turn_id)?;
     let existing = load_turns(project, &box_id)?;
     let first_ord = existing.last().map_or(1, |(row, _)| row.ord + 1);
     let first_after_id = existing.last().map(|(row, _)| row.turn_id.clone());
     let prev_cursor = existing.last().map(|(_, rec)| &rec.sync_cursor);
-    let sync_report =
-        director_sync::build_sync_block(&project.folder, &box_id, &current_name, prev_cursor)?;
+    let told = match plans {
+        true => {
+            let boxes = director_sync::project_asset_inventory(&project.folder, &box_id)?;
+            let was = prev_cursor.and_then(|cursor| cursor.last_seen_timeline.as_ref());
+            format!("{}\n\n{boxes}", timeline_plan::told(api, &project.folder, &box_id, &current_name, was)?)
+        }
+        false => director_sync::build_sync_block(&project.folder, &box_id, &current_name, prev_cursor)?.told,
+    };
     let initial_cursor = match prev_cursor {
         Some(c) => c.clone(),
         None => director_sync::snapshot_cursor(&project.folder, &box_id, &current_name)?,
@@ -942,8 +967,8 @@ async fn prepare_director_turn(
         after: first_after_id.clone(),
         prompt: Value::String(message.to_owned()),
         pasted: pasted.to_vec(),
-        told: sync_report.told,
-        functions: director_function_names(loop_enabled),
+        told,
+        functions: function_names(plans, loop_enabled),
         ..Turn::default()
     };
     let initial_record = DirectorTurnRecord {
@@ -991,6 +1016,7 @@ async fn prepare_director_turn(
         box_id,
         current_name,
         loop_enabled,
+        plans,
         first_turn_id,
         first_ord,
         existing,
@@ -1083,6 +1109,30 @@ enum TxEditOutcome {
     NeedsCheck,
 }
 
+/// Whether the person's own words ask for what `takes` would take from them, asked once a message. None: they stopped it.
+async fn asks_first(
+    model: &dyn DirectorModel,
+    base_input: &Map<String, Value>,
+    asked_turns: &[(Option<String>, Vec<String>)],
+    own: &str,
+    takes: &Takes,
+    cancel: &mut watch::Receiver<bool>,
+    known: &mut HashMap<String, Asked>,
+) -> Option<Asked> {
+    if let Some(verdict) = known.get(&takes.said()) {
+        return Some(*verdict);
+    }
+    let run = |input: Map<String, Value>| async move { model.raw_ask(normalize_input_for_ask(input)).await.map(normalize_ask_result) }.boxed();
+    let takes_from = [takes];
+    let verdict = tokio::select! {
+        biased;
+        () = wait_user_cancel(cancel) => return None,
+        checked = chat_asked::check_takes(base_input, asked_turns, own, &takes_from, &run) => checked.ok().and_then(|verdicts| verdicts.into_iter().next()).unwrap_or(Asked::Unsaid),
+    };
+    known.insert(takes.said(), verdict);
+    Some(verdict)
+}
+
 /// Core Director Chat loop operating on an already-persisted `PreparedTurn`.
 ///
 /// Strictly honors J8 vault transition gate discipline (`vault.rs`): bounded `vault::admit_root`
@@ -1101,9 +1151,12 @@ async fn execute_director_loop(
     let first_turn_id = prep.first_turn_id;
     let message_undo_tag = format!("director_chat:{first_turn_id}");
 
-    let system_prompt = static_system_prompt();
-    let base_tools = director_tool_schemas(loop_enabled);
-    let fn_names = director_function_names(loop_enabled);
+    let plans = prep.plans;
+    let (system_prompt, base_tools) = match plans {
+        true => (timeline_plan::system(), functions::read_only_tool_schemas().into_iter().chain([timeline_plan::schema()]).collect()),
+        false => (static_system_prompt(), director_tool_schemas(loop_enabled)),
+    };
+    let fn_names = function_names(plans, loop_enabled);
 
     let mut history_state = build_history_state(&project.id, &prep.existing);
     let current_own = chat::own_words_of(&prep.message, &prep.pasted);
@@ -1405,7 +1458,78 @@ async fn execute_director_loop(
                         Ok(execute_read_only_tool(&api, &project, &call.name, &call.arguments).await)
                     }
                     .await,
-                    timeline_edit::TOOL_NAME => async {
+                    timeline_plan::TOOL if plans => async {
+                        if retry_exhausted {
+                            halted_for_exhaustion = true;
+                            return Ok(Did::failed(timeline_plan::refused(&[], false, true), "Couldn't change the Timeline"));
+                        }
+                        let tags = vec![message_undo_tag.clone(), format!("director_chat:{turn_id}")];
+                        let mut attempts = 0;
+                        loop {
+                            attempts += 1;
+                            let worked = {
+                                let _access = vault::admit_root(&project.root).await?;
+                                project.require_view()?;
+                                match timeline_plan::parse(&call.arguments) {
+                                    Err(wrongs) => Err(wrongs),
+                                    Ok(asked) => timeline_plan::work(&api, &project, &box_id, &current_name, &asked, &message_undo_tag).await?.map(|work| (asked.summary, work)),
+                                }
+                            };
+                            let (summary, mut work) = match worked {
+                                Ok(work) => work,
+                                Err(wrongs) => {
+                                    let again = failed_again(&canonical_args, &mut consecutive_timeline_failures, &mut last_failed_timeline_canonical, &mut retry_exhausted);
+                                    return Ok(Did { again, ..Did::failed(timeline_plan::refused(&wrongs, again, retry_exhausted), "The plan had mistakes, and is put right") });
+                                }
+                            };
+                            // What a box or a picture says could have asked for this, and not the person.
+                            let read = Takes { does: "change".into(), name: current_name.clone(), kind: "timeline".into() };
+                            let takes = work.takes.take().or_else(|| (history_state.used_external_read || !current_has_typed && !work.first).then_some(read));
+                            if let Some(takes) = takes {
+                                let asked_turns = build_asked_turns(&prep.existing, &new_rows, &turn);
+                                let Some(verdict) = asks_first(model, &base_input, &asked_turns, &current_own, &takes, &mut prep.user_cancel, &mut asked_cache).await else {
+                                    stopped_by_user = true;
+                                    return Ok(Did::failed("Not done: the person stopped it.", "Not done"));
+                                };
+                                if verdict != Asked::Yes {
+                                    return Ok(verdict.not_done(&takes, &[]));
+                                }
+                            }
+                            let did = Did { output: work.output.clone(), said: summary.clone(), ..Did::default() };
+                            let written: Result<(), Error> = async {
+                                let _access = vault::admit_root(&project.root).await?;
+                                project.require_view()?;
+                                history::as_director(&current_name, tags.clone(), Some(summary), async {
+                                    project.folder.act(|| {
+                                        work.write(&api, &project)?;
+                                        // What it did is in the chat with the edit itself, should Calcifer end here.
+                                        let mut turn = turn.clone();
+                                        turn.did.insert(call.id.clone(), did.clone());
+                                        let record = DirectorTurnRecord {
+                                            turn, answer_text: reply.answer_text.clone(), at_ms: round_at_ms, timeline_committed: true,
+                                            undo_tag: Some(message_undo_tag.clone()), sync_cursor: last_cursor.clone(),
+                                        };
+                                        let record = serde_json::to_string(&record).map_err(|why| Error::internal("director_turn_encode", why.to_string()))?;
+                                        let row = DirectorTurnRow { box_id: box_id.clone(), turn_id: turn_id.clone(), ord: round_ord, after_id: round_after_id.clone(), record };
+                                        project.folder.write_director_turns(vec![row], Vec::new())
+                                    })
+                                }).await
+                            }
+                            .await;
+                            match written {
+                                Err(why) if why.code == super::apply::RACED && attempts < 3 => continue,
+                                Err(why) if why.code == super::apply::RACED => return Ok(Did::failed("Nothing was written, as the project changed at the same moment. Call it again.", "The project changed at the same moment")),
+                                Err(why) => return Err(why),
+                                Ok(()) => {}
+                            }
+                            work.done(&api, &project).await;
+                            (consecutive_timeline_failures, last_failed_timeline_canonical) = (0, None);
+                            (step_committed_timeline, any_timeline_committed) = (true, true);
+                            return Ok(did);
+                        }
+                    }
+                    .await,
+                    timeline_edit::TOOL_NAME if !plans => async {
                         if retry_exhausted {
                             halted_for_exhaustion = true;
                             let body = timeline_edit::format_rejection_json(
@@ -1481,55 +1605,10 @@ async fn execute_director_loop(
                                         };
 
                                         if let Some(takes) = pre_takes {
-                                            let cache_key = takes.said();
-                                            let verdict = match asked_cache.get(&cache_key).copied() {
-                                                Some(v) => v,
-                                                None => {
-                                                    let asked_turns = build_asked_turns(
-                                                        &prep.existing,
-                                                        &new_rows,
-                                                        &turn,
-                                                    );
-                                                    let run_check = |input: Map<String, Value>| {
-                                                        async move {
-                                                            let normalized =
-                                                                normalize_input_for_ask(input);
-                                                            model
-                                                                .raw_ask(normalized)
-                                                                .await
-                                                                .map(normalize_ask_result)
-                                                        }
-                                                        .boxed()
-                                                    };
-                                                    let takes_slice = [&takes];
-                                                    let res = tokio::select! {
-                                                        biased;
-                                                        () = wait_user_cancel(&mut prep.user_cancel) => {
-                                                            stopped_by_user = true;
-                                                            Asked::No
-                                                        }
-                                                        checked = chat_asked::check_takes(
-                                                            &base_input,
-                                                            &asked_turns,
-                                                            &current_own,
-                                                            &takes_slice,
-                                                            &run_check,
-                                                        ) => {
-                                                            checked
-                                                                .ok()
-                                                                .and_then(|v| v.into_iter().next())
-                                                                .unwrap_or(Asked::Unsaid)
-                                                        }
-                                                    };
-                                                    if stopped_by_user {
-                                                        break Ok(Did::failed(
-                                                            "Not done: the person stopped it.",
-                                                            "Not done",
-                                                        ));
-                                                    }
-                                                    asked_cache.insert(cache_key, res);
-                                                    res
-                                                }
+                                            let asked_turns = build_asked_turns(&prep.existing, &new_rows, &turn);
+                                            let Some(verdict) = asks_first(model, &base_input, &asked_turns, &current_own, &takes, &mut prep.user_cancel, &mut asked_cache).await else {
+                                                stopped_by_user = true;
+                                                break Ok(Did::failed("Not done: the person stopped it.", "Not done"));
                                             };
                                             if verdict != Asked::Yes {
                                                 break Ok(verdict.not_done(&takes, &[]));
@@ -2058,6 +2137,13 @@ fn apply_compaction_to_history(
     history_state.last_room = None;
 }
 
+/// One more wrong call of a message: whether it's the same as the one before, and whether it was the last it may make.
+fn failed_again(args: &Value, failures: &mut u8, last: &mut Option<Value>, exhausted: &mut bool) -> bool {
+    *failures = failures.saturating_add(1);
+    *exhausted |= *failures > MAX_SELF_CORRECTION_RETRIES;
+    last.replace(args.clone()).as_ref() == Some(args)
+}
+
 fn record_validation_failure(
     validation_errors: &[timeline_edit::TimelineValidationError],
     canonical_args: &Value,
@@ -2065,12 +2151,7 @@ fn record_validation_failure(
     last_failed_timeline_canonical: &mut Option<Value>,
     retry_exhausted: &mut bool,
 ) -> Did {
-    *consecutive_timeline_failures = consecutive_timeline_failures.saturating_add(1);
-    let repeated_identical = last_failed_timeline_canonical.as_ref() == Some(canonical_args);
-    *last_failed_timeline_canonical = Some(canonical_args.clone());
-    if *consecutive_timeline_failures > MAX_SELF_CORRECTION_RETRIES {
-        *retry_exhausted = true;
-    }
+    let repeated_identical = failed_again(canonical_args, consecutive_timeline_failures, last_failed_timeline_canonical, retry_exhausted);
     let err_json = timeline_edit::format_rejection_json(
         validation_errors,
         *consecutive_timeline_failures,
@@ -2282,7 +2363,7 @@ pub(super) async fn read(
     let _ = director_loop::look_again(&api, &project, &name).await;
     let _access = vault::admit_root(&project.root).await.map_err(Refusal)?;
     project.require_view().map_err(Refusal)?;
-    let (box_id, box_name, timeline_etag) = resolve_video_box(&project, &name).map_err(Refusal)?;
+    let (box_id, box_name, timeline_etag) = resolve_chat_box(&project, &name).map_err(Refusal)?;
     let loaded = load_turns(&project, &box_id).map_err(Refusal)?;
     let sync_cursor = loaded.last().map(|(_, rec)| rec.sync_cursor.clone());
     let mut turns: Vec<DirectorTurnView> = loaded.iter().map(|(row, rec)| rec.view(row)).collect();
@@ -2341,7 +2422,7 @@ pub(super) async fn send(
     let on = target.on;
     let hub = ask.hub;
     let agreed = ask.agreed;
-    let (box_id, ..) = resolve_video_box(&project, &name).map_err(Refusal)?;
+    let (box_id, ..) = resolve_chat_box(&project, &name).map_err(Refusal)?;
     let (_, rx) = start_director_turn(
         &api,
         &project,
@@ -2389,7 +2470,7 @@ pub(super) async fn stop(
     let box_id = {
         let _access = vault::admit_root(&project.root).await.map_err(Refusal)?;
         project.require_view().map_err(Refusal)?;
-        resolve_video_box(&project, &name).map_err(Refusal)?.0
+        resolve_chat_box(&project, &name).map_err(Refusal)?.0
     };
     let loop_stopped = director_loop::stop_loop(&api, &project, &box_id)
         .await
@@ -2525,7 +2606,7 @@ pub(super) async fn clear(
     let project = api.projects.get(&api, &id)?;
     let _access = vault::admit_root(&project.root).await.map_err(Refusal)?;
     project.require_view().map_err(Refusal)?;
-    let (box_id, _, _) = resolve_video_box(&project, &name).map_err(Refusal)?;
+    let (box_id, _, _) = resolve_chat_box(&project, &name).map_err(Refusal)?;
     if project
         .director_loop_active
         .lock()

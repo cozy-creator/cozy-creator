@@ -16,7 +16,7 @@ use super::{
     format::VIDEO_TIMELINE,
     history::{self, NodeHistoryEntry},
     nodes,
-    timeline_diff,
+    timeline_diff, timeline_plan,
 };
 
 /// Maximum project boxes listed in the compact per-turn asset inventory.
@@ -80,14 +80,17 @@ pub(super) fn snapshot_cursor(
     Ok(TimelineSyncCursor {
         last_seen_op_id,
         last_seen_undone_uids,
-        last_seen_timeline: canonical_val,
+        last_seen_timeline: match timeline_plan::state(folder, box_id, current_name)? {
+            None => canonical_val,
+            state => state,
+        },
         last_seen_etag: etag,
     })
 }
 
 /// Compact list of project boxes (`<Name> (kind, duration_s?)`) so Qwen-4 knows immediately which
 /// `<Character>`, `<Image>`, `<Video>`, and `<Audio>` assets exist before asking questions.
-fn project_asset_inventory(folder: &Folder, focused_box_id: &str) -> Result<String, Error> {
+pub(super) fn project_asset_inventory(folder: &Folder, focused_box_id: &str) -> Result<String, Error> {
     let snap = folder.node_snapshot()?;
     let mut items = Vec::new();
     for boxed in snap.written.boxes.iter().take(MAX_LISTED_ASSETS) {
@@ -103,7 +106,7 @@ fn project_asset_inventory(folder: &Folder, focused_box_id: &str) -> Result<Stri
             .map(|ms| format!(", {:.1}s", (ms as f64) / 1000.0))
             .unwrap_or_default();
         let focused = if !focused_box_id.is_empty() && boxed.id == focused_box_id {
-            ", THIS VIDEO NODE"
+            ", THIS ONE"
         } else {
             ""
         };

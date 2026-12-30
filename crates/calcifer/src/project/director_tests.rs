@@ -51,7 +51,7 @@ use crate::{
 };
 
 /// Deterministic mock Qwen-4 Director backend recording every request and returning scripted replies.
-struct ScriptedDirector {
+pub(super) struct ScriptedDirector {
     replies: Mutex<VecDeque<DirectorModelReply>>,
     seen_requests: Mutex<Vec<DirectorModelRequest>>,
     raw_replies: Mutex<VecDeque<Result<Value, Error>>>,
@@ -59,7 +59,7 @@ struct ScriptedDirector {
 }
 
 impl ScriptedDirector {
-    fn new(replies: impl IntoIterator<Item = DirectorModelReply>) -> Self {
+    pub(super) fn new(replies: impl IntoIterator<Item = DirectorModelReply>) -> Self {
         Self {
             replies: Mutex::new(replies.into_iter().collect()),
             seen_requests: Mutex::new(Vec::new()),
@@ -68,7 +68,7 @@ impl ScriptedDirector {
         }
     }
 
-    fn with_raw_replies(
+    pub(super) fn with_raw_replies(
         replies: impl IntoIterator<Item = DirectorModelReply>,
         raw_replies: impl IntoIterator<Item = Result<Value, Error>>,
     ) -> Self {
@@ -80,11 +80,11 @@ impl ScriptedDirector {
         }
     }
 
-    fn requests(&self) -> Vec<DirectorModelRequest> {
+    pub(super) fn requests(&self) -> Vec<DirectorModelRequest> {
         self.seen_requests.lock().unwrap().clone()
     }
 
-    fn raw_requests(&self) -> Vec<Map<String, Value>> {
+    pub(super) fn raw_requests(&self) -> Vec<Map<String, Value>> {
         self.seen_raw_requests.lock().unwrap().clone()
     }
 }
@@ -129,7 +129,7 @@ impl DirectorModel for ScriptedDirector {
     }
 }
 
-fn call(id: &str, name: &str, args: Value) -> Called {
+pub(super) fn call(id: &str, name: &str, args: Value) -> Called {
     Called {
         id: id.to_owned(),
         name: name.to_owned(),
