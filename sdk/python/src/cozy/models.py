@@ -859,6 +859,7 @@ class CharacterPrepareRequest(TypedDict, total=False):
     """Request payload for `character/prepare`: Build a turnaround, expression sheet and description from photos of one person."""
 
     images: Sequence[MediaInput]
+    instruction: str | None
     seed: int | None
 
 

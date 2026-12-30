@@ -13,6 +13,10 @@ use serde_json::Value;
 pub struct PrepareInput {
     #[cozy(staged_media(image), max_items = 16)]
     pub images: Vec<StagedMedia>,
+    /// How the Character should look or be made from the photos, in plain words ("keep the glasses", "as in the second photo"). Without it, Qwen4
+    /// decides what on the head and face belongs to the person.
+    #[cozy(max_length = 4096)]
+    pub instruction: Option<String>,
     pub seed: Option<u64>,
 }
 

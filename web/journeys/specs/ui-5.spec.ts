@@ -221,6 +221,29 @@ test("UI-5: Machines Drawer Telemetry Stability, Library Pages, Vault Lock/Unloc
   }
 })
 
+test("UI-5: What somebody writes on how a Character should look stays with it", async ({ page }, testInfo) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("ui-5", testInfo)
+  const proj = createScratchProject("ui5_say")
+  const said = () => (JSON.parse(runCozy(["get", "hero", "--json"], proj.projectDir)).nodes.hero as { character: { looks: Array<{ prompt: string }> } }).character.looks[0]!.prompt
+  try {
+    const looks = JSON.stringify([{ id: "default", name: "Default", prompt: "", takes: [] }])
+    runCozy(["apply", "-f", "-"], proj.projectDir, `n1:\n  kind: image\nhero:\n  kind: image\n  character:\n    raws: ["<n1>"]\n    looks: ${looks}\n`)
+    await page.goto(`${proj.url}/nodes/hero`)
+    const field = page.locator('[data-focused-asset="hero"]').getByLabel("Character instructions")
+    await field.click()
+    await page.keyboard.type("keep the hat, no beard")
+    await shots.snap(page, "character_instructions")
+    await field.blur()
+    await expect.poll(said).toBe("keep the hat, no beard")
+    await page.reload()
+    await expect(field).toHaveValue("keep the hat, no beard", { timeout: 20_000 })
+    health.assertClean("UI-5 Character instructions")
+  } finally {
+    proj.cleanup()
+  }
+})
+
 test("UI-5: Another writer's photo stays when a read of its box is answered late, and when a save was made before it", async ({ page }, testInfo) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-5", testInfo)

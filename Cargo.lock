@@ -572,6 +572,7 @@ dependencies = [
  "birefnet",
  "cozy-model-catalog",
  "cozy-plugin-spec",
+ "cozytensors",
  "qwen-image-2",
  "qwen-lm",
  "serde",
@@ -579,6 +580,7 @@ dependencies = [
  "strassen",
  "strassen-media",
  "strassen-model",
+ "tempfile",
 ]
 
 [[package]]
