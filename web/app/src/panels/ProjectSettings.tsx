@@ -76,11 +76,12 @@ function Apps({ id }: { id: string }) {
   // Opened from another computer, this page's own address isn't Calcifer's.
   if (client.transport.channel) return null
   return (
-    <Section title="Use in other apps">
+    <details className="sect">
+      <summary>Use in other apps</summary>
       <p className="muted">Give an app on this computer this address as its OpenAI base URL, and chat with this project's models from there. If it asks for an API key, type anything.</p>
       <Copyable text={`${window.location.origin}/v1/projects/${encodeURIComponent(id)}/openai`} />
       <p className="muted">It works while Cozy is running. Its answers are saved in this project, and one made on a rented machine costs money.</p>
-    </Section>
+    </details>
   )
 }
 
