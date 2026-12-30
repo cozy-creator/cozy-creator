@@ -206,8 +206,8 @@ async fn from_hub(client: impl FnOnce() -> Result<Client, Error>, root: &Path, h
     let answer = client()?.get_package_release(org, name, release).await;
     let document = answer.map_err(|e| absent(refusal(e), &format!("{package}@{release}")))?;
     let document = serde_json::to_value(&document).expect("a card serializes");
-    let said = document["release"]["release"].as_str().unwrap_or_default();
-    super::release::of(&document["manifest"], package, said).map_err(|why| unfit(package, release, &why))?;
+    // Not only of the release that the Hub itself names: that could be another one, whole in itself.
+    super::release::of(&document["manifest"], package, release).map_err(|why| unfit(package, release, &why))?;
     keep(root, hub, package, &document)
 }
 

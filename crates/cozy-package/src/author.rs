@@ -755,4 +755,27 @@ summary = "Canonical wire field regression test"
         .expect_err("must reject legacy `required = true` on request field");
         assert!(err.to_string().contains("wire"), "got: {err}");
     }
+
+    /// The example lists each function it calls, the language model that's asked if none is named among them.
+    #[test]
+    fn the_hero_shot_example_lists_what_it_calls() {
+        let built = compile_cozy_toml(BuildInput {
+            cozy_toml: include_str!("../../../examples/hero-shot-workflow/cozy.toml").into(),
+            cozy_lock: None,
+            described_json: None,
+            module_wasm: Some(b"\0asm\x01\x00\x00\x00".to_vec()),
+            kernel_bytes: BTreeMap::new(),
+        })
+        .unwrap();
+        let manifest: Value = serde_json::from_str(&built.manifest_json).unwrap();
+        let mut listed: Vec<String> = manifest["functions"][0]["calls"].as_array().unwrap().iter()
+            .map(|call| format!("{}/{}", call["package"].as_str().unwrap(), call["function"].as_str().unwrap())).collect();
+        listed.sort();
+        assert_eq!(listed, ["_/flux.3-klein/image", "_/qwen3.5/ask", "_/seedvr2/upscale_image"]);
+        for target in &listed {
+            let (package, function) = target.rsplit_once('/').unwrap();
+            let own = api::builtins::find(package).unwrap_or_else(|| panic!("{package} isn't one of Cozy's own"));
+            assert!(api::interface::entrypoint(&own.interface_value(), function).is_some(), "{target}");
+        }
+    }
 }

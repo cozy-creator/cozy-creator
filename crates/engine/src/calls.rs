@@ -354,6 +354,14 @@ pub(crate) fn call_interfaces_for(
     .0
 }
 
+/// What a call of `package`/`function` from `generation`'s `caller` goes to.
+#[cfg(test)]
+pub(crate) fn target_of(generation: &crate::catalog::Generation, caller: &str, installed: &[crate::journal::Installation], package: &str, function: &str) -> Option<crate::runs::ChildTarget> {
+    let (_, callables) = invocables(generation, &generation.application, &generation.interface, Some(caller), installed);
+    let found = callables.into_values().flatten().find(|callee| callee.package == package && callee.entrypoint == function)?;
+    Some(found.target())
+}
+
 /// What a package's executor may call, sent on its Start (own + built-ins, no actor-specific installs).
 pub(crate) fn call_interfaces(held: &HeldGeneration) -> Vec<CallInterface> {
     call_interfaces_for(held, None, &[])
