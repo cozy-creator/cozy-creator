@@ -515,6 +515,39 @@ async fn a_lock_never_reads_the_document() {
     assert_eq!(read(), before);
 }
 
+/// A run that a lock ended may land only once the lock has the project, as in a large one: the walk ends then, as the lock waits for that, and the
+/// landing stays owed to the next one (cl-1940).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_walk_ends_as_a_lock_has_its_project() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "walks", "one");
+    clocks_off(&vault.root);
+    let (run, number, driving) = insert_active_here_run(&api, &vault);
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    super::super::chat_tests::make(&api, &project, serde_json::json!({"name": "shot", "exact": true, "kind": "image", "tool": "qwen-image-2/image", "fields": {"prompt": "A fox"}})).await;
+    let key = format!("idem-{}", run.as_str());
+    let pending = super::super::folder::Pending {
+        kind: "image".into(), job: key.clone(), ask: String::new(), asset: "shot".into(), version: super::super::folder::Version { id: key.clone(), number: 1, ..Default::default() }, run: number,
+        take: None, words: None, target: Default::default(), stopped: false, box_id: String::new(),
+    };
+    project.folder.update_walk(|walk| drop(walk.pending.insert(key.clone(), pending))).unwrap();
+    super::super::walk_under(&api, &project, &mut project.walking.lock().unwrap());
+    while !project.jobs.board().jobs.iter().any(|job| job.asset == "shot") { tokio::time::sleep(Duration::from_millis(10)).await; }
+
+    let ended = tokio::task::block_in_place(|| {
+        let turn = transition(&api, &vault.root, Closing::Closes, Instant::now() + LOCK_DRAIN).unwrap_or_else(|why| panic!("{why:?}"));
+        let store = api.projects.transition_store(&api, &vault.id, &turn).unwrap();
+        let outcome = api::machine::Outcome { status: "canceled".into(), ..Default::default() };
+        api.calcifer.publish(&run, store.settle(run.as_str(), &outcome, 1).unwrap());
+        drop(driving);
+        stirred_until(Instant::now() + LOCK_DRAIN / 2, || project.walking.try_lock().is_ok_and(|walking| !*walking))
+    });
+    assert!(ended, "the walk goes on under a lock that waits for its end");
+    assert!(project.folder.walk_now().unwrap().pending.contains_key(&key));
+}
+
 /// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
