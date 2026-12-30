@@ -691,6 +691,18 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
     let PatchReady { validated_tool, incoming, start, words } = ready;
     let name = name.to_owned();
     folder.act(|| {
+        // What a window wrote in a draft that another window has left since goes there.
+        let parted = match folder.reading_boxes(|written| written.get(&name).cloned())? {
+            Some(held) => super::draft_takes::made_elsewhere(folder, &held, asked)?,
+            None => None,
+        };
+        let asked = match &parted {
+            Some((draft, own, rest)) => {
+                super::draft_takes::write_away(folder, &name, draft, own)?;
+                rest
+            }
+            None => asked,
+        };
         let holds = match &asked.tool {
             Some(tool) => Some(pictures(folder, &name, tool, true)?.map(|(number, _)| number)),
             None => None,

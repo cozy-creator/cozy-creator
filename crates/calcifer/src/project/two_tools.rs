@@ -148,9 +148,9 @@ fn of_box(field: &str) -> bool {
 }
 
 /// A state of the document: its heads, the box's fields there, and what its boxes are called now.
-struct At {
+pub(super) struct At {
     heads: Vec<ChangeHash>,
-    fields: Option<ObjId>,
+    pub(super) fields: Option<ObjId>,
     called: Rc<Side>,
 }
 
@@ -165,7 +165,7 @@ pub(super) struct Seen<'a> {
 type Held = Option<(AmValue<'static>, ObjId)>;
 
 impl Document {
-    fn at(&self, seen: &mut Seen<'_>, id: &str, heads: &[ChangeHash]) -> At {
+    pub(super) fn at(&self, seen: &mut Seen<'_>, id: &str, heads: &[ChangeHash]) -> At {
         let called = seen.called.entry(heads.to_vec()).or_insert_with(|| Rc::new(self.called_at(seen.boxes, heads, seen.names))).clone();
         At { heads: heads.to_vec(), fields: self.fields_at_heads(seen.boxes, id, heads), called }
     }
@@ -182,7 +182,8 @@ impl Document {
     }
 
     /// How the settings of the boxes that `sides` changed apart are set right, and what the sides had whose tool doesn't stand, by its key.
-    pub(super) fn settle_settings(&mut self, seen: &mut Seen<'_>, sides: &[ChangeHash]) -> Result<(Vec<Put>, BTreeMap<String, Apart>), Error> {
+    /// In those `opened`, only what's the box's whichever draft is open (`settle_drafts`).
+    pub(super) fn settle_settings(&mut self, seen: &mut Seen<'_>, sides: &[ChangeHash], opened: &BTreeSet<String>) -> Result<(Vec<Put>, BTreeMap<String, Apart>), Error> {
         // What's told of already stays so where a side goes on without knowing.
         let kept = self.apart_unknown(seen, sides)?;
         let (mut all, mut apart) = (vec![], kept.clone());
@@ -203,7 +204,10 @@ impl Document {
             let mut puts = Puts::default();
             // What no tool brings goes by the values alone, and so does all between the sides that have the tool that stands. More than two go in
             // pairs: each with what's decided of those before it.
-            let (own, brought): (fn(&str) -> bool, fn(&str) -> bool) = (of_box, |key| !of_box(key));
+            let (own, brought): (fn(&str) -> bool, fn(&str) -> bool) = match opened.contains(id) {
+                true => (|key| of_box(key) && key != format::DRAFTS, |_| false),
+                false => (of_box, |key| !of_box(key)),
+            };
             for (sides, takes) in [(sides, own), (&with[..], brought)] {
                 for nth in 1..sides.len() {
                     let Some([was, one, other]) = self.parted_at(seen, id, &sides[..nth], &sides[nth..=nth])? else { continue };
@@ -214,7 +218,7 @@ impl Document {
                 }
             }
             let mut others = Puts::default();
-            for side in without.iter().filter(|_| !with.is_empty()) {
+            for side in without.iter().filter(|_| !with.is_empty() && !opened.contains(id)) {
                 let Some([was, own, other]) = self.parted_at(seen, id, &with, std::slice::from_ref(side))? else { continue };
                 let look = Settings { doc: &self.doc, was: &was, one: &own, other: &other, prose: Prose::of(tool.as_ref(), self.packages.as_deref()) };
                 let (found, had, went_on) = look.of_two_tools(&now, &kept, id, &puts)?;
@@ -338,13 +342,13 @@ fn name_of(tool: Option<&Value>) -> &str {
     crate::project::migrate::request_vocab::model_of(named).unwrap_or_else(|| plain(named))
 }
 
-fn said_in(doc: &AutoCommit, parent: &ObjId, key: &str, heads: &[ChangeHash]) -> Option<Value> {
+pub(super) fn said_in(doc: &AutoCommit, parent: &ObjId, key: &str, heads: &[ChangeHash]) -> Option<Value> {
     let (value, id) = doc.get_at(parent, key, heads).ok()??;
     said_at(doc, &id, value, heads).ok()
 }
 
 /// All fields at `at`, each mention as that side meant it.
-fn all(doc: &AutoCommit, at: &At) -> Result<Map<String, Value>, Error> {
+pub(super) fn all(doc: &AutoCommit, at: &At) -> Result<Map<String, Value>, Error> {
     let Some(fields) = &at.fields else { return Ok(Map::new()) };
     let Value::Object(mut all) = said_at(doc, fields, AmValue::Object(ObjType::Map), &at.heads)? else { return Ok(Map::new()) };
     all.iter_mut().for_each(|(field, value)| rename_field_mentions(field, value, &|said| at.called.now(said)));

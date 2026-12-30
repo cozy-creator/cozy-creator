@@ -182,6 +182,40 @@ async fn typing_lands_in_the_draft_it_names() {
     assert_eq!(page.drafts("Performer").await.1[0].2, "<Motto> on a wall");
 }
 
+/// One window types in a draft while another opens a different one: what it types goes on in the draft it was typed in, settings too, and the box says the
+/// other one. Two that type in one draft both have their words in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_windows_of_one_box_mix_no_drafts() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    let heads = || project.folder.reading_document(|_, heads| heads).unwrap();
+    let typed = |heads: &[String], at: u32, insert: &str| json!({ "typed": { "heads": heads, "fields": { "prompt": [{ "at": at, "delete": 0, "insert": insert }] } } });
+    page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "a red fox", "aspect_ratio": "1:1" } })).await;
+    page.put("Performer", "a", 1, true, "a red fox").await;
+    page.put("Performer", "b", 2, false, "a lighthouse").await;
+
+    let shown = heads();
+    page.patch("assets/Performer", typed(&shown, 2, "very ")).await;
+    page.patch("assets/Performer", typed(&shown, 9, " at dusk")).await;
+    assert_eq!(says(&project, "Performer").1["prompt"], "a very red fox at dusk", "both windows");
+
+    let shown = heads();
+    page.patch("assets/Performer/drafts/b", json!({ "active": true })).await;
+    page.patch("assets/Performer", typed(&shown, 22, ", in snow")).await;
+    page.patch("assets/Performer", json!({ "fields": { "aspect_ratio": "16:9", "description": "The singer" }, "made_on": { "aspect_ratio": shown, "description": shown } })).await;
+    let said_now = says(&project, "Performer").1;
+    assert_eq!((&said_now["prompt"], said_now.get("aspect_ratio")), (&json!("a lighthouse"), None));
+    let drafts = project.folder.reading_boxes(|written| list(written.get("Performer").unwrap())).unwrap();
+    let fox = drafts.iter().find(|draft| draft.id == "a").unwrap();
+    assert_eq!((&fox.fields["prompt"], &fox.fields["aspect_ratio"], fox.active), (&json!("a very red fox at dusk, in snow"), &json!("16:9"), false));
+    let described = project.folder.reading_boxes(|written| written.get("Performer").unwrap().get("description").cloned()).unwrap();
+    assert_eq!(described, Some(json!("The singer")), "the box's own, whichever is open");
+    // What's typed on what it shows now goes there.
+    page.patch("assets/Performer", typed(&heads(), 12, " in fog")).await;
+    assert_eq!(says(&project, "Performer").1["prompt"], "a lighthouse in fog");
+}
+
 /// Several drafts of several boxes are one act and one Undo, or none if one is refused. What a person was writing stays, open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn several_drafts_are_one_step() {

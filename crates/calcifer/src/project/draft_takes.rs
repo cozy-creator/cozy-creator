@@ -23,6 +23,7 @@ use serde_json::{Map, Value, json};
 use super::{
     Folder, Project, assets,
     crdt::Prose,
+    edits::{Merged, merged},
     folder::Lock,
     format::{ASSET_TYPE, DRAFTS, ENHANCED, NODE_KIND, PROMPT, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, VIDEO_TIMELINE, canonical, end_trimmed},
     unseen::{id_of, key_of},
@@ -36,8 +37,8 @@ use crate::{
 /// When each box's drafts last changed here (`Drafts::rev`), by box id.
 pub(super) type Revs = BTreeMap<String, u64>;
 
-const OPEN: &str = "open";
-const KEPT: &str = "kept";
+pub(super) const OPEN: &str = "open";
+pub(super) const KEPT: &str = "kept";
 /// What a box holds whichever draft is open.
 pub(super) const OF_BOX: [&str; 11] = [NODE_KIND, ASSET_TYPE, "description", "character", VIDEO_TIMELINE, STARRED, "approved", SELECTED_VERSION, SELECTED_VERSION_ID, "face_identity", DRAFTS];
 
@@ -153,7 +154,9 @@ pub(super) fn taken_back(prose: &Prose, found: &Value, wanted: &Value, now: &Val
 /// What a draft's words and settings come to, whatever was rewritten of them since.
 fn says(tool: Option<&str>, fields: &Map<String, Value>) -> Value {
     let mut fields = fields.clone();
-    fields.retain(|field, _| field != ENHANCED && !OF_BOX.contains(&field.as_str()));
+    // As a box keeps them: none that's empty, and an Edit's timeline as its tracks.
+    if let Some((written, _)) = fields.contains_key("timeline").then(|| super::tools::in_the_file(&fields).ok()).flatten() { fields = written; }
+    fields.retain(|field, value| field != ENHANCED && !OF_BOX.contains(&field.as_str()) && !value.is_null());
     fields.values_mut().for_each(end_trimmed);
     canonical(&json!([tool, fields]))
 }
@@ -396,8 +399,33 @@ pub(super) async fn patch(State(api): State<Arc<Api>>, Path((id, name, draft)): 
     Ok(Json(DraftPatched { drafts, fields, heads }))
 }
 
+/// What of `asked` was made on box `held` while another of its drafts was open than now: a window that shows that one still writes to it. That draft,
+/// and `asked` parted into what's its and what's the box's.
+pub(super) fn made_elsewhere(folder: &Folder, held: &Boxed, asked: &AssetPatch) -> Result<Option<(String, AssetPatch, AssetPatch)>, Error> {
+    let Some(now) = open_of(held).filter(|_| asked.tool.is_none() && (asked.typed.is_some() || !asked.made_on.is_empty())) else { return Ok(None) };
+    let Some(document) = folder.document()? else { return Ok(None) };
+    let there = |heads: &[String]| document.open_draft_at(&held.id, heads).filter(|then| then != now && kept(held).is_some_and(|kept| kept.contains_key(then)));
+    let its = |field: &str| !OF_BOX.contains(&field);
+    let (mut own, mut rest) = (AssetPatch { fields: Map::new(), tool: None, made_on: BTreeMap::new(), after: None, typed: None }, asked.clone());
+    let mut draft = None;
+    if let Some(typed) = &mut rest.typed && let Some(then) = there(&typed.heads) {
+        let (words, left) = std::mem::take(&mut typed.fields).into_iter().partition(|(path, _)| its(path.split('.').next().unwrap_or(path)));
+        typed.fields = left;
+        own.typed = Some(Typed { fields: words, ..typed.clone() });
+        draft = Some(then);
+    }
+    for (field, heads) in &asked.made_on {
+        let Some(then) = there(heads).filter(|_| its(field)) else { continue };
+        if draft.get_or_insert_with(|| then.clone()) == &then && let Some(value) = rest.fields.remove(field) {
+            rest.made_on.remove(field);
+            own.fields.insert(field.clone(), value);
+        }
+    }
+    Ok(draft.map(|draft| (draft, own, rest)))
+}
+
 /// `asked` written to draft `id` of box `name`, which isn't the open one.
-fn write_away(folder: &Folder, name: &str, id: &str, asked: &AssetPatch) -> Result<(), Error> {
+pub(super) fn write_away(folder: &Folder, name: &str, id: &str, asked: &AssetPatch) -> Result<(), Error> {
     let written = folder.written()?;
     let held = written.get(name).ok_or_else(|| gone(name))?;
     let mut draft = list(held).into_iter().find(|draft| draft.id == id).ok_or_else(|| unknown(name))?;
@@ -410,21 +438,59 @@ fn write_away(folder: &Folder, name: &str, id: &str, asked: &AssetPatch) -> Resu
             false => drop(draft.fields.insert(field.clone(), value.clone())),
         }
     }
+    let mut beside = None;
     if let Some(typed) = &asked.typed {
-        type_in(folder, held, &mut draft, typed)?;
+        beside = type_in(folder, held, &mut draft, typed)?;
     }
     folder.edit(|written| {
-        put_in(written.get_mut(name)?, &draft);
+        let held = written.get_mut(name)?;
+        put_in(held, &draft);
+        if let Some(beside) = beside {
+            let number = list(held).iter().map(|draft| draft.number).max().unwrap_or_default() + 1;
+            put_in(held, &Draft { id: new_id(), number, at_ms: super::now_ms(), active: false, ..beside });
+        }
         Ok(())
     })
 }
 
 /// Words typed on an older project merge with what's been written in this draft since, by character, as the open one's do (`assets::patched`).
-fn type_in(folder: &Folder, held: &Boxed, draft: &mut Draft, typed: &Typed) -> Result<(), Error> {
+/// The draft as it was, if it was written anew meanwhile and so was this.
+fn type_in(folder: &Folder, held: &Boxed, draft: &mut Draft, typed: &Typed) -> Result<Option<Draft>, Error> {
     let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document is missing."))?;
     let at = [DRAFTS, KEPT, draft.id.as_str(), "fields"];
+    // Open then, its words were the box's own.
+    let box_then = match document.open_draft_at(&held.id, &typed.heads).as_deref() == Some(draft.id.as_str()) {
+        true => document.fields_at(&held.id, &typed.heads)?,
+        false => None,
+    };
+    let mut beside = None;
     for (path, splices) in &typed.fields {
         let to = typed.to.get(path).map(String::as_str);
+        if let Some(then) = &box_then {
+            let steps = format!("/{}", path.replace('.', "/"));
+            let was = then.pointer(&steps).and_then(Value::as_str).unwrap_or_default();
+            let mut fields = Value::Object(std::mem::take(&mut draft.fields));
+            let now = fields.pointer(&steps).and_then(Value::as_str).unwrap_or_default().to_owned();
+            if to != Some(now.as_str()) {
+                let mine = super::crdt::spliced(was, splices);
+                let words = match merged(was, &mine, &now) {
+                    Merged::One => mine,
+                    Merged::Other => now,
+                    Merged::Letters => super::crdt::merged_words(was, &now, splices)?,
+                    Merged::Two { .. } => {
+                        beside.get_or_insert_with(|| Draft { fields: fields.as_object().cloned().unwrap_or_default(), ..draft.clone() });
+                        mine
+                    }
+                };
+                match fields.pointer_mut(&steps) {
+                    Some(leaf) => *leaf = words.into(),
+                    None if !path.contains('.') => fields[path.as_str()] = words.into(),
+                    None => return Err(moved(held, path)),
+                }
+            }
+            if let Value::Object(fields) = fields { draft.fields = fields; }
+            continue;
+        }
         let Some(super::crdt::Typed { place, words, lost, .. }) = document.typed(&held.id, &format!("{}.{path}", at.join(".")), &typed.heads, splices, to)? else { continue };
         lost.into_iter().try_for_each(|lost| folder.keep_beside(lost))?;
         let mut leaf = None;
@@ -436,11 +502,15 @@ fn type_in(folder: &Folder, held: &Boxed, draft: &mut Draft, typed: &Typed) -> R
             });
         }
         let Some(leaf) = leaf else {
-            return Err(Error::new(Kind::Conflict, "words_moved", format!("{} no longer has {path}.", held.name)).remedy("Reload the box and try again."));
+            return Err(moved(held, path));
         };
         *leaf = Value::String(words);
     }
-    Ok(())
+    Ok(beside)
+}
+
+fn moved(held: &Boxed, path: &str) -> Error {
+    Error::new(Kind::Conflict, "words_moved", format!("{} no longer has {path}.", held.name)).remedy("Reload the box and try again.")
 }
 
 /// `DELETE /v1/projects/{id}/assets/{name}/drafts/{draft}`: gone, or never there.
