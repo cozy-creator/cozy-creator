@@ -62,7 +62,7 @@ it("puts a message that Calcifer refuses back where it was written, before what'
   const store = new CanvasStore(client, { add: (action) => queue.push(action), giveUp: () => false }, "p")
   store.attach(new Proxy({}, { get: () => () => undefined }))
   store.ports = { ...store.ports, readAgain() {}, onFirstRead() {}, machines: () => ["chosen"] }
-  store.note = (said) => notes.push(said)
+  store.here = (said) => notes.push(said)
   const field = { field: "prompt", type: "prompt", role: "prompt" }
   store.addTools([{ id: "a/chat", package: "a", function: "chat", makes: "text", fields: [field, { field: "messages", type: "json", role: "chat_history" }] }])
   store.applyCanvas({ chat: { x: 0, y: 0 } })

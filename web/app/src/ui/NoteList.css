@@ -1,7 +1,5 @@
-/* Lines the page says: against the window's bottom left edge (Paul, 11-16), over the Notifications button, on everything else, each gone by
-   itself after a few seconds. A note, or the history, opens in their place. None reaches an open drawer. */
+/* Against the window's bottom left edge (Paul, 11-16), over the bell, on everything else. None reaches an open drawer. */
 .notes {
-  --notes-w: min(560px, calc(100vw - 16px), max(320px, calc(100vw - var(--drawn) - 24px)));
   position: fixed;
   left: 8px;
   bottom: calc(8px * var(--ui));
@@ -12,8 +10,9 @@
   z-index: 60;
   pointer-events: none;
 }
-.note-stack {
-  width: var(--notes-w);
+.note-stack,
+.notes-log {
+  width: min(420px, calc(100vw - 16px));
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -21,12 +20,11 @@
 .note-stack:empty {
   display: none;
 }
-/* One line each (Paul, 11-16): never wraps or grows, its words cut short with an ellipsis, its buttons on the line. */
 .note {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 4px 4px 10px;
+  gap: 2px;
+  padding: 4px;
   background: var(--float);
   border: 1px solid var(--line2);
   border-radius: var(--round2);
@@ -34,135 +32,39 @@
   font-size: var(--body);
   pointer-events: auto;
 }
-.note[data-opens] {
-  cursor: pointer;
-}
-.note[data-opens]:hover {
+.note:hover {
   background: var(--card2);
 }
-/* An error is text to select and copy (Paul, 11-12): selecting it opens and dismisses nothing. */
-.note .line {
+.note-open {
   flex: 1;
   min-width: 0;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 6px;
+  border: none;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+/* Two lines at most: the box it opens says it whole. */
+.note .line {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  user-select: text;
-  -webkit-user-select: text;
+  overflow-wrap: anywhere;
 }
-.note:not([data-opens]) .line {
-  cursor: text;
-}
-/* ⌃ and × as icons big enough to hit, what it offers in words. Reserve the 28px slot so ResizeObserver never oscillates (cl-1429). */
-.note > .iconb,
-.note-row > .iconb,
-.note > .note-more-spacer {
+.note > .iconb {
   flex: none;
   width: 28px;
   height: 28px;
 }
-.note > .note-more-spacer {
-  visibility: hidden;
-  pointer-events: none;
-}
-.note > .iconb .icon,
-.note-row > .iconb .icon {
-  width: 16px;
-  height: 16px;
-}
-.note-act,
-.note-details-btn {
-  flex: none;
-}
-.note-has-details {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 0;
-  padding: 0;
-}
-.note-has-details:hover {
-  background: var(--float);
-}
-.note-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 4px 4px 10px;
-}
-.note-has-details .note-row:hover {
-  background: var(--card2);
-  border-radius: var(--round2);
-}
-.note-expanded .note-row {
-  align-items: flex-start;
-  border-bottom: 1px solid var(--line);
-}
-.note-expanded .note-row .line {
-  white-space: normal;
-  overflow: visible;
-  text-overflow: clip;
-  padding-top: 4px;
-  padding-bottom: 4px;
-}
-.note-details-btn[aria-expanded="true"] {
-  background: var(--tint2);
-  color: var(--ink);
-}
-.note-details-inner {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px 10px;
-}
-.note-details-remedy {
-  margin: 0;
-  color: var(--mute);
-  overflow-wrap: anywhere;
-}
-.note-details-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.note-details-head > .iconb {
-  width: 26px;
-  height: 26px;
-}
-.note-details-head > .iconb .icon {
-  width: 14px;
-  height: 14px;
-}
-.note-details-label {
-  font-size: var(--small);
-  font-weight: 600;
-  color: var(--mute);
-}
-.note-details-pre {
-  margin: 0;
-  padding: 8px 10px;
-  max-height: 240px;
-  overflow: auto;
-  border-radius: var(--round);
-  background: var(--well);
-  color: var(--ink);
-  font: var(--small) / 1.45 var(--mono);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  user-select: text;
-  -webkit-user-select: text;
-}
-.note-open-tech {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-}
-.note-open-tech .note-open-details {
-  width: 100%;
-  box-sizing: border-box;
-}
-/* What a finished render made (cl-937): its take, as tall as the line, before its words. */
+/* What a finished render made (cl-937), as tall as the line. */
 .note-picture {
   flex: none;
   width: 28px;
@@ -171,16 +73,12 @@
   background: var(--well);
   object-fit: cover;
 }
-
-/* A note in full, and the history: above the button, where the notes were, never over the canvas's middle. No veil over the page. */
-.note-open {
-  width: var(--notes-w);
+.notes-log {
   max-height: min(60vh, calc(100vh - var(--top) - var(--zoom-h) - 32px));
   overflow-y: auto;
-  padding: 8px 8px 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  box-sizing: border-box;
+  padding: 6px;
+  gap: 2px;
   background: var(--float);
   border: 1px solid var(--line2);
   border-radius: var(--round2);
@@ -189,127 +87,32 @@
   pointer-events: auto;
   outline: none;
 }
-.note-open-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-}
-.note-open-head > .iconb {
-  width: 28px;
-  height: 28px;
-}
-.note-open-head > .iconb .icon {
-  width: 16px;
-  height: 16px;
-}
-.note-open-message,
-.note-open-remedy,
-.note-open-details {
-  margin: 0;
-  overflow-wrap: anywhere;
-  user-select: text;
-  -webkit-user-select: text;
-}
-.note-open-message {
-  flex: 1;
-  min-width: 0;
-  padding-top: 2px;
-  white-space: pre-wrap;
-}
-.note-open-remedy {
-  color: var(--mute);
-}
-.note-open-details {
-  padding: 6px 8px;
-  border-radius: var(--round);
-  background: var(--well);
-  color: var(--ink);
-  font: var(--body) / 1.4 var(--mono);
-  white-space: pre-wrap;
-}
-.note-open-picture .note-picture {
-  display: block;
-  width: auto;
-  height: auto;
-  max-width: 100%;
-  max-height: 240px;
-}
-.note-open-acts {
-  display: flex;
-  gap: 6px;
-}
-.notes-log {
-  padding: 6px;
-  gap: 4px;
-}
 .notes-log-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
   padding: 2px 6px 6px 8px;
-  border-bottom: 1px solid var(--line);
 }
-.notes-log-title {
-  font-size: var(--heading);
-  font-weight: var(--w-heading);
-  color: var(--ink);
-}
-.notes-log-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.notes-log-action {
-  padding: 2px 7px;
+.notes-log-clear {
   border: none;
-  border-radius: var(--round);
   background: none;
   color: var(--mute);
   font: 600 var(--small) / 1.4 var(--sans);
   cursor: pointer;
-  white-space: nowrap;
 }
-.notes-log-action:hover {
-  background: var(--tint2);
+.notes-log-clear:hover {
   color: var(--ink);
-}
-.notes-log ul {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
 }
 .notes-log .note {
-  padding: 2px 4px 2px 8px;
   background: none;
   border-color: transparent;
-  border-radius: var(--round);
   box-shadow: none;
-  animation: none;
 }
-.notes-log .note[data-opens]:hover {
+.notes-log .note:hover {
   background: var(--tint2);
 }
-.note-dot {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ember);
-}
-.note-dot-read {
-  background: transparent;
-}
 .notes-log .note[data-unviewed] .line {
-  color: var(--ink);
   font-weight: 600;
-}
-.notes-log .note[data-viewed] .line {
-  color: var(--mute);
-  font-weight: 400;
 }
 .notes-none {
   margin: 4px 6px;
@@ -362,7 +165,7 @@
     border-color: transparent;
     border-image: var(--frame-control) 12 fill / 12px / 4px stretch;
   }
-  .note-open {
+  .notes-log {
     background: linear-gradient(#f6ebd0, #f6ebd0) center / calc(100% - 10px) calc(100% - 10px) no-repeat;
     border-color: transparent;
     border-image: var(--frame-panel) 18 fill / 18px / 7px stretch;

@@ -1,7 +1,7 @@
 import { type ClipboardEvent, type KeyboardEvent, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { Tool, ToolField, Unused } from "../api/calcifer"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import type { CanvasStore } from "./CanvasStore"
 import { characterOf, resolveLook } from "./character/model"
@@ -761,7 +761,7 @@ export function MentionText({
       const editedSlice = beforeText.slice(open.start, open.end)
       for (const name of mentionsIn(editedSlice)) {
         const normalized = normalizeAngleMention(name)
-        if (isSelf(normalized) && !store.nameOf(normalized)) say(NO_BARE_SELF)
+        if (isSelf(normalized) && !store.nameOf(normalized)) here(NO_BARE_SELF)
       }
       openRangeRef.current = null
       paintOpen(el, null)
@@ -1249,7 +1249,7 @@ export function MentionText({
     if (!editingOpen) {
       const closed = before.match(/<([^<>\s]+)>$/)
       const closedName = closed ? normalizeAngleMention(closed[1]) : null
-      if (closedName && isSelf(closedName) && !store.nameOf(closedName)) say(NO_BARE_SELF)
+      if (closedName && isSelf(closedName) && !store.nameOf(closedName)) here(NO_BARE_SELF)
       if (closed && closedName && chipFor(store, closedName, asset, missing, unused, extraByValue)) {
         const range = document.createRange()
         range.setStart(at, selection.anchorOffset - closed[0].length)

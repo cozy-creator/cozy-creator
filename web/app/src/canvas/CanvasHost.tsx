@@ -15,7 +15,7 @@ import { loadSelection, loadToolsShut, loadViewed, loadViewport, saveToolsShut }
 import type { Canvas, Opened } from "../api/calcifer"
 import type { Project } from "../types"
 import { type Ask, asked, giveUp } from "../app/making"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import { AssetMenu } from "./AssetMenu"
 import { TakeActionPanel } from "./TakeActionPanel"
@@ -108,7 +108,7 @@ function ProjectSync({ id }: { id: string }) {
     if (stateError instanceof ApiError && stateError.status === 404) void queries.invalidateQueries({ queryKey: ["projects"] })
   }, [stateError, queries])
   useEffect(() => {
-    if (canvasError && !lost(canvasError) && !isProjectRetired(canvasError)) say("Couldn't load where the boxes are", canvasError)
+    if (canvasError && !lost(canvasError) && !isProjectRetired(canvasError)) here("Couldn't load where the boxes are", canvasError)
   }, [canvasError])
   useEffect(() => {
     const controller = new AbortController()

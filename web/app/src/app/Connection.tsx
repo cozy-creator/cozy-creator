@@ -14,7 +14,8 @@ import { clearSteady } from "../canvas/RunFace"
 import type { CanvasStore } from "../canvas/CanvasStore"
 import { signal } from "../ui/signal"
 import { forgetProjectView, protectProjectView } from "./view"
-import { purgeProjectNotes, say } from "../ui/notes"
+import { closeAnswers, here } from "../ui/inPlace"
+import { purgeProjectNotes } from "../ui/notes"
 
 const READ_GAP_MS = 250
 /** More than this changing at once is read whole. */
@@ -579,7 +580,7 @@ export async function connect(): Promise<Boot> {
   })
   const stream = new EventStream(client)
   const outbox = new Outbox((project, files) =>
-    say(files === 1 ? "A file wasn't saved. Add it again." : `${files} files weren't saved. Add them again.`, undefined, { project }))
+    here(files === 1 ? "A file wasn't saved. Add it again." : `${files} files weren't saved. Add them again.`, undefined, { project }))
   const canvases = new Map<string, CanvasStore>()
   const keepCanvas = (id: string, store: CanvasStore) => {
     canvases.delete(id)
@@ -616,6 +617,7 @@ export async function connect(): Promise<Boot> {
     void queries.resetQueries({ predicate: privateData })
     queries.removeQueries({ predicate: privateData })
     purgeProjectNotes(id)
+    closeAnswers((answer) => answer.project === id)
     privateViewEpoch.set(privateViewEpoch.get() + 1)
   }
   const bridge = new Bridge(queries, client, stream, canvases, (id, state) => {

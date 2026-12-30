@@ -3,7 +3,7 @@ import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef,
 import type { Pickup } from "../api/calcifer"
 import { runResultQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import { glimpseOf, isRenderAsked, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
@@ -56,13 +56,9 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
       const { png, frame, aspect } = playback.capture(shown?.fps, shown?.frames)
       const filename = `${name}_${take}_${frame == null ? "view" : "f" + frame}.png`
       const ready = png.then(blob => new File([blob], filename, { type: "image/png" }))
-      store.ports.placeFiles({ name: filename, aspect, ready }, { saved: (saved) => {
-        if (!store.active || store.projectId !== project) return
-        const sha256 = store.get(saved)?.asset?.sha256
-        say(`Remembered <${saved}>`, undefined, { project, picture: sha256 ? { project, sha256 } : undefined })
-      } }, name)
+      store.ports.placeFiles({ name: filename, aspect, ready }, { saved: (saved) => here(`It's on the canvas as ${saved}`, undefined, { project, passing: true }) }, name)
     } catch (error) {
-      if (store.active) say("Couldn't remember this view", error, { project })
+      if (store.active) here("Couldn't remember this view", error, { project })
     }
   }
   if (!beingMade(view) && (shown?.field !== "video" || orbitOf(shown))) return null

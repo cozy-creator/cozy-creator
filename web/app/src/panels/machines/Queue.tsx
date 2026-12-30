@@ -7,7 +7,7 @@ import { projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useProjectReadable, useTo } from "../../app/project"
 import { Icon } from "../../ui/Icon"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import { Bar, Section, useNow } from "../common"
 import { ago, diskBytes, ordinal, shown } from "../format"
@@ -293,7 +293,7 @@ export function Queue({ machine: listed, status }: { machine: Machine; status?: 
           : client.cancelJob(cancelTarget.run)
       void req
         .catch((reason) => {
-          say(`Couldn't cancel ${cancelTarget.label}`, reason)
+          here(`Couldn't cancel ${cancelTarget.label}`, reason)
           setCancelingKeys((prev) => {
             const next = new Set(prev)
             next.delete(cancelTarget.key)
