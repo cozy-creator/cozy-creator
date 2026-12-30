@@ -1,4 +1,4 @@
-import { type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { useConnection } from "../../app/Connection"
 import { loadAssetsOpen, saveAssetsOpen } from "../../app/view"
 import type { ClipNow } from "../../api/calcifer"
@@ -13,8 +13,8 @@ import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
 import { valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
-import { AssetsPanel } from "./AssetsPanel"
-import { boxOf, clipOf, frameAt, indexAt, isStill, lay, mention, moved, named, plannedOf, type Placed, split, timecode, trimmedIn, trimmedOut, wire, withPlans, xOf } from "./model"
+import { AssetsPanel, heldOf } from "./AssetsPanel"
+import { boxOf, clipAt, clipOf, filmOwed, frameAt, GONE, indexAt, isStill, lay, mention, moved, named, plannedOf, type Placed, split, timecode, trimmedIn, trimmedOut, wire, withPlans, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
 import { Preview } from "./Preview"
@@ -160,7 +160,10 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const fps = reading?.fps ?? 24
   const written = reading?.tracks[0]?.clips ?? NONE
   const [draft, setDraft] = useState<ClipNow[] | null>(null)
-  const clips = useMemo(() => withPlans(store, draft ?? written, fps), [store, draft, written, fps])
+  // The lengths their boxes ask for, wherever they're changed.
+  const plans = useSyncExternalStore(store.sceneRevision.subscribe, () => withPlans(store, draft ?? written, fps).map((clip) => plannedOf(clip) || clip.missing).join())
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `plans` says that a planned length changed
+  const clips = useMemo(() => withPlans(store, draft ?? written, fps), [store, draft, written, fps, plans])
   const [leftAt] = useState(view?.ui.leftAt)
   const [selected, setSelected] = useState<number | null>(leftAt?.clip ?? null)
   const [zoom, setZoom] = useState(1)
@@ -244,16 +247,21 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     }
   }, [asset?.etag, draft, coming, unmeasured])
 
-  // The cut as the project holds it: once that changes and settles, its files there too, it's joined into the next version. Leaving joins what's waiting at once.
+  // The cut as the project holds it: once that changes and settles, its files there too, it's joined into the next version. So it is
+  // when a shot gets its take, here or while the Timeline was shut. Leaving joins what's waiting at once.
   const fields = asset?.fields
   const cut = JSON.stringify([fields?.timeline ?? fields?.tracks ?? null, fields?.fps ?? null, fields?.aspect_ratio ?? null, fields?.resolution ?? null])
   const opened = useRef(cut)
+  const owed = filmOwed(asset)
+  const asked = useRef("")
   const joining = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const waits = useRef(false)
   waits.current = coming && cut !== opened.current
   useEffect(() => {
-    if (cut === opened.current || coming) return
+    if (coming || (cut === opened.current && (!owed || owed === asked.current))) return
     opened.current = cut
+    // Once for the same files: a film that failed isn't asked for again and again.
+    if (owed) asked.current = owed
     clearTimeout(joining.current)
     joining.current = setTimeout(() => {
       joining.current = undefined
@@ -261,7 +269,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       const targetName = resolveName()
       if (targetName && current.current.some((clip) => !clip.missing)) store.join(targetName)
     }, JOIN_MS)
-  }, [cut, coming, resolveName, store])
+  }, [cut, owed, coming, resolveName, store])
   useEffect(
     () => () => {
       if (joining.current === undefined && !waits.current) return
@@ -383,6 +391,22 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     held.addEventListener("wheel", wheel, { passive: false })
     return () => held.removeEventListener("wheel", wheel)
   }, [xAt])
+
+  /** The clip before or behind the picked one, else the one under the playhead, with the playhead on its first frame. */
+  const step = useCallback(
+    (by: 1 | -1) => {
+      const { placed } = place.current
+      const to = placed[selected === null ? (clipAt(place.current, preview.frame.get())?.index ?? 0) : Math.max(0, Math.min(placed.length - 1, selected + by))]
+      if (!to) return
+      armed.current = null
+      pressed.current = null
+      setSelected(to.index)
+      preview.seek(to.at)
+      const held = scroller.current
+      if (held && (to.x < held.scrollLeft || to.x + to.w > held.scrollLeft + held.clientWidth)) held.scrollLeft = to.x
+    },
+    [preview, selected],
+  )
 
   const scrub = useCallback(
     (event: ReactPointerEvent) => {
@@ -511,6 +535,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       if (refused.length) here(`Only videos and images can go on the timeline, so ${refused.join(", ")} ${refused.length === 1 ? "wasn't" : "weren't"} added`)
       if (!taken.length) return
       const at = indexAt(place.current, xAt(x))
+      box.current?.focus({ preventScroll: true })
       commit([...current.current.slice(0, at), ...taken, ...current.current.slice(at)])
       setSelected(at)
     },
@@ -540,14 +565,18 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     (after: number | null, seconds?: number) => {
       const targetName = resolveName()
       const shot = targetName && store.addShot(targetName, seconds)
+      box.current?.focus({ preventScroll: true })
       if (shot) putBehind(clipOf(store, shot, fps) ?? { clip: mention(shot), name: shot }, after)
     },
     [fps, putBehind, resolveName, store],
   )
   const addHeld = useCallback(
-    (held: string) => {
+    (held: string, pointed: boolean) => {
       const clip = clipOf(store, held, fps)
-      if (clip) putBehind(clip, selected)
+      if (!clip) return
+      // After a click the keys are the clip's. Who goes through the assets by keys stays there.
+      if (pointed) box.current?.focus({ preventScroll: true })
+      putBehind(clip, selected)
     },
     [fps, putBehind, selected, store],
   )
@@ -556,7 +585,8 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     saveAssetsOpen(!assetsOpen)
     setAssetsOpen(!assetsOpen)
   }
-  const firstAsset = useRef<HTMLButtonElement>(null)
+  const assets = useRef<HTMLElement>(null)
+  const files = useRef<HTMLInputElement>(null)
   const [slotMenu, setSlotMenu] = useState<{ x: number; y: number } | null>(null)
   const closeSlotMenu = useCallback(() => setSlotMenu(null), [])
 
@@ -582,19 +612,21 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     }
   }, [putIn, xAt])
   // Files from the computer: each a box of its own on the canvas, and a clip where they were let go.
-  const dropFiles = (event: DragEvent) => {
-    if (!event.dataTransfer.types.includes("Files")) return
-    event.preventDefault()
-    setCaret(null)
-    const files = [...event.dataTransfer.files].filter((file) => /^(video|image)\//.test(file.type))
+  const putFiles = (given: Iterable<File>, at: number) => {
+    const files = [...given].filter((file) => /^(video|image)\//.test(file.type))
     if (!files.length) return void here("Only videos and images can go on the timeline")
-    const at = indexAt(place.current, xAt(event.clientX))
     store.ports.placeFiles(files, {
       placed: (names) => {
         const now = current.current
         commit([...now.slice(0, at), ...names.flatMap((name) => clipOf(store, name, fps) ?? []), ...now.slice(at)])
       },
     }, resolveName())
+  }
+  const dropFiles = (event: DragEvent) => {
+    if (!event.dataTransfer.types.includes("Files")) return
+    event.preventDefault()
+    setCaret(null)
+    putFiles(event.dataTransfer.files, indexAt(place.current, xAt(event.clientX)))
   }
 
   const key = (event: KeyboardEvent) => {
@@ -619,6 +651,9 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       } else {
         preview.seek(preview.frame.get() + by)
       }
+    } else if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !command) {
+      held()
+      step(event.key === "ArrowUp" ? -1 : 1)
     } else if (event.key === "Enter" && !command && selected !== null && (event.target as Element).closest("button") === null) {
       held()
       open(selected)
@@ -637,24 +672,44 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     }
   }
 
+  const keyInAssets = (event: KeyboardEvent) => {
+    if ((event.key === "Delete" || event.key === "Backspace") && !(event.target as Element).closest("input")) key(event)
+  }
+
+  const picked = selected === null ? undefined : clips[selected]
+  const pickedSaid = picked && (picked.name ?? named(picked))
+  const lost = picked?.missing && !plannedOf(picked) ? (picked.missing === GONE ? `${pickedSaid} isn't in the project any more` : `${pickedSaid} is missing (${picked.missing})`) : ""
   const liftedTo = lift ? (lift.to > lift.from ? lift.to - 1 : lift.to) : null
   const pulled = trim ? layout.placed[trim.index] : undefined
   return (
     <>
-      <AssetsPanel name={name} clips={clips} open={assetsOpen} toggle={toggleAssets} first={firstAsset} onAdd={addHeld} onNewShot={() => addShot(selected, SLOT_S)} />
+      <AssetsPanel name={name} clips={clips} open={assetsOpen} toggle={toggleAssets} panel={assets} onKeyDown={keyInAssets} onAdd={addHeld} onNewShot={() => addShot(selected, SLOT_S)} />
       {slotMenu && (
         <Menu x={slotMenu.x} y={slotMenu.y} label="Add a clip" close={closeSlotMenu}>
+          {heldOf(store, name, store.tools.get()).length > 0 && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setSlotMenu(null)
+                setSelected(null)
+                setAssetsOpen(true)
+                // With nothing listed under what's searched for, the search is where to go.
+                requestAnimationFrame(() => (assets.current?.querySelector<HTMLElement>(".tl-one") ?? assets.current?.querySelector("input[type=search]") as HTMLElement | null)?.focus())
+              }}
+            >
+              Choose an asset
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"
             onClick={() => {
               setSlotMenu(null)
-              setSelected(null)
-              setAssetsOpen(true)
-              requestAnimationFrame(() => firstAsset.current?.focus())
+              files.current?.click()
             }}
           >
-            Choose an asset
+            Files from this computer
           </button>
           <button
             type="button"
@@ -668,6 +723,18 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
           </button>
         </Menu>
       )}
+      <input
+        ref={files}
+        type="file"
+        accept="video/*,image/*"
+        multiple
+        hidden
+        aria-label="Files for the timeline"
+        onChange={(event) => {
+          putFiles(event.target.files ?? [], current.current.length)
+          event.target.value = ""
+        }}
+      />
       <FocusFrame aspect={aspect} zooms={false} under={<Transport playback={preview} frames={layout.frames} fps={fps} />}>
         <div className="tl-player" style={{ aspectRatio: aspect }} tabIndex={-1} onKeyDown={key}>
           <Monitor preview={preview} layout={layout} empty={!clips.length} />
@@ -678,16 +745,22 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
           )}
         </div>
       </FocusFrame>
-      <div ref={box} className="tl canvas-control" tabIndex={0} aria-label="Timeline" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
+      <div ref={box} className="tl canvas-control" tabIndex={0} aria-label="Timeline" aria-description="Up and Down pick a clip, Enter opens it" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
         <div className="tl-bar" role="toolbar" aria-label="Timeline tools">
           <button type="button" className="tb" title="Opens this clip's box (Enter, or double-click the clip)" disabled={selected === null || !clips[selected] || !store.get(boxOf(clips[selected]))} onClick={() => selected !== null && open(selected)}>
             Open
           </button>
           <SplitButton preview={preview} clips={clips} fps={fps} onSplit={cutHere} />
-          <button type="button" className="tb" aria-label="Delete clip" title="Delete clip (Delete)" disabled={selected === null || !clips[selected]} onClick={() => selected !== null && remove(selected)}>
+          <button type="button" className="tb" aria-label="Delete clip" title="Delete clip (Delete)" disabled={selected === null || !clips[selected]} onClick={() => {
+              box.current?.focus({ preventScroll: true })
+              if (selected !== null) remove(selected)
+            }}>
             <Icon name="trash" />
             Delete
           </button>
+          <span role="status" className={lost ? "tl-lost" : "sr-only"} title={lost || undefined}>
+            {lost || pickedSaid}
+          </span>
           {settings && <div className="tl-fields">{settings}</div>}
           <span className="sp" />
           <button type="button" className="tb tl-zoom-step" aria-label="Zoom out timeline" title="Zoom out (−)" disabled={zoom <= 1} onClick={() => zoomTo(zoom / 1.5)}>

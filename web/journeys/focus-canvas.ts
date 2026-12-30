@@ -402,6 +402,22 @@ test("a Timeline takes the project's assets by a drag and by a click, and its fi
     }
     await drag("Brick", (await film.locator(".tl-clips").boundingBox())!.x + 200)
     await expect.poll(clips).toEqual(["Brick"])
+
+    // Delete takes the clip just added, whether a click or the keys added it, and never the Timeline.
+    await one("Lagoon").click()
+    await expect.poll(clips).toEqual(["Brick", "Lagoon"])
+    await page.keyboard.press("Delete")
+    await expect.poll(clips).toEqual(["Brick"])
+    await page.keyboard.press("Delete")
+    await one("Lagoon").focus()
+    await page.keyboard.press("Enter")
+    await expect.poll(clips).toEqual(["Brick", "Lagoon"])
+    await page.keyboard.press("Delete")
+    await expect.poll(clips).toEqual(["Brick"])
+    await assets.getByRole("button", { name: "Not used" }).focus()
+    await page.keyboard.press("Delete")
+    await expect(film).toBeVisible()
+    expect(runCozy(["get", "film"], scratch.projectDir)).toContain("<Brick>")
     await one("Lagoon").focus()
     await page.keyboard.press("Enter")
     await expect.poll(clips).toEqual(["Brick", "Lagoon"])
@@ -449,6 +465,115 @@ test("a Timeline takes the project's assets by a drag and by a click, and its fi
         }, { message: `${name} in the player` })
         .toBeLessThan(16)
     }
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("a shot comes into the film and among the assets once it has its take, and a clip is picked by the keys", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("timeline-landed", info)
+  const scratch = createScratchProject("timeline_landed")
+  try {
+    const clip = filed(scratch, "Harbor", "video", "testsrc2=size=640x360:rate=24")
+    const planned = (name: string, seconds: number) => `${name}:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: "A pier in the fog."\n    duration_s: ${seconds}\n`
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}${planned("Pier", 8)}${planned("Quay", 6)}film:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<Harbor>"\n            - clip: "<Pier>"\n            - clip: "<Quay>"\n`)
+    const focus = (name: string) => page.locator(`section.focus-viewport[data-focused-asset="${name}"]`)
+    const film = focus("film")
+    const placed = (name: string) => film.locator(`.tl-clip[data-name="${name}"]`)
+    const asset = (name: string) => film.locator(`.tl-one[data-name="${name}"]`)
+    type Take = { file?: string }
+    const takes = () => (JSON.parse(runCozy(["get", "film", "--json"], scratch.projectDir)) as { nodes: { film: { takes?: Take[] } } }).nodes.film.takes ?? []
+    /** The newest film's seconds. */
+    const lasts = () => {
+      const files = takes().flatMap(({ file }) => file ?? [])
+      return Math.max(0, ...files.map((file) => Math.round(Number(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file]).toString()))))
+    }
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(placed("Pier")).toHaveAttribute("data-frames", "192")
+    await expect.poll(lasts, { timeout: 60_000 }).toBe(5)
+
+    // Another length asked for elsewhere is the place's length here.
+    runCozy(["apply", "-f", "-"], scratch.projectDir, planned("Pier", 10))
+    await expect(placed("Pier")).toHaveAttribute("data-frames", "240")
+
+    // The keys pick a clip and open its box.
+    await film.locator(".tl").focus()
+    await page.keyboard.press("ArrowDown")
+    await expect(placed("Harbor")).toHaveClass(/\bon\b/)
+    await page.keyboard.press("ArrowDown")
+    await expect(placed("Pier")).toHaveClass(/\bon\b/)
+    await shots.snap(page, "picked")
+
+    // Its take lands while the Timeline is open.
+    if (!(await film.getByRole("region", { name: "Assets" }).isVisible())) await film.getByRole("button", { name: "Assets", exact: true }).click()
+    await expect(asset("Harbor")).toBeVisible()
+    await expect(asset("Pier")).toHaveCount(0)
+    runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "Pier", "video", "color=c=teal:size=640x360:rate=24"))
+    await expect(placed("Pier")).not.toHaveClass(/planned/)
+    await expect(asset("Pier")).toBeVisible()
+    await expect.poll(lasts, { timeout: 60_000 }).toBe(10)
+    await shots.snap(page, "landed")
+
+    // And while its own box is open.
+    await film.locator(".tl").focus()
+    await page.keyboard.press("ArrowDown")
+    await expect(placed("Quay")).toHaveClass(/\bon\b/)
+    await page.keyboard.press("Enter")
+    await expect(focus("Quay")).toBeVisible()
+    runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "Quay", "video", "color=c=maroon:size=640x360:rate=24"))
+    await focus("Quay").getByRole("button", { name: "film", exact: true }).click()
+    await expect.poll(lasts, { timeout: 60_000 }).toBe(15)
+    const made = takes().length
+
+    // Opened again, it makes no other film of the same clips.
+    await page.reload()
+    await expect(placed("Quay")).not.toHaveClass(/planned/)
+    await page.waitForTimeout(3000)
+    expect(takes().length).toBe(made)
+
+    // A shot whose box went with Undo on the canvas says so, and goes by the keys.
+    await film.getByRole("button", { name: "New shot" }).click()
+    await expect(placed("Shot")).toHaveClass(/planned/)
+    await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toContain("<Shot>")
+    await film.getByRole("button", { name: "Back to canvas" }).click()
+    await expect(film).toHaveCount(0)
+    await page.keyboard.press("ControlOrMeta+z")
+    await expect.poll(async () => (await names(page)).includes("Shot")).toBe(false)
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(placed("Shot")).toHaveAttribute("data-missing", "no longer in the project")
+    await placed("Shot").click()
+    await expect(film.getByText("Shot isn't in the project any more")).toBeVisible()
+    await shots.snap(page, "gone")
+    await page.keyboard.press("Delete")
+    await expect(placed("Shot")).toHaveCount(0)
+    await expect(film).toBeVisible()
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("a Timeline in an empty project takes a file from the computer", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("timeline-first-file", info)
+  const scratch = createScratchProject("timeline_first_file")
+  try {
+    const file = /file: (.*)\n/.exec(filed(scratch, "meadow", "video", "color=c=green:size=640x360:rate=24"))![1]
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `film:\n  kind: edit\n  cozy/edit:\n    timeline:\n      tracks: []\n`)
+    await page.goto(`${scratch.url}/nodes/film`)
+    const film = page.locator('section.focus-viewport[data-focused-asset="film"]')
+    await film.locator(".tl-slot").first().click()
+    await expect(page.getByRole("menuitem", { name: "Choose an asset" })).toHaveCount(0)
+    await shots.snap(page, "slot")
+    const chooser = page.waitForEvent("filechooser")
+    await page.getByRole("menuitem", { name: "Files from this computer" }).click()
+    await (await chooser).setFiles(file)
+    await expect(film.locator(".tl-clip")).toHaveCount(1)
+    await shots.snap(page, "placed")
     health.assertClean("at the end")
   } finally {
     await page.close()

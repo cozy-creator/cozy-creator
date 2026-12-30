@@ -440,6 +440,13 @@
   width: 18px;
   height: 18px;
 }
+.tl-lost {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--bad);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .tl-bar .tl-zoom-step {
   min-width: 40px;
   padding: 4px 8px;

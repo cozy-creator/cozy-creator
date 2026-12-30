@@ -1,6 +1,6 @@
 // An Edit as the box holds it: clips end to end on one track, every point a whole frame at the edit's rate. No gaps and no overlaps
 // can be written, since a clip has no place of its own: where it sits is the sum of what's before it. Time runs left to right at one scale.
-import type { Clip, ClipNow } from "../../api/calcifer"
+import type { Asset, Clip, ClipNow } from "../../api/calcifer"
 import type { CanvasStore } from "../CanvasStore"
 import { baseOf, frameParts, frameRate, framesIn } from "../ranges"
 import { shownOf, valueIn } from "../shown"
@@ -11,6 +11,7 @@ export const STILL_S = 3
 /** How long a video is asked for when its box doesn't say. */
 const PLANNED_S = 5
 const UNMADE = "no version yet"
+export const GONE = "no longer in the project"
 
 /** `planned`: a video that isn't made yet stands there for as long as its box asks for. The film goes on without it. */
 type Planned = ClipNow & { planned?: number }
@@ -176,11 +177,26 @@ export function clipOf(store: CanvasStore, name: string, fps: number): ClipNow |
   }
 }
 
+/** The files the film of `asset`'s cut would be put together from now, when its newest film is of others: a shot has got its take, a clip another one.
+ *  Empty: that film is what the Timeline plays, or it's being made. */
+export function filmOwed(asset: Asset | undefined): string {
+  const files = (clips: ClipNow[] | undefined) => (clips ?? []).flatMap((clip) => (clip.missing ? [] : (clip.sha256 ?? []))).join(" ")
+  const now = files(asset?.timeline?.tracks[0]?.clips)
+  if (!now || asset?.standing === "making") return ""
+  const newest = (asset?.prefixes ?? []).filter((version) => version.main).sort((a, b) => b.number - a.number)[0]
+  const made = newest?.timeline?.tracks[0]?.clips
+  // A file that couldn't be read then would be left out again.
+  if (made?.some((clip) => clip.missing && clip.missing !== UNMADE && clip.missing !== GONE)) return ""
+  return files(made) === now ? "" : now
+}
+
 /** `clips` as they're read, each that isn't made yet with the length its box asks for. */
 export const withPlans = (store: CanvasStore, clips: ClipNow[], fps: number): ClipNow[] =>
   clips.map((clip) => {
-    const box = clip.missing === UNMADE ? store.get(boxOf(clip)) : undefined
-    if (box?.asset?.kind !== "video") return clip
+    if (clip.missing !== UNMADE) return clip
+    const box = store.get(boxOf(clip))
+    if (!box) return { ...clip, missing: GONE }
+    if (box.asset?.kind !== "video") return clip
     const seconds = Number(valueIn(box, "duration_s") ?? valueIn(box, "duration")) || PLANNED_S
     return { ...clip, planned: Math.max(1, Math.round(seconds * fps)) } as Planned
   })

@@ -1,4 +1,4 @@
-import { type PointerEvent, type RefObject, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { type KeyboardEvent, type PointerEvent, type RefObject, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import type { ClipNow, Tool } from "../../api/calcifer"
 import { type AssetsView, loadAssetsView, saveAssetsView } from "../../app/view"
 import { Icon } from "../../ui/Icon"
@@ -34,9 +34,7 @@ export interface Held {
 }
 
 /** What the project has to put on the Timeline `name`, each as its box shows it now. */
-function heldOf(store: CanvasStore, name: string, tools: Map<string, Tool>, clips: ClipNow[]): Held[] {
-  const uses = new Map<string, number>()
-  for (const clip of clips) uses.set(nameKey(boxOf(clip)), (uses.get(nameKey(boxOf(clip))) ?? 0) + 1)
+export function heldOf(store: CanvasStore, name: string, tools: Map<string, Tool>): Held[] {
   return projectMediaCandidates({
     names: store.takenBesides(name),
     kindOf: (one) => store.kindOf(one, name),
@@ -55,10 +53,21 @@ function heldOf(store: CanvasStore, name: string, tools: Map<string, Tool>, clip
       at: Math.max(0, ...(view.asset.prefixes ?? []).map((take) => take.created_at_ms ?? 0)),
       x: pose?.x ?? 0,
       y: pose?.y ?? 0,
-      used: uses.get(nameKey(view.localName)) ?? 0,
+      used: 0,
     }]
   })
 }
+
+/** Changes when any box besides `name` comes, goes, or has other words or another take. */
+const stateOf = (store: CanvasStore, name: string) =>
+  store
+    .takenBesides(name)
+    .map((one) => {
+      const view = store.get(one)
+      const shown = view && shownOf(view)
+      return `${one} ${view?.asset?.etag} ${shown?.sha256} ${shown?.duration_ms}`
+    })
+    .join("\n")
 
 const ORDERS: Record<AssetsView["order"], { said: string; by(a: Held, b: Held): number }> = {
   newest: { said: "Newest", by: (a, b) => b.at - a.at },
@@ -74,18 +83,26 @@ export function listed(all: Held[], typed: string, view: AssetsView): Held[] {
     .sort(ORDERS[view.order].by)
 }
 
+/** `pointed`: by a click, not by the keys. */
+type Add = (name: string, pointed: boolean) => void
+
 /** What the project has for the Timeline `name`: dragged onto it, or put behind the selected clip by a click. Files from the computer come in here
  *  too, each a box of its own. */
-export function AssetsPanel({ name, clips, open, toggle, first, onAdd, onNewShot }: { name: string; clips: ClipNow[]; open: boolean; toggle(): void; first: RefObject<HTMLButtonElement | null>; onAdd(name: string): void; onNewShot(): void }) {
+export function AssetsPanel({ name, clips, open, toggle, panel, onKeyDown, onAdd, onNewShot }: { name: string; clips: ClipNow[]; open: boolean; toggle(): void; panel: RefObject<HTMLElement | null>; onKeyDown(event: KeyboardEvent): void; onAdd: Add; onNewShot(): void }) {
   const store = useCanvasStore()
-  const names = useSignal(store.names)
   const landed = useSignal(store.filesChanged)
+  const state = useSyncExternalStore(store.sceneRevision.subscribe, () => (open ? stateOf(store, name) : ""))
   const tools = useSignal(store.tools)
   const [typed, setTyped] = useState("")
   const [view, setView] = useState(() => loadAssetsView(store.projectId))
   const files = useRef<HTMLInputElement>(null)
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `names` and `landed` say that boxes or their files changed
-  const all = useMemo(() => (open ? heldOf(store, name, tools, clips) : []), [open, store, name, tools, clips, names, landed])
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `state` and `landed` say that boxes or their files changed
+  const held = useMemo(() => (open ? heldOf(store, name, tools) : []), [open, store, name, tools, state, landed])
+  const all = useMemo(() => {
+    const uses = new Map<string, number>()
+    for (const clip of clips) uses.set(nameKey(boxOf(clip)), (uses.get(nameKey(boxOf(clip))) ?? 0) + 1)
+    return held.map((one) => ({ ...one, used: uses.get(nameKey(one.name)) ?? 0 }))
+  }, [held, clips])
   const shown = useMemo(() => listed(all, typed, view), [all, typed, view])
   const change = (next: Partial<AssetsView>) => {
     setView({ ...view, ...next })
@@ -104,7 +121,7 @@ export function AssetsPanel({ name, clips, open, toggle, first, onAdd, onNewShot
   }
   if (!open)
     return (
-      <div className="tl-assets folded canvas-control">
+      <div className="tl-assets folded canvas-control" onKeyDown={onKeyDown}>
         <button type="button" className="tb" aria-expanded={false} aria-label="Assets" title="Assets" onClick={toggle}>
           <Icon name="picture" />
         </button>
@@ -116,7 +133,7 @@ export function AssetsPanel({ name, clips, open, toggle, first, onAdd, onNewShot
     </button>
   )
   return (
-    <section className="tl-assets canvas-control" aria-label="Assets" style={{ width: view.width }}>
+    <section ref={panel} className="tl-assets canvas-control" aria-label="Assets" style={{ width: view.width }} onKeyDown={onKeyDown}>
       <header>
         <b>Assets</b>
         <select aria-label="Sort assets" value={view.order} onChange={(event) => change({ order: event.target.value as AssetsView["order"] })}>
@@ -160,14 +177,14 @@ export function AssetsPanel({ name, clips, open, toggle, first, onAdd, onNewShot
           Not used
         </button>
       </div>
-      <List shown={shown} first={first} onAdd={onAdd} none={all.length ? "Nothing found" : "Nothing here yet"} />
+      <List shown={shown} onAdd={onAdd} none={all.length ? "Nothing found" : "Nothing here yet"} />
       <i className="tl-widen" onPointerDown={widen} />
     </section>
   )
 }
 
 /** Only the rows in view are drawn, so only their pictures are asked for. */
-function List({ shown, first, onAdd, none }: { shown: Held[]; first: RefObject<HTMLButtonElement | null>; onAdd(name: string): void; none: string }) {
+function List({ shown, onAdd, none }: { shown: Held[]; onAdd: Add; none: string }) {
   const box = useRef<HTMLDivElement>(null)
   const [seen, setSeen] = useState({ top: 0, width: 0, height: 0 })
   useLayoutEffect(() => {
@@ -194,17 +211,17 @@ function List({ shown, first, onAdd, none }: { shown: Held[]; first: RefObject<H
       <div style={{ position: "relative", height: seen.width ? Math.ceil(shown.length / across) * row : 0 }}>
         {shown.slice(from, to).map((one, n) => {
           const at = from + n
-          return <One key={one.name} {...one} button={at === 0 ? first : undefined} onAdd={onAdd} style={{ width, transform: `translate(${(at % across) * (width + GAP)}px, ${Math.floor(at / across) * row}px)` }} />
+          return <One key={one.name} {...one} onAdd={onAdd} style={{ width, transform: `translate(${(at % across) * (width + GAP)}px, ${Math.floor(at / across) * row}px)` }} />
         })}
       </div>
     </div>
   )
 }
 
-function One({ name, shown, used, button, onAdd, style }: Held & { button?: RefObject<HTMLButtonElement | null>; onAdd(name: string): void; style: { width: number; transform: string } }) {
+function One({ name, shown, used, onAdd, style }: Held & { onAdd: Add; style: { width: number; transform: string } }) {
   const { on, hover } = usePreview(shown.field === "video" && !onlyHere(shown.sha256))
   return (
-    <button ref={button} type="button" className="tl-one" data-name={name} title={name} style={style} onPointerDownCapture={(event) => carryOnMove(event.nativeEvent, { name }, event.currentTarget)} onClick={() => onAdd(name)}>
+    <button type="button" className="tl-one" data-name={name} title={name} style={style} onPointerDownCapture={(event) => carryOnMove(event.nativeEvent, { name }, event.currentTarget)} onClick={(event) => onAdd(name, event.detail > 0)}>
       <span className="tl-one-picture" {...hover}>
         <Thumb sha256={shown.sha256} cardWidth={128} />
         {on && <Preview sha256={shown.sha256} />}
