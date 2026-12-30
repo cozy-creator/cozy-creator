@@ -1597,13 +1597,37 @@ fn original(store: &crate::store::Store, id: &str, dir: &FsPath) -> Option<crate
 /// `original`, or the project open or let go here by `id` where it is now, which the index may have let go or not have followed: its name and folder.
 /// None for that project itself, moved to `dir`: what lies where it was is the copy.
 fn copied_from(api: &Api, id: &str, dir: &FsPath) -> Option<(String, PathBuf)> {
-    let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
-    let let_go = || api.projects.left.lock().expect("left lock").get(id).cloned().flatten().map(|(_, to)| to);
-    let now = open.as_ref().and_then(|open| moved_to(api, open)).or_else(|| let_go().filter(|at| holds(at, id)));
+    let (open, now) = followed_to(api, id);
     if now.as_ref().is_some_and(|at| same_folder(at, dir)) { return None; }
     if let Some(known) = original(api.calcifer.store(), id, dir) { return Some((known.name, known.path)); }
     let at = now.or_else(|| open.map(|open| open.root.clone()))?;
     (!same_folder(&at, dir) && holds(&at, id)).then(|| (folder_name(&at), at))
+}
+
+/// Refused: plain project `id`, in `dir`, which the index has in another folder that can't be read now. Opened as that one it would take its
+/// place, though it may be a copy; as a copy it would lose its id, though it may be that one. Asked once `copied_from` found no original: one
+/// that's there by now couldn't be read then.
+fn sure_of_original(api: &Api, id: &str, dir: &FsPath) -> Result<(), Error> {
+    let Some(known) = api.calcifer.store().known_project(id).map_err(|e| Error::internal("calcifer_store", e.to_string()))? else { return Ok(()) };
+    let at = &known.path;
+    // The project itself, moved: what lies where it was isn't touched.
+    if same_folder(at, dir) || known.seen.is_at(dir) || followed_to(api, id).1.is_some_and(|now| same_folder(&now, dir)) { return Ok(()); }
+    let ways = match known.seen.look(at) {
+        Look::Away => "Connect its drive. If it's gone for good, remove it from the list under Projects, then open this one.",
+        Look::There if (if vault::encrypted(at) { vault::kept_in_keybag(at) } else { kept_identity(at) }).is_none_or(|(held, _)| held == id) =>
+            "Open that one first, then this one again. Only if it can't be opened any more, move its folder away to go on with this one in its place.",
+        _ => return Ok(()),
+    };
+    let said = format!("This is a copy of the project in {}, which can't be read now.", at.display());
+    Err(Error::new(Kind::Conflict, "project_copy", said).remedy(ways))
+}
+
+/// Project `id` as it's open, if it is, and where it is now if it was moved while it was at work.
+fn followed_to(api: &Api, id: &str) -> (Option<Arc<Project>>, Option<PathBuf>) {
+    let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
+    let let_go = || api.projects.left.lock().expect("left lock").get(id).cloned().flatten().map(|(_, to)| to);
+    let now = open.as_ref().and_then(|open| moved_to(api, open)).or_else(|| let_go().filter(|at| holds(at, id)));
+    (open, now)
 }
 
 /// Whether `at` leads to `dir` itself: a symlink, a second mount, its name in another case.
@@ -1688,7 +1712,10 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     }
     let (id, copy_of) = match &kept {
         Some((id, _)) => match copied_from(api, id, &logical) {
-            None => (id.clone(), None),
+            None => {
+                if !encrypted { sure_of_original(api, id, &logical)?; }
+                (id.clone(), None)
+            }
             Some(original) => (fresh_id(), Some(original)),
         },
         None => return Err(Error::new(Kind::Validation, "project_identity", format!("{} has no project id, so Cozy can't open it as a project.", dir.join(db::DB).display()))),

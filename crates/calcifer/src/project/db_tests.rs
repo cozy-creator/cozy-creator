@@ -770,6 +770,21 @@ fn of_two_that_make_a_projects_secret_at_once_one_does() {
         each.into_iter().map(|one| one.join().unwrap()).collect()
     });
     assert_eq!(made.len(), 1);
+
+    // Another project's is never replaced, nor taken for none.
+    let mut conn = open(path).unwrap();
+    let kept = |conn: &Connection| meta(conn, "store_secret");
+    let before = kept(&conn);
+    let tx = conn.transaction().unwrap();
+    assert!(store_secret(&tx, "project-another").is_err() && make_store_secret(&tx, "project-another").is_err());
+    tx.commit().unwrap();
+    assert!(before.is_some() && kept(&conn) == before);
+    // Renamed, it keeps it. A copy, which gets another id, has its original's no more.
+    let id = identity(&conn).unwrap().0;
+    set_identity(&mut conn, path, &id, "renamed", None).unwrap();
+    assert_eq!(kept(&conn), before);
+    set_identity(&mut conn, path, "project-another", "copy", None).unwrap();
+    assert_eq!(kept(&conn), None);
 }
 
 /// `ROWS_FORM` changes with what a build reads in a document, or a later one would take rows for all there is that lack what it knows: here

@@ -56,6 +56,12 @@ impl Seen {
     /// says when it was made: FAT's never does.
     fn proves(&self, n: usize) -> bool { n + 1 < self.0.len() || self.0[n].1 != 0 }
 
+    /// Whether `root` is the very folder that was seen, wherever it is now, its drive mounted somewhere else too: never a copy of it.
+    pub(crate) fn is_at(&self, root: &Path) -> bool {
+        let (Some(Folder(was, made)), Some(Folder(is, now))) = (self.0.first(), Folder::at(root)) else { return false };
+        was.ino == is.ino && *made == now && (now != 0 || was.dev == is.dev)
+    }
+
     /// Whether the project last seen so is at `root`.
     pub(crate) fn look(&self, root: &Path) -> Look {
         if vault::keeps_index(root) { return Look::There; }
@@ -124,5 +130,13 @@ mod tests {
         assert_eq!((seen.look(&root), drive.look(&root)), (Look::Gone, Look::Gone));
         fs::rename(&root, films.join("film_2")).unwrap();
         assert_eq!((seen.look(&root), drive.look(&root)), (Look::Gone, Look::Gone));
+
+        // Moved, it's the same one, also where its drive has another number now. A copy isn't.
+        let (moved, copy) = (films.join("film_2"), films.join("copy"));
+        fs::create_dir(&copy).unwrap();
+        assert!(seen.is_at(&moved) && !seen.is_at(&copy) && !seen.is_at(&root) && !Seen::default().is_at(&moved));
+        let Folder(id, made) = seen.0[0];
+        let elsewhere = |made| Seen(vec![Folder(FileId { dev: id.dev + 1, ..id }, made)]);
+        assert_eq!((elsewhere(made).is_at(&moved), elsewhere(made + 1).is_at(&moved)), (made != 0, false));
     }
 }
