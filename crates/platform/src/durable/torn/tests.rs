@@ -1452,7 +1452,7 @@ fn a_save_that_may_be_there_in_part_is_left_out_if_the_owner_agrees() {
     let as_they_were = [root("c"), root("d")];
     let edit = tables.map(|table| format!("UPDATE {table} SET up = 1;")).concat();
     writer.execute_batch(&format!("BEGIN; {edit} UPDATE c SET up = 0; UPDATE d SET up = 0; COMMIT")).unwrap();
-    let was = Was::of(&from);
+    let mut was = Was::of(&from);
     let ups = |database: &Connection| -> i64 {
         assert_eq!(found(database).unwrap(), 0);
         database.query_row("SELECT a.up + b.up + c.up + d.up + e.up FROM a, b, c, d, e", [], |row| row.get(0)).unwrap()
@@ -1463,13 +1463,19 @@ fn a_save_that_may_be_there_in_part_is_left_out_if_the_owner_agrees() {
             agrees
         }))
     };
-    was.put(&to);
-    tear(&to, 1);
-    was.stays(&to, HAS);
-    assert!(open_if(false).unwrap_err().to_string().contains(HAS));
-    was.is(&to);
-    let database = open_if(true).unwrap();
-    assert_eq!((ups(&database), was.is_kept(&to, 1).saves), (0, Some(1)));
+    // Its end is lost too the second time: then nothing in the log says which build wrote it.
+    for ends in [true, false] {
+        if !ends {
+            was.log[32 + 4 * PAGE as usize..].fill(0);
+        }
+        was.put(&to);
+        tear(&to, 1);
+        was.stays(&to, HAS);
+        assert!(open_if(false).unwrap_err().to_string().contains(HAS));
+        was.is(&to);
+        let database = open_if(true).unwrap();
+        assert_eq!((ups(&database), was.is_kept(&to, 1).saves), (0, Some(1)), "{ends}");
+    }
 }
 
 /// A checkpoint copied two saves, and a third came behind it, which changed a lower page. That the database doesn't have that one says nothing of

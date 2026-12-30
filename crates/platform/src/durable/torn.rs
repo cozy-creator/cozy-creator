@@ -428,9 +428,11 @@ impl Log {
                 && !there.is_empty()
                 && readable.all(|(at, byte)| self.is_torn(&(at..at + 1)) || self.bytes[at] == *byte)
         };
+        let saved: BTreeMap<_, _> = pages.iter().copied().collect();
+        // Whether the database, which has these pages of what is lost, has no more of it than that.
+        let agree = |has: &[u32]| agrees.is_some_and(|agrees| self.without(database, ends, step, &saved).is_some_and(|left| agrees(&left, has)));
         if self.is_ours(step) {
             let has = |number: u32, at: usize| !self.is_torn(&(at..at + page)) && has(number, at);
-            let saved: BTreeMap<_, _> = pages.iter().copied().collect();
             // Whether the database surely has this page otherwise than the log does at each of these places, as far as those can be read. Of
             // one that a checkpoint was writing nothing is sure.
             let differs = |number: u32, all: &[usize]| match there(number) {
@@ -442,8 +444,7 @@ impl Log {
                 None => u64::from(number) * page as u64 > size,
             };
             let lost = self.lost(ends, first.start, step, &has, &saved, &differs);
-            let agree = || agrees.is_some_and(|agrees| self.without(database, ends, step, &saved).is_some_and(|left| agrees(&left, &lost.has)));
-            if lost.doubt && !agree() {
+            if lost.doubt && !agree(&lost.has) {
                 return refused(torn, HAS);
             }
             return Ok(Some((ends, lost.saves)));
@@ -537,10 +538,8 @@ impl Log {
         // One that can't be read may be what an earlier build copied from memory as the power went.
         let unread =
             |number: u32| u64::from(number) * page as u64 <= size && there(number).is_none();
-        if lost
-            .into_iter()
-            .any(|(number, at)| has(number, at) || unread(number))
-        {
+        let there: Vec<_> = lost.iter().filter(|(number, at)| has(*number, *at)).map(|(number, _)| *number).collect();
+        if lost.iter().any(|(number, _)| unread(*number)) || !there.is_empty() && !agree(&there) {
             return refused(torn, HAS);
         }
         Ok(Some((ends, Some(most))))
