@@ -64,7 +64,10 @@ export function FilmActions({ name, asset, clips, film: looked, settled, setting
   const goes = useSignal(exports).has(store.idOf(name)!)
   const view = store.get(name)
   const why = view && whyFailed(view)
-  const film = looked ?? (settled && asset.standing !== "making" ? filmOf(asset, lookOf(asset.timeline)) : undefined)
+  const look = settled ? lookOf(asset.timeline) : undefined
+  const stands = look === undefined ? undefined : filmOf(asset, look)
+  // One that's elsewhere is put together here. An older cut can't be: that's said.
+  const film = looked ?? (stands?.main.absent ? undefined : stands)
   const without = lacks(clips)
   const unread = leftOut(film, asset)
   const left = [...new Set(clips.filter((clip) => clip.missing).map(boxOf))]
@@ -98,7 +101,7 @@ export function FilmActions({ name, asset, clips, film: looked, settled, setting
             {settings}
             {without.length > 0 && <p role="note" className="tl-lacks">{without.join(" ")} Without {are(left, "it", "them")} the film goes straight on to what follows.</p>}
             {unread.length > 0 && <p role="note" className="tl-lacks">{unread.join(". ")}.</p>}
-            <button type="button" className="run canvas-control" disabled={goes} onClick={() => void exportFilm(store, client, name, film)}>
+            <button type="button" className="run canvas-control" disabled={goes} onClick={() => void exportFilm(store, client, name, { film, look })}>
               <Icon name="download" />
               {goes ? "Putting it together" : left.length ? `Export without ${many(left, "clips")}` : "Save the film"}
             </button>

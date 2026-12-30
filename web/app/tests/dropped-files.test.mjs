@@ -253,12 +253,15 @@ describe("While a dropped file is on its way to Calcifer", () => {
     const joined = { number: 1, prefix: "f", timeline, main: { ...main, field: "video", path: "files/film.mp4" } }
     const broken = (message) => ({ kind: "failed", code: "ffmpeg", message })
     let exporting, exports, moving, answers, saved
-    const press = () => void exporting.exportFilm(store, { file: (_, path) => path, download: (path, name) => saved.push(`${name}: ${path}`) }, "film")
+    let lookOf
+    const cut = (...clips) => ({ fps: 24, tracks: [{ clips: clips.map((sha256) => ({ clip: `<${sha256}>`, sha256 })) }] })
+    const press = (what = { look: lookOf(timeline) }) => void exporting.exportFilm(store, { file: (_, path) => path, download: (path, name) => saved.push(`${name}: ${path}`) }, "film", what)
     const row = () => moving.get().map(({ kind, subject }) => `${kind} ${subject}`)
     const said = () => answers.get().map(({ words }) => words)
     beforeEach(async () => {
       exporting = await load("canvas/timeline/exportFilm")
       ;({ exports } = exporting)
+      ;({ lookOf } = await load("canvas/timeline/model"))
       ;({ moving } = await load("api/moving"))
       ;({ answers } = await load("ui/inPlace"))
       answers.set([])
@@ -313,6 +316,73 @@ describe("While a dropped file is on its way to Calcifer", () => {
       await settled(150)
       assert.match(said()[0] ?? "", /There's no room on this disk/)
       assert.deepEqual([saved, row()], [[], []])
+    })
+
+    it("saves the cut that was asked for, though the timeline is changed while it's put together", async () => {
+      press()
+      await settled()
+      read([film({ standing: "making" })])
+      read([film({ standing: "making", timeline: cut("net") })])
+      assert.deepEqual(saved, [])
+      read([film({ standing: "making", timeline: cut("net"), prefixes: [joined] })])
+      await settled()
+      assert.deepEqual([saved, said(), row(), sent], [["film: files/film.mp4"], [], [], ["render film"]])
+    })
+
+    it("ends in a word when the cut that was asked for was never put together", async () => {
+      press()
+      await settled()
+      read([film({ standing: "making", timeline: cut("net") })])
+      read([film({ standing: "current", timeline: cut("net"), prefixes: [{ ...joined, timeline: cut("net") }] })])
+      await settled()
+      assert.match(said().join(), /film wasn't exported: It was changed before this film was put together/)
+      assert.deepEqual([saved, row(), exports.get().size], [[], [], 0])
+    })
+
+    it("ends in a word when it's changed again before the second join", async () => {
+      press()
+      await settled()
+      read([film({ standing: "missing" })])
+      await settled()
+      assert.deepEqual(sent, ["render film", "render film"])
+      read([film({ standing: "missing", timeline: cut("boat", "net") })])
+      await settled()
+      assert.match(said().join(), /It was changed before this film was put together/)
+      assert.deepEqual([saved, row()], [[], []])
+    })
+
+    it("takes the cut with what was still being saved at the press", async () => {
+      const saving = Promise.withResolvers()
+      const { patchAsset } = client
+      client.patchAsset = async (...asked) => (await saving.promise, patchAsset(...asked))
+      store.setField("film", "framing", "fit")
+      press({})
+      read([film({ prefixes: [joined] })])
+      await settled()
+      assert.deepEqual([saved, row()], [[], ["edit film"]], "the film from before the change isn't it")
+      saving.resolve()
+      await settled(150)
+      const timeline = { ...cut("boat"), framing: "fit" }
+      read([film({ standing: "current", timeline, fields: { framing: "fit" }, prefixes: [joined, { ...joined, number: 2, timeline, main: { ...joined.main, path: "files/fit.mp4" } }] })])
+      await settled()
+      assert.deepEqual([saved, said(), row()], [["film: files/fit.mp4"], [], []])
+    })
+
+    it("doesn't save another film for one whose file is elsewhere", async () => {
+      press({ film: { ...joined, main: { ...joined.main, absent: true, machine: "studio" } }, look: lookOf(timeline) })
+      await settled()
+      assert.match(said().join(), /film wasn't exported: Its file is on studio/)
+      assert.deepEqual([saved, sent, row()], [[], [], []])
+    })
+
+    it("says that its project was closed meanwhile, and no name of it", async () => {
+      press()
+      await settled()
+      store.retire()
+      await settled()
+      assert.deepEqual(said(), ["A film wasn't exported: its project was closed before it was put together"])
+      assert.equal(answers.get()[0].project, "", "seen whatever is open")
+      assert.deepEqual([saved, row(), exports.get().size], [[], [], 0])
     })
 
     it("says nothing when its person stops it in the queue", async () => {
