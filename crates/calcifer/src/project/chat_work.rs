@@ -30,7 +30,7 @@ use tracing::warn;
 use super::{
     Terms, Project, Walk,
     apply::RACED,
-    begin,
+    assistant, begin,
     chat::{self, Did, Looked, Turn},
     chat_asked::Asked,
     folder::{Ask, Folder, Lock, Pending, Target, WalkFile},
@@ -305,11 +305,22 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         return failed(&Error::new(Kind::Validation, "function_call", said));
     }
     if functions::asks(&call.name) {
-        let wants = doing.asks.unwrap_or_else(|| Wants { what: functions::meant(&call.name, &arguments), ..Wants::default() });
+        let wants = doing.asks.clone().unwrap_or_else(|| Wants { what: functions::meant(&call.name, &arguments), ..Wants::default() });
         // Their no stands until they write again.
         if wants.of.values().any(|name| refused.contains(&(call.name.clone(), name_key(name)))) {
             let output = format!("Not done: the person said no to this: {}. They weren't asked again.", wants.what);
             return keep(project, answer, &call.id, did(Did::failed(output, "Not asked again: you said no"))).map(|_| true);
+        }
+        let takes = wants.takes.values().map(|n| *n as usize).sum();
+        if assistant::unasked(api, project, name, answer, takes)? {
+            return match done(api, project, name, answer, call, doing, None, &did).await {
+                // Planned otherwise by now: it's worked out again.
+                Err(error) if matches!(&*error.code, functions::CHANGED | super::PLAN_CHANGED) => Err(Error::new(Kind::Conflict, RACED, error.message.clone())),
+                Err(error) if error.code == GONE => Ok(true),
+                Err(error) if passes(&error) => Err(error),
+                Err(error) => failed(&error),
+                Ok(()) => Ok(true),
+            };
         }
         project.folder.act(|| match owed(project, answer, call, false)? {
             true => waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::Yes { wants, given: given(call) } })),

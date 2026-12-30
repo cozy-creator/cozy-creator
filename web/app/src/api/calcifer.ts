@@ -416,7 +416,11 @@ enhancing?: EnhancingNow | null,
 /**
  * Its chat with Qwen4 about its timeline, once somebody has written there.
  */
-director?: DirectorNow | null, };
+director?: DirectorNow | null,
+/**
+ * The project's conversation with its assistant, which the canvas doesn't show.
+ */
+assistant?: boolean, };
 
 /**
  * What `DELETE /v1/projects/{id}/assets/{name}` took, and where its box sat: undo puts it back, its versions with it.
@@ -498,6 +502,41 @@ seq: number,
  * These boxes are at least as new as this event; what a later one says of them is newer.
  */
 covered?: ProjectEventCursor | null, };
+
+/**
+ * `GET /v1/projects/{id}/assistant`.
+ */
+export type AssistantNow = {
+/**
+ * Its box, once somebody has written to it: the row marked `assistant`.
+ */
+name?: string | null, tool: string,
+/**
+ * What a person calls it: `Qwen4`.
+ */
+title: string,
+/**
+ * Why it can't answer now, and what helps. A message sent all the same waits in line until it can.
+ */
+cannot?: ErrorBody | null, };
+
+/**
+ * `POST /v1/projects/{id}/assistant`: a message to the project's assistant, answered with all that wait in line (`MessageNow`). It goes on from
+ * the end of the one conversation there is, once what's before it is done.
+ */
+export type AssistantSay = {
+/**
+ * The id its asker makes for the take that will answer it (`Runs::takes`).
+ */
+take: string, text: string,
+/**
+ * What of it was pasted, as `Runs::pasted`.
+ */
+pasted?: Array<[number, number]>, at?: LookedAt | null,
+/**
+ * The machines that may answer it, as `Runs::on`. It rents none.
+ */
+on: Array<On>, };
 
 /**
  * A booting rental's acquisition attempt: the first is 1. `state` is the Hub's: obligated or
@@ -738,7 +777,7 @@ did?: string,
 /**
  * It did nothing: `did` says so.
  */
-failed?: boolean, };
+failed?: boolean, made?: Array<Made>, };
 
 /**
  * `GET /v1/projects/{id}/canvas`: each element's row, by name. A name with no row isn't listed, and the page places it.
@@ -1885,6 +1924,27 @@ export type LocalCode = { tree: Digest,
 at?: string, };
 
 /**
+ * What a person was looking at as they wrote to the assistant, all of it by id.
+ */
+export type LookedAt = {
+/**
+ * The box in sight. None: the canvas, or one of a kind of its own.
+ */
+box?: string | null,
+/**
+ * A take of it, or a draft.
+ */
+take?: string | null,
+/**
+ * From 0.
+ */
+segment?: number | null,
+/**
+ * Boxes chosen on the canvas.
+ */
+selected?: Array<string>, };
+
+/**
  * One machine as Calcifer knows it: its kind, state, address, rental, latest status and runs.
  */
 export type Machine = {
@@ -2240,6 +2300,23 @@ gpu_memory_limit?: number | null,
 mode?: MachineMode | null, };
 
 /**
+ * A box that a chat's call made or changed, or rendered.
+ */
+export type Made = {
+/**
+ * Its id, which a rename leaves.
+ */
+box: string,
+/**
+ * What it was called then.
+ */
+name: string,
+/**
+ * The takes it started, by id.
+ */
+takes?: Array<string>, };
+
+/**
  * The file people mean by a version, and what is measured of it so far.
  */
 export type MainFile = {
@@ -2348,6 +2425,10 @@ cut?: boolean,
  * The turn it goes on from: an answer's id, there or under way, or the take of the message before it.
  */
 after?: string | null,
+/**
+ * What its person was looking at.
+ */
+at?: LookedAt | null,
 /**
  * It isn't asked until a person says so (`MessageChange::send`): what it waited for was stopped or failed, or the project was locked.
  */
@@ -3348,7 +3429,11 @@ pasted?: Array<[number, number]>,
 /**
  * What the calls of the answer it goes on from returned.
  */
-returned?: Array<Returned>, };
+returned?: Array<Returned>,
+/**
+ * What its person was looking at.
+ */
+at?: LookedAt | null, };
 
 /**
  * One thing a project has to do: running, with its run's number once it has one, else queued.

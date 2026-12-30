@@ -137,6 +137,7 @@ fn call(id: &str, name: &str, args: Value) -> Called {
         own: true,
         did: String::new(),
         failed: false,
+        made: vec![],
     }
 }
 

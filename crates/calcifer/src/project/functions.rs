@@ -15,7 +15,7 @@ use api::{
     calcifer::{
         Agreed, On,
         node::{self, Apply, Said},
-        project::{Asked, FunctionCall, FunctionDid, FunctionFile, Job, JobState},
+        project::{Asked, FunctionCall, FunctionDid, FunctionFile, Job, JobState, Made},
         tool::{PLATFORM, Tool},
     },
     error::{Error, Kind},
@@ -34,7 +34,7 @@ use tracing::warn;
 use super::{
     Project, Terms,
     apply::{self, Worked},
-    assets,
+    assets, assistant,
     chat::{Did, Looked, Saw},
     folder::{self, Ask, NodeSnapshot},
     format::{self, TEXT},
@@ -66,6 +66,8 @@ const ONE: usize = 24 * 1024;
 const BEGINS: usize = 80;
 /// How many boxes a question names beside it.
 const NAMED: usize = 100;
+/// How a list of them begins.
+pub(super) const BOXES_NOW: &str = "[The project's boxes now";
 /// The most new takes of each box one call makes.
 const TAKES: u32 = 8;
 const ABOUT: [&str; 2] = ["description", TEXT];
@@ -220,14 +222,16 @@ pub(super) fn theirs(tools: &mut Value) -> Vec<Value> {
     listed.map(|listed| listed.retain(|held| !held.is_string())).and_then(|()| tools["functions"].as_array().cloned()).unwrap_or_default()
 }
 
-/// `payload`, a chat box's call of its model, which takes the fields `accepts`, as every chat on a canvas sends it: where it is, before its
+/// `payload`, a chat box's call of its model, which takes the fields `accepts`, as every chat on a canvas sends it: where it is and what it can do
+/// there (the project's assistant is told otherwise), before its
 /// own System text, and Cozy's functions before its app's. Which of Cozy's those are: none if its model calls no functions, nor one that its
 /// app has another of by that name. When no person asked (`asked`), it never has to call something, or it would never end.
-pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<String>, asked: bool) -> BTreeSet<String> {
+pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<String>, asked: bool, assistant: bool) -> BTreeSet<String> {
     let calls = accepts.contains(FIELD);
     if accepts.contains(SYSTEM) {
         let own = payload.get(SYSTEM).and_then(Value::as_str).unwrap_or_default().trim();
-        let said = [HERE, if calls { ABLE } else { UNABLE }, MATERIAL, own].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+        let (here, able) = if assistant { (assistant::HERE, assistant::ABLE) } else { (HERE, ABLE) };
+        let said = [here, if calls { able } else { UNABLE }, MATERIAL, own].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
         payload.insert(SYSTEM.into(), said.into());
     }
     if !calls {
@@ -845,6 +849,7 @@ impl Doing {
                     worked.write(project)?;
                     let (id, etag) = folder.reading_boxes(|written| written.get(name).map(|held| (held.id.clone(), held.etag())))?.unwrap_or_default();
                     let left = unsure.clone().unwrap_or_default();
+                    did.made = vec![Made { box_id: id.clone(), name: name.clone(), takes: vec![] }];
                     did.saw = Some(Saw { name: name.clone(), id, etag: if unsure.is_some() { etag } else { String::new() }, rev: None, only: None, left });
                 }
                 Then::Delete { name, id, etag } => {
@@ -885,11 +890,20 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
         }
     };
     let lines: Vec<String> = jobs.iter().map(said).chain(started.said.iter().cloned()).collect();
+    // By each box's id: it may have another name by now.
+    let mut of: Vec<Made> = vec![];
+    for job in &jobs {
+        let id = folder.reading_boxes(|written| written.get(&job.asset).map(|held| held.id.clone()))?.unwrap_or_default();
+        match of.iter_mut().find(|made| made.box_id == id) {
+            Some(made) => made.takes.push(job.id.clone()),
+            None => of.push(Made { box_id: id, name: job.asset.clone(), takes: vec![job.id.clone()] }),
+        }
+    }
     let mut made: Vec<&str> = jobs.iter().filter(|job| job.state == JobState::Done).map(|job| job.asset.as_str()).collect();
     made.dedup();
     Ok(Some(match made.is_empty() {
-        true => Did::failed(lines.join("\n"), "Couldn't render"),
-        false => Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), ..Did::default() },
+        true => Did { made: of, ..Did::failed(lines.join("\n"), "Couldn't render") },
+        false => Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), made: of, ..Did::default() },
     }))
 }
 
@@ -1137,17 +1151,17 @@ fn names_now(folder: &folder::Folder) -> Result<String, Error> {
         0 => String::new(),
         more => format!(", and {more} more that list_boxes lists"),
     };
-    Ok(format!("[The project's boxes now: {named}{more}]"))
+    Ok(format!("{BOXES_NOW}: {named}{more}]"))
 }
 
 /// A box's own words, else its prompt, else its description.
-fn words_of(view: &nodes::View) -> &str {
+pub(super) fn words_of(view: &nodes::View) -> &str {
     let prompt = view.fields.get("prompt").and_then(Value::as_str);
     [view.text.as_deref(), prompt, Some(&view.description)].into_iter().flatten().find(|words| !words.trim().is_empty()).unwrap_or_default()
 }
 
 /// How `words` begin, on one line.
-fn begins(words: &str) -> String {
+pub(super) fn begins(words: &str) -> String {
     let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
     let end = line.floor_char_boundary(BEGINS);
     if end < line.len() { format!("{}…", &line[..end]) } else { line }
