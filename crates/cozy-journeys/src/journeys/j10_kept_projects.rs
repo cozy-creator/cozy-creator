@@ -440,11 +440,19 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     turn(config)?;
     way.becomes(Is::Cut);
     rental.kill();
+    // It starts after a long pause on another host, with all of its folders: it had let itself go as nobody used it, and had another card.
+    let (state, facts) = (at.join("root/var/lib/cozy/machine/idle.json"), at.join("root/run/cozy/bootstrap/readiness.json"));
+    std::fs::write(&state, json!({"idle_since_ms": 1, "last_job_ended_ms": 1, "released": true}).to_string())?;
+    let mut said: Value = serde_json::from_slice(&std::fs::read(&facts)?).map_err(|e| failed(format!("{}: {e}", facts.display())))?;
+    *said.pointer_mut("/runtime_gpus/0/device_uuid").ok_or_else(|| failed(format!("no card in {said}")))? = "GPU-of-another-host".into();
+    std::fs::remove_file(&facts)?;
+    std::fs::write(&facts, said.to_string())?;
     rental.start()?;
     // Seen by the second computer, so that what it says of them from now on is of this engine.
     within(Duration::from_secs(120), "the rental, started anew", || Ok(closed()? == all))?;
     way.becomes(Is::Open);
     let mut uses = vec![opens()?];
+    if std::fs::read_to_string(&facts)?.contains("GPU-of-another-host") { return Err(failed("it goes on naming the card it had before")); }
     // A package's picture is made at once, so without a card there's no line.
     let line: Vec<_> = (0..if has_card() { 4 } else { 0 }).map(|n| {
         let user = &users[n % users.len()];

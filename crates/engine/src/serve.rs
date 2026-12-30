@@ -251,7 +251,12 @@ fn run_machine(
     let lifetime = identity::open_as(&layout, told.as_ref())?;
     let hosted = told.is_some();
     let rental = grant.lifetime == Lifetime::Rental;
-    let readiness = receipt::Readiness::open(Some(layout.bootstrap.join("readiness.json")), rental)?;
+    let facts = layout.bootstrap.join("readiness.json");
+    // Told who it is, it starts anew each time, on this host or another one: neither the cards it had nor its idle clock are of this start.
+    if hosted {
+        receipt::forget(&facts)?;
+    }
+    let readiness = receipt::Readiness::open(Some(facts), rental)?;
     if let Some(facts) = readiness.facts() {
         if receipt::boot_id(&facts).as_deref() != Some(lifetime.boot_id.as_str()) {
             return Err(io::Error::other("the retained readiness facts name another boot than this machine root"));
