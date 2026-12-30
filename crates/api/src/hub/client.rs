@@ -953,6 +953,11 @@ impl Client {
             .map(drop)
     }
 
+    /// Asks for a parked rental's machine. The Hub forgets an ask that isn't repeated, so it's asked for as long as somebody waits.
+    pub async fn wake_rental(&self, id: &str) -> Result<(), Error> {
+        self.send(self.at(Method::POST, "/v1/rentals/{id}/wake", &[id])).await.map(drop)
+    }
+
     /// Releases the rental: its person's end (`owner_stop`), or with `by_pod` its machine's own idle
     /// release, which this client heard and passes on (`released_by_pod`).
     pub async fn release_rental(&self, id: &str, by_pod: bool) -> Result<(), Error> {

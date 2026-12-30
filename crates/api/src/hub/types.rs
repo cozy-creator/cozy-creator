@@ -950,6 +950,8 @@ pub struct Rental {
     /// The rental runs off the continent its request came from.
     pub placement_note: Option<String>,
     pub unreachable_since: Option<String>,
+    /// No machine runs for it now, until somebody asks for it (`Client::wake_rental`).
+    pub parked: bool,
     pub boot: Option<RentalBoot>,
 }
 

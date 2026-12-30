@@ -1327,6 +1327,10 @@ impl Machines {
             self.calcifer.touch(name);
             return Some(Word::Closing(reason));
         }
+        self.sleeps(name, rental.parked);
+        if rental.parked {
+            return Some(Word::Asleep);
+        }
         match endpoint(&rental) {
             Some(endpoint) if row.endpoint.as_ref() != Some(&endpoint) => {
                 row.endpoint = Some(endpoint);
@@ -2026,6 +2030,8 @@ pub(crate) enum Word {
     Moved,
     /// Its Hub says its provider has not stopped it.
     Up,
+    /// No machine runs for it until somebody asks for it.
+    Asleep,
     /// Its Hub says it is on its way, with no address yet.
     Booting,
     /// Its Hub is placing it on another host: the address it had is forgotten, its runs are back in the queue, and its boot is

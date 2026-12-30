@@ -2585,7 +2585,8 @@ impl Calcifer {
     /// (`--on`), and the Hub doesn't say that it ended. Not one that Cozy asked for itself and waits for (`awaited`): that goes on without it.
     fn stays_there(&self, run: &RunRow, error: &::api::error::Error) -> bool {
         let rental = |name: &str| self.store.machine(name).ok().flatten().is_some_and(|row| row.kind == ::api::calcifer::MachineKind::Rental);
-        let asked = run.pinned && run.kind == ::api::calcifer::Kind::Call && !lock(&self.awaited).contains_key(&run.id);
+        let asleep = self.machines().zip(run.machine.as_deref()).is_some_and(|(machines, name)| machines.asleep(name));
+        let asked = (run.pinned || asleep) && run.kind == ::api::calcifer::Kind::Call && !lock(&self.awaited).contains_key(&run.id);
         asked && error.code == machines::UNREACHABLE && run.machine.as_deref().is_some_and(rental)
     }
 
@@ -3784,10 +3785,24 @@ impl Calcifer {
             }
             // Asked on a rental that doesn't answer, it waits: that may be starting again (cl-1921). The Hub is asked once here; the rental's
             // own follower goes on asking, and says when it answers or has ended.
-            let silent = self.machines().filter(|machines| run.state == State::Queued && run.pinned && machines.no_answer(&name));
+            let silent = self.machines().filter(|machines| run.state == State::Queued && (machines.asleep(&name) || run.pinned && machines.no_answer(&name)));
             looked &= silent.is_some();
             if let Some(machines) = silent {
                 looked = looked || Box::pin(machines.reach(&name)).await.is_err_and(|e| self.stays_there(&run, &e));
+                // Asleep, it comes up because this run waits for it, and is asked for as long as it does.
+                if machines.asleep(&name) {
+                    machines.wake(&name);
+                    self.waiting(id, match machines.not_woken(&name) {
+                        Some(why) => format!("waiting for {name}, which can't be woken: {why}"),
+                        None => format!("waiting for {name} to wake up"),
+                    });
+                    tokio::select! {
+                        () = tokio::time::sleep(machines::WAKE_EVERY) => {}
+                        _ = changed.changed() => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
                 if looked {
                     self.waiting(id, format!("waiting for {name}, which doesn't answer. It may be starting again"));
                     tokio::select! {
