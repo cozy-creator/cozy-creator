@@ -4440,7 +4440,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     };
     let doc = workflows::asked(&api, &project.folder, &written).map_err(Refusal)?;
     for i in asked.names.iter().filter_map(|name| doc.find(name)) {
-        hear_own(&api, doc.target(i)).await;
+        Box::pin(hear_own(&api, doc.target(i))).await;
     }
     let target = Target { on, hub, any };
     let lock = project.folder.lock().map_err(Refusal)?;
