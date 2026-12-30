@@ -38,6 +38,11 @@ fn machine_with_flags(flags: &Flags) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// A panic's place in the source. Its message may hold what a run was given, so it's said nowhere.
+fn panicked(panic: &std::panic::PanicHookInfo<'_>) {
+    tracing::error!("panicked at {}", panic.location().map(ToString::to_string).unwrap_or_default());
+}
+
 fn run(flags: &Flags) -> io::Result<()> {
     let lifetime = flags.lifetime();
     let explicit_home = flags.home.as_deref();
@@ -79,6 +84,7 @@ fn run(flags: &Flags) -> io::Result<()> {
     config.idle_vram_release_secs = idle_vram_release_secs;
     config.idle_exit_secs = idle_exit_secs;
     config::init_logs(Some(&config.logs));
+    std::panic::set_hook(Box::new(panicked));
     for warning in pre_warnings.iter().chain(config.warnings.iter()) {
         tracing::warn!("{warning}");
     }
@@ -1011,6 +1017,28 @@ const GIB: f64 = (1u64 << 30) as f64;
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    /// In a process of its own: a process has one panic hook.
+    #[test]
+    fn a_panic_is_said_by_its_place_alone() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "serve::tests::a_panic", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("panicked at crates/engine/src/serve.rs"), "{said}");
+        assert!(!said.contains("field"), "{said}");
+    }
+
+    #[ignore = "run by a_panic_is_said_by_its_place_alone"]
+    #[test]
+    fn a_panic() {
+        crate::config::init_logs(None);
+        std::panic::set_hook(Box::new(super::panicked));
+        let given = "a field, cafe\u{301}";
+        // Cut within a letter: Rust's own words for it quote the whole text.
+        assert!(std::panic::catch_unwind(|| given[..given.len() - 1].len()).is_err());
+    }
 
     #[test]
     fn filter_and_order_reach_addresses_excludes_loopback_and_prioritizes_lan_tailscale_public() {
