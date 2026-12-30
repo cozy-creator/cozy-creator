@@ -68,6 +68,14 @@ fn says(text: &str, name: &str) -> bool {
     [name.to_owned(), name.replace('_', " ")].iter().any(|name| text.match_indices(name.as_str()).any(|(at, _)| !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word)))
 }
 
+/// Where `text` first says `name` as a word of its own, in its case, and not in `< >`.
+pub(super) fn first_said(text: &str, name: &str) -> Option<usize> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let inside = |at: usize| text[..at].rfind('<') > text[..at].rfind('>');
+    let stands = |at: usize| !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word) && !inside(at);
+    [name.to_owned(), name.replace('_', " ")].iter().filter_map(|name| text.match_indices(name.as_str()).map(|(at, _)| at).find(|at| stands(*at))).min()
+}
+
 /// The other boxes a person's words fit.
 #[derive(Default)]
 pub(super) struct Rivals {
@@ -153,6 +161,12 @@ fn asked_before<'a>(line: &'a [(&Version, &chat::Turn)]) -> impl Iterator<Item =
     before.flat_map(|turn| turn.did.values())
 }
 
+/// The boxes the person of chat `chat` was asked to choose from just before message `question`.
+pub(super) fn just_asked(read: &NodeSnapshot, chat: &str, question: &str) -> Vec<String> {
+    let line = read.lock.asset(chat).and_then(|held| Some(chat::line(held, held.by_id(question)?).0)).unwrap_or_default();
+    asked_before(&line).flat_map(|did| did.asks.iter().cloned()).collect()
+}
+
 /// Whether the person of chat `chat` was asked just before message `question` whether box `name` is to go although a film uses it.
 pub(super) fn asked_about(read: &NodeSnapshot, chat: &str, question: &str, name: &str) -> bool {
     let line = read.lock.asset(chat).and_then(|held| Some(chat::line(held, held.by_id(question)?).0)).unwrap_or_default();
@@ -178,7 +192,7 @@ fn shown(read: &NodeSnapshot, held: &Boxed) -> Option<u32> {
     matches!(read.lock.files.get(take.main()?)?.field(), "image" | "video").then_some(take.number)
 }
 
-fn is_character(held: &Boxed) -> bool {
+pub(super) fn is_character(held: &Boxed) -> bool {
     held.get("character").is_some_and(|character| !character.is_null()) || held.get(format::ASSET_TYPE).and_then(|kind| kind.as_str()) == Some("character")
 }
 

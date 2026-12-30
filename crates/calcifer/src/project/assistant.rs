@@ -24,7 +24,7 @@ use super::{
     format::{self, NODE_KIND, TEXT},
     functions,
     graph::name_key,
-    nodes, vlm_routes,
+    meant, nodes, timeline_plan, vlm_routes,
     written::{Boxed, TOOL, Written},
 };
 use crate::api::{Api, Refusal, parse};
@@ -37,13 +37,16 @@ const UNASKED: usize = 4;
 /// How many boxes it's told of with a message, and how much of each one's words.
 const LISTED: usize = 40;
 const BEGINS: usize = 48;
+/// Up to so many it's told all words of each, as far as this.
+const FEW: usize = 16;
+const ALL: usize = 600;
 /// How it's told of one that isn't there any more.
 const GONE: &str = " is gone";
 
 /// What it's told first, in place of a chat box's `functions::HERE` and `ABLE`. The same from one message to the next, so that what's saved of the
 /// conversation still fits.
-pub(super) const HERE: &str = "You are the assistant of a project in Cozy Creator, a program that makes pictures, videos, sound and words with AI models. The project is a canvas of boxes, each with a name. A box holds a picture, a video, a sound or words. One that makes something also has a tool, its settings, such as a prompt, and its takes: what it made so far. In a prompt, <name> stands for what the box of that name holds.";
-pub(super) const ABLE: &str = "You do what the person wants with your functions. A line before a message says what they look at as they write it: that's what \"this\" most likely means. They name a box as <Ferry> or in words of their own, such as \"the ferry\": find it in the list of boxes, or with list_boxes and look_at. Answer a question without changing anything.\n\nWrite a prompt as the person would, in one to four short, plain sentences: Cozy writes it out for the model by itself. It has to say everything, as the model sees nothing of this conversation: never \"as before\". Render a box as soon as it says what they want. When they say \"just make it\" or \"let me see first\", that holds from then on.\n\nYou can't rent machines or reach other projects, other files or Cozy's settings. Say only what your functions returned: never that something is done that they didn't tell you. Answer briefly, in their language.";
+pub(super) const HERE: &str = "You are the assistant of a project in Cozy Creator, where people make pictures, videos and films with AI models. A project is boxes. Each has a name, its takes, which are what it made so far, and the words it's made from. A film is a box too, with its shots in order.";
+pub(super) const ABLE: &str = "Do what the person wants with your functions, and render what's new or changed. If they want to see the words first, wait with that until they say so. Answer a question without changing anything. They see everything you do beside this talk, so don't tell them what you did. Say only what they can't see: an answer, a question, or one short sentence. Answer in their language.\n\nExamples:\n\"Make it snow there\", as they look at <Pier>: change_words {\"name\": \"Pier\", \"changes\": [{\"old\": \"\", \"new\": \"Snow falls.\"}]}, then render.\n\"Ines on the pier, from behind\": make_box {\"name\": \"Ines_on_pier\", \"kind\": \"image\", \"prompt\": \"<Ines> stands on <Pier>, seen from behind.\", \"from\": [\"Ines\", \"Pier\"]}, then render.\n\"The second shot is too long\": change_film {\"name\": \"Storm\", \"lengths\": [{\"shot\": \"Quay\", \"seconds\": 4}]}.";
 
 fn found(written: &Written) -> Option<&Boxed> {
     written.boxes.iter().find(|held| held.id == ID)
@@ -100,6 +103,13 @@ pub(super) fn end(lock: &Lock, name: &str, but: &BTreeSet<String>) -> Option<Str
     line.or_else(asked).or_else(sent).or_else(landed)
 }
 
+/// The message that chat `name` is at work on, by its id.
+pub(super) fn question(lock: &Lock, name: &str) -> Option<String> {
+    let held = lock.asset(name)?;
+    let newest = held.versions.iter().filter(|version| version.turn.is_some()).max_by_key(|version| version.number)?;
+    chat::line(held, newest).0.iter().find(|(_, turn)| turn.asks()).map(|(version, _)| version.id.clone())
+}
+
 /// `GET /v1/projects/{id}/assistant`.
 pub(super) async fn now(State(api): State<Arc<Api>>, Path(id): Path<String>) -> Result<Json<AssistantNow>, Refusal> {
     let project = api.projects.get(&api, &id)?;
@@ -146,9 +156,14 @@ pub(super) fn boxes(folder: &Folder, name: &str, after: Option<&String>) -> Resu
     let row = |at: usize| {
         let view = nodes::view(others[at], &read.lock, folder);
         let take = read.lock.asset(&view.name).and_then(folder::Asset::latest_succeeded).map(|version| format!(", take {}{}", version.number, if newest == Some(at) { ", the last made" } else { "" })).unwrap_or_default();
-        let words: String = functions::begins(functions::words_of(&view)).chars().take(BEGINS).collect();
+        let words: String = match timeline_plan::is_timeline(others[at]) {
+            true => timeline_plan::line(&read.written, &read.lock, others[at]),
+            false if others.len() <= FEW => functions::words_of(&view).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(ALL).collect(),
+            false => functions::begins(functions::words_of(&view)).chars().take(BEGINS).collect(),
+        };
+        let kind = if timeline_plan::is_timeline(others[at]) { "film" } else if meant::is_character(others[at]) { "character" } else { &*view.kind };
         let words = if words.is_empty() { words } else { format!(": {words}") };
-        format!("<{}> ({}{take}){words}", view.name, view.kind)
+        format!("<{}> ({kind}{take}){words}", view.name)
     };
     // What the model still reads of earlier lists: the newest line of each box.
     let named = |line: &str| Some(name_key(line.strip_prefix('<')?.split_once('>')?.0));

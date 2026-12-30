@@ -200,6 +200,37 @@ pub(super) fn films_of(written: &Written, name: &str) -> Vec<(String, Vec<String
     films.filter(|(_, clips)| clips.iter().any(|clip| name_key(graph::mention(clip).map_or(clip, |read| read.name)) == name_key(name))).collect()
 }
 
+/// The clips of the film on `held`, each by its box and take, in order.
+pub(super) fn clips(held: &Boxed) -> Vec<String> {
+    clips_of(held).iter().map(|clip| bare(&clip.clip).to_owned()).collect()
+}
+
+/// How long box `name` plays by itself. None: a picture, or nobody knows yet.
+pub(super) fn lasts(api: &Api, read: &NodeSnapshot, name: &str) -> Option<f64> {
+    let length = |held: &Boxed| {
+        let tool = toolbox::installed_tool(api, held.get("tool")?.as_str()?)?;
+        let field = length_of(&tool)?;
+        held.get(&field.field).or(field.default.as_ref())?.as_f64()
+    };
+    let made = |held: &Boxed| made_of(held, None, &read.lock);
+    let held = read.written.get(name.split('.').next()?)?;
+    match made(held) {
+        Some((true, _)) => None,
+        Some((false, seconds)) => Some(seconds),
+        None => length(held),
+    }
+}
+
+/// The film on `held` in a line: how long it is, and its shots in order with the length of each.
+pub(super) fn line(written: &Written, lock: &Lock, held: &Boxed) -> String {
+    let fps = fps_of(held);
+    let clips = clips_of(held);
+    let each: Vec<Option<f64>> = clips.iter().map(|clip| frames_of(clip, fps, written, lock, |_| None).map(|frames| (frames as f64 / fps * 100.0).round() / 100.0)).collect();
+    let shots = clips.iter().zip(&each).enumerate().map(|(n, (clip, seconds))| format!("{} {}{}", n + 1, bare(&clip.clip), seconds.map_or_else(String::new, |seconds| format!(" {seconds} s")))).collect::<Vec<_>>().join(", ");
+    let all = each.into_iter().sum::<Option<f64>>().map_or_else(String::new, |all| format!("{all} s: "));
+    format!("{all}{shots}")
+}
+
 /// What the films would lose with box `name`, in a sentence each: its clips, or who their shots show.
 pub(super) fn uses(written: &Written, name: &str) -> Vec<String> {
     let is = |other: &str| name_key(other) == name_key(name);
@@ -229,7 +260,7 @@ pub(super) fn prompts<'a>(api: &Api, written: &'a Written, given: &'a Map<String
 }
 
 /// The field its tool reads the words of `held` from.
-fn prompt_of(api: &Api, held: &Boxed) -> Option<String> {
+pub(super) fn prompt_of(api: &Api, held: &Boxed) -> Option<String> {
     Some(field_of(&toolbox::installed_tool(api, held.get("tool")?.as_str()?)?, FieldRole::Prompt)?.field.clone())
 }
 
@@ -263,7 +294,7 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
     Ok(Some((Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into()), ("shots".to_owned(), shots.into())]), known)))
 }
 
-fn field_of(tool: &Tool, role: FieldRole) -> Option<&ToolField> {
+pub(super) fn field_of(tool: &Tool, role: FieldRole) -> Option<&ToolField> {
     tool.fields.iter().find(|field| field.role == Some(role))
 }
 
@@ -289,7 +320,7 @@ fn maker(api: &Api, written: &Written) -> Option<Tool> {
 }
 
 /// A name for a box, out of the one the model gave.
-fn as_name(given: &str) -> String {
+pub(super) fn as_name(given: &str) -> String {
     let name: String = bare(given).chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '-') { c } else { '_' }).collect();
     name.trim_matches('_').to_owned()
 }

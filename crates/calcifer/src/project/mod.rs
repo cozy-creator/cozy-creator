@@ -10777,7 +10777,8 @@ impl Walk {
         // A box of words keeps what its tool answered as its version's file, as a picture is kept (xs-204).
         let words = pending.words.as_deref().zip(run.result.as_ref()).and_then(|(field, result)| api::calcifer::tool::text_in(result, field));
         let words = match &version.turn {
-            Some(turn) if !calls && !stopped && !turn.functions.is_empty() => words.map(|words| folder.reading_lock(|lock| claims::right(lock, &name, turn, words))).transpose()?,
+            Some(turn) // The page says what the assistant did, by its calls.
+                if !calls && !stopped && !turn.functions.is_empty() && !turn.functions.contains("make_box") => words.map(|words| folder.reading_lock(|lock| claims::right(lock, &name, turn, words))).transpose()?,
             _ => words,
         };
         // An answer that only calls functions says nothing, and is one all the same.

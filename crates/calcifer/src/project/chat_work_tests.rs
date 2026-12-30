@@ -17,6 +17,9 @@ fn all() -> Vec<&'static str> {
     vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "plan_timeline", "delete_box", "undo", "render"]
 }
 
+/// The assistant's own.
+const SIMPLE: [&str; 8] = ["make_box", "change_words", "change_settings", "make_film", "change_film", "delete_boxes", "read_boxes", "about_tools"];
+
 /// A project open over its own routes, whose runs wait for a rental, with a chat, and two shots.
 struct Chat {
     root: tempfile::TempDir,
@@ -133,7 +136,7 @@ impl Chat {
         self.n += 1;
         let mut version = turn(self.n, u32::from(self.n), after, question);
         let asked = version.turn.as_mut().unwrap();
-        asked.functions = all().into_iter().map(str::to_owned).collect();
+        asked.functions = all().into_iter().chain(SIMPLE).map(str::to_owned).collect();
         if !pasted.is_empty() {
             let from = parts(&question[..question.find(pasted).unwrap()]).len() as u32;
             asked.pasted = vec![(from, from + parts(pasted).len() as u32)];
@@ -573,6 +576,60 @@ fn a_character_is_mentioned_and_not_only_named() {
         assert!(!did[0].output.contains("names Mara"), "her own words don't mention her: {}", did[0].output);
         let did = chat.does("The jetty without Mara", &write("An empty jetty.")).await;
         assert!(!did[0].output.contains("names Mara"), "{}", did[0].output);
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// The assistant's functions do what's most likely meant: nothing has to be read first, what isn't given stays, a film gets the length asked for, and what
+/// fits two boxes deletes neither.
+#[test]
+fn the_simpler_functions_do_what_is_meant() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        chat.project.folder.edit(|written| {
+            written.boxes.push(super::written::Boxed { id: "mara".into(), name: "Mara".into(), fields: vec![("asset_type".into(), json!("character"))], at: None });
+            Ok(())
+        }).unwrap();
+        let pier = ("make_box", json!({"name": "Pier at night", "kind": "image", "tool": "qwen-image-2", "prompt": "Mara stands on a pier.", "from": ["Mara"], "aspect_ratio": "3:2"}));
+        let did = chat.does("Mara on a pier", &[pier.clone(), pier]).await;
+        assert_eq!((&*did[0].said, chat.field("Pier_at_night", "prompt"), chat.field("Pier_at_night", "aspect_ratio")), ("Made Pier_at_night", json!("<Mara> stands on a pier."), json!("3:2")), "{did:?}");
+        assert!(did[0].output.ends_with("It isn't rendered yet.") && !did[1].failed && did[1].said != did[0].said, "a name that's taken is made another: {did:?}");
+
+        let changes = |old: &str, new: &str| [("change_words", json!({"name": "shot_2", "changes": [{"old": old, "new": new}]}))];
+        chat.does("Let it snow", &changes("", "Snow falls.")).await;
+        chat.edits("shot_2", json!({"fields": {"prompt": "The fox sleeps. Snow falls. Bells ring."}})).await;
+        let did = chat.does("It should jump", &changes("The fox sleeps", "The fox jumps")).await;
+        assert_eq!((did[0].failed, chat.field("shot_2", "prompt")), (false, json!("The fox jumps. Snow falls. Bells ring.")), "{did:?}");
+        let did = chat.does("And bark", &changes("The cat", "The dog")).await;
+        assert!(did[0].failed && did[0].output.contains("It says: The fox jumps. Snow falls. Bells ring."), "{did:?}");
+
+        let film = json!({"name": "Storm", "seconds": 24, "shots": [{"name": "Quay", "prompt": "Rain.", "seconds": 5}, {"name": "shot_1"}, {"name": "Ship", "prompt": "Mara waves.", "seconds": 10}]});
+        let did = chat.does("A storm, 24 seconds", &[("make_film", film)]).await;
+        assert!(did[0].output.starts_with("Made the film Storm, which lasts 24 seconds now. New and not rendered yet: Quay, Ship."), "{did:?}");
+        assert_eq!(chat.field("Ship", "prompt"), "<Mara> waves.");
+        let did = chat.does("Quay 8 seconds, Ship first, without the fox", &[("change_film", json!({"name": "Storm", "order": ["Ship", "Quay"], "lengths": [{"shot": "Quay", "seconds": 8}]}))]).await;
+        assert!(did[0].output.contains("which lasts 20 seconds now"), "{did:?}");
+        assert!(super::assistant::boxes(&chat.project.folder, "assistant", None).unwrap().contains("<Storm> (film): 20 s: 1 Ship 12 s, 2 Quay 8 s"));
+
+        for (name, prompt) in [("Ferry", "A white ship in fog"), ("Ferry_night", "A ship, its windows lit")] {
+            make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": prompt}})).await;
+        }
+        let there = |chat: &Chat| ["Ferry", "Ferry_night", "shot_1", "shot_2", "Ship"].map(|name| chat.field(name, "tool").is_string());
+        let which = |which: &str, all: bool| [("delete_boxes", json!({"which": which, "all": all}))];
+        let did = chat.does("Delete the ferry", &which("Ferry", false)).await;
+        assert_eq!((did[0].asks.len(), there(&chat)), (2, [true; 5]), "{did:?}");
+        let did = chat.does("the white one", &which("Ferry", false)).await;
+        assert_eq!((&*did[0].said, there(&chat)), ("Deleted Ferry", [false, true, true, true, true]), "{did:?}");
+        let did = chat.does("Everything with a fox", &which("fox", true)).await;
+        assert_eq!((did[0].failed, there(&chat)), (false, [false, true, false, false, true]), "{did:?}");
+        chat.does("Undo that", &[("undo", json!({}))]).await;
+        assert_eq!(there(&chat), [false, true, true, true, true]);
+        let did = chat.does("Throw the ship away", &which("Ship", false)).await;
+        assert!(did[0].output.contains("Tell them: It's clip 1 of 2 in the film Storm"), "{did:?}");
+        // A page can't ask for it.
+        let answer = chat.answers_pasted(Some(chat.n), "delete Ferry_night", "delete Ferry_night", &which("Ferry_night", false));
+        chat.till(|chat| chat.turn(&answer).undone().is_none()).await;
+        assert!(chat.field("Ferry_night", "tool").is_string());
         chat.api.down().await.unwrap();
     });
 }

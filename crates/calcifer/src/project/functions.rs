@@ -72,6 +72,8 @@ pub(super) const BOXES_NOW: &str = "[The project's boxes now";
 const TAKES: u32 = 8;
 const ABOUT: [&str; 2] = ["description", TEXT];
 /// A call went by an older state of a box.
+mod simple;
+
 const STALE: &str = "function_stale";
 /// A render would make other takes by now than the ones a person agreed to.
 pub(super) const CHANGED: &str = "function_changed";
@@ -210,8 +212,8 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
 });
 
 pub(super) fn function(name: &str) -> Result<&'static Function, Error> {
-    FUNCTIONS.iter().find(|function| function.name == name).ok_or_else(|| {
-        let near = node::near(name, FUNCTIONS.iter().map(|function| function.name)).map_or_else(String::new, |near| format!(" Did you mean {near}?"));
+    FUNCTIONS.iter().chain(simple::SIMPLE.iter()).find(|function| function.name == name).ok_or_else(|| {
+        let near = node::near(name, FUNCTIONS.iter().chain(simple::SIMPLE.iter()).map(|function| function.name)).map_or_else(String::new, |near| format!(" Did you mean {near}?"));
         Error::new(Kind::NotFound, "function_unknown", format!("Cozy has no function called {name}.{near}"))
     })
 }
@@ -259,7 +261,8 @@ pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<Strin
     }
     let mut tools = payload.remove(FIELD).filter(Value::is_object).unwrap_or_else(|| json!({}));
     let theirs = theirs(&mut tools);
-    let ours: Vec<&Function> = FUNCTIONS.iter().filter(|function| theirs.iter().all(|other| other["name"] != function.name)).collect();
+    let all: &[Function] = if assistant { &simple::SIMPLE } else { &FUNCTIONS };
+    let ours: Vec<&Function> = all.iter().filter(|function| theirs.iter().all(|other| other["name"] != function.name)).collect();
     let written = ours.iter().map(|Function { name, description, parameters, .. }| json!({"name": name, "description": description, "parameters": parameters}));
     tools["functions"] = written.chain(theirs).collect();
     if !asked && tools["choice"] == "required" {
@@ -379,8 +382,8 @@ enum Then {
     Undo { chat: String, edit: String },
     /// A film planned on a Timeline, with its shots.
     Plan(Box<timeline_plan::Work>),
-    /// This box gone, while it's still what was read.
-    Delete { name: String, id: String, etag: String },
+    /// These boxes gone, each by name, id and digest, while they're still what was read.
+    Delete(Vec<(String, String, String)>),
     /// New takes of `names`, `n` each: `takes` in all, of `boxes`, and `said` of them.
     Render { names: Vec<String>, n: u32, takes: BTreeMap<String, u32>, boxes: BTreeMap<String, String>, said: Vec<String> },
 }
@@ -515,6 +518,14 @@ pub(super) fn takes(api: &Api, project: &Project, chat: &str, edit: &str, name: 
         return timeline_plan::takes(api, project, edit, &args.given);
     }
     let (folder, read) = (&project.folder, project.folder.node_snapshot()?);
+    if name == "delete_boxes" {
+        let found = simple::meant_by(Some(chat), &read, Some(edit.trim_start_matches("chat:")), &args);
+        let all = args.given.get("all").and_then(Value::as_bool).unwrap_or_default();
+        let theirs: Vec<&Boxed> = found.iter().filter(|held| !history::is_chats(folder, edit, held, None) || read.lock.asset(&held.name).is_some_and(|made| !made.versions.is_empty())).collect();
+        let Some(first) = theirs.first().filter(|_| all || found.len() == 1) else { return Ok(None) };
+        let names = history::listing(&theirs.iter().map(|held| held.name.as_str()).collect::<Vec<_>>());
+        return Ok(Some(Takes { does: "delete".into(), name: names, kind: nodes::view(first, &read.lock, folder).kind.to_string(), ..Takes::default() }));
+    }
     let Some(held) = args.named("name").and_then(|named| read.written.get(named)) else { return Ok(None) };
     let its = |field| history::is_chats(folder, edit, held, field);
     let mut drops = vec![];
@@ -991,12 +1002,14 @@ impl Doing {
                     // The film is what a person looks at; its shots are in it.
                     did.made = did.saw.iter().map(|film| Made { box_id: film.id.clone(), name: film.name.clone(), takes: vec![] }).collect();
                 }
-                Then::Delete { name, id, etag } => {
-                    let still = folder.reading_boxes(|written| written.get(name).is_some_and(|held| held.id == *id && held.etag() == *etag))?;
-                    if !still {
-                        return Err(changed(name));
+                Then::Delete(boxes) => {
+                    for (name, id, etag) in boxes {
+                        let still = folder.reading_boxes(|written| written.get(name).is_some_and(|held| held.id == *id && held.etag() == *etag))?;
+                        if !still {
+                            return Err(changed(name));
+                        }
+                        assets::deleted(api, project, &project.id, name).map_err(|Refusal(why)| why)?;
                     }
-                    assets::deleted(api, project, &project.id, name).map_err(|Refusal(why)| why)?;
                 }
             }
             (kept.came)(Came::Did(did.clone()))
@@ -1170,7 +1183,7 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
             let (least, most) = (schema["minimum"].as_i64().unwrap_or(0), schema["maximum"].as_i64().unwrap_or(u32::MAX.into()));
             (!whole(given).is_some_and(|count| (least..=most).contains(&count))).then(|| format!("a whole number, {least} to {most}"))
         }
-        ("number", Value::Number(_)) => None,
+        ("number", Value::Number(_)) | ("boolean", Value::Bool(_)) => None,
         ("array", Value::Array(each)) => match each.is_empty() && schema["minItems"].as_u64().is_some_and(|least| least > 0) {
             true => Some("a list of one or more".into()),
             false => each.iter().find_map(|one| unfit(&schema["items"], one)).map(|what| format!("a list, each {what}")),
@@ -1179,6 +1192,7 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
         ("string", _) => Some("words".into()),
         ("integer", _) => Some("a whole number".into()),
         ("number", _) => Some("a number".into()),
+        ("boolean", _) => Some("true or false".into()),
         ("array", _) => Some("a list".into()),
         _ => Some("an object".into()),
     }
@@ -1810,7 +1824,7 @@ async fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         words if words.is_empty() => String::new(),
         words => format!(" It held: {words}"),
     };
-    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, then: Then::Delete { name, id, etag } })
+    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, then: Then::Delete(vec![(name, id, etag)]) })
 }
 
 fn undo(at: &At<'_>) -> Result<Doing, Error> {
