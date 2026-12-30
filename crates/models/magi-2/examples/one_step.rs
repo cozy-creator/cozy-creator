@@ -2,7 +2,7 @@
 //!
 //! `one_step <config.json> <weights: folder of the original | file.cozytensors> <inputs.safetensors>
 //! <out.safetensors> --quant <bf16|nvfp4|…> --sidecar <kernels.so> [--work <file.cozytensors>]
-//! [--vram-gib N] [--fps 12.5]`
+//! [--vram-gib N] [--host-gib N] [--fps 12.5]`
 //!
 //! Inputs: `video_latent [C,T,H,W]`, `audio_latent [L,C]`, `prompt_embeds`, `t` (0..1), and
 //! `null_prompt_embeds` for the models with guidance. Outputs each branch's velocity on its own.
@@ -26,8 +26,8 @@ fn read(r: &SafetensorsFileReader, name: &str) -> Any<(Vec<f32>, Vec<usize>)> {
 
 fn main() -> Any<()> {
     let mut pos = Vec::new();
-    let (mut quant, mut sidecar, mut work, mut vram, mut fps) =
-        ("bf16".to_owned(), None, None, None, 12.5);
+    let (mut quant, mut sidecar, mut work, mut vram, mut host, mut fps) =
+        ("bf16".to_owned(), None, None, None, None, 12.5);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
@@ -36,6 +36,7 @@ fn main() -> Any<()> {
             "--sidecar" => sidecar = Some(PathBuf::from(value()?)),
             "--work" => work = Some(PathBuf::from(value()?)),
             "--vram-gib" => vram = Some((value()?.parse::<f64>()? * (1u64 << 30) as f64) as u64),
+            "--host-gib" => host = Some((value()?.parse::<f64>()? * (1u64 << 30) as f64) as u64),
             "--fps" => fps = value()?.parse()?,
             _ => pos.push(a),
         }
@@ -72,6 +73,7 @@ fn main() -> Any<()> {
     let topology = Magi2DistTopology::plan(1, &cfg, seq)?;
     let mut backend = RealMagi2GpuBackend::new(RealMagi2GpuConfig {
         sidecar_path: sidecar,
+        host_pinned_budget_bytes: host,
         attestation,
         ..Default::default()
     });
