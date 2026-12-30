@@ -1,6 +1,6 @@
 name: journeys
 # Real end-to-end user journeys (xs-275, xs-276, xs-277, xs-278, xs-279):
-# - Every push to `rc/*` + nightly ($0/day on ubuntu-24.04): CLI CPU journeys (J1, J2, J7a, J8)
+# - Every push to `rc/*` + nightly ($0/day on ubuntu-24.04): CLI CPU journeys (J1, J2, J7a, J8, J9)
 #   and live Playwright Canvas UI CPU journeys (UI-1, UI-2, UI-5) with canonical receipt.json + screenshots.
 #   Nightly discovers the open RC via `git ls-remote --heads origin 'rc/*' | sort -V | tail -n 1`
 #   (never paged `branches?per_page=100`).
@@ -180,7 +180,7 @@ jobs:
           grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/power-loss.txt" || { echo "::error::$test did not run"; exit 1; }
 
   cli-journeys:
-    name: CLI CPU Journeys (J1, J2, J7a, J8)
+    name: CLI CPU Journeys (J1, J2, J7a, J8, J9)
     needs: preflight
     if: needs.preflight.outputs.run_cpu == 'true'
     runs-on: ubuntu-24.04
@@ -288,7 +288,7 @@ jobs:
           echo "cozy_bin=$COZY_BIN" >> "$GITHUB_OUTPUT"
           echo "journeys_bin=$JOURNEYS_BIN" >> "$GITHUB_OUTPUT"
           echo "cozy_sha=$(sha256sum "$COZY_BIN" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-      - name: Run real CPU CLI journeys (J1, J2, J7a, J8)
+      - name: Run real CPU CLI journeys (J1, J2, J7a, J8, J9)
         env:
           COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
           JOURNEYS_BIN: ${{ steps.bin.outputs.journeys_bin }}
