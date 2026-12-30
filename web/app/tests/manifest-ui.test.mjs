@@ -64,7 +64,7 @@ registerHooks({
 const { findAutoTool, lookupTool, resolvePrimaryModelSlot, toolMapKey } = await import("../src/canvas/autoRoute.ts")
 const { isFieldRelevant, matchesVisibleWhen } = await import("../src/canvas/fieldOptions.ts")
 const { modelFor, modelSwitcherOptions, paletteEntries, toolFitsNode } = await import("../src/canvas/palette.ts")
-const { takeActions, takeIn } = await import("../src/canvas/finished.ts")
+const { sizeCalled, sizeField, takeActions, takeIn } = await import("../src/canvas/finished.ts")
 const { clientWords, operationName, runName } = await import("../src/panels/machines/activity.ts")
 const { workWords } = await import("../src/panels/runs/words.ts")
 
@@ -148,6 +148,19 @@ describe("manifest-driven palette, auto lookup, visibility predicates, and displ
     const models = (tools) => paletteEntries(tools).find(({ key }) => key === "chat").models.map(({ id }) => id)
     assert.deepEqual([models([haiku, chat]), models([haiku])], [["acme/Chat"], ["acme/Haiku"]], "after a box of another text tool Chat is a chat all the same")
     assert.deepEqual(modelSwitcherOptions({ kind: "text", tool: chat.id }, [chat, haiku]).map(({ label }) => label).sort(), ["My VLM", "My VLM · Haiku"])
+  })
+
+  it("offers an upscale's size as 2K and 4K, however its tool counts it", () => {
+    const offered = (field) => {
+      const { options, words, default: usual } = sizeField({ fields: [{ field: "image", type: "slot" }, field] })
+      return [options.map((option) => words?.[String(option)] ?? option), words?.[String(usual)] ?? usual]
+    }
+    assert.deepEqual(offered({ field: "to", type: "choice", options: ["1080p", "1440p", "2160p"], default: "1440p" }), [["2K", "4K"], "2K"])
+    assert.deepEqual(offered({ field: "resolution", type: "choice", options: ["1080p", "1440p", "2160p"], default: "1080p" }), [["2K", "4K"], "2K"])
+    assert.deepEqual(offered({ field: "megapixels", type: "choice", options: [2, 4], default: 4 }), [["2K"], "2K"])
+    assert.deepEqual(offered({ field: "megapixels", type: "number", min: 1, max: 16, default: 8 }), [["2K", "4K"], "4K"])
+    assert.deepEqual(offered({ field: "resolution", type: "choice", options: ["720p", "1080p"], default: "720p" }), [["720p", "1080p"], "720p"])
+    assert.deepEqual([[1920, 1080], [2560, 1440], [2000, 2000], [3840, 2160]].map(([w, h]) => sizeCalled(w * h)), [undefined, "2K", "2K", "4K"])
   })
 
   it("offers on something finished what works on it, another maker's too, and what makes another take first", () => {

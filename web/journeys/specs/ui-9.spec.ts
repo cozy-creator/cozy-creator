@@ -124,7 +124,9 @@ test("UI-9: an upscale asks for its size alone and stands beside its take, not a
     await page.getByRole("menuitem", { name: "Upscale" }).click()
     const panel = page.getByRole("dialog", { name: "Upscale: lamp v1" })
     await expect(panel).toBeVisible()
-    await expect(panel.locator("input, select, [contenteditable]")).toHaveCount(1)
+    // The box's own model goes as far as 2K: that's said, with nothing to choose.
+    await expect(panel).toContainText("lamp v1 to 2K")
+    await expect(panel.locator("input, select, [contenteditable]")).toHaveCount(0)
     await shots.snap(page, "size_alone")
     const asked = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/runs"))
     await panel.getByRole("button", { name: "Render" }).click()
