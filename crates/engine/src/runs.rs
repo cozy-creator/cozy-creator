@@ -2884,7 +2884,8 @@ impl Runs {
         let card = release.as_ref().map(|(_, _, _, card)| card.clone()).unwrap_or_default();
         let unpinned = |(package, _, digest, _): &&Published| held.is_none() && digest.is_empty() && !api::builtins::is_builtin(package);
         if let Some((package, version, ..)) = release.as_ref().filter(unpinned).filter(|_| self.service.begins_empty()) {
-            let said = format!("This machine runs a package only by its digest, and none came for {}@{version}. Update Cozy on the computer that sent the run.", api::names::shown(package));
+            let named = api::machine::Release { package: api::names::shown(package), release: version.clone(), ..Default::default() }.name();
+            let said = format!("This machine runs a package only by its digest, and none came for {named}. The computer that sent the run couldn't read the package, or its Cozy is older. Try again once its Hub can be reached, or update Cozy there.");
             return Err(refused("release_unpinned", said));
         }
         let mut request = self.request(id, held, release, hub, asker, entrypoint, choices, lane, input);

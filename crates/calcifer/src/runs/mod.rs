@@ -1564,7 +1564,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     if purpose == For::Run && !callable.calls.is_empty() {
         let Resolved::Release { package, card, .. } = &resolved;
         let caller = crate::project::host::Package::of_card(package.clone(), None, card, has_wasm).function(&callable.name)?;
-        let source = |callee: &crate::project::host::Renderer, staged: &mut Vec<StagedInput>| match api.packages.resolve_installed(&callee.package) {
+        let source = |callee: &crate::project::host::Renderer, staged: &mut Vec<StagedInput>| match api.packages.installed_as(&callee.package, &callee.release) {
             Some(installed) => {
                 let (card, files) = installed.stage_card()?;
                 staged.extend(files);

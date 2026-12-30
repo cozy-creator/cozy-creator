@@ -6578,7 +6578,7 @@ impl Walk {
         staged: &mut Vec<StagedInput>,
     ) -> Result<v1::Release, Error> {
         let host_api = self.host.api();
-        if let Some(installed) = host_api.packages.resolve_installed(&renderer.package) {
+        if let Some(installed) = host_api.packages.installed_as(&renderer.package, &renderer.release) {
             // One's own changes as it's worked on; one from a Hub is held to what this project used first.
             let digest = match host_api.packages.own_version(&renderer.package) {
                 Some(_) => installed.digest.clone(),

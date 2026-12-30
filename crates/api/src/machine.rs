@@ -880,7 +880,8 @@ pub struct RunSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
     /// The releases that its package's manifest lists as called, and those that they list in turn, as the caller knows them: with their
-    /// digests, and their cards where it holds them. A call that names no digest takes the one here.
+    /// digests, and their cards where it holds them. A call that names no digest takes the one here, and one that names no release the first of
+    /// its package: those that some call names without a release stand first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Release>,
 }

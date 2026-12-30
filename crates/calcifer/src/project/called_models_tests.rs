@@ -1691,32 +1691,36 @@ fn a_run_goes_with_the_releases_it_calls() {
                 wit_version: None, signature: None, origin: Some("local".into()),
             }).unwrap();
         };
-        let listed = format!("sha256:{}", "a".repeat(64));
-        install(1, "acme/first", &[
-            ("make", json!([{"package": "acme/first", "function": "part"}, {"package": "_/flux.3-klein", "function": "image"}])),
-            ("part", json!([{"package": "acme/second", "function": "draw"}, {"package": "acme/away", "function": "run", "release": "2.0.0", "release_digest": listed}, {"package": "acme/unknown", "function": "run", "release": "3.0.0"}])),
-            ("alone", json!([])),
-        ]);
-        install(2, "acme/second", &[("draw", json!([{"package": "acme/third", "function": "cut", "release": "1.0.0"}])), ("other", json!([{"package": "acme/fourth", "function": "cut"}]))]);
+        let other = format!("sha256:{}", "a".repeat(64));
         install(3, "acme/third", &[("cut", json!([{"package": "acme/second", "function": "draw"}]))]);
         install(4, "acme/fourth", &[("cut", json!([]))]);
+        let fourth = api.packages.resolve_installed("acme/fourth").unwrap().digest;
+        install(1, "acme/first", &[
+            ("make", json!([{"package": "acme/first", "function": "part"}, {"package": "_/flux.3-klein", "function": "image"}, {"package": "acme/third", "function": "cut", "release": "1.0.0"}])),
+            ("part", json!([{"package": "acme/second", "function": "draw"}, {"package": "acme/unknown", "function": "run", "release": "3.0.0"}])),
+            ("same", json!([{"package": "acme/fourth", "function": "cut", "release": "1.0.0", "release_digest": fourth}])),
+            ("other", json!([{"package": "acme/fourth", "function": "cut", "release": "1.0.0", "release_digest": other}])),
+            ("alone", json!([])),
+        ]);
+        install(2, "acme/second", &[("draw", json!([{"package": "acme/third", "function": "cut", "release": "1.0.0"}])), ("more", json!([{"package": "acme/fourth", "function": "cut"}]))]);
 
         let (host, hub, on) = (Host::new(&api), "http://127.0.0.1:9", On::Machine("local".into()));
         let read = host.read_published(hub, "acme/first", &on).await.unwrap();
         let goes = async |function: &str| {
             let mut staged = vec![];
-            let source = |callee: &super::host::Renderer, _: &mut Vec<_>| Ok(v1::Release { card: "a-card".into(), ..v1::Release::of(&callee.package, &callee.release, &callee.digest) });
-            let mut found = host.releases_called(hub, &read.function(function).unwrap(), &on, &mut staged, source).await.unwrap();
-            found.sort_by(|a, b| a.package.cmp(&b.package));
-            found
+            let source = |callee: &super::host::Renderer, _: &mut Vec<_>| {
+                assert_eq!(callee.digest, api.packages.resolve_installed(&callee.package).unwrap().digest);
+                Ok(v1::Release { card: "a-card".into(), ..v1::Release::of(&callee.package, &callee.release, &callee.digest) })
+            };
+            let found = host.releases_called(hub, &read.function(function).unwrap(), &on, &mut staged, source).await.unwrap();
+            assert!(found.iter().all(|release| release.release == "1.0.0" && release.card == "a-card"));
+            found.into_iter().map(|release| release.package).collect::<Vec<_>>()
         };
-        let found = goes("make").await;
-        let named: Vec<(&str, &str, &str)> = found.iter().map(|release| (release.package.as_str(), release.release.as_str(), release.card.as_str())).collect();
-        assert_eq!(named, [("acme/away", "2.0.0", ""), ("acme/second", "1.0.0", "a-card"), ("acme/third", "1.0.0", "a-card")]);
-        assert_eq!(found[0].digest, listed);
-        for release in &found[1..] {
-            assert_eq!(release.digest, api.packages.resolve_installed(&release.package).unwrap().digest);
-        }
+        // The one that's called without a release stands first, though it's found last.
+        assert_eq!(goes("make").await, ["acme/second", "acme/third"]);
+        // Listed by a digest it's that one, or it's left to the machine.
+        assert_eq!(goes("same").await, ["acme/fourth"]);
+        assert!(goes("other").await.is_empty());
         assert!(goes("alone").await.is_empty());
         api.down().await.unwrap();
     });
