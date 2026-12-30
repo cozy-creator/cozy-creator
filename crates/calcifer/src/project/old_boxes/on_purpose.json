@@ -216,5 +216,43 @@
    "/none/0/ended": null,
    "/none/0/refused": "reads_it: unmade has no video yet. Render it first, or take it out of the prompt."
   }
+ },
+ "chat": {
+  "why": "A chat can take back what it did (cl-1925), and is told that a tool sees only what is mentioned, a take by its number too.",
+  "fields": {
+   "/write/0/spec/payload/tools/functions/5/description": "Changes a box you have read, or makes a new one if no box has that name. Only what you give changes. When the person wants a box with a tool different, change its prompt or settings: its takes stay. A picture or clip without a tool was brought in: to change what it shows, its clothes, shape, size or background, make a new box, and mention the old one as <its_name>, in the prompt or in the tool's field for it. The same goes for anybody or anything another box shows: a tool sees only what is mentioned, and from words alone somebody else comes out. <Ines.2> is her take 2, to keep that one and change one thing. Give only the fields the person's words ask for: length, shape, size, sound and seed are worked out when you leave them out. In a prompt, <name> stands for the picture, video or words of the box of that name; nothing else goes in < >. It renders nothing.",
+   "/write/0/spec/payload/tools/functions/7/description": "Takes back all that you did for one earlier message of the person: the newest that still stands, just as Undo in their page does. A deleted box is back with its takes. Call it when they want something undone, and again for the message before that. Writing a box anew is no undo.",
+   "/write/0/spec/payload/tools/functions/7/name": "undo",
+   "/write/0/spec/payload/tools/functions/7/parameters/properties/names": null,
+   "/write/0/spec/payload/tools/functions/7/parameters/properties/takes": null,
+   "/write/0/spec/payload/tools/functions/7/parameters/required/0": null,
+   "/write/0/spec/payload/tools/functions/8": {
+    "name": "render",
+    "description": "Makes new takes of boxes with their tools. Only for a person who wants new takes: changing a box doesn't need it. In a chat, they are asked first and can say no, and it returns once the takes are done. Write the boxes the way you want them before you call it.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "names": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "minItems": 1,
+       "description": "The boxes' names"
+      },
+      "takes": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 8,
+       "description": "How many new takes of each. Left out: 1"
+      }
+     },
+     "required": [
+      "names"
+     ],
+     "additionalProperties": false
+    }
+   }
+  }
  }
 }
