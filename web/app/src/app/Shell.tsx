@@ -342,7 +342,7 @@ function NewProject() {
     const ask = asked.get()
     asked.set(null)
     rememberProject(queries, project)
-    if (project.said?.length) here(project.said.join(" "))
+    if (project.said?.length) here(project.said.join(" "), undefined, { project: project.id })
     if (ask?.by === "drop") ask.resolve(project)
     else navigate(projectPath(project))
   }

@@ -16,6 +16,8 @@ export interface Answer {
   rect: () => DOMRect
   /** It's there until it's closed: it came later than the press, so the person may be elsewhere by now. */
   stays: boolean
+  /** It has the only copy of what somebody wrote: its own × alone closes it. */
+  holds: boolean
 }
 
 /** Oldest first. None goes unread: only one that came at once goes with the next press. */
@@ -56,7 +58,7 @@ export function here(message: string, error?: unknown, { box, project = noteProj
   const own = press
   const [at, rect] = box !== undefined && boxRect(box) ? [`box ${box}`, () => boxRect(box) ?? aside()] as const
     : performance.now() - own.at < ITS_ANSWER_MS ? [`press ${own.id}`, own.rect] as const : ["", aside] as const
-  const answer: Answer = { id: ++last, words: said?.headline ?? message, remedy: said?.remedy, copy: copy ?? said?.copy, project, at, rect, stays: !passing && (!own.now || copy !== undefined) }
+  const answer: Answer = { id: ++last, words: said?.headline ?? message, remedy: said?.remedy, copy: copy ?? said?.copy, project, at, rect, stays: !passing && (!own.now || copy !== undefined), holds: copy !== undefined }
   // Said again, it stands once.
   answers.set([...answers.get().filter((held) => held.copy !== answer.copy || held.words !== answer.words || held.project !== project), answer])
 }
