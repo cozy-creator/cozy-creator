@@ -240,9 +240,9 @@ pub(crate) async fn held_cozy(rc: &str, build: &Build, url: &str) -> Result<DevB
     Ok(held)
 }
 
-/// Whether the machine fetches the RC's builds itself; an older one gets them from here.
+/// Whether the machine gets no build of the RC from here: it fetches them itself, or takes none.
 pub(crate) fn fetches(node: &v1::NodeStatus) -> bool {
-    node.has_capability(v1::node_cap::RC_BUILDS_V1)
+    node.has_capability(v1::node_cap::RC_BUILDS_V1) || node.has_capability(v1::node_cap::FIXED_BUILD)
 }
 
 /// The RC's `cozy` for the machine of `frame` held here (`held_cozy`), unless it fetches it itself or the RC builds none for it.
