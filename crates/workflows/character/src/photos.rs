@@ -366,7 +366,7 @@ impl PhotoSelectOps for RequestPhotoOps<'_, '_> {
             .collect::<Vec<_>>();
         let question = match self.instruction {
             "" => SELECT.to_owned(),
-            asked => format!("{SELECT}\nThe user asks for this, and it goes before all of the above, also for which photo to choose: {}", json!(asked)),
+            asked => format!("{SELECT}\nThe user asks for this. It goes before all of the above, also for which photo to choose, and what is to be seen of it belongs into person or clothes: {}", json!(asked)),
         };
         let mut chosen: Selection = parse(&ask(self.req, &ids, &question, Some(selection_schema(ids.len()))).await?)?;
         for part in [&mut chosen.words.taken_off, &mut chosen.words.unseen] {
