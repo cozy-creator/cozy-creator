@@ -168,4 +168,7 @@ fn main() {
     let always = serde_json::to_string(tool::RUNTIME_ENVELOPE_FIELDS).expect("strings");
     println!("\n/** What every run takes without its function declaring it (`tool::RUNTIME_ENVELOPE_FIELDS`). */");
     println!("export const RUNTIME_ENVELOPE_FIELDS: readonly string[] = {always}");
+    let costs = serde_json::to_string(calcifer::ENDING_COSTS).expect("a string");
+    println!("\n/** What a rental costs from the moment its end is asked (`calcifer::ENDING_COSTS`). */");
+    println!("export const ENDING_COSTS = {costs}");
 }

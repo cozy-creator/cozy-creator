@@ -139,7 +139,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         record = record.field("ssh", ssh);
     }
     record = record
-        .note(format!("billing continues until `cozy machine end {name}` confirms its release"))
+        .note(format!("it costs that until you end it: `cozy machine end {name}`"))
         .note("it ends itself after 15 minutes idle (no queued or running work)");
     if let Some(note) = super::takes_no_encrypted(&machine) {
         record = record.note(note);

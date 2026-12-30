@@ -133,12 +133,12 @@ fn not_ended(m: &Machine) -> Error {
         .next(format!("cozy machine end {handle}"))
 }
 
-/// An end its Hub has not affirmed within `RELEASE_WAIT` of the release: what may still bill, and where to look.
-fn still_billing(m: &Machine) -> Error {
+/// An end its Hub has not affirmed within `RELEASE_WAIT` of the release: what it costs, and where to look.
+fn unaffirmed(m: &Machine) -> Error {
     let (name, handle) = (m.called(), m.handle());
     let minutes = RELEASE_WAIT.as_secs() / 60;
     Error::new(Kind::Unavailable, "end_unconfirmed", format!("{name} is still shutting down: its Hub has not said it is gone after {minutes} min"))
-        .remedy(format!("{} may still be billing; Calcifer keeps asking its Hub, and `cozy machine ls` shows it until it is gone", billing(m)))
+        .remedy(format!("{} Calcifer keeps asking its Hub, and `cozy machine ls` shows it until it is gone.", calcifer::ENDING_COSTS))
         .next(format!("cozy machine show {handle}"))
 }
 
@@ -186,7 +186,7 @@ async fn ended(
             }
         };
         tokio::select! {
-            () = over => return Err(still_billing(&machine)),
+            () = over => return Err(unaffirmed(&machine)),
             next = following.next(calcifer) => machine = match next? {
                 Some(next) => next,
                 // Left the list: as Calcifer records it now. An added machine, which has no

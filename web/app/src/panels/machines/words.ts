@@ -1,4 +1,4 @@
-import type { GpuHeat, Machine } from "../../api/calcifer"
+import { ENDING_COSTS, type GpuHeat, type Machine } from "../../api/calcifer"
 import { bytes, span, usd } from "../format"
 
 /** What `name` in a route means: a machine's name, former name or rental id. */
@@ -59,14 +59,13 @@ export function stateWords(machine: Machine, now: number): string {
   }
 }
 
-/** What a rental that's ending waits for, and what it costs: its Hub charges until it has the request to end it. Whether it has, only
- *  `end_unconfirmed` says. */
+/** What a rental that's ending waits for, and what it costs. Whether its Hub has the request, only `end_unconfirmed` says. */
 export const endingWords = (machine: Machine) =>
   machine.end_unconfirmed
     ? machine.end_unconfirmed
     : machine.ending
       ? `Ending once this finishes: ${machine.ending}`
-      : "Costs nothing more once TensorHub has the request to end it"
+      : ENDING_COSTS
 
 /** Why nothing runs on it, and what becomes of it (cl-977). */
 export function brokenWords(machine: Machine): string {

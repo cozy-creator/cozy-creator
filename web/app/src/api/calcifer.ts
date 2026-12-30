@@ -5331,3 +5331,6 @@ export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:
 
 /** What every run takes without its function declaring it (`tool::RUNTIME_ENVELOPE_FIELDS`). */
 export const RUNTIME_ENVELOPE_FIELDS: readonly string[] = ["profile","attention_backend","attention_kernel","lora_mode","edit_frame"]
+
+/** What a rental costs from the moment its end is asked (`calcifer::ENDING_COSTS`). */
+export const ENDING_COSTS = "It costs nothing more once TensorHub has the request to end it."
