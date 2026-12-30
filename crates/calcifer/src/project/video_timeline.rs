@@ -835,11 +835,7 @@ pub(super) fn extract_frame_ref(
     let png_bytes = extract_single_frame_png(video_path, frame_idx).map_err(bad)?;
     let mut temp = tempfile::NamedTempFile::new_in(&cache_dir).map_err(bad)?;
     std::io::Write::write_all(&mut temp, &png_bytes).map_err(bad)?;
-    match temp.persist_noclobber(&cached) {
-        Ok(_) => {}
-        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists && cached.is_file() => {}
-        Err(err) => return Err(bad(err.error)),
-    }
+    crate::private_io::put_once(temp.into_temp_path(), &cached).map_err(bad)?;
     let digest = folder::hash(&cached)?;
     Ok((digest, cached))
 }
@@ -912,9 +908,12 @@ pub(super) fn materialize_shot_audio_slice(
     let end_ms = (src_end_s * 1000.0).round() as u64;
     let lead_ms = (lead_silence_s * 1000.0).round() as u64;
     let cached = cache_dir.join(format!("{sha_hex}-{start_ms}-{end_ms}-lead{lead_ms}.wav"));
-    if !cached.is_file() {
-        materialize_audio_slice(&file, src_start_s, src_end_s, lead_silence_s, &cached)
-            .map_err(bad)?;
+    // Another shot may have cut the same meanwhile.
+    if !cached.is_file()
+        && let Err(error) = materialize_audio_slice(&file, src_start_s, src_end_s, lead_silence_s, &cached)
+        && !cached.is_file()
+    {
+        return Err(bad(error));
     }
     let digest = folder::hash(&cached)?;
     Ok((

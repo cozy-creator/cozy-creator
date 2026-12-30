@@ -1108,18 +1108,8 @@ pub(super) fn persist_watch_frame(
             .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
         std::io::Write::write_all(&mut temp, png_bytes)
             .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
-        match temp.persist_noclobber(&dest) {
-            Ok(_) => {}
-            Err(err)
-                if err.error.kind() == std::io::ErrorKind::AlreadyExists && dest.is_file() => {}
-            Err(err) => {
-                return Err(Error::new(
-                    Kind::Internal,
-                    "watch_cache",
-                    err.error.to_string(),
-                ));
-            }
-        }
+        crate::private_io::put_once(temp.into_temp_path(), &dest)
+            .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
     }
     Ok((format!("sha256:{hex}"), dest))
 }
