@@ -1158,13 +1158,16 @@ pub(crate) mod tests {
         let hub = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
 
-        let install = async || install(&api, serde_json::from_value(json!({ "package": "acme/blur", "version": "1.0.0", "hub": hub })).unwrap()).await;
+        let install = async || super::install(&api, serde_json::from_value(json!({ "package": "acme/blur", "version": "1.0.0", "hub": hub })).unwrap()).await;
         for (card, plan) in [(&other, &genuine), (&mixed, &genuine), (&genuine, &mixed), (&genuine, &other)] {
             *says.lock().unwrap() = (card.clone(), plan.clone());
             assert_eq!(install().await.unwrap_err().code, "release_changed");
             assert!(api.packages.resolve_installed("acme/blur").is_none());
         }
+        // Asked for another release, it gives this one, genuine as it is.
         *says.lock().unwrap() = (genuine.clone(), genuine.clone());
+        let other: InstallPackageRequest = serde_json::from_value(json!({ "package": "acme/blur", "version": "2.0.0", "hub": hub })).unwrap();
+        assert_eq!(super::install(&api, other).await.unwrap_err().code, "release_changed");
         install().await.unwrap();
         let installed = api.packages.resolve_installed("acme/blur").unwrap();
         assert_eq!((&installed.digest, &installed.release), (&digest, &genuine));
