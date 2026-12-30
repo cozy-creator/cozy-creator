@@ -370,12 +370,15 @@ test("a new H3 box opens on its words, and on a timeline only if somebody asks f
     const plan = "Three shots of a harbor at dawn."
     await film.locator(".director-composer [contenteditable]").click()
     await page.keyboard.type(plan)
-    await page.keyboard.press("Enter")
     const log = film.getByRole("log", { name: "Director conversation" })
-    await expect(log).toContainText(plan)
-    await page.goto(`${scratch.url}/nodes/film`)
-    await expect(film.locator("#tab-chat")).toHaveAttribute("aria-selected", "true")
-    await expect(log).toContainText(plan)
+    // No machine here can answer it. Calcifer says so with a 503, before the page has gone or after.
+    await health.expectNoAnswer(async () => {
+      await page.keyboard.press("Enter")
+      await expect(log).toContainText(plan)
+      await page.goto(`${scratch.url}/nodes/film`)
+      await expect(film.locator("#tab-chat")).toHaveAttribute("aria-selected", "true")
+      await expect(log).toContainText(plan)
+    })
     await shots.snap(page, "chat-again")
 
     // Back at its prompt it stays there, also once the words are cleared to be written anew.
