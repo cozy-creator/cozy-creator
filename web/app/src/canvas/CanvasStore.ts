@@ -2554,6 +2554,12 @@ export class CanvasStore {
         const { headline } = formatErrorNotice(`Couldn't upscale ${cur.localName} v${version.number}`, new ApiError(0, version.upscale_failed!.error))
         happened({ what: "failed", why: headline, at: this.placeOf(id, version.number) })
       }
+      // An upscale that was on its way beside its take and is there now.
+      for (const { number, upscales } of asset.prefixes ?? []) {
+        const going = prevAsset?.prefixes?.find((held) => held.number === number)?.upscaling?.map((take) => take.id)
+        const made = !this.retired && upscales?.find((one) => going?.includes(one.id))
+        if (made) happened({ what: "done", kind: asset.kind, sha256: asset.kind === "audio" ? undefined : made.main?.sha256, at: this.placeOf(id, number) })
+      }
       if (asset.failure) {
         const key = assetFailureKey(asset.failure)
         const alreadyNotified = seen?.has(key) ?? false
