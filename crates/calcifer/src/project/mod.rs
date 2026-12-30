@@ -8810,7 +8810,7 @@ impl Walk {
                                     && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
                             })
                     };
-                    if let Some(ep) = cached_ep {
+                    if let Some(ep) = cached_ep.filter(|ep| binder::finds_chosen(&binder::Call { enhanced: Some(ep), ..as_typed })) {
                         active_enhanced = Some(ep.clone());
                     } else {
                         let raw_call = binder::Call {

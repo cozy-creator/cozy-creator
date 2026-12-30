@@ -1759,11 +1759,24 @@ impl Doc {
         let enhanced = !asset.skips_rewrite()
             && asset
                 .shown_enhanced()
-                .is_some_and(|ep| ep.basis.is_some() && basis_holds(ep.basis.as_deref(), basis.as_deref()));
+                .is_some_and(|ep| ep.basis.is_some() && basis_holds(ep.basis.as_deref(), basis.as_deref()) && self.mentions_chosen(i, ep));
         let inputs = reads.as_ref().map(|reads| self.key(i, reads, enhanced));
         let reads = reads.unwrap_or_default();
         let (state, files) = self.standing_state(i, lock);
         Standing { state, files, inputs, reads, basis, enhanced }
+    }
+
+    /// Whether asset `i` mentions each box that `rewrite` chose, by the name it has there. Else it was written for other names, and is made anew.
+    /// By its mentions and not its `reads`: a mention that closes a cycle is sent too.
+    pub(super) fn mentions_chosen(&self, i: usize, rewrite: &EnhancedPrompt) -> bool {
+        if rewrite.selected_references.is_empty() {
+            return true;
+        }
+        let mentioned: BTreeSet<usize> = self.effective_mentions_of(i).iter().filter_map(|mention| self.mentioned(i, mention)).map(|(j, _)| j).collect();
+        rewrite.selected_references.iter().all(|id| {
+            let mut names = id.match_indices(['.', ':']).map(|(at, _)| at).chain([id.len()]).map(|end| &id[..end]);
+            names.any(|name| self.find(name).is_some_and(|j| mentioned.contains(&j)))
+        })
     }
 
     /// What asset `i` reads now: what each it reads stands on. None while one has nothing; a tool skips what has nothing, and with nothing

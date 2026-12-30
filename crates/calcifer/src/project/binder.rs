@@ -233,6 +233,8 @@ struct Binder<'a> {
     character_error: Option<String>,
     /// A required reference (e.g. `minimax-h3/edit` swap donor or `orbit`) was dropped by an enhanced plan.
     reference_error: Option<String>,
+    /// The enhanced prompt chose something that nothing here goes by.
+    lost_choice: bool,
     /// What's named here and doesn't work, each a sentence with what helps.
     broken: Vec<Broken>,
     /// The first box named here whose file can't be had, and why: what a person put in is never left out of a run.
@@ -265,6 +267,7 @@ impl<'a> Binder<'a> {
             inline_overflow: None,
             character_error: None,
             reference_error: None,
+            lost_choice: false,
             broken: vec![],
             lost: None,
             selected_looks: HashMap::new(),
@@ -368,6 +371,14 @@ pub(crate) fn validate_edit_frame_value(call_name: &str, value: &Value) -> Resul
     } else {
         Ok(json!({ "x": x, "y": y, "w": w, "h": h }))
     }
+}
+
+/// Whether all that `call`'s enhanced prompt chose is found as it would be sent. Else that is made anew, not sent: it was written for other names, or
+/// for a clip that wasn't measured yet.
+pub(crate) fn finds_chosen(call: &Call) -> bool {
+    let mut binder = Binder::new(call, false);
+    drop(bound(&mut binder));
+    !binder.lost_choice
 }
 
 /// `call` bound. Err: nothing sensible can be sent, said free before any machine is involved.
@@ -2022,6 +2033,15 @@ impl<'a> Binder<'a> {
                 hear_source_audio: None,
             };
             bundle.lock_required_single_reference();
+            // What it chose and can't be found is never left out: the person sees which, and nothing is sent.
+            let lost = ep.into_iter().flat_map(|ep| &ep.selected_references)
+                .find(|id| bundle.find_asset(id).is_none() && bundle.group_assets(id).is_empty() && !bundle.has_slot_only_asset(id));
+            if let Some(id) = lost {
+                let why = format!("The enhanced prompt uses {id}, which your own prompt doesn't mention. Press Refresh at the enhanced prompt.");
+                self.lost_choice = true;
+                self.broken.push(Broken { mention: id.clone(), why, empty: None });
+                return Value::Null;
+            }
             let plan = InvocationPlan {
                 workflow: None,
                 references: plan_refs,
@@ -7626,6 +7646,11 @@ mod tests {
             ..Default::default()
         };
         let bound_single = bind(&Call { enhanced: Some(&omit_donor), ..single_call }).unwrap();
+        // One it chose that nothing here goes by is refused, not left out.
+        let lost = EnhancedPrompt { selected_references: vec!["Donor".into(), "Dancer".into()], omitted_references: vec![], ..omit_donor.clone() };
+        let refused = bind(&Call { enhanced: Some(&lost), ..single_call }).map(drop).unwrap_err();
+        assert!(refused.code == BROKEN && refused.message.contains("uses Dancer,"), "{}", refused.message);
+        assert!(!finds_chosen(&Call { enhanced: Some(&lost), ..single_call }) && finds_chosen(&Call { enhanced: Some(&omit_donor), ..single_call }));
         assert_eq!(
             bound_single.payload["prompt"]["references"].as_array().unwrap().len(),
             1,
