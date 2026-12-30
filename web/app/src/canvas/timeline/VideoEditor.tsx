@@ -2,7 +2,7 @@ import { type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEv
 import { useConnection } from "../../app/Connection"
 import type { ClipNow } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/here"
 import { percentOf } from "../../panels/format"
 import { useSignal } from "../../ui/signal"
 import type { DropTarget } from "../CanvasStore"
@@ -12,7 +12,6 @@ import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
 import { valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
-import { mergeValue } from "../words"
 import { clipOf, frameAt, indexAt, isStill, lay, moved, named, type Placed, split, timecode, trimmedIn, trimmedOut, wire, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
@@ -202,9 +201,9 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       const answer = await store.patchInTurn(targetName, fields, drawn.current)
       drawn.current = fields
       answered = answer.etag
-      for (const warning of answer.warnings ?? []) say(warning)
+      if (answer.warnings?.length) here(answer.warnings.join(" "))
     } catch (error) {
-      say("Couldn't save that edit", error)
+      here("Couldn't save that edit", error)
       pendingWrite.current = null
     }
     writing.current = false
@@ -458,18 +457,14 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     [begin, commit, pull, xAt],
   )
 
-  /** Out of the cut, with Undo: the cut as it was goes back. */
+  /** Out of the cut. */
   const remove = useCallback(
     (index: number) => {
       const before = current.current
-      const gone = before[index]
-      if (!gone) return
+      if (!before[index]) return
       setSelected(null)
       armed.current = null
-      const after = before.filter((_, n) => n !== index)
-      commit(after)
-      const undo = () => commit(mergeValue(() => false, "", after, before, current.current) as ClipNow[])
-      say(`Removed ${gone.name ?? named(gone)} from the edit`, undefined, { action: { label: "Undo", run: undo } })
+      commit(before.filter((_, n) => n !== index))
     },
     [commit],
   )
@@ -491,7 +486,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       const asked = names.filter((held) => held !== selfName)
       const taken = asked.flatMap((held) => clipOf(store, held, fps) ?? [])
       const refused = asked.filter((held) => !clipOf(store, held, fps))
-      if (refused.length) say(`Only videos and images can go on the timeline, so ${refused.join(", ")} ${refused.length === 1 ? "wasn't" : "weren't"} added`)
+      if (refused.length) here(`Only videos and images can go on the timeline, so ${refused.join(", ")} ${refused.length === 1 ? "wasn't" : "weren't"} added`)
       if (!taken.length) return
       const at = indexAt(place.current, xAt(x))
       commit([...current.current.slice(0, at), ...taken, ...current.current.slice(at)])
@@ -530,7 +525,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     event.preventDefault()
     setCaret(null)
     const files = [...event.dataTransfer.files].filter((file) => /^(video|image)\//.test(file.type))
-    if (!files.length) return void say("Only videos and images can go on the timeline")
+    if (!files.length) return void here("Only videos and images can go on the timeline")
     const at = indexAt(place.current, xAt(event.clientX))
     store.ports.placeFiles(files, {
       placed: (names) => {

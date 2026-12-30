@@ -5,7 +5,7 @@ import { projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useProjectReadable } from "../../app/project"
 import type { Project } from "../../types"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/here"
 import { usdAnHour } from "../format"
 import { called, gpusWords, stateWords } from "./words"
 
@@ -37,7 +37,7 @@ export function useRenderMachines() {
       ({ machines }) => { if (mine === asked) keep(machines) },
       (error) => {
         if (mine === asked) void queries.invalidateQueries({ queryKey: ["project", id] })
-        say("Couldn't save where this project renders", error)
+        here("Couldn't save where this project renders", error)
       },
     )
   }

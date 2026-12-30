@@ -2,7 +2,7 @@ import { useState } from "react"
 import type { Operation } from "../../api/calcifer"
 import { stopMoving } from "../../api/moving"
 import { useConnection } from "../../app/Connection"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/here"
 import { operationName } from "./activity"
 
 /** Stops an operation that no run waits for: a file this page sends, or what Calcifer does. */
@@ -25,7 +25,7 @@ export function Stop({ operation }: { operation: Operation }) {
         setAsked(true)
         client.stopOperation(operation.id).catch((error: unknown) => {
           setAsked(false)
-          say(name, error)
+          here(name, error)
         })
       }}
     >

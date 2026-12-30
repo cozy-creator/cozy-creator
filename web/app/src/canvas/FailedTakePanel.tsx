@@ -3,7 +3,7 @@ import type { Asset, ErrorBody, VersionPrefix } from "../api/calcifer"
 import { bodyDiagnostics } from "../ui/CopyError"
 import { AS_WRITTEN, UNWRITTEN, formatRenderFailure } from "../ui/errorCopy"
 import { Icon } from "../ui/Icon"
-import { say } from "../ui/notes"
+import { here } from "../ui/here"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { whyFailed } from "./shown"
@@ -92,7 +92,7 @@ function FailureCard({
         setCopied(true)
         setTimeout(() => setCopied(false), 1600)
       },
-      () => say("Couldn't copy error details"),
+      () => here("Couldn't copy error details"),
     )
   }
 

@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 
 import { read, selectionOffsets, selectOffsets } from "../canvas/caret"
 import { carried } from "../canvas/words"
-import { say as note } from "../ui/notes"
+import { here as note } from "../ui/here"
 import { useReloadHold } from "./reload"
 
 /** The field a person was typing in as the cover fell, whose project's it is, what it said, and where in it they were. */

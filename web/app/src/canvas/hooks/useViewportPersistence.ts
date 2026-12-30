@@ -5,7 +5,7 @@ import type { ProjectViewPatch } from "../../api/calcifer"
 import { ApiError, type Client } from "../../api/client"
 import type { Outbox } from "../../api/outbox"
 import { loadViewport, saveSelection, saveViewport } from "../../app/view"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/here"
 import type { Board } from "../board/Board"
 import { shouldRecoverViewport, type Viewport } from "../board/Camera"
 import type { CanvasStore, ElementNode } from "../CanvasStore"
@@ -78,7 +78,7 @@ export function useViewportPersistence({
         view: `${id} ${Object.keys(patch).sort().join(",")}`,
         send: (once, action) => client.patchProjectView(id, patch, { once, action }),
         refused: (error) => {
-          if (!(error instanceof ApiError && error.body.code === "project_locked")) say("Couldn't save the canvas view", error)
+          if (!(error instanceof ApiError && error.body.code === "project_locked")) here("Couldn't save the canvas view", error)
         },
       })
     },

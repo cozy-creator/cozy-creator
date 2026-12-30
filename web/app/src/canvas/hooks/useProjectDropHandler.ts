@@ -9,7 +9,7 @@ import {
   useRef,
   useState,
 } from "react"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/here"
 import { importRaws } from "../character/edit"
 import type { Board } from "../board/Board"
 import type { CanvasStore, ElementNode } from "../CanvasStore"
@@ -157,7 +157,7 @@ export function useProjectDropHandler({
       if (target?.asset?.fields?.character) importRaws(store, target, files)
       else if (under && store.joins(under)) placer.join(files, under)
       else if (open) {
-        const placed = (names: string[]) => (target?.asset?.tool ? store.takeInto(open, names) : say(`Put ${names.join(", ")} beside ${open}`))
+        const placed = (names: string[]) => { if (target?.asset?.tool) store.takeInto(open, names) }
         store.ports.placeFiles(files, { placed }, open)
       } else if (under && store.get(under)?.asset?.tool) placer.add(files, point, { placed: (names) => store.takeInto(under, names) })
       else placer.add(files, point)
@@ -237,7 +237,7 @@ export function useProjectDropHandler({
       }
       // Let go on what takes boxes, what was carried goes back where it was: a drop is never a move, a refused one included.
       store.dragDropped(nodes)
-      if (why) say(why)
+      if (why) here(why)
       else target.drop(nodes.map((node) => node.data.name), clientX, clientY)
     },
     [store, placer, selectOnly, clearDrag, dragCancel],

@@ -3,7 +3,7 @@ import { useState } from "react"
 import type { Appearance, Settings as SettingsDocument } from "../api/calcifer"
 import { appearanceQuery, machinesQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
-import { say } from "../ui/notes"
+import { here } from "../ui/here"
 import { ShowNsfw, useShowNsfw } from "../ui/Tags"
 import { THEMES, type Theme, optionOf, themeOf } from "../ui/theme"
 import { BudgetField } from "../canvas/NoRoom"
@@ -106,7 +106,7 @@ export function Settings() {
     queries.setQueryData(["appearance"], next)
     client.setAppearance(next).catch((error) => {
       void queries.invalidateQueries({ queryKey: ["appearance"] })
-      say("Couldn't save how the page looks", error)
+      here("Couldn't save how the page looks", error)
     })
   }
   const rewriteWith = (mode: string) => {

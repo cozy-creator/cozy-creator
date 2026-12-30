@@ -10,7 +10,7 @@ import type { Machine, Operation } from "../../api/calcifer"
 import type { Project } from "../../types"
 import { Icon } from "../../ui/Icon"
 import { POPOVER_TRANSITION } from "../../ui/motion"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/here"
 import { useSignal } from "../../ui/signal"
 import { Bar, useNow } from "../common"
 import { ordinal } from "../format"
@@ -18,7 +18,7 @@ import { downloadWait, runName as runLabel, settled, waitWords, workWords } from
 import { Checks, Spec } from "./RenderHere"
 import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingGpus, doingOf, fetchesWords, fractionOf, gpuLabel, type GpuSegment, isTargetCanceling, KINDS, namedOf, onlyBrings, operationCancelTargets, operationName, operationWords, runCancelTarget, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitingWords, waits, working, withFiles } from "./activity"
 import type { MachinesAsk } from "./Machines"
-import { useRemovalsTold } from "./removals"
+import { useMachinesTold } from "./told"
 import { Stop } from "./Stop"
 import { called, endsWords, gpusWords, isMachineBusy, slowWords, stableName, stateWords } from "./words"
 import "./MachineTabs.css"
@@ -507,7 +507,7 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
     }
   }, [])
 
-  useRemovalsTold(data?.machines)
+  useMachinesTold(data?.machines)
 
   const boxes = new Map(project?.making ?? [])
   const shown = open && tabs.find((machine) => machine.name === open.name)
@@ -566,7 +566,7 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
           inFlightCancels.current.delete(cancelTarget.key)
           if (result.status === "rejected") {
             failed.push(cancelTarget.key)
-            say(`Couldn't cancel ${cancelTarget.label}`, result.reason)
+            here(`Couldn't cancel ${cancelTarget.label}`, result.reason)
           }
         })
         if (failed.length) {

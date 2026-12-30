@@ -197,6 +197,21 @@ Whatever Cozy does that takes a while, a disk, a network or money gets a row in 
 
 A view reads the names and amounts of its own project alone; of another project's operation it reads the kind. That a project is being encrypted, decrypted or synced is all that its row says, to every view: how far it is, its own dialog or command says.
 
+### Notices
+
+A notice says that something happened by itself, later, and could be missed. Paul, 2026-12-30: "please get rid of nonsense notifications. Notifications are best used for async actions where I need to be alerted that something happened, something I didn't directly do myself. For example, a run errored out or a run completed. Unless I'm watching the run live myself (I have that node in focus model) I might miss that it happened. That's wehre notifications shine and that should be the guiding pirnciple of when they are used".
+
+- `happened` (`web/app/src/ui/notes.ts`) is the only way to make one, and it takes what happened and where: a render is done or failed, a rental is up or has ended, a download is there, a model was removed to make room, an install that waited has ended, a box was deleted elsewhere while somebody typed in it. The words are written there.
+- It decides there whether the person is watching: that box is open in Focus (that machine's drawer, for a machine) and the page is in front. Then there's none.
+- One of a kind that's still up takes the next one in: "4 videos are done". Pressed, a notice opens its box.
+- What a person does shows itself. What can't be done is said where they did it (`here`, `web/app/src/ui/here.ts`): at the box, else at the button, the field or the place of the drop.
+
+### Undo and what was deleted
+
+Undo has nothing to do with notices (Paul, 2026-12-30: "the undo history thing has nothing to do with notifications; COMPLETELY separate stack"). A step records what a person did, under words of its own, which only the buttons' hover text shows. Each box has its own history, used while it's open in Focus, and the canvas has one. An Undo that's refused, or can't bring everything back, says so at the button.
+
+"Recently deleted" beside the Undo button holds what was deleted by anyone, for as long as it says there, and brings it back whole, whatever was done since.
+
 ### Ordinary video authoring in Canvas
 
 Player is the entry view for a video. Timeline expands its existing frame controls into Source and Generate rows with a shared per-span prompt. The selected take is only an implicit source until the first authored edit. When a rendered take differs from the pinned source, Timeline defaults to playing that selected take with an explicit View source toggle (switching automatically when trimming or editing source settings) while keeping the source pin immutable. Dragging either edge scrubs the affected interval in frames and commits one history step on release. Clearing an edit exposes its source without shifting later ranges. A gap or a pending edit is labeled while previewing. Only Render interval requests generation. The editor does not auto-join drafts or convert a box to the legacy Edit tool.

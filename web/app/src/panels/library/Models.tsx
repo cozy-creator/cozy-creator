@@ -4,7 +4,7 @@ import { Link, useNavigate, useParams } from "react-router-dom"
 import { useConnection } from "../../app/Connection"
 import { useTo } from "../../app/Shell"
 import type { ModelCheckpoint, ModelDetail, ModelEdit, Submitted } from "../../api/calcifer"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/here"
 import { NSFW, Tags, isNsfw, useShowNsfw } from "../../ui/Tags"
 import { Confirm, Failure, Section, useAsk, useDevMode, useSignedIn } from "../common"
 import { bytes, shown, stamp } from "../format"
@@ -117,7 +117,7 @@ function Publish({ name, checkpoints, onDone }: { name: string; checkpoints: Mod
           onYes={() =>
             void ask.run(async () => {
               const released = await client.modelPublish(name, version.trim(), [...chosen])
-              released.warnings?.forEach((warning) => say(warning))
+              if (released.warnings?.length) here(released.warnings.join(" "))
               setVersion("")
               setChosen(new Set())
               onDone()
@@ -173,7 +173,7 @@ function Labels({ name, detail }: { name: string; detail: ModelDetail }) {
   const edit = (change: ModelEdit) =>
     void ask.run(async () => {
       const edited = await client.editModel(name, change)
-      edited.warnings?.forEach((warning) => say(warning))
+      if (edited.warnings?.length) here(edited.warnings.join(" "))
       queries.setQueryData(["model", name], edited.model)
       void queries.invalidateQueries({ queryKey: ["models"] })
     })
@@ -382,7 +382,6 @@ export function ModelDrawer() {
               onYes={() =>
                 void remove.run(async () => {
                   await client.deleteModel(name)
-                  say(`Deleted ${shown(name)}.`)
                   void queries.invalidateQueries({ queryKey: ["models"] })
                   navigate(to("models"))
                 })

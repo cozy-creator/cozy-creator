@@ -3,7 +3,7 @@ import { createPortal } from "react-dom"
 import type { Tool, ToolField } from "../api/calcifer"
 import type { Media } from "../types"
 import { Icon } from "../ui/Icon"
-import { say } from "../ui/notes"
+import { here } from "../ui/here"
 import { useSignal } from "../ui/signal"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { isAutoTool, lookupTool } from "./autoRoute"
@@ -400,7 +400,7 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
   const take = (mentions: string[]) => {
     const fresh = mentions.filter((one) => baseOf(one) !== name)
     const why = fresh.map(refusal).find(Boolean)
-    if (why) return void say(why)
+    if (why) return void here(why)
     if (fresh.length) write(field.multiple ? [...held, ...fresh] : fresh.slice(-1))
   }
   useClosesInPlace(

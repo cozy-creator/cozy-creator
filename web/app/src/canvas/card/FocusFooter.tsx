@@ -1,6 +1,6 @@
-import { useRef } from "react"
+import { useRef, useState } from "react"
 import { Icon } from "../../ui/Icon"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/here"
 import { useSignal } from "../../ui/signal"
 import { AssetEdit } from "../AssetEdit"
 import { autoWords, type CardViewModel, compactAutoWords, shapeFallback } from "../cardViewModel"
@@ -23,6 +23,7 @@ import { ToolLine } from "../ToolLine"
  *  as a box dragged is. */
 function TakeName({ view }: { view: NodeRecord }) {
   const number = shownOf(view)?.number
+  const [copied, setCopied] = useState(false)
   if (!view.asset || number === undefined) return null
   const name = `${view.localName}.${number}`
   return (
@@ -32,9 +33,9 @@ function TakeName({ view }: { view: NodeRecord }) {
         className="chip canvas-control"
         title={`Copy <${name}>`}
         onPointerDown={(event) => carryOnMove(event.nativeEvent, { name }, event.currentTarget)}
-        onClick={() => void navigator.clipboard?.writeText(`<${name}>`).then(() => say(`Copied <${name}>`), () => say(`<${name}>`))}
+        onClick={() => void navigator.clipboard?.writeText(`<${name}>`).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600) }, () => here(`<${name}>`))}
       >
-        {chipWords(name)}
+        {copied ? "Copied" : chipWords(name)}
       </button>
     </div>
   )

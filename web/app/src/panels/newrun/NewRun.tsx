@@ -6,7 +6,7 @@ import { useReloadHold } from "../../app/reload"
 import { useProjectId, useTo } from "../../app/Shell"
 import { RUNTIME_ENVELOPE_FIELDS, type AskedPrompt, type RunRequest, type Submitted, type Target } from "../../api/calcifer"
 import type { TargetInterface, TargetRequest } from "../../types"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/here"
 import { AsWritten, Failure, useRewriterSetting } from "../common"
 import { DrawerFrame } from "../Drawer"
 import { DropZone, FileRow, useFiles } from "../FileDrop"
@@ -140,7 +140,7 @@ function Asking({ target, resolved, id, startInput, asked }: { target: string; r
   const done = ({ run, notes, replay }: Submitted) => {
     // One note for one run, whatever it has to say.
     const lines = [replay ? `You already started this: run ${runName(run)}.` : "", ...(notes ?? []).map((note) => note.message)].filter(Boolean)
-    if (lines.length) say(lines.join(" "))
+    if (lines.length) here(lines.join(" "))
     navigate(to(`runs/${run.number}`))
   }
 
