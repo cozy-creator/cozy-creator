@@ -2771,6 +2771,31 @@ async fn a_rental_that_is_another_machine_gets_nothing() {
     api.machines.close();
 }
 
+/// A project from before has no secret for its files on rentals, and gets one as it's opened. It keeps that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_from_before_gets_its_secret_as_it_is_opened() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let (id, root) = (project.id.clone(), project.root.clone());
+    let kept = || db::store_secret(&db::connect(&root.join(db::DB), true).unwrap(), &id).map(|secret| hex::encode(*secret));
+    project.folder.journal_write(|tx| Ok(tx.execute("DELETE FROM meta WHERE key = 'store_secret'", [])?)).unwrap();
+    super::super::stop(&api, &project).unwrap();
+    drop(project);
+    assert_eq!(kept(), None);
+
+    let opened = api.projects.open(&api, &root).unwrap();
+    assert!(opened.located().store.is_some());
+    let given = kept();
+    assert!(given.is_some(), "while it's open");
+    super::super::stop(&api, &opened).unwrap();
+    drop(opened);
+    assert_eq!(kept(), given, "once it's closed");
+    let again = api.projects.open(&api, &root).unwrap();
+    assert!(again.located().store.is_some());
+    assert_eq!(kept(), given, "opened again");
+}
+
 /// What a project has on a rental that keeps projects opens again wherever that runs, and only by the project: its secret isn't on the
 /// machine, nor what was made there in the clear, and a copy of the project has another one. It closes as this computer goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

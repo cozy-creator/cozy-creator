@@ -775,7 +775,10 @@ impl Projects {
                 let draft_takes = draft_takes::read(&folder)?;
                 // An encrypted project has its key for this already (`vault::ProjectWorkerScope`).
                 let secret = if vault::encrypted(&root) { None } else { folder.journal_read(|conn| Ok(db::store_secret(conn, &id))).ok().flatten()
-                    .or_else(|| folder.journal_write(|tx| Ok(db::make_store_secret(tx, &id)?)).ok().flatten()) };
+                    .or_else(|| folder.journal_write(|tx| Ok(db::make_store_secret(tx, &id)?)).unwrap_or_else(|error| {
+                        warn!("a project has no key yet for what it has on rentals that keep projects: {error}");
+                        None
+                    })) };
                 let store = secret.and_then(|secret| crate::hosted::StoreRoot::of(&secret, &id));
                 let place = (!vault::encrypted(&root)).then(|| std::fs::File::open(dir).ok()).flatten();
                 let watch = (!vault::encrypted(&root)).then(|| watch(&id, dir)).flatten();
