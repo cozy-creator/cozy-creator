@@ -661,3 +661,34 @@ async fn the_first_drafts_of_two_computers_are_both_kept() {
         assert_eq!(drafts.iter().filter(|(is_open, _)| *is_open).count(), usize::from(open));
     }
 }
+
+/// One computer takes a draft out while the other writes on in it, with nobody opening any: it stays, with what was written, on both. It goes on both if
+/// nobody wrote in it, or both took it out. The same for a box's only draft, and beside another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_taken_out_here_and_written_on_there_stays() {
+    for (b_first, beside, there) in [(false, false, "writes"), (true, false, "writes"), (false, true, "writes"), (true, true, "writes"), (false, true, "sets"), (false, false, ""), (true, true, ""), (false, true, "takes")] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.boxes[0].set("prompt", json!(FOX)));
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        let sync = async || for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); };
+        if beside { does(&a, "PUT", "noon", picture(STORM, "4:3")).await }
+        does(&a, "PUT", "night", picture(LIGHTHOUSE, "1:1")).await;
+        sync().await;
+        does(&a, "DELETE", "night", Value::Null).await;
+        match there {
+            "writes" => does(&b, "PATCH", "night", json!({"fields": {"prompt": "A lighthouse on a cliff at dawn, heavy rain, long exposure"}})).await,
+            "sets" => does(&b, "PATCH", "night", json!({"fields": {"aspect_ratio": "3:2"}})).await,
+            "takes" => does(&b, "DELETE", "night", Value::Null).await,
+            _ => save(&b, "one", json!({"description": "The coast"})).await,
+        }
+        sync().await;
+        let night = match there { "writes" => Some("A lighthouse on a cliff at dawn, heavy rain, long exposure"), "sets" => Some(LIGHTHOUSE), _ => None };
+        let right: BTreeSet<(bool, String)> = night.into_iter().chain(beside.then_some(STORM)).map(|words| (false, words.to_owned())).collect();
+        for of in [&a, &b] {
+            let (drafts, says) = drafts_on(of);
+            assert_eq!((drafts, &says[1]), (right.clone(), &json!(FOX)), "B first: {b_first}, beside another: {beside}, there: {there}");
+        }
+        if there == "sets" { assert_eq!(field(&b, "one", "drafts")["kept"]["night"]["fields"]["aspect_ratio"], "3:2"); }
+    }
+}
