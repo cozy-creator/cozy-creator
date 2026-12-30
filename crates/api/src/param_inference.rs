@@ -63,6 +63,31 @@ pub struct InferableParamSpec {
     /// Optional default value when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<Value>,
+    /// Of [`KEEP_SIZE`]: the pictures whose size the model can keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps: Option<Keeps>,
+}
+
+/// The field that has a model keep an edited picture's size, to the pixel (cl-1806).
+pub const KEEP_SIZE: &str = "keep_size";
+
+/// The largest picture whose size a model can keep.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Keeps {
+    pub megapixels: f64,
+    /// Its longest side, in pixels.
+    pub side: u32,
+    /// Its long side to its short one. None: any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f64>,
+}
+
+impl Keeps {
+    pub fn holds(&self, (width, height): (u32, u32)) -> bool {
+        let (long, short) = (width.max(height), width.min(height));
+        let megapixels = f64::from(width) * f64::from(height) / f64::from(1u32 << 20);
+        megapixels <= self.megapixels && long <= self.side && self.ratio.is_none_or(|most| f64::from(long) / f64::from(short) <= most)
+    }
 }
 
 impl InferableParamSpec {
@@ -130,6 +155,7 @@ impl InferableParamSpec {
             max_ratio,
             allowed_ratios,
             default,
+            keeps: field.extra.get("keeps").and_then(|keeps| serde_json::from_value(keeps.clone()).ok()),
         })
     }
 
@@ -244,11 +270,17 @@ pub fn is_param_locked(
 }
 
 /// Whether a rewrite that chose `names` may still be sent: each is a rewriter's to choose, and nobody has set it since. Else its words
-/// may fit settings that don't go out.
+/// may fit settings that don't go out. No words are written for a size, so one that's set by hand since changes nothing about them.
 pub fn still_fits<'a>(callable: &Callable, names: impl IntoIterator<Item = &'a String>, explicit_fields: &BTreeSet<String>) -> bool {
     names.into_iter().all(|name| {
-        callable.field(name).is_some_and(Field::is_inferable) && !is_param_locked(callable, name, explicit_fields)
+        let told = !["megapixels", KEEP_SIZE].contains(&name.as_str());
+        callable.field(name).is_some_and(Field::is_inferable) && !(told && is_param_locked(callable, name, explicit_fields))
     })
+}
+
+/// Whether a person has set the shape, the size or the frame by hand, so that an edit doesn't keep its original's size though its words ask for it.
+pub fn sized_by_hand(callable: &Callable, explicit_fields: &BTreeSet<String>) -> bool {
+    ["aspect_ratio", "megapixels", "edit_frame", "first_frame"].iter().any(|name| is_param_locked(callable, name, explicit_fields))
 }
 
 fn peer_field_value<'a>(
@@ -279,6 +311,7 @@ fn peer_field_value<'a>(
 ///   holds against `raw_inputs` (falling back to the referenced peer field's declared default).
 /// - `aspect_ratio` is never offered when an explicit `edit_frame` or `first_frame` is present
 ///   (so inferred aspect ratios cannot override explicit frame/crop/outpaint geometry).
+/// - `keep_size` isn't either, nor where a person has set the shape or the megapixels.
 /// - A member of a struct never is: a saved box leaves out what its person unticked, such as
 ///   `edit_frame.preserve_interior`.
 pub fn collect_inferable_params(
@@ -290,10 +323,13 @@ pub fn collect_inferable_params(
         || raw_inputs.get("edit_frame").is_some_and(|v| !v.is_null());
     let has_first_frame = explicit_fields.contains("first_frame")
         || raw_inputs.get("first_frame").is_some_and(|v| !v.is_null());
+    let framed = has_edit_frame || has_first_frame;
+    let sized = framed || sized_by_hand(callable, explicit_fields);
     let mut out = Vec::new();
     for field in &callable.request.fields {
         if !field.is_inferable()
-            || (field.name == "aspect_ratio" && (has_edit_frame || has_first_frame))
+            || (field.name == "aspect_ratio" && framed)
+            || (field.name == KEEP_SIZE && sized)
             || is_param_locked(callable, &field.name, explicit_fields)
         {
             continue;
@@ -621,6 +657,7 @@ pub fn sanitize_tool_param_value(
         max_ratio: None,
         allowed_ratios: Vec::new(),
         default: None,
+        keeps: None,
     };
     let allow_open_choices = full_field.is_some_and(|f| f.presets)
         || full_field.and_then(|f| f.options.as_ref()).is_none();
@@ -646,6 +683,7 @@ mod tests {
             max_ratio: None,
             allowed_ratios: vec![],
             default: Some(json!(5.0)),
+            keeps: None,
         };
         assert_eq!(sanitize_param_value(&json!(10), &dur_spec), Some(json!(10.0)));
         assert_eq!(sanitize_param_value(&json!(5.0), &dur_spec), Some(json!(5.0)));
@@ -681,6 +719,7 @@ mod tests {
             max_ratio: None,
             allowed_ratios: vec![],
             default: None,
+            keeps: None,
         };
         assert_eq!(sanitize_param_value(&json!(1e30), &int_spec), None);
         assert_eq!(sanitize_param_value(&json!(-1e30), &int_spec), None);
@@ -705,6 +744,7 @@ mod tests {
             max_ratio: None,
             allowed_ratios: vec![],
             default: Some(json!("vfx_edit")),
+            keeps: None,
         };
         assert_eq!(
             sanitize_param_value(&json!("character_swap"), &edit_spec),
@@ -737,6 +777,7 @@ mod tests {
             max_ratio: Some(16.0),
             allowed_ratios: vec![],
             default: None,
+            keeps: None,
         };
         assert_eq!(sanitize_param_value(&json!("16:9"), &ar_spec), Some(json!("16:9")));
         assert_eq!(sanitize_param_value(&json!("NaN:1"), &ar_spec), None);
@@ -766,6 +807,7 @@ mod tests {
             max_ratio: None,
             allowed_ratios: vec![],
             default: Some(json!(false)),
+            keeps: None,
         };
         assert_eq!(sanitize_param_value(&json!(true), &bool_spec), Some(json!(true)));
         assert_eq!(sanitize_param_value(&json!(false), &bool_spec), Some(json!(false)));
@@ -802,11 +844,22 @@ mod tests {
             }
             callable
         };
-        let image = marked("qwen-image-2", "image", &["aspect_ratio"]);
-        assert_eq!(offered(&image, json!({"prompt": "wide panoramic sunset"})), ["aspect_ratio"]);
-        assert!(offered(&image, json!({"prompt": "wide panoramic sunset", "aspect_ratio": "1:1"})).is_empty());
-        // An `edit_frame` says the shape itself.
-        assert!(offered(&image, json!({"prompt": "zoom in", "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}})).is_empty());
+        // Every image model's size and shape are read from the words. One set by hand leaves no original's size to keep.
+        for (package, function) in [("qwen-image-2", "image"), ("flux.3-klein", "image"), ("ideogram-4-6", "image"), ("minimax-h3-image", "generate"), ("p-h3-image", "generate")] {
+            let image = marked(package, function, &[]);
+            assert_eq!(offered(&image, json!({"prompt": "wide panoramic sunset"})), ["aspect_ratio", "megapixels", "keep_size"], "{package}");
+            assert_eq!(offered(&image, json!({"prompt": "wide panoramic sunset", "aspect_ratio": "1:1"})), ["megapixels"]);
+            assert_eq!(offered(&image, json!({"prompt": "wide panoramic sunset", "megapixels": 2})), ["aspect_ratio"]);
+            // An `edit_frame` says the shape itself.
+            assert_eq!(offered(&image, json!({"prompt": "zoom in", "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}})), ["megapixels"]);
+        }
+
+        // What the words ask for is held to the most a model makes. A call that names more isn't refused.
+        for (package, most) in [("flux.3-klein", 4.0), ("ideogram-4-6", 16.0)] {
+            let generate = marked(package, "generate", &[]);
+            let spec = collect_inferable_params(&generate, &Map::new(), &BTreeSet::new()).into_iter().find(|spec| spec.name == "megapixels").unwrap();
+            assert_eq!((spec.max, generate.field("megapixels").unwrap().constraints.le), (Some(most), None), "{package}");
+        }
 
         // Built-in MiniMax-H3 `generate` marks hidden inferable params, gating `carried_frames` on `pickup`.
         let generate = marked("minimax-h3", "generate", &["aspect_ratio"]);
@@ -857,10 +910,14 @@ mod tests {
         assert!(fits(&generate, &["duration_s"], json!({})) && fits(&generate, &[], json!({"duration_s": 5.0})));
         assert!(!fits(&generate, &["duration_s"], json!({"duration": 5.0})));
         assert!(!fits(&generate, &["turbo"], json!({})), "not a rewriter's to choose");
+        // No words are written for a size, so it may be set by hand afterwards. They are for a shape.
+        let image = marked("qwen-image-2", "image", &[]);
+        assert!(fits(&image, &["megapixels", "keep_size"], json!({"megapixels": 4})) && !fits(&image, &["aspect_ratio"], json!({"aspect_ratio": "1:1"})));
     }
 
     /// What the page shows is what's sent: it draws a visible unset field's default, and a shape's ratio beside "Auto" (xs-291).
-    /// Hidden fields (`field.is_hidden()`) are not drawn in the Focus UI and may safely be inferred when unset (`cl-1844`).
+    /// Hidden fields (`field.is_hidden()`) are not drawn in the Focus UI and may safely be inferred when unset (`cl-1844`). Of an image model's shape and
+    /// megapixels it draws what was read from the words, and "Auto" until then (`cl-1806`).
     #[test]
     fn no_built_in_field_that_the_page_shows_a_value_for_is_inferred() {
         for package in crate::builtins::all() {
@@ -872,7 +929,8 @@ mod tests {
                 for raw in [json!({}), unset] {
                     for name in offered(callable, raw) {
                         let field = callable.field(&name).unwrap_or_else(|| panic!("{}/{}: {name} is no field of its own", package.package, callable.name));
-                        let shown = !field.is_hidden() && (field.default.is_some() || matches!(field.ty.plain(), Type::Shape));
+                        let read = callable.field(KEEP_SIZE).is_some() && ["aspect_ratio", "megapixels"].contains(&name.as_str());
+                        let shown = !field.is_hidden() && !read && (field.default.is_some() || matches!(field.ty.plain(), Type::Shape));
                         assert!(!shown, "{}/{}: the page shows a value for {name} while it's unset", package.package, callable.name);
                     }
                 }

@@ -1283,6 +1283,8 @@ async fn list_tools(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         .await?
         .iter()
         .filter(|tool| kind.is_none_or(|kind| tool.makes == kind || tool.kind_fields.contains_key(kind)))
+        // A model, not each of its functions, and what works on something finished.
+        .filter(|tool| !tool.hidden_in_palette || tool.workflows.iter().any(|flow| flow.workflow.on_take))
     {
         let makes = match kind {
             Some(k) if tool.kind_fields.contains_key(k) => k,
@@ -1313,7 +1315,12 @@ async fn explain_tool(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         let value = one(&tool.id, field, &fields)?;
         return Ok(Doing::read(json!({"tool": tool.id, "field": field, "takes": value}).to_string(), said));
     }
-    let about = Map::from_iter([("tool".to_owned(), json!(tool.id)), ("makes".to_owned(), json!(tool.makes)), ("about".to_owned(), json!(tool.description))]);
+    let mut about = Map::from_iter([("tool".to_owned(), json!(tool.id)), ("makes".to_owned(), json!(tool.makes)), ("about".to_owned(), json!(tool.description))]);
+    let words = tool.workflows.iter().filter(|_| tool.function.is_empty()).map(|flow| (format!("<{}:Name>", flow.workflow.keyword), json!(flow.workflow.does)));
+    let words: Map<String, Value> = words.collect();
+    if !words.is_empty() {
+        about.insert("words_in_its_prompt".to_owned(), Value::Object(words));
+    }
     Ok(Doing::read(cut(about, "fields", fields, "explain_tool with this tool and one of these as `field`.").0, said))
 }
 

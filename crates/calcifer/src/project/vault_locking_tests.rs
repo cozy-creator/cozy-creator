@@ -638,6 +638,36 @@ async fn a_lock_waits_for_no_machine() {
     }
 }
 
+/// A rewrite made ahead that its machine has begun, but which has no GPU, only stands in line there: it holds neither of the project's
+/// clocks, however long the films before it take, and as the project locks its machine hears that it's over (cl-1855).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_that_stands_in_line_keeps_no_project_open() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = super::super::copied_tests::computer(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "stands-in-line", "one");
+    clocks_off(&vault.root);
+    let (run, told) = runs_silently(&api, &vault, "silent", temp.path().join("pod.key")).await;
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    let begun = api::machine::RunState { id: run.to_string(), number: 1, state: "running".into(), started_at_ms: super::super::now_ms() as _, ..Default::default() };
+    super::super::RunOwner::of(&project, &api.calcifer).store().unwrap().accept(run.as_str(), "silent", &begun).unwrap();
+    drop(project);
+    let holds = || at_work(&api, &vault.root).map(|work| hold_code(work.held));
+    let gpu = |has: bool| crate::lock(&api.calcifer.live).entry(run.clone()).or_default().had_gpu = has;
+    assert_eq!(holds(), Some(hold_code(Hold::Working)), "a run like any other");
+    api.calcifer.mark_speculative_rewrite(&run);
+    assert_eq!(holds(), None);
+    gpu(true);
+    assert_eq!(holds(), Some(hold_code(Hold::Working)), "Qwen4 is at it");
+    gpu(false);
+    let began = Instant::now();
+    lapsed_and_opened(&api, &vault).await;
+    assert!(began.elapsed() < Duration::from_secs(10), "it waits for no machine: {:?}", began.elapsed());
+    assert_eq!(run_row(&api, &vault, &run).state, crate::store::State::Settled);
+    assert!(told.canceled.lock().unwrap().iter().any(|id| id == run.as_str()), "its machine goes on with it");
+    super::super::copied_tests::off(&api).await;
+}
+
 /// A render that was just being sent as its project locks says that the lock ended it, as those in line do, and its box hasn't failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_render_being_sent_as_its_project_locks_says_so() {

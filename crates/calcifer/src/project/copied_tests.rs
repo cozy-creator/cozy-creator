@@ -626,7 +626,7 @@ async fn a_run_whose_folder_was_moved_is_sent_again() {
     };
     let id = asked(&api, &root).await;
     let rewritten = v1::Json::parse(r#"{"prompt":"as it was rewritten"}"#).unwrap();
-    store.prepared(id.as_str(), Some(rewritten.clone()), None, &[("info", "Prompt enhanced.".into())]).unwrap();
+    store.prepared(id.as_str(), Some(rewritten.clone()), None, None, &[("info", "Prompt enhanced.".into())]).unwrap();
     let again = |(state, attempt, run): (State, u32, ::api::calcifer::Run), number: u32| {
         assert_eq!((state, attempt, run.machine.as_deref()), (State::Queued, number, Some("local")));
         assert_eq!(run.retry.unwrap().to_string(), format!("attempt {number} of 3: its project's folder was moved while it ran"));

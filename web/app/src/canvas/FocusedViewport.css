@@ -128,6 +128,16 @@
   padding: 8px 14px;
   font-size: 19px;
 }
+.focus-heading > .focus-more .icon {
+  width: 20px;
+  height: 20px;
+}
+.focus-heading > .onto-timeline {
+  border-color: transparent;
+  background: none;
+  color: var(--mute);
+  font-size: 16px;
+}
 .focus-heading-actions {
   flex: none;
   display: inline-flex;
@@ -675,6 +685,10 @@ button.focus-ref-card:focus-visible {
 }
 .focus-ref-badge.state.unused {
   background: color-mix(in srgb, var(--ood) 18%, var(--well));
+  color: var(--ood);
+}
+.focus-ref-badge.state.skipped {
+  background: color-mix(in srgb, var(--ood) 14%, var(--well));
   color: var(--ood);
 }
 .focus-card .here-all .slide,

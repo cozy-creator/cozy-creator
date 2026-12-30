@@ -76,8 +76,8 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
     // As the reader says it (`Doc::declare`): what its tool makes here, its kind, its approved file, its newest take, what its tool made.
     let newest = lock.asset(&boxed.name).and_then(folder::Asset::latest_succeeded).and_then(|version| format::KINDS.iter().copied().find(|kind| version.files.contains_key(*kind)));
     let of_file = pin.as_ref().and_then(|sha256| lock.files.get(sha256)).and_then(folder::File::media);
-    let makes = plain.as_ref().and_then(|plain| lock.makes.get(plain)).and_then(|kind| format::KINDS.iter().copied().find(|known| known == kind));
     let kinded = format::node_kind(held.get(NODE_KIND)).ok().flatten();
+    let makes = plain.as_ref().and_then(|plain| format::tool_kind(lock, plain, kinded));
     let words = tool.is_none() && pin.is_none() && !lock.asset(&boxed.name).is_some_and(folder::Asset::has_succeeded) && kinded.is_none_or(|kind| kind == TEXT);
     let media = plain.as_deref().and_then(format::kind_made_here).or(kinded).or(of_file).or(newest).or(makes)
         .or(words.then_some(TEXT)).unwrap_or("image");
@@ -115,6 +115,8 @@ pub(super) struct Take<'a> {
     // Borrow the record so an ordinary read of just the latest take doesn't
     // clone the entire history's prompts, cuts and measurement details.
     landed: Option<(&'a folder::Version, &'a Lock)>,
+    /// Each with its size, which of that size it is, what made it, its file and whether it's picked.
+    upscales: Vec<Value>,
 }
 
 /// A remote location is a record of custody, not a fresh liveness check.
@@ -149,6 +151,8 @@ impl Take<'_> {
         if let Some(tool) = &version.tool { take.insert("tool".to_owned(), json!(tool)); }
         if let Some(routed) = &version.routed { take.insert("routed".to_owned(), json!(routed)); }
         if !version.inferred_params.is_empty() { take.insert("inferred_params".to_owned(), json!(version.inferred_params)); }
+        if !version.selected_references.is_empty() { take.insert("selected_references".to_owned(), json!(version.selected_references)); }
+        if !version.omitted_references.is_empty() { take.insert("omitted_references".to_owned(), json!(version.omitted_references)); }
         if let Some(seed) = version.seed { take.insert("seed".to_owned(), json!(seed)); }
         if let Some(seams) = version.seams.as_deref().filter(|seams| !seams.is_empty()) { take.insert("seams".to_owned(), json!(seams)); }
         if let Some(shot) = version.shot.as_ref().filter(|_| full) { take.insert("shot".to_owned(), json!(shot)); }
@@ -183,6 +187,7 @@ impl Take<'_> {
             let location = availability(lock.files.get(hash));
             take.insert("latents".to_owned(), json!({"sha256": hash, "availability": location}));
         }
+        if !self.upscales.is_empty() { take.insert("upscales".to_owned(), json!(self.upscales)); }
         if full {
             // A stored authoring snapshot is different from a resolved executor request.
             let fields = version.fields.clone().map(|mut f| {
@@ -204,25 +209,30 @@ pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [Ta
     let held = lock.asset(name);
     let mut takes: Vec<Take<'_>> = held.into_iter().flat_map(|held| &held.versions)
         .map(|version| {
-            let file = version.main().and_then(|hash| lock.files.get(hash))
+            let file_of = |version: &folder::Version| version.main().and_then(|hash| lock.files.get(hash))
                 .filter(|file| file.here)
                 .and_then(|file| folder::safe_file_path(dir, &file.path))
                 .map(|path| path.to_string_lossy().into_owned());
+            let file = file_of(version);
+            let picked = held.and_then(|held| held.picked(version)).map(|upscale| &upscale.id);
+            let upscales = held.map(|held| held.upscales(version, &lock.files)).unwrap_or_default().into_iter().map(|(upscale, of)| json!({
+                "id": upscale.id, "size": of.size, "nth": of.nth, "tool": upscale.tool, "seed": upscale.seed, "file": file_of(upscale), "picked": picked == Some(&upscale.id),
+            })).collect();
             Take {
                 number: Some(version.number), state: if version.is_failed() { "failed" } else { "done" }, file, id: &version.id,
-                run: version.run, why: None, landed: Some((version, lock)),
+                run: version.run, why: None, landed: Some((version, lock)), upscales,
             }
         })
         .collect();
     // A just-landed job can still be present in the live walker. State and
     // provenance come from the landed row once the project has recorded it.
-    let pending = going.iter().filter(|take| take.id.is_empty() || !held.is_some_and(|asset| {
+    let pending = going.iter().filter(|take| take.upscale_of.is_none()).filter(|take| take.id.is_empty() || !held.is_some_and(|asset| {
         asset.versions.iter().any(|version| version.id == take.id)
     }));
     let (running, queued): (Vec<&TakeNow>, Vec<&TakeNow>) = pending.partition(|take| !take.queued);
     takes.extend(running.into_iter().chain(queued).map(|take| Take {
         number: take.number, state: if take.queued { "queued" } else { "running" }, file: None,
-        id: &take.id, run: take.run, why: take.why.as_deref(), landed: None,
+        id: &take.id, run: take.run, why: take.why.as_deref(), landed: None, upscales: vec![],
     }));
     takes
 }
@@ -486,7 +496,7 @@ mod tests {
         super::super::db::create(&path, &stored, &[], &[]).unwrap();
         let reopened = super::super::db::open(&path).unwrap();
         let loaded = super::super::db::load(&reopened, &path).unwrap();
-        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, created_at_ms: None, run: Some(41), queued: false, asked: None, after: None, character_look: None, why: None, summing: None, summary: None }];
+        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, created_at_ms: None, run: Some(41), queued: false, asked: None, after: None, character_look: None, with: None, why: None, summing: None, summary: None, upscale_of: None }];
         let rows = takes("shot", &loaded.lock, dir.path(), &going);
         assert_eq!(rows.len(), 1);
         let (selected, _) = shown(&rows, None, Shown::One(3));
@@ -553,7 +563,7 @@ mod tests {
             seams: Some(vec![6]), warnings: vec!["seam moved".to_owned()], ..Default::default()
         });
         let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
-        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), created_at_ms: None, run: Some(99), queued: false, asked: None, after: None, character_look: None, why: None, summing: None, summary: None }];
+        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), created_at_ms: None, run: Some(99), queued: false, asked: None, after: None, character_look: None, with: None, why: None, summing: None, summary: None, upscale_of: None }];
         let rows = takes("shot", &loaded, FsPath::new("project"), &pending);
         let summary = rows[0].value(false);
         assert_eq!(summary["availability"], "missing");

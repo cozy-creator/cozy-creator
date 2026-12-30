@@ -1,7 +1,7 @@
 //! Project-owned controller records, on the admitted project's existing SQLite connection.
 use std::{path::PathBuf, sync::{Arc, Weak}, time::Duration};
 use api::error::Error;
-use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction};
 use crate::{api::Api, store::{self, Answer, StoreError}};
 use super::{Project, Projects, vault};
 
@@ -137,9 +137,6 @@ impl SealingStore<'_> {
     pub(crate) fn served(&self, _tx: &Transaction<'_>, name: &str) -> store::Result<bool> {
         let controller = self.controller.upgrade().ok_or_else(|| StoreError::Protected("controller_stopped".into()))?;
         Ok(controller.maintenance_store().machine(name)?.is_some_and(|machine| machine.served))
-    }
-    pub(crate) fn append_diagnostic(&self, code: &'static str, detail: &str) -> store::Result<()> {
-        self.write(|tx| { tx.execute("INSERT INTO project_diagnostics(at_ms,code,detail) VALUES(?1,?2,?3)", params![store::now_ms(),code,detail])?; Ok(()) })
     }
 }
 
@@ -501,14 +498,6 @@ impl ProjectStore {
         self.project.require_view().map_err(project_error)?;
         self.project.folder.keep_answer(key, &answer.digest, answer.status, &answer.content_type, &answer.body).map_err(project_error)
     }
-
-
-    pub(crate) fn append_diagnostic(&self, code: &'static str, detail: &str) -> store::Result<()> {
-        self.write(|tx| {
-            tx.execute("INSERT INTO project_diagnostics (at_ms, code, detail) VALUES (?1, ?2, ?3)", params![store::now_ms(), code, detail])?;
-            Ok(())
-        })
-    }
 }
 
 fn project_error(error: Error) -> StoreError {
@@ -634,10 +623,7 @@ pub(super) const SCHEMA: &str = "    CREATE TABLE runs (
         run TEXT REFERENCES runs (id)
     ) STRICT;
     CREATE TABLE project_view (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), document TEXT NOT NULL) STRICT;
-    CREATE TABLE project_diagnostics (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, code TEXT NOT NULL, detail TEXT NOT NULL) STRICT;
-    CREATE TABLE journal_migrations (source TEXT PRIMARY KEY, digest TEXT NOT NULL, record TEXT NOT NULL) STRICT;
     CREATE TABLE after_steps (key_sha256 TEXT PRIMARY KEY, step TEXT NOT NULL) STRICT;
-    CREATE TABLE project_headers (hub TEXT NOT NULL, sha256 TEXT NOT NULL, families TEXT NOT NULL, lora INTEGER NOT NULL, family TEXT, PRIMARY KEY (hub, sha256)) STRICT, WITHOUT ROWID;
     CREATE TABLE project_vault_operations (id TEXT PRIMARY KEY, binding TEXT NOT NULL, state TEXT NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS measurements_dropped (through INTEGER NOT NULL) STRICT;
 ";

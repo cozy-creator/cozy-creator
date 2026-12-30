@@ -198,6 +198,26 @@ pub enum Retried {
     Run(Box<crate::calcifer::Submitted>),
 }
 
+/// Which function a box's words ask its model for (`workflow::Runs`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct BoxRuns {
+    /// `minimax-h3/edit`. Empty where its words can't be made.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
+    /// What decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<crate::workflow::By>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyword: Option<String>,
+    /// The mention the keyword is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// Why its words can't be made, and what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
 /// One thing an ask queued, and the names ahead of it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -394,6 +414,9 @@ pub struct TakeNow {
     /// A Character's: the destination Look id (`"default"` or a named Look's id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
     /// Queued, and none of the machines it may go to can run it, or what it waits for: why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -403,6 +426,9 @@ pub struct TakeNow {
     /// A chat's: the summary it goes on from in place of older messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<SummaryNow>,
+    /// An upscale's: the id of its take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upscale_of: Option<String>,
 }
 
 /// A summary of a chat's older messages under way (cl-1543).
@@ -1086,6 +1112,19 @@ pub struct VersionPrefix {
     /// A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face: Option<MainFile>,
+    /// The tool it was asked with in place of its box's own (`Runs.with`), for this take alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<String>,
+    /// Its upscales, in the order they were made. The one that's `picked` is what plays, what's downloaded and what a timeline shows; with none
+    /// it's this take's own file, `main`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upscales: Vec<Upscale>,
+    /// Those on their way, which are among no box's `takes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upscaling: Vec<TakeNow>,
+    /// Why its last upscale failed, until it's upscaled again: nothing else of the take or its box did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upscale_failed: Option<UpscaleFailed>,
     /// What its run said of it, a line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<String>,
@@ -1222,6 +1261,53 @@ pub struct ToMake {
     pub refused: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct UpscaleFailed {
+    /// The upscale's, from the render that asked for it.
+    pub id: String,
+    pub error: Error,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+}
+
+/// A take's picture or clip, larger (cl-1912): `2K`, the second of that size. No take, and it has no number among them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Upscale {
+    pub id: String,
+    /// `2K`, `1080p`. Empty until its file is measured.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub size: String,
+    /// 1, 2, 3 of that size, and never given again.
+    #[serde(default)]
+    pub nth: u32,
+    /// It stands for its take.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub picked: bool,
+    /// The tool that made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<MainFile>,
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/versions/{number}/upscale`: which of a take's upscales stands for it. None: its own file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct UpscalePick {
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
 /// The film of one shot of a video's timeline. It's no take of the box, and the plan doesn't name it: it's found by what the shot says.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1278,6 +1364,9 @@ pub struct Asset {
     /// The tool that makes it. None for a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// Which function of it a render runs, as its words are now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<BoxRuns>,
     /// How many it has.
     pub versions: u32,
     /// The highest number a take of it was given, landed or not: the next one's is past it.
@@ -1390,6 +1479,36 @@ pub struct Asset {
     /// Its drafts on this computer; none if it had none since the project was opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafts: Option<Drafts>,
+    /// Live status of a queued or in-progress prompt enhancement for this box (`cl-1855`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhancing: Option<EnhancingNow>,
+    /// Its chat with Qwen4 about its timeline, once somebody has written there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub director: Option<DirectorNow>,
+}
+
+/// The chat about a video's timeline, as far as its box shows it: somebody has written there, or it waits for a person's word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum DirectorNow {
+    Begun,
+    Asks,
+}
+
+/// Live status of a box's queued or in-progress speculative prompt enhancement (`cl-1855`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EnhancingNow {
+    /// `"queued"` while waiting behind an active job on a busy GPU, or `"enhancing"` while actively running.
+    pub phase: String,
+    /// Human-readable rewriter label (e.g. `"Qwen-4"`, `"Official"`).
+    pub rewriter_label: String,
+    /// Active model key this enhancement targets (prevents leaking status across model switches).
+    pub model_key: String,
+    /// Machine hosting the queued/running enhancement, if placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// A box's drafts, newest first, as they were at `rev`: of two answers the one with the higher `rev` is later.
@@ -1733,6 +1852,12 @@ pub struct Version {
     /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inferred_params: BTreeMap<String, Value>,
+    /// Semantic reference IDs selected for the model invocation (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_references: Vec<String>,
+    /// Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_references: Vec<String>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,
@@ -1809,6 +1934,22 @@ pub struct Runs {
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
+    /// Made with this tool and these fields in place of all the box's own, which stay as they are: one box's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
+}
+
+/// What one take of a box is made with in place of the box's own tool and fields (cl-1912).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct With {
+    pub tool: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
+    pub fields: Map<String, Value>,
+    /// The id of the take this is an upscale of. It lands beside that take (`VersionPrefix.upscales`), and not as a take of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
 }
 
 impl Runs {
@@ -1829,6 +1970,9 @@ fn one() -> u32 {
 pub struct FitAsk {
     #[serde(default)]
     pub names: Vec<String>,
+    /// As a render asked with it (`Runs.with`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
 }
 
 /// How this computer would do what a render asks: each tool it would do poorly. Empty: well enough, or nothing says otherwise.
@@ -1951,11 +2095,14 @@ pub struct Unpinned {
 }
 
 /// `PUT /v1/projects/{id}/machines` (cl-873): the machines the project's runs and renders go to, each to the one of them that finishes
-/// it soonest, unless a run names its own; none: any machine. Answered as kept: each by its name, once.
+/// it soonest, unless a run names its own, which is binding; none: any machine. Answered as kept: each by its name, once.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(rename = "ProjectMachines"))]
 pub struct Machines {
     pub machines: Vec<String>,
+    /// Answered: which of them takes nothing of this project, and why, as it's passed over then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<String>,
 }
 
 /// `PUT /v1/projects/{id}/appearance` (cl-1097): how the page looks with this project open; none: as everywhere. Kept in its
@@ -2755,6 +2902,10 @@ pub struct DirectorThread {
     pub asks: Option<Asks>,
     #[serde(default)]
     pub timeline_etag: String,
+    #[serde(default)]
+    pub loop_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_state: Option<DirectorLoopView>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2788,6 +2939,10 @@ pub struct DirectorSendReply {
     #[serde(default)]
     pub timeline_etag: String,
     pub sync_cursor: TimelineSyncCursor,
+    #[serde(default)]
+    pub loop_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_state: Option<DirectorLoopView>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2804,4 +2959,141 @@ pub struct DirectorStopped {
     pub stopped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopShot {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// How long its render takes where the loop goes. None: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum DirectorLoopStatus {
+    #[default]
+    Proposed,
+    Running,
+    Pausing,
+    Paused,
+    Stopped,
+    Completed,
+    /// All its renders are used.
+    #[serde(alias = "budget_reached")]
+    LimitReached,
+    NeedsChoice,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopCandidateFilm {
+    pub shot_id: String,
+    pub film_id: String,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<String>,
+    #[serde(default)]
+    pub plays: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopView {
+    pub box_id: String,
+    pub proposal_id: String,
+    pub status: DirectorLoopStatus,
+    #[serde(default)]
+    pub shots: Vec<DirectorLoopShot>,
+    pub max_renders: u32,
+    pub renders_used: u32,
+    pub max_retries_per_shot: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attempts_by_shot: BTreeMap<String, u32>,
+    /// How long what's left takes, if each shot succeeds at its next render. None: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_ms: Option<u64>,
+    /// Qwen4's answers are in `left_ms`; else it's the renders alone, as nobody knows how long those take.
+    #[serde(default)]
+    pub answers_counted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_undo_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_films: Vec<DirectorLoopCandidateFilm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_shot_id: Option<String>,
+    /// It's paused, its machine isn't ready any more, and this one is: Go on there takes the person's click (`DirectorLoopResume::on`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_machine: Option<DirectorLoopMachine>,
+}
+
+/// A machine that a loop could go on on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopMachine {
+    pub name: String,
+    /// `DirectorLoopView::left_ms` there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopToggle {
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopToggled {
+    pub box_id: String,
+    pub loop_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_state: Option<DirectorLoopView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_renders: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries_per_shot: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<On>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopResume {
+    /// The loop that was paused; another one isn't gone on with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
+    /// Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<On>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub: String,
 }

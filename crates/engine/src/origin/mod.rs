@@ -469,6 +469,11 @@ impl Machine {
         let _entered = self.runtime.enter();
         let store = self.store.clone();
         let fetcher = Arc::new(Fetcher::new(store, client, self.volume.clone(), Config::default()));
+        // A stopped download's last files land after its run has ended: hundreds of them behind a busy disk, minutes later (cl-1908).
+        fetcher.on_late(|| {
+            crate::held_models::changed();
+            crate::reclaim::ask_reclaimable();
+        });
         fetchers.push((key.clone(), fetcher.clone()));
         Ok(fetcher)
     }

@@ -24,6 +24,8 @@ mod crdt;
 mod crop;
 mod cutouts;
 mod director_chat;
+mod director_compare;
+mod director_loop;
 mod director_sync;
 mod timeline_diff;
 mod timeline_edit;
@@ -61,11 +63,15 @@ mod picture_size_tests;
 #[cfg(test)]
 mod timeline_kept_tests;
 #[cfg(test)]
+mod director_loop_walk_tests;
+#[cfg(test)]
 mod video_timeline_tests;
 #[cfg(test)]
 mod director_tests;
 #[cfg(test)]
 mod old_boxes_tests;
+#[cfg(test)]
+mod director_loop_tests;
 #[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
@@ -81,6 +87,11 @@ mod keyed;
 mod media_refs;
 mod character;
 mod video_timeline;
+mod take_with;
+#[cfg(test)]
+mod take_with_tests;
+#[cfg(test)]
+mod upscales_tests;
 #[cfg(test)]
 mod character_tests;
 mod view;
@@ -128,11 +139,13 @@ pub(crate) use binder::Inline;
 mod tools;
 mod unknown;
 mod unseen;
+mod upscales;
 mod draft_takes;
 mod edits;
 mod values;
 mod vlm_routes;
 mod walker;
+pub(crate) mod workflows;
 mod written;
 pub(crate) mod vault;
 pub(crate) mod vault_operation;
@@ -168,7 +181,7 @@ use api::{
     calcifer::project::{
         Approve, Approved, Asked, Asset as Row, Cancel, Cancelled, Cut, File as Listing, Import, Imported, Job, JobState, Known, Machines as ProjectMachines, AppearanceKept as ProjectAppearance, Moved as ProjectMoved, Name as ProjectName, MainFile, Open, Opened,
         Asks, Downloads, MissedRental, NO_BUDGET, NoMachine, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
-        TakeNow, Unused, VersionPrefix, Warning as ProjectWarning,
+        TakeNow, Unused, VersionPrefix, Warning as ProjectWarning, With,
     },
 };
 use serde::Deserialize;
@@ -329,6 +342,8 @@ pub(crate) struct Project {
     working: Mutex<HashMap<String, bool>>,
     /// Video node `box_id`s with an active node-scoped Director Chat turn in flight (`cl-1846`).
     director_active: Mutex<HashMap<String, director_chat::ActiveDirector>>,
+    /// Video node `box_id`s with an active Autonomous Director Loop in flight (`cl-1848`).
+    director_loop_active: Mutex<HashMap<String, director_loop::ActiveDirectorLoop>>,
     /// What such a turn waits for its person's word on, by the same id.
     director_asks: Mutex<HashMap<String, director_chat::Asking>>,
     /// The summaries of its chats under way (`chat_fit`).
@@ -353,8 +368,8 @@ pub(crate) struct Project {
     rewriting: Mutex<HashSet<String>>,
     /// What jobs download before they begin, by key: `Source from desk`.
     fetching: Mutex<BTreeMap<String, String>>,
-    /// Whose turn it is to rewrite a box's prompt ahead, by the box's name: one at a time (cl-1766).
-    ahead: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Shared prompt-enhancement service (owns per-`(project_id, box_id)` speculative slots, `cl-1855`).
+    enhancer: crate::enhance::EnhancerService,
     /// Held while a cut is made.
     cutting: Arc<Mutex<()>>,
     /// How far each Edit being rendered here is, 0 to 1.
@@ -447,9 +462,13 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/copies", post(assets::copy))
         .route("/v1/projects/{id}/assets/{name}", get(assets::read).patch(assets::patch).delete(assets::delete))
         .route("/v1/projects/{id}/assets/{name}/caption", post(vlm_routes::caption_asset))
-        .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset))
+        .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset).delete(vlm_routes::cancel_enhance_asset))
         .route("/v1/projects/{id}/assets/{name}/director", get(director_chat::read).post(director_chat::send).delete(director_chat::clear))
         .route("/v1/projects/{id}/assets/{name}/director/stop", post(director_chat::stop))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/start", post(director_chat::loop_start))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/pause", post(director_chat::loop_pause))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/resume", post(director_chat::loop_resume))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/toggle", post(director_chat::loop_toggle))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/assets/{name}/as-written", post(as_written))
@@ -463,6 +482,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/shots/{shot}/refs/{index}/picture", get(cutouts::picture))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}/seen", post(unseen::seen))
+        .route("/v1/projects/{id}/assets/{name}/versions/{number}/upscale", post(upscales::pick))
+        .route("/v1/projects/{id}/assets/{name}/upscales/{upscale}", delete(upscales::discard).post(upscales::bring_back))
         .route("/v1/projects/{id}/assets/{name}/drafts/{draft}", put(draft_takes::put).delete(draft_takes::delete))
         .route("/v1/projects/{id}/files/{file}", get(file))
         .route("/v1/projects/{id}/cuts/{cut}", get(cut))
@@ -767,6 +788,7 @@ impl Projects {
                     unsaid: Mutex::default(),
                     working: Mutex::default(),
                     director_active: Mutex::default(),
+                    director_loop_active: Mutex::default(),
                     director_asks: Mutex::default(),
                     sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
@@ -779,7 +801,7 @@ impl Projects {
                     canceled_ids: Mutex::default(),
                     rewriting: Mutex::default(),
                     fetching: Mutex::default(),
-                    ahead: Mutex::default(),
+                    enhancer: api.enhancer.clone(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
                     moving: tokio::sync::Mutex::default(),
@@ -1222,12 +1244,24 @@ impl Holding {
         }
     }
 
+    /// The frame of one of this project's films that the director loop had cut out to look at, by its hash, for `field`.
+    pub(crate) async fn watched_frame(&self, field: &str, written: &str, home: &platform::paths::Home, memo: Option<&FsPath>) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
+        let Ok(expected) = written.parse::<api::ids::Digest>() else { return Ok(None) };
+        let _access = vault::admit_root(&self.dir).await?;
+        let folder = Folder::at(&vault::resolve_path(&self.dir)?);
+        let Some(path) = director_loop::watched_frame(&folder, home, &folder.lock()?, written) else { return Ok(None) };
+        match api::digests::of(memo, &path)? {
+            digest if digest == expected => Ok(Some((path, digest))),
+            _ => Err(check_files::damaged(field, &path, &expected)),
+        }
+    }
+
     /// `cozy run`'s written fields bound as Render binds a box's: mentions read this project's boxes, then the run's own references
     /// (`inline`, each with its file here), ranges are cut here, and `pickup.` terms are the gesture. Answers the call, the files it
     /// names, each where the call reads it (a box's `video.file`, cl-1183): the run's own (`given`, as attached), the project's (fetched
     /// here if a machine keeps them); what was said, and what it left out.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn bound(&self, target: &str, package: &str, title: &str, callable: &api::interface::Callable, written: Map<String, Value>, clips: &crate::runs::clip::Clips, inline: &[(binder::Inline, PathBuf)], given: &[crate::runs::bind::InputFile]) -> Result<(Map<String, Value>, Vec<crate::runs::bind::InputFile>, Vec<String>, Vec<Unused>), Error> {
+    pub(crate) async fn bound(&self, target: &str, package: &str, title: &str, callable: &api::interface::Callable, written: Map<String, Value>, clips: &crate::runs::clip::Clips, inline: &[(binder::Inline, PathBuf)], given: &[crate::runs::bind::InputFile]) -> Result<(Map<String, Value>, Vec<crate::runs::bind::InputFile>, Vec<String>, Vec<Unused>, Option<String>), Error> {
         let _access = vault::admit_root(&self.dir).await?;
         let physical = vault::resolve_path(&self.dir)?;
         let folder = Folder::at(&physical);
@@ -1260,7 +1294,7 @@ impl Holding {
         let own: Vec<binder::Inline> = inline.iter().map(|(named, _)| named.clone()).collect();
         // Its pickup is written (`pickup.take=…`), which the binder reads as a run's own gesture.
         let mut gone = BTreeSet::new();
-        let mut bound = loop {
+        let (mut bound, semantic_prompt) = loop {
             let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &gone, pickup: None, inline: &own, enhanced: None };
             let mut bound = binder::bind(&call)?;
             // What a machine kept of a take, and can't hand over any more: the run does without it, as Render does.
@@ -1276,7 +1310,8 @@ impl Holding {
                 bound.warnings.extend(gone.iter().filter_map(|sha256| lock.files.get(sha256)).map(|file: &folder::File| {
                     format!("{target}: {} no longer has what this take left there, so it works from the video.", file.machine)
                 }));
-                break bound;
+                let semantic_prompt = binder::semantic_human_prompt(&call);
+                break (bound, semantic_prompt);
             }
             gone.extend(left.into_iter().map(|(sha256, _)| sha256));
         };
@@ -1334,7 +1369,7 @@ impl Holding {
             }
         }
         files.sort_by(|a, b| a.field.cmp(&b.field));
-        Ok((payload.as_object().cloned().unwrap_or_default(), files, bound.warnings, bound.unused))
+        Ok((payload.as_object().cloned().unwrap_or_default(), files, bound.warnings, bound.unused, semantic_prompt))
     }
 }
 
@@ -1939,6 +1974,7 @@ impl Project {
         for cancel in active {
             let _ = cancel.send(true);
         }
+        // A director loop isn't told: as stopped by its person it would cancel the shot that's being made, which goes on once Cozy is back.
         let mut tasks = self.tasks.lock().expect("tasks lock");
         tasks.stopped = true;
         std::mem::take(&mut tasks.going).iter().for_each(tokio::task::AbortHandle::abort);
@@ -2163,6 +2199,8 @@ struct Walker {
     placeless: Vec<(String, String)>,
     /// Jobs whose sending found out what their package makes: they have their turn again, read knowing that.
     again: HashSet<String>,
+    /// Those of them that had it for what their package declares: once each, as two releases of one package may each find the other's kept.
+    declared: HashSet<String>,
     /// Jobs behind the nearest, which the last plan didn't look at, by id: they have no turn yet, and nothing is fetched ahead for them (cl-1791).
     past: HashSet<usize>,
     /// The assets the project names now, as of its stamp.
@@ -2936,6 +2974,10 @@ fn known_packages(api: &Arc<Api>, doc: &Doc, dir: &FsPath) -> HeardOf {
 /// What asset `i`'s text mentions that its tool can't use, as its binder finds it: none until its package is heard of.
 fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
     let Reading { doc, lock, stand, known, .. } = *reading;
+    // Its words can't be made at all, which is said by itself (`box_runs`).
+    if doc.assets[i].refused.is_some() {
+        return vec![];
+    }
     let target = doc.target(i);
     let Some((heard, callable)) = known.get(&target).filter(|_| doc.makes(i) && doc.tool(i).is_none()).and_then(|heard| Some((heard, heard.callable.as_ref()?))) else {
         return vec![];
@@ -2947,8 +2989,8 @@ fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
 }
 
 /// The models asset `i`'s tool chose for it by its own rules (cl-1281): each slot of its function whose needs rule holds for the request a
-/// render of it would send (`binder::foreseen`, as a guess reads it), by what the box holds there, else the slot's default. None until its
-/// package is heard of.
+/// render of it would send (`binder::foreseen`, as a guess reads it), by what the box holds there, else the slot's default. One that a setting
+/// still left to the rewriter decides isn't chosen yet. None until its package is heard of.
 fn chosen_of(reading: &Reading, i: usize) -> Option<Vec<api::calcifer::project::Chosen>> {
     let Reading { doc, lock, stand, known, .. } = *reading;
     let target = doc.target(i);
@@ -2965,9 +3007,11 @@ fn chosen_of(reading: &Reading, i: usize) -> Option<Vec<api::calcifer::project::
     let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None };
     let answers = heard.package.admitted().answers(&callable.name, &Value::Object(binder::foreseen(&call)));
     let held = doc.assets[i].made.get("models").unwrap_or(&Value::Null);
+    let open = api::param_inference::collect_inferable_params(callable, &fields, &api::param_inference::collect_explicit_fields(&fields));
+    let undecided = |slot: &str| api::choices::only_for(callable, [slot]).iter().any(|only| open.iter().any(|field| field.name == only.setting));
     let chosen = slots.iter().filter(|slot| ruled(slot)).filter_map(|slot| {
         let slot_name = api::interface::slot_param(slot)?;
-        let model = held[slot_name]["ref"].as_str().or(slot["default"].as_str()).filter(|_| answers.needed.contains(slot_name))?;
+        let model = held[slot_name]["ref"].as_str().or(slot["default"].as_str()).filter(|_| answers.needed.contains(slot_name) && !undecided(slot_name))?;
         Some(api::calcifer::project::Chosen { slot: slot_name.to_owned(), model: model.to_owned() })
     });
     Some(chosen.collect())
@@ -3018,8 +3062,15 @@ fn heard_of(api: &Arc<Api>, with: &str, dir: &FsPath) -> Option<Arc<Package>> {
     entry.package.clone()
 }
 
-/// Keeps `package`'s tags, and what its function outputs, in the lock for what reads the project. Whether that says what asset `i` is for the first time.
-fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Package) -> bool {
+/// The open projects are read again, as a package came: a word that nothing knew may be its.
+pub(crate) fn package_came(api: &Api) {
+    api.projects.heard_changes.fetch_add(1, Ordering::Relaxed);
+    api.projects.now_open().iter().for_each(|project| crate::events::project_settled(&project.folder.dir));
+}
+
+/// Keeps `package`'s tags, what its function outputs and what it declares, in the lock for what reads the project. Whether asset `i` has to be read
+/// again knowing it: for what it declares only where `first` says so.
+fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Package, installed: bool, first: impl FnOnce() -> bool) -> bool {
     let (key, tags, makes) = (doc.assets[i].tool.clone().unwrap_or_default(), package.reserved(), package.named_kind());
     let same = lock.reserved.get(&key) == Some(&tags) && (makes.is_none() || lock.makes.get(&key) == makes.as_ref());
     if !same
@@ -3030,7 +3081,16 @@ fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Packag
     {
         crate::private_io::warn_of(&folder.dir, "what a box makes isn't kept", || format!("{key}: {error}"));
     }
-    !doc.assets[i].tool_makes && makes.is_some()
+    // A box that holds a package, or runs one by a word: which function that is is what the package declares, as it's read now. A built-in's are
+    // known, and an installed one's are read with the project (`workflows::learns`).
+    let key = match &package.named {
+        Some(function) => key.strip_suffix(function.as_str()).and_then(|held| held.strip_suffix('/')).unwrap_or_default().to_owned(),
+        None => key,
+    };
+    let reads = package.named.is_none() || lock.workflows.contains_key(&key);
+    let flows = (reads && !installed && ::api::builtins::find(&package.name).is_none()).then(|| ::api::workflow::Workflows::of(&package.interface()));
+    let learned = flows.filter(|flows| lock.workflows.get(&key) != Some(flows)).is_some_and(|flows| folder.update_lock(|lock| drop(lock.workflows.insert(key.clone(), flows.clone()))).is_ok());
+    learned && first() || !doc.assets[i].tool_makes && makes.is_some()
 }
 
 /// The line that says an asset's tool names a package and no function.
@@ -3105,7 +3165,11 @@ fn cut_from(lock: &Lock, version: &Version) -> Vec<String> {
     let mut from: Vec<String> = vec![];
     for clip in &version.clips {
         let name = graph::mentions(&clip.clip).first().map_or_else(|| clip.clip.clone(), |name| (*name).to_owned());
-        let number = clip.sha256.as_ref().and_then(|sha256| lock.asset(&name)?.versions.iter().find(|held| held.main() == Some(sha256)));
+        let number = clip.sha256.as_ref().and_then(|sha256| {
+            let held = lock.asset(&name)?;
+            let of = held.films.iter().find(|film| film.main() == Some(sha256)).and_then(|film| film.upscale_of.as_ref()).map(|of| of.take.as_str());
+            held.versions.iter().find(|version| version.main() == Some(sha256) || of == Some(version.id.as_str()))
+        });
         let said = number.map_or_else(|| name.clone(), |held| format!("{name} {}", held.number));
         if !from.iter().any(|there| there.split(' ').next() == Some(name.as_str())) {
             from.push(said);
@@ -3277,7 +3341,7 @@ struct Reading<'a> {
 /// The runs making each asset, by name key.
 fn making_now(walk: &folder::WalkFile) -> HashMap<String, Vec<u64>> {
     let mut making: HashMap<String, Vec<u64>> = HashMap::new();
-    for pending in walk.pending.values().filter(|pending| pending.run > 0) {
+    for pending in walk.pending.values().filter(|pending| pending.run > 0 && pending.version.upscale_of.is_none()) {
         making.entry(name_key(&pending.asset)).or_default().push(pending.run);
     }
     making
@@ -3302,7 +3366,9 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
         let lines = project.walker.lock().expect("walker lock").held_back(id).into_iter().map(|(job, line)| format!("{}: {line}", job.asset)).collect::<Vec<_>>();
         Some(lines.join(" ")).filter(|why| !why.is_empty())
     };
+    let withs: HashMap<&str, &With> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.with.as_ref()?))).collect();
     let numbers: HashMap<&str, u32> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| (take.key.as_str(), take.number)).collect();
+    let upscales: HashMap<&str, &str> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.upscales()?))).collect();
     let times: HashMap<&str, i64> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.created_at_ms?))).collect();
     let mut list = |asset: &str, id: &str| {
         if listed.insert(id.to_owned()) {
@@ -3328,9 +3394,11 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 asked: asked.map(chat::shown),
                 after,
                 character_look,
+                with: pending.and_then(|pending| pending.take.as_ref()?.with.clone()).or_else(|| withs.get(id).map(|with| (*with).clone())),
                 why: held(id),
                 summing: sums.of(id),
                 summary: pending.and_then(|pending| chat::summary(&pending.version)),
+                upscale_of: pending.and_then(|pending| pending.version.upscale_of.as_ref()).map(|of| of.take.clone()).or_else(|| upscales.get(id).map(|of| (*of).to_owned())),
             });
         }
     };
@@ -3400,7 +3468,8 @@ fn row(reading: &Reading, i: usize) -> Row {
         takes: vec![],
         kind: asset.kind.clone(),
         noun: noun.into(),
-        tool: doc.makes(i).then(|| doc.target(i)),
+        tool: doc.makes(i).then(|| asset.named().to_owned()),
+        runs: asset.box_runs(),
         versions: held.map_or(0, |held| held.versions.len() as u32),
         last_number: held.map_or(0, folder::Asset::last_number),
         prefixes: (held.into_iter().flat_map(|held| &held.versions))
@@ -3429,6 +3498,10 @@ fn row(reading: &Reading, i: usize) -> Row {
                     run: version.run,
                     main: main_file(folder, lock, version),
                     character_look: character_look_of(asset, version),
+                    with: version.with.clone(),
+                    upscales: held.map(|held| upscales::listed(folder, lock, held, version)).unwrap_or_default(),
+                    upscaling: vec![],
+                    upscale_failed: held.and_then(|held| held.upscales_failed.get(&version.id).cloned()),
                     face: character_face(folder, lock, asset, version),
                     said: version.warnings.iter().map(|line| line.strip_prefix(&format!("{}: ", asset.name)).unwrap_or(line).to_owned()).collect(),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
@@ -3505,6 +3578,8 @@ fn row(reading: &Reading, i: usize) -> Row {
         rendering: None,
         unseen: vec![],
         drafts: None,
+        enhancing: None,
+        director: None,
     }
 }
 
@@ -3756,16 +3831,22 @@ async fn machines(
             kept.push(name);
         }
     }
+    let on: Vec<On> = kept.iter().cloned().map(On::Machine).collect();
+    let said = match kept.is_empty() {
+        true => vec![],
+        false => placement::candidates(&api, &placement::Work::named(Some(&project.id), &on)).map_or_else(|e| vec![e.into_message()], |placed| placed.warnings),
+    };
+    let answer = ProjectMachines { machines: kept, said };
     // Its answer is kept with it, in its transaction (cl-885).
     project.folder.act(|| {
-        project.folder.set_machines(&kept)?;
-        keyed::answering(StatusCode::OK, &ProjectMachines { machines: kept.clone() });
+        project.folder.set_machines(&answer.machines)?;
+        keyed::answering(StatusCode::OK, &answer);
         Ok(())
     }).map_err(Refusal)?;
     crate::events::project_settled(&project.folder.dir);
     // What waits in the queue for a machine may have one now.
     api.machines.placing.notify_one();
-    Ok(Json(ProjectMachines { machines: kept }))
+    Ok(Json(answer))
 }
 
 /// `PUT /v1/projects/{id}/appearance` (cl-1097): how the page looks with it open; none, as everywhere. No history step: every reader
@@ -4107,10 +4188,24 @@ struct Terms<'a> {
     says: Option<&'a (dyn Fn(&Asked) + Send + Sync)>,
 }
 
+/// Refuses a render whose person named machines that all are gone already: it's sent nowhere else unasked. One that goes later, with the
+/// render waiting for it, is another thing (`Walk::live`).
+fn named_is_there(api: &Api, on: &[On]) -> Result<(), Error> {
+    let gone: Option<Vec<String>> = on.iter().map(|on| if let On::Machine(name) = on { api.machines.gone(name) } else { None }).collect();
+    let Some(gone) = gone.filter(|gone| !gone.is_empty()) else { return Ok(()) };
+    let why = gone.iter().map(|said| inner(said)).collect::<Vec<_>>().join("; ");
+    Err(Error::new(Kind::Unavailable, "machines_unavailable", format!("{why}."))
+        .remedy("Nothing was sent. Pick another machine, or name none to use any.")
+        .next("cozy machine ls"))
+}
+
 async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) -> Result<Asked, Refusal> {
     Box::pin(async move {
         let (agreed, gpus, names) = (asked.agreed, asked.gpus, asked.names.join(" "));
         let mut plan = planned(api, id, asked, &how).await?;
+        if how.goes_on.is_none() && !plan.ask.target.any {
+            named_is_there(api, &plan.ask.target.on).map_err(Refusal)?;
+        }
         if let [On::New(sku)] = plan.ask.target.on.clone().as_slice() {
             if !plan.needs_machine(api).await.map_err(Refusal)? {
                 // What sends nothing to a machine rents nothing, and is asked of no machine that could.
@@ -4300,6 +4395,10 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     }
     let question = asked.question.as_deref().or((!asked.returned.is_empty() || how.goes_on.is_some()).then_some(""));
     let target_shot = asked.target_video_shot().map(str::to_owned);
+    if let Some(with) = &asked.with {
+        take_with::alone(&asked).map_err(Refusal)?;
+        take_with::put(&api, &project.folder, &asked.names, with, &mut written).await.map_err(Refusal)?;
+    }
     let (digest, snapshot, asks) = match (question, asked.character_look.as_deref()) {
         (None, None) if target_shot.is_some() => {
             video_timeline::prepare_snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, target_shot.as_deref()).map_err(Refusal)?;
@@ -4332,7 +4431,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             (digest, snapshot, None)
         }
     };
-    let doc = Doc::asked(&project.folder, &written).map_err(Refusal)?;
+    let doc = workflows::asked(&api, &project.folder, &written).map_err(Refusal)?;
     let target = Target { on, hub, any };
     let lock = project.folder.lock().map_err(Refusal)?;
     let stand = doc.stand(&lock);
@@ -4438,6 +4537,11 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             say(doc.nothing_to_make(i));
             continue;
         }
+        if let Some(why) = asset.refusal() {
+            say(why.message.clone());
+            first.get_or_insert(why);
+            continue;
+        }
         if n > 1 && asked.seeds.is_empty()
             && let Some(fixed_seed) = doc.inputs_of(i).get("seed").and_then(Value::as_u64)
         {
@@ -4467,9 +4571,11 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             pickup: pickup.clone(),
             chat: chat.clone(),
             character_look: asked.character_look.clone(),
+            with: asked.with.clone(),
             video_shot: asked.video_shot.clone(),
             video_span: asked.video_span.clone(),
-            seed: asked.seeds.get(idx as usize).copied(),
+            // Each upscale is a run of its own, a retried one too.
+            seed: asked.seeds.get(idx as usize).copied().filter(|_| asked.with.as_ref().is_none_or(|with| with.of.is_none())),
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance
                 || asked.character_look.is_some()
@@ -4593,10 +4699,13 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
             let mut ask = ask.clone();
             for take in &mut ask.takes {
                 if let Some(held) = lock.assets.get_mut(&name_key(&take.asset)) {
-                    held.failed = None;
+                    match take.upscales() {
+                        Some(of) => drop(held.upscales_failed.remove(of)),
+                        None => held.failed = None,
+                    }
                 }
                 // In the order asked, whichever is sent or lands first: `--seed 101,102` makes 101 the first of the two (cl-1573).
-                if let Some(i) = doc.find(&take.asset).filter(|&i| begun.is_some() && doc.tool(i).is_none()) {
+                if let Some(i) = doc.find(&take.asset).filter(|&i| begun.is_some() && doc.tool(i).is_none() && take.upscales().is_none()) {
                     take.number = lock.number(&take.asset, &doc.assets[i].kind);
                 }
                 if take.created_at_ms.is_none() {
@@ -4679,6 +4788,14 @@ async fn retry(
     if prompt.asked.shot.is_some() {
         return Err(shot_again());
     }
+    // Another tool's take of a box: with that tool again, whatever the box is made with. One canceled left no version to read it from.
+    let seed = crate::runs::asked(&row, &prompt).and_then(|sent| sent.input.get("seed")?.as_u64());
+    if let Some(asked) = prompt.asked.with {
+        let gone = || Refusal(Error::new(Kind::NotFound, "asset_unknown", format!("The box {name} was for isn't in this project any more.")));
+        let named = project.folder.written().map_err(Refusal)?.boxes.into_iter().find(|held| held.id == asked.box_id).ok_or_else(gone)?.name;
+        let again = Runs { seeds: seed.into_iter().collect(), rewriter: prompt.asked.rewriter, with: Some(asked.with), ..chat_work::runs(vec![named], 1, vec![]) };
+        return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, again).await?)).into_response());
+    }
     let lock = project.folder.lock().map_err(Refusal)?;
     let made = lock.assets.values().find_map(|held| {
         let version = held.versions.iter().find(|version| (version.is_failed() || version.stopped()) && version.run == Some(row.number));
@@ -4705,7 +4822,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false };
+        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false, with: None };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -5653,7 +5770,7 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         false => 0,
     };
     let refused = request.as_ref().and_then(|request| placement::request_refused(&package.name, &renderer.function, "", request, &[]));
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![], refused, rewrite: None, divider, here: vec![] };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, named: false, scope, source: None, cost, preferred_machines: vec![], refused, rewrite: None, divider, here: vec![] };
     Ok((job, package))
 }
 
@@ -5733,12 +5850,29 @@ pub(super) struct Asking {
 impl Asking {
     /// `folder` as it stands, each box as a render of it would be asked. None: it can't be read.
     pub(super) fn of(api: &Api, folder: &Folder) -> Option<Self> {
+        Self::of_written(api, folder, folder.written().ok()?)
+    }
+
+    /// The same, `folder`'s boxes being `written`.
+    pub(super) fn of_written(api: &Api, folder: &Folder, mut written: written::Written) -> Option<Self> {
         let lock = folder.lock().ok()?;
-        let mut written = folder.written().ok()?;
         for held in &mut written.boxes {
             // A timeline that can't be rendered yet leaves its box as it is.
             let _ = video_timeline::shoot(api, held);
         }
+        let doc = Doc::of(folder, &written, &lock).ok()?;
+        let stand = doc.stand(&lock);
+        Some(Self { doc, lock, stand })
+    }
+
+    /// `folder` as it stands, but for box `name`, which is its timeline's `shot` alone as H3 gets it, without its references. None: there's none such.
+    fn of_shot(folder: &Folder, name: &str, shot: &str) -> Option<Self> {
+        let lock = folder.lock().ok()?;
+        let mut written = folder.written().ok()?;
+        let doc = Doc::of(folder, &written, &lock).ok()?;
+        let alone = video_timeline::alone(&doc, doc.find(name)?, shot)?;
+        let at = written.find(name)?;
+        alone.into_iter().for_each(|(field, value)| written.boxes[at].set(&field, value));
         let doc = Doc::of(folder, &written, &lock).ok()?;
         let stand = doc.stand(&lock);
         Some(Self { doc, lock, stand })
@@ -5763,12 +5897,16 @@ impl Asking {
     fn with_call<T>(&self, name: &str, package: &Package, function: &str, inspect: impl FnOnce(binder::Call<'_>) -> T) -> Option<T> {
         let i = find(&self.doc, name).ok()?;
         let callable = package.callable(function)?;
-        let (fields, reserved, title, tool) = (self.doc.inputs_for(i, &callable), package.reserved(), package.title(), self.doc.target(i));
+        let enhanced = self.doc.enhanced_in_force(i, &self.stand);
+        let mut fields = self.doc.inputs_for(i, &callable);
+        if enhanced.is_none() {
+            fields = self.doc.told_fields(i, fields);
+        }
+        let (reserved, title, tool) = (package.reserved(), package.title(), self.doc.target(i));
         let gone = BTreeSet::new();
         let call = binder::Call {
             name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc: &self.doc,
-            own: Some(i), lock: &self.lock, stand: &self.stand, gone: &gone, pickup: None, inline: &[],
-            enhanced: self.doc.enhanced_in_force(i, &self.stand),
+            own: Some(i), lock: &self.lock, stand: &self.stand, gone: &gone, pickup: None, inline: &[], enhanced,
         };
         Some(inspect(call))
     }
@@ -6733,7 +6871,7 @@ impl Walk {
             // With `any`, or none placed yet, where isn't known.
             let Some(machine @ On::Machine(_)) = machine else { continue };
             let with = reading.doc.target(job.node);
-            if api::calcifer::tool::is_auto(&with) {
+            if api::calcifer::tool::is_auto(&with) || asset.refused.is_some() {
                 continue;
             }
             let wanted = Wanted { machine, hub: target.hub.clone(), with, kind: asset.kind.clone(), made: asset.made.clone(), ask: ask.id.clone(), asset: asset.name.clone() };
@@ -7199,7 +7337,10 @@ impl Walk {
                             if named {
                                 info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(short.map_or(&placement.offers[..], std::slice::from_ref)));
                             }
-                            let waits = if held.offer.roomless.as_ref().is_some_and(|disk| !disk.waits && !disk.never()) { " It waits, and goes on by itself once there's room." } else { "" };
+                            let room = held.offer.roomless.as_ref().is_some_and(|disk| !disk.waits && !disk.never()).then(|| "there's room".to_owned());
+                            let silent = job.on.iter().filter_map(|on| matches!(on, On::Machine(name) if api.machines.no_answer(name)).then(|| format!("{on} answers")));
+                            let until: Vec<String> = room.into_iter().chain(silent).collect();
+                            let waits = if until.is_empty() { String::new() } else { format!(" It waits, and goes on by itself once {}.", until.join(" or ")) };
                             roomless.push(Told::Warning { message: format!("{}: {}{}{waits}", unsent.asset, held.line(), held.ways()), name: Some(unsent.asset.clone()) });
                         }
                     }
@@ -7396,7 +7537,7 @@ impl Walk {
                 let quotable = match self.may_go(&unsent.ask, &unsent.target) {
                     Ok(on) => self.quotable(key.clone(), on, hub, with, unsent.made.clone(), asked, &unsent.rewriter).await.map(|job| {
                         // What it needs is all there only once it's ready.
-                        placement::Job { priority: unsent.priority, refused: job.refused.clone().filter(|_| unsent.ready), ..job }
+                        placement::Job { priority: unsent.priority, named: !unsent.target.any, refused: job.refused.clone().filter(|_| unsent.ready), ..job }
                     }),
                     Err(why) => Err(Unquoted { code: UNQUOTED, why: why.into_message(), gave_up: false, silent: vec![] }),
                 };
@@ -7684,9 +7825,25 @@ impl Walk {
         let lock = Arc::new(self.folder().lock()?);
         let mut asks: HashMap<String, Arc<Ask>> = HashMap::new();
         let (mut acts, mut waits) = (vec![], vec![]);
+        // The machines where only rewrites made ahead are before a render, which would follow each other there: each takes the next one now.
+        let planned: HashSet<String> = self.project.walker.lock().expect("walker lock").placed.values().map(|placed| placed.soonest.machine.to_string()).collect();
+        let mut ahead: HashSet<String> = planned.into_iter().filter(|machine| self.host.api().machines.only_ahead(machine)).collect();
         {
             let mut walker = self.project.walker.lock().expect("walker lock");
-            let Walker { graph, readings, names, placed, .. } = &mut *walker;
+            let Walker { graph, readings, names, placed, quoting, waiting, unable, asked, .. } = &mut *walker;
+            let stuck = |key: &String| waiting.contains(key) || unable.contains_key(key) || asked.contains_key(key);
+            // One given its turn before, on its way there, is that one; so is one that may go nowhere else, though its quote is still being read.
+            for (id, job) in graph.jobs.iter().enumerate() {
+                if ahead.is_empty() { break; }
+                match job.state {
+                    walker::State::Going => { placed.get(&job.key).map(|placed| ahead.remove(&placed.soonest.machine.to_string())); }
+                    walker::State::Waiting if ready.contains(&id) && job.kind == JobKind::Take && !stuck(&job.key) => {
+                        let ask = lock.walk.asks.iter().find(|ask| ask.id == job.ask);
+                        if let Some([On::Machine(only)]) = ask.map(|ask| ask.goes(&job.key).on.as_slice()) { ahead.remove(only); }
+                    }
+                    _ => {}
+                }
+            }
             let names = self.names_now(names);
             for id in graph.take_ready(&ready) {
                 let (key, ask_id, node, kind, asset) = {
@@ -7718,8 +7875,11 @@ impl Walk {
                 let gone = |name: &str| names.as_ref().is_some_and(|names| !names.contains(&name_key(name)));
                 // With several machines it stays here while its planned machine has no GPU for it, or is still on its way (a rental
                 // booting, whose boot counts as its preparation: no wait past it), so nothing commits early to the wrong queue or to a
-                // machine that may never serve; it is placed again as their Status moves, or once that machine serves or ends.
-                if ask.goes(&key).on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| placed.soonest.ready_at_ms.is_some() || placed.soonest.waits_ms(now_ms()) != Some(0)) {
+                // machine that may never serve; it is placed again as their Status moves, or once that machine serves or ends. Behind
+                // rewrites made ahead alone, one goes at a time (`ahead`, cl-1855).
+                let mut held_for = |soonest: &Offer| soonest.ready_at_ms.is_some()
+                    || (soonest.waits_ms(now_ms()) != Some(0) && (quoting.contains(&key) || stuck(&key) || !soonest.fits || !ahead.remove(&soonest.machine.to_string())));
+                if ask.goes(&key).on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| held_for(&placed.soonest)) {
                     acts.push(Act::Held { id });
                     continue;
                 }
@@ -8194,7 +8354,10 @@ impl Walk {
                     Some(key) if lock.fails(key, kind, failed.clone(), |_| !gone) => {}
                     _ if gone || error.code == CANCELED => {}
                     // It had left before: its version is listed, say.
-                    _ => lock.asset_mut(name, kind).failed = Some(failed),
+                    _ => {
+                        let upscale = key.and_then(|key| Some((lock.asset(name)?.upscale(key)?.upscale_of.as_ref()?.take.clone(), key)));
+                        lock.failed(name, kind, upscale, failed);
+                    }
                 }
             })
         });
@@ -8368,6 +8531,9 @@ impl Walk {
                         .remedy(format!("{again}, take {of} out of {name}, or bring the file back from a computer that still has it.")));
                 }
             }
+            if let Some(why) = doc.assets[i].refusal() {
+                return Err(why);
+            }
             let with = doc.target(i);
             let is_auto = api::calcifer::tool::is_auto(&with);
             let mut auto_plan: Option<crate::router::AutoRoutePlan> = None;
@@ -8473,7 +8639,8 @@ impl Walk {
             }
             // What it outputs says what `defaults` fill, and so its key: planned again knowing that.
             // Never record a concrete routed tool's tags/makes under multi-kind `cozy/auto`.
-            if !is_auto && read_tags(doc, self.folder(), lock, i, &package) {
+            let first = || self.project.walker.lock().expect("walker lock").declared.insert(key.clone());
+            if !is_auto && read_tags(doc, self.folder(), lock, i, &package, self.host.installed(&package.name), first) {
                 self.project.walker.lock().expect("walker lock").again.insert(key.clone());
                 return Ok(());
             }
@@ -8549,6 +8716,15 @@ impl Walk {
             };
             if let Some(why) = self.refused_as_bound(&as_typed, &package, &maker.function, lock) {
                 return Err(Error::new(Kind::Validation, "invalid_request", why.message));
+            }
+            // A checkpoint that was chosen is never left for another one: what it can't make with it is said, and nothing is sent.
+            let lacks = {
+                let walker = self.project.walker.lock().expect("walker lock");
+                let models = walker.quotables.get(&key).map(|job| job.models.as_slice()).unwrap_or_default();
+                models.iter().find(|model| !model.lacks.is_empty()).map(|model| (model.model.clone(), model.lacks.join(" and ")))
+            };
+            if let Some((model, parts)) = lacks {
+                return Err(Error::new(Kind::Validation, "model_choice_unloadable", format!("{name}: {model} has no {parts}, which this needs.")).remedy("Choose another checkpoint under Models & LoRAs, or take this one off."));
             }
             // Two-layer memoized prompt enhancement (cl-1454 Phase 1B, cl-1629):
             // Owner decision (2026-12-25): prompt enhancement is ON by default for all image/video
@@ -8649,7 +8825,14 @@ impl Walk {
                             inline: &[],
                             enhanced: None,
                         };
-                        if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
+                        let existing_pinned: Vec<String> = asset
+                            .enhanced
+                            .get(&model_key)
+                            .map(|ep| ep.pinned_references.clone())
+                            .unwrap_or_default();
+                        if let Ok(Some((bundle, canonical))) =
+                            crate::enhance::compile_project_bundle(&raw_call, &existing_pinned)
+                        {
                             let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
                             let prompt_inputs =
                                 crate::enhance::prompt_inputs_with_pickup(&fields, pickup.is_some());
@@ -8661,6 +8844,8 @@ impl Walk {
                                 interface: Some(&iface),
                                 made: enhance_made.as_ref().unwrap_or(&asset.made),
                                 canonical: &canonical,
+                                bundle: Some(&bundle),
+                                pinned_references: &existing_pinned,
                                 explicit_inputs: prompt_inputs.as_ref(),
                                 explicit_fields: Some(&explicit_fields),
                                 mode: enhancer_mode.clone(),
@@ -8673,6 +8858,11 @@ impl Walk {
                                 downloads: self.may_download(&key, true),
                                 cancel,
                                 in_line: Some(in_line),
+                                box_label: Some(crate::enhance::BoxLabel {
+                                    box_id: asset.id.clone(),
+                                    box_name: name.clone(),
+                                    generation: None,
+                                }),
                                 ..Default::default()
                             };
                             let mut rewrite = Box::pin(api.enhancer.enhance(&api, prompt(), place, false, false));
@@ -8691,7 +8881,7 @@ impl Walk {
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
-                                    if !pickup_adds_inferable {
+                                    if !pickup_adds_inferable && next.take.as_ref().is_none_or(|take| take.with.is_none()) {
                                         let _ = vlm_routes::persist_enhanced_prompt(
                                             self.folder(),
                                             &name,
@@ -8730,6 +8920,9 @@ impl Walk {
                                     enhance_note = Some(note);
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Unwritten(error)) => return Err(error),
+                                Ok(crate::enhance::EnhanceOutcome::Canceled { note }) => {
+                                    enhance_note = Some(note);
+                                }
                                 Ok(crate::enhance::EnhanceOutcome::Off) => {}
                                 // Cut off by Calcifer's stop: the take stays in the queue, for the next one to send (cl-1628).
                                 Err(_) => std::future::pending().await,
@@ -8758,12 +8951,17 @@ impl Walk {
             let pasted = next.take.as_ref().and_then(|take| take.chat.as_ref()).map_or(&[][..], |asked| &asked.pasted);
             let marked = chat.and_then(|prompt| Some((prompt, chat::marked(&self.project.id, doc, i, prompt, pasted, &reserved)?)));
             let mut fields = std::borrow::Cow::Borrowed(&fields);
+            if active_enhanced.is_none() {
+                fields = std::borrow::Cow::Owned(doc.told_fields(i, fields.into_owned()));
+            }
             if let Some((prompt, marked)) = &marked {
                 fields.to_mut().insert((*prompt).to_owned(), marked.text.clone().into());
             }
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
             let inferred_params = std::mem::take(&mut bound.inferred_params);
+            let selected_references = std::mem::take(&mut bound.selected_references);
+            let omitted_references = std::mem::take(&mut bound.omitted_references);
             let prompt = AskedPrompt {
                 typed: (active_enhanced.as_ref())
                     .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
@@ -8771,7 +8969,10 @@ impl Walk {
                     .unwrap_or_default(),
                 rewriter: chosen_rewriter,
                 inferred_params: inferred_params.clone(),
+                selected_references: selected_references.clone(),
+                omitted_references: omitted_references.clone(),
                 shot: None,
+                with: take_with::kept(doc, i, next.take.as_ref(), &model_key, active_enhanced.as_ref()),
             };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
@@ -8927,12 +9128,14 @@ impl Walk {
             let version_text = doc.text(i, false);
             // Its id is its take's, from the render that asked it (cl-945).
             let mut number = next.take.as_ref().map_or(0, |take| take.number);
-            if number == 0 {
+            // An upscale is numbered as it lands, and not among the takes.
+            let upscale_of = next.take.as_ref().and_then(|take| Some(folder::UpscaleOf { take: take.upscales()?.to_owned(), ..Default::default() }));
+            if number == 0 && upscale_of.is_none() {
                 // Asked of an older build, which numbered a take as it was sent (cl-1573).
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
             let created_at_ms = next.take.as_ref().and_then(|take| take.created_at_ms).or_else(|| Some(now_ms()));
-            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
+            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text.filter(|_| upscale_of.is_none()), upscale_of, fields: Some(version_fields), with: next.take.as_ref().and_then(|take| Some(take.with.as_ref()?.tool.clone())), routed: routed_provenance, inferred_params, selected_references, omitted_references, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
@@ -8949,6 +9152,7 @@ impl Walk {
                 // Else the seed its draft was predicted with (cl-1123): the request its machine made ready is the one it is sent, and
                 // that item stays listed for it, whatever the box is guessed as before it is sent.
                 version.seed = Some(tried.unwrap_or_else(|| {
+                    if version.with.is_some() { return new_seed() }
                     self.host.api().machines.lists.taking(&self.folder().dir.to_string_lossy(), &name);
                     self.project.take_draft_seed(&name)
                 }));
@@ -8957,7 +9161,8 @@ impl Walk {
             version.turn = turn;
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
             let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, take: next.take.clone().map(|take| Box::new(folder::Take { number, ..take })), words, target: send_target, stopped: false, box_id: asset.id.clone() };
-            if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
+            // What failed of the box isn't mended by an upscale.
+            if pending.version.upscale_of.is_none() && now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
                     if let Some(held) = lock.assets.get_mut(&name_key(&name)) {
                         held.failed = None;
@@ -9558,10 +9763,9 @@ impl Walk {
                         )
                         .await?;
                     submit.prompt = AskedPrompt {
-                        typed: Default::default(),
                         rewriter: Some("off".into()),
-                        inferred_params: Default::default(),
                         shot: Some(shot.id.clone()),
+                        ..Default::default()
                     };
 
                     // Keep `_on_the_way` held on `shot_key` (distinct from `key`) so `Walk::run`
@@ -10392,7 +10596,7 @@ impl Walk {
             let lost = run.status == RunStatus::Failed && run.reason.as_ref().is_some_and(|reason| reason.code == api::calcifer::MACHINE_LOST);
             let err = failed_run_error(&name, run, lost, pending.version.of_shot.is_some());
             // Made again with what it asked, its seed too; and its number stays taken, so the next try is the next.
-            let tried = pending.version.seed.map(|seed| Tried { inputs: pending.version.inputs.clone(), seed });
+            let tried = pending.version.seed.filter(|_| pending.version.upscale_of.is_none()).map(|seed| Tried { inputs: pending.version.inputs.clone(), seed });
             let words = partway.map(|words| folder.keep_words(&words)).transpose()?;
             let failed_version = (run.status == RunStatus::Failed && pending.version.number > 0).then(|| {
                 let mut version = pending.version.clone();
@@ -10588,7 +10792,7 @@ impl Walk {
         // An answer stopped partway is no one's choice: it's neither approved nor what the rest of its render reads. Nor is a shot that
         // ended before all of it was made.
         let stopped = stopped || version.stopped();
-        let film = version.of_shot.is_some();
+        let film = version.is_beside();
         let selected = (!stopped && !film && format::KINDS.contains(&kind.as_str())).then(|| version.main().cloned()).flatten();
         let recorded = match film {
             true => self.keep_film(key, &name, &kind, version, list_away)?,
@@ -10600,6 +10804,10 @@ impl Walk {
             self.deleted_as(pending.job_of(key), &name, why);
             return Ok(None);
         };
+        // Its take can have been deleted for good meanwhile: then it's on its way out with its file (`Lock::settle_upscales`).
+        if film && self.folder().reading_lock(|lock| lock.asset(&name).is_none_or(|held| held.on_record().all(|version| version.id != id)))? {
+            purge::due(&self.project.id, now_ms());
+        }
         if coming && !film {
             keep_job(self.folder(), self.project.jobs.why(&name, number, "its file is on its way here".into()));
         }
@@ -11175,7 +11383,7 @@ fn find(doc: &Doc, name: &str) -> Result<usize, Error> {
 /// Of `on`, where a job goes (cl-816): the soonest finish its machines quoted (`offers`), a rental before this computer on a tie, and not
 /// this computer when it has no GPU for `function` (`fit`) and no quote of its own runs says it ends it first (Paul, 11-05: a rented GPU
 /// is for using), nor when its GPU draws the screen, which a render makes lag (cl-897). With no quote that fits, the first of `on`
-/// that can take it, else where a job naming none goes, as that quotes `job`, said (`placement::takes`).
+/// that can take it, else, unless they were named, where a job naming none goes, as that quotes `job`, said (`placement::takes`).
 async fn pick(api: &Arc<Api>, on: &[On], offers: &[Offer], planned: Option<&Offer>, job: Option<&placement::Job>, package: Option<&Package>, function: &str) -> Result<(On, Option<Offer>, Option<String>), Error> {
     let now = now_ms();
     let Some(soonest) = planned.filter(|offer| offer.fits).or_else(|| placement::soonest(offers, now)) else {
@@ -11325,6 +11533,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         gpu,
         priority: row.spec.priority,
         on: set.to_vec(),
+        named: false,
         scope: None,
         source: None,
         cost,
@@ -11357,21 +11566,21 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
     }
 }
 
-/// Where `cozy run` of `read`'s `function` goes among `set` (Paul, 11-06): as a render's job does (`pick`), each machine asked once, for `count`
+/// Where `cozy run` of `read`'s `function` goes among `set` (`named`: its person named them; Paul, 11-06): as a render's job does (`pick`), each machine asked once, for `count`
 /// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103), and in an
 /// encrypted project what its `files` and outputs take where they're kept in memory (`Job::files_bytes`). Also each copy's
 /// offers, a line for each machine that didn't answer, and whether a model was counted: one the Hub gives no size of in time is left
 /// out of a quote, as if it were there.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], cost: Option<Arc<::needs::Cost>>, goes: u32, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>, bool) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], named: bool, hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], cost: Option<Arc<::needs::Cost>>, goes: u32, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>, bool) {
     // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
     let models = fit::checkpoints(api, hub, read, function, &made, request, None).await;
-    let named = read.estimated(function);
+    let target = read.estimated(function);
     let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), refused: None, rewrite: None, divider: None, here: vec![] })
+        .map(|copy| placement::Job { key: copy.to_string(), target: target.clone(), function: target.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), named, scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), refused: None, rewrite: None, divider: None, here: vec![] })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;

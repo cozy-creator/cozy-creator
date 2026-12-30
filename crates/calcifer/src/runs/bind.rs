@@ -137,10 +137,13 @@ impl Terms {
         if let Some(found) = text.parse().ok().and_then(held) {
             return Ok(Some(found));
         }
-        if let Some(project) = &self.project
-            && let Some(found) = project.sound_file(field, text, self.digests.as_deref()).await?
-        {
-            return Ok(Some(found));
+        if let Some(project) = &self.project {
+            if let Some(found) = project.sound_file(field, text, self.digests.as_deref()).await? {
+                return Ok(Some(found));
+            }
+            if let Some(found) = project.watched_frame(field, text, &self.clips.home, self.digests.as_deref()).await? {
+                return Ok(Some(found));
+            }
         }
         Ok(match self.sent(text) {
             Some(Sent::File(digest)) => held(digest),
@@ -170,6 +173,8 @@ pub(crate) struct Bound {
     pub unused: Vec<String>,
     /// User-explicit fields captured before derived `seed`, normalization, or defaults (`xs-291`).
     pub explicit_fields: BTreeSet<String>,
+    /// Raw primary prompt text captured before project/label rendering bakes slot labels (`cl-1851`).
+    pub raw_prompt_text: Option<String>,
 }
 
 /// A file bound to a payload field, whose value is its digest: `path` holds it here, and `shown` is
@@ -310,14 +315,21 @@ pub(crate) async fn bind(
     let named = api::choices::named(callable, binder.choices.slots_chosen(), &binder.document);
     binder.document.extend(named);
     let explicit_fields = api::param_inference::collect_explicit_fields(&binder.document);
+    let mut raw_prompt_text = crate::project::binder::primary_prompt_field(callable).and_then(|field| {
+        let val = binder.document.get(field)?;
+        val.as_str()
+            .or_else(|| val.get("text").and_then(Value::as_str))
+            .map(str::to_owned)
+    });
     binder.seed();
     let mut unused = vec![];
     if let Some(project) = &terms.project {
         let package = target.rsplit_once('/').map_or(target, |(package, _)| package);
         let inline = binder.inline_references().await?;
         let title = api::calcifer::tool::title(package, summary);
-        let (payload, named, said, left) = project.bound(target, package, &title, callable, std::mem::take(&mut binder.document), &terms.clips, &inline, &files).await?;
+        let (payload, named, said, left, semantic_prompt) = project.bound(target, package, &title, callable, std::mem::take(&mut binder.document), &terms.clips, &inline, &files).await?;
         binder.document = payload;
+        raw_prompt_text = semantic_prompt;
         // Each file goes by where the call reads it, as a box's would: a first use of a file is bound as any later one (cl-1183).
         files = named;
         said.into_iter().for_each(|message| binder.warn(message));
@@ -352,6 +364,7 @@ pub(crate) async fn bind(
         cut: binder.cut,
         unused,
         explicit_fields,
+        raw_prompt_text,
     })
 }
 

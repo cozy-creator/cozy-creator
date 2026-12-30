@@ -21,9 +21,9 @@ pub const LORAS: &str = "loras";
 /// What a take can be.
 pub const STATES: [&str; 3] = ["done", "queued", "running"];
 
-/// A node key that names a tool: `pkg/fn`, `org/pkg/fn@release`, or local code's `./dir/fn`.
+/// A node key that names what makes it: a model, `minimax-h3`, or `pkg/fn`, `org/pkg/fn@release`, or local code's `./dir/fn`.
 pub fn is_tool(key: &str) -> bool {
-    key.contains('/')
+    key.contains('/') || crate::builtins::find(plain(key)).is_some()
 }
 
 /// A tool id without its `@release`.
@@ -551,6 +551,8 @@ pub fn schema(tools: &[Tool]) -> Value {
             "tool": {"type": "string", "readOnly": true},
             "routed": {"type": "object", "readOnly": true, "description": "Auto-routing provenance when generated via cozy/auto"},
             "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
+            "selected_references": {"type": "array", "items": {"type": "string"}, "readOnly": true, "description": "Semantic reference IDs included in the model invocation"},
+            "omitted_references": {"type": "array", "items": {"type": "string"}, "readOnly": true, "description": "Semantic reference IDs omitted by the prompt enhancer"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
             "shot": {"type": "object", "readOnly": true, "description": "The segments of a take made in several goes and their words, with --full"},

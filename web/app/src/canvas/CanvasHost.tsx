@@ -10,6 +10,7 @@ import { isProjectRetired } from "../api/transport"
 import { canvasQuery, machinesQuery, projectQuery, projectViewQuery, toolsQuery } from "../api/queries"
 import { Unopened, useGone, useTo } from "../app/project"
 import { useConnection } from "../app/Connection"
+import { useRewriterSetting } from "../panels/common"
 import { loadSelection, loadToolsShut, loadViewed, loadViewport, saveToolsShut } from "../app/view"
 import type { Canvas, Opened } from "../api/calcifer"
 import type { Project } from "../types"
@@ -17,6 +18,7 @@ import { type Ask, asked, giveUp } from "../app/making"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { AssetMenu } from "./AssetMenu"
+import { TakeActionPanel } from "./TakeActionPanel"
 import { CARD_WIDTH, CanvasStore, type ElementNode } from "./CanvasStore"
 import { CanvasStoreProvider, useCanvasStore, useElement } from "./context"
 import { TEXT_TOOL } from "./controls"
@@ -161,6 +163,8 @@ function useMachines(store: CanvasStore, pinned: string[]) {
     if (names.length) store.machineUp()
     return unbind
   }, [store, key])
+  const rewriter = useRewriterSetting()
+  useEffect(() => store.setRewriter(rewriter), [store, rewriter])
   return isPending ? null : names
 }
 
@@ -525,6 +529,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       )}
       {opened && <Addressed name={opened} enter={camera.enterAddressed} leave={camera.leaveHere} pendingRenameTo={camera.pendingRenameTo} />}
       {active && <AssetMenu />}
+      {active && <TakeActionPanel />}
       {comparing && readable && read?.assets && (
         <Suspense fallback={null}>
           <CompareTakes project={readable} assets={read.assets} />

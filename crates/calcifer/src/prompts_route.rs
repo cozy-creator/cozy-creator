@@ -216,6 +216,8 @@ pub(crate) async fn route(
         None => None,
     };
 
+    // Its project's choice of machines may be passed over: said with the answer.
+    let passed_over = crate::placement::candidates(&api, &crate::placement::Work::for_project(project_id.as_deref())).map_err(Refusal)?.warnings;
     let backend = VlmBackend::resolve(&api, project_id.as_deref()).map_err(Refusal)?;
 
     let mentions: Vec<RouteMention> = asked
@@ -270,7 +272,9 @@ pub(crate) async fn route(
     .await
     .map_err(Refusal)?;
 
-    Ok(Json(PromptRouteResponse::new(plan, execution)))
+    let mut answer = PromptRouteResponse::new(plan, execution);
+    answer.warnings.extend(passed_over);
+    Ok(Json(answer))
 }
 
 #[cfg(test)]

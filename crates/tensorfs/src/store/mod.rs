@@ -245,7 +245,7 @@ pub struct Store {
     refs_lock: Arc<Mutex<()>>,
     uses_lock: Arc<Mutex<()>>,
     /// In-process tracking of live temp files, active partials, and download claims.
-    active: Arc<Mutex<ActiveOps>>,
+    pub(crate) active: Arc<Mutex<ActiveOps>>,
     /// What frees the machine's garbage before this store evicts a model (`on_short`).
     reclaim: Arc<OnceLock<Reclaim>>,
     models: Arc<Models>,

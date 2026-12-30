@@ -43,7 +43,6 @@ crates/calcifer/src/project/db.rs | BusyTimeoutGuard::drop | busy_timeout | wait
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::restore | busy_timeout | wait | a | restore SQLite busy_timeout on explicit release
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::zero | busy_timeout | ZERO | a | disable SQLite busy_timeout during non-blocking WAL checkpoint
 crates/calcifer/src/project/db.rs | begin_wal_anew | busy_timeout | READERS | a | a long WAL's restart waits this long on its readers, then a later save tries again
-crates/calcifer/src/project/fit.rs | estimate | tokio::timeout | ESTIMATED | a | single-call fit estimate bound with local fallback
 crates/calcifer/src/project/fit.rs | given | elapsed_cmp | KEPT | n | cache freshness window for the lane the Hub gives a machine
 crates/calcifer/src/project/fit.rs | given | tokio::timeout | HUB_LATE | a | single-call Hub lane lookup with the model's least lane as fallback
 crates/calcifer/src/project/fit.rs | listed | elapsed_cmp | KEPT | n | checkpoint fit estimate cache TTL
@@ -51,6 +50,7 @@ crates/calcifer/src/project/fit.rs | listed | tokio::timeout | HUB_LATE | a | si
 crates/calcifer/src/project/fit.rs | need_of | tokio::timeout | HUB_LATE | a | single-call Hub package need lookup with local fallback
 crates/calcifer/src/project/fit.rs | offers | elapsed_cmp | KEPT | n | cache freshness window for the Hub's cards and prices
 crates/calcifer/src/project/fit.rs | offers | tokio::timeout | HUB_LATE | a | single-call read of the Hub's cards and prices with the last ones as fallback
+crates/calcifer/src/project/fit.rs | timed | tokio::timeout | ESTIMATED | a | single-call fit estimate bound with local fallback
 crates/calcifer/src/project/folder.rs | Ring::until | wait_timeout | left | n | condvar wake slice for file-watcher event ring
 crates/calcifer/src/project/guess.rs | guess | elapsed_cmp | dyn | n | debounce/settle interval for project asset guesser
 crates/calcifer/src/project/guess.rs | keep | elapsed_cmp | SETTLE | n | settle debounce window for asset guesser
@@ -67,9 +67,10 @@ crates/calcifer/src/project/vault.rs | end_if_gone | elapsed_cmp | 30s | e | pos
 crates/calcifer/src/project/vault.rs | end_moved | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before ending a moved project's view
 crates/calcifer/src/project/vault.rs | end_unrecorded | tokio::timeout | FORCE_ASK | e | bounded ask to stop a project's runs as it locks without its disk; one that doesn't answer hears of it as its scope locks
 crates/calcifer/src/project/vault.rs | force_close | tokio::timeout | FORCE_ASK | e | bounded ask to close handles during forced vault lock
-crates/calcifer/src/project/vault.rs | lock_lapsed | instant_deadline | LOCK_FORCE | e | grace bound after vault lock deadline lapses
-crates/calcifer/src/project/vault.rs | lock_lapsed#2 | instant_deadline | LOCK_LAPSED_SLICE | n | poll slice while checking lapsed vault lock
-crates/calcifer/src/project/vault.rs | lock_lapsed#3 | instant_deadline | 50ms | n | short yield slice during lapsed vault lock drain
+crates/calcifer/src/project/vault.rs | lock_lapsed | instant_deadline | LOCK_SETTLE | e | how long a lock gives its runs to settle on their machines before they settle here
+crates/calcifer/src/project/vault.rs | lock_lapsed#2 | instant_deadline | LOCK_FORCE | e | grace bound after vault lock deadline lapses
+crates/calcifer/src/project/vault.rs | lock_lapsed#3 | instant_deadline | LOCK_LAPSED_SLICE | n | poll slice while checking lapsed vault lock
+crates/calcifer/src/project/vault.rs | lock_lapsed#4 | instant_deadline | dyn | n | short yield slice during lapsed vault lock drain
 crates/calcifer/src/project/vault.rs | look | elapsed_cmp | ASKED_AGAIN | n | debounce window between vault unlock prompts
 crates/calcifer/src/project/vault.rs | look | systemtime_deadline | AGAIN | b | next scheduled check for user-configured vault lock timer
 crates/calcifer/src/project/vault.rs | look#2 | systemtime_deadline | ASKED_AGAIN | b | next scheduled check after user vault lock prompt

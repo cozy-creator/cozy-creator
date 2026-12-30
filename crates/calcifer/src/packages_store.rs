@@ -779,11 +779,7 @@ impl PackagesStore {
         let record = index.packages.get(&canonical)?;
         let interface = self.load_interface(record)?;
         let tools = tool::tools_of(&record.package, &record.version, &interface, &record.summary);
-        match parsed.function.as_deref() {
-            Some(function) => tools.into_iter().find(|t| t.function == function),
-            None if tools.len() == 1 => tools.into_iter().next(),
-            None => None,
-        }
+        tool::named_in(tools, parsed.function.as_deref())
     }
 
     /// Look up an installed `.wasm` package's parsed [`Interface`] and canonical package name.
@@ -1289,12 +1285,12 @@ pub(crate) fn fits_this_cozy(package: &str, release: &str, interface: &Value) ->
 }
 
 fn validate_interface(doc: &Value) -> Result<Interface, Error> {
-    Interface::parse(doc).map_err(|why| {
-        Error::validation(
-            "package_interface_invalid",
-            format!("Invalid cozy.package/1 document: {why}"),
-        )
-    })
+    let invalid = |why: String| Error::validation("package_interface_invalid", format!("Invalid cozy.package/1 document: {why}"));
+    let interface = Interface::parse(doc).map_err(|why| invalid(why.to_string()))?;
+    match ::api::workflow::fault(&interface) {
+        Some(fault) => Err(invalid(format!("workflows: {fault}"))),
+        None => Ok(interface),
+    }
 }
 
 fn compute_sha256(bytes: &[u8]) -> String {
@@ -1511,7 +1507,7 @@ mod tests {
         assert_eq!(installed.package, "acme/demo-filter");
         assert_eq!(installed.source, PackageSource::Wasm);
         assert_eq!(installed.sha256.as_deref(), Some(expected_sha.as_str()));
-        assert_eq!(installed.tools, vec!["acme/demo-filter/apply"]);
+        assert_eq!(installed.tools, vec!["acme/demo-filter/apply", "acme/demo-filter"]);
         assert!(installed.removable);
 
         let blob_dir = store.root().join(&expected_sha);
@@ -1522,8 +1518,7 @@ mod tests {
         assert!(meta_dir.join(SIGNATURE_FILE).is_file());
 
         let tools = store.tools();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].id, "acme/demo-filter/apply");
+        assert_eq!(tools.iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(), ["acme/demo-filter/apply", "acme/demo-filter"]);
         assert_eq!(tools[0].makes, "image");
         assert!(store.tool_of("acme/demo-filter/apply").is_some());
 
@@ -1599,7 +1594,7 @@ mod tests {
         let tool_ids: BTreeSet<String> = store.tools().into_iter().map(|t| t.id).collect();
         assert_eq!(
             tool_ids,
-            BTreeSet::from(["acme/alpha/alpha_fn".to_owned(), "acme/beta/beta_fn".to_owned()])
+            BTreeSet::from(["acme/alpha", "acme/alpha/alpha_fn", "acme/beta", "acme/beta/beta_fn"].map(str::to_owned))
         );
         assert!(store.tool_of("acme/alpha/alpha_fn").is_some());
         assert!(store.tool_of("acme/beta/beta_fn").is_some());
@@ -1612,8 +1607,7 @@ mod tests {
         assert!(!store.root().join(&sha).join(PACKAGES_SUBDIR).join("acme").join("alpha").exists());
         assert!(store.tool_of("acme/alpha/alpha_fn").is_none());
         assert!(store.tool_of("acme/beta/beta_fn").is_some());
-        assert_eq!(store.tools().len(), 1);
-        assert_eq!(store.tools()[0].id, "acme/beta/beta_fn");
+        assert_eq!(store.tools().iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(), ["acme/beta/beta_fn", "acme/beta"]);
 
         let r2 = store.uninstall("acme", "beta").unwrap();
         assert!(r2.removed_blob);

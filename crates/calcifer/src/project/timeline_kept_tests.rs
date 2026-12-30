@@ -9,16 +9,16 @@ use serde_json::{Value, json};
 use super::{Project, assets, migrate_tests::build_test_api, plain_tests::{self, deep}, vault::locking_tests::silent_machine, video_timeline_tests::filmed};
 use crate::{api::Api, store::{RunFilter, RunJournal as _}};
 
-struct Film {
-    api: Arc<Api>,
-    project: Arc<Project>,
-    told: Arc<crate::compute_machine::tests::Told>,
-    clip: PathBuf,
+pub(super) struct Film {
+    pub(super) api: Arc<Api>,
+    pub(super) project: Arc<Project>,
+    pub(super) told: Arc<crate::compute_machine::tests::Told>,
+    pub(super) clip: PathBuf,
     /// The project's address, as a page asks it.
-    at: String,
+    pub(super) at: String,
 }
 
-async fn served(api: &Arc<Api>, project: &Project) -> String {
+pub(super) async fn served(api: &Arc<Api>, project: &Project) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
     let routes = super::routes(api).with_state(api.clone());
@@ -35,13 +35,13 @@ fn two_shots() -> Value {
 }
 
 impl Film {
-    async fn of(root: &std::path::Path) -> Self {
+    pub(super) async fn of(root: &std::path::Path) -> Self {
         let (api, project, _) = plain_tests::stage(root).await;
         Self::within(api, project, root).await
     }
 
     /// What it's made of lies in `root`.
-    async fn within(api: Arc<Api>, project: Arc<Project>, root: &std::path::Path) -> Self {
+    pub(super) async fn within(api: Arc<Api>, project: Arc<Project>, root: &std::path::Path) -> Self {
         let told = silent_machine(&api, "rental", root.join("rental.key")).await;
         let clip = root.join("clip.mp4");
         filmed(&clip, "testsrc2=", 5);
@@ -61,20 +61,20 @@ impl Film {
 
     fn plan(&self) -> Value { self.project.folder.written().unwrap().get("Movie").unwrap().get("video_timeline").cloned().unwrap() }
 
-    fn films(&self, shot: &str) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().films_of(shot).iter().map(|film| film.id.clone()).collect() }
+    pub(super) fn films(&self, shot: &str) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().films_of(shot).iter().map(|film| film.id.clone()).collect() }
 
     /// How many films each of its two shots has.
     fn takes(&self) -> [usize; 2] { ["s1", "s2"].map(|shot| self.films(shot).len()) }
 
     /// What the page is told: of each film its shot, whether it plays, and whether it was made for what the shot says now.
-    async fn shown(&self) -> Vec<(String, bool, bool)> {
+    pub(super) async fn shown(&self) -> Vec<(String, bool, bool)> {
         let model = super::model::of(&self.api, &self.project).await.unwrap();
         let i = model.doc.find("Movie").unwrap();
         model.row(&self.project, i).films.into_iter().map(|film| (film.shot, film.plays, film.suits)).collect()
     }
 
     /// Changes the plan as the page does, and saves it.
-    async fn changes(&self, change: impl FnOnce(&mut Value)) {
+    pub(super) async fn changes(&self, change: impl FnOnce(&mut Value)) {
         let mut plan = self.plan();
         change(&mut plan);
         self.saves(plan).await;
@@ -92,18 +92,18 @@ impl Film {
         super::render(&self.api, &self.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
     }
 
-    async fn runs(&self) -> usize { self.api.projects.store(&self.api, &self.project.id).await.unwrap().runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len() }
+    pub(super) async fn runs(&self) -> usize { self.api.projects.store(&self.api, &self.project.id).await.unwrap().runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len() }
 
-    async fn accepted(&self, number: u64) {
+    pub(super) async fn accepted(&self, number: u64) {
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let there = async { while !store.run_by_number(number).unwrap().is_some_and(|run| run.state == crate::store::State::Accepted) { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::time::timeout(Duration::from_secs(60), there).await.unwrap_or_else(|_| panic!("run {number} isn't there: {:?}", self.project.jobs.board().ended));
     }
 
     /// Its machine has made run `number`'s film.
-    async fn makes(&self, number: u64) { self.makes_a(number, &self.clip).await }
+    pub(super) async fn makes(&self, number: u64) { self.makes_a(number, &self.clip).await }
 
-    async fn makes_a(&self, number: u64, clip: &std::path::Path) {
+    pub(super) async fn makes_a(&self, number: u64, clip: &std::path::Path) {
         self.accepted(number).await;
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let run = store.run_by_number(number).unwrap().unwrap();
@@ -116,7 +116,7 @@ impl Film {
     }
 
     /// Its machine is lost under run `number`.
-    async fn loses(&self, number: u64) {
+    pub(super) async fn loses(&self, number: u64) {
         self.accepted(number).await;
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let run = store.run_by_number(number).unwrap().unwrap();
@@ -126,14 +126,14 @@ impl Film {
         self.api.calcifer.wake(&run.id);
     }
 
-    fn versions(&self) -> Vec<(u32, bool)> { self.project.folder.lock().unwrap().asset("Movie").map(|held| held.versions.iter().map(|version| (version.number, version.failure.is_some())).collect()).unwrap_or_default() }
+    pub(super) fn versions(&self) -> Vec<(u32, bool)> { self.project.folder.lock().unwrap().asset("Movie").map(|held| held.versions.iter().map(|version| (version.number, version.failure.is_some())).collect()).unwrap_or_default() }
 
-    async fn lands(&self, versions: usize) {
+    pub(super) async fn lands(&self, versions: usize) {
         let landed = async { while self.versions().len() < versions { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::time::timeout(Duration::from_secs(60), landed).await.unwrap_or_else(|_| panic!("it doesn't land: {:?}, {:?}", self.versions(), self.project.jobs.board().ended));
     }
 
-    async fn asks(&self, how: reqwest::Method, what: &str, body: Value) -> Value {
+    pub(super) async fn asks(&self, how: reqwest::Method, what: &str, body: Value) -> Value {
         let said = reqwest::Client::new().request(how, format!("{}/{what}", self.at)).json(&body).send().await.unwrap();
         let (status, words) = (said.status(), said.text().await.unwrap());
         assert!(status.is_success(), "{what}: {status} {words}");
@@ -146,7 +146,7 @@ impl Film {
     }
 
     /// Every render asked is done, and the board says so too: an ending is written there first, beside the job that's still in the walk.
-    async fn is_over(&self) {
+    pub(super) async fn is_over(&self) {
         let open = || !self.project.folder.walk_now().unwrap().walk.asks.is_empty() || self.project.jobs.board().jobs.iter().any(|job| matches!(job.state, JobState::Waiting | JobState::Running));
         let over = async { while open() { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::time::timeout(Duration::from_secs(60), over).await.unwrap_or_else(|_| panic!("it isn't over: {:?}", self.project.jobs.board().ended));
@@ -158,7 +158,7 @@ impl Film {
     }
 }
 
-fn without_ffmpeg() -> bool { assert!(strassen_media::ffmpeg_available() && strassen_media::ffprobe_available(), "needs ffmpeg and ffprobe"); false }
+pub(super) fn without_ffmpeg() -> bool { assert!(strassen_media::ffmpeg_available() && strassen_media::ffprobe_available(), "needs ffmpeg and ffprobe"); false }
 
 /// The page saves the whole plan. What a person typed while the shots were made must not take the finished shots away.
 #[test]
@@ -715,8 +715,10 @@ impl Film {
         self.api.projects.store(&self.api, &self.project.id).await.unwrap().run_by_number(number).unwrap().unwrap()
     }
 
+    async fn run_row(&self, number: u64) -> crate::store::RunRow { self.api.projects.store(&self.api, &self.project.id).await.unwrap().run_by_number(number).unwrap().unwrap() }
+
     /// What run `number` was sent.
-    async fn sent(&self, number: u64) -> Value { serde_json::from_str(self.run(number).await.spec.payload.as_ref().unwrap().get()).unwrap() }
+    pub(super) async fn sent(&self, number: u64) -> Value { serde_json::from_str(self.run(number).await.spec.payload.as_ref().unwrap().get()).unwrap() }
 
     /// Its machine downloads nothing for run `number` without a word: it would be `bytes`.
     async fn would_download(&self, number: u64, bytes: u64) {
@@ -729,7 +731,7 @@ impl Film {
     }
 
     /// Its machine has searched for run `number`: with `picture`, it's of the first it was asked for; with none, nobody is in the film. Err: it failed.
-    async fn searched(&self, number: u64, picture: Result<Option<&std::path::Path>, ()>) {
+    pub(super) async fn searched(&self, number: u64, picture: Result<Option<&std::path::Path>, ()>) {
         let run = self.run(number).await;
         let outcome = match picture {
             Err(()) => json!({"status": "failed"}),
@@ -758,11 +760,88 @@ fn with_mara(plan: &mut Value) {
     plan["shots"][1]["refs"] = json!([{"kind": "shot_frame", "shot_id": "s1", "selector": {"by": "seconds", "at_s": 1.0}, "label": "Mara", "subject": MARA}]);
 }
 
-fn still_at(root: &std::path::Path) -> PathBuf {
+pub(super) fn still_at(root: &std::path::Path) -> PathBuf {
     let still = root.join("still.png");
     let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]).arg(&still).status().unwrap();
     assert!(made.success());
     still
+}
+
+/// How a shot's words name somebody whom H3 is to see: as a mention or as words of their own, not in what's spoken, and not within another mention.
+#[test]
+fn a_shots_words_name_somebody() {
+    use super::video_timeline::{Said, says};
+    let plainly = |text: &str, before: &str| assert_eq!(says(text, "Mara", &["Mara", "Mara Lind"]), Said::Plainly(before.len()..before.len() + 4), "{text}");
+    plainly("[Shot 1] [0:00] MARA's coat is wet.", "[Shot 1] [0:00] ");
+    plainly("Über die Brücke geht Mara", "Über die Brücke geht ");
+    plainly("<Mara Portrait> hangs on the wall as Mara comes in.", "<Mara Portrait> hangs on the wall as ");
+    plainly("As in <mara:1.2s>, Mara sits. <d>[English] Mara!</d>", "As in <mara:1.2s>, ");
+    plainly("Mara Lind comes in. MARA LIND sits, and Mara waves.", "Mara Lind comes in. MARA LIND sits, and ");
+    for never in ["Mara Lind comes in.", "Marathon runners, and Tamara.", "He calls: <d>[English] Mara!</d> Nobody comes.", "<Mara Portrait> hangs on the wall."] {
+        assert_eq!(says(never, "Mara", &["Mara Lind"]), Said::Never, "{never}");
+    }
+    assert_eq!(says("Rain. <mara> runs, and Mara falls.", "Mara", &[]), Said::Mentioned);
+    assert_eq!(says("Mara Lind comes in.", "Mara Lind", &["Mara"]), Said::Plainly(0..9));
+}
+
+/// Mara is found before the render that looks for her knows which run does: her picture stays until it has it.
+#[test]
+fn whoever_is_found_at_once_isnt_cleared_away() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        film.is_over().await;
+        film.changes(with_mara).await;
+        let unnoted = film.api.calcifer.unnoted.lock().await;
+        film.renders().await;
+        film.searched(3, Ok(Some(&still_at(root.path())))).await;
+        let landed = async {
+            loop {
+                let run = film.api.calcifer.record(&film.run_row(3).await).unwrap();
+                if !run.output.is_empty() && !run.output.iter().any(api::calcifer::OutputItem::owed) { break }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), landed).await.expect("the picture doesn't arrive");
+        // What would clear it away does so right after.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(unnoted);
+        let sent = film.sent(4).await;
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1, "{}", sent["prompt"]);
+        film.makes(4).await;
+        film.lands(2).await;
+        assert!(film.warnings().is_empty(), "{:?}", film.warnings());
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Mara was found and Mara Lind wasn't: her words don't get Mara's picture.
+#[test]
+fn nobody_gets_the_picture_of_another_whose_name_theirs_holds() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let from = |name: &str| json!({"kind": "shot_frame", "shot_id": "s1", "selector": {"by": "seconds", "at_s": 1.0}, "label": name, "subject": MARA});
+        film.changes(|plan| {
+            plan["shots"][1]["prompt"] = json!("Mara Lind walks in as Mara waves.");
+            plan["shots"][1]["refs"] = json!([from("Mara"), from("Mara Lind")]);
+        }).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.searched(2, Ok(Some(&still_at(root.path())))).await;
+        let sent = film.sent(3).await;
+        assert!(sent["prompt"]["text"].as_str().unwrap().starts_with("Mara Lind walks in as <Mara> waves."), "{}", sent["prompt"]);
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1);
+        film.makes(3).await;
+        film.lands(1).await;
+        film.api.down().await.unwrap();
+    });
 }
 
 /// Whom a shot takes over is looked for in the film of the shot they were in, shown to H3 by their name, and not looked for again while neither changed.

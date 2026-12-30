@@ -115,7 +115,8 @@ import {
   type VideoPlanV2,
   type VideoTrack,
 } from "./videoPlan"
-import { FIELD, isVideoTimelineNode } from "./opens"
+import { versionIn } from "../versions"
+import { droppedFile, FIELD, isVideoTimelineNode } from "./opens"
 import { videoButton } from "./renderButtons"
 import "./VideoTimeline.css"
 
@@ -149,7 +150,7 @@ export function videoView(view: NodeRecord, plays: boolean, inspectSource = fals
   const plan = parsed.plan
   const films = view.asset?.films ?? []
   const firstSrc = plan.edit_sources?.[0]
-  const matchesSource = Boolean(take && firstSrc && firstSrc.sha256 === digestOf(take.file))
+  const matchesSource = Boolean(take && firstSrc && firstSrc.sha256 === digestOf(versionIn(view.asset, take.number ?? -1)?.main ?? take.file))
   const differsFromSource = Boolean(plays && take && firstSrc && !matchesSource)
   const hasPlayableFilm = plan.shots.some((s) => Boolean(playingFilmForShot(films, s.id)))
   const hasEditSource = (plan.edit_sources?.length ?? 0) > 0
@@ -678,7 +679,7 @@ function TimelineWorkspace({
       const { load } = (event as LetGo).detail
       if (!load.name) return
       const dropped = store.get(load.name)
-      const file = dropped ? shownOf(dropped) : null
+      const file = dropped ? droppedFile(dropped) : null
       if (!dropped?.asset || !file?.sha256) return
       event.stopPropagation()
 

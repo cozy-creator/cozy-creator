@@ -84,7 +84,7 @@ const { selectActiveEnhancedEntry } = await import("../src/canvas/EnhancedPrompt
 const { goingOn } = await import("../src/canvas/toolchange.ts")
 
 const H3_GENERATE = {
-  id: "_/minimax-h3/generate",
+  id: "_/minimax-h3",
   package: "_/minimax-h3",
   package_title: "MiniMax H3",
   function: "generate",
@@ -184,6 +184,8 @@ describe("cl-1844: inferred_params chip formatting and EnhancedPromptDrawer pres
       formatInferredParamChips({ aspect_ratio: "9:16", carried_frames: 39 }).map((c) => c.label),
       ["9:16", "39 carried frames"],
     )
+    assert.deepEqual(formatInferredParamChips({ aspect_ratio: "16:9", megapixels: 7.91015625 }).map((c) => c.label), ["16:9", "8 MP"])
+    assert.deepEqual(formatInferredParamChips({ megapixels: 1.977539, keep_size: true }).map((c) => c.label), ["Same size as the original"])
 
     assert.deepEqual(formatInferredParamChips(null), [])
     assert.deepEqual(formatInferredParamChips([]), [])
@@ -192,7 +194,7 @@ describe("cl-1844: inferred_params chip formatting and EnhancedPromptDrawer pres
   it("preserves inferred_params on the active EnhancedPromptDrawer entry", () => {
     const entry = selectActiveEnhancedEntry(
       {
-        "minimax-h3/generate": {
+        "minimax-h3": {
           prompt: "[Shot 1] Falling snow in quiet moonlight.",
           active: true,
           basis: "abc123",
@@ -201,7 +203,7 @@ describe("cl-1844: inferred_params chip formatting and EnhancedPromptDrawer pres
           inferred_params: { duration_s: 12, generate_audio: false, hear_source_audio: false },
         },
       },
-      "minimax-h3/generate",
+      "minimax-h3",
       "abc123",
       "qwen4",
     )

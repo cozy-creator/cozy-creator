@@ -649,7 +649,10 @@ async fn diffusers_words_leave_boxes_running_as_they_did() {
     assert_eq!(field("own_denoise", "denoise"), Some(json!(0.75)));
     let as_saved = |written: &Written, name: &str| format::canonical(&Value::Object(written.get(name).unwrap().map()));
     for name in ["canvas", "custom", "clean"] {
-        assert_eq!(as_saved(&migrated, name), as_saved(&saved, name), "{name}");
+        let (mut now, mut was) = (as_saved(&migrated, name), as_saved(&saved, name));
+        // It names its model since (cl-1912).
+        if name == "canvas" { assert_eq!((now["tool"].take(), was["tool"].take()), (json!("flux.3-klein"), json!("flux.3-klein/image"))) }
+        assert_eq!(now, was, "{name}");
     }
 
     // The bound requests run with what ran before: `defaults` still give `strength`, which minimax-h3/upscale no longer reads.

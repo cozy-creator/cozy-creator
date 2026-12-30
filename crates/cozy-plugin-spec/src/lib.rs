@@ -33,7 +33,7 @@ pub use crate::output::{
     AudioArtifact, ImageArtifact, ModelOutput, OutputArtifact, OutputKind, TextArtifact,
     VideoArtifact,
 };
-pub use crate::prompt_form::PromptForm;
+pub use crate::prompt_form::{PromptBody, PromptForm, PromptFormKind};
 pub use crate::spec::{
     AcceleratorBackend, BACKENDS_ALL, BACKENDS_CPU, BACKENDS_CUDA, BACKENDS_CUDA_CPU,
     BACKENDS_CUDA_METAL, BACKENDS_METAL, BACKENDS_METAL_CPU, BACKENDS_NONE, CallSpec, CanvasPolicy,
@@ -42,7 +42,7 @@ pub use crate::spec::{
     FieldWire, GoesOnSpec, InputFieldSpec, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec,
     NativeSystemPrompt, NativeUserFormat, PACKAGE_FORMAT, PromptingSpec,
     QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind,
-    SlotSpec, ToolDeclSpec, ToolRole, WeightsOutputSpec, entrypoint_spec,
+    SlotSpec, ToolDeclSpec, ToolRole, WeightsOutputSpec, WorkflowSpec, entrypoint_spec,
 };
 pub use crate::traits::{
     __private, FlattenInputs, InputFieldSchema, ModelChoice, ModelInputs, RuntimeFieldSpec,

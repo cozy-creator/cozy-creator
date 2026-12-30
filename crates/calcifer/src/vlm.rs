@@ -328,17 +328,54 @@ struct Asked {
     tail: broadcast::Receiver<(RunId, Event)>,
     stop: watch::Receiver<bool>,
     cancel: Option<watch::Receiver<bool>>,
+    withdraw: Option<watch::Receiver<bool>>,
+    stage: Option<Arc<crate::enhance::StageControl>>,
+    phase: Option<crate::enhance::PhaseCallback>,
+    started_busy: bool,
 }
 
 impl Asked {
     /// Awaits its run's end; an error if it failed.
     async fn ended(mut self) -> Result<Run, Error> {
         let project = self.run.project_id.clone();
+        let report_phase = |phase: &Option<crate::enhance::PhaseCallback>,
+                            next: crate::enhance::SpeculativePhase,
+                            machine: Option<&str>| {
+            if let Some(cb) = phase {
+                cb(next, machine);
+            }
+        };
+        let mark_computing = |stage: &Option<Arc<crate::enhance::StageControl>>| -> Result<(), Error> {
+            if let Some(stage) = stage
+                && !stage.mark_computing()
+            {
+                return Err(Error::new(
+                    Kind::Conflict,
+                    crate::enhance::WITHDRAWN,
+                    "Speculative enhancement was withdrawn for a higher-priority request.",
+                ));
+            }
+            Ok(())
+        };
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
-                received = self.tail.recv() => received,
+                biased;
                 () = wait_canceled(Some(&mut self.stop)) => return Err(stopping()),
-                () = wait_canceled(self.cancel.as_mut()) => return Err(Error::new(Kind::Conflict, "canceled", "VLM request was canceled.")),
+                () = wait_canceled(self.withdraw.as_mut()) => {
+                    return Err(Error::new(
+                        Kind::Conflict,
+                        crate::enhance::WITHDRAWN,
+                        "Speculative enhancement was withdrawn for a higher-priority request.",
+                    ));
+                }
+                () = wait_canceled(self.cancel.as_mut()) => {
+                    return Err(Error::new(
+                        Kind::Conflict,
+                        crate::enhance::CANCELED,
+                        "VLM request was canceled.",
+                    ));
+                }
+                received = self.tail.recv() => received,
             };
             match received {
                 Ok((
@@ -347,6 +384,77 @@ impl Asked {
                     | Event::Failed { run, .. }
                     | Event::Canceled { run, .. },
                 )) if id == self.guard.id => self.run = run,
+                Ok((id, Event::Queued { run, .. })) if id == self.guard.id => {
+                    if self.started_busy
+                        || run.machine.is_none()
+                        || run.waiting.as_deref().is_some_and(|w| !w.is_empty())
+                    {
+                        report_phase(
+                            &self.phase,
+                            crate::enhance::SpeculativePhase::Queued,
+                            run.machine.as_deref(),
+                        );
+                    }
+                    self.run = run;
+                }
+                Ok((id, Event::Waiting { reason, .. })) if id == self.guard.id => {
+                    if reason.is_empty() {
+                        // A cleared wait (`"sending to ..."`, `"importing ..."`) isn't the GPU yet: it computes once it has that (`cl-1855`).
+                        if self.guard.api.calcifer.had_gpu(&self.guard.id) {
+                            mark_computing(&self.stage)?;
+                            self.started_busy = false;
+                            report_phase(
+                                &self.phase,
+                                crate::enhance::SpeculativePhase::Enhancing,
+                                self.run.machine.as_deref(),
+                            );
+                        }
+                    } else {
+                        report_phase(
+                            &self.phase,
+                            crate::enhance::SpeculativePhase::Queued,
+                            self.run.machine.as_deref(),
+                        );
+                    }
+                }
+                Ok((id, Event::Progress { progress, .. })) if id == self.guard.id => {
+                    if progress.waiting_on.is_empty() && self.guard.api.calcifer.had_gpu(&self.guard.id) {
+                        mark_computing(&self.stage)?;
+                        self.started_busy = false;
+                        report_phase(
+                            &self.phase,
+                            crate::enhance::SpeculativePhase::Enhancing,
+                            self.run.machine.as_deref(),
+                        );
+                    }
+                }
+                Ok((
+                    id,
+                    Event::OutputDelta { .. }
+                    | Event::OutputTextDelta { .. }
+                    | Event::ReasoningTextDelta { .. },
+                )) if id == self.guard.id => {
+                    mark_computing(&self.stage)?;
+                    self.started_busy = false;
+                    report_phase(
+                        &self.phase,
+                        crate::enhance::SpeculativePhase::Enhancing,
+                        self.run.machine.as_deref(),
+                    );
+                }
+                Ok((id, Event::InProgress { run, .. })) if id == self.guard.id => {
+                    let machine = run.machine.as_deref();
+                    let has_gpu = run.gpu_width.is_some()
+                        || self.guard.api.calcifer.had_gpu(&self.guard.id);
+                    if run.waiting.as_deref().is_some_and(|w| !w.is_empty()) {
+                        report_phase(&self.phase, crate::enhance::SpeculativePhase::Queued, machine);
+                    } else if has_gpu {
+                        mark_computing(&self.stage)?;
+                        self.started_busy = false;
+                        report_phase(&self.phase, crate::enhance::SpeculativePhase::Enhancing, machine);
+                    }
+                    self.run = run;
+                }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     self.run = crate::api::as_it_stands(&self.guard.api, project.as_deref(), &self.guard.id).await?;
@@ -355,6 +463,13 @@ impl Asked {
             }
         }
         self.guard.ended = true;
+        if self.run.status == Status::Canceled {
+            return Err(Error::new(
+                Kind::Conflict,
+                crate::enhance::CANCELED,
+                "VLM request was canceled.",
+            ));
+        }
         if self.run.status != Status::Completed {
             let missed = self.guard.api.machines.never_came(&self.run);
             // Lost with a machine that takes nothing any more, it's asked again elsewhere. On one that stays it failed: its engine starts anew each
@@ -688,7 +803,36 @@ pub(crate) async fn run_call_with_agreed(
     input: Map<String, Value>,
     agreed: Option<&Agreed>,
 ) -> Result<Run, Error> {
-    let crate::enhance::Place { project, on, placed, hub, downloads, priority, cancel, in_line, turn, began } = place;
+    let allow_rent = place.priority > ::api::machine::Priority::Batch;
+    run_call_with_rent(api, place, target, input, agreed, allow_rent).await
+}
+
+/// `run_call` with explicit `allow_rent` control (`false` for the autonomous director loop,
+/// which never rents machines; `cl-1848`).
+pub(crate) async fn run_call_with_rent(
+    api: &Arc<Api>,
+    place: crate::enhance::Place,
+    target: &str,
+    input: Map<String, Value>,
+    agreed: Option<&Agreed>,
+    allow_rent: bool,
+) -> Result<Run, Error> {
+    let crate::enhance::Place {
+        project,
+        on,
+        placed,
+        hub,
+        downloads,
+        priority,
+        queue_when_busy,
+        cancel,
+        in_line,
+        turn,
+        began,
+        stage,
+        phase,
+        box_label: _,
+    } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
@@ -709,11 +853,14 @@ pub(crate) async fn run_call_with_agreed(
             Vec::new(),
             true,
             priority,
-            priority > ::api::machine::Priority::Batch,
+            allow_rent,
+            queue_when_busy,
             downloads,
             cancel,
             in_line,
             turn,
+            stage,
+            phase,
         )
         .await?;
         if let Some(began) = began {
@@ -779,8 +926,11 @@ async fn ask_calcifer_run(
         req.plain,
         req.priority,
         req.allow_rent,
+        false,
         req.downloads,
         req.cancel,
+        None,
+        None,
         None,
         None,
     )
@@ -814,11 +964,15 @@ async fn submit_internal_run(
     plain: bool,
     priority: ::api::machine::Priority,
     allow_rent: bool,
+    queue_when_busy: bool,
     downloads: ::api::machine::Allowed,
     mut cancel: Option<watch::Receiver<bool>>,
     mut in_line: Option<oneshot::Sender<()>>,
     turn: Option<crate::enhance::Turn>,
+    stage: Option<Arc<crate::enhance::StageControl>>,
+    phase: Option<crate::enhance::PhaseCallback>,
 ) -> Result<Asked, Error> {
+    let withdraw = stage.as_ref().map(|s| s.subscribe_withdraw());
     let mut effective_on: Vec<On> = if allow_rent {
         on.to_vec()
     } else {
@@ -828,21 +982,35 @@ async fn submit_internal_run(
             .collect()
     };
     if priority == ::api::machine::Priority::Batch {
-        // Owner decision (2026-12-18, cl-1426): speculative draft preparation must NEVER rent a
-        // new GPU and must NEVER evict or delay an active render on a busy machine. Restrict
-        // placement to already-ready, currently idle machines.
         if effective_on.contains(&On::Any) {
             effective_on.clear();
         }
         // Of its project's machines, when it names none.
         effective_on = crate::placement::candidates(api, &crate::placement::Work::named(project_id, &effective_on))?.machines;
-        effective_on.retain(|on| matches!(on, On::Machine(name) if api.machines.idle(name)));
-        if effective_on.is_empty() {
-            return Err(Error::new(
-                Kind::Unavailable,
-                DEFERRED,
-                "All ready machines are busy; prompt enhancement will run when you press Render.",
-            ));
+        if queue_when_busy {
+            // Speculative prompt enhancements never rent a new GPU (`allow_rent: false`, cl-1426).
+            // When GPUs are busy, queue on ready machines at `Priority::Batch` (`Flex`) behind
+            // active renders instead of skipping (`cl-1855`, preferring idle ready machines, else
+            // shortest ETA via `runs::prepare`).
+            effective_on.retain(|on| matches!(on, On::Machine(name) if api.machines.ready(name)));
+            if effective_on.is_empty() {
+                return Err(Error::new(
+                    Kind::Unavailable,
+                    DEFERRED,
+                    "No ready GPU machine is available; prompt enhancement will run when you press Render.",
+                ));
+            }
+        } else {
+            // Other background `Batch` callers without per-box supersede/withdraw (such as
+            // `divide.rs`) remain strictly idle-machine-only and never rent a new GPU (`cl-1426`).
+            effective_on.retain(|on| matches!(on, On::Machine(name) if api.machines.idle(name)));
+            if effective_on.is_empty() {
+                return Err(Error::new(
+                    Kind::Unavailable,
+                    DEFERRED,
+                    "All ready machines are busy; prompt enhancement will run when you press Render.",
+                ));
+            }
         }
     }
 
@@ -859,28 +1027,45 @@ async fn submit_internal_run(
         plain,
         downloads,
         ahead: priority == ::api::machine::Priority::Batch,
-        // `Batch` went to an idle machine (above) and isn't sent as that: a render can come to wait for this very run
-        // (`EnhancerService::in_flight`), and nothing raises the priority of a run once sent.
-        priority: priority.max(::api::machine::Priority::Normal),
+        // Send speculative prompt enhancements (`queue_when_busy`) at true `Priority::Batch`
+        // (`Flex`) so they never preempt or delay active renders; if Render (`Normal`) or Refresh
+        // (`Interactive`) arrives while still queued, Calcifer withdraws the waiting Batch run and
+        // re-asks immediately (`cl-1855`). Idle-only `Batch` callers (`divide.rs`) keep RC's
+        // `priority.max(Normal)` behavior.
+        priority: if queue_when_busy {
+            priority
+        } else {
+            priority.max(::api::machine::Priority::Normal)
+        },
         ..Default::default()
     };
 
     let mut stop = api.stop_signal();
     let mut prepare_state = PrepareRetryState::new(MAX_PREPARE_ATTEMPTS);
 
-    let (submitted, guard, tail) = loop {
+    let (submitted, guard, tail, started_busy) = loop {
         if *stop.borrow() {
             return Err(stopping());
+        }
+        if withdraw.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(Error::new(
+                Kind::Conflict,
+                crate::enhance::WITHDRAWN,
+                "Speculative enhancement was withdrawn for a higher-priority request.",
+            ));
         }
         if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
             return Err(Error::new(
                 Kind::Conflict,
-                "canceled",
+                crate::enhance::CANCELED,
                 "VLM request was canceled.",
             ));
         }
 
         let mut tail = api.calcifer.subscribe();
+        // Sample machine busyness BEFORE `request_vlm` submits `submitted.run` so a fast local
+        // driver accepting this run cannot make it count itself as busy (`cl-1855`).
+        let load_before = api.calcifer.machine_load(true).unwrap_or_default();
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("{OWN_KEY}{}", hex::encode(nonce));
@@ -891,10 +1076,18 @@ async fn submit_internal_run(
             #[cfg(test)]
             drop(owner.calcifer.unnoted.lock().await);
             if !submitted.preparing {
+                if queue_when_busy && priority == ::api::machine::Priority::Batch {
+                    owner.calcifer.mark_speculative_rewrite(&submitted.run.id);
+                }
                 crate::machines::lock(&owner.calcifer.awaited).insert(submitted.run.id.clone(), submitted.run.machine.clone().unwrap_or_default());
                 owner.calcifer.noted();
             }
-            let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner, _turn: turn };
+            let guard = CalciferRunGuard {
+                id: submitted.run.id.clone(),
+                ended: submitted.preparing,
+                api: owner,
+                _turn: turn,
+            };
             Ok::<_, Error>((submitted, guard))
         };
         let submitting = tokio::spawn(crate::private_io::context(crate::private_io::current(), submitting));
@@ -902,7 +1095,32 @@ async fn submit_internal_run(
         // It's in line, or can't be before its machine is ready.
         drop(in_line.take());
         match prepare_state.on_submitted(submitted.preparing) {
-            PrepareStep::Ready => break (submitted, guard, tail),
+            PrepareStep::Ready => {
+                let machine = submitted.run.machine.as_deref();
+                let busy_now = machine.is_some_and(|m| {
+                    let canonical = api.calcifer.machine_name_now(m);
+                    load_before
+                        .get(&canonical)
+                        .is_some_and(|&(running, _)| running > 0)
+                        || !api.machines.ready(m)
+                });
+                let waiting = submitted
+                    .run
+                    .waiting
+                    .as_deref()
+                    .is_some_and(|w| !w.is_empty());
+                // Only what the page says: it computes from its GPU on, so that a render of its box can take its place until then (cl-1855).
+                let queued_initially = busy_now || waiting || machine.is_none();
+                if let Some(cb) = &phase {
+                    let initial = if queued_initially {
+                        crate::enhance::SpeculativePhase::Queued
+                    } else {
+                        crate::enhance::SpeculativePhase::Enhancing
+                    };
+                    cb(initial, machine);
+                }
+                break (submitted, guard, tail, busy_now);
+            }
             PrepareStep::Exhausted => {
                 // Never cancel shared singleton preparation runs (`Prepared::Install` /
                 // `Prepared::Cozy`); let them finish in the background.
@@ -945,6 +1163,10 @@ async fn submit_internal_run(
         tail,
         stop,
         cancel,
+        withdraw,
+        stage,
+        phase,
+        started_busy,
     })
 }
 

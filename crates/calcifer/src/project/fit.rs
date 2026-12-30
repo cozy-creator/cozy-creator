@@ -97,8 +97,12 @@ async fn judged(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refusal
 
 async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refusal> {
     let project = api.projects.get(api, id)?;
+    let mut written = project.folder.written().map_err(Refusal)?;
+    if let Some(with) = &asked.with {
+        super::take_with::put(api, &project.folder, &asked.names, with, &mut written).await.map_err(Refusal)?;
+    }
     let (targets, boxes, dir) = {
-        let doc = Doc::load(&project.folder).map_err(Refusal)?;
+        let doc = super::workflows::asked(api, &project.folder, &written).map_err(Refusal)?;
         let mut targets: BTreeMap<String, Vec<(String, String, Map<String, Value>)>> = BTreeMap::new();
         let mut boxes = vec![];
         for i in rendered(&doc, asked) {
@@ -111,7 +115,7 @@ async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refu
     };
     let hub = api.machines.hubs.default_origin();
     // What each box's render would send, which its function's needs rules read (cl-1103).
-    let asking = (!boxes.is_empty()).then(|| super::Asking::of(api, &project.folder)).flatten();
+    let asking = (!boxes.is_empty()).then(|| super::Asking::of_written(api, &project.folder, written)).flatten();
     let estimating = estimates(api, &project.id, &dir, &hub, boxes, asking.as_ref());
     // A machine that hasn't said what it has can't be judged: nothing is said of it.
     let Some(gpus) = gpus(api) else { return Ok(Fit { estimates: estimating.await, ..Fit::default() }) };
@@ -166,7 +170,34 @@ async fn estimates(api: &Arc<Api>, project: &str, dir: &FsPath, hub: &str, boxes
     futures_util::future::join_all(each).await.into_iter().flatten().collect()
 }
 
+/// How long a render of `shot` of box `name`'s timeline runs on `machine`, as a box's is estimated. None: nothing says.
+pub(super) async fn shot_ms(api: &Arc<Api>, project: &super::Project, name: &str, shot: &str, machine: &str) -> Option<u64> {
+    let dir = &project.folder.dir;
+    crate::private_io::context(crate::private_io::of_path(dir).ok()?, async {
+        let asking = super::Asking::of_shot(&project.folder, name, shot)?;
+        let i = asking.doc.find(name)?;
+        let asked = Boxed { name: name.to_owned(), with: asking.doc.target(i), made: asking.doc.assets[i].made.clone(), media: asking.doc.media_read(i) };
+        let hub = api.machines.hubs.default_origin();
+        timed(api, dir, &hub, asked, vec![On::Machine(machine.to_owned())], Some(&asking)).await?.run_ms
+    }).await
+}
+
+/// A box's render where it would go now.
+struct Timed {
+    job: placement::Job,
+    chosen: placement::Offer,
+    gpu: String,
+    run_ms: Option<u64>,
+}
+
 async fn estimate(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec<On>, asking: Option<&super::Asking>) -> Option<BoxEstimate> {
+    let name = asked.name.clone();
+    let Timed { job, chosen, gpu, run_ms } = timed(api, dir, hub, asked, on, asking).await?;
+    let faster = faster(api, hub, &job, &chosen, &gpu, run_ms).await;
+    Some(BoxEstimate { name, machine: chosen.machine.to_string(), card: card(&gpu), run_ms, basis: chosen.basis, faster })
+}
+
+async fn timed(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec<On>, asking: Option<&super::Asking>) -> Option<Timed> {
     let Boxed { name, with, made, media } = asked;
     let host = Host::new(api);
     let read = super::job_of(&host, dir, name.clone(), on, hub, &with, made, asking.map(|asking| (asking, name.as_str())));
@@ -194,12 +225,11 @@ async fn estimate(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec
     if run_ms.is_none() && !job.gpu {
         return None;
     }
-    let faster = faster(api, hub, &job, &chosen, &gpu, run_ms).await;
-    Some(BoxEstimate { name, machine: chosen.machine.to_string(), card: card(&gpu), run_ms, basis: chosen.basis, faster })
+    Some(Timed { job, chosen, gpu, run_ms })
 }
 
 /// What a rented card takes (`compared`) when the machine of `on`, whose `gpu` (empty: none) takes `run_ms` (none: unknown), runs `job` far slower,
-/// or has no GPU for a job that loads a model on one: its time there, and both times and its cost a render in a line. None: a project's
+/// or has no GPU for a job that loads a model on one: its time there, and in a line both times and what that card costs an hour. None: a project's
 /// own code, or no measured card qualifies.
 async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, on: &placement::Offer, gpu: &str, run_ms: Option<u64>) -> Option<Faster> {
     // A packages checkout's first-party package from source (`_/pkg/fn`) is timed by its source's benchmarks; a project's own code
@@ -219,7 +249,7 @@ async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, on: &placement:
     let here = run_ms.map(|ms| ms as f64).filter(|_| !cpu);
     let references = crate::placement::references_for(api, [job], vec![]);
     let (offer, away) = compared(&references, &job.function, &job.size, api::estimate::runs_of(&job.models), &offers, here)?;
-    let there = format!("a rented {}, {} and {} a render", offer.card, about(away / 1e3), per_render(offer.usd_micros_per_hour, away));
+    let there = format!("a rented {} at {}/h, {} a render", offer.card, ::api::calcifer::usd_an_hour(offer.usd_micros_per_hour), about(away / 1e3));
     let line = match (cpu, on.machine.is_local()) {
         (true, _) => format!("{}. On {there}.", placement::no_gpu_why(on)),
         (false, true) => format!("On this computer's {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
@@ -235,7 +265,7 @@ fn rendered(doc: &Doc, asked: &FitAsk) -> Vec<usize> {
         .names
         .iter()
         .filter_map(|name| find(doc, name).ok())
-        .filter(|&i| doc.makes(i) && doc.tool(i).is_none() && !tool::is_auto(&doc.target(i)))
+        .filter(|&i| doc.makes(i) && doc.assets[i].refused.is_none() && doc.tool(i).is_none() && !tool::is_auto(&doc.target(i)))
         .collect()
 }
 
@@ -313,12 +343,8 @@ fn gb(bytes: u64) -> String {
     format!("{} GB", (bytes as f64 / (1u64 << 30) as f64).round().max(1.0))
 }
 
-/// `ms` on `machine` and what that costs, if it costs: `about 22 min on rensuke, about $0.57`.
-pub(crate) fn takes(api: &Api, machine: &On, ms: i64) -> String {
-    let price = match machine { On::Machine(name) => api.machines.hourly(name), _ => None };
-    let price = price.filter(|hourly| *hourly > 0).map(|hourly| format!(", {}", per_render(hourly, ms as f64))).unwrap_or_default();
-    format!("{} on {machine}{price}", about(ms as f64 / 1e3))
-}
+/// `about 22 min on rensuke`.
+pub(crate) fn takes(machine: &On, ms: i64) -> String { format!("{} on {machine}", about(ms as f64 / 1e3)) }
 
 fn about(seconds: f64) -> String {
     match seconds {
@@ -504,14 +530,6 @@ fn compared(references: &References, function: &str, size: &JobSize, runs: api::
         .filter(|(_, ms)| here_ms.is_none_or(|here| here > SLOWER * ms && here - ms > LONGER_S * 1e3))
         .min_by(|a, b| cost(a).total_cmp(&cost(b)).then(a.1.total_cmp(&b.1)))
         .map(|(offer, ms)| (offer.clone(), ms))
-}
-
-/// A render's cost at `usd_micros_per_hour` for `ms`, as a person reads it: `about $0.08`, `under $0.01`.
-fn per_render(usd_micros_per_hour: i64, ms: f64) -> String {
-    match usd_micros_per_hour as f64 * ms / 3.6e6 / 1e6 {
-        usd if usd < 0.01 => "under $0.01".into(),
-        usd => format!("about ${usd:.2}"),
-    }
 }
 
 /// The repository (`org/name`) a slot's choice names, as a machine names what it downloads; empty for any other choice.
@@ -773,22 +791,22 @@ async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String,
             slot.or_else(lora).map(|(lane, written, picked)| (lane, written, components, picked))
         })
         .collect();
-    let headers = crate::stages::stage("headers", futures_util::future::join_all(lanes.iter().map(|(lane, _, components, _)| async move {
-        match &lane.header {
-            Some(header) => crate::hub::headers::wanted(api, hub, header, components).await,
-            None => None,
-        }
+    let headers = crate::stages::stage("headers", futures_util::future::join_all(lanes.iter().map(|(lane, _, components, picked)| async move {
+        let Some(header) = &lane.header else { return (None, vec![]) };
+        let chunks = crate::hub::headers::wanted(api, hub, header, components).await;
+        let lacks = if chunks.is_none() && *picked { crate::hub::headers::lacks(api, hub, header, components).await } else { vec![] };
+        (chunks, lacks)
     })))
     .await;
     let mut counted: HashSet<String> = HashSet::new();
     let mut models = vec![];
-    for ((lane, written, components, picked), chunks) in lanes.into_iter().zip(headers) {
+    for ((lane, written, components, picked), (chunks, lacks)) in lanes.into_iter().zip(headers) {
         let checkpoint = lane.checkpoint.clone();
         let bytes = match chunks {
             Some(chunks) => chunks.iter().filter(|chunk| counted.insert(chunk.sha256.clone())).map(|chunk| chunk.length).sum(),
             None => lane.bytes,
         };
-        models.push(api::machine::ModelRef { checkpoint, bytes, model: repository(written), reads: 0, components, lane: lane.name.clone(), picked });
+        models.push(api::machine::ModelRef { checkpoint, bytes, model: repository(written), reads: 0, components, lane: lane.name.clone(), picked, lacks });
     }
     models
 }
@@ -843,7 +861,7 @@ mod tests {
             }});
             let applied = crate::project::apply::apply(State(api.clone()), Path(film.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0;
             assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
-            let fit = judged(&api, &film, &FitAsk { names: vec!["line".into(), "picture".into()] }).await.map_err(|refused| refused.0.into_message()).unwrap();
+            let fit = judged(&api, &film, &FitAsk { names: vec!["line".into(), "picture".into()], with: None }).await.map_err(|refused| refused.0.into_message()).unwrap();
             let said: Vec<_> = fit.estimates.iter().map(|one| (one.name.as_str(), one.machine.as_str(), one.run_ms)).collect();
             assert_eq!(said, [("picture", "card", None)]);
             api.down().await.unwrap();

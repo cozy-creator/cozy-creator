@@ -1,5 +1,4 @@
 import { useRef } from "react"
-import { usdAnHour } from "../../panels/format"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
@@ -11,12 +10,13 @@ import { fieldsOf } from "../controls"
 import { AsksNotice, NoRoomNotice } from "../NoRoom"
 import { ratioWords } from "../ratios"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "../RenderOnNew"
-import { SlowNotice } from "../RenderTime"
+import { ActionTime, SlowNotice } from "../RenderTime"
 import { Segments } from "../Segments"
 import { activeTakeOf, ratioOf, shownOf, valuesOf } from "../shown"
 import { isRenderAsked, type NodeRecord } from "../state"
 import { TakeDetails } from "../TakeDetails"
 import { chipWords, piecesOf, rowsIn, took } from "../text"
+import { RunsLine } from "../RunsLine"
 import { ToolLine } from "../ToolLine"
 
 /** The take shown, as words mention it: `<Kyogre_3.2>`, its one name. A click copies it; dragged onto a box or into a prompt it's a mention,
@@ -107,6 +107,7 @@ function WaitsNotice({ name, view }: { name: string; view: NodeRecord }) {
   if (!open) return null
   return (
     <div ref={own} className="status new-notice canvas-control" role="group" aria-label="Render on a new rental">
+      {view.ui.waiting?.with && <ActionTime name={name} made={view.ui.waiting.with} />}
       <RenderOnNew name={name} waiting={view.ui.waiting} onDone={close} />
       <CloseInPlace onClose={close} />
     </div>
@@ -157,8 +158,7 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
     const since = took(Math.max(0, Date.now() - stalled.since_ms))
     return (
       <div className="status bad">
-        Stalled {since} on {stalled.machine}
-        {stalled.usd_micros_per_hour != null && ` · ${usdAnHour(stalled.usd_micros_per_hour)}/h`}{" "}
+        Stalled {since} on {stalled.machine}{" "}
         <Act
           label="Cancel"
           onClick={() => {
@@ -272,6 +272,7 @@ export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord
                 {/* Looking at a take an image tool made, hide its tool and words: they belong to the next take. */}
                 {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}
                 {vm.showAssetEdit && <AssetEdit name={name} view={view} editing={vm.editing} />}
+                {vm.showAssetEdit && <RunsLine name={name} view={view} />}
                 {vm.showTakeName && <TakeName view={view} />}
                 {vm.showStatus && <Status view={view} name={name} />}
               </>
