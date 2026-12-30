@@ -2356,15 +2356,16 @@ impl<'a> Binder<'a> {
             }
             Ok(None) => self.unturned.push(named.key.clone()),
             Err(why) => {
-                match why {
-                    Uncut::Never(why) => self.broke(&named.key.clone(), format!("{} {why}", named.key), None),
-                    Uncut::NotYet(why) => {
-                        named.uncut = true;
-                        self.warn(format!("{}: <{}> {why}, so Cozy sends all of it.", self.call.name, named.key));
-                    }
-                }
+                let asked = named.key.clone();
                 if let Some(j) = self.box_of(mention) {
                     named.key = graph::Mention { span: None, ..*mention }.spelled(&self.call.doc.assets[j].name);
+                }
+                match why {
+                    Uncut::Never(why) => self.broke(&asked, format!("{} {why}", named.key), None),
+                    Uncut::NotYet(why) => {
+                        named.uncut = true;
+                        self.warn(format!("{}: <{asked}> {why}, so Cozy sends all of it.", self.call.name));
+                    }
                 }
             }
         }
