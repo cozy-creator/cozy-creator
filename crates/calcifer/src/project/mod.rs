@@ -8612,7 +8612,7 @@ impl Walk {
                 })?;
                 let chosen = self.project.walker.lock().expect("walker lock").routes.get(&key).cloned();
                 let Some(plan) = chosen else {
-                    return self.asks_auto(ask, doc, stand, lock, i, &key, &target, &member, original_prompt).await;
+                    return Box::pin(self.asks_auto(ask, doc, stand, lock, i, &key, &target, &member, original_prompt)).await;
                 };
                 let routed_tool = plan.tool.clone();
                 auto_original_prompt = original_prompt;

@@ -863,14 +863,7 @@ async fn resolve_or_prepare_auto_run(
         images: Vec::new(),
         on: may_go(ask)?,
     };
-    let prepared = crate::router::prepare_route_with_api(
-        api,
-        project_id.as_deref(),
-        &ask.hub,
-        route_input,
-        false,
-    )
-    .await?;
+    let prepared = Box::pin(crate::router::prepare_route_with_api(api, project_id.as_deref(), &ask.hub, route_input, false)).await?;
 
     let route_key = auto_route_run_key(key);
     let existing = routing_run(api, ask.project.as_deref(), key).await?;
@@ -919,7 +912,7 @@ async fn resolve_or_prepare_auto_run(
         },
     };
     let as_new = onto_routing_machine(api, key, ask).await?;
-    let plan = crate::project::auto::settle(api, &ask.hub, &may_go(ask)?, ranked, None).await;
+    let plan = Box::pin(crate::project::auto::settle(api, &ask.hub, &may_go(ask)?, ranked, None)).await;
 
     save_bound_auto_plan(api, ask.project.as_deref(), key, req_digest, &plan).await?;
     let note = apply_auto_plan_to_request(ask, &plan);
