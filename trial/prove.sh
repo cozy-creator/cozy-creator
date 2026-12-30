@@ -30,6 +30,7 @@ one() { # <what> <away> <back>: a project on a drive, a copy of it elsewhere
   [ -n "${SHUT:-}" ] && down; eval "$2"; [ -n "${SHUT:-}" ] && up; [ -n "${LIST:-}" ] && listed
   echo "the copy opened: $(api GET "/$(enc "$K")/address" | says) $(api GET "/$(enc "$K")" | says)"; echo "the copy has $(id_in "$K") $(keys_in "$K")"
   eval "$3"; echo "the original opened: $(api GET "/$(enc "$O")/address" | says) $(api GET "/$(enc "$O")" | says)"; sleep 4; echo "the original has $(id_in "$O") $(code_in "$O") $(keys_in "$O")"; listed; down; sudo umount "$TOP/d-$1" 2> /dev/null; }
+[ "${ONLY:-}" = 2 ] && exit 0
 echo "== 1a: unmounted"; one a 'sleep 3; sudo umount "$TOP/d-a" || sudo umount -l "$TOP/d-a"' 'drive d-a'
 echo "== 1b: unmounted, listed"; LIST=1 one b 'sleep 3; sudo umount -l "$TOP/d-b"' 'drive d-b'
 echo "== 1c: no rights"; one c 'chmod 000 "$TOP/d-c"' 'chmod 700 "$TOP/d-c"'
