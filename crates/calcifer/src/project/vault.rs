@@ -4157,8 +4157,8 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                         let canonical_view = platform::durable::canonical(session.mount.view()).map_err(provider)?;
                         persist_remote_scope_full(&canonical_view, &keybag, scope, sync_keys.as_ref(), &session.unlocked_remote_scopes)?;
                     }
-                    // Open, and asked for no times: it goes on with its own, and its maximum still counts from when it was opened.
-                    let goes_on = ask.idle_timeout_s.is_none() && ask.max_duration_s.is_none() && !session.closing && session.timer.activity();
+                    // Open, and no maximum named: its own still counts from when it was opened.
+                    let goes_on = ask.max_duration_s.is_none() && !session.closing && session.timer.activity();
                     session.secret = Some(secret);
                     session.worker_scope = worker_scope;
                     session.sync_keys = sync_keys;
@@ -4169,11 +4169,16 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     session.readable = Arc::new(AtomicBool::new(true));
                     session.active_ms = super::now_ms();
                     if goes_on {
-                        // Never `reauth`, which says that nothing works: work may hold it past its maximum.
+                        if let Some(idle) = ask.idle_timeout_s.filter(|idle| *idle != session.idle) {
+                            session.idle = idle;
+                            session.timer.set_idle((idle > 0).then_some(idle));
+                            let _ = session.mount.reauth(idle, None, None);
+                        }
+                        // `reauth` says that nothing works, so its limits come with what holds it: work may, past its maximum.
                         sync_supervisor(root, &mut session, true);
                     } else {
                         session.began_ms = session.active_ms;
-                        // A time that isn't named stays as it was too, also as it's opened out of a lock.
+                        // A time that isn't named stays as it was, also as it's opened out of a lock.
                         session.idle = ask.idle_timeout_s.unwrap_or(session.idle); session.maximum = ask.max_duration_s.unwrap_or(session.maximum);
                         session.timer = timer(session.idle, session.maximum);
                         let (idle_dl, hard_dl) = session_deadlines(&session);

@@ -866,7 +866,7 @@ history, outboxes or the ordinary response cache. The original JSON
 Omitting `idle_timeout_s` uses 1800 seconds (30 minutes) for creation/unlock.
 An explicit zero disables idle expiry; explicit durations and the separate absolute
 maximum remain unchanged. Existing unlocked sessions retain their current policy: an `unlock`
-of one that names neither time keeps both, and its maximum still counts from its first unlock.
+of one keeps each time it doesn't name, and an unnamed maximum still counts from when it was opened.
 
 `encrypt` and `rotate` always remove the source once the replacement is verified; no field keeps
 a plaintext copy. A conversion leaves no stage, moved-aside source, receipt or runtime folder

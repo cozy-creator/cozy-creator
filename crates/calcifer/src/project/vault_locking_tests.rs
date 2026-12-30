@@ -20,6 +20,8 @@ pub(super) struct FakeMount {
     /// Its unmount waits for this. The view stays, unless `gone_first`: then what served it hasn't ended, which is an error the first time.
     held_up: Arc<Mutex<()>>,
     gone_first: Arc<AtomicBool>,
+    /// What its keeper was told: the end of its maximum, and what holds it. A `reauth` says that nothing does.
+    told: Arc<Mutex<Vec<(Option<i64>, u8)>>>,
 }
 
 impl MountHandle for FakeMount {
@@ -62,9 +64,10 @@ impl MountHandle for FakeMount {
     fn touch(
         &self,
         _idle_deadline_ms: Option<i64>,
-        _hard_deadline_ms: Option<i64>,
-        _held: u8,
+        hard_deadline_ms: Option<i64>,
+        held: u8,
     ) -> project_mount::Result<()> {
+        self.told.lock().unwrap().push((hard_deadline_ms, held));
         Ok(())
     }
 
@@ -72,8 +75,9 @@ impl MountHandle for FakeMount {
         &self,
         _idle_timeout_s: u64,
         _idle_deadline_ms: Option<i64>,
-        _hard_deadline_ms: Option<i64>,
+        hard_deadline_ms: Option<i64>,
     ) -> project_mount::Result<()> {
+        self.told.lock().unwrap().push((hard_deadline_ms, 0));
         Ok(())
     }
 }
@@ -148,6 +152,7 @@ pub(super) fn hold(api: &Api, root: &FsPath, view: &FsPath, keybag: Keybag, secr
         detached: Arc::new(AtomicBool::new(false)),
         held_up: Arc::default(),
         gone_first: Arc::default(),
+        told: Arc::default(),
     };
     ROOTS.lock().unwrap().insert(view.to_owned(), root.to_owned());
     RUNTIMES.lock().unwrap().insert(root.to_owned(), (runtime.clone(), outside(&runtime)));
@@ -2197,6 +2202,21 @@ async fn unlocking_an_open_project_again_keeps_the_times_it_was_opened_with() {
         assert!(session.timer.deadline().unwrap() < ends + Duration::from_secs(5), "its hour began anew");
     }
 
+    // A render goes on past its maximum. Its keeper is never told of a maximum that has passed with nothing at work: that ends the project.
+    unlock(Some(300), Some(1));
+    held(&vault.root).unwrap().lock().unwrap().timer.hold(Hold::Working);
+    let (_, _, began) = times();
+    std::thread::sleep(Duration::from_millis(1100));
+    for (idle, now) in [(None, 300), (Some(600), 600)] {
+        vault.mount.told.lock().unwrap().clear();
+        unlock(idle, None);
+        assert_eq!(times(), (now, 1, began));
+        let told = vault.mount.told.lock().unwrap().clone();
+        assert!(told.last() == Some(&(Some(began + 1000), 2)) && told.iter().all(|(end, held)| end.is_none() || *held == 2), "{told:?}");
+        assert!(held(&vault.root).unwrap().lock().unwrap().timer.held() == Hold::Working && status(&vault.root).state == "unlocked");
+    }
+
+    unlock(Some(300), Some(3600));
     // Out of a lock it's opened anew, and its limits stay. Times that are named count from then on.
     held(&vault.root).unwrap().lock().unwrap().closing = true;
     unlock(None, None);
