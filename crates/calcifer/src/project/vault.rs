@@ -5235,7 +5235,7 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
     }
     record.settled = Some(side);
     save_conversion(&record)?;
-    move_children(&homes[side], &root, &[homes[side].join(RUNTIME_DIR), homes[side].join(TWICE)])?;
+    move_children(&homes[side], &root, &[vec![homes[side].join(RUNTIME_DIR), homes[side].join(TWICE)], leaving(&homes[side])].concat())?;
     platform::durable::sync_dir(&root).map_err(provider)?;
     put_aside(&root, &homes[side], &[], true)?;
     if side == 1 && (checked || !decrypts) {
@@ -5530,6 +5530,7 @@ fn holds_files(at: &FsPath) -> Result<bool, Error> {
 fn put_aside(root: &FsPath, from: &FsPath, files: &[(PathBuf, [u8; 32])], part: bool) -> Result<(), Error> {
     if !exists(from)? { return Ok(()); }
     retire_views(from, |view| set_aside(root, view, KeptCopy::opened))?;
+    for view in leaving(from) { set_aside(root, &view, KeptCopy::opened)?; }
     if let Some(base) = runtime_base(from)? {
         fs::remove_file(base.join("owner")).map_err(io)?;
         // A view still served, or one that's owed, keeps it.
@@ -5897,9 +5898,13 @@ fn sealed(part: &FsPath) -> bool { part.join(BACKING).exists() || part.join(KEYB
 /// What was copied of a view, on its way out with its stage ([`take_down`]).
 const LEAVING: &str = ".vault-view-";
 
+/// The folders of that in `part`, but for empty ones.
+fn leaving(part: &FsPath) -> Vec<PathBuf> {
+    fs::read_dir(part).into_iter().flatten().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(LEAVING) && !emptied(&entry.path()).unwrap_or(false)).map(|entry| entry.path()).collect()
+}
+
 fn readable_part(part: &FsPath) -> bool {
-    let leaving = || fs::read_dir(part).into_iter().flatten().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(LEAVING) && !emptied(&entry.path()).unwrap_or(false));
-    (!sealed(part) || !copied_open(part).is_empty() || leaving()) && holds_files(part).unwrap_or(true)
+    (!sealed(part) || !copied_open(part).is_empty() || !leaving(part).is_empty()) && holds_files(part).unwrap_or(true)
 }
 
 /// What in the project's folder came with a copy of it and needs no keys, and what it is.
