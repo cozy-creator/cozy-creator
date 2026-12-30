@@ -889,7 +889,7 @@ describe("deriveCardViewModel: footerRoom, showApproved, cardClassName, and orth
   })
 
   it("cardClassName composes has-refs, has-no-takes, showing-approved, here, hot, edits, plays accurately", () => {
-    const videoPlayingHot = makeNode({
+    const videoPlaying = makeNode({
       asset: makeAsset({
         kind: "video",
         tool: VIDEO_TOOL.id,
@@ -898,11 +898,10 @@ describe("deriveCardViewModel: footerRoom, showApproved, cardClassName, and orth
         version: 1,
         prefixes: [{ number: 1, main: makeMain("video") }],
       }),
-      ui: { here: true, hot: true, refused: "GPU busy" },
+      ui: { here: true },
     })
-    const vm = derive(videoPlayingHot, { hasRefs: true })
-    assert.equal(vm.cardClassName, "card focus-card has-refs showing-approved here hot plays")
-    assert.equal(vm.refusedMessage, "GPU busy")
+    const vm = derive(videoPlaying, { hasRefs: true })
+    assert.equal(vm.cardClassName, "card focus-card has-refs showing-approved here plays")
 
     const quietNote = makeNode({
       asset: makeAsset({ kind: "text" }),

@@ -7,7 +7,6 @@ export const samePlace = (a: { x: number; y: number }, b: { x: number; y: number
 export const sameCard = (a: Card, b: Card): boolean =>
   samePlace(a, b) &&
   (a.w == null || b.w == null || Math.abs(a.w - b.w) < 0.01) &&
-  (a.attached_to ?? null) === (b.attached_to ?? null) &&
   Boolean(a.collapsed) === Boolean(b.collapsed)
 
 export function cardOfPose(pose: PoseOverlay): Card {

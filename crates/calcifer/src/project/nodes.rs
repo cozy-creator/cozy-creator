@@ -264,7 +264,7 @@ fn shown<'a>(takes: &'a [Take<'a>], approved: Option<u32>, which: Shown) -> (Vec
     (shown, older)
 }
 
-/// Its node: `kind`, `description` (and a text node's `text`, `attached_to`, `collapsed`), its tool block, `approved`, its takes, and `rev`.
+/// Its node: `kind`, `description` (and a text node's `text`, `collapsed`), its tool block, `approved`, its takes, and `rev`.
 fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&Tool>, takes: &[Take<'_>], which: Shown, rev: &str, full: bool) -> (Value, usize) {
     let mut node = Map::new();
     node.insert("kind".to_owned(), json!(view.kind));
@@ -279,9 +279,6 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
         node.insert(TEXT.to_owned(), json!(text));
     }
     if view.kind == TEXT {
-        if let Some(host) = card.and_then(|card| card.attached_to.as_deref()) {
-            node.insert("attached_to".to_owned(), json!(host));
-        }
         if card.is_some_and(|card| card.collapsed) {
             node.insert("collapsed".to_owned(), json!(true));
         }

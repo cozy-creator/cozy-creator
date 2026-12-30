@@ -9,7 +9,7 @@ import type { CanvasStore } from "../CanvasStore"
 import { room, seen } from "../room"
 import { focusedAssetPath } from "../focusedRename"
 import type { Box } from "../graph"
-import { aspectOf, bodyBox, HEAD, onlyFailed, shownOf, takingOf } from "../shown"
+import { aspectOf, bodyBox, HEAD, onlyFailed, shownOf, takingOf, viewedTake } from "../shown"
 import { keys, stepZoom, ZOOMS, type ZoomItem } from "../ZoomControl"
 import {
   computeFocusViewport,
@@ -149,6 +149,12 @@ export function useFocusCameraController({
     fallbackRef.current = undefined
   }, [])
 
+  /** The take a person looked at stays the one that shows, as Focus opens and closes, unless a newer one was made meanwhile. */
+  const stays = useCallback((name: string) => {
+    const rec = store.get(name)
+    store.view(name, rec && !rec.ui.newer ? viewedTake(rec)?.number : undefined)
+  }, [store])
+
   const releaseStoreFocus = useCallback(() => {
     travelRef.current = null
     const held = store.inPlace
@@ -169,11 +175,11 @@ export function useFocusCameraController({
         characterPreview: undefined,
         characterSheet: undefined,
       })
-      store.view(held.name)
+      stays(held.name)
     }
     store.focusEntering.set(false)
     store.focusedName.set(null)
-  }, [store])
+  }, [store, stays])
 
   const dispatchRef = useRef<(event: FocusCameraEvent) => void>(() => {})
 
@@ -221,7 +227,7 @@ export function useFocusCameraController({
           if (!view?.asset) return
           const owner = { name: cmd.name }
           store.inPlace = owner
-          store.view(cmd.name)
+          stays(cmd.name)
           const activeTakes = takingOf(view)
           const inFlight = activeTakes.length > 0 || Boolean(view.asset.making?.length)
           const hasRendered = Boolean(view.asset.prefixes?.some((version) => !version.failure) || view.asset.sha256)
@@ -326,7 +332,7 @@ export function useFocusCameraController({
           return
       }
     },
-    [store, flow, setShut, clearFallback, releaseStoreFocus, glide],
+    [store, flow, setShut, clearFallback, releaseStoreFocus, glide, stays],
   )
 
   const dispatch = useCallback(

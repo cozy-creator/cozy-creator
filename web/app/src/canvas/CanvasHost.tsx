@@ -512,7 +512,6 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
             onPaneDoubleClick={paneDoubleClicked}
             onNodeContextMenu={nodeMenu}
             onDragStart={drops.nodeDragStart}
-            onDrag={drops.nodeDrag}
             onDragStop={drops.nodeDragStop}
             onDragCancel={drops.dragCancel}
           >

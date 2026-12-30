@@ -46,6 +46,51 @@ fn a_first_open_a_power_loss_cut_off_is_put_back() {
     assert_eq!(opened.query_row("SELECT MAX(LENGTH(x)) FROM filler", [], |row| row.get::<_, i64>(0)).unwrap(), 900);
 }
 
+/// Until 2026-12-30 a note could hang on a box: a column more, which counted in the rows' digest.
+#[test]
+fn a_project_whose_canvas_has_a_column_more_opens_and_saves() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(DB);
+    let row = |name: &str, x, collapsed| CardRow { name: name.into(), card: api::calcifer::project::Card { x, y: 20.0, w: Some(240.0), collapsed }, seq: 1, by: "page".into() };
+    let mut canvas = BTreeMap::from([("art".to_owned(), row("art", 10.0, false)), ("note".to_owned(), row("note", 400.0, true))]);
+    let mut written = Written::default();
+    for name in ["art", "note"] {
+        written.boxes.push(Boxed { name: name.into(), fields: vec![("text".into(), serde_json::json!(format!("words of {name}")))], ..Default::default() });
+    }
+    create(&path, &Stored { written: Arc::new(written), canvas: Arc::new(canvas.clone()), ..Default::default() }, &[], &[]).unwrap();
+    let mut conn = open(&path).unwrap();
+    set_identity(&mut conn, &path, "project-old", "Old", None).unwrap();
+
+    let Kept { mut digest, .. } = rows_kept(&conn, &path).unwrap().unwrap();
+    conn.execute_batch("ALTER TABLE canvas ADD COLUMN attached_to TEXT; UPDATE canvas SET attached_to = 'art' WHERE key = 'note';").unwrap();
+    for (key, held) in &canvas {
+        let now = canvas_row(key, held);
+        let mut was = now.to_vec();
+        was.insert(7, if key == "note" { Sql::Text("art".into()) } else { Sql::Null });
+        digest.flip(CANVAS, &now);
+        digest.flip(CANVAS, &was);
+    }
+    let tx = conn.unchecked_transaction().unwrap();
+    keep_rows_at(&tx, &path, Kept { digest, by: "the Cozy before".into() }).unwrap();
+    tx.commit().unwrap();
+    drop(conn);
+
+    let mut conn = open(&path).unwrap();
+    let before = load(&conn, &path).unwrap();
+    assert_eq!(*before.canvas, canvas);
+    assert_eq!(integrity(&conn, &path).unwrap(), Vec::<String>::new());
+    canvas.insert("art".into(), row("art", 90.0, false));
+    let mut after = Stored { canvas: Arc::new(canvas.clone()), ..before.clone() };
+    commit(&mut conn, &path, &before, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
+    drop(conn);
+
+    let conn = open(&path).unwrap();
+    let again = load(&conn, &path).unwrap();
+    assert!(again.rows_held);
+    assert_eq!((&*again.canvas, &again.written.boxes), (&canvas, &before.written.boxes));
+    assert_eq!(integrity(&conn, &path).unwrap(), Vec::<String>::new());
+}
+
 #[test]
 fn unsupported_schema_refuses_before_writable_setup_or_backup() {
     // v0.29.0's is 7, and updating doesn't open it.

@@ -7,7 +7,6 @@ import { here } from "../../ui/inPlace"
 import { Menu } from "../../ui/Menu"
 import { percentOf } from "../../panels/format"
 import { useSignal } from "../../ui/signal"
-import type { DropTarget } from "../CanvasStore"
 import { carriedAt, LET_GO, type LetGo } from "../carry"
 import { CornerResize } from "../card/CornerResize"
 import { useCanvasStore, useElement } from "../context"
@@ -648,11 +647,9 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const menuAt = !menu ? -1 : clips[menu.index]?.clip === menu.of ? menu.index : clips.findIndex((clip) => clip.clip === menu.of)
   const closeMenu = useCallback(() => setMenu(null), [])
 
-  const target = useMemo<DropTarget>(() => ({ over: (_, x) => setCaret(indexAt(place.current, xAt(x))), drop: putIn }), [putIn, xAt])
   useEffect(() => {
     const held = box.current
     if (!held) return
-    store.dropTargets.set(held, target)
     // Carried in from Files, as a box from the canvas is.
     const heard = (event: Event) => {
       const { load, x } = (event as LetGo).detail
@@ -668,16 +665,9 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     })
     return () => {
       over()
-      store.dropTargets.delete(held)
       held.removeEventListener(LET_GO, heard)
     }
-  }, [store, target, putIn, xAt])
-  // Nothing's being dragged over it any more.
-  const hot = Boolean(view?.ui.hot)
-  useEffect(() => {
-    if (!hot) setCaret(null)
-  }, [hot])
-
+  }, [putIn, xAt])
   // Files from the computer: each a box of its own on the canvas, and a clip where they were let go.
   const putFiles = (given: Iterable<File>, at: number) => {
     const files = [...given].filter((file) => /^(video|image)\//.test(file.type))
@@ -828,7 +818,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
           )}
         </div>
       </FocusFrame>
-      <div ref={box} className="tl canvas-control" data-drop-target="" tabIndex={0} aria-label="Timeline" aria-description="Up and Down pick a clip, Enter opens it" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
+      <div ref={box} className="tl canvas-control" tabIndex={0} aria-label="Timeline" aria-description="Up and Down pick a clip, Enter opens it" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
         <div className="tl-bar" role="toolbar" aria-label="Timeline tools">
           <button type="button" className="tb" title="Opens this clip's box (Enter, or double-click the clip)" disabled={selected === null || !clips[selected] || !store.get(boxOf(clips[selected]))} onClick={() => selected !== null && open(selected)}>
             Open

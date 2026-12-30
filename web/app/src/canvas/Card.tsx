@@ -405,7 +405,6 @@ const CardBody = memo(function CardBody({
       className={vm.cardClassName}
       data-asset={view.localName}
       data-kind={vm.kind}
-      data-attached={view.ui.attachedTo ? "true" : undefined}
       style={style}
       onClick={buttonsOnly}
     >

@@ -135,7 +135,7 @@ stands, and is answered in `kept` as it is. This is checked in the transaction, 
 ## Current-format opening
 
 Only schema 1 databases with the current native Automerge storage format and required schema 1
-tables and columns (`meta`, `boxes.id`, `fields`, `canvas.attached_to`, `canvas.collapsed`,
+tables and columns (`meta`, `boxes.id`, `fields`, `canvas.collapsed`,
 `lock_runs`, `runs`, `project_keys`, `crdt_document`) are opened.
 `db::open` opens an existing file only. Read-only SQLite inspection validates `user_version = 1`,
 required schema tables/columns, and the canonical native storage format before any writable

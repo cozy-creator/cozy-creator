@@ -134,8 +134,6 @@ pub(super) async fn restore(State(api): State<Arc<Api>>, Path((id, item)): Path<
                 let was = back.name.clone();
                 let written = folder.written()?;
                 back.name = folder.reading_lock(|lock| format::free_of(|name| written.find(name).is_some(), lock, &was))?;
-                // What it hung on may be gone.
-                let card = card.map(|card: Card| Card { attached_to: card.attached_to.filter(|host| written.find(host).is_some()), ..card });
                 let name = back.name.clone();
                 super::assets::put_back_box(&project, &id, back, card).map_err(|Refusal(why)| why)?;
                 Restored { was: (name != was).then_some(was), name, take: None }

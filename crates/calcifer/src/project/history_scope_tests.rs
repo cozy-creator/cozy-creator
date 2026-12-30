@@ -299,8 +299,8 @@ fn per_scope_retention_keeps_canvas_entries_when_one_node_exceeds_200_edits() {
     for i in 0..3u32 {
         let change = Change::Card {
             name: "NodeA".into(),
-            before: Some(Card { x: f64::from(i * 10), y: 0.0, w: None, attached_to: None, collapsed: false }),
-            after: Some(Card { x: f64::from((i + 1) * 10), y: 0.0, w: None, attached_to: None, collapsed: false }),
+            before: Some(Card { x: f64::from(i * 10), y: 0.0, w: None, collapsed: false }),
+            after: Some(Card { x: f64::from((i + 1) * 10), y: 0.0, w: None, collapsed: false }),
         };
         let _ = add(&mut entries, by.clone(), vec![], None, vec![change], &written, None);
     }
@@ -403,7 +403,7 @@ fn scope_classification_handles_take_metadata_inplace_asset_and_cozy_edit_merges
     add(&mut entries, by.clone(), vec!["e1".into()], None, vec![f2], &written, None);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].scope, "node:id-a");
-    let card = Change::Card { name: "NodeA".into(), before: None, after: Some(Card { x: 1.0, y: 2.0, w: None, attached_to: None, collapsed: false }) };
+    let card = Change::Card { name: "NodeA".into(), before: None, after: Some(Card { x: 1.0, y: 2.0, w: None, collapsed: false }) };
     add(&mut entries, by, vec!["e1".into()], None, vec![card], &written, None);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].scope, SCOPE_CANVAS);

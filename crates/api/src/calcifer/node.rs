@@ -15,7 +15,7 @@ pub const KINDS: [&str; 5] = ["image", "video", "audio", "text", "edit"];
 /// Semantic asset categories for reference handling.
 pub const ASSET_TYPES: [&str; 3] = ["character", "prop", "environment"];
 /// A node's own keys, in the file's order; the tool block goes after `text`.
-pub const KEYS: [&str; 13] = ["kind", "asset_type", "character", "video_timeline", "description", "text", "attached_to", "collapsed", "rewriter", "enhanced", "approved", "takes", "rev"];
+pub const KEYS: [&str; 12] = ["kind", "asset_type", "character", "video_timeline", "description", "text", "collapsed", "rewriter", "enhanced", "approved", "takes", "rev"];
 /// A tool block's LoRAs, beside its fields and model slots.
 pub const LORAS: &str = "loras";
 /// What a take can be.
@@ -247,7 +247,6 @@ pub fn schema(tools: &[Tool]) -> Value {
         })),
         ("description".to_owned(), json!({"type": "string", "description": "What it is, for whatever mentions it"})),
         ("text".to_owned(), json!({"type": "string", "description": "A text node's words: a mention of it reads them in place"})),
-        ("attached_to".to_owned(), json!({"type": ["string", "null"], "description": "Text node only: host node name to attach beside on the canvas (layout metadata only; never a generation input)"})),
         ("collapsed".to_owned(), json!({"type": "boolean", "description": "Text node only: collapse the note to a compact strip on the canvas"})),
         ("rewriter".to_owned(), json!({"type": ["string", "null"], "description": "What rewrites its prompt before a render: `off` sends the prompt as you wrote it, `qwen4` or `native` picks one, null leaves it to Settings"})),
         ("enhanced".to_owned(), json!({
@@ -695,7 +694,6 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         row("character", "image node without a tool: raws and looks. Each Look selects its approved take by ID"),
         row("description", "text, for whatever mentions it"),
         row("text", "a text node's words"),
-        row("attached_to", "text node only: host node name to attach beside on the canvas, or null"),
         row("collapsed", "text node only: true to collapse on the canvas"),
         row("<tool id>", "the tool's id IS the YAML key (not `tool:`), mapping to its fields, model slots and loras: cozy explain <tool id>"),
         row("rewriter", "off sends the prompt as you wrote it; null leaves rewriting it to Settings"),
@@ -719,7 +717,7 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
 pub fn explain_kind(kind: &str, tools: &[Tool]) -> Vec<String> {
     let making: Vec<&Tool> = tools.iter().filter(|tool| kind_of(&tool.makes, Some(&tool.id)) == kind).collect();
     let mut lines = vec![match kind {
-        "text" => "text: words a mention reads in place, or a standalone note (no tool, no takes; un-mentioned notes never affect renders). Set attached_to: <node> to latch beside a host node's right edge and collapsed: true to compact it on the canvas".to_owned(),
+        "text" => "text: words a mention reads in place, or a standalone note (no tool, no takes; un-mentioned notes never affect renders). Set collapsed: true to compact it on the canvas".to_owned(),
         "edit" => "edit: videos and stills joined into one, by cozy/edit, free, with no machine".to_owned(),
         media => format!("{media}: a {media} file per take, made by its tool, or imported"),
     }];

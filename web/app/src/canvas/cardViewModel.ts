@@ -147,7 +147,6 @@ export interface CardViewModel {
   readonly showTakeDetails: boolean
   readonly inspectedVersion?: number
   readonly showShapeLine: boolean
-  readonly refusedMessage?: string
   readonly showTakesRail: boolean
   readonly showStandaloneSlowNotice: boolean
   readonly showUnder: boolean
@@ -418,7 +417,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     !hasTakes && "has-no-takes",
     showApproved && "showing-approved",
     here && "here",
-    view.ui.hot && "hot",
     cut && "edits",
     isTimeline && "planning",
     !isTimeline && plays && "plays",
@@ -452,7 +450,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     showTakeDetails,
     inspectedVersion: showTakeDetails ? (failedTake?.number ?? shown?.number) : undefined,
     showShapeLine: Boolean(here && !isCropping && !isTimeline && asset && asset.kind !== "image" && !isEditingWords && !looking),
-    refusedMessage: view.ui.refused || undefined,
     showTakesRail: Boolean(here && asset && (asset.kind !== "text" || asset.tool)),
     showStandaloneSlowNotice: Boolean(here && !isCropping && !isTimeline && asset && !under && view.ui.slowOpen),
     showUnder: Boolean(under && asset),

@@ -254,11 +254,7 @@ pub(super) async fn copy(
         let rows: BTreeMap<String, Option<api::calcifer::project::Card>> = pairs
             .iter()
             .filter_map(|(_, name, at)| {
-                let mut card = at.clone()?;
-                if let Some(target) = card.attached_to.as_deref() {
-                    card.attached_to = copies.get(&name_key(target)).cloned();
-                }
-                Some((name.clone(), Some(card)))
+                Some((name.clone(), Some(at.clone()?)))
             })
             .collect();
         if !rows.is_empty() {
