@@ -1,3 +1,4 @@
+import { UpscaleSign } from "./UpscaleSign"
 import { type CSSProperties, useState } from "react"
 import type { MainFile, Tool } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
@@ -392,6 +393,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                 ) : null}
                 {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
               </button>
+              <UpscaleSign name={name} take={version} />
               <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
                 <Icon name="trash" />
               </button>

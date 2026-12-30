@@ -1,3 +1,4 @@
+import { playsOf } from "./versions"
 import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix, With } from "../api/calcifer"
 import { characterOf } from "./character/model"
 import { COLLAPSED_BODY_HEIGHT } from "./attach"
@@ -131,11 +132,13 @@ export function shownOf(node: NodeRecord, selectedOnly = false): Shown | null {
     const explicit = version(watch?.number) ?? version(node.ui.viewed)
     if (explicit) {
       if (explicit.failure) return null
-      if (explicit.main) return { ...explicit.main, number: explicit.number, run: explicit.run ?? undefined }
+      const plays = playsOf(explicit)
+      if (plays) return { ...plays, number: explicit.number, run: explicit.run ?? undefined }
     }
   }
   const held = version(asset.version)
-  if (held && !held.failure && held.main) return { ...held.main, number: held.number, run: held.run ?? undefined }
+  const plays = selectedOnly ? held?.main : playsOf(held)
+  if (held && !held.failure && plays) return { ...plays, number: held.number, run: held.run ?? undefined }
   if (asset.sha256 && asset.path != null && asset.field) {
     const { path, sha256, field, width, height, display_aspect, duration_ms, alpha, absent, machine } = asset
     return {
@@ -154,7 +157,8 @@ export function shownOf(node: NodeRecord, selectedOnly = false): Shown | null {
     }
   }
   const newest = [...versions].reverse().find((v) => !v.failure && Boolean(v.main))
-  return newest?.main ? { ...newest.main, number: newest.number, run: newest.run ?? undefined } : null
+  const last = selectedOnly ? newest?.main : playsOf(newest)
+  return newest && last ? { ...last, number: newest.number, run: newest.run ?? undefined } : null
 }
 
 /** Inputs use the completed selected state, independently of a displayed pending run. */

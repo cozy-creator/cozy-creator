@@ -84,13 +84,24 @@
     "qwen_image_edit": {},
     "klein": {},
     "ltx": {},
-    "chat": {}
+    "chat": {},
+    "klein_full": {},
+    "one_frame": {},
+    "trimmed": {},
+    "played": {},
+    "played_by_h3": {}
   },
   "others": {
     "qwen_image": {"qwen-image-2/image": {"prompt": "A lighthouse in fog", "seed": 7, "aspect_ratio": "3:2"}},
     "qwen_image_edit": {"qwen-image-2/image": {"prompt": "<edit:Quay> at night, with <Performer>", "seed": 7}},
     "klein": {"flux.3-klein/image": {"prompt": "<Performer> mends a net on <Quay>", "seed": 7}},
     "ltx": {"ltx-2.5/generate": {"prompt": "A trawler comes in", "seed": 7}},
-    "chat": {"qwen4/write": {"prompt": "What is on <Quay>?", "seed": 7}}
+    "chat": {"qwen4/write": {"prompt": "What is on <Quay>?", "seed": 7}},
+    "klein_full": {"flux.3-klein/image": {"prompt": "<Performer> on <Quay>, in ten pictures: <Film:0>, <Film:24>, <Film:48>, <Film:72>, <Film:96>, <Film:120>, <Film:144>, <Film:168>", "seed": 7}},
+    "one_frame": {"qwen-image-2/image": {"prompt": "<Film:2s> as a woodcut", "seed": 7}},
+    "trimmed": {"minimax-h3/generate": {"prompt": "<Performer> moves as in <Film:24-96>", "seed": 7}},
+    "Keeper": {"": {"node_kind": "image", "character": {"raws": [], "looks": [{"id": "default", "name": "Default", "approved": "first", "takes": [{"id": "first", "face": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a", "body": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3", "description": "a keeper in a yellow coat"}]}]}}},
+    "played": {"qwen-image-2/image": {"prompt": "<Keeper> lights the lamp", "seed": 7}},
+    "played_by_h3": {"minimax-h3/generate": {"prompt": "<Keeper> lights the lamp", "seed": 7}}
   }
 }

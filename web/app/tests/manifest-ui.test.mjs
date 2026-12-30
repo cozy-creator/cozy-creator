@@ -84,6 +84,34 @@ function sampleTool(overrides = {}) {
   }
 }
 
+const { shownOf, selectedOf } = await import("../src/canvas/shown.ts")
+const { droppedFile } = await import("../src/canvas/timeline/opens.ts")
+const { candidates, resolvePins } = await import("../src/canvas/compare.ts")
+
+describe("a take's upscales", () => {
+  const file = (sha256, more) => ({ output: "image", field: "image", path: sha256, sha256, ...more })
+  const box = (...upscales) => ({ ui: {}, render: { optimisticTakes: [], suppressedTakes: new Set() }, asset: { kind: "image", version: 2, prefixes: [{ number: 1, id: "a", main: file("one") }, { number: 2, id: "b", main: file("two"), upscales }] } })
+  const upscale = (id, more) => ({ id, size: "2K", nth: 1, main: file(id), ...more })
+
+  it("are what the take shows once one is picked, and never what another box reads", () => {
+    assert.equal(shownOf(box(upscale("large"))).sha256, "two")
+    const picked = box(upscale("large"), upscale("larger", { picked: true, nth: 2 }))
+    assert.deepEqual([shownOf(picked).sha256, shownOf(picked).number, selectedOf(picked).sha256], ["larger", 2, "two"])
+    assert.equal(shownOf(box(upscale("large", { picked: true, main: file("large", { absent: true }) }))).sha256, "two", "its file isn't here yet")
+  })
+
+  it("go into no plan: a clip let go on a timeline is the take itself", () => {
+    assert.equal(droppedFile(box(upscale("larger", { picked: true }))).sha256, "two")
+  })
+
+  it("are compared with their take and with each other, whichever is picked", () => {
+    const { asset } = box(upscale("large", { picked: true }), upscale("larger", { nth: 2 }), upscale("coming", { nth: 3, main: file("coming", { absent: true }) }))
+    const all = candidates([{ ...asset, name: "lamp" }])
+    assert.deepEqual(all.map(({ label, id, sha256 }) => [label, id, sha256]), [["lamp.1", "a", "one"], ["lamp.2", "b", "two"], ["lamp.2 · 2K · 1", "b", "large"], ["lamp.2 · 2K · 2", "b", "larger"]])
+    assert.deepEqual(resolvePins(all, [{ id: "b", sha256: "large" }, { id: "b", sha256: "two" }]).map(({ label }) => label), ["lamp.2 · 2K · 1", "lamp.2"])
+  })
+})
+
 describe("manifest-driven palette, auto lookup, visibility predicates, and display_label", () => {
   const model = (id, makes, more) => sampleTool({ id, package: id, function: "", label: "Image", package_title: id, makes, ...more })
   const flow = (keyword, field, kinds, more) => ({ function: "f", makes: "image", gets: "field", keyword, does: `${keyword} it`, field, kinds, on_take: true, ...more })
@@ -125,7 +153,7 @@ describe("manifest-driven palette, auto lookup, visibility predicates, and displ
   it("offers on something finished what works on it, another maker's too, and what makes another take first", () => {
     const tools = [orbit, theirs, retake, cutout, upscale, model("qwen-image-2", "image")]
     const said = (kind) => takeActions(kind, tools).map(({ label, same }) => [label, same])
-    assert.deepEqual(said("image"), [["Acme Ink · Trace", true], ["Remove background", true], ["Orbit", false]])
+    assert.deepEqual(said("image"), [["Acme Ink · Trace", true], ["Remove background", true], ["Upscale", true], ["Orbit", false]])
     assert.deepEqual(said("video"), [["Retake", true]])
     assert.deepEqual(said("character"), [["Orbit", false]])
     assert.deepEqual(takeActions("image", [cutout])[0].sets, { output_mode: "rgba" }, "what its package gives it")
@@ -133,6 +161,11 @@ describe("manifest-driven palette, auto lookup, visibility predicates, and displ
     const other = { ...cutout, id: "acme/cut", package: "acme", router_priority: 3 }
     assert.deepEqual(takeActions("image", [cutout, other]).map(({ tool }) => tool.id), ["acme/cut"])
     assert.deepEqual(takeActions("image", [other, cutout], "birefnet").map(({ tool }) => tool.id), ["birefnet/remove"])
+  })
+
+  it("gives an upscaler that no word asks for a button of its own", () => {
+    const large = sampleTool({ id: "acme/large/more", package: "acme/large", function: "more", label: "More", package_title: "Acme Large", role: "upscale", fields: [file("image")] })
+    assert.deepEqual(takeActions("image", [large, upscale]).map(({ label, same }) => [label, same]), [["Acme Large · More", true], ["Upscale", true]])
   })
 
   it("lets a video from its first picture be a model and a button, and a package that needs a picture be a button as a model too", () => {

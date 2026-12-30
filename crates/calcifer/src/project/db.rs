@@ -388,7 +388,7 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
         };
         match discarded {
             true => held.discarded.push(version),
-            false if version.of_shot.is_some() => held.films.push(version),
+            false if version.is_beside() => held.films.push(version),
             false => held.versions.push(version),
         }
     }

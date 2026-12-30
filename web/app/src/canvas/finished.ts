@@ -30,6 +30,9 @@ const MEDIA = ["image", "video", "audio"]
 /** The file that `tool` can't begin without, of `kind`. */
 const needs = (tool: Tool, kind: string): ToolField | undefined => tool.fields.find((field) => field.type === "slot" && field.required && field.accept === kind)
 
+/** An upscale stands beside its take, as another run of it: no take of its own. */
+export const upscales = (tool: Tool): boolean => tool.role === "upscale"
+
 /** Whether `tool` only works on something finished: it's a button there, no model of a box. One that makes something else of a file, a video from its first
  *  picture, is both. */
 export const finishes = (tool: Tool): boolean =>
@@ -39,11 +42,10 @@ export const finishes = (tool: Tool): boolean =>
 const better = (own: string | undefined) => (a: Tool, b: Tool) =>
   Number(b.package === own) - Number(a.package === own) || (b.router_priority ?? 0) - (a.router_priority ?? 0)
 
-/** The buttons on something finished of `kind` (`character` too), in a box whose model is `own`'s. Upscales come with the list that holds them (cl-1912). */
+/** The buttons on something finished of `kind` (`character` too), in a box whose model is `own`'s. */
 export function takeActions(kind: string, tools: Iterable<Tool>, own?: string): TakeAction[] {
   const found = new Map<string, TakeAction[]>()
   for (const tool of tools) {
-    if (tool.role === "upscale") continue
     const flow = tool.function ? tool.workflows?.find((held) => held.on_take) : undefined
     // One that no word asks for goes by what it can't begin without, a package listed as a model too.
     if (!flow && (tool.hidden_in_palette || madeHere(tool.id) || isAutoTool(tool.id))) continue

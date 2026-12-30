@@ -39,6 +39,10 @@ pub struct Flags {
     /// Drain/flush engine state and exit cleanly (exit code 0) after N idle seconds.
     #[arg(long = "idle-exit-secs", value_name = "SECS")]
     pub idle_exit_secs: Option<u64>,
+    /// Run as started, for a machine that is updated by starting it from another image: it takes no update from anyone, fetches no
+    /// build, and serves no SSH.
+    #[arg(long = "fixed-build")]
+    pub fixed_build: bool,
 }
 
 impl Flags {
@@ -94,6 +98,8 @@ pub(crate) struct Config {
     pub idle_vram_release_secs: Option<u64>,
     /// Optional idle clean-exit threshold in seconds (`cr-721`).
     pub idle_exit_secs: Option<u64>,
+    /// It runs only the program it was started as (`--fixed-build`).
+    pub fixed_build: bool,
 }
 
 /// The three settings of a GPU that another program hands out.
@@ -147,6 +153,7 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         gpu_arbiter_socket: None,
         idle_vram_release_secs: None,
         idle_exit_secs: None,
+        fixed_build: false,
     })
 }
 
@@ -232,6 +239,7 @@ fn from_loaded(
         gpu_arbiter_socket: None,
         idle_vram_release_secs: None,
         idle_exit_secs: None,
+        fixed_build: false,
     })
 }
 

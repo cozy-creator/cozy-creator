@@ -32,7 +32,7 @@ export function CompareButton({ view, asset, number }: { view: NodeRecord; asset
     : all
   const guide = others.find((take) => take.id === version.id && take.sha256 === file.sha256)
   if (!guide) return null
-  const peers = others.filter((take) => take.id !== guide.id && (!scope || take.sha256 !== guide.sha256))
+  const peers = others.filter((take) => (scope ? take.id !== guide.id && take.sha256 !== guide.sha256 : candidateKey(take) !== candidateKey(guide)))
   if (!peers.length) return null
   const open = () => {
     const playback = file.field === "video" ? store.playbackOf(asset.name, file.fps ?? 24) : null

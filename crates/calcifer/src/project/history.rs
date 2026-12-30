@@ -1138,8 +1138,11 @@ impl<'a> Now<'a> {
                     true
                 }
                 Change::Take { id, number, noun, before, after, .. } => {
-                    let (now, number) = self.folder.reading_lock(|lock| took(lock, &name, id, *number)).unwrap_or((Took::Absent, *number));
-                    let number = super::folder::shown(number);
+                    let (now, number) = self.folder.reading_lock(|lock| {
+                        let (now, at) = took(lock, &name, id, *number);
+                        // An upscale is called by which of its size it is, as its entry has it.
+                        (now, if lock.asset(&name).is_some_and(|held| held.upscale(id).is_some()) { *number } else { super::folder::shown(at) })
+                    }).unwrap_or((Took::Absent, super::folder::shown(*number)));
                     now.is(*way.ends(before, after).0) || stays(match now {
                         Took::Absent => format!("{name}'s {noun} {number} is gone. Clearing out unused files removed it, so it can't come back"),
                         Took::Listed => format!("{name}'s {noun} {number} is back already"),
@@ -1509,7 +1512,10 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
             _ => format!("Switched {name} to {}", tool_word(after)),
         };
     }
-    if let Some(Change::Metadata { name, number, noun, before, after, .. }) = changes.iter().find(|change| matches!(change, Change::Metadata { .. })) {
+    if let Some(Change::Metadata { name, number, noun, output, before, after, .. }) = changes.iter().find(|change| matches!(change, Change::Metadata { .. })) {
+        if output == super::folder::UPSCALE {
+            return format!("Picked {} for {noun} {number} of {name}", if after.is_empty() { "the original" } else { "an upscale" });
+        }
         return match (before.contains_key(ORBIT), after.contains_key(ORBIT)) {
             (false, true) => format!("Turned on orbit viewing for {noun} {number} of {name}"),
             (true, false) => format!("Turned off orbit viewing for {noun} {number} of {name}"),
@@ -1654,6 +1660,12 @@ pub(super) fn metadata(folder: &Folder, name: &str, number: u32, noun: &str, out
     folder.made(|| Made::Change(Change::Metadata { name: name.to_owned(), id: id_of(folder, name, number), number, noun: noun.to_owned(), output: output.to_owned(), before, after }));
 }
 
+/// Upscale `id` of `name`, `nth` of its size, went from `before` to `after`.
+pub(super) fn upscale(folder: &Folder, name: &str, id: &str, size: &str, nth: u32, before: Took, after: Took) {
+    let noun = format!("{size} upscale").trim().to_owned();
+    folder.made(|| Made::Change(Change::Take { name: name.to_owned(), id: id.to_owned(), number: nth, noun, before, after }));
+}
+
 /// Take `number` of `name` went from `before` to `after`.
 pub(super) fn take(folder: &Folder, name: &str, number: u32, noun: &str, before: Took, after: Took) {
     folder.made(|| Made::Change(Change::Take { name: name.to_owned(), id: id_of(folder, name, number), number, noun: noun.to_owned(), before, after }));
@@ -1695,6 +1707,7 @@ fn kept(method: &Method, path: &str) -> bool {
         ("PATCH" | "DELETE", ["assets", _]) => true,
         ("PATCH" | "DELETE", ["assets", _, "versions", _]) => true,
         ("DELETE", ["assets", _, "films", _]) => true,
+        ("POST" | "DELETE", ["assets", _, "upscales", _]) | ("POST", ["assets", _, "versions", _, "upscale"]) => true,
         ("PATCH", ["canvas"]) => true,
         ("POST", ["deleted", _]) => true,
         _ => false,

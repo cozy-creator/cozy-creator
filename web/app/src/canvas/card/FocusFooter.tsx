@@ -10,7 +10,7 @@ import { fieldsOf } from "../controls"
 import { AsksNotice, NoRoomNotice } from "../NoRoom"
 import { ratioWords } from "../ratios"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "../RenderOnNew"
-import { SlowNotice } from "../RenderTime"
+import { ActionTime, SlowNotice } from "../RenderTime"
 import { Segments } from "../Segments"
 import { activeTakeOf, ratioOf, shownOf, valuesOf } from "../shown"
 import { isRenderAsked, type NodeRecord } from "../state"
@@ -107,6 +107,7 @@ function WaitsNotice({ name, view }: { name: string; view: NodeRecord }) {
   if (!open) return null
   return (
     <div ref={own} className="status new-notice canvas-control" role="group" aria-label="Render on a new rental">
+      {view.ui.waiting?.with && <ActionTime name={name} made={view.ui.waiting.with} />}
       <RenderOnNew name={name} waiting={view.ui.waiting} onDone={close} />
       <CloseInPlace onClose={close} />
     </div>

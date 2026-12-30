@@ -199,7 +199,7 @@ pub enum Retried {
 }
 
 /// Which function a box's words ask its model for (`workflow::Runs`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct BoxRuns {
     /// `minimax-h3/edit`. Empty where its words can't be made.
@@ -213,7 +213,7 @@ pub struct BoxRuns {
     /// The mention the keyword is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<String>,
-    /// Why its words can't be made, and what to do.
+    /// Why a render of its words is refused, and what helps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 }
@@ -426,6 +426,9 @@ pub struct TakeNow {
     /// A chat's: the summary it goes on from in place of older messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<SummaryNow>,
+    /// An upscale's: the id of its take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upscale_of: Option<String>,
 }
 
 /// A summary of a chat's older messages under way (cl-1543).
@@ -844,7 +847,7 @@ pub struct Read {
     pub key: Option<String>,
 }
 
-/// A mention a box's tool can't use where it's written, and why (cl-944): never sent, never refused.
+/// A mention a box's tool can't use where it's written, and why (cl-944): never sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Unused {
@@ -859,7 +862,7 @@ pub struct Unused {
 impl Unused {
     /// The one line said of it for `of`, a box or a run.
     pub fn line(&self, of: &str) -> String {
-        format!("{of}: <{}> was left out because {}", self.mention, self.why)
+        format!("{of}: <{}> can't be used: {}", self.mention, self.why)
     }
 }
 
@@ -1112,6 +1115,16 @@ pub struct VersionPrefix {
     /// The tool it was asked with in place of its box's own (`Runs.with`), for this take alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with: Option<String>,
+    /// Its upscales, in the order they were made. The one that's `picked` is what plays, what's downloaded and what a timeline shows; with none
+    /// it's this take's own file, `main`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upscales: Vec<Upscale>,
+    /// Those on their way, which are among no box's `takes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upscaling: Vec<TakeNow>,
+    /// Why its last upscale failed, until it's upscaled again: nothing else of the take or its box did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upscale_failed: Option<UpscaleFailed>,
     /// What its run said of it, a line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<String>,
@@ -1246,6 +1259,53 @@ pub struct ToMake {
     /// Why it can't be asked now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct UpscaleFailed {
+    /// The upscale's, from the render that asked for it.
+    pub id: String,
+    pub error: Error,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+}
+
+/// A take's picture or clip, larger (cl-1912): `2K`, the second of that size. No take, and it has no number among them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Upscale {
+    pub id: String,
+    /// `2K`, `1080p`. Empty until its file is measured.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub size: String,
+    /// 1, 2, 3 of that size, and never given again.
+    #[serde(default)]
+    pub nth: u32,
+    /// It stands for its take.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub picked: bool,
+    /// The tool that made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<MainFile>,
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/versions/{number}/upscale`: which of a take's upscales stands for it. None: its own file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct UpscalePick {
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 /// The film of one shot of a video's timeline. It's no take of the box, and the plan doesn't name it: it's found by what the shot says.
@@ -1887,6 +1947,9 @@ pub struct With {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
     pub fields: Map<String, Value>,
+    /// The id of the take this is an upscale of. It lands beside that take (`VersionPrefix.upscales`), and not as a take of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
 }
 
 impl Runs {

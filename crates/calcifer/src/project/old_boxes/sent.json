@@ -4650,5 +4650,1113 @@
       "asked": {},
       "later parts": null
     }
+  ],
+  "klein_full": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "available_assets": [
+            {
+              "id": "Performer",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true
+            },
+            {
+              "id": "Quay",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+              "mentioned": true
+            },
+            {
+              "id": "Film:0",
+              "kind": "image",
+              "role": "reference",
+              "asset": "cut:0",
+              "mentioned": true
+            },
+            {
+              "id": "Film:24",
+              "kind": "image",
+              "role": "reference",
+              "asset": "cut:1",
+              "mentioned": true
+            },
+            {
+              "id": "Film:48",
+              "kind": "image",
+              "role": "reference",
+              "asset": "cut:2",
+              "mentioned": true
+            },
+            {
+              "id": "Film:72",
+              "kind": "image",
+              "role": "reference",
+              "asset": "cut:3",
+              "mentioned": true
+            },
+            {
+              "id": "Film:96",
+              "kind": "image",
+              "role": "reference",
+              "asset": "cut:4",
+              "mentioned": true
+            },
+            {
+              "id": "Film:120",
+              "kind": "image",
+              "role": "reference",
+              "asset": "cut:5",
+              "mentioned": true
+            },
+            {
+              "id": "Film:144",
+              "kind": "image",
+              "role": "reference",
+              "asset": "cut:6",
+              "mentioned": true
+            },
+            {
+              "id": "Film:168",
+              "kind": "image",
+              "role": "reference",
+              "asset": "cut:7",
+              "mentioned": true
+            }
+          ],
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+          ],
+          "inferable_params": [
+            {
+              "name": "aspect_ratio",
+              "type": "aspect_ratio",
+              "min_ratio": 0.0625,
+              "max_ratio": 16.0
+            },
+            {
+              "name": "megapixels",
+              "type": "choice",
+              "choices": [
+                1,
+                2,
+                4
+              ],
+              "default": 4
+            },
+            {
+              "name": "keep_size",
+              "type": "bool",
+              "default": false,
+              "keeps": {
+                "megapixels": 4.0,
+                "side": 4096,
+                "ratio": 16.0
+              }
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "<Performer> on <Quay>, in ten pictures: <Film:0>, <Film:24>, <Film:48>, <Film:72>, <Film:96>, <Film:120>, <Film:144>, <Film:168>",
+          "prompt_form": "words",
+          "ref_limits": {
+            "max_images": 10,
+            "max_total": 10
+          },
+          "target_model": "flux.3-klein/image"
+        },
+        "inputs": [
+          {
+            "field": "available_assets.0.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "available_assets.1.asset",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 1
+          },
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "images.1",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 1
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/flux.3-klein/image",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/flux.3-klein",
+            "release": ""
+          }
+        },
+        "entrypoint": "image",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: image 1 on image 2, in ten pictures: image 3, image 4, image 5, image 6, image 7, image 8, image 9, image 10",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              },
+              {
+                "key": "Quay",
+                "type": "image",
+                "file": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+                "description": "",
+                "role": "reference"
+              },
+              {
+                "key": "Film:0",
+                "type": "image",
+                "file": "frames 0 to 0 of the film, video|256|144|25/1",
+                "description": "",
+                "role": "reference"
+              },
+              {
+                "key": "Film:24",
+                "type": "image",
+                "file": "frames 24 to 24 of the film, video|256|144|25/1",
+                "description": "",
+                "role": "reference"
+              },
+              {
+                "key": "Film:48",
+                "type": "image",
+                "file": "frames 48 to 48 of the film, video|256|144|25/1",
+                "description": "",
+                "role": "reference"
+              },
+              {
+                "key": "Film:72",
+                "type": "image",
+                "file": "frames 72 to 72 of the film, video|256|144|25/1",
+                "description": "",
+                "role": "reference"
+              },
+              {
+                "key": "Film:96",
+                "type": "image",
+                "file": "frames 96 to 96 of the film, video|256|144|25/1",
+                "description": "",
+                "role": "reference"
+              },
+              {
+                "key": "Film:120",
+                "type": "image",
+                "file": "frames 120 to 120 of the film, video|256|144|25/1",
+                "description": "",
+                "role": "reference"
+              },
+              {
+                "key": "Film:144",
+                "type": "image",
+                "file": "frames 144 to 144 of the film, video|256|144|25/1",
+                "description": "",
+                "role": "reference"
+              },
+              {
+                "key": "Film:168",
+                "type": "image",
+                "file": "frames 168 to 168 of the film, video|256|144|25/1",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "aspect_ratio": "9:16",
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "prompt.references.1.file",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 1
+          },
+          {
+            "field": "prompt.references.2.file",
+            "digest": "frames 0 to 0 of the film, video|256|144|25/1",
+            "length": "its own",
+            "media_type": "image/png",
+            "order": 2
+          },
+          {
+            "field": "prompt.references.3.file",
+            "digest": "frames 24 to 24 of the film, video|256|144|25/1",
+            "length": "its own",
+            "media_type": "image/png",
+            "order": 3
+          },
+          {
+            "field": "prompt.references.4.file",
+            "digest": "frames 48 to 48 of the film, video|256|144|25/1",
+            "length": "its own",
+            "media_type": "image/png",
+            "order": 4
+          },
+          {
+            "field": "prompt.references.5.file",
+            "digest": "frames 72 to 72 of the film, video|256|144|25/1",
+            "length": "its own",
+            "media_type": "image/png",
+            "order": 5
+          },
+          {
+            "field": "prompt.references.6.file",
+            "digest": "frames 96 to 96 of the film, video|256|144|25/1",
+            "length": "its own",
+            "media_type": "image/png",
+            "order": 6
+          },
+          {
+            "field": "prompt.references.7.file",
+            "digest": "frames 120 to 120 of the film, video|256|144|25/1",
+            "length": "its own",
+            "media_type": "image/png",
+            "order": 7
+          },
+          {
+            "field": "prompt.references.8.file",
+            "digest": "frames 144 to 144 of the film, video|256|144|25/1",
+            "length": "its own",
+            "media_type": "image/png",
+            "order": 8
+          },
+          {
+            "field": "prompt.references.9.file",
+            "digest": "frames 168 to 168 of the film, video|256|144|25/1",
+            "length": "its own",
+            "media_type": "image/png",
+            "order": 9
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "frames 144 to 144 of the film, video|256|144|25/1",
+        "frames 96 to 96 of the film, video|256|144|25/1",
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+        "frames 168 to 168 of the film, video|256|144|25/1",
+        "frames 120 to 120 of the film, video|256|144|25/1",
+        "frames 48 to 48 of the film, video|256|144|25/1",
+        "frames 0 to 0 of the film, video|256|144|25/1",
+        "frames 72 to 72 of the film, video|256|144|25/1",
+        "frames 24 to 24 of the film, video|256|144|25/1"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "aspect_ratio": "",
+          "prompt": "image 1 on image 2, in ten pictures: image 3, image 4, image 5, image 6, image 7, image 8, image 9, image 10"
+        },
+        "inferred_params": {
+          "aspect_ratio": "9:16"
+        }
+      },
+      "later parts": null
+    }
+  ],
+  "one_frame": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "available_assets": [
+            {
+              "id": "Film:2s",
+              "kind": "image",
+              "role": "reference",
+              "asset": "cut:0",
+              "mentioned": true
+            }
+          ],
+          "inferable_params": [
+            {
+              "name": "aspect_ratio",
+              "type": "aspect_ratio",
+              "min_ratio": 0.0625,
+              "max_ratio": 16.0
+            },
+            {
+              "name": "megapixels",
+              "type": "float",
+              "min": 0.0,
+              "min_exclusive": true,
+              "max": 16.0,
+              "default": 4
+            },
+            {
+              "name": "keep_size",
+              "type": "bool",
+              "default": false,
+              "keeps": {
+                "megapixels": 16.0,
+                "side": 4096,
+                "ratio": 16.0
+              }
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "<Film:2s> as a woodcut",
+          "prompt_form": "words",
+          "ref_limits": {
+            "max_images": 10,
+            "max_total": 10
+          },
+          "target_model": "qwen-image-2/image"
+        },
+        "inputs": [],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/qwen-image-2/image",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/qwen-image-2",
+            "release": ""
+          }
+        },
+        "entrypoint": "image",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: <image1> as a woodcut",
+            "references": [
+              {
+                "key": "Film:2s",
+                "type": "image",
+                "file": "frames 48 to 48 of the film, video|256|144|25/1",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "aspect_ratio": "9:16",
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "frames 48 to 48 of the film, video|256|144|25/1",
+            "length": "its own",
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "frames 48 to 48 of the film, video|256|144|25/1"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "aspect_ratio": "",
+          "prompt": "<image1> as a woodcut"
+        },
+        "inferred_params": {
+          "aspect_ratio": "9:16"
+        }
+      },
+      "later parts": null
+    }
+  ],
+  "trimmed": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "available_assets": [
+            {
+              "id": "Performer",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true
+            },
+            {
+              "id": "Film:24-96",
+              "kind": "video",
+              "role": "reference",
+              "asset": "cut:0",
+              "mentioned": true
+            }
+          ],
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "duration_s",
+              "type": "float",
+              "min": 5.0,
+              "max": 15.0,
+              "default": 5.0
+            },
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "<Performer> moves as in <Film:24-96>",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
+          "target_model": "minimax-h3/generate"
+        },
+        "inputs": [
+          {
+            "field": "available_assets.0.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: <Performer> moves as in <Film:24-96>",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              },
+              {
+                "key": "Film:24-96",
+                "type": "video",
+                "file": "frames 24 to 95 of the film, video|256|144|24/1 and audio|0/0",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "prompt.references.1.file",
+            "digest": "frames 24 to 95 of the film, video|256|144|24/1 and audio|0/0",
+            "length": "its own",
+            "media_type": "video/mp4",
+            "order": 1
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "frames 24 to 95 of the film, video|256|144|24/1 and audio|0/0"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "<Performer> moves as in <Film>"
+        }
+      },
+      "later parts": null
+    }
+  ],
+  "played": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "available_assets": [
+            {
+              "id": "Keeper.face",
+              "group": "Keeper",
+              "kind": "image",
+              "role": "character_face",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "description": "a keeper in a yellow coat",
+              "mentioned": true,
+              "asset_type": "character"
+            },
+            {
+              "id": "Keeper.body",
+              "group": "Keeper",
+              "kind": "image",
+              "role": "character_body",
+              "asset": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+              "description": "a keeper in a yellow coat",
+              "mentioned": true,
+              "asset_type": "character"
+            }
+          ],
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+          ],
+          "inferable_params": [
+            {
+              "name": "aspect_ratio",
+              "type": "aspect_ratio",
+              "min_ratio": 0.0625,
+              "max_ratio": 16.0
+            },
+            {
+              "name": "megapixels",
+              "type": "float",
+              "min": 0.0,
+              "min_exclusive": true,
+              "max": 16.0,
+              "default": 4
+            },
+            {
+              "name": "keep_size",
+              "type": "bool",
+              "default": false,
+              "keeps": {
+                "megapixels": 16.0,
+                "side": 4096,
+                "ratio": 16.0
+              }
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "<Keeper> lights the lamp",
+          "prompt_form": "words",
+          "ref_limits": {
+            "max_images": 10,
+            "max_total": 10
+          },
+          "target_model": "qwen-image-2/image"
+        },
+        "inputs": [
+          {
+            "field": "available_assets.0.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "available_assets.1.asset",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 1
+          },
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "images.1",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 1
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/qwen-image-2/image",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/qwen-image-2",
+            "release": ""
+          }
+        },
+        "entrypoint": "image",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: <image1> and <image2> lights the lamp",
+            "references": [
+              {
+                "key": "Keeper face",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "asset_type": "character",
+                "role": "reference",
+                "description": "a keeper in a yellow coat",
+                "metadata": {
+                  "character_id": "project-000000000000000000000000000ce9e5",
+                  "look_id": "default",
+                  "take_id": "first",
+                  "sheet": "face",
+                  "group": "Keeper",
+                  "semantic_id": "Keeper.face"
+                }
+              },
+              {
+                "key": "Keeper body",
+                "type": "image",
+                "file": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+                "asset_type": "character",
+                "role": "reference",
+                "description": "a keeper in a yellow coat",
+                "metadata": {
+                  "character_id": "project-000000000000000000000000000ce9e5",
+                  "look_id": "default",
+                  "take_id": "first",
+                  "sheet": "body",
+                  "group": "Keeper",
+                  "semantic_id": "Keeper.body"
+                }
+              }
+            ]
+          },
+          "aspect_ratio": "9:16",
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "prompt.references.1.file",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 1
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "aspect_ratio": "",
+          "prompt": "Character 1 is one person. Use the facial features from <image1> and the build and clothing from <image2>. Show the person once, without the sheet layout. a keeper in a yellow coat\nCharacter 1 lights the lamp"
+        },
+        "inferred_params": {
+          "aspect_ratio": "9:16"
+        }
+      },
+      "later parts": null
+    }
+  ],
+  "played_by_h3": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "available_assets": [
+            {
+              "id": "Keeper.face",
+              "group": "Keeper",
+              "kind": "image",
+              "role": "character_face",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "description": "a keeper in a yellow coat",
+              "mentioned": true,
+              "asset_type": "character"
+            },
+            {
+              "id": "Keeper.body",
+              "group": "Keeper",
+              "kind": "image",
+              "role": "character_body",
+              "asset": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+              "description": "a keeper in a yellow coat",
+              "mentioned": true,
+              "asset_type": "character"
+            }
+          ],
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+          ],
+          "inferable_params": [
+            {
+              "name": "duration_s",
+              "type": "float",
+              "min": 5.0,
+              "max": 15.0,
+              "default": 5.0
+            },
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "<Keeper> lights the lamp",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
+          "target_model": "minimax-h3/generate"
+        },
+        "inputs": [
+          {
+            "field": "available_assets.0.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "available_assets.1.asset",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 1
+          },
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "images.1",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 1
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "subject_definitions:\n<Subject 1> is one person. Use the facial features from <Picture 1> and the build and clothing from <Picture 2>. Show the person once, without the sheet layout. a keeper in a yellow coat\n\nsummary:\n<Subject 1> lights the lamp\n\nretention_analysis:\n<Subject 1>: fully_preserved - keep this person's appearance.\n\ndetailed_description:\n[Shot 1] <Subject 1> lights the lamp",
+            "references": [
+              {
+                "key": "Picture 1",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "asset_type": "character",
+                "role": "reference",
+                "description": "a keeper in a yellow coat",
+                "metadata": {
+                  "character_id": "project-000000000000000000000000000ce9e5",
+                  "look_id": "default",
+                  "take_id": "first",
+                  "sheet": "face",
+                  "group": "Keeper",
+                  "semantic_id": "Keeper.face"
+                }
+              },
+              {
+                "key": "Picture 2",
+                "type": "image",
+                "file": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+                "asset_type": "character",
+                "role": "reference",
+                "description": "a keeper in a yellow coat",
+                "metadata": {
+                  "character_id": "project-000000000000000000000000000ce9e5",
+                  "look_id": "default",
+                  "take_id": "first",
+                  "sheet": "body",
+                  "group": "Keeper",
+                  "semantic_id": "Keeper.body"
+                }
+              }
+            ]
+          },
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "prompt.references.1.file",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 1
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+      ],
+      "warnings": [],
+      "asked": {},
+      "later parts": null
+    }
   ]
 }
