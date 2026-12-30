@@ -311,7 +311,7 @@ impl First {
 
 /// Whether `request` only asks a machine how it is, for no project.
 fn says_nothing(request: &reqwest::Request) -> bool {
-    request.method() == Method::GET && request.body().is_none() && request.headers().get(PROJECT_SCOPE).is_none_or(|scope| scope.as_bytes().starts_with(b"scratch:")) && request.url().query().is_none() && [path::STATUS, path::HEALTH].contains(&request.url().path())
+    request.method() == Method::GET && request.body().is_none() && request.headers().get(PROJECT_SCOPE).is_none_or(|scope| scope.as_bytes().starts_with(b"scratch:")) && request.url().query().is_none() && [path::STATUS, path::HEALTH, path::GPUS].contains(&request.url().path())
 }
 
 /// What a ranged `GET` of an output answered: the revision, the output's whole length, the
