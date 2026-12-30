@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      matrix: {head: [9b48a27a070309033cdeb619c64bfe92a2b1a9e5, 406dccc5e944704fa11d6c43ac92873b8a806271]}
+      matrix: {head: [d2590b5a8119665446d2543b9df9be96a499918e, da34c7c724eb7e560f6121a54b82400134f4c4e4]}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: {ref: "${{ matrix.head }}"}
