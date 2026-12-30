@@ -76,6 +76,11 @@
   border-radius: 50%;
   background: var(--state-unseen);
 }
+.assistant-did {
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
 .assistant-edge {
   position: absolute;
   right: 0;
