@@ -8,7 +8,7 @@ import { called } from "../panels/machines/words"
 import { Icon } from "../ui/Icon"
 import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
-import { type AssistantNow, assistantQuery, boxesOf, leftUndone, lookingAt, shownFor } from "./assistant"
+import { type AssistantNow, assistantQuery, boxesOf, lookingAt, shownFor, whatItDid } from "./assistant"
 import { useNodesValue } from "./board/context"
 import { LET_GO, type LetGo } from "./carry"
 import { branch, endOf, lineOf, moving, type Turn, turnsOf, wentOn } from "./chat"
@@ -119,6 +119,7 @@ function Said({ turns, talk, name, busy, onGoOn }: { turns: Turn[]; talk: Talk; 
   const { live, work, last, saying, view } = talk
   const goesOn = turns.some((turn) => turn === live || work?.answer === turn.id)
   const shown = shownFor(calls)
+  const did = whatItDid(calls)
   // A render that's under way hasn't said yet what it makes: its boxes show it.
   const rendering = goesOn && work && !work.asks ? calls.filter((call) => !call.did && call.name === "render").flatMap(boxesOf) : []
   const told = new Set([...shown.values()].flat().map((card) => card.box))
@@ -155,7 +156,7 @@ function Said({ turns, talk, name, busy, onGoOn }: { turns: Turn[]; talk: Talk; 
           )
         })}
         {under.map((card) => <MadeCard key={card.box} {...card} />)}
-        {!goesOn && leftUndone(calls).map((call, at) => <p key={at} className="chat-note">{call.did}</p>)}
+        {!goesOn && did.length > 0 && <ul className="chat-note assistant-did" aria-label="What was done">{did.map((line) => <li key={line}>{line}</li>)}</ul>}
         {turns.at(-1) === last && !rendering.length && <AtWork talk={talk} said={turns} />}
       </div>
       {!goesOn && <UndoMessage question={first!.id} />}

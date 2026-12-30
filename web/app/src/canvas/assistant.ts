@@ -65,12 +65,14 @@ export function lookingAt(call: Called | undefined): string | undefined {
   return call.name.startsWith("list_") || call.name.startsWith("explain_") ? "Looking around…" : undefined
 }
 
-/** What it was to do for a message and in the end didn't: a call that failed, and none like it did it later. What it only looked up isn't told,
- *  nor a render: one that failed stands on its take, and the one its person said no to they know of. Nor what it asks about in words. */
-export function leftUndone(calls: readonly Called[]): Called[] {
+/** What it really did for a message, a line for each call, in Cozy's words and not the model's; and what it was to do and in the end didn't: a call
+ *  that failed, and none like it did it later. What it only looked up isn't told, nor a render: its takes have cards, one that failed says so
+ *  there, and the one its person said no to they know of. Nor what it asks about in words. */
+export function whatItDid(calls: readonly Called[]): string[] {
   const did = own(calls)
-  return did.filter((call, at) => call.failed && call.did && !asksFirst(call) && call.name !== "render" && !lookingAt(call) &&
-    !did.slice(at + 1).some((later) => !later.failed && later.did && later.name === call.name && boxesOf(call).every((name) => boxesOf(later).includes(name))))
+  const told = did.filter((call, at) => call.did && !asksFirst(call) && call.name !== "render" && !lookingAt(call) &&
+    !(call.failed && did.slice(at + 1).some((later) => !later.failed && later.did && later.name === call.name && boxesOf(call).every((name) => boxesOf(later).includes(name)))))
+  return [...new Set(told.map((call) => call.did!))]
 }
 
 /** Whether take `take` of `box`, called `name`, is one the assistant started, or is making now: `row` is its own. */
