@@ -71,9 +71,14 @@ const COMPUTER: &str = "127.0.0.2";
 /// The first computer vanishes, or is there again: not a packet of its connections to the rental arrives any more, nor an answer to it. False:
 /// this isn't a computer whose packets may be dropped.
 fn vanishes(gone: bool) -> bool {
-    let drops = |way: &str| Command::new("sudo").args(["-n", "iptables", if gone { "-I" } else { "-D" }, "OUTPUT", "-o", "lo", "-p", "tcp", way, COMPUTER, "-j", "DROP"])
+    let rule = |does: &str, way: &str| Command::new("sudo").args(["-n", "iptables", does, "OUTPUT", "-o", "lo", "-p", "tcp", way, COMPUTER, "-j", "DROP"])
         .output().is_ok_and(|ran| ran.status.success());
-    std::env::var_os("COZY_JOURNEY_PACKETS").is_some() && drops("-s") && drops("-d")
+    let both = |does: &str| ["-s", "-d"].map(|way| rule(does, way)) == [true; 2];
+    if std::env::var_os("COZY_JOURNEY_PACKETS").is_none() { return false; }
+    let done = both(if gone { "-I" } else { "-D" });
+    // One of the two alone would stay for the rest of the journey.
+    if gone && !done { both("-D"); }
+    done
 }
 
 /// The way to the rental at `to`.
@@ -482,7 +487,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     // An ordinary project's own packages are among the rental's, as every machine keeps them.
     let packages = scan_dir_for_plaintext(&at, users[0].package.as_bytes())?.len();
 
-    // Another machine in its place gets nothing.
+    // Another machine in its place is refused.
     let sent = way.sent();
     rental.kill();
     std::fs::remove_dir_all(&run)?;
