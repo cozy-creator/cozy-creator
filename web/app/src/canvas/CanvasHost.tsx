@@ -15,7 +15,7 @@ import { loadSelection, loadToolsShut, loadViewed, loadViewport, saveToolsShut }
 import type { Canvas, Opened } from "../api/calcifer"
 import type { Project } from "../types"
 import { type Ask, asked, giveUp } from "../app/making"
-import { here } from "../ui/here"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import { AssetMenu } from "./AssetMenu"
 import { TakeActionPanel } from "./TakeActionPanel"

@@ -690,7 +690,7 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
 
   it("a refused Undo is said where it was asked for, and the box's edit is still there to undo", async () => {
     const { past } = await vite.ssrLoadModule("/src/ui/notes.ts")
-    const { answer } = await vite.ssrLoadModule("/src/ui/here.ts")
+    const { answers } = await vite.ssrLoadModule("/src/ui/inPlace.ts")
     const { ApiError } = await vite.ssrLoadModule("/src/api/client.ts")
     const { store, queue } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat" })
     store.setTool("shot", H3_GENERATE.id)
@@ -698,7 +698,7 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     const before = past.get()
     store.undo()
     queue.shift().refused(new ApiError(409, { kind: "conflict", code: "history_conflict", message: "shot has changed since. Delete it instead.", next: [] }))
-    assert.equal(answer.get().words, "shot has changed since. Delete it instead.")
+    assert.equal(answers.get().at(-1).words, "shot has changed since. Delete it instead.")
     assert.equal(past.get(), before)
     assert.equal(store.get("shot").asset.tool, H3_GENERATE.id)
     assert.equal(store.history.nextUndo().target.edit, edit)

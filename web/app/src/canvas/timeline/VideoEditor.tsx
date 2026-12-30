@@ -2,7 +2,7 @@ import { type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEv
 import { useConnection } from "../../app/Connection"
 import type { ClipNow } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
-import { here } from "../../ui/here"
+import { here } from "../../ui/inPlace"
 import { percentOf } from "../../panels/format"
 import { useSignal } from "../../ui/signal"
 import type { DropTarget } from "../CanvasStore"

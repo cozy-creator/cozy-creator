@@ -2,7 +2,7 @@ import { useState } from "react"
 import type { Operation } from "../../api/calcifer"
 import { stopMoving } from "../../api/moving"
 import { useConnection } from "../../app/Connection"
-import { here } from "../../ui/here"
+import { here } from "../../ui/inPlace"
 import { operationName } from "./activity"
 
 /** Stops an operation that no run waits for: a file this page sends, or what Calcifer does. */

@@ -1,6 +1,6 @@
 import type { Machine, MachineStatus, Operation } from "../../api/calcifer"
 import type { Client } from "../../api/client"
-import { here } from "../../ui/here"
+import { here } from "../../ui/inPlace"
 import { operationName } from "./activity"
 
 const TOLD = "cozy.removals-told."

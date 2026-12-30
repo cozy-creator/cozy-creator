@@ -1,5 +1,5 @@
 import type { FoundModel, Tool } from "../api/calcifer"
-import { here } from "../ui/here"
+import { here } from "../ui/inPlace"
 import { signal } from "../ui/signal"
 import { isNsfw } from "../ui/Tags"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"

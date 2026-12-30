@@ -2,7 +2,7 @@
 // hover tooltip text, world transform/fade sync, and `canvasAt` hit-test) extracted from Stage.tsx.
 import { isRenderAsked, type CanvasStore, type ElementNode, type NodeRecord } from "../CanvasStore"
 import { formatRenderFailure } from "../../ui/errorCopy"
-import { setBoxRect } from "../../ui/here"
+import { setBoxRect } from "../../ui/inPlace"
 import { whyFailed } from "../shown"
 import { SAID, unseenSaid, viewState } from "../StateDot"
 import type { Board } from "./Board"

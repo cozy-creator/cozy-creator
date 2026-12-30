@@ -10,7 +10,7 @@ import type { Machine, Operation } from "../../api/calcifer"
 import type { Project } from "../../types"
 import { Icon } from "../../ui/Icon"
 import { POPOVER_TRANSITION } from "../../ui/motion"
-import { here } from "../../ui/here"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import { Bar, useNow } from "../common"
 import { ordinal } from "../format"
@@ -507,7 +507,7 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
     }
   }, [])
 
-  useMachinesTold(data?.machines)
+  useMachinesTold(data)
 
   const boxes = new Map(project?.making ?? [])
   const shown = open && tabs.find((machine) => machine.name === open.name)

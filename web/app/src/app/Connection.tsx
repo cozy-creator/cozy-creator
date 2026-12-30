@@ -14,7 +14,7 @@ import { clearSteady } from "../canvas/RunFace"
 import type { CanvasStore } from "../canvas/CanvasStore"
 import { signal } from "../ui/signal"
 import { forgetProjectView, protectProjectView } from "./view"
-import { here } from "../ui/here"
+import { closeAnswers, here } from "../ui/inPlace"
 import { purgeProjectNotes } from "../ui/notes"
 
 const READ_GAP_MS = 250
@@ -617,6 +617,7 @@ export async function connect(): Promise<Boot> {
     void queries.resetQueries({ predicate: privateData })
     queries.removeQueries({ predicate: privateData })
     purgeProjectNotes(id)
+    closeAnswers((answer) => answer.project === id)
     privateViewEpoch.set(privateViewEpoch.get() + 1)
   }
   const bridge = new Bridge(queries, client, stream, canvases, (id, state) => {
