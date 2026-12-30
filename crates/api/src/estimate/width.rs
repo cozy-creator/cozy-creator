@@ -11,7 +11,7 @@ use super::{Scaling, later, sooner};
 pub const DEFAULT_TE_RECLAIM_PENALTY_MS: f64 = 20_000.0;
 
 /// Inputs for deterministic, 100% automatic multi-GPU Ulysses width selection shared verbatim
-/// between Calcifer quoting (`api::estimate::quote`) and Engine scheduling (`runtime::estimate`).
+/// between Calcifer quoting (`api::estimate::quote`) and Engine scheduling (`cozy_runtime::estimate`).
 #[derive(Clone, Debug)]
 pub struct AutoWidthInput<'a> {
     /// Truthful supported degrees from `Hello::parallel_capabilities` (e.g. `[1]` or `[1,2,4,7,8]`).

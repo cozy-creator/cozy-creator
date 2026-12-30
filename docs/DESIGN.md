@@ -10,7 +10,7 @@
 > - **D4 (Shippable Hardcut Order — `cr-419`, `cr-420`):** Land hardcut waves in compile-green order (`rc/0.30.0` compiles green on every commit) with targeted parity proofs before deleting replaced layers.
 > - **D5 (Verification & CI Retirement — `xs-274`, `xs-278`, `xs-279`):** Replace legacy `e2e/` and `release-gate/` workflows with 12 real user journeys (`J1`–`J7b`, `UI-1`–`UI-5`), deterministic Rust invariant `#[cfg(test)]` suites (`3,368` tests across 4 shards on `push: rc/*`), `cozy-eval`, and the append-only benchmark ledger.
 >
-> **Owner decision (2026-12-22): "you can just delete cozy-llama outright; that's the old llama.cpp linking behavior right? yeah you can just remove that. But we do still want to run llama.cpp as a benchmark to compare ourselves against, just like we do with comfyui"** — `crates/llm` (`cozy-llama`), its patched `llama.cpp` build pipeline, and every route to it are deleted. The native path answers for Qwen3, Qwen3.5, and Qwen4 (`qwen-lm`); any other LLM family, and an LLM text encoder with no native adapter, fails loudly before any GPU work with `llm_unavailable`; nothing silently skips a text encoder, substitutes zeros, or drops a judge score. Runtime-internal and Engine package discovery now flow through `runtime::registry::Builtins` + `GET /v1/packages` (`cr-426` Step A+B, `#5526`); Calcifer still checks `api::builtins::servable` pending Step C. Stock `llama.cpp` remains only as an external benchmark baseline, like ComfyUI.
+> **Owner decision (2026-12-22): "you can just delete cozy-llama outright; that's the old llama.cpp linking behavior right? yeah you can just remove that. But we do still want to run llama.cpp as a benchmark to compare ourselves against, just like we do with comfyui"** — `crates/llm` (`cozy-llama`), its patched `llama.cpp` build pipeline, and every route to it are deleted. The native path answers for Qwen3, Qwen3.5, and Qwen4 (`qwen-lm`); any other LLM family, and an LLM text encoder with no native adapter, fails loudly before any GPU work with `llm_unavailable`; nothing silently skips a text encoder, substitutes zeros, or drops a judge score. Runtime-internal and Engine package discovery now flow through `cozy_runtime::registry::Builtins` + `GET /v1/packages` (`cr-426` Step A+B, `#5526`); Calcifer still checks `api::builtins::servable` pending Step C. Stock `llama.cpp` remains only as an external benchmark baseline, like ComfyUI.
 >
 > **Owner Decisions (2026-12-23 — Binding Across `rc/0.30.0`):**
 > - **Strassen LLM Developer API & Single `qwen-lm` Crate (`cr-470`, `#5520`):** Generic LLM orchestration (turns, chat history, media interleaving, video frame sampling, streaming deltas, MTP policy, stop/usage envelopes, and model-agnostic checkpoint mounting) lives behind the Strassen Developer API (`strassen` / `strassen-model`). `crates/strassen-llm` is deleted; Qwen3, Qwen3-VL, Qwen3.5, and Qwen4 live in one `crates/models/qwen-lm` crate exporting 3 independent `TypedEntrypointPackage`s (`_/qwen3`, `_/qwen3.5`, `_/qwen4`).
@@ -47,7 +47,7 @@ This document is the single authoritative architectural reference for Cozy Creat
 
 Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
 - **CLI & Studio Frontend (`crates/cli`, `crates/calcifer`, `web/app`):** Command-line interface, local HTTP/SSE studio server, embedded React + PixiJS canvas UI, and encrypted local project storage (`crates/project-vault`, `crates/project-mount`).
-- **Zero-CUDA Machine Control Plane (`crates/runtime`, `crates/tensorfs`):** Deterministic multi-GPU scheduler, single-writer checkpoint store, remote control-plane API, and peer/rental lifecycle manager.
+- **Zero-CUDA Machine Control Plane (`crates/cozy-runtime`, `crates/tensorfs`):** Deterministic multi-GPU scheduler, single-writer checkpoint store, remote control-plane API, and peer/rental lifecycle manager.
   - **A paired peer is not the machine's owner:** a run is given Hugging Face and Civitai tokens only on the account's own machines, and only a machine's owner may write its `local/` models or upload them. A peer uploads an import only if its source serves it to that peer.
 - **Strassen v1 Native Inference Stack (`crates/strassen`, `crates/strassen-kernels`, `crates/strassen-model`, `crates/models/*`, `crates/gpu-worker`):** Zero-Python, zero-PyTorch, zero-Triton GPU execution stack targeting NVIDIA CUDA (`sm_80`–`sm_121`) and Apple Silicon Metal (`apple7`–`apple9+`).
 
@@ -60,7 +60,7 @@ Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
                                         │ Authenticated Engine OpenAPI / SSE
                                         ▼
 ┌────────────────────────────────────────────────────────────────────────────────┐
-│        ONE Zero-CUDA Control Plane: Engine::NodeScheduler (`crates/runtime`)   │
+│        ONE Zero-CUDA Control Plane: Engine::NodeScheduler (`crates/cozy-runtime`)   │
 │   • Pure Core::apply(Tick, Event) -> Vec<Command> + SQLite WAL EventLog        │
 │   • Single-Writer TensorFS StoreWriter (`crates/tensorfs`) + HostMemoryBudget  │
 │   • Single-Declaration Model Catalog (`crates/cozy-model-catalog` ALL_SPECS)   │
@@ -86,7 +86,7 @@ Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
 | **3** | **GPU Kernel ABI & Delivery** | [`crates/strassen-kernels`](../crates/strassen-kernels/) (`csrc/include/strassen_kernels_abi.h` -> `abi.rs`/`kernel_table.hpp` + `KERNEL_PINS`) | 252 typed ops codegen-locked by 64-bit `SIDECAR_SCHEMA_HASH` + `(built_sm, built_os)` + embedded `StrassenKernelManifest` via sole `kernel_table` export (ABI v4); 6 precision-isolated CMake/Ninja OBJECT targets; isolated `csrc/ptx/`; Sigstore-attested `kernel-blobs-<hash12>`. |
 | **4** | **Per-GPU VRAM Management** | [`crates/varena`](../crates/varena/) (`GpuMemoryManager`) + [`gpu_residency.rs`](../crates/gpu-worker/src/gpu_residency.rs) | One VMM allocator per physical GPU UUID; zero `cudaMalloc`/`cuMemAlloc` outside `varena` (`check-no-raw-cuda-alloc.sh`); 4-rung cost-ordered `reclaim()`; never OOM under a 6 GiB VRAM cap. |
 | **5** | **Checkpoint Storage** | [`crates/cozytensors`](../crates/cozytensors/) + [`crates/tensorfs`](../crates/tensorfs/) (`StoreWriter`) | Pure-Rust zero-`faer`/zero-`pulp` format with closed canonical `ExecLayout` at ingest; single-writer daemon store with crash-safe read-only worker leases and one machine `HostMemoryBudget`. |
-| **6** | **Multi-GPU Scheduling & Collectives** | [`Engine::NodeScheduler`](../crates/runtime/src/scheduler/) + permanent per-GPU workers | Zero-CUDA deterministic `Core::apply` + SQLite WAL (`cozy machine replay`); on-first-use per-gang NCCL with `NCCL_GRAPH_REGISTER=0`/`NCCL_LOCAL_REGISTER=0`; runs shrink, pause and grow at step boundaries. |
+| **6** | **Multi-GPU Scheduling & Collectives** | [`Engine::NodeScheduler`](../crates/cozy-runtime/src/scheduler/) + permanent per-GPU workers | Zero-CUDA deterministic `Core::apply` + SQLite WAL (`cozy machine replay`); on-first-use per-gang NCCL with `NCCL_GRAPH_REGISTER=0`/`NCCL_LOCAL_REGISTER=0`; runs shrink, pause and grow at step boundaries. |
 | **7** | **Verification & Quality Gates** | [`crates/cozy-journeys`](../crates/cozy-journeys/) + [`web/journeys`](../web/journeys/) + [`crates/cozy-eval`](../crates/cozy-eval/) | 12 real CLI/Playwright user journeys, deterministic Rust invariant `#[cfg(test)]` suites in `ci.yaml`, and append-only tracker benchmark ledger (`bench-judge`). |
 
 ### 1.2 Acyclic Crate Layering & Safety Boundaries
@@ -270,7 +270,7 @@ On a tool with one required video `plate`, use `<Edit:Video1>` in the prompt to 
 
 #### Self-description (cr-426)
 
-`cozy __gpu_worker --describe` prints one `cozy.describe/1` line: each package the runtime's registered plugins serve, as its `cozy.package/1` interface plus aliases, application and 16-hex `schema_hash`. Step A+B (`#5526`) landed `api::registry::Registry`, `runtime::registry::Builtins`, and `GET /v1/packages` fed by `--describe` (replacing `native_executor`'s duplicate describe cache) and moved `crates/gpu-worker/src/server.rs` off `api::builtins` across all 11 migrated built-in packages (`#5524`). The [design](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-426-packages-describe-themselves.md) tracks Step C (moving Calcifer & CLI consumers onto `GET /v1/packages`) and deleting `CATALOG`.
+`cozy __gpu_worker --describe` prints one `cozy.describe/1` line: each package the runtime's registered plugins serve, as its `cozy.package/1` interface plus aliases, application and 16-hex `schema_hash`. Step A+B (`#5526`) landed `api::registry::Registry`, `cozy_runtime::registry::Builtins`, and `GET /v1/packages` fed by `--describe` (replacing `native_executor`'s duplicate describe cache) and moved `crates/gpu-worker/src/server.rs` off `api::builtins` across all 11 migrated built-in packages (`#5524`). The [design](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-426-packages-describe-themselves.md) tracks Step C (moving Calcifer & CLI consumers onto `GET /v1/packages`) and deleting `CATALOG`.
 
 ### 2.2 `strassen-model` Package Contract
 
@@ -653,13 +653,13 @@ The Hub chooses among a release's lanes: a download that names none asks it, and
 
 ## 6. Option B Multi-GPU Scheduling, Preemption & NCCL
 
-> *Implemented across `cl-1443`, `cl-1444`, `cl-1445`, `var-047` in [`crates/runtime`](../crates/runtime/) and [`crates/strassen`](../crates/strassen/).*
+> *Implemented across `cl-1443`, `cl-1444`, `cl-1445`, `var-047` in [`crates/cozy-runtime`](../crates/cozy-runtime/) and [`crates/strassen`](../crates/strassen/).*
 
 ### 6.1 One Zero-CUDA `NodeScheduler` + `N` Permanent Per-GPU Workers
 
 Cozy's "Option B" multi-GPU architecture cleanly isolates control-plane scheduling from GPU driver state:
 
-- **Zero-CUDA `Engine::NodeScheduler` (`crates/runtime/src/scheduler/`):** Engine never loads `libcuda.so` or touches a GPU context. All admission, queueing, fairness aging, topology-aware gang placement, preemption, and failure isolation execute inside a pure synchronous state machine:
+- **Zero-CUDA `Engine::NodeScheduler` (`crates/cozy-runtime/src/scheduler/`):** Engine never loads `libcuda.so` or touches a GPU context. All admission, queueing, fairness aging, topology-aware gang placement, preemption, and failure isolation execute inside a pure synchronous state machine:
   ```rust
   impl Core {
       pub fn apply(&mut self, at: Tick, ev: Event) -> Vec<Command>;
@@ -720,7 +720,7 @@ Cozy's "Option B" multi-GPU architecture cleanly isolates control-plane scheduli
 
 Long background video renders never block interactive studio actions (`cozy route`, prompt enhancement, canvas previews), and multi-GPU gangs seamlessly shrink, pause, or expand at denoising step boundaries:
 
-1. Every run has one of **three priorities** (`api::machine::Priority`), said by its request and kept from the API to the scheduler: `interactive` where a person waits for the answer (a chat message, Enhance, a caption, `cozy route`, words asked for through the Responses API), `normal` for a render, `batch` for what is made ahead of time (a chat's summary). A prompt rewritten while someone types is `normal`: a render can come to wait for that very run, and nothing raises a run once sent. What a run calls has its caller's; no model or package asks for one. An engine that knows them says `priorities_v1` in its status and takes a word it doesn't know for `normal`; an older one refuses `batch` with every run sent beside it, so Cozy sends it `normal` instead (`sent_spec`). One pure deterministic allocator (`crates/runtime/src/scheduler/allocate.rs`) orders jobs by it.
+1. Every run has one of **three priorities** (`api::machine::Priority`), said by its request and kept from the API to the scheduler: `interactive` where a person waits for the answer (a chat message, Enhance, a caption, `cozy route`, words asked for through the Responses API), `normal` for a render, `batch` for what is made ahead of time (a chat's summary). A prompt rewritten while someone types is `normal`: a render can come to wait for that very run, and nothing raises a run once sent. What a run calls has its caller's; no model or package asks for one. An engine that knows them says `priorities_v1` in its status and takes a word it doesn't know for `normal`; an older one refuses `batch` with every run sent beside it, so Cozy sends it `normal` instead (`sent_spec`). One pure deterministic allocator (`crates/cozy-runtime/src/scheduler/allocate.rs`) orders jobs by it.
    - Only the machine's owner, or a computer joined with `--tier vault`, gets `interactive` (`Keys::trusts`). Anyone else's is `normal`: a guest never pauses the owner's render.
    - After 4 interactive jobs in a row on a GPU a waiting normal one has its turn (`MAX_CONSECUTIVE_INTERACTIVE`), a paused job runs at least a step before it pauses again, and a batch job goes first once it has waited 2 minutes.
    - A run that waits for a GPU says which run has it and what it waits for (`Service::gpu_wait`): that one *to pause* at a step to come, or *to finish*: in its last steps, in its decode, if its model can't pause, or if what waits wouldn't have the memory then (`Core::pauses`).
@@ -850,7 +850,7 @@ Cozy retired all 10 legacy CI/E2E/release-gate workflows (`e2e.yaml`, `rc-e2e.ya
 
 | Workflow | Trigger | Runner Cost | Verification & Delivery Guarantees |
 |---|---|---|---|
-| **[`ci.yaml`](../.github/workflows/ci.yaml)** | PR, `merge_group`, push (`master`, `rc/*`) | $0 (`ubuntu-24.04`) | TensorHub's route contract as a job of its own (`hub-routes`: it alone needs a key, and fails without it), Machine/Web route contracts, `pinned-actions.sh`, `memory-safety.sh`, `check-strassen-invariants.sh`, `check-no-raw-cuda-alloc.sh`, `scripts/ci/errexit-lint.sh`, `check-ptx-isolation.sh`, `PR_SET_PDEATHSIG`, `web/app` build, `web/journeys` typecheck, `ts-rs` type parity, `cargo check --workspace` (default + `--features cuda`), `cargo clippy -D clippy::correctness`, AND **parallel `unit-tests` job** running `cargo test --locked -p api -p platform -p runtime -p varena -p strassen-kernels -p cozy-model-catalog --lib` (D5). |
+| **[`ci.yaml`](../.github/workflows/ci.yaml)** | PR, `merge_group`, push (`master`, `rc/*`) | $0 (`ubuntu-24.04`) | TensorHub's route contract as a job of its own (`hub-routes`: it alone needs a key, and fails without it), Machine/Web route contracts, `pinned-actions.sh`, `memory-safety.sh`, `check-strassen-invariants.sh`, `check-no-raw-cuda-alloc.sh`, `scripts/ci/errexit-lint.sh`, `check-ptx-isolation.sh`, `PR_SET_PDEATHSIG`, `web/app` build, `web/journeys` typecheck, `ts-rs` type parity, `cargo check --workspace` (default + `--features cuda`), `cargo clippy -D clippy::correctness`, AND **parallel `unit-tests` job** running `cargo test --locked -p api -p platform -p cozy-runtime -p varena -p strassen-kernels -p cozy-model-catalog --lib` (D5). |
 | **[`journeys.yaml`](../.github/workflows/journeys.yaml)** | Push (`rc/*`), nightly ($0 CPU), manual (`scope=gpu\|all`) | $0 CPU; fail-closed `usd_cap` GPU | Real CLI (`J1`, `J2`, `J7a`, `J8`) + Playwright Canvas UI (`UI-1`, `UI-2`, `UI-5`) on every RC push/nightly; full GPU journeys (`J3`–`J7b`, `UI-3`, `UI-4`), `cozy-journeys bench-judge` (10% regression ceiling), canonical `receipt.json`, and verified `$0.00/hr` rental teardown on dispatch. |
 | **[`_build-kernels.yaml`](../.github/workflows/_build-kernels.yaml)** | Called by `rc-dev` / `cozy-publish` / manual | Build runners | Puts the kernels a commit needs into the release they're for, copied from another where one holds them, else built; signs their list and hands it on as `kernel-pins.toml`. |
 | **[`rc-dev.yaml`](../.github/workflows/rc-dev.yaml)** + **[`dev-build.yaml`](../.github/workflows/dev-build.yaml)** | Push (`rc/*`) / manual | `linux-x64-16core` for the build ($0.25 to $0.30, at most `BILLED_A_DAY`), a free runner after that, for `web/` alone and where none comes; the rest is free | Builds unified `cozy` (`rc-dev` profile, `strict-kernel-pins-linux-x86_64`), publishes Sigstore-attested rolling `rc-X.Y.Z` prerelease with atomic `SHA256SUMS` swap, creates immutable monotonic SemVer `vX.Y.Z-rc.N` tag. |
@@ -1079,7 +1079,7 @@ While the workspace is in `0.y.z`:
 - **Patch Releases (`v0.x.0` -> `v0.x.1`):** Strictly non-breaking and additive-only across all **8 locked surfaces**:
   1. CLI `--json` / NDJSON output (`crates/cli`).
   2. Calcifer HTTP / SSE API (`crates/calcifer`, `crates/api`, `web/app/src/api/calcifer.ts`).
-  3. Engine OpenAPI / SSE API (`crates/runtime/api/openapi.yaml`).
+  3. Engine OpenAPI / SSE API (`crates/cozy-runtime/api/openapi.yaml`).
   4. Executor IPC protocol (`crates/executor-api`).
   5. Project storage (`crates/project-vault`, `crates/project-mount`, `project.db` / Automerge).
   6. TensorFS `.cozytensors` CBOR headers, chunk layout, and `selection.json` (`crates/cozytensors`, `crates/tensorfs`).

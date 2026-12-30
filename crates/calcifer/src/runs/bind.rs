@@ -2228,7 +2228,7 @@ const MEDIA_OBJECT_KEYS: &[&str] = &["type", "file", "description", "metadata"];
 const PROMPT_OBJECT_KEYS: &[&str] = &["text", "references"];
 
 /// Standard keys permitted inside a `Type::Prompt` reference item object (matching
-/// `cozy-plugin-spec::PromptInput` and `runtime::runs::inputs`).
+/// `cozy-plugin-spec::PromptInput` and `cozy_runtime::runs::inputs`).
 const PROMPT_REF_KEYS: &[&str] = &[
     "key",
     "name",
@@ -2252,7 +2252,7 @@ const PROMPT_REF_KEYS: &[&str] = &[
 ];
 
 /// Disallowed inline / raw-path locator keys that must never smuggle unstaged paths or payloads
-/// inside `Media` or `Prompt` reference objects (mirrors `runtime::runs::inputs`).
+/// inside `Media` or `Prompt` reference objects (mirrors `cozy_runtime::runs::inputs`).
 const DISALLOWED_LOCATOR_KEYS: &[&str] = &[
     "path",
     "url",

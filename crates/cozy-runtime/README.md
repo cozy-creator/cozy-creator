@@ -18,8 +18,8 @@ through embedded TensorFS. TensorFS is a library on both sides, with no separate
 ## Build
 
 ```sh
-cargo build -p runtime --locked
-cargo clippy -p runtime --all-targets -- -D warnings
+cargo build -p cozy-runtime --locked
+cargo clippy -p cozy-runtime --all-targets -- -D warnings
 ```
 
 ## Release

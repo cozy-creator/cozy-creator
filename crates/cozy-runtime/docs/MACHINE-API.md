@@ -5,7 +5,7 @@ and a run's own child runs. A laptop's machine and a rental's are the same.
 
 **HTTP + JSON** on the machine's one pinned-TLS listener (`api/server.rs`, `api/http.rs`):
 control and SSE over HTTP/2, bulk bytes over HTTP/1.1. The routes, bodies and events are
-`crates/runtime/api/openapi.yaml`, written by hand and changed in the same PR as the server
+`crates/cozy-runtime/api/openapi.yaml`, written by hand and changed in the same PR as the server
 ; how each former gRPC call maps
 onto them is `~/cozy_v2/tracker/design/machine-http-api.md` §2. In short:
 

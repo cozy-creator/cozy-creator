@@ -26,7 +26,7 @@ default; GPU crates opt into `cuda` or `metal` explicitly:
 
 | Crate / Surface | `varena` Features | Role |
 |---|---|---|
-| `crates/runtime` | `default-features = false` (pure CPU) | Reads cross-process `varena::ledger` & host budget without loading CUDA/NVML |
+| `crates/cozy-runtime` | `default-features = false` (pure CPU) | Reads cross-process `varena::ledger` & host budget without loading CUDA/NVML |
 | `crates/strassen-model` | `default-features = false` (pure CPU, `#![forbid(unsafe_code)]`) | Acyclic model trait surface (`regime`, `host_cache`, `hooks`, `error`) |
 | `crates/strassen` | `cuda` (`varena/cuda`) or `metal` (`varena/metal`) | `GpuMemoryManager`, `ScratchArena`, `PersistentPool`, `WeightRegion`, `ChunkSlabPool` |
 | `crates/gpu-worker` | `cuda` (`varena/cuda`) or `metal` (`varena/metal`) | Single per-GPU `GpuMemoryManager` host + `gpu_residency.rs` `ReclaimHook`s |

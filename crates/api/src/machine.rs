@@ -41,7 +41,7 @@ pub fn dev_source_file(name: &str) -> bool {
     }
     if matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml"
         | "TOOLCHAIN-PINS.toml" | "kernel-pins.toml"
-        | "crates/cli/skills/cozy/SKILL.md" | "crates/runtime/src/machine/update/dev-toolchain.sh"
+        | "crates/cli/skills/cozy/SKILL.md" | "crates/cozy-runtime/src/machine/update/dev-toolchain.sh"
         | "crates/project-mount/helper/LICENSE.securefs.md" | "crates/project-mount/helper/NOTICE.md"
         | "crates/project-mount/helper/manifest.json" | "crates/project-mount/helper/licenses/sources.json"
         | "crates/strassen-kernels/csrc/include/strassen_kernels_abi.h"

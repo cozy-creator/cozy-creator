@@ -1,5 +1,5 @@
 [package]
-name = "runtime"
+name = "cozy-runtime"
 version.workspace = true
 edition = "2021"
 license.workspace = true
