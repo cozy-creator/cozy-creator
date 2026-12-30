@@ -326,6 +326,7 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
   )
   const passwordControls = <NewPassphrase label={status?.encrypted ? "New passphrase" : undefined} passphrase={passphrase} confirmation={confirmation} onPassphrase={setPassphrase} onConfirmation={setConfirmation} />
   const byRecovery = credential === "recovery"
+  const once = again && status?.state === "unlocked"
 
   const unlockForm = (
     <form className="stack" onSubmit={(event) => submit(event, "unlock")}>
@@ -334,7 +335,7 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
         : <label>Recovery secret<input className="field" type="password" autoFocus maxLength={4096} autoComplete="off" spellCheck={false} value={recovery} onChange={(event) => setRecovery(event.target.value)} /></label>}
       {timeoutControls}
       <div className="row center">
-        <button className="tb primary" type="submit" disabled={ask.busy || !(byRecovery ? recovery : passphrase)}>{again ? "Continue" : "Unlock project"}</button>
+        <button className="tb primary" type="submit" disabled={ask.busy || !(byRecovery ? recovery : passphrase)}>{once ? "Continue" : "Unlock project"}</button>
         <button className="more" type="button" disabled={ask.busy} onClick={() => { setCredential(byRecovery ? "passphrase" : "recovery"); setPassphrase(""); setRecovery("") }}>{byRecovery ? "Use the passphrase" : "Lost the passphrase?"}</button>
       </div>
     </form>
@@ -346,8 +347,8 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
   return (
     <div className="stack" style={{ overflowWrap: "anywhere" }} data-vault-state={status.state}>
       <p>{!status.encrypted ? "This project isn't encrypted. Its files are ordinary files on this computer." : unlocked ? "This project is unlocked." : status.state === "locking" ? (status.holding === "runs" ? "Locking: a run is still finishing. The project locks once it ends." : status.holding === "view" ? "Locking: the project's files are still being closed. It's locked once that's done." : status.holding === "files" ? `Couldn't lock the project yet: ${status.held_by || "another app"} still has one of its files open. Close it, then try again.` : status.holding === "left" ? "The project isn't locked: its files are still open from before Cozy last started. Lock it to close them." : "The project isn't locked yet.") : status.state === "storage_update_required" ? "The project isn't locked: the last change to its encryption isn't finished, or its folder was copied with unencrypted files in it. If nothing is running, unlock the project and Cozy sees to it." : "This project is locked."}</p>
-      <div ref={failed}>{again && unlocked ? <p className="warn" role="alert">Cozy has restarted since this project was unlocked. Enter its passphrase once more, then try again.</p> : null}{!(ask.error instanceof ApiError && ask.error.body.code === "vault_reauth_required") && <Failure error={ask.error} plain />}</div>
-      {again && unlocked && unlockForm}
+      <div ref={failed}>{once && <p className="warn" role="alert">Cozy has restarted since this project was unlocked. Enter its passphrase once more, then try again.</p>}{!(ask.error instanceof ApiError && ask.error.body.code === "vault_reauth_required") && <Failure error={ask.error} plain />}</div>
+      {once && unlockForm}
       {status.kept?.map((line) => <p className="warn" key={line}>{line}</p>)}
       {sourceRemoved && !error && status.encrypted && unlocked && <p>The unencrypted copy of the project was removed. Special tools can still read it until the disk reuses its space. If the project was open in a normal browser window, clear that browser's cache and its data for this page too.</p>}
       {ended && !unlocked && <p className="muted">Locking the project stopped what was being made. Unlock it and render again.</p>}
@@ -378,10 +379,12 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
           <p>Open an encrypted project only in the private window that <code>cozy open</code> opens.</p>
           {pending.count > 0 && <p className="muted">Wait for your edits and uploads to finish saving, then lock it.</p>}
           <button className="tb" type="button" disabled={ask.busy || lockingHere || pending.count > 0} onClick={() => void change("lock")}>Lock project</button>
-          <details className="sect"><summary>Change passphrase</summary><form className="stack" onSubmit={(event) => submit(event, "passphrase")}>{passwordControls}<button className="tb" type="submit" disabled={ask.busy || !passphrase || passphrase !== confirmation}>Save passphrase</button></form></details>
-          <details className="sect"><summary>Replace recovery secret</summary><p>The old recovery secret may still unlock copies of this project's keys made before you replace it.</p><button className="tb" type="button" disabled={ask.busy} onClick={() => void change("recovery")}>Make a new recovery secret</button></details>
-          <details className="sect"><summary>Decrypt project</summary><p>This turns the project back into ordinary, unencrypted files. The project keeps all its files and history. First close any other app that has its files open.</p><button className="tb" type="button" disabled={ask.busy || pending.count > 0} onClick={() => void change("decrypt")}>Decrypt project</button></details>
-          <details className="sect"><summary>Change the encryption key</summary><p>Cozy re-encrypts every file the project keeps, and its history, with a new key. This can take a while and needs some free disk space while it runs.</p><form className="stack" onSubmit={(event) => submit(event, "rotate")}>{passwordControls}<button className="tb" type="submit" disabled={ask.busy || !passphrase || passphrase !== confirmation || pending.count > 0}>Re-encrypt project</button></form></details>
+          {!once && <>
+            <details className="sect"><summary>Change passphrase</summary><form className="stack" onSubmit={(event) => submit(event, "passphrase")}>{passwordControls}<button className="tb" type="submit" disabled={ask.busy || !passphrase || passphrase !== confirmation}>Save passphrase</button></form></details>
+            <details className="sect"><summary>Replace recovery secret</summary><p>The old recovery secret may still unlock copies of this project's keys made before you replace it.</p><button className="tb" type="button" disabled={ask.busy} onClick={() => void change("recovery")}>Make a new recovery secret</button></details>
+            <details className="sect"><summary>Decrypt project</summary><p>This turns the project back into ordinary, unencrypted files. The project keeps all its files and history. First close any other app that has its files open.</p><button className="tb" type="button" disabled={ask.busy || pending.count > 0} onClick={() => void change("decrypt")}>Decrypt project</button></details>
+            <details className="sect"><summary>Change the encryption key</summary><p>Cozy re-encrypts every file the project keeps, and its history, with a new key. This can take a while and needs some free disk space while it runs.</p><form className="stack" onSubmit={(event) => submit(event, "rotate")}>{passwordControls}<button className="tb" type="submit" disabled={ask.busy || !passphrase || passphrase !== confirmation || pending.count > 0}>Re-encrypt project</button></form></details>
+          </>}
         </>
       )}
       {ask.busy && <p role="status">{pendingLine(operation)}</p>}
