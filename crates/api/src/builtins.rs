@@ -279,11 +279,11 @@ impl BuiltinPackage {
     }
 
     /// Project the canonical `cozy.package/1` manifest JSON directly from [`Self::spec`], its release
-    /// [`crate::RELEASE`], stamping any verified runtime `OperationDescriptor::schema_hash` registered for this
+    /// [`crate::release()`], stamping any verified runtime `OperationDescriptor::schema_hash` registered for this
     /// built-in package's entrypoints (`GEMINI-NEXT-11` §4 #6).
     pub fn interface_value(&self) -> Value {
         let mut doc = self.spec.to_package_manifest_json();
-        doc["release"] = crate::RELEASE.into();
+        doc["release"] = crate::release().into();
         stamp_interface_schema_hashes(&mut doc);
         doc
     }
@@ -324,7 +324,7 @@ impl BuiltinPackage {
     /// All canvas tools (`@app.tool` entrypoints producing media or text) declared by this package.
     pub fn tools(&self) -> Vec<Tool> {
         let interface = self.interface();
-        let mut tools = tool::tools_of(self.package, crate::RELEASE, &interface, self.summary);
+        let mut tools = tool::tools_of(self.package, crate::release(), &interface, self.summary);
         let title = self.title();
         for t in &mut tools {
             t.package_title = title.clone();

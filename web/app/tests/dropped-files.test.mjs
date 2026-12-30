@@ -418,28 +418,15 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.deepEqual(await opened({ prompt: "<self.1> in ink" }), { prompt: "in ink" })
   })
 
-  it("brings back what a cancel ended, each as it was asked, whichever window asked for it", async () => {
-    const again = { tool: "minimax-h3/retake", fields: { video: "<self.1>" } }
-    const undone = async (...takes) => {
-      open({ ...card("shot", "a cat"), takes, making: takes.map(({ run }) => run) })
-      const offers = []
-      store.note = (_said, _error, offer) => offers.push(offer)
-      store.cancelRender("shot")
-      await settled()
-      offers.at(-1).action.run()
-      await settled()
-      return sent.splice(0)
-    }
-    assert.deepEqual(await undone({ id: "one", run: 12, with: again }), ["cancel shot", "render shot with minimax-h3/retake <self.1>"], "not the box's own words")
-    open({ ...card("shot", "a cat"), prefixes: [{ number: 1, id: "a", prefix: "aa", upscaling: [{ id: "up", run: 9, with: { ...again, of: "a" } }] }] })
-    const offers = []
-    store.note = (_said, _error, offer) => offers.push(offer)
+  it("keeps what a cancelled retake was asked with, and sends nothing by itself", async () => {
+    const tool = { id: "minimax-h3/retake", package: "minimax-h3", function: "retake", label: "Retake", makes: "video", fields: [{ field: "video", type: "slot", accept: "video", required: true }, { field: "prompt", type: "prompt" }], workflows: [{ function: "retake", makes: "video", keyword: "Retake", field: "video", kinds: ["video"], on_take: true }] }
+    const making = { tool: tool.id, fields: { video: "<self.1>", prompt: "The lantern goes out" } }
+    open({ ...card("shot", "a cat"), kind: "video", prefixes: [{ number: 1, id: "a", prefix: "aa" }], takes: [{ id: "one", run: 12, with: making }], making: [12] })
+    store.tools.set(new Map([[tool.id, tool]]))
     store.cancelRender("shot")
     await settled()
-    offers.at(-1).action.run()
-    await settled()
-    assert.deepEqual(sent.splice(0), ["cancel shot", "render shot with minimax-h3/retake <self.1>"], "an upscale is asked for again, and nothing else")
-    assert.deepEqual(await undone({ id: "one", run: 12 }, { id: "two", run: 13, with: again }), ["cancel shot", "render shot", "render shot with minimax-h3/retake <self.1>"])
+    assert.deepEqual(sent.splice(0), ["cancel shot"])
+    assert.deepEqual(store.asking.get().get(store.askingOf("shot", 1, tool.id))?.fields, { prompt: "The lantern goes out" })
   })
 
   it("Retry on a timeline makes the shots its button names, and nothing on its own", async () => {
@@ -889,5 +876,44 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.equal(pos()?.x, 0, "Canvas Undo reverts card move back to x=0")
     assert.equal(prompt(), "a wolf", "Canvas Undo must never clobber node-local prompt optimistically")
     await settled()
+  })
+})
+
+describe("The assets beside a Timeline", () => {
+  const one = (name, field, words, more) => ({ name, shown: { field }, words: `${name} ${words}`.toLowerCase(), at: 0, x: 0, y: 0, used: 0, ...more })
+  const all = [
+    one("Ferry", "video", "A small blue boat comes in", { at: 1, y: 300, used: 2 }),
+    one("Pier 10", "image", "Wood and rope", { at: 3, y: 0, x: 50 }),
+    one("Pier 9", "image", "", { at: 2, y: 0, x: 0 }),
+  ]
+  const every = { order: "newest", noVideos: false, noPictures: false, unused: false, width: 268 }
+  const names = async (typed, view) => (await vite.ssrLoadModule("/src/canvas/timeline/AssetsPanel.tsx")).listed(all, typed, { ...every, ...view }).map(({ name }) => name)
+  it("are found by their names and by the words they were made from", async () => {
+    assert.deepEqual(await names("boat"), ["Ferry"])
+    assert.deepEqual(await names("rope pier"), ["Pier 10"])
+    assert.deepEqual(await names("castle"), [])
+  })
+  it("are listed newest first, by name or as on the canvas, without what's left out", async () => {
+    assert.deepEqual(await names(""), ["Pier 10", "Pier 9", "Ferry"])
+    assert.deepEqual(await names("", { order: "name" }), ["Ferry", "Pier 9", "Pier 10"])
+    assert.deepEqual(await names("", { order: "canvas" }), ["Pier 9", "Pier 10", "Ferry"])
+    assert.deepEqual(await names("", { noPictures: true }), ["Ferry"])
+    assert.deepEqual(await names("", { unused: true }), ["Pier 10", "Pier 9"])
+  })
+})
+
+describe("The film of a Timeline", () => {
+  const of = (...clips) => ({ tracks: [{ clips: clips.map((clip) => (clip.startsWith("!") ? { clip: "<x>", missing: clip.slice(1) } : { clip: "<x>", sha256: clip })) }] })
+  const asset = (now, made, more) => ({ standing: "current", timeline: of(...now), prefixes: made ? [{ number: 1, main: {}, timeline: of("old") }, { number: 2, main: {}, timeline: of(...made) }, { number: 3, timeline: of("failed") }] : [], ...more })
+  const owed = async (...args) => (await vite.ssrLoadModule("/src/canvas/timeline/model.ts")).filmOwed(asset(...args))
+  it("is owed once a clip has a file its newest film is without", async () => {
+    assert.equal(await owed(["a", "!no version yet"], ["a", "!no version yet"]), "")
+    assert.equal(await owed(["a", "b"], ["a", "!no version yet"]), "a b")
+    assert.equal(await owed(["a"], undefined), "a")
+    assert.equal(await owed(["!no version yet"], undefined), "")
+  })
+  it("isn't owed while it's made, nor for a file that couldn't be read", async () => {
+    assert.equal(await owed(["a", "b"], ["a", "!no version yet"], { standing: "making" }), "")
+    assert.equal(await owed(["a", "b"], ["a", "!damaged"]), "")
   })
 })

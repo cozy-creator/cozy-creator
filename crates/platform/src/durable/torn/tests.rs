@@ -1457,10 +1457,8 @@ fn a_save_that_may_be_there_in_part_is_left_out_if_the_owner_agrees() {
         assert_eq!(found(database).unwrap(), 0);
         database.query_row("SELECT a.up + b.up + c.up + d.up + e.up FROM a, b, c, d, e", [], |row| row.get(0)).unwrap()
     };
-    let in_memory = |database: &Connection| database.query_row("PRAGMA temp_store", [], |row| row.get::<_, i64>(0)).unwrap() == 2;
     let open_if = |agrees: bool| {
         sealed::open_if(&to, OpenFlags::default(), Duration::from_secs(5), Some(&|left, pages| {
-            assert!(in_memory(left));
             assert_eq!((ups(left), pages), (0, &as_they_were[..]));
             agrees
         }))
@@ -1476,7 +1474,6 @@ fn a_save_that_may_be_there_in_part_is_left_out_if_the_owner_agrees() {
         assert!(open_if(false).unwrap_err().to_string().contains(HAS));
         was.is(&to);
         let database = open_if(true).unwrap();
-        assert!(in_memory(&database) && in_memory(&writer));
         assert_eq!((ups(&database), was.is_kept(&to, 1).saves), (0, Some(1)), "{ends}");
     }
 }

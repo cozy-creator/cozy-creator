@@ -193,7 +193,7 @@ use tokio::sync::{Notify, broadcast};
 use tracing::{info, warn};
 
 use crate::{
-    store::RunJournal,
+    store::{blocking, RunJournal},
     api::{Api, Refusal, parse},
     compaction::Room,
     placement::{self, Offer},
@@ -3656,17 +3656,6 @@ fn kept_files(doc: &Doc, lock: &Lock) -> BTreeSet<String> {
     kept
 }
 
-/// Runs blocking disk/SQLite work via `block_in_place` on a multi-thread Tokio runtime (preserving
-/// `tokio::task_local!` bindings such as `keyed::CLAIM` and `history::EDITING`), or directly otherwise.
-fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
-        }
-        _ => f(),
-    }
-}
-
 /// What's unread of the walk. Refused while a run that only that may know of is going, or its file has yet to land.
 fn kept_landed(api: &Api, project: &Project) -> Result<Vec<Value>, Refusal> {
     let walk = project.folder.walk_now().map_err(Refusal)?;
@@ -5783,7 +5772,9 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         true => files_bytes(&package, &renderer.function, &Value::Null, []),
         false => 0,
     };
-    let refused = request.as_ref().and_then(|request| placement::request_refused(&package.name, &renderer.function, "", request, &[]));
+    // A chat's request isn't whole here: what was said before is added as it's sent.
+    let talks = package.callable(&renderer.function).is_some_and(|callable| chat::prompt_of(&callable.request).is_some());
+    let refused = request.as_ref().filter(|_| !talks).and_then(|request| placement::request_refused(&package.name, &renderer.function, "", request, &[]));
     let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, named: false, scope, source: None, cost, preferred_machines: vec![], refused, rewrite: None, divider, here: vec![] };
     Ok((job, package))
 }
@@ -8726,7 +8717,9 @@ impl Walk {
                 name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved,
                 doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: None,
             };
-            if let Some(why) = self.refused_as_bound(&as_typed, &package, &maker.function, lock) {
+            // Not a chat that goes on from an answer: its question may be empty, and what it goes on from isn't there yet.
+            let goes_on = next.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|chat| chat.after.is_some());
+            if !goes_on && let Some(why) = self.refused_as_bound(&as_typed, &package, &maker.function, lock) {
                 return Err(Error::new(Kind::Validation, "invalid_request", why.message));
             }
             // A checkpoint that was chosen is never left for another one: what it can't make with it is said, and nothing is sent.

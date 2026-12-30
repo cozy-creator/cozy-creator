@@ -894,7 +894,7 @@ async fn down(State(api): State<Arc<Api>>) -> Result<Json<Down>, Refusal> {
 async fn status(State(api): State<Arc<Api>>) -> Result<Json<CalciferStatus>, Refusal> {
     let hub = crate::hub::origin(&api, None)?;
     Ok(Json(CalciferStatus {
-        version: ::api::VERSION.into(),
+        version: ::api::version().into(),
         os: std::env::consts::OS.into(),
         local_usable: platform::Os::CURRENT.local_inference(),
         signed_in: ::api::hub::DeviceKey::is_valid_on_disk(&hub.device_key(api.machines.hubs.home())),
@@ -932,7 +932,7 @@ async fn activity(State(api): State<Arc<Api>>, headers: axum::http::HeaderMap) -
     let here = own + local as usize;
     let asker = headers.get(PROCESS_HEADER).and_then(|value| value.to_str().ok()).unwrap_or_default();
     Ok(Json(CalciferActivity {
-        version: ::api::VERSION.into(),
+        version: ::api::version().into(),
         pages: api.activity.pages.load(Ordering::Relaxed),
         runs: u32::try_from(runs).unwrap_or(u32::MAX),
         here: u32::try_from(here).unwrap_or(u32::MAX),

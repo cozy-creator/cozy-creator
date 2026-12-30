@@ -926,7 +926,7 @@ fn child_package_call_source(
         Some(inst) => Source::Installation(inst.alias),
         None => {
             let (package, release) = match api::builtins::find(package) {
-                Some(builtin) => (builtin.package, api::RELEASE),
+                Some(builtin) => (builtin.package, api::release()),
                 None => (package, release.map_or("", str::trim)),
             };
             Source::Release {
@@ -3517,7 +3517,7 @@ impl Runs {
             public_root(entry)?;
             let src = Source::Release {
                 package: builtin.package.to_owned(),
-                release: api::RELEASE.to_owned(),
+                release: api::release().to_owned(),
                 digest: pinned_digest.unwrap_or_default(),
                 card: String::new(),
             };
@@ -6279,7 +6279,7 @@ mod model_need_tests {
         match klein_spec.source {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, api::RELEASE);
+                assert_eq!(release, api::release());
             }
             _ => panic!("expected Source::Release for unpinned _/flux.3-klein child"),
         }
@@ -6287,21 +6287,21 @@ mod model_need_tests {
         match child_package_call_source(None, "_/flux.3-klein", None) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, api::RELEASE);
+                assert_eq!(release, api::release());
             }
             _ => panic!("expected Source::Release for unpinned built-in child_package_call"),
         }
         match child_package_call_source(None, "flux.3-klein", Some("  ")) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, api::RELEASE);
+                assert_eq!(release, api::release());
             }
             _ => panic!("expected blank release on built-in alias to default to embedded release"),
         }
         match child_package_call_source(None, "_/flux.3-klein", Some("9.9.9")) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, api::RELEASE);
+                assert_eq!(release, api::release());
             }
             _ => panic!("a built-in is this Cozy's own, whatever release is asked"),
         }
@@ -6329,7 +6329,7 @@ mod model_need_tests {
         let pe = api::builtins::find("_/prompt-enhancer").expect("prompt-enhancer builtin");
         let pe_iface = pe.interface_value();
         let gen_pe = "4".repeat(32);
-        write_wasm_gen(&gen_pe, "_/prompt-enhancer", api::RELEASE, &pe_iface);
+        write_wasm_gen(&gen_pe, "_/prompt-enhancer", api::release(), &pe_iface);
         service
             .engine
             .bind_installation(Installation {
@@ -6337,7 +6337,7 @@ mod model_need_tests {
                 alias: "inst-pe".into(),
                 generation: gen_pe.clone(),
                 package: "_/prompt-enhancer".into(),
-                release: api::RELEASE.into(),
+                release: api::release().into(),
                 interface: serde_json::to_vec(&pe_iface).unwrap(),
                 ..Default::default()
             })
@@ -6397,7 +6397,7 @@ mod model_need_tests {
         match q35_spec.source {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/qwen3.5");
-                assert_eq!(release, api::RELEASE);
+                assert_eq!(release, api::release());
             }
             _ => panic!("expected Source::Release for _/qwen3.5 child"),
         }

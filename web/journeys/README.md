@@ -21,3 +21,7 @@ This guards against React's update-depth limit: an effect that sets state on eve
 ## Rewrite drawer check
 
 `COZY_UI_URL=http://127.0.0.1:8818 agent-run --mem 3G -- pnpm --dir web/journeys smoke:rewrite` checks a box's rewritten prompt in Focus: it's only read, one box can skip it, it goes when anything it was written from changes, each model has its own, and it waits for a mentioned box that isn't made. The rewriter's answers are stubbed, so nothing runs on a machine. It needs `ffmpeg`.
+
+## On GitHub, for a branch
+
+`gh workflow run journeys.yaml --ref rc/<x.y.z> -f ref=<branch>` runs the journeys that need no GPU, and `gh workflow run ci.yaml --ref rc/<x.y.z> -f ref=<branch>` the whole suite. They go on the RC and test the branch as it is pushed, so they read the RC's caches: a run on the branch can't, and takes 5 minutes longer or so. Only a change to one of the two workflows itself needs `--ref <branch>`, without `ref`.

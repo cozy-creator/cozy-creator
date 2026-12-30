@@ -1484,8 +1484,7 @@ video.preview.on {
 .here-side,
 .tool-groups,
 .browse,
-.here-under .takes,
-.take-name .chip {
+.here-under .takes {
   touch-action: none;
 }
 /* A press on a row that may be dragged selects no words. */
@@ -1547,18 +1546,6 @@ video.preview.on {
   border: 1px solid var(--ember);
   color: var(--ink);
   font-size: var(--title);
-}
-/* The take shown, as words mention it. */
-.take-name {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s2, 6px);
-  margin-bottom: var(--s3, 8px);
-}
-.take-name .chip {
-  border: 0;
-  font: inherit;
-  cursor: copy;
 }
 .block-label {
   font-size: var(--heading);
@@ -2239,18 +2226,15 @@ input.budget {
   height: 18px;
 }
 
-/* Drawers, and what floats over the canvas keeps clear of the rest by: the tools' width, the zoom's height, an open drawer's width as drawn,
-   and where what sits beside the tools starts. */
+/* Drawers, and what floats over the canvas keeps clear of the rest by: the tools' width, the zoom's height, an open drawer's width as drawn. */
 .shell {
   --drawer: 0px;
   --drawn: var(--drawer);
   --tools-w: calc(188px * var(--ui));
   --zoom-h: calc(28px * var(--ui));
-  --beside-tools: calc(24px + var(--tools-w));
+  /* The assistant's bar at the left edge, which the bell keeps clear of. */
+  --assistant: 0px;
   height: 100%;
-}
-.shell:has(> .tools.shut) {
-  --beside-tools: 8px;
 }
 .shell[data-drawer="normal"] {
   --drawer: 470px;
@@ -3066,10 +3050,10 @@ a.tab:hover {
   margin-top: 4px;
 }
 
-/* The tools, floating on the left: what you can make. */
+/* The tools, floating on the right, over the zoom: what you can make. */
 .tools {
   position: fixed;
-  left: 8px;
+  right: calc(8px * var(--ui));
   top: var(--top);
   max-height: calc(100vh - var(--top) - var(--zoom-h) - 20px);
   padding: 8px;
@@ -3081,6 +3065,7 @@ a.tab:hover {
   border-radius: var(--round2);
   overflow: hidden;
   z-index: 20;
+  transition: right 210ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .tools.shut {
   width: auto;
@@ -4769,6 +4754,10 @@ p.warn.slow {
 @media (min-width: 760px) {
   .shell:not([data-drawer="none"]) .zoom {
     right: calc(var(--drawn) + 16px);
+  }
+  /* Never out of the window: where there's no room beside it, the drawer lies over it. */
+  .shell:not([data-drawer="none"]) .tools {
+    right: min(calc(var(--drawn) + 16px), calc(100vw - var(--tools-w) - 8px));
   }
   .shell:not([data-drawer="none"]) .back-to-content {
     left: calc(50% - var(--drawn) / 2);

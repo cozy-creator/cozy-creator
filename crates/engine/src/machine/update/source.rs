@@ -236,7 +236,7 @@ impl Updates {
         cfg!(target_os = "linux")
             && self.lifecycle.as_ref().is_some_and(|l| !l.is_local())
             && self.dev()
-            && api::prerelease::dev(api::VERSION)
+            && api::prerelease::dev(api::version())
     }
 
     pub(super) fn build_source(
@@ -361,6 +361,7 @@ mod tests {
         ] {
             assert!(!allowed(name), "{name}");
         }
+        assert!(allowed(api::machine::DEV_BUILD_SETTINGS));
         assert!(allowed("crates/engine/src/machine/update.rs"));
         assert!(allowed("crates/tensorfs-tools/keeps.json"));
         assert!(allowed("crates/tensorfs/spec/selection.json"));

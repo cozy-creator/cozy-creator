@@ -228,6 +228,10 @@ export interface NodeUiState {
   readonly directorDraftPasted?: Pasted
   /** Target shot ID requested when jumping from a `Chat` diff chip back to the `Video` tab. */
   readonly focusedShotId?: string
+  /** The Timeline it was opened from, until Focus leaves it. */
+  readonly backTo?: NodeId
+  /** A Timeline's: where it was as one of its shots was opened. */
+  readonly leftAt?: { readonly clip: number; readonly frame: number }
   readonly preview?: { readonly url: string; readonly sha256?: string }
   readonly draftName?: string
   readonly aspect?: number

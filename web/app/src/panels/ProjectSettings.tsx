@@ -5,7 +5,7 @@ import type { Appearance } from "../api/calcifer"
 import { appearanceQuery, projectQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { useProjectId } from "../app/project"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { Copyable } from "../ui/Copyable"
 import { DrawerFrame } from "./Drawer"
 import { LeftoverFiles } from "./Leftovers"
@@ -56,7 +56,7 @@ function Look({ id, locked }: { id: string; locked: boolean }) {
     queries.setQueryData(["project", id], { ...state, appearance })
     client.setProjectAppearance(id, appearance).catch((error) => {
       void queries.invalidateQueries({ queryKey: ["project", id] })
-      say("Couldn't save how this project looks", error)
+      here("Couldn't save how this project looks", error)
     })
   }
   return (
@@ -95,9 +95,8 @@ function Delete({ id, path, joined = [] }: { id: string; path: string; joined?: 
     const { kept = [] } = await client.deleteProject(id)
     await queries.invalidateQueries({ queryKey: ["projects"] })
     navigate("/")
-    say(`Moved ${folderName(path)} to the ${trash}.`)
-    // Of no project: these outlive its notes.
-    for (const line of kept) say(line, undefined, { project: "" })
+    // Of no project: the one it was is gone.
+    if (kept.length) here(kept.join(" "), undefined, { project: "" })
   })
   return (
     <Section title="Delete">

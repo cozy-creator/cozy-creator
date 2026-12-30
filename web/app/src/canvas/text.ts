@@ -85,15 +85,18 @@ export function slotDisplayLabel(rawOrKey: string, fields?: readonly ToolField[]
   return words ? `${words.charAt(0).toUpperCase()}${words.slice(1).toLowerCase()}` : rawOrKey
 }
 
-/** A mention as a chip shows it: `<Self.2>` for references, `Edit · Name` for `<edit:name>`, and `<Slot label> · Name` for interface-driven slot mentions. The file keeps the name as typed. */
+/** A name after a keyword: `Pier`, and the box's own take 2 as `v2`, as its row calls it. */
+const takeWords = (name: string) => (/^self\.\d/i.test(name) ? `v${name.slice("self.".length)}` : `${name.charAt(0).toUpperCase()}${name.slice(1)}`)
+
+/** A mention as a chip shows it: `<Self.2>` for references, `Edit · Name` for `<edit:name>` (`Edit · v2` for the box's own take 2), and `<Slot label> · Name` for interface-driven slot mentions. The file keeps the name as typed. */
 export const chipWords = (name: string, fields?: readonly ToolField[]) => {
   const { role, rest } = splitRolePrefix(name)
   if (role.kind === "edit") {
-    return `Edit · ${rest.charAt(0).toUpperCase()}${rest.slice(1)}`
+    return `Edit · ${takeWords(rest)}`
   }
   if (role.kind === "slot") {
     const label = slotDisplayLabel(role.key, fields)
-    return `${label} · ${rest.charAt(0).toUpperCase()}${rest.slice(1)}`
+    return `${label} · ${takeWords(rest)}`
   }
   return `<${name.charAt(0).toUpperCase()}${name.slice(1)}>`
 }

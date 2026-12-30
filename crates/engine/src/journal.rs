@@ -215,8 +215,8 @@ impl ExecutorFacts {
     pub(crate) fn observed(pid: u32, runtime_version: String, tensorfs_version: String) -> Self {
         Self {
             pid, runtime_version, tensorfs_version,
-            engine_version: ::api::VERSION.into(),
-            engine_commit: Some(api::COMMIT.to_owned()),
+            engine_version: ::api::version().into(),
+            engine_commit: Some(api::commit().to_owned()),
             memory_limit_bytes: 0,
         }
     }

@@ -675,3 +675,33 @@ fn a_part_of_an_edit_shows() {
         assert!(stood >= 2, "edit {kind}: neither before nor after it");
     }
 }
+
+/// The check of a project with a box of several megabytes sorts it in memory, not in a file.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_box_is_sorted_in_memory() {
+    use rustix::fs::inotify::{CreateFlags, Reader, WatchFlags, add_watch, init};
+    const FIXTURE: &str = "COZY_SORT_FIXTURE";
+    // Where SQLite puts its temporary files is one process's: of its own here.
+    let Some(dir) = std::env::var_os(FIXTURE).map(std::path::PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("temporary")).unwrap();
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "project::db::tests::a_large_box_is_sorted_in_memory", "--nocapture"])
+            .env(FIXTURE, dir.path()).env("SQLITE_TMPDIR", dir.path().join("temporary")).output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        return;
+    };
+    let path = dir.join(DB);
+    let mut conn = current(&path);
+    let before = load(&conn, &path).unwrap();
+    let mut after = before.clone();
+    Arc::make_mut(&mut after.written).boxes[0].fields = ["prompt", "description", "text"].map(|field| (field.into(), serde_json::json!("harbour ".repeat(200_000)))).into();
+    commit(&mut conn, &path, &before, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
+    let seen = init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+    add_watch(&seen, dir.join("temporary"), WatchFlags::CREATE | WatchFlags::MODIFY).unwrap();
+    let written = || Reader::new(&seen, &mut [std::mem::MaybeUninit::uninit(); 4096]).next().is_ok();
+    assert!(integrity(&connect(&path, true).unwrap(), &path).unwrap().is_empty());
+    assert!(!written());
+    std::fs::write(dir.join("temporary").join("seen"), "").unwrap();
+    assert!(written());
+}

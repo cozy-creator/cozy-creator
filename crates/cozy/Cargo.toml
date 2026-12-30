@@ -24,6 +24,7 @@ dev-unpinned-kernels = ["strassen-kernels/dev-unpinned-kernels"]
 
 [dependencies]
 api.workspace = true
+build-stamp.workspace = true
 project-mount.workspace = true
 calcifer.workspace = true
 cli.workspace = true

@@ -4,7 +4,7 @@ import type { Asset } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { useTo } from "../app/project"
 import { Icon } from "../ui/Icon"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { type Signal, useSignal } from "../ui/signal"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { type Candidate, candidateKey, type Comparison, candidates, comparisonQuery, endOf, nominalFrame, readComparison, resolvePins, stepTime } from "./compare"
@@ -173,10 +173,10 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
                 setCopiedLink(true)
                 setTimeout(() => setCopiedLink(false), 1600)
               },
-              () => say(url),
+              () => here(url),
             )
           } else {
-            say(url)
+            here(url)
           }
         }}>{copiedLink ? "Copied" : "Copy link"}</button>
       </>}
@@ -191,7 +191,6 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
           return <figure key={key} hidden={Boolean(single && single !== key)} data-take={take.label}>
             <figcaption>
               <strong>{take.label}</strong>
-              {index === 0 && <span>Guide</span>}
               {take.approved && <span>Approved</span>}
               {index > 0 && <button type="button" className="iconb" aria-label={`Remove ${take.label} from comparison`}
                 onClick={() => change(takes.filter((item) => item !== take))}><Icon name="close" /></button>}

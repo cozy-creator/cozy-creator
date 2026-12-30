@@ -687,8 +687,10 @@ fn a_deletion_makes_no_other_file() {
     };
     store.projects_gone(&[("the-projects-id".into(), "/projects/film".into())]).unwrap();
     assert_eq!(others(), Default::default());
-    // One that keeps its temporary data in files is seen here.
+    // Nor does one that asks for files get any.
     Connection::open(&at).unwrap().execute_batch("PRAGMA temp_store = FILE; VACUUM").unwrap();
+    assert_eq!(others(), Default::default());
+    std::fs::write(dir.join("temporary").join("seen"), "").unwrap();
     assert!(!others().is_empty());
 }
 

@@ -1,0 +1,22 @@
+/** Never less than this is taken for what can be seen, however wide a drawer lies over it. */
+const LEAST = 320
+
+const boxOf = (selector: string) => {
+  const at = document.querySelector(selector)?.getBoundingClientRect()
+  return at?.width ? at : undefined
+}
+
+/** The part of the window that's the canvas's own: beside what always floats over its edges, the bar for adding boxes at the right and the bar at the
+ *  top. An open drawer isn't counted, as it comes and goes: a view fitted beside it would be another one without it. */
+export const room = () => ({
+  left: 0,
+  top: boxOf(".top")?.bottom ?? 0,
+  right: Math.max(LEAST, innerWidth - (boxOf(".tools")?.width ?? -8) - 8),
+})
+
+/** What of it can be seen now, clear of an open drawer: where something new is put, and what a zoom goes about. */
+export const seen = () => {
+  const own = room()
+  const drawer = boxOf(".drawer")
+  return drawer ? { ...own, right: Math.max(own.left + LEAST, Math.min(own.right, boxOf(".tools")?.left ?? drawer.left, drawer.left)) } : own
+}

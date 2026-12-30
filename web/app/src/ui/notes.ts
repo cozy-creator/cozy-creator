@@ -1,252 +1,135 @@
-import { signal } from "./signal"
-import { formatErrorNotice } from "./errorCopy"
+import { signal, tabShown } from "./signal"
 
-/** A line the page says: a file it couldn't take, a move that didn't land. What it offers is a button, never a command to run. */
+// Notices say what happened by itself, later, and could be missed: a run is done, a run failed, a rental is ready (docs/DESIGN.md, "Notices").
+// What a person does shows itself, and what's refused of it is said where they did it (`here.ts`). `happened` is the one way to make a notice.
+
+/** Where it happened: what a click on its notice opens. */
+export interface Place {
+  /** Its project; none: a machine's or Cozy's own. */
+  project?: string
+  /** What it's called now. */
+  name: () => string
+  /** Whether it's open: a box in Focus, a machine's drawer. */
+  isOpen: () => boolean
+  open: () => void
+}
+
+type Made = "image" | "video" | "audio" | "text"
+/** What can happen by itself. A sentence of its own (`why`) stands for one alone; of several, the notice says how many. */
+export type Happened = { at: Place } & (
+  | { what: "done"; kind: string; sha256?: string }
+  | { what: "failed"; why: string }
+  | { what: "unsent" | "deleted" | "installed"; why: string }
+  | { what: "ready" | "ended"; why?: string }
+  | { what: "downloaded" | "removed"; model: string }
+)
+
 export interface Note {
   id: number
   message: string
-  remedy?: string
-  /** Raw technical diagnostic text hidden behind a collapsible "Details" toggle on translated/technical errors. */
-  technical?: string
-  /** What it offers, for as long as it's up. */
-  action?: { label: string; run: () => void }
-  /** The other way on, beside `action` once it's opened: the one line has room for one. */
-  other?: { label: string; run: () => void }
-  /** An error's whole text, to copy and paste: every error the page says has it. */
-  copy?: string
-  /** A small picture of what it's about: a take's thumbnail, by its project and file (cl-937). */
-  picture?: { project: string; sha256: string }
-  /** The project this note belongs to, so locking/retiring an encrypted project purges it from history too. */
+  what: Happened["what"]
+  all: Happened[]
   project?: string
 }
 
-/** Notes the pointer is on. While it's on any, none goes: one gone from under it moves the rest, and the one reached for stays put. */
-export const held = new Set<number>()
-/** Live toasts whose inline Details section is expanded: held open until collapsed or dismissed. */
-export const expanded = new Set<number>()
-/** Note IDs whose action button has already been triggered: prevents duplicate execution during exit transitions. */
-const acted = new Set<number>()
+/** What each says stands nowhere else, so none of these is counted together with another. */
+const ALONE: readonly Happened["what"][] = ["unsent", "deleted", "installed"]
+/** How long one is up. It stays in the bell's list. */
+const UP_MS = 8_000
+export const KEPT = 100
+const MANY: Record<Made, string> = { image: "pictures", video: "videos", audio: "sounds", text: "texts" }
 
-export const notes = signal<Note[]>([])
-/** Every note this page has said, newest last (Paul, 11-16: "go back and read ones you missed"). Kept for the page's life, nowhere else. */
-export const past = signal<Note[]>([])
-/** IDs of notifications in `past` that have not yet been viewed (Paul, 2026-12-09). */
+/** Those that are up. */
+export const notes = signal<readonly Note[]>([])
+/** Every one of this page, newest last. Kept for the page's life, nowhere else. */
+export const past = signal<readonly Note[]>([])
+/** Those not looked at yet, by id. */
 export const unviewed = signal<ReadonlySet<number>>(new Set())
-/** Count of unviewed notifications; always synchronized with `unviewed.get().size`. */
-export const unread = signal(0)
-/** What's open over the notes: the history, or one note in full (`back`: Esc goes back to the history). */
-export const opened = signal<{ history: true } | { note: number; back: boolean } | null>(null)
+/** The open project: another's notices wait until it's open again. */
+export const noteProject = signal<string | undefined>(undefined)
+export const listing = signal(false)
+/** The pointer is on one: none goes from under it. */
+let held = false
 let last = 0
-let activeProject: string | undefined
 const timers = new Map<number, ReturnType<typeof setTimeout>>()
 
-/** Sets the currently open project so project-scoped notes created without an explicit `offer.project` are still tagged. */
-export function setNoteProject(project: string | undefined) {
-  activeProject = project
-}
-
-/** Every note goes by itself (Paul, 11-16): after this long, or `OFFERED_MS` with something to press. */
-const SAID_MS = 6_000
-const OFFERED_MS = 10_000
-export const KEPT = 100
-
-function setUnviewed(next: Set<number>) {
-  unviewed.set(next)
-  unread.set(next.size)
-}
-
-function clearTimer(id: number) {
-  const timer = timers.get(id)
-  if (timer !== undefined) {
-    clearTimeout(timer)
-    timers.delete(id)
-  }
-}
-
-export const isUnviewed = (id: number) => unviewed.get().has(id)
-
-export interface SayOffer {
-  action?: NonNullable<Note["action"]>
-  other?: Note["other"]
-  picture?: Note["picture"]
-  remedy?: string
-  technical?: string
-  copy?: string
-  project?: string
-}
-
-export function say(message: string, error?: unknown, offer?: SayOffer): number {
-  const formatted = error !== undefined && offer?.technical === undefined ? formatErrorNotice(message, error) : undefined
-  const text = formatted ? formatted.headline : message
-  const technical = offer?.technical ?? formatted?.technical
-  const remedy = offer?.remedy ?? formatted?.remedy
-  const copy = offer?.copy ?? formatted?.copy ?? technical
-  const project = offer?.project ?? offer?.picture?.project ?? activeProject
-  const id = ++last
-  const note: Note = { id, message: text, remedy, technical, action: offer?.action, other: offer?.other, copy, picture: offer?.picture, project }
-  const live = notes.get()
-  const overflow = live.length - 7
-  if (overflow > 0) {
-    for (const evicted of live.slice(0, overflow)) {
-      clearTimer(evicted.id)
-      held.delete(evicted.id)
-      expanded.delete(evicted.id)
+function words(all: Happened[]): string {
+  const [first] = all
+  const name = first.at.name()
+  const n = all.length
+  switch (first.what) {
+    case "done": {
+      if (n === 1) return `${name} is done`
+      const kinds = new Set(all.map((one) => (one as typeof first).kind))
+      return `${n} ${(kinds.size === 1 && MANY[first.kind as Made]) || "renders"} are done`
     }
+    case "failed":
+      return n === 1 ? first.why : `${n} renders failed`
+    case "unsent":
+    case "deleted":
+    case "installed":
+      return first.why
+    case "ready":
+      return n === 1 ? `${name} is ready` : `${n} machines are ready`
+    case "ended":
+      return n === 1 ? (first.why ?? `${name} has ended`) : `${n} machines have ended`
+    case "downloaded":
+      return n === 1 ? `${first.model} is downloaded on ${name}` : `${n} models are downloaded`
+    case "removed":
+      return n === 1 ? `${first.model} was removed from ${name} to make room` : `${n} models were removed to make room`
   }
-  notes.set([...live.slice(-7), note])
-  const nextPast = [...past.get().slice(1 - KEPT), note]
-  past.set(nextPast)
-  const kept = new Set(nextPast.map((item) => item.id))
-  const nextUnviewed = new Set<number>()
-  for (const existing of unviewed.get()) {
-    if (kept.has(existing)) nextUnviewed.add(existing)
-  }
-  nextUnviewed.add(id)
-  setUnviewed(nextUnviewed)
-  expire(id, offer?.action || technical ? OFFERED_MS : SAID_MS)
-  return id
 }
 
-/** Its time runs out after `ms`, unless the notes are held then: the pointer or the keys on one, its text selected, its Details expanded,
- *  or a note or the history open over them. Then it waits until they're let go. Auto-expiring hides the live toast without marking the notification viewed. */
-function expire(id: number, ms: number) {
-  clearTimer(id)
-  const timer = setTimeout(() => {
-    timers.delete(id)
-    if (!notes.get().some((note) => note.id === id)) return
-    const selected = typeof window !== "undefined" ? window.getSelection?.() : null
-    const inIt = Boolean(selected && !selected.isCollapsed && selected.anchorNode?.parentElement?.closest(`[data-note="${id}"]`))
-    const keys = Boolean(typeof document !== "undefined" && document.activeElement?.closest?.(".note-stack"))
-    if (opened.get() || notes.get().some((note) => held.has(note.id) || expanded.has(note.id)) || inIt || keys) expire(id, 1_000)
-    else dismiss(id)
-  }, ms)
-  timers.set(id, timer)
+/** Says that it happened, unless the person is watching it: it's open, and the page is in front. One of a kind that's still up says both. */
+export function happened(one: Happened): void {
+  if (tabShown.get() && one.at.isOpen()) return
+  const up = ALONE.includes(one.what) ? undefined : notes.get().find((note) => note.what === one.what && note.project === one.at.project)
+  const all = up ? [...up.all, one] : [one]
+  const note: Note = { id: up?.id ?? ++last, what: one.what, all, project: one.at.project, message: words(all) }
+  const other = (held: Note) => held.id !== note.id
+  notes.set([...notes.get().filter(other), note])
+  past.set([...past.get().filter(other), note].slice(-KEPT))
+  const kept = new Set(past.get().map(({ id }) => id))
+  unviewed.set(new Set([...unviewed.get(), note.id].filter((id) => kept.has(id))))
+  goes(note.id)
 }
 
-export function markViewed(id: number) {
-  const current = unviewed.get()
-  if (!current.has(id)) return
-  const next = new Set(current)
-  next.delete(id)
-  setUnviewed(next)
+/** It goes after its time, once the page is in front and nothing holds it. */
+function goes(id: number) {
+  clearTimeout(timers.get(id))
+  timers.set(id, setTimeout(() => (held || listing.get() || !tabShown.get() ? goes(id) : down(id)), UP_MS))
 }
 
-export function markAllViewed() {
-  if (unviewed.get().size === 0 && unread.get() === 0) return
-  setUnviewed(new Set())
-}
-
-export function dismiss(id: number, options?: { viewed?: boolean }): boolean {
-  clearTimer(id)
-  held.delete(id)
-  expanded.delete(id)
-  const current = notes.get()
-  const next = current.filter((note) => note.id !== id)
-  const existed = next.length !== current.length
-  if (existed) notes.set(next)
-  if (options?.viewed) markViewed(id)
-  return existed
-}
-
-/** Triggers a live toast's action at most once, guarding against rapid double-clicks during the exit animation. */
-export function runAction(note: Note, options?: { closeOpened?: boolean; other?: boolean }): boolean {
-  const offered = options?.other ? note.other : note.action
-  if (!offered || acted.has(note.id)) return false
-  if (!dismiss(note.id, { viewed: true })) return false
-  acted.add(note.id)
-  if (options?.closeOpened) close()
-  offered.run()
-  return true
-}
-
-/** Off the page and out of its history: a person took it out, or what it says didn't happen after all. */
-export function removePast(id: number) {
-  clearTimer(id)
-  held.delete(id)
-  expanded.delete(id)
-  acted.delete(id)
+function down(id: number) {
+  clearTimeout(timers.get(id))
+  timers.delete(id)
   notes.set(notes.get().filter((note) => note.id !== id))
-  past.set(past.get().filter((note) => note.id !== id))
+}
+
+export const hold = (on: boolean) => void (held = on)
+
+export function markViewed(...ids: number[]) {
+  unviewed.set(new Set([...unviewed.get()].filter((id) => !ids.includes(id))))
+}
+
+export function dismiss(id: number) {
+  down(id)
   markViewed(id)
-  const open = opened.get()
-  if (open && "note" in open && open.note === id) close()
 }
 
-export function clearHistory() {
-  for (const id of [...timers.keys()]) clearTimer(id)
-  held.clear()
-  expanded.clear()
-  acted.clear()
-  notes.set([])
-  past.set([])
-  markAllViewed()
-  const open = opened.get()
-  if (open && "note" in open) close()
+/** Off the page and out of the list. */
+export function remove(...ids: number[]) {
+  for (const id of ids) dismiss(id)
+  past.set(past.get().filter((note) => !ids.includes(note.id)))
 }
 
-/** Drops every live toast, history entry, unread count, and timer belonging to `project` (used when locking/retiring a project). */
-export function purgeProjectNotes(project: string) {
-  const purged = new Set<number>()
-  const curNotes = notes.get()
-  const nextNotes = curNotes.filter((note) => {
-    if (note.project === project) {
-      purged.add(note.id)
-      return false
-    }
-    return true
-  })
-  const curPast = past.get()
-  const nextPast = curPast.filter((note) => {
-    if (note.project === project) {
-      purged.add(note.id)
-      return false
-    }
-    return true
-  })
-  if (purged.size === 0) return
-  for (const id of purged) {
-    clearTimer(id)
-    held.delete(id)
-    expanded.delete(id)
-    acted.delete(id)
-  }
-  if (nextNotes.length !== curNotes.length) notes.set(nextNotes)
-  if (nextPast.length !== curPast.length) past.set(nextPast)
-  const curUnviewed = unviewed.get()
-  let removedUnviewed = false
-  const nextUnviewed = new Set<number>()
-  for (const id of curUnviewed) {
-    if (purged.has(id)) removedUnviewed = true
-    else nextUnviewed.add(id)
-  }
-  if (removedUnviewed) setUnviewed(nextUnviewed)
-  const open = opened.get()
-  if (open && "note" in open && purged.has(open.note)) close()
+/** What it's about, opened. */
+export function open(note: Note) {
+  held = false
+  listing.set(false)
+  dismiss(note.id)
+  note.all[0].at.open()
 }
 
-/** What its one line leaves out, beyond words cut short: technical diagnostics when separated, else the error's text past its message and remedy. */
-export const details = (note: Note) =>
-  note.technical ??
-  (note.copy
-    ?.split("\n")
-    .filter((line) => line !== note.message && line !== note.remedy)
-    .join("\n") ?? "")
-
-/** A note opens in full when its line can't show all of it: copyable error text, a remedy, technical details or a picture (or its words
- *  cut short, which the line measures). */
-export const hasMore = (note: Note) => Boolean(note.copy || note.remedy || note.technical || note.picture || details(note))
-
-export function openNote(id: number, back: boolean) {
-  held.clear()
-  markViewed(id)
-  opened.set({ note: id, back })
-}
-
-export function openHistory() {
-  held.clear()
-  opened.set({ history: true })
-}
-
-export function close() {
-  opened.set(null)
-}
+/** Nothing of `project` stays: it was locked. */
+export const purgeProjectNotes = (project: string) => remove(...past.get().filter((note) => note.project === project).map(({ id }) => id))

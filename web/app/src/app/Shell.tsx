@@ -7,7 +7,9 @@ import { TRIES } from "../api/client"
 import { DrawerFrame } from "../panels/Drawer"
 import { applyVaultLock, beginProjectLock, canLockVault, endProjectLock, isProjectLocking, lockingProjects, ProjectLocked, sayEnded, vaultKey, vaultQuery } from "../panels/ProjectVault"
 import { protectProjectView, privateProject } from "./view"
-import { say, setNoteProject } from "../ui/notes"
+import { Here } from "../ui/Here"
+import { here } from "../ui/inPlace"
+import { noteProject } from "../ui/notes"
 import { appearanceQuery, projectQuery, projectsQuery, projectViewQuery } from "../api/queries"
 import { CanvasHost } from "../canvas/CanvasHost"
 import { warningsOf } from "../canvas/graph"
@@ -137,7 +139,7 @@ function ProjectWarnings({ project, warnings }: { project: string | null; warnin
               <li key={message}>
                 {noHash(message)}
                 {project && id && (
-                  <button type="button" className="tb" onClick={() => void client.dismissWarning(project, id).catch((error) => say("Couldn't dismiss the warning", error))}>
+                  <button type="button" className="tb" onClick={() => void client.dismissWarning(project, id).catch((error) => here("Couldn't dismiss the warning", error))}>
                     Dismiss
                   </button>
                 )}
@@ -340,7 +342,7 @@ function NewProject() {
     const ask = asked.get()
     asked.set(null)
     rememberProject(queries, project)
-    for (const line of project.said ?? []) say(line)
+    if (project.said?.length) here(project.said.join(" "), undefined, { project: project.id })
     if (ask?.by === "drop") ask.resolve(project)
     else navigate(projectPath(project))
   }
@@ -492,8 +494,8 @@ export function Shell() {
   const privateEpoch = useSignal(privateViewEpoch)
   const id = useProjectId()
   useLayoutEffect(() => {
-    setNoteProject(id ?? undefined)
-    return () => setNoteProject(undefined)
+    noteProject.set(id ?? undefined)
+    return () => noteProject.set(undefined)
   }, [id])
   const making = useSignal(asked)
   // A project opened: what the + asked for is put away.
@@ -595,7 +597,7 @@ export function Shell() {
   const lockProject = useCallback(async () => {
     if (!id || isProjectLocking(id)) return
     if (outbox.owed.get().count > 0) {
-      say("Wait for your edits and uploads to finish saving, then lock it.")
+      here("Wait for your edits and uploads to finish saving, then lock it.")
       return
     }
     const targetId = id
@@ -605,7 +607,7 @@ export function Shell() {
       const answer = await client.vaultChange(targetId, { action: "lock" })
       await applyVaultLock(queries, bridge, retireProject, targetId, epoch, answer)
     } catch (error) {
-      say("Couldn't lock project", error)
+      here("Couldn't lock project", error)
       void queries.invalidateQueries({ queryKey: vaultKey(targetId) })
     } finally {
       endProjectLock(targetId)
@@ -804,6 +806,7 @@ export function Shell() {
       </AnimatePresence>
       {!handle?.drawer && readable && outlet}
       {readable && <Notes />}
+      {readable && <Here project={id} />}
     </div>
     </ProjectReadableProvider>
   )

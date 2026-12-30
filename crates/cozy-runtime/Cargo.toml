@@ -12,10 +12,6 @@ name = "cozy_runtime"
 path = "src/lib.rs"
 
 [[bin]]
-name = "cozy-runtime"
-path = "src/main.rs"
-
-[[bin]]
 name = "bench_ulysses"
 path = "src/bin/bench_ulysses.rs"
 

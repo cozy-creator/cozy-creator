@@ -1118,7 +1118,7 @@ impl Runs {
             entrypoints.sort();
             let functions = crate::estimate::functions(&self.service, &installed, &entrypoints);
             let release = match record.builtin() {
-                true => api::RELEASE.to_owned(),
+                true => api::release().to_owned(),
                 false => installed.release,
             };
             environments.push(v1::Environment {

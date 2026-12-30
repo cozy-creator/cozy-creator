@@ -213,7 +213,7 @@ fn a_render_waits_for_room_for_its_rewriter() {
 #[test]
 fn a_render_that_its_package_wont_make_ends_with_its_words() {
     deep(async {
-        crate::runs::tests::ltx_makes_no_20_seconds();
+        crate::runs::tests::packages_are_asked();
         let root = tempfile::tempdir().unwrap();
         let (api, project) = room_for_10(root.path()).await;
         fit::weighs(&api.machines.hubs.default_origin(), "lightricks/ltx-2.5@0.2.0", 38 * GB);

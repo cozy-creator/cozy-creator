@@ -53,6 +53,7 @@ function write(key: string, value: unknown) {
 }
 
 const TOOLS_KEY = "cozy.tools-shut"
+const ASSETS_KEY = "cozy.timeline-assets"
 const NSFW_KEY = "cozy.show-nsfw"
 
 /** The global Settings preference starts on; an explicitly saved false remains off. */
@@ -62,6 +63,22 @@ export const saveShowNsfw = (shown: boolean) => write(NSFW_KEY, shown)
 
 export const loadToolsShut = () => read<boolean>(TOOLS_KEY) === true
 export const saveToolsShut = (shut: boolean) => write(TOOLS_KEY, shut)
+
+/** Whether a Timeline shows the project's assets beside it: until they're folded away. */
+export const loadAssetsOpen = () => read<boolean>(ASSETS_KEY) !== false
+export const saveAssetsOpen = (open: boolean) => write(ASSETS_KEY, open)
+
+/** How a project's assets are listed beside a Timeline, while the tab is open. */
+export interface AssetsView {
+  order: "newest" | "name" | "canvas"
+  noVideos: boolean
+  noPictures: boolean
+  unused: boolean
+  width: number
+}
+const assetsViews = new Map<string | null, AssetsView>()
+export const loadAssetsView = (id: string | null): AssetsView => assetsViews.get(id) ?? { order: "newest", noVideos: false, noPictures: false, unused: false, width: 268 }
+export const saveAssetsView = (id: string | null, view: AssetsView) => void assetsViews.set(id, view)
 
 export const loadViewport = (id: string | null) => id ? views.get(id)?.viewport ?? null : null
 export const saveViewport = (id: string, viewport: Viewport) => updateProjectView(id, { viewport })

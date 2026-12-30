@@ -473,7 +473,7 @@ async fn subscribe(api: Arc<Api>, scope: Scope, page: bool) -> Watch {
     let showing = all.then(|| Showing::new(page, replay_tx));
     let gpus = all.then(crate::gpu_use::readings);
     let id = showing.as_ref().map(|showing| showing.0.clone()).unwrap_or_else(stream_id);
-    let hello = StreamEvent::Hello { version: ::api::VERSION.into(), stream: id };
+    let hello = StreamEvent::Hello { version: ::api::version().into(), stream: id };
     Watch {
         showing,
         pending: VecDeque::from([hello]),

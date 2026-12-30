@@ -3,7 +3,7 @@ import { createPortal } from "react-dom"
 import type { Tool, ToolField } from "../api/calcifer"
 import type { Media } from "../types"
 import { Icon } from "../ui/Icon"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { isAutoTool, lookupTool } from "./autoRoute"
@@ -291,8 +291,10 @@ function ChoiceField(props: Drawn) {
   const options = withHeld(listed, held)
   const at = options.findIndex((option) => JSON.stringify(option) === JSON.stringify(held))
   const unset = field.placeholder ?? "Auto"
-  const unsetChoice = field.auto && automatic === undefined
-  if (options.length + Number(unsetChoice) <= 4) {
+  // One that needn't be chosen says Auto, not nothing.
+  const unsetChoice = automatic === undefined && (field.auto || (!field.required && field.default == null))
+  // Side by side only where the tool says whether it has Auto: a panel's narrow, and a menu fits everywhere.
+  if (field.auto !== undefined && options.length + Number(unsetChoice) <= 4) {
     return (
       <div className="slide" role="radiogroup" aria-label={label}>
         <span className="ctl-name">{field.label}</span>
@@ -400,7 +402,7 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
   const take = (mentions: string[]) => {
     const fresh = mentions.filter((one) => baseOf(one) !== name)
     const why = fresh.map(refusal).find(Boolean)
-    if (why) return void say(why)
+    if (why) return void here(why)
     if (fresh.length) write(field.multiple ? [...held, ...fresh] : fresh.slice(-1))
   }
   useClosesInPlace(
