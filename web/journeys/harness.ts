@@ -182,6 +182,7 @@ export class PageHealthGuard {
   readonly pageErrors: string[] = []
   readonly http5xx: string[] = []
   private expected = new Set<string>()
+  private readonly once: { method: string; path: RegExp; status: number; told: boolean; logged: boolean }[] = []
 
   constructor(private readonly page: Page) {
     // Bridge DOM SecurityPolicyViolationEvents into console.error so CSP blocks (including
@@ -197,6 +198,8 @@ export class PageHealthGuard {
       if (msg.type() === "error") {
         // What Chromium says of a refused request doesn't name it.
         const { url } = msg.location()
+        const once = this.once.find((one) => !one.logged && msg.text().includes(`status of ${one.status}`) && one.path.test(URL.parse(url)?.pathname ?? ""))
+        if (once) return void (once.logged = true)
         const text = msg.text().startsWith("Failed to load resource") ? `${msg.text()} ${url}` : msg.text()
         if (![...this.expected].some((expected) => text.includes(expected))) {
           this.consoleErrors.push(text)
@@ -213,6 +216,8 @@ export class PageHealthGuard {
       this.pageErrors.push(String(err))
     })
     page.on("response", (res) => {
+      const once = this.once.find((one) => !one.told && res.status() === one.status && res.request().method() === one.method && one.path.test(new URL(res.url()).pathname))
+      if (once) return void (once.told = true)
       if (res.status() >= 500 && !(res.status() === 503 && this.expected.has(NO_ANSWER))) {
         this.http5xx.push(`${res.status()} ${res.request().method()} ${res.url()}`)
       }
@@ -230,6 +235,11 @@ export class PageHealthGuard {
   /** Temporarily permit requests that reach no Calcifer, or one on its way out (503), as it restarts. */
   expectNoAnswer<T>(fn: () => Promise<T>): Promise<T> {
     return this.expecting(NO_ANSWER, () => this.expecting("status of 503", fn))
+  }
+
+  /** Permit this answer to this request, once, whenever it comes: for one the runner can't answer otherwise, as it has no model. */
+  expectOnce(method: string, path: RegExp, status: number): void {
+    this.once.push({ method, path, status, told: false, logged: false })
   }
 
   private async expecting<T>(text: string, fn: () => Promise<T>): Promise<T> {
