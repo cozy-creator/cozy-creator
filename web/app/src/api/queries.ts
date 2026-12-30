@@ -341,6 +341,21 @@ export function applyRunsToLists(
   }
 }
 
+/** Whether the Hub has a model that isn't installed yet. */
+export const moreModelsQuery = (client: Client) =>
+  queryOptions({
+    // With the lists it's of: what reads those again reads this again.
+    queryKey: ["tools-browse", "any"],
+    queryFn: async ({ signal }) => {
+      for (let offset = 0; ; offset += 50) {
+        const page = await client.browseTools("", 50, signal, offset)
+        if (page.packages.some((found) => found.wasm && !found.builtin && !found.installed)) return true
+        if (page.older <= 0 || !page.packages.length) return false
+      }
+    },
+    staleTime: 60_000,
+  })
+
 /** Who is signed in. Not over a channel, which has no account. */
 export const accountQuery = (client: Client) =>
   queryOptions({

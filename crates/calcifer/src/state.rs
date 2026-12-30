@@ -554,6 +554,11 @@ impl Store {
     pub(crate) fn project_locked(&self, id: &str, path: &Path) -> Result<()> {
         let path = folder(path);
         let was = self.unlocked_by(|one| one.id == id && one.path != path);
+        // Open in another folder, it keeps its id there: this one is known by its folder alone.
+        if was.as_ref().is_some_and(|was| crate::project::vault::open_at(Path::new(&was.path), id)) {
+            self.unlocked().retain(|one| one.path != path);
+            return self.stands_in("", &path, None);
+        }
         self.unlocked().retain(|one| one.id != id && one.path != path);
         if let Some(was) = was { self.project_moved(Path::new(&was.path), Path::new(&path))?; }
         self.stands_in(id, &path, None)

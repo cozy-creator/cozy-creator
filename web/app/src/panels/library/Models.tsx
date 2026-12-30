@@ -314,30 +314,35 @@ export function ModelDrawer() {
         </Section>
       )}
       {data && <Section title="Download">
-        <div className="row center">
-          <select className="field" aria-label="Release" value={release} onChange={(event) => setRelease(event.target.value)}>
-            <option value="">Newest release</option>
-            {data.releases.map((row) => (
-              <option key={row.version} value={row.version}>
-                {row.version}
-              </option>
-            ))}
-          </select>
-          <select className="field" aria-label="Precision" value={lane} onChange={(event) => setLane(event.target.value)}>
-            <option value="">Best for the machine</option>
-            {lanes.map((held) => (
-              <option key={held} value={held}>
-                {held}
-              </option>
-            ))}
-          </select>
-        </div>
         <OnMachine
           body={{ model, ...(lane ? { lane } : {}) }}
           label="Download"
           quote={(body) => client.jobQuote("cozy/model_download", body)}
           ask={(body, key) => client.job("cozy/model_download", body, key)}
           onDone={follow}
+          fold={{
+            label: "Choose the version and the machine",
+            children: (
+              <div className="row center">
+                <select className="field" aria-label="Release" value={release} onChange={(event) => setRelease(event.target.value)}>
+                  <option value="">Newest release</option>
+                  {data.releases.map((row) => (
+                    <option key={row.version} value={row.version}>
+                      {row.version}
+                    </option>
+                  ))}
+                </select>
+                <select className="field" aria-label="Precision" value={lane} onChange={(event) => setLane(event.target.value)}>
+                  <option value="">Best for the machine</option>
+                  {lanes.map((held) => (
+                    <option key={held} value={held}>
+                      {held}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ),
+          }}
         />
       </Section>}
       {data && !data.kept && <Section title="Releases"><Releases detail={data} signedIn={signedIn} onDone={again} /></Section>}

@@ -218,8 +218,6 @@ export function Account() {
       "tools-browse",
       "models",
       "model",
-      "datasets",
-      "dataset",
     ]) {
       void queries.invalidateQueries({ queryKey: [key] })
     }

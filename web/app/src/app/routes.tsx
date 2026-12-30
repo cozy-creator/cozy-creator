@@ -5,8 +5,6 @@ import { Shell } from "./Shell"
 import { ProjectRoute } from "./project"
 
 const Account = lazy(() => import("../panels/Account").then((m) => ({ default: m.Account })))
-const Datasets = lazy(() => import("../panels/library/Datasets").then((m) => ({ default: m.Datasets })))
-const DatasetDrawer = lazy(() => import("../panels/library/Datasets").then((m) => ({ default: m.DatasetDrawer })))
 const Files = lazy(() => import("../panels/Files").then((m) => ({ default: m.Files })))
 const Models = lazy(() => import("../panels/library/Models").then((m) => ({ default: m.Models })))
 const ModelDrawer = lazy(() => import("../panels/library/Models").then((m) => ({ default: m.ModelDrawer })))
@@ -48,8 +46,6 @@ const drawers: RouteObject[] = [
   drawer("packages", <Packages />, "wide"),
   drawer("models", <Models />, "wide"),
   drawer("models/:name", <ModelDrawer />, "wide"),
-  drawer("datasets", <Datasets />, "wide"),
-  drawer("datasets/:name", <DatasetDrawer />, "wide"),
   drawer("account", <Account />),
   drawer("projects", <Projects />),
   drawer("settings", <Settings />),

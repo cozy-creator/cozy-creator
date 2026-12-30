@@ -2018,8 +2018,11 @@ input.budget::placeholder {
 .onmachine > .row > .field {
   flex: none;
 }
-.onmachine > .row > .tb {
+.onmachine > .row > .tb:not(:only-child) {
   margin-left: auto;
+}
+.onmachine > .sect .row + .row {
+  margin-top: 8px;
 }
 .run {
   display: inline-flex;

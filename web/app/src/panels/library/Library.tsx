@@ -1,24 +1,34 @@
+import { useQuery } from "@tanstack/react-query"
 import type { ReactNode } from "react"
-import { Link } from "react-router-dom"
+import { Link, useSearchParams } from "react-router-dom"
+import { moreModelsQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useTo } from "../../app/Shell"
-import { useSignedIn } from "../common"
+import { useDevMode, useSignedIn } from "../common"
 import { DrawerFrame } from "../Drawer"
 
-/** The wide drawer's frame, Installations (Paul, 11-16): Packages, Models, and Datasets. */
-export function LibraryFrame({ on, title, back, children }: { on: "packages" | "models" | "datasets"; title?: string; back?: string; children: ReactNode }) {
+/** The wide drawer's frame, Models: those installed, more to install, and LoRAs and checkpoints. */
+export function LibraryFrame({ on, title, back, children }: { on: "packages" | "models"; title?: string; back?: string; children: ReactNode }) {
   const to = useTo()
+  const [params] = useSearchParams()
+  const browsing = params.get("tab") === "browse"
+  const { client } = useConnection()
+  // A package of one's own is installed there too.
+  const dev = useDevMode()
+  const { data: more } = useQuery(moreModelsQuery(client))
   return (
-    <DrawerFrame title={title ?? "Installations"} back={back}>
+    <DrawerFrame title={title ?? "Models"} back={back}>
       <div className="row tabs">
-        <Link className={`tab ${on === "packages" ? "on" : ""}`} to={to("packages")}>
-          Packages
+        <Link className={`tab ${on === "packages" && !browsing ? "on" : ""}`} to={to("packages")}>
+          Installed
         </Link>
+        {(more || dev || browsing) && (
+          <Link className={`tab ${browsing ? "on" : ""}`} to={`${to("packages")}?tab=browse`}>
+            More models
+          </Link>
+        )}
         <Link className={`tab ${on === "models" ? "on" : ""}`} to={to("models")}>
-          Models
-        </Link>
-        <Link className={`tab ${on === "datasets" ? "on" : ""}`} to={to("datasets")}>
-          Datasets
+          LoRAs and checkpoints
         </Link>
       </div>
       {children}

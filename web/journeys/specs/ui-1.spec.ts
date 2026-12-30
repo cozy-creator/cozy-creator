@@ -32,14 +32,13 @@ test("UI-1: Cold Start -> Encrypted Create -> Recovery Key Gate -> Clean PixiJS 
     await page.locator('button.ptab.add[aria-label="New project"]').click()
     await expect(modal).toBeVisible()
 
-    // 3. Fill scratch folder path (encrypted default checkbox stays unchecked!)
+    // 3. Fill scratch folder path (encrypted unless somebody unticks it)
     const folderInput = modal.locator('input[aria-label="New project\'s folder"]')
     await folderInput.click()
     await page.keyboard.press("ControlOrMeta+a")
     await page.keyboard.type(projectDir)
 
-    const unencryptedBox = modal.getByLabel("Create without encryption")
-    await expect(unencryptedBox).not.toBeChecked()
+    await expect(modal.getByLabel("Encrypt this project")).toBeChecked()
 
     const passInputs = modal.locator('input[type="password"]')
     await expect(passInputs).toHaveCount(2)

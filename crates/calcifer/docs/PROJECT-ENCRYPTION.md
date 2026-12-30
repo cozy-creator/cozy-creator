@@ -2,7 +2,7 @@
 
 All projects use canonical Automerge state inside `project.db`; media stay separate files.
 New projects are encrypted by default. Encryption remains optional: explicitly choose ordinary
-storage with `cozy new --unencrypted <directory>` or the WebUI's “Create without encryption”. Ordinary
+storage with `cozy new --unencrypted <directory>` or by unticking “Encrypt this project” in the WebUI. Ordinary
 projects need no account, password or mount driver. Existing projects keep their current storage.
 Multiplayer, encrypted hosted backup and trusted collaboration hosting are later phases.
 

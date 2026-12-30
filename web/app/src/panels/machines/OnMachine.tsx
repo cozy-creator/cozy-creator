@@ -34,6 +34,7 @@ export function OnMachine<Body extends object, Answer>({
   ask,
   onDone,
   children,
+  fold,
 }: {
   body: Body
   label: string
@@ -42,6 +43,8 @@ export function OnMachine<Body extends object, Answer>({
   ask: (ask: Body & Placed, key: string) => Promise<Answer>
   onDone: (answer: Answer) => void
   children?: ReactNode
+  /** Where it goes is folded under `label`, with what else can be chosen: without a choice, the button alone does. */
+  fold?: { label: string; children: ReactNode }
 }) {
   const { client, status } = useConnection()
   const to = useTo()
@@ -96,35 +99,48 @@ export function OnMachine<Body extends object, Answer>({
   useReloadHold(Boolean(current) || busy || (sent.current?.asked === asked && lost(sending.error)))
   const blocked = disabled || busy || (isNew(on) && Boolean(stated) && !stated?.quote.agreed)
 
+  const pick = (
+    <>
+      <label className="check">
+        Machine
+        <select
+          className="field"
+          aria-label="Machine"
+          value={on}
+          onChange={(event) => {
+            setChosen(event.target.value)
+            setGpus(fewest(cardAt(skus, event.target.value)))
+          }}
+        >
+          <option value="">Cozy picks</option>
+          {status.local_usable && <option value="local">This computer</option>}
+          {machines
+            .filter((machine) => machine.kind !== "local")
+            .map((machine) => (
+              <option key={machine.name} value={machine.name}>
+                {[called(machine), gpusWords(machine), machine.rental && `${usdAnHour(machine.rental.usd_micros_per_hour)}/h`, machine.state === "booting" && "starting up"].filter(Boolean).join(" · ")}
+              </option>
+            ))}
+          {machines.length > 1 && <option value="any">Any of these</option>}
+          {signedIn && <NewOptions skus={skus} />}
+        </select>
+      </label>
+      <GpuCount sku={cardAt(skus, on)} gpus={gpus} onChange={(count) => setGpus(counted(count))} />
+    </>
+  )
+  const rent = !signedIn && !client.transport.channel && (
+    <p className="muted">
+      <Link className="more" to={to("account")}>
+        Sign in
+      </Link>{" "}
+      to rent a machine for this.
+    </p>
+  )
+
   return (
     <div className="onmachine">
       <div className="row center">
-        <label className="check">
-          Machine
-          <select
-            className="field"
-            aria-label="Machine"
-            value={on}
-            onChange={(event) => {
-              setChosen(event.target.value)
-              setGpus(fewest(cardAt(skus, event.target.value)))
-            }}
-          >
-            <option value="">Cozy picks</option>
-            {status.local_usable && <option value="local">This computer</option>}
-            {machines
-              .filter((machine) => machine.kind !== "local")
-              .map((machine) => (
-                <option key={machine.name} value={machine.name}>
-                  {[called(machine), gpusWords(machine), machine.rental && `${usdAnHour(machine.rental.usd_micros_per_hour)}/h`, machine.state === "booting" && "starting up"].filter(Boolean).join(" · ")}
-                </option>
-              ))}
-            {machines.length > 1 && <option value="any">Any of these</option>}
-            {signedIn && <NewOptions skus={skus} />}
-          </select>
-        </label>
-        <GpuCount sku={cardAt(skus, on)} gpus={gpus} onChange={(count) => setGpus(counted(count))} />
-        <span className="sp" />
+        {!fold && <>{pick}<span className="sp" /></>}
         {children}
         {needsPrice ? (
           <button type="button" className="tb" disabled={disabled || busy} onClick={price}>
@@ -136,14 +152,14 @@ export function OnMachine<Body extends object, Answer>({
           </button>
         )}
       </div>
-      {!signedIn && !client.transport.channel && (
-        <p className="muted">
-          <Link className="more" to={to("account")}>
-            Sign in
-          </Link>{" "}
-          to rent a machine for this.
-        </p>
-      )}
+      {fold ? (
+        <details className="sect">
+          <summary>{fold.label}</summary>
+          {fold.children}
+          <div className="row center">{pick}</div>
+          {rent}
+        </details>
+      ) : rent}
       {stated && <QuoteNotes quote={stated} />}
       {pricing.error && isHubUnavailable(pricing.error) ? (
         <div className="failure" role="alert">

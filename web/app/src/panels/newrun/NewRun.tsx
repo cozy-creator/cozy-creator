@@ -270,7 +270,7 @@ function Asking({ target, resolved, id, startInput, asked }: { target: string; r
   )
 }
 
-/** A function, from a package, a typed name, Installations, or a run being run again. */
+/** A function, from a package, a typed name, Models, or a run being run again. */
 export function NewRun() {
   const { client } = useConnection()
   const id = useProjectId()!

@@ -179,6 +179,9 @@ function LockAfter({ label, value, choices, onChange }: { label: string; value: 
   )
 }
 
+/** Said where a project is encrypted, before anything of it is shown: an ordinary window keeps what it showed. */
+export const PrivateWindow = () => <p>Open an encrypted project only in the private window that <code>cozy open</code> opens.</p>
+
 /** A new passphrase, typed twice. */
 export function NewPassphrase({ label = "Passphrase", passphrase, confirmation, onPassphrase, onConfirmation, disabled = false }: { label?: string; passphrase: string; confirmation: string; onPassphrase: (value: string) => void; onConfirmation: (value: string) => void; disabled?: boolean }) {
   return (
@@ -360,6 +363,7 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
       {!status.encrypted ? (
         <form className="stack" onSubmit={(event) => submit(event, "encrypt")}>
           <p className="warn">Once the encrypted copy is verified, Cozy removes the unencrypted project. Other unencrypted copies made earlier, backups and shared cache copies aren't erased. Remove or secure those yourself.</p>
+          <PrivateWindow />
           {passwordControls}
           {timeoutControls}
           <button className="tb primary" type="submit" disabled={ask.busy || !passphrase || passphrase !== confirmation || pending.count > 0}>Encrypt project</button>
@@ -375,7 +379,6 @@ export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: b
         unlockForm
       ) : (
         <>
-          <p>Open an encrypted project only in the private window that <code>cozy open</code> opens.</p>
           {pending.count > 0 && <p className="muted">Wait for your edits and uploads to finish saving, then lock it.</p>}
           <button className="tb" type="button" disabled={ask.busy || lockingHere || pending.count > 0} onClick={() => void change("lock")}>Lock project</button>
           {!once && <>
