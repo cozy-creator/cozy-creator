@@ -24,12 +24,12 @@ use crate::{
 
 /// Whether this cozy is a dev build (the RC's `0.26.0-dev+g…`, a release's `+dev.g…`): no release of it to fetch.
 pub(crate) fn dev_build() -> bool {
-    ::api::prerelease::dev(::api::VERSION)
+    ::api::prerelease::dev(::api::version())
 }
 
 /// Whether this cozy is the open RC's dev version (`0.26.0-dev+g…`, cl-976): a minor no release or worker image is on yet.
 pub(crate) fn rc_version() -> bool {
-    ::api::RELEASE.contains('-')
+    ::api::release().contains('-')
 }
 
 /// This very `cozy`, held as a file an update stages (`--engine <path>`): what a machine of this computer's platform runs to be on
@@ -40,7 +40,7 @@ async fn this_build() -> Result<DevBuild, Error> {
     let digest = tokio::task::spawn_blocking(move || crate::runs::files::hold(&std::fs::read(&exe).map_err(unreadable)?))
         .await
         .map_err(|e| Error::internal("cozy_unreadable", e.to_string()))??;
-    Ok(DevBuild { sha256: digest, name: "cozy".into(), version: Some(::api::VERSION.into()) })
+    Ok(DevBuild { sha256: digest, name: "cozy".into(), version: Some(::api::version().into()) })
 }
 
 /// Whether releases `a` and `b` share a major and minor.
@@ -86,7 +86,7 @@ fn hub_update_components(
 /// `pod runs Cozy 0.29.0, and this computer 0.30.0`: their builds too, where both are one release.
 fn both_versions(name: &str, version: &str) -> String {
     let release = version.split('+').next().unwrap_or(version);
-    let (there, here) = if release == ::api::RELEASE { (version, ::api::VERSION) } else { (release, ::api::RELEASE) };
+    let (there, here) = if release == ::api::release() { (version, ::api::version()) } else { (release, ::api::release()) };
     format!("{name} runs Cozy {there}, and this computer {here}")
 }
 
@@ -107,7 +107,7 @@ impl Before {
     }
 
     pub(crate) fn as_it_is(name: &str, version: &str, why: &str) -> Self {
-        if !older_minor(version, ::api::RELEASE) {
+        if !older_minor(version, ::api::release()) {
             return Self::Nothing;
         }
         let why = why.trim_end_matches('.');
@@ -121,7 +121,7 @@ impl Before {
 /// which only they update, so its command isn't quoted: a quoted one is for this computer ([`commands`]).
 pub(crate) fn other_version(package: &str, name: &str, version: &str, peer: bool, reason: &mut wire::Reason) {
     let said = match reason.code.as_str() {
-        _ if version == ::api::VERSION => return,
+        _ if version == ::api::version() => return,
         "invalid_request" | "invalid_entrypoint" => reason.message.trim_end_matches('.').to_owned(),
         // It asked the Hub, which has no built-in.
         "package_absent" | "release_absent" => {
@@ -130,7 +130,7 @@ pub(crate) fn other_version(package: &str, name: &str, version: &str, peer: bool
         }
         _ => return,
     };
-    let is = match (::api::update::newer(version, ::api::VERSION), ::api::update::newer(::api::VERSION, version)) {
+    let is = match (::api::update::newer(version, ::api::version()), ::api::update::newer(::api::version(), version)) {
         (true, _) => "newer",
         (_, true) => "older",
         _ => "of another build",
@@ -180,7 +180,7 @@ impl Machines {
         if frame.node.has_capability(::api::machine::node_cap::FIXED_BUILD) {
             return Ok(Before::Nothing);
         }
-        let own = ::api::RELEASE;
+        let own = ::api::release();
         let held = self.held_by_hand(name).is_some();
         if !held && self.follows(name).is_some() && !crate::rc::on_rc(&frame.node.version) {
             return Ok(self.bootstrap_rc(name, &frame).await);
@@ -831,19 +831,19 @@ mod tests {
             let next = if reason.next.is_empty() { commands(&reason.message) } else { reason.next };
             (reason.message, next)
         };
-        let (own, build) = (::api::RELEASE, format!("{}+gabc", ::api::RELEASE));
+        let (own, build) = (::api::release(), format!("{}+gabc", ::api::release()));
         for (version, peer, versions, is, remedy, next) in [
             ("0.29.0+gabc", false, format!("0.29.0, and this computer {own}"), "older", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
             ("0.29.0+gabc", true, format!("0.29.0, and this computer {own}"), "older", "Run cozy update on pod", None),
             ("99.0.0", true, format!("99.0.0, and this computer {own}"), "newer", "Update this computer with `cozy update`", Some("cozy update")),
-            (build.as_str(), false, format!("{build}, and this computer {}", ::api::VERSION), "of another build", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
+            (build.as_str(), false, format!("{build}, and this computer {}", ::api::version()), "of another build", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
         ] {
             let message = format!("It has no field called shine. pod runs Cozy {versions}. Its built-ins are {is}, which may be why. {remedy}.");
             assert_eq!(said(version, peer, "invalid_request"), (message, next.map(str::to_owned).into_iter().collect::<Vec<_>>()));
         }
         let (message, next) = said("0.29.0", true, "release_absent");
         assert!(message.starts_with("pod found no flux.3-klein to run. pod runs Cozy 0.29.0, and this computer ") && next.is_empty(), "{message} {next:?}");
-        for (version, code) in [(::api::VERSION, "invalid_request"), ("0.29.0", "cuda_out_of_memory")] {
+        for (version, code) in [(::api::version(), "invalid_request"), ("0.29.0", "cuda_out_of_memory")] {
             assert_eq!(said(version, false, code), ("It has no field called shine.".to_owned(), vec![]));
         }
     }

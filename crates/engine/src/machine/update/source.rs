@@ -236,7 +236,7 @@ impl Updates {
         cfg!(target_os = "linux")
             && self.lifecycle.as_ref().is_some_and(|l| !l.is_local())
             && self.dev()
-            && api::prerelease::dev(api::VERSION)
+            && api::prerelease::dev(api::version())
     }
 
     pub(super) fn build_source(

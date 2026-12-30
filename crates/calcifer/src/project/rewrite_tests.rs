@@ -906,7 +906,7 @@ fn a_rewrite_whose_machine_is_updated_first_holds_up_no_take() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = stage(root.path()).await;
-        api.machines.record_test_frame("rental", v1::StatusFrame { node: v1::NodeStatus { version: api::VERSION.into(), ..Default::default() }, ..Default::default() });
+        api.machines.record_test_frame("rental", v1::StatusFrame { node: v1::NodeStatus { version: api::version().into(), ..Default::default() }, ..Default::default() });
         api.calcifer.maintenance_store().submit(&format!("{}rental", crate::rc::BOOT_MOVE), "", NewRun {
             project: None, id: api::ids::RunId::mint([7; 12]), kind: api::calcifer::Kind::Update, target: String::new(), hub: None, machine: Some("rental".into()), pinned: true,
             spec: v1::RunSpec::default(), out_dir: std::path::PathBuf::new(), warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: None, task: Task::None,

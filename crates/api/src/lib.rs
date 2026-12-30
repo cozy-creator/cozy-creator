@@ -52,42 +52,24 @@ pub use cozy_plugin_spec::{
     AcceleratorBackend, ConcurrencyMode, EntrypointCapabilities,
 };
 
-/// The commit this build is from (`build.rs`).
-pub const COMMIT: &str = env!("COZY_COMMIT");
-/// This cozy's version (`build.rs`): a release (`0.25.0`), the open RC's dev version with its commit
-/// (`0.29.0-dev+g1a2b3c4d`), or a monotonic SemVer RC prerelease (`0.29.0-rc.18+g1a2b3c4d`).
-pub const VERSION: &str = env!("COZY_VERSION");
-/// The release this cozy is, or a dev build was built from ([`VERSION`] without its commit: `0.25.0`, `0.29.0-dev`, `0.29.0-rc.18`):
-/// what a release can fetch, and the release of every built-in package.
-pub const RELEASE: &str = env!("COZY_RELEASE");
+static BUILD: std::sync::OnceLock<(&str, &str)> = std::sync::OnceLock::new();
 
-#[cfg(test)]
-mod commit_tests {
-    #[test]
-    fn embedded_commit_is_recorded_for_git_checkout_or_stamped_source() {
-        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let root = manifest_dir.parent().and_then(std::path::Path::parent);
-        let has_source_commit =
-            root.is_some_and(|r| r.join(".git").exists() || r.join("COZY_COMMIT").is_file());
-        if has_source_commit {
-            assert_ne!(
-                crate::COMMIT,
-                "unknown",
-                "builds from a git checkout or stamped source tree must record the real commit SHA"
-            );
-            assert!(
-                crate::COMMIT.len() >= 8 && crate::COMMIT.bytes().all(|b| b.is_ascii_hexdigit()),
-                "expected hex commit SHA, got {:?}",
-                crate::COMMIT
-            );
-            if env!("CARGO_PKG_VERSION").ends_with("-dev") {
-                let short = &crate::COMMIT[..8];
-                assert!(
-                    crate::VERSION.ends_with(&format!("+g{short}")),
-                    "dev version {:?} should include +g{short}",
-                    crate::VERSION
-                );
-            }
-        }
-    }
+/// Said once by a program as it starts (`build_stamp::hand_down`). This crate doesn't know it itself: every crate above it would be compiled
+/// anew for each commit.
+pub fn built_as(commit: &'static str, version: &'static str) {
+    let _ = BUILD.set((commit, version));
+}
+/// The commit this build is from; `unknown` in a crate's own tests.
+pub fn commit() -> &'static str {
+    BUILD.get().map_or("unknown", |build| build.0)
+}
+/// This cozy's version: a release (`0.25.0`), the open RC's dev version with its commit (`0.29.0-dev+g1a2b3c4d`), or a monotonic SemVer RC
+/// prerelease (`0.29.0-rc.18+g1a2b3c4d`). A crate's own tests have it without a commit.
+pub fn version() -> &'static str {
+    BUILD.get().map_or(env!("CARGO_PKG_VERSION"), |build| build.1)
+}
+/// The release this cozy is, or a dev build was built from ([`version`] without its commit: `0.25.0`, `0.29.0-dev`, `0.29.0-rc.18`):
+/// what a release can fetch, and the release of every built-in package.
+pub fn release() -> &'static str {
+    version().split_once('+').map_or(version(), |(release, _)| release)
 }

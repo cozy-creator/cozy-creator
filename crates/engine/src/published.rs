@@ -1356,7 +1356,7 @@ impl Publisher {
                 || request.digest.is_empty()
                 || kept.as_ref().is_some_and(|card| card.digest == request.digest);
             let card_ok = card.as_ref().is_none_or(|card| kept.as_ref().is_some_and(|kept| kept.interface == card.interface));
-            pinned_ok && card_ok && (builtin.is_none() || held.release == api::RELEASE)
+            pinned_ok && card_ok && (builtin.is_none() || held.release == api::release())
         };
         Ok(held.filter(matches_request))
     }
@@ -1420,7 +1420,7 @@ impl Publisher {
             .ok()
             .map(|iface| unneeded_slots(&iface, &request.entrypoint, &request.input).into_iter().collect())
             .unwrap_or_default();
-        let mut key = json!({"cozy":api::VERSION,"installation":alias,"package":package,"hub":origin,"owner":request.owner,"capability":capability,"catalog":catalog,"entrypoint":request.entrypoint,"choices":request.choices,"row":gpus,"gpus":request.gpus,"lane":request.lane});
+        let mut key = json!({"cozy":api::version(),"installation":alias,"package":package,"hub":origin,"owner":request.owner,"capability":capability,"catalog":catalog,"entrypoint":request.entrypoint,"choices":request.choices,"row":gpus,"gpus":request.gpus,"lane":request.lane});
         if !skipped.is_empty() {
             key["skipped"] = json!(skipped);
         }
@@ -1980,7 +1980,7 @@ impl Publisher {
     /// The release a request means (the Hub's newest when it names none) and its card; a built-in's are this Cozy's.
     fn release_card(&self, service: &Service, actor: &str, request: &Request) -> Result<(String, Card), Failure> {
         if let Some(builtin) = request.builtin() {
-            return Ok((api::RELEASE.to_owned(), own_card(builtin)));
+            return Ok((api::release().to_owned(), own_card(builtin)));
         }
         let (org, name) = request.package.split_once('/').ok_or(("release_root_invalid", "Package name must be in `org/name` format.".to_string()))?;
         let catalog = || -> Result<Catalog, Failure> {
@@ -5197,7 +5197,7 @@ mod tests {
         let sent = json!({"interface": {"format": "cozy.package/1", "functions": []}, "digest": "sha256:of-its-controller"});
         for asked in [request("0.13.2", None), request("", None), request("9.9.9", Some(sent))] {
             let (release, card) = publisher.release_card(&service, "actor", &asked).unwrap();
-            assert_eq!(release, api::RELEASE);
+            assert_eq!(release, api::release());
             assert!(api::interface::entrypoint(&card.interface, "image").is_some());
         }
         assert_eq!(publisher.release_card(&service, "actor", &Request { package: "acme/blur".into(), ..request("0.13.2", None) }).err().unwrap().0, "hub_access_absent");
@@ -5210,8 +5210,8 @@ mod tests {
         let before = install("0.29.0", own_card(builtin));
         let prepared = Preparation { actor: "actor".into(), id: "plan".into(), installation: before.alias.clone(), document: b"{}".to_vec() };
         service.engine.bind_preparation(prepared).unwrap();
-        let after = install(api::RELEASE, own_card(builtin));
-        assert_eq!((&after.alias, &after.generation, after.release.as_str()), (&before.alias, &before.generation, api::RELEASE));
+        let after = install(api::release(), own_card(builtin));
+        assert_eq!((&after.alias, &after.generation, after.release.as_str()), (&before.alias, &before.generation, api::release()));
         assert_eq!(service.engine.installations("actor").unwrap().len(), 1);
         assert_eq!(service.engine.planned(|at| plans::all(at, "actor", &after.alias)).unwrap().len(), 1);
 

@@ -310,7 +310,7 @@ fn build(filter: &[String]) -> Result<SchemaManifest, Error> {
     Ok(SchemaManifest {
         schema_version: "1",
         name: "cozy",
-        version: ::api::VERSION,
+        version: ::api::version(),
         global_flags,
         exit_codes: EXIT_CODES.to_vec(),
         commands,
@@ -495,7 +495,7 @@ mod tests {
         let manifest = build(&[]).expect("full schema manifest builds");
         assert_eq!(manifest.schema_version, "1");
         assert_eq!(manifest.name, "cozy");
-        assert_eq!(manifest.version, ::api::VERSION);
+        assert_eq!(manifest.version, ::api::version());
         assert!(!manifest.global_flags.is_empty());
         assert_eq!(manifest.exit_codes.len(), 8);
         let compact = output::format_json(&manifest);

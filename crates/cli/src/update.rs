@@ -210,7 +210,7 @@ async fn update_rc(ctx: &Context, wanted_tag: Option<&str>, to: Option<&Path>) -
     let explicit_tag = wanted_tag.is_some();
     let rc_version = match wanted_tag {
         Some(tag) => api::update::normalize_rc_tag(tag)?,
-        None => api::update::open_rc(::api::VERSION),
+        None => api::update::open_rc(::api::version()),
     };
     let channel = format!("rc-{rc_version}");
     let download_url = ctx
@@ -381,7 +381,7 @@ struct Offered {
 /// prereleases are never offered here. The newest is read at most once a day, waiting at most 3 s. A dev build, `--yes`, `--json`,
 /// or no terminal on stdin, stdout and stderr is offered nothing.
 pub(crate) async fn offer(ctx: &Context) {
-    if ::api::prerelease::dev(::api::VERSION) || ctx.yes || !crate::output::can_ask(ctx) || !ctx.term.stdout {
+    if ::api::prerelease::dev(::api::version()) || ctx.yes || !crate::output::can_ask(ctx) || !ctx.term.stdout {
         return;
     }
     let path = ctx.home.update_offer();
@@ -398,7 +398,7 @@ pub(crate) async fn offer(ctx: &Context) {
         }
         keep(&path, &offered);
     }
-    let current = ::api::VERSION;
+    let current = ::api::version();
     let major = |version: &str| semver::Version::parse(version).map(|v| v.major).ok();
     if offered.latest == offered.declined || !matches!(moves(&offered.latest, current), Move::Up) || major(&offered.latest) != major(current) {
         return;
@@ -468,7 +468,7 @@ pub(crate) fn after_update(ctx: &Context, run: &api::calcifer::Run) -> Result<()
     }
     let binary = crate::calcifer_client::installed(&ctx.home)?;
     let said = std::process::Command::new(&binary).arg("--version").output().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
-    if said.as_deref().is_ok_and(|said| said == format!("cozy {}", ::api::VERSION)) {
+    if said.as_deref().is_ok_and(|said| said == format!("cozy {}", ::api::version())) {
         return Ok(());
     }
     Err(again(&binary).next("cozy run ls"))
@@ -485,7 +485,7 @@ fn is_current_exe(binary: &Path) -> bool {
 /// Version currently installed at `binary`, avoiding a subprocess when `binary` is this process.
 fn installed_version(binary: &Path) -> String {
     if is_current_exe(binary) {
-        return ::api::VERSION.to_owned();
+        return ::api::version().to_owned();
     }
     std::process::Command::new(binary)
         .arg("--version")
@@ -496,7 +496,7 @@ fn installed_version(binary: &Path) -> String {
             let stdout = String::from_utf8_lossy(&out.stdout);
             stdout.trim().strip_prefix("cozy ").map(str::to_owned)
         })
-        .unwrap_or_else(|| ::api::VERSION.to_owned())
+        .unwrap_or_else(|| ::api::version().to_owned())
 }
 
 #[derive(Debug, PartialEq, Eq)]

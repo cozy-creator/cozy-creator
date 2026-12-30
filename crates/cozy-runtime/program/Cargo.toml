@@ -1,0 +1,25 @@
+[package]
+name = "cozy-runtime-program"
+description = "`cozy-runtime` as a program of its own, for `cozy machine update --strassen`; `cozy` carries the same"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cozy-runtime"
+path = "src/main.rs"
+
+[dependencies]
+build-stamp.workspace = true
+cozy-runtime = { path = ".." }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+cozy-runtime = { path = "..", features = ["cuda"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cozy-runtime = { path = "..", features = ["metal"] }
+
+[lints]
+workspace = true

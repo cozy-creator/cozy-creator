@@ -67,7 +67,7 @@ struct Fixture {
 
 fn fixture_status(os_user: String) -> serde_json::Value {
     serde_json::to_value(api::calcifer::CalciferStatus {
-        version: ::api::VERSION.into(),
+        version: ::api::version().into(),
         os: std::env::consts::OS.into(),
         local_usable: false,
         signed_in: false,
@@ -95,7 +95,7 @@ impl Fixture {
         std::fs::create_dir_all(paths.runtime_dir()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let holder = Holder { address: listener.local_addr().unwrap(), token: "first-token".into(), pid: std::process::id(), version: ::api::VERSION.into(), started_at_ms: 1 };
+        let holder = Holder { address: listener.local_addr().unwrap(), token: "first-token".into(), pid: std::process::id(), version: ::api::version().into(), started_at_ms: 1 };
         let claim = Arc::new(LockFile::new(paths.calcifer_lock()).lock(LockKind::Exclusive).unwrap());
         claim.publish(&serde_json::to_vec(&holder).unwrap()).unwrap();
         let client = Client(Arc::new(Inner {
@@ -639,7 +639,7 @@ async fn download_progress_writes_atomically_and_cleans_up_on_truncated_body() {
         address,
         token: "tok".into(),
         pid: std::process::id(),
-        version: ::api::VERSION.into(),
+        version: ::api::version().into(),
         started_at_ms: 1,
     };
     let claim = LockFile::new(paths.calcifer_lock()).lock(LockKind::Exclusive).unwrap();
@@ -724,7 +724,7 @@ async fn events_times_out_and_reconnects_when_stream_wedges() {
             address,
             token: "tok".into(),
             pid: std::process::id(),
-            version: ::api::VERSION.into(),
+            version: ::api::version().into(),
             started_at_ms: 1,
         })),
     }));

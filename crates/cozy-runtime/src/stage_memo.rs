@@ -1396,7 +1396,7 @@ pub fn te_numerics_tag(devices: &str, target_arch: &str) -> String {
     } else {
         "cuda"
     };
-    format!("native-te:{backend}:{target_arch}:{}", api::VERSION)
+    format!("native-te:{backend}:{target_arch}:{}", api::version())
 }
 
 /// Verify an optional `expected_hidden_dim` on a memoized [`ExtractedHiddenStates`] hit.

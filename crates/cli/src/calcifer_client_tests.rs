@@ -47,7 +47,7 @@ async fn put(body: &[u8], start: u64, total: u64, complete: bool) -> Captured {
         json: true,
         holder: Mutex::new(Some(Holder {
             address, token: "fixture-token".into(), pid: std::process::id(),
-            version: ::api::VERSION.into(), started_at_ms: 0,
+            version: ::api::version().into(), started_at_ms: 0,
         })),
     }));
     let digest = Digest::of(if total == 0 { b"" } else { b"hello" });
@@ -110,7 +110,7 @@ async fn download_verified_preserves_existing_file_on_hash_mismatch_and_replaces
             address,
             token: "fixture-token".into(),
             pid: std::process::id(),
-            version: ::api::VERSION.into(),
+            version: ::api::version().into(),
             started_at_ms: 0,
         })),
     }));

@@ -52,7 +52,7 @@ next: cozy explain --guide video-editing";
 #[derive(Parser, Debug)]
 #[command(
     name = "cozy",
-    version = ::api::VERSION,
+    version = ::api::version(),
     disable_help_subcommand = true,
     about = "Run models on your machines and rented GPUs",
     after_help = NEXT
