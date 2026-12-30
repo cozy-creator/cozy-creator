@@ -2800,7 +2800,7 @@ export class CanvasStore {
       boxes,
       (name) => sizes.get(name)!,
       (name) => readsOf(this.state!, name),
-      boxes.size ? this.onScreen() : undefined,
+      this.onScreen(),
     )
     return new Map(
       [...placed].map(([name, row]) => {
