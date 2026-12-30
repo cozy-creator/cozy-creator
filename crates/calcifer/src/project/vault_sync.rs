@@ -1968,23 +1968,25 @@ fn scan_local_media_lengths(
 }
 
 /// Scans `view_dir/files/` for valid regular content-addressed media files `<64-hex-sha256>.<ext>`.
-/// Never follows symlinks and skips corrupt 0-byte non-empty-hash files.
+/// Never follows symlinks and skips corrupt 0-byte non-empty-hash files. One that can't be looked at is an error, or a backup would lack it.
 fn scan_local_media(view_dir: &FsPath) -> Result<BTreeMap<String, String>, Error> {
     let files_dir = view_dir.join(folder::FILES);
     let mut found = BTreeMap::new();
+    let unread = |err: io::Error| Error::unavailable("vault_sync_io", err.to_string());
     let entries = match fs::read_dir(&files_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(found),
-        Err(err) => return Err(Error::unavailable("vault_sync_io", err.to_string())),
+        Err(err) => return Err(unread(err)),
     };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() {
-            continue;
+    for entry in entries {
+        let path = entry.map_err(unread)?.path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            // It went while the others were looked at.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(unread(err)),
         }
-        let path = entry.path();
         if !folder::valid_cas_file(&path) {
             continue;
         }
