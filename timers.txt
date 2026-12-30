@@ -97,7 +97,6 @@ crates/calcifer/src/runs/target.rs | Releases::fresh | tokio::timeout | left | a
 crates/calcifer/src/runs/target.rs | Releases::held | elapsed_cmp | age | n | how old a kept release list is asked for again behind the run
 crates/calcifer/src/serve.rs | serve | instant_deadline | STOP_WITHIN | e | Calcifer graceful shutdown drain bound after stop signal
 crates/calcifer/src/serve.rs | shutdown_after_signal | elapsed_cmp | 5s | e | shutdown progress reporting/grace check after stop signal
-crates/calcifer/src/toolbox.rs | download_wasm_bounded | read_timeout | WASM_READ_SILENCE | a | per-call wasm download read silence bound (resets on every byte)
 crates/calcifer/src/update.rs | Machines::came_back | tokio::timeout | 5s | a | per-probe status check while following machine update restart
 crates/cli/src/calcifer_client.rs | Client::kept | tokio::timeout | REPORT | n | CLI wait-status report cadence while waiting on Calcifer
 crates/cli/src/calcifer_client.rs | Client::start | elapsed_cmp | dyn | n | progress notice cadence while Calcifer starts (never kills startup)
