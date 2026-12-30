@@ -797,6 +797,17 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
     await apart({ width: 1280, height: 720 })
     await shots.snap(page, "tall")
 
+    // A take let go on the settings goes into the words, as on the picture.
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const from = (await focus.locator('.take[data-take="2"]').boundingBox())!
+    const onto = (await focus.locator(".fs-panel > b").boundingBox())!
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(from.x - 60, from.y + from.height / 2, { steps: 6 })
+    await page.mouse.move(onto.x + 20, onto.y + 8, { steps: 10 })
+    await page.mouse.up()
+    await expect(focus.locator(".focus-ref-name")).toHaveText(["shore.1", "Dusk", "shore.2"])
+
     // On a take beside it, Render leads to the draft and renders nothing unseen.
     await focus.locator('.take[data-take="2"]').click()
     await expect(words).toHaveCount(0)
