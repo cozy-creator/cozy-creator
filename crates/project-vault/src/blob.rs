@@ -20,7 +20,9 @@
 //! Canonical writers (`seal_stream`, `ChunkedEncryptingWriter`) emit strictly `64 KiB` plaintext
 //! chunks for every non-final frame (`65_569` bytes per frame on disk), enabling O(1) random
 //! access via `5 + chunk_index * 65_569` with a single `64 KiB` zeroizing chunk cache in
-//! [`DecryptingFileReader`].
+//! [`DecryptingFileReader`]. Frame 0's random 12-byte nonce is bound into the AEAD AAD of every
+//! subsequent frame (`chunk_index >= 1`) so chunks from two independent encryptions under the
+//! same key and AAD context cannot be mixed.
 use std::{
     fmt,
     fs::File,
@@ -136,9 +138,20 @@ impl OwnedBlobAad {
     }
 }
 
-fn build_chunk_aad(ctx: BlobAadContext<'_>, chunk_index: u64, is_final: bool) -> Vec<u8> {
+fn build_chunk_aad(
+    ctx: BlobAadContext<'_>,
+    chunk_index: u64,
+    is_final: bool,
+    first_chunk_nonce: Option<&[u8; NONCE_BYTES]>,
+) -> Vec<u8> {
+    debug_assert_eq!(chunk_index > 0, first_chunk_nonce.is_some());
+    let extra = if first_chunk_nonce.is_some() {
+        NONCE_BYTES
+    } else {
+        0
+    };
     let mut aad = Vec::with_capacity(
-        ctx.domain.len() + 4 + ctx.scope.len() + 8 + 4 + ctx.blob_id.len() + 9,
+        ctx.domain.len() + 4 + ctx.scope.len() + 8 + 4 + ctx.blob_id.len() + 9 + extra,
     );
     aad.extend_from_slice(ctx.domain);
     aad.extend_from_slice(&(ctx.scope.len() as u32).to_be_bytes());
@@ -148,6 +161,9 @@ fn build_chunk_aad(ctx: BlobAadContext<'_>, chunk_index: u64, is_final: bool) ->
     aad.extend_from_slice(ctx.blob_id.as_bytes());
     aad.extend_from_slice(&chunk_index.to_be_bytes());
     aad.push(u8::from(is_final));
+    if let Some(first_nonce) = first_chunk_nonce {
+        aad.extend_from_slice(first_nonce);
+    }
     aad
 }
 
@@ -156,15 +172,16 @@ fn seal_chunk<W: Write>(
     ctx: BlobAadContext<'_>,
     chunk_index: u64,
     is_final: bool,
+    first_chunk_nonce: Option<&[u8; NONCE_BYTES]>,
     plaintext: &[u8],
     writer: &mut W,
-) -> Result<()> {
+) -> Result<[u8; NONCE_BYTES]> {
     let mut nonce = [0u8; NONCE_BYTES];
     getrandom::fill(&mut nonce).map_err(|_| Error::Random)?;
 
     let mut body = Zeroizing::new(Vec::with_capacity(plaintext.len() + TAG_BYTES));
     body.extend_from_slice(plaintext);
-    let aad = build_chunk_aad(ctx, chunk_index, is_final);
+    let aad = build_chunk_aad(ctx, chunk_index, is_final, first_chunk_nonce);
     cipher
         .seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce),
@@ -178,7 +195,7 @@ fn seal_chunk<W: Write>(
     writer.write_all(&len.to_be_bytes())?;
     writer.write_all(&nonce)?;
     writer.write_all(&body)?;
-    Ok(())
+    Ok(nonce)
 }
 
 /// Summary returned by [`ChunkedEncryptingWriter::finish`].
@@ -209,6 +226,7 @@ pub struct ChunkedEncryptingWriter<W: Write> {
     aad: OwnedBlobAad,
     buf: Zeroizing<Vec<u8>>,
     chunk_index: u64,
+    first_chunk_nonce: Option<[u8; NONCE_BYTES]>,
     plaintext_len: u64,
     hasher: Sha256,
     finished: bool,
@@ -226,6 +244,7 @@ impl<W: Write> ChunkedEncryptingWriter<W> {
             aad: aad.to_owned(),
             buf: Zeroizing::new(Vec::with_capacity(BLOB_CHUNK_BYTES)),
             chunk_index: 0,
+            first_chunk_nonce: None,
             plaintext_len: 0,
             hasher: Sha256::new(),
             finished: false,
@@ -239,14 +258,18 @@ impl<W: Write> ChunkedEncryptingWriter<W> {
 
     fn flush_non_final(&mut self) -> Result<()> {
         debug_assert_eq!(self.buf.len(), BLOB_CHUNK_BYTES);
-        seal_chunk(
+        let nonce = seal_chunk(
             &self.cipher,
             self.aad.as_context(),
             self.chunk_index,
             false,
+            self.first_chunk_nonce.as_ref(),
             &self.buf,
             &mut self.writer,
         )?;
+        if self.chunk_index == 0 {
+            self.first_chunk_nonce = Some(nonce);
+        }
         self.chunk_index = self.chunk_index.checked_add(1).ok_or(Error::Encrypt)?;
         self.buf.clear();
         Ok(())
@@ -285,11 +308,12 @@ impl<W: Write> ChunkedEncryptingWriter<W> {
             return Err(Error::Encrypt);
         }
         self.finished = true;
-        seal_chunk(
+        let _ = seal_chunk(
             &self.cipher,
             self.aad.as_context(),
             self.chunk_index,
             true,
+            self.first_chunk_nonce.as_ref(),
             &self.buf,
             &mut self.writer,
         )?;
@@ -369,6 +393,7 @@ pub fn open_stream<R: Read, W: Write>(
 
     let cipher = key.less_safe_key(Error::Unlock)?;
     let mut chunk_index = 0u64;
+    let mut first_chunk_nonce: Option<[u8; NONCE_BYTES]> = None;
     let mut total_plaintext = 0u64;
     let mut saw_final = false;
     let mut frame_buf = Zeroizing::new(Vec::with_capacity(BLOB_CHUNK_BYTES + TAG_BYTES));
@@ -402,7 +427,7 @@ pub fn open_stream<R: Read, W: Write>(
         frame_buf.resize(ciphertext_len, 0);
         read_exact_body(&mut reader, &mut frame_buf[..ciphertext_len])?;
 
-        let chunk_aad = build_chunk_aad(aad, chunk_index, is_final);
+        let chunk_aad = build_chunk_aad(aad, chunk_index, is_final, first_chunk_nonce.as_ref());
         let opened = cipher
             .open_in_place(
                 Nonce::assume_unique_for_key(nonce),
@@ -410,6 +435,9 @@ pub fn open_stream<R: Read, W: Write>(
                 &mut frame_buf[..ciphertext_len],
             )
             .map_err(|_| Error::Unlock)?;
+        if chunk_index == 0 {
+            first_chunk_nonce = Some(nonce);
+        }
 
         writer.write_all(opened)?;
         total_plaintext = total_plaintext
@@ -467,6 +495,7 @@ pub struct DecryptingFileReader {
     sealed_len: u64,
     plaintext_len: u64,
     last_chunk_index: u64,
+    first_chunk_nonce: Option<[u8; NONCE_BYTES]>,
     pos: u64,
     cached_index: Option<u64>,
     cached_chunk: Zeroizing<Vec<u8>>,
@@ -474,7 +503,8 @@ pub struct DecryptingFileReader {
 
 impl DecryptingFileReader {
     /// Opens an already-open `CZVB1` file, validates the magic header and canonical frame geometry,
-    /// and (for 0-byte blobs) authenticates the empty final frame immediately.
+    /// and authenticates frame 0 immediately so frame 0's nonce is verified before any subsequent
+    /// chunk is decrypted.
     pub fn open(mut file: File, key: &BlobKey, aad: BlobAadContext<'_>) -> Result<Self> {
         aad.validate()?;
         let sealed_len = file.metadata()?.len();
@@ -495,16 +525,15 @@ impl DecryptingFileReader {
             sealed_len,
             plaintext_len,
             last_chunk_index,
+            first_chunk_nonce: None,
             pos: 0,
             cached_index: None,
-            cached_chunk: Zeroizing::new(Vec::new()),
+            cached_chunk: Zeroizing::new(Vec::with_capacity(BLOB_CHUNK_BYTES)),
         };
 
-        // 0-byte blobs never enter the chunk loop on Read::read; authenticate chunk 0 now so
-        // tampered or wrong-key empty files fail on open.
-        if plaintext_len == 0 {
-            reader.load_chunk(0)?;
-        }
+        // Authenticate frame 0 on open so wrong-key/tampered files fail immediately and frame 0's
+        // nonce is verified before authenticating any later chunk on random seek.
+        reader.load_chunk(0)?;
 
         Ok(reader)
     }
@@ -583,11 +612,27 @@ impl DecryptingFileReader {
         let nonce: [u8; NONCE_BYTES] = header[5..5 + NONCE_BYTES]
             .try_into()
             .map_err(|_| Error::Unlock)?;
+        let bound_first_nonce = if chunk_index == 0 {
+            if let Some(expected) = self.first_chunk_nonce
+                && nonce != expected
+            {
+                return Err(Error::Unlock);
+            }
+            None
+        } else {
+            let expected = self.first_chunk_nonce.as_ref().ok_or(Error::Unlock)?;
+            Some(expected)
+        };
 
         let mut frame_buf = Zeroizing::new(vec![0u8; ct_len]);
         read_exact_body(&mut self.file, &mut frame_buf)?;
 
-        let chunk_aad = build_chunk_aad(self.aad.as_context(), chunk_index, is_final);
+        let chunk_aad = build_chunk_aad(
+            self.aad.as_context(),
+            chunk_index,
+            is_final,
+            bound_first_nonce,
+        );
         let opened = self
             .cipher
             .open_in_place(
@@ -596,6 +641,9 @@ impl DecryptingFileReader {
                 &mut frame_buf,
             )
             .map_err(|_| Error::Unlock)?;
+        if chunk_index == 0 && self.first_chunk_nonce.is_none() {
+            self.first_chunk_nonce = Some(nonce);
+        }
 
         let pt_len = opened.len();
         self.cached_chunk.clear();
@@ -858,5 +906,71 @@ mod tests {
         let mut bad_buf = vec![0u8; 64];
         let err = tampered_reader.read_exact(&mut bad_buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn mixing_chunks_across_two_versions_under_same_key_and_aad_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = BlobKey::generate().unwrap();
+        let aad = test_aad("same-file");
+
+        // Two distinct 3-chunk (150 KiB) encryptions under the exact same key and BlobAadContext.
+        let v1_plain: Vec<u8> = (0..150_000usize).map(|i| ((i * 17 + 1) % 251) as u8).collect();
+        let v2_plain: Vec<u8> = (0..150_000usize).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let v1_sealed = seal_bytes(&key, aad, &v1_plain).unwrap();
+        let v2_sealed = seal_bytes(&key, aad, &v2_plain).unwrap();
+        assert_eq!(v1_sealed.len(), v2_sealed.len());
+
+        let f0 = HEADER_BYTES as usize;
+        let f1 = (HEADER_BYTES + FULL_FRAME_BYTES) as usize;
+        let f2 = (HEADER_BYTES + 2 * FULL_FRAME_BYTES) as usize;
+
+        // Splice 1: chunk 0 from v1 + chunk 1 from v2 + chunk 2 from v1.
+        let mut mix_mid = v1_sealed.clone();
+        mix_mid[f1..f2].copy_from_slice(&v2_sealed[f1..f2]);
+        assert!(matches!(open_bytes(&key, aad, &mix_mid), Err(Error::Unlock)));
+
+        let mix_mid_path = dir.path().join("mix_mid.czvb1");
+        std::fs::write(&mix_mid_path, &mix_mid).unwrap();
+        let mut reader = DecryptingFileReader::open_path(&mix_mid_path, &key, aad).unwrap();
+        reader.seek(SeekFrom::Start(BLOB_CHUNK_BYTES as u64)).unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            reader.read_exact(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Splice 2: chunk 0 + chunk 1 from v1 + final chunk 2 from v2.
+        let mut mix_tail = v1_sealed.clone();
+        mix_tail[f2..].copy_from_slice(&v2_sealed[f2..]);
+        assert!(matches!(open_bytes(&key, aad, &mix_tail), Err(Error::Unlock)));
+
+        let mix_tail_path = dir.path().join("mix_tail.czvb1");
+        std::fs::write(&mix_tail_path, &mix_tail).unwrap();
+        let mut reader = DecryptingFileReader::open_path(&mix_tail_path, &key, aad).unwrap();
+        reader
+            .seek(SeekFrom::Start(2 * BLOB_CHUNK_BYTES as u64))
+            .unwrap();
+        assert_eq!(
+            reader.read_exact(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Splice 3: chunk 0 from v2 + chunk 1 from v1 + chunk 2 from v2.
+        let mut mix_head = v2_sealed.clone();
+        mix_head[f1..f2].copy_from_slice(&v1_sealed[f1..f2]);
+        assert!(matches!(open_bytes(&key, aad, &mix_head), Err(Error::Unlock)));
+
+        // Splice 4: overwrite chunk 0's nonce header in v1 with v2's nonce + splice v2's chunk 1.
+        // DecryptingFileReader must reject immediately on open() before any chunk 1 read.
+        let mut forged_header = mix_mid;
+        forged_header[f0 + 5..f0 + 5 + NONCE_BYTES]
+            .copy_from_slice(&v2_sealed[f0 + 5..f0 + 5 + NONCE_BYTES]);
+        let forged_path = dir.path().join("forged_header.czvb1");
+        std::fs::write(&forged_path, &forged_header).unwrap();
+        assert!(matches!(
+            DecryptingFileReader::open_path(&forged_path, &key, aad),
+            Err(Error::Unlock)
+        ));
     }
 }
