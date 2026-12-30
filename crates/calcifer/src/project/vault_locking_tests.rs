@@ -545,7 +545,13 @@ async fn a_walk_ends_as_a_lock_has_its_project() {
         stirred_until(Instant::now() + LOCK_DRAIN / 2, || project.walking.try_lock().is_ok_and(|walking| !*walking))
     });
     assert!(ended, "the walk goes on under a lock that waits for its end");
-    assert!(project.folder.walk_now().unwrap().pending.contains_key(&key));
+    let owed = || project.folder.walk_now().unwrap().pending.contains_key(&key);
+    assert!(owed());
+
+    // The lock let go before it was through, and the project is unlocked again: the next walk takes up what's owed (cl-1941).
+    super::super::resume_unlocked(&api, &vault.root).await;
+    let took_up = async { while owed() { tokio::time::sleep(Duration::from_millis(20)).await; } };
+    tokio::time::timeout(LOCK_DRAIN, took_up).await.expect("what's owed waits for the next render");
 }
 
 /// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.

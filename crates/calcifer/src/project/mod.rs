@@ -1846,7 +1846,12 @@ pub(super) async fn resume_unlocked(api: &Arc<Api>, root: &FsPath) {
 
 async fn resume_one(api: &Arc<Api>, entry: &crate::state::KnownProject) {
     let Some(entry) = tokio::task::block_in_place(|| owing(api, entry)) else { return };
-    if let Err(error) = api.projects.store(api, &entry.id).await {
+    let store = match api.projects.store(api, &entry.id).await {
+        // A lock that let go of it before it was through may have ended its walk, with the project attached still (cl-1941).
+        Ok(store) if !api.calcifer.ends_by_lock(store.project_id()) => take_up(api, &store),
+        store => store.map(drop),
+    };
+    if let Err(error) = store {
         crate::private_io::warn_of(&entry.path, &format!("its renders don't go on yet ({})", error.code), || error.message.clone());
     } else if vault::encrypted(&entry.path) {
         vault::stir();
