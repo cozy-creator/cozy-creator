@@ -8,6 +8,7 @@
 mod actions;
 mod apply;
 mod assets;
+mod assistant;
 mod canvas;
 mod copies;
 mod chat;
@@ -439,6 +440,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/view", get(view::read).patch(view::patch))
         .route("/v1/projects/{id}/thumbs/{sha256}", get(thumbs::thumb))
         .route("/v1/projects/{id}/runs", post(runs).get(crate::api::project_list))
+        .route("/v1/projects/{id}/assistant", get(assistant::now).post(assistant::say))
         .route("/v1/projects/{id}/functions", get(functions::list))
         .route("/v1/projects/{id}/functions/{name}", post(functions::call))
         .route("/v1/projects/{id}/render-actions", post(actions::submit))
@@ -3487,7 +3489,7 @@ fn questions(project: &Project, walk: &folder::WalkFile) -> HashMap<String, (api
         let (Some(next), Some(doc)) = (&take.chat, project.read_for(ask)) else { continue };
         let Some(i) = doc.find(&take.asset) else { continue };
         let words = doc.authoring_fields(i).get(&next.field).and_then(Value::as_str).unwrap_or_default().to_owned();
-        asked.insert(take.key.clone(), (chat::question(&doc, &lock, words, next.pasted.clone(), next.returned.clone()), next.after.clone()));
+        asked.insert(take.key.clone(), (chat::question(&doc, &lock, words, next), next.after.clone()));
     }
     asked
 }
@@ -3646,6 +3648,7 @@ fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
         drafts: None,
         enhancing: None,
         director: None,
+        assistant: false,
     };
     (row, broken)
 }
@@ -4238,6 +4241,8 @@ struct Terms<'a> {
     whole: bool,
     /// A chat's, going on from an answer by what its calls did (`chat_work`), and whether a person let it.
     goes_on: Option<bool>,
+    /// What a message's person was looking at.
+    at: Option<&'a api::calcifer::project::LookedAt>,
     /// Written with its ask, in its transaction, or neither is.
     with: Option<&'a (dyn Fn(&Ask) -> Result<(), Error> + Send + Sync)>,
     /// Keeps what a keyed request that asked it answers, in that transaction: None, this render's own answer.
@@ -4626,7 +4631,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
                 let after = pickup.as_ref().map(|pickup| chat::answer(&lock, &name, &pickup.take)).transpose().map_err(Refusal)?;
                 chat::returns(&name, after, &asked.returned).map_err(Refusal)?;
                 let said = asked.question.as_deref().is_some_and(|question| !question.trim().is_empty());
-                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), pasted: asked.pasted.clone(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
+                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), pasted: asked.pasted.clone(), returned: asked.returned.clone(), at: how.at.cloned(), again: how.goes_on == Some(true), refused: None })
             }
             None => None,
         };
@@ -8436,7 +8441,7 @@ impl Walk {
         let (Some(next), Some(doc)) = (&take.chat, self.project.read_for(ask)) else { return Ok(()) };
         let Some(i) = doc.find(&take.asset) else { return Ok(()) };
         let fields = doc.authoring_fields(i);
-        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), field: chat::other(&next.field), pasted: next.pasted.clone(), returned: next.returned.clone(), again: next.again, ..Default::default() };
+        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), field: chat::other(&next.field), pasted: next.pasted.clone(), returned: next.returned.clone(), at: next.at.clone(), again: next.again, ..Default::default() };
         if vault::hidden(&self.project.root) && chat_line::is_kept(&self.project, name, &turn)? {
             return Ok(());
         }
@@ -9047,11 +9052,16 @@ impl Walk {
                     let returned = asked.map_or(&[][..], |asked| &asked.returned);
                     let (mut turn, view) = chat::turn(self.folder(), &now, &name, prompt, &input, after, returned)?;
                     turn.again = asked.is_some_and(|asked| asked.again);
+                    turn.at = asked.and_then(|asked| asked.at.clone());
                     turn.pasted = pasted.to_vec();
-                    turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks());
+                    turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks(), doc.assets[i].id == assistant::ID);
                     if turn.asks() {
-                        let told = functions::told(self.folder(), &turn.functions)?;
-                        chat::tells(&now, &name, prompt, &mut input, &mut turn, told);
+                        let is_assistant = doc.assets[i].id == assistant::ID && !turn.functions.is_empty();
+                        let told = if is_assistant { String::new() } else { functions::told(self.folder(), &turn.functions)? };
+                        let boxes = if is_assistant { assistant::boxes(self.folder(), &name, turn.after.as_ref())? } else { String::new() };
+                        let looks = turn.at.as_ref().map(|at| assistant::looking(self.folder(), at)).transpose()?.unwrap_or_default();
+                        let looks = [boxes, looks].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+                        chat::tells(&now, &name, prompt, &mut input, &mut turn, told, looks);
                     }
                     // A range cut for this question is a file of the project's from here, as later turns send it again.
                     for file in turn.files().filter(|file| !now.files.contains_key(*file)) {

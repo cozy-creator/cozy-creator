@@ -24,6 +24,8 @@ struct Chat {
     project: Arc<Project>,
     at: String,
     http: reqwest::Client,
+    /// The chat whose answers land.
+    name: &'static str,
     /// How many answers it has.
     n: u8,
     judge: Judge,
@@ -87,7 +89,7 @@ impl Chat {
         // Its first request takes up what it owes: before a test lands an answer itself, or the project's own walk may take that away.
         drop(api.projects.store(&api, &project.id).await.unwrap());
         let judge = Judge::new(&api, &project);
-        Self { root, api, project, at, http: reqwest::Client::new(), n: 0, judge }
+        Self { root, api, project, at, http: reqwest::Client::new(), name: "chat", n: 0, judge }
     }
 
     async fn asks(&self, method: reqwest::Method, path: &str, body: Value) -> (u16, Value) {
@@ -137,7 +139,11 @@ impl Chat {
             asked.pasted = vec![(from, from + parts(pasted).len() as u32)];
         }
         // In one write: a walk going meanwhile takes away what's sent with no run of its own.
-        self.project.folder.act(|| Walk::new(&self.api, &self.project).land(&sent(&self.project, version, false), &calling(calls)).map(drop)).unwrap();
+        self.project.folder.act(|| {
+            let key = sent(&self.project, version, false);
+            self.project.folder.update_walk(|walk| if let Some(pending) = walk.pending.get_mut(&key) { pending.asset = self.name.into() })?;
+            Walk::new(&self.api, &self.project).land(&key, &calling(calls)).map(drop)
+        }).unwrap();
         chat_work::go_on(&self.api, &self.project);
         id_of(self.n)
     }
@@ -183,7 +189,7 @@ impl Chat {
     }
 
     fn turn(&self, answer: &str) -> Turn {
-        self.project.folder.lock().unwrap().asset("chat").unwrap().by_id(answer).unwrap().turn.clone().unwrap()
+        self.project.folder.lock().unwrap().asset(self.name).unwrap().by_id(answer).unwrap().turn.clone().unwrap()
     }
 
     /// What it waits for a person's yes to, if anything.
@@ -192,7 +198,7 @@ impl Chat {
     }
 
     fn work(&self) -> Vec<WorkNow> {
-        chat_work::works_now(&self.project.folder.walk_now().unwrap()).remove("chat").unwrap_or_default()
+        chat_work::works_now(&self.project.folder.walk_now().unwrap()).remove(self.name).unwrap_or_default()
     }
 
     /// Whether the chat asked its model on from `answer`, whatever became of that here, where no machine answers.
@@ -227,7 +233,7 @@ async fn opened(root: tempfile::TempDir, http: reqwest::Client) -> Chat {
     let project = api.projects.open(&api, &root.path().join("project")).unwrap();
     let at = serve(&api, &project).await;
     let judge = Judge::new(&api, &project);
-    Chat { root, api, project, at, http, n: 1, judge }
+    Chat { root, api, project, at, http, name: "chat", n: 1, judge }
 }
 
 fn calling(calls: &[(&str, Value)]) -> super::Run {
@@ -731,7 +737,7 @@ fn a_restart_goes_on_after_the_last_call_done() {
         let project = api.projects.store(&api, &id).await.map(|_| api.projects.open(&api, &root.path().join("project")).unwrap()).unwrap();
         let at = serve(&api, &project).await;
         let judge = Judge::new(&api, &project);
-        let chat = Chat { root, api, project, at, http: reqwest::Client::new(), n: 1, judge };
+        let chat = Chat { root, api, project, at, http: reqwest::Client::new(), name: "chat", n: 1, judge };
         chat.till(|chat| chat.went_on(&answer)).await;
         assert_eq!((chat.field("note_1", "text"), chat.field("note_2", "text")), (json!("Mine now"), json!("Two")));
         let made: Vec<_> = chat.history().await.entries.into_iter().filter(|entry| entry.by.via == "chat").flat_map(|entry| entry.names).collect();
@@ -1452,7 +1458,7 @@ fn a_question_kept_without_ids_is_asked_again() {
         assert_eq!(goes(&project), going);
         let at = serve(&api, &project).await;
         let judge = Judge::new(&api, &project);
-        let chat = Chat { root, api, project, at, http, n, judge };
+        let chat = Chat { root, api, project, at, http, name: "chat", n, judge };
         assert_eq!(asks(&chat), shown);
         let renders = |chat: &Chat| goes(&chat.project).1.iter().filter(|name| *name == "shot_2").count();
         for rendered in [0, 1] {
@@ -1517,7 +1523,7 @@ fn a_box_lists_only_its_apps_functions() {
     let accepts = |fields: &[&str]| fields.iter().map(|field| (*field).to_owned()).collect::<BTreeSet<_>>();
     let offered = |payload: Value, takes: &[&str], asked: bool| {
         let mut payload = payload.as_object().unwrap().clone();
-        let names = functions::offered(&mut payload, &accepts(takes), asked);
+        let names = functions::offered(&mut payload, &accepts(takes), asked, false);
         (names, Value::Object(payload))
     };
     let both = ["system", "tools"];
@@ -2232,6 +2238,80 @@ fn the_warning_names_the_place_of_what_cant_be_read() {
     assert!(error.to_string().contains(MARK), "{error}");
     let said = super::unparsed(&error);
     assert!(said.starts_with("Data at line 1, column ") && !said.contains(MARK), "{said}");
+}
+
+/// The project's assistant has one conversation. A message goes on from its end and says what its person looks at. It writes into a box and renders a
+/// few takes for one message without asking, and more only with their yes; what it made is on each call, by the box's id.
+#[test]
+fn the_assistant_writes_and_renders_without_asking_back() {
+    crate::runs::tests::packages_are_asked();
+    deep(async {
+        let mut chat = Chat::new().await;
+        let ready = |state| chat.api.calcifer.maintenance_store().put_machine(&crate::store::MachineRow {
+            name: "rental".into(), kind: api::calcifer::MachineKind::Rental, trust: crate::store::Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
+            key: chat.root.path().join("pod.key"), state, served: true, reason: None, tier: None,
+        }).unwrap();
+        let now = async || chat.http.get(format!("{}/assistant", chat.at)).send().await.unwrap().json::<Value>().await.unwrap();
+        let before = now().await;
+        assert_eq!((&before["name"], &before["title"], &before["cannot"]["code"]), (&Value::Null, &json!("Qwen4"), &json!("no_machine")), "{before}");
+
+        let tool = crate::toolbox::installed_tool(&chat.api, before["tool"].as_str().unwrap()).expect("a tool that's here");
+        assert_eq!(chat::field_of(&tool.fields), Some("prompt"), "it holds a conversation");
+
+        let ids = ["shot_1", "shot_2"].map(|name| chat.project.folder.written().unwrap().get(name).unwrap().id.clone());
+        let say = async |text: &str| {
+            let said = json!({"take": super::new_key(), "text": text, "at": {"box": ids[0], "selected": [ids[1]]}, "on": ["rental"]});
+            let (status, line) = chat.asks(reqwest::Method::POST, "assistant", said).await;
+            assert_eq!(status, 202, "{line}");
+        };
+        let sent = || chat.project.folder.walk_now().unwrap().pending.iter().filter(|(_, pending)| pending.asset == "assistant").map(|(key, pending)| (pending.job_of(key).to_owned(), pending.version.turn.clone().unwrap())).collect::<Vec<_>>();
+        say("Make it night").await;
+        chat.till(|_| !sent().is_empty()).await;
+        assert_eq!(now().await["name"], "assistant");
+        let (first, turn) = sent().remove(0);
+        assert_eq!(turn.at.and_then(|at| at.box_id), Some(ids[0].clone()));
+        assert!(turn.told.contains("looks at <shot_1> and has chosen <shot_2>."), "{}", turn.told);
+        assert!(turn.told.starts_with("[The project's boxes now:\n") && turn.told.contains("<shot_1> (image): A fox at dawn"), "{}", turn.told);
+        // A second one waits for the first, and goes on from it.
+        say("And add stars").await;
+        let line = chat.project.folder.walk_now().unwrap().walk.messages;
+        assert_eq!(line.iter().map(|message| (&*message.text, message.after.as_deref())).collect::<Vec<_>>(), [("And add stars", Some(&*first))]);
+
+        // Its answers from here are written beforehand, in a conversation of their own.
+        let write = |prompt: &str| ("write_box", json!({"name": "shot_1", "fields": {"prompt": prompt}}));
+        let render = |takes: u32| ("render", json!({"names": ["shot_1"], "takes": takes}));
+        ready(api::calcifer::MachineState::Ready);
+        chat.name = "assistant";
+        chat.answers_after(None, "Make it night", &[("read_box", json!({"name": "shot_1"})), write("A fox at night"), render(1)]);
+        chat.till(|chat| chat.work().iter().any(|work| work.renders)).await;
+        assert_eq!((chat.field("shot_1", "prompt"), chat.asked()), (json!("A fox at night"), None), "it's on its way, and nobody was asked");
+        let answer = chat.turn(&id_of(1));
+        assert_eq!(answer.did.values().flat_map(|did| &did.made).map(|made| (&*made.box_id, &*made.name)).collect::<Vec<_>>(), [(&*ids[0], "shot_1")]);
+
+        chat.answers_after(None, "Five more", &[render(5)]);
+        chat.till(|chat| chat.asked().is_some()).await;
+        assert_eq!(chat.asked().unwrap().what, "render shot_1 (5 takes)");
+
+        // One that failed without a word is no end to go on from.
+        let mut failed = super::chat_tests::turn(3, 9, None, "Broken");
+        failed.failure = Some(Error::new(api::error::Kind::Unavailable, "gone", "It's gone."));
+        chat.project.folder.update_lock(|lock| lock.asset_mut("assistant", "text").list(failed)).unwrap();
+        let ends = super::assistant::end(&chat.project.folder.lock().unwrap(), "assistant", &BTreeSet::new());
+        assert!(ends.is_some_and(|end| end != id_of(3)));
+
+        // It's told of all boxes once, and then of what's new, changed or gone.
+        let told = |after: Option<u8>| super::assistant::boxes(&chat.project.folder, "assistant", after.map(id_of).as_ref()).unwrap();
+        let whole = told(None);
+        assert!(whole.starts_with("[The project's boxes now:\n") && whole.contains("<shot_2> (image): The fox sleeps") && !whole.contains("<assistant>"), "{whole}");
+        let says = |words: String| chat.project.folder.update_lock(|lock| lock.asset_mut("assistant", "text").versions.iter_mut().find(|version| version.id == id_of(1)).unwrap().turn.as_mut().unwrap().told = words).unwrap();
+        says(whole.clone());
+        assert_eq!(told(Some(1)), "");
+        chat.edits("shot_1", json!({"fields": {"prompt": "A fox in snow"}})).await;
+        assert_eq!(chat.asks(reqwest::Method::DELETE, "assets/shot_2", Value::Null).await.0, 200);
+        let news = told(Some(1));
+        assert_eq!(news, "[New or changed among the boxes:\n<shot_1> (image): A fox in snow\n<shot_2> is gone\n]");
+        chat.api.down().await.unwrap();
+    });
 }
 
 /// A chat goes on from what its calls did with no words of a person's. Its package, asked beforehand whether it takes that, as the whole program

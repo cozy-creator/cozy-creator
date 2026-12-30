@@ -86,6 +86,8 @@ fn main() {
     v.visit::<project::Function>();
     v.visit::<project::WorkSay>();
     v.visit::<project::MessageSay>();
+    v.visit::<project::AssistantSay>();
+    v.visit::<project::AssistantNow>();
     v.visit::<project::MessageChange>();
     v.visit::<project::DirectorThread>();
     v.visit::<project::DirectorSend>();

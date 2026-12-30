@@ -284,6 +284,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
                 row.etag = etags.get(&name_key(&row.name)).cloned();
                 (row, broken)
             };
+            row.assistant = row.id == super::assistant::ID;
             row.director = directed.contains(&row.id).then_some(DirectorNow::Begun);
             if stand[i].state == Stand::Missing && doc.makes(i) {
                 missing.push(row.name.clone());
