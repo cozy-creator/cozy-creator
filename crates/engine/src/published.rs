@@ -3568,7 +3568,10 @@ pub(crate) fn publish_native_generation(
     }
     fs::create_dir_all(&dir).map_err(io_failure)?;
     hold_generation(&dir)?;
-    let effective_interface = execution_interface(package, interface, Some(native))?;
+    // Both files from one: what's installed is what the release beside it says.
+    let module = native.wasm_module().map(|(_, sha256)| release::Module { sha256: sha256.to_owned(), length: 0 });
+    let card = Card::of(Release::own(interface, module.as_ref()), "").map_err(|why| ("package_prepare_interface_invalid", why))?;
+    let effective_interface = execution_interface(package, &card.interface, Some(native))?;
     let application = api::interface::application(&effective_interface).ok_or((
         "package_prepare_interface_invalid",
         "The package metadata is missing its application name.".to_string(),
@@ -3588,8 +3591,7 @@ pub(crate) fn publish_native_generation(
         "source_digest": source_digest,
     });
     publish_generation(&dir, &record)?;
-    let module = native.wasm_module().map(|(_, sha256)| release::Module { sha256: sha256.to_owned(), length: 0 });
-    keep_card(&dir, &Card { release: Some(Release::own(interface, module.as_ref())), interface: Value::Null, digest: String::new(), module: None, url: String::new() });
+    keep_card(&dir, &card);
     Ok(())
 }
 
