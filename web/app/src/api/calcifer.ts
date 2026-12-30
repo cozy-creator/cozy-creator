@@ -1179,7 +1179,11 @@ made?: string | null, tool: string | null, fields: { [key in string]: JsonValue 
 /**
  * `PATCH /v1/projects/{id}/assets/{name}/drafts/{draft}`: what it names of this draft, open or not, as `AssetPatch` does of a box.
  */
-export type DraftPatch = { fields?: { [key in string]: JsonValue }, tool?: string | null, typed?: Typed | null,
+export type DraftPatch = { fields?: { [key in string]: JsonValue }, tool?: string | null,
+/**
+ * As `AssetPatch::made_on` and `after`, of the draft.
+ */
+made_on?: { [key in string]: Array<string> }, after?: Unanswered | null, typed?: Typed | null,
 /**
  * True opens it: the box says this one from now, and what it said stays in the draft it was. False: the box has no open draft.
  */
@@ -1189,6 +1193,11 @@ active?: boolean | null, };
  * Its answer.
  */
 export type DraftPatched = { drafts: Drafts,
+/**
+ * What the draft says now, and what it said before: the box's own while it's open. The same if nothing changed; empty once it's gone, as one is that's
+ * left after its take.
+ */
+etag: string, was: string, warnings?: Array<string>,
 /**
  * Each field written, whole, as the draft has it at `heads`.
  */

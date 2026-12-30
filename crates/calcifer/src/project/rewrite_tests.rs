@@ -1533,6 +1533,14 @@ fn a_draft_goes_with_the_take_made_of_it() {
         page(&format!("/drafts/{mine}"), json!({"active": true, "fields": {"duration_s": null}})).await;
         page(&format!("/drafts/{noon}"), json!({"active": true})).await;
         assert_eq!(drafts(), BTreeMap::from([(noon.clone(), true)]), "a take says the same");
+        // Closed after its take, it goes with that, and the answer says so.
+        page("", json!({"fields": {"rewriter": "off"}})).await;
+        let take = ask(&noon, &[7]).await.remove(0);
+        sent(&project, &take).await;
+        lands(&api, &project, &take).await;
+        let answer: Value = http.patch(format!("{at}/drafts/{noon}")).json(&json!({"active": false})).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&answer["etag"], &answer["drafts"]["takes"], drafts().len()), (&json!(""), &json!([]), 0), "{answer}");
+        let noon = write("At noon again.");
         // What no machine makes, and a video put together from its shots, say it in their ask alone.
         let walk = super::Walk::new(&api, &project);
         for (key, together) in [("cut-1", false), ("film-1", true)] {
