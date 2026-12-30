@@ -1942,12 +1942,15 @@ impl Calcifer {
             // Asked from inside the project's own edit (a cancel, or a delete of what the run makes), which holds its writer until it
             // commits: the request is written in that edit's transaction, kept with it or not at all, and nothing sends the run
             // meanwhile (its send waits on that writer). Its machine is told now, as its driver may itself be waiting on that writer
-            // to keep the run's progress; once the edit ends, its driver looks again.
-            let canceling = Canceling::new(self, id);
-            self.stop_at_machine(id);
+            // to keep the run's progress; once the edit ends, its driver looks again. With the project's file another program's, the edit
+            // may not be saved, and its machine is told once it is.
+            let canceling = (!store.held_elsewhere()).then(|| Canceling::new(self, id));
+            if canceling.is_some() { self.stop_at_machine(id); }
+            let (me, run) = (self.clone(), id.clone());
             if store.cancel_in_act(id.as_str(), move |events| {
-                canceling.calcifer.publish(&canceling.id, events);
-                canceling.calcifer.wake(&canceling.id);
+                me.publish(&run, events);
+                me.wake(&run);
+                if canceling.is_none() { me.stop_at_machine(&run); }
             }) {
                 return Ok(None);
             }
