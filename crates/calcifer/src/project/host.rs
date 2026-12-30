@@ -239,6 +239,11 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    /// Whether `package` is installed on this computer.
+    pub(crate) fn installed(&self, package: &str) -> bool {
+        self.api.packages.installed_manifests().contains_key(package)
+    }
+
     pub(crate) fn new(api: &Arc<Api>) -> Self {
         Self { api: api.clone(), packages: Mutex::default(), project: crate::private_io::current().map(|scope| scope.storage.project_id) }
     }

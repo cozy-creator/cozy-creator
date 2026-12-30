@@ -9,16 +9,16 @@ use serde_json::{Value, json};
 use super::{Project, assets, migrate_tests::build_test_api, plain_tests::{self, deep}, vault::locking_tests::silent_machine, video_timeline_tests::filmed};
 use crate::{api::Api, store::{RunFilter, RunJournal as _}};
 
-struct Film {
-    api: Arc<Api>,
-    project: Arc<Project>,
-    told: Arc<crate::compute_machine::tests::Told>,
-    clip: PathBuf,
+pub(super) struct Film {
+    pub(super) api: Arc<Api>,
+    pub(super) project: Arc<Project>,
+    pub(super) told: Arc<crate::compute_machine::tests::Told>,
+    pub(super) clip: PathBuf,
     /// The project's address, as a page asks it.
-    at: String,
+    pub(super) at: String,
 }
 
-async fn served(api: &Arc<Api>, project: &Project) -> String {
+pub(super) async fn served(api: &Arc<Api>, project: &Project) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
     let routes = super::routes(api).with_state(api.clone());
@@ -35,13 +35,13 @@ fn two_shots() -> Value {
 }
 
 impl Film {
-    async fn of(root: &std::path::Path) -> Self {
+    pub(super) async fn of(root: &std::path::Path) -> Self {
         let (api, project, _) = plain_tests::stage(root).await;
         Self::within(api, project, root).await
     }
 
     /// What it's made of lies in `root`.
-    async fn within(api: Arc<Api>, project: Arc<Project>, root: &std::path::Path) -> Self {
+    pub(super) async fn within(api: Arc<Api>, project: Arc<Project>, root: &std::path::Path) -> Self {
         let told = silent_machine(&api, "rental", root.join("rental.key")).await;
         let clip = root.join("clip.mp4");
         filmed(&clip, "testsrc2=", 5);
@@ -61,20 +61,20 @@ impl Film {
 
     fn plan(&self) -> Value { self.project.folder.written().unwrap().get("Movie").unwrap().get("video_timeline").cloned().unwrap() }
 
-    fn films(&self, shot: &str) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().films_of(shot).iter().map(|film| film.id.clone()).collect() }
+    pub(super) fn films(&self, shot: &str) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().films_of(shot).iter().map(|film| film.id.clone()).collect() }
 
     /// How many films each of its two shots has.
     fn takes(&self) -> [usize; 2] { ["s1", "s2"].map(|shot| self.films(shot).len()) }
 
     /// What the page is told: of each film its shot, whether it plays, and whether it was made for what the shot says now.
-    async fn shown(&self) -> Vec<(String, bool, bool)> {
+    pub(super) async fn shown(&self) -> Vec<(String, bool, bool)> {
         let model = super::model::of(&self.api, &self.project).await.unwrap();
         let i = model.doc.find("Movie").unwrap();
         model.row(&self.project, i).films.into_iter().map(|film| (film.shot, film.plays, film.suits)).collect()
     }
 
     /// Changes the plan as the page does, and saves it.
-    async fn changes(&self, change: impl FnOnce(&mut Value)) {
+    pub(super) async fn changes(&self, change: impl FnOnce(&mut Value)) {
         let mut plan = self.plan();
         change(&mut plan);
         self.saves(plan).await;
@@ -92,18 +92,18 @@ impl Film {
         super::render(&self.api, &self.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
     }
 
-    async fn runs(&self) -> usize { self.api.projects.store(&self.api, &self.project.id).await.unwrap().runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len() }
+    pub(super) async fn runs(&self) -> usize { self.api.projects.store(&self.api, &self.project.id).await.unwrap().runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len() }
 
-    async fn accepted(&self, number: u64) {
+    pub(super) async fn accepted(&self, number: u64) {
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let there = async { while !store.run_by_number(number).unwrap().is_some_and(|run| run.state == crate::store::State::Accepted) { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::time::timeout(Duration::from_secs(60), there).await.unwrap_or_else(|_| panic!("run {number} isn't there: {:?}", self.project.jobs.board().ended));
     }
 
     /// Its machine has made run `number`'s film.
-    async fn makes(&self, number: u64) { self.makes_a(number, &self.clip).await }
+    pub(super) async fn makes(&self, number: u64) { self.makes_a(number, &self.clip).await }
 
-    async fn makes_a(&self, number: u64, clip: &std::path::Path) {
+    pub(super) async fn makes_a(&self, number: u64, clip: &std::path::Path) {
         self.accepted(number).await;
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let run = store.run_by_number(number).unwrap().unwrap();
@@ -116,7 +116,7 @@ impl Film {
     }
 
     /// Its machine is lost under run `number`.
-    async fn loses(&self, number: u64) {
+    pub(super) async fn loses(&self, number: u64) {
         self.accepted(number).await;
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let run = store.run_by_number(number).unwrap().unwrap();
@@ -126,14 +126,14 @@ impl Film {
         self.api.calcifer.wake(&run.id);
     }
 
-    fn versions(&self) -> Vec<(u32, bool)> { self.project.folder.lock().unwrap().asset("Movie").map(|held| held.versions.iter().map(|version| (version.number, version.failure.is_some())).collect()).unwrap_or_default() }
+    pub(super) fn versions(&self) -> Vec<(u32, bool)> { self.project.folder.lock().unwrap().asset("Movie").map(|held| held.versions.iter().map(|version| (version.number, version.failure.is_some())).collect()).unwrap_or_default() }
 
-    async fn lands(&self, versions: usize) {
+    pub(super) async fn lands(&self, versions: usize) {
         let landed = async { while self.versions().len() < versions { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::time::timeout(Duration::from_secs(60), landed).await.unwrap_or_else(|_| panic!("it doesn't land: {:?}, {:?}", self.versions(), self.project.jobs.board().ended));
     }
 
-    async fn asks(&self, how: reqwest::Method, what: &str, body: Value) -> Value {
+    pub(super) async fn asks(&self, how: reqwest::Method, what: &str, body: Value) -> Value {
         let said = reqwest::Client::new().request(how, format!("{}/{what}", self.at)).json(&body).send().await.unwrap();
         let (status, words) = (said.status(), said.text().await.unwrap());
         assert!(status.is_success(), "{what}: {status} {words}");
@@ -145,9 +145,10 @@ impl Film {
         self.project.jobs.board().jobs.iter().filter(|job| job.asset == "Movie").map(|job| (job.state, job.why.clone().or(job.error.as_ref().map(|error| error.message.clone())).unwrap_or_default())).collect()
     }
 
-    /// Every render asked is done.
-    async fn is_over(&self) {
-        let over = async { while !self.project.folder.walk_now().unwrap().walk.asks.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } };
+    /// Every render asked is done, and the board says so too: an ending is written there first, beside the job that's still in the walk.
+    pub(super) async fn is_over(&self) {
+        let open = || !self.project.folder.walk_now().unwrap().walk.asks.is_empty() || self.project.jobs.board().jobs.iter().any(|job| matches!(job.state, JobState::Waiting | JobState::Running));
+        let over = async { while open() { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::time::timeout(Duration::from_secs(60), over).await.unwrap_or_else(|_| panic!("it isn't over: {:?}", self.project.jobs.board().ended));
     }
 
@@ -157,7 +158,7 @@ impl Film {
     }
 }
 
-fn without_ffmpeg() -> bool { assert!(strassen_media::ffmpeg_available() && strassen_media::ffprobe_available(), "needs ffmpeg and ffprobe"); false }
+pub(super) fn without_ffmpeg() -> bool { assert!(strassen_media::ffmpeg_available() && strassen_media::ffprobe_available(), "needs ffmpeg and ffprobe"); false }
 
 /// The page saves the whole plan. What a person typed while the shots were made must not take the finished shots away.
 #[test]
@@ -447,6 +448,7 @@ fn one_shot_alone_is_made_and_no_shot_is_made_twice() {
         film.lands(1).await;
         film.is_over().await;
         assert_eq!((film.runs().await, film.takes(), film.versions().len()), (3, [1, 1], 1), "made and paid twice, or the same video taken twice");
+        assert_eq!(film.versions()[0].0, 1, "a shot made alone took a number of the video's");
         // Once more, there's nothing to make: its take is said to stand.
         render(json!({"names": ["Movie"], "video_makes": [], "on": ["rental"]})).await.unwrap();
         film.is_over().await;
@@ -482,11 +484,15 @@ fn the_boxs_settings_reach_its_shots() {
         let film = Film::of(root.path()).await;
         film.asks(Method::PATCH, "assets/Movie", json!({"tool": "_/minimax-h3/generate", "fields": {"steps": 21, "seed": 77, "quality": "high", "first_frame": "<Performer>"}})).await;
         film.renders().await;
-        film.accepted(1).await;
-        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
-        let sent: Value = serde_json::from_str(store.run_by_number(1).unwrap().unwrap().spec.payload.as_ref().unwrap().get()).unwrap();
-        assert_eq!([&sent["steps"], &sent["seed"]], [&json!(21), &json!(77)], "{sent}");
-        assert!(sent["first_frame"].is_string() && sent["keyframes"].is_null(), "a first picture alone is H3's own first frame at any length: {sent}");
+        // Both are sent side by side, so either can be the first run.
+        let sent = [film.sent(1).await, film.sent(2).await];
+        let of = |words: &str| sent.iter().find(|sent| sent["prompt"]["text"].as_str().unwrap().contains(words)).unwrap_or_else(|| panic!("no run for {words}: {sent:?}"));
+        let (ferry, gulls) = (of("ferry"), of("Gulls"));
+        for sent in [ferry, gulls] {
+            assert_eq!([&sent["steps"], &sent["seed"]], [&json!(21), &json!(77)], "{sent}");
+        }
+        assert!(ferry["first_frame"].is_string() && ferry["keyframes"].is_null(), "a first picture alone is H3's own first frame at any length: {ferry}");
+        assert!(gulls["first_frame"].is_null(), "only the shot the video begins with has it: {gulls}");
         film.makes(1).await;
         film.makes(2).await;
         film.lands(1).await;
@@ -709,8 +715,10 @@ impl Film {
         self.api.projects.store(&self.api, &self.project.id).await.unwrap().run_by_number(number).unwrap().unwrap()
     }
 
+    async fn run_row(&self, number: u64) -> crate::store::RunRow { self.api.projects.store(&self.api, &self.project.id).await.unwrap().run_by_number(number).unwrap().unwrap() }
+
     /// What run `number` was sent.
-    async fn sent(&self, number: u64) -> Value { serde_json::from_str(self.run(number).await.spec.payload.as_ref().unwrap().get()).unwrap() }
+    pub(super) async fn sent(&self, number: u64) -> Value { serde_json::from_str(self.run(number).await.spec.payload.as_ref().unwrap().get()).unwrap() }
 
     /// Its machine downloads nothing for run `number` without a word: it would be `bytes`.
     async fn would_download(&self, number: u64, bytes: u64) {
@@ -723,7 +731,7 @@ impl Film {
     }
 
     /// Its machine has searched for run `number`: with `picture`, it's of the first it was asked for; with none, nobody is in the film. Err: it failed.
-    async fn searched(&self, number: u64, picture: Result<Option<&std::path::Path>, ()>) {
+    pub(super) async fn searched(&self, number: u64, picture: Result<Option<&std::path::Path>, ()>) {
         let run = self.run(number).await;
         let outcome = match picture {
             Err(()) => json!({"status": "failed"}),
@@ -752,11 +760,88 @@ fn with_mara(plan: &mut Value) {
     plan["shots"][1]["refs"] = json!([{"kind": "shot_frame", "shot_id": "s1", "selector": {"by": "seconds", "at_s": 1.0}, "label": "Mara", "subject": MARA}]);
 }
 
-fn still_at(root: &std::path::Path) -> PathBuf {
+pub(super) fn still_at(root: &std::path::Path) -> PathBuf {
     let still = root.join("still.png");
     let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]).arg(&still).status().unwrap();
     assert!(made.success());
     still
+}
+
+/// How a shot's words name somebody whom H3 is to see: as a mention or as words of their own, not in what's spoken, and not within another mention.
+#[test]
+fn a_shots_words_name_somebody() {
+    use super::video_timeline::{Said, says};
+    let plainly = |text: &str, before: &str| assert_eq!(says(text, "Mara", &["Mara", "Mara Lind"]), Said::Plainly(before.len()..before.len() + 4), "{text}");
+    plainly("[Shot 1] [0:00] MARA's coat is wet.", "[Shot 1] [0:00] ");
+    plainly("Über die Brücke geht Mara", "Über die Brücke geht ");
+    plainly("<Mara Portrait> hangs on the wall as Mara comes in.", "<Mara Portrait> hangs on the wall as ");
+    plainly("As in <mara:1.2s>, Mara sits. <d>[English] Mara!</d>", "As in <mara:1.2s>, ");
+    plainly("Mara Lind comes in. MARA LIND sits, and Mara waves.", "Mara Lind comes in. MARA LIND sits, and ");
+    for never in ["Mara Lind comes in.", "Marathon runners, and Tamara.", "He calls: <d>[English] Mara!</d> Nobody comes.", "<Mara Portrait> hangs on the wall."] {
+        assert_eq!(says(never, "Mara", &["Mara Lind"]), Said::Never, "{never}");
+    }
+    assert_eq!(says("Rain. <mara> runs, and Mara falls.", "Mara", &[]), Said::Mentioned);
+    assert_eq!(says("Mara Lind comes in.", "Mara Lind", &["Mara"]), Said::Plainly(0..9));
+}
+
+/// Mara is found before the render that looks for her knows which run does: her picture stays until it has it.
+#[test]
+fn whoever_is_found_at_once_isnt_cleared_away() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        film.is_over().await;
+        film.changes(with_mara).await;
+        let unnoted = film.api.calcifer.unnoted.lock().await;
+        film.renders().await;
+        film.searched(3, Ok(Some(&still_at(root.path())))).await;
+        let landed = async {
+            loop {
+                let run = film.api.calcifer.record(&film.run_row(3).await).unwrap();
+                if !run.output.is_empty() && !run.output.iter().any(api::calcifer::OutputItem::owed) { break }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), landed).await.expect("the picture doesn't arrive");
+        // What would clear it away does so right after.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(unnoted);
+        let sent = film.sent(4).await;
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1, "{}", sent["prompt"]);
+        film.makes(4).await;
+        film.lands(2).await;
+        assert!(film.warnings().is_empty(), "{:?}", film.warnings());
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Mara was found and Mara Lind wasn't: her words don't get Mara's picture.
+#[test]
+fn nobody_gets_the_picture_of_another_whose_name_theirs_holds() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let from = |name: &str| json!({"kind": "shot_frame", "shot_id": "s1", "selector": {"by": "seconds", "at_s": 1.0}, "label": name, "subject": MARA});
+        film.changes(|plan| {
+            plan["shots"][1]["prompt"] = json!("Mara Lind walks in as Mara waves.");
+            plan["shots"][1]["refs"] = json!([from("Mara"), from("Mara Lind")]);
+        }).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.searched(2, Ok(Some(&still_at(root.path())))).await;
+        let sent = film.sent(3).await;
+        assert!(sent["prompt"]["text"].as_str().unwrap().starts_with("Mara Lind walks in as <Mara> waves."), "{}", sent["prompt"]);
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1);
+        film.makes(3).await;
+        film.lands(1).await;
+        film.api.down().await.unwrap();
+    });
 }
 
 /// Whom a shot takes over is looked for in the film of the shot they were in, shown to H3 by their name, and not looked for again while neither changed.
@@ -861,6 +946,8 @@ fn a_shot_is_made_without_whom_nobody_finds() {
         assert!(sent["prompt"].to_string().contains("Mara walks back") && !sent["prompt"].to_string().contains("<Mara>"), "{sent}");
         film.makes(3).await;
         film.lands(1).await;
+        let picture = reqwest::get(format!("{}/assets/Movie/shots/s2/refs/0/picture", film.at)).await.unwrap();
+        assert_eq!((picture.status(), shows(&picture)), (reqwest::StatusCode::OK, "unfound"), "a frame that H3 never got is told as one");
         assert!(film.warnings().iter().any(|said| said.starts_with("No picture of Mara was found in the shot they were in")), "{:?}", film.warnings());
         film.api.down().await.unwrap();
     });
@@ -972,7 +1059,7 @@ fn a_search_asks_before_it_downloads_its_model_here() {
             let owed = film.project.folder.walk_now().unwrap().walk.asks.iter().map(|ask| ask.takes.len()).collect::<Vec<_>>();
             assert_eq!((film.runs().await, film.takes(), owed), (2, [1, 0], vec![1]), "it went on without a word");
 
-            film.asks(Method::POST, "assets/Movie/downloads", json!({})).await;
+            film.asks(Method::POST, "assets/Movie/downloads", json!({"bytes": asks.bytes, "models": asks.models})).await;
             let again = film.run(3).await;
             assert_eq!((&again.target, again.spec.downloads.bytes), (&search.target, 37 * GB));
             film.searched(3, Ok(Some(&still_at(root.path())))).await;
@@ -1024,6 +1111,203 @@ fn both_shots_are_told_how_many_frames_go_on() {
         assert!(sent[0]["pickup"].is_null() && !sent[1]["pickup"].is_null(), "{sent:?}");
         film.lands(1).await;
         assert_eq!(film.takes(), [1, 1]);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// What a reference's picture is, by the route's own word.
+fn shows(answer: &reqwest::Response) -> &str { answer.headers().get("cozy-picture").and_then(|shows| shows.to_str().ok()).unwrap_or_default() }
+
+/// A shot reference's picture route serves the cached cutout once cut out, else the referenced frame from the source shot's playing film (cached
+/// under `clips/<film-64-hex>-...`), and returns 404 without starting any GPU work when no film exists yet.
+#[test]
+fn a_shot_references_picture_shows_its_cutout_or_frame_and_follows_its_second() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let still = still_at(root.path());
+        let cutout_bytes = std::fs::read(&still).unwrap();
+        let http = reqwest::Client::new();
+        let pic_url = |shot: &str, idx: usize| format!("{}/assets/Movie/shots/{shot}/refs/{idx}/picture", film.at);
+
+        film.changes(|plan| {
+            with_mara(plan);
+            plan["shots"][1]["refs"].as_array_mut().unwrap().push(json!({
+                "kind": "shot_frame", "shot_id": "s1", "selector": {"by": "last"}
+            }));
+        }).await;
+
+        // Before the source shot has a film, every valid/invalid picture ask returns 404 without starting any run.
+        for (shot, idx) in [("s2", 0), ("s2", 1), ("s2", 9), ("unknown", 0)] {
+            let res = http.get(pic_url(shot, idx)).send().await.unwrap();
+            assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND, "{shot}[{idx}]");
+        }
+        assert_eq!(film.runs().await, 0, "fetching reference pictures must never start GPU work");
+
+        // Render s1; while s2's cutout search (run 2) has not settled yet, the route extracts and serves s1's frame on demand.
+        film.renders().await;
+        film.makes(1).await;
+        let _ = film.run(2).await;
+
+        let res0 = http.get(pic_url("s2", 0)).send().await.unwrap();
+        assert_eq!(res0.status(), reqwest::StatusCode::OK);
+        assert_eq!(res0.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
+        assert_eq!(res0.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        assert_eq!(shows(&res0), "unsought", "the whole frame, as nobody has been cut out yet");
+        let etag0 = res0.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).unwrap().to_owned();
+        let frame_1s = res0.bytes().await.unwrap();
+        assert!(frame_1s.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG bytes");
+
+        // Conditional request with matching ETag answers 304 Not Modified.
+        let not_mod = http.get(pic_url("s2", 0)).header(reqwest::header::IF_NONE_MATCH, &etag0).send().await.unwrap();
+        assert_eq!(not_mod.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+        // Plain frame ref (refs[1], `last`) serves a different frame from the same film.
+        let res1 = http.get(pic_url("s2", 1)).send().await.unwrap();
+        assert_eq!(res1.status(), reqwest::StatusCode::OK);
+        assert_eq!(shows(&res1), "frame");
+        let frame_last = res1.bytes().await.unwrap();
+        assert!(frame_last.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(frame_1s, frame_last, "1.0s and last frame should differ");
+
+        // Once the cutout is cached by #6461, the route serves the exact cutout PNG (and matches shot ID by canonical name_key).
+        film.searched(2, Ok(Some(&still))).await;
+        film.makes(3).await;
+        film.lands(1).await;
+        film.is_over().await;
+
+        let res_cutout = http.get(pic_url("S2", 0)).send().await.unwrap();
+        assert_eq!(res_cutout.status(), reqwest::StatusCode::OK);
+        assert_eq!(res_cutout.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        assert_eq!(shows(&res_cutout), "cutout");
+        assert_eq!(res_cutout.bytes().await.unwrap().as_ref(), cutout_bytes.as_slice());
+
+        // Picking another second (3.0s) immediately serves that second's frame under `clips/<film-64-hex>-...`.
+        film.changes(|plan| plan["shots"][1]["refs"][0]["selector"] = json!({"by": "seconds", "at_s": 3.0})).await;
+        let res_3s = http.get(pic_url("s2", 0)).send().await.unwrap();
+        assert_eq!(res_3s.status(), reqwest::StatusCode::OK);
+        let frame_3s = res_3s.bytes().await.unwrap();
+        assert!(frame_3s.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(frame_3s.as_ref(), cutout_bytes.as_slice());
+        assert_ne!(frame_3s, frame_1s);
+
+        // Every cached cutout and extracted frame sits under `clips/<film-64-hex>-...` so deleting the film purges them all.
+        let of = super::folder::hash(&film.clip).unwrap();
+        let clips_dir = film.project.folder.dir.join(crate::private_io::OWN).join("clips");
+        let names: Vec<String> = std::fs::read_dir(&clips_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.len() >= 4, "expected cutout + 3 extracted frames in clips/: {names:?}");
+        assert!(names.iter().all(|name| crate::runs::clip::is_of(name, &of)), "unexpected non-film clip files: {names:?}");
+
+        film.api.down().await.unwrap();
+    });
+}
+
+/// For an encrypted project, the reference picture route keeps extracted frames and cutouts strictly inside the encrypted project folder, sets
+/// `private, no-store`, and refuses access once the project is locked.
+#[test]
+fn a_shot_references_picture_stays_in_an_encrypted_project_and_stops_when_locked() {
+    use super::vault::locking_tests::{VAULT_TEST_SERIAL, clocks_off, make_api, open_test_vault};
+    if without_ffmpeg() { return }
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let (temp, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = platform::durable::canonical(temp.path()).unwrap();
+        let api = make_api(&root);
+        let vault = open_test_vault(&api, &root, "refpic", "one");
+        clocks_off(&vault.root);
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        let film = Film::within(api, project, own.path()).await;
+        let still = still_at(own.path());
+        let cutout_bytes = std::fs::read(&still).unwrap();
+        let http = reqwest::Client::new();
+        let url = format!("{}/assets/Movie/shots/s2/refs/0/picture", film.at);
+
+        let leaked = |needle: &[u8], inside_dir: &std::path::Path| -> (Vec<PathBuf>, bool) {
+            let (mut dirs, mut outside, mut inside) = (vec![root.clone()], vec![], false);
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
+                    if entry.is_dir() { dirs.push(entry); continue }
+                    let held = std::fs::read(&entry).unwrap_or_default();
+                    if !held.windows(needle.len()).any(|part| part == needle) { continue }
+                    if entry.starts_with(inside_dir) { inside = true } else { outside.push(entry) }
+                }
+            }
+            (outside, inside)
+        };
+
+        film.changes(with_mara).await;
+        assert_eq!(http.get(&url).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
+
+        film.renders().await;
+        film.makes(1).await;
+        let _ = film.run(2).await;
+
+        let res_frame = http.get(&url).send().await.unwrap();
+        assert_eq!(res_frame.status(), reqwest::StatusCode::OK);
+        assert_eq!(res_frame.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        let frame_bytes = res_frame.bytes().await.unwrap();
+        assert!(frame_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let frame_part = &frame_bytes[frame_bytes.len() / 2..][..frame_bytes.len().min(64).min(frame_bytes.len() - frame_bytes.len() / 2)];
+        assert_eq!(leaked(frame_part, &film.project.folder.dir), (vec![], true), "extracted frame must stay inside encrypted view");
+
+        film.searched(2, Ok(Some(&still))).await;
+        film.makes(3).await;
+        film.lands(1).await;
+        film.is_over().await;
+
+        let res_cutout = http.get(&url).send().await.unwrap();
+        assert_eq!(res_cutout.status(), reqwest::StatusCode::OK);
+        assert_eq!(res_cutout.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        assert_eq!(res_cutout.bytes().await.unwrap().as_ref(), cutout_bytes.as_slice());
+        assert_eq!(leaked(&cutout_bytes, &film.project.folder.dir), (vec![], true), "cutout must stay inside encrypted view");
+
+        // Lock the vault and confirm the picture route refuses access cleanly without leaking bytes.
+        let Film { api, at, project, .. } = film;
+        drop(project);
+        let locked = http.post(format!("{at}/vault")).json(&json!({"action": "lock"})).send().await.unwrap();
+        assert!(locked.status().is_success(), "lock failed: {} {}", locked.status(), locked.text().await.unwrap());
+
+        let denied = http.get(&url).send().await.unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(denied.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        let denied_body = denied.text().await.unwrap();
+        assert!(denied_body.contains("project_locked"), "{denied_body}");
+
+        api.down().await.unwrap();
+    });
+}
+
+/// An old box that's only a file, with one shot on its timeline: Render makes nothing of it, as before, and its buttons say why until it's changed.
+#[test]
+fn an_old_shot_without_a_model_says_what_helps() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let old = json!({"version": 1, "fps": {"num": 24, "den": 1}, "frames": 240, "generate": [{"id": "s1", "start": 0, "end": 240, "cut": true, "prompt": "Fog closes."}]});
+        let made = json!({"name": "Movie", "exact": true, "kind": "video", "fields": {"video_timeline": old}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let film = Film { at: served(&api, &project).await, api, project, told: Default::default(), clip: PathBuf::new() };
+        let will = async || film.asks(Method::GET, "assets/Movie", json!({})).await["asset"]["will_make"].clone();
+        let said = will().await;
+        assert!(said["video"]["refused"].as_str().is_some_and(|why| why.contains("no model")) && said["shots"]["s1"]["refused"] == said["video"]["refused"], "{said}");
+        film.changes(|plan| *plan = super::video_timeline::served(plan)).await;
+        assert_eq!(will().await["video"], json!({"shots": ["s1"]}));
+        // One of more than 15 seconds is still its box's after a change of its words, so that isn't what helps.
+        let lasts = async |frames: u32| film.changes(|plan| {
+            plan["frames"] = json!(frames);
+            plan["shots"][0]["frames"] = json!(frames);
+            plan["clips"][0]["out"] = json!(frames);
+        }).await;
+        lasts(480).await;
+        let long = will().await["video"]["refused"].clone();
+        assert!(long.as_str().is_some_and(|why| why.contains("Shorten its shot")), "{long}");
+        lasts(360).await;
+        assert_eq!(will().await["video"], json!({"shots": ["s1"]}));
         film.api.down().await.unwrap();
     });
 }

@@ -1,10 +1,9 @@
-//! Scoped history tests (`cl-1842`): DB v1 non-destructive `ops.scope` upgrade, deterministic
+//! Scoped history tests (`cl-1842`): deterministic
 //! canvas vs. node-local scope classification, rename invariance, isolated undo/redo stacks,
 //! and per-scope retention.
 use std::collections::BTreeMap;
 
 use api::calcifer::project::{AssetMade, History, HistoryStepped, State as ProjectState};
-use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::{super::plain_tests, *};
@@ -128,40 +127,7 @@ async fn pre_scope_v1_db_migrates_non_destructively_and_infers_legacy_scopes() {
     {
         let mut conn = db::open(&db_path).unwrap();
         db::set_identity(&mut conn, &db_path, "proj-legacy", "Legacy", None).unwrap();
-        // Rebuild `ops` WITHOUT the `scope` column to simulate a pre-cl-1842 v1 project.db.
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS ops_scope_id;
-             CREATE TABLE ops_old (
-                 id INTEGER PRIMARY KEY,
-                 seq INTEGER NOT NULL,
-                 at_ms INTEGER NOT NULL,
-                 by TEXT NOT NULL,
-                 words TEXT NOT NULL,
-                 edits TEXT NOT NULL,
-                 changes TEXT NOT NULL,
-                 undone TEXT
-             ) STRICT;
-             INSERT INTO ops_old (id, seq, at_ms, by, words, edits, changes, undone)
-             SELECT id, seq, at_ms, by, words, edits, changes, undone FROM ops;
-             DROP TABLE ops;
-             ALTER TABLE ops_old RENAME TO ops;",
-        )
-        .unwrap();
     }
-
-    // Reopen through db::open — must upgrade non-destructively while staying at schema v1.
-    let conn = db::open(&db_path).unwrap();
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, db::VERSION);
-    let has_scope: bool = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ops') WHERE name = 'scope')", [], |r| r.get(0))
-        .unwrap();
-    assert!(has_scope, "configure() must add ops.scope non-destructively to existing v1 DBs");
-    let has_idx: bool = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'ops_scope_id')", [], |r| r.get(0))
-        .unwrap();
-    assert!(has_idx, "configure() must add ops_scope_id index");
-    drop(conn);
 
     // Open in Calcifer and verify legacy rows infer exact canvas vs node:<box_id> scopes.
     let api = super::super::migrate_tests::build_test_api(root.path());
@@ -224,17 +190,6 @@ async fn canvas_and_node_scopes_classify_persist_and_survive_rename() {
     let node_a = page.history(Some(&scope_a)).await;
     assert_eq!(node_a.entries.len(), 2, "pre-rename and post-rename internal edits share node:<idA>: {:?}", node_a.entries);
     assert!(node_a.entries.iter().all(|e| e.scope == scope_a));
-
-    // Verify SQLite `ops.scope` column persisted the scopes on disk.
-    let conn = Connection::open(project.folder.dir.join(db::DB)).unwrap();
-    let mut stmt = conn.prepare("SELECT scope, COUNT(*) FROM ops GROUP BY scope").unwrap();
-    let counts: BTreeMap<String, i64> = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(counts.get(&scope_a).copied(), Some(2));
-    assert!(counts.get(SCOPE_CANVAS).copied().unwrap_or(0) >= 5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

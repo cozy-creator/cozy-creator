@@ -1,4 +1,5 @@
 import type {
+  Asks,
   Account,
   Appearance,
   Agreed,
@@ -21,6 +22,11 @@ import type {
   Copied,
   Copies,
   DirectorCleared,
+  DirectorLoopResume,
+  DirectorLoopStart,
+  DirectorLoopToggle,
+  DirectorLoopToggled,
+  DirectorLoopView,
   DirectorSend,
   DirectorSendReply,
   DirectorStopped,
@@ -97,6 +103,7 @@ import type {
   VaultStatus,
   VaultChanged,
   VaultEvent,
+  With,
   WorkNow,
   WorkSay,
   Deleted,
@@ -127,11 +134,13 @@ export interface EnhanceAssetRequest {
   mode?: string
   speculative?: boolean
   force?: boolean
+  /** Semantic reference IDs explicitly pinned by the user (`locked_include: true`, `cl-1851`). */
+  pinned_references?: string[]
 }
 
 /** Response returned from `POST /v1/projects/{id}/assets/{name}/enhance`. */
 export interface EnhanceAssetResponse {
-  status: "enhanced" | "cached" | "skipped" | "off"
+  status: "enhanced" | "cached" | "skipped" | "off" | "superseded" | "canceled"
   model_key?: string
   prompt?: string
   rewriter?: string | null
@@ -140,11 +149,16 @@ export interface EnhanceAssetResponse {
   timing_ms?: number
   note?: string
   inferred_params?: Record<string, JsonValue>
+  selected_references?: string[]
+  omitted_references?: string[]
+  pinned_references?: string[]
 }
 
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
 export interface CropAssetRequest {
   version?: number
+  /** The upscale of that version that's cut, by its id; none: the version's own picture. */
+  upscale?: string
   x: number
   y: number
   w: number
@@ -169,9 +183,11 @@ export interface NodeTakeSnapshot {
   run_id?: string
   tool?: string
   routed?: AutoRouteProvenance | null
-  inferred_params?: Record<string, JsonValue> | null
   seed?: number
   fields?: Record<string, JsonValue> | null
+  inferred_params?: Record<string, JsonValue> | null
+  selected_references?: string[]
+  omitted_references?: string[]
   error?: ErrorBody | null
   execution_ms?: number
   warnings?: string[]
@@ -703,14 +719,30 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
+    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "with" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
   }
 
+  /** A run that ended without its result, asked again as it was. */
+  retryRun(id: string, run: number, key: string): Promise<unknown> {
+    return this.write("POST", `${project(id)}/runs/${run}/retry`, {}, key)
+  }
+
+  /** Which of take `number`'s upscales stands for it; null: its own file. */
+  pickUpscale(id: string, name: string, number: number, upscale: string | null): Promise<unknown> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}/upscale`, { id: upscale })
+  }
+
+  /** An upscale discarded, or with `back` beside its take again. */
+  moveUpscale(id: string, name: string, upscale: string, back = false): Promise<unknown> {
+    if (back) return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, {})
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, undefined)
+  }
+
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "with" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
   }
 
@@ -759,6 +791,27 @@ export class Client {
     return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/director`, undefined, undefined, write)
   }
 
+  /** Explicitly approves and starts a proposed autonomous director loop with an Idempotency-Key (cl-1848). */
+  startDirectorLoop(id: string, name: string, body: DirectorLoopStart, key?: string, write: Write = {}): Promise<DirectorLoopView> {
+    const idempotencyKey = key ?? (write.action ? undefined : `director-loop-start-${crypto.randomUUID()}`)
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/start`, body, idempotencyKey, write)
+  }
+
+  /** Pauses an active autonomous director loop cleanly after the current shot finishes (cl-1848). */
+  pauseDirectorLoop(id: string, name: string, write: Write = {}): Promise<DirectorLoopView> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/pause`, {}, undefined, write)
+  }
+
+  /** Resumes a paused autonomous director loop ("Go on"), preserving its counters (cl-1848). */
+  resumeDirectorLoop(id: string, name: string, body: DirectorLoopResume = {}, write: Write = {}): Promise<DirectorLoopView> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/resume`, body, undefined, write)
+  }
+
+  /** Enables or disables the per-video opt-in Autonomous Director Loop toggle (default OFF; cl-1848). */
+  toggleDirectorLoop(id: string, name: string, body: DirectorLoopToggle, write: Write = {}): Promise<DirectorLoopToggled> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/toggle`, body, undefined, write)
+  }
+
   /** The machines the project's runs and renders go to, each to whichever finishes first; none: any. */
   setMachines(id: string, machines: string[]): Promise<ProjectMachines> {
     return this.write("PUT", `${project(id)}/machines`, { machines })
@@ -790,8 +843,8 @@ export class Client {
   }
 
   /** What a render of `names` on this computer alone would do poorly, a line a tool. */
-  fit(id: string, names: string[]): Promise<Fit> {
-    return this.write("POST", `${project(id)}/fit`, { names })
+  fit(id: string, names: string[], made?: With): Promise<Fit> {
+    return this.write("POST", `${project(id)}/fit`, { names, with: made })
   }
 
   /** A tool dropped on the canvas. */
@@ -832,6 +885,12 @@ export class Client {
   /** Discards one timeline shot film (undoable via project history, cl-1845). */
   discardShotFilm(id: string, name: string, film: string, write: Write = {}): Promise<void> {
     return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, {}, undefined, write)
+  }
+
+  /** Picture of one of a timeline shot's references: its cached cutout when found, else the referenced frame (cl-1848). */
+  shotRefPicture(id: string, name: string, shot: string, index: number, v?: string): string {
+    const query = v ? `?v=${encodeURIComponent(v)}` : ""
+    return `${project(id)}/assets/${encodeURIComponent(name)}/shots/${encodeURIComponent(shot)}/refs/${index}/picture${query}`
   }
 
   /** This version was looked at: it leaves the box's `unseen` in its project-owned activity journal (cl-928). No key: saying it twice is saying it once. */
@@ -881,6 +940,11 @@ export class Client {
       undefined,
       { once: signal },
     )
+  }
+
+  /** Cancels any active queued or running speculative prompt enhancement for this box (`cl-1855`). */
+  async cancelEnhanceAsset(id: string, name: string, once?: AbortSignal): Promise<void> {
+    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/enhance`, { method: "DELETE" }, { once })
   }
 
   /** Crops an image asset (`POST /v1/projects/{id}/assets/{name}/crop`) to normalized `[0..1]` source coordinates and creates a new version. */
@@ -966,9 +1030,11 @@ export class Client {
     await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/as-written`, { method: "POST" }, { once })
   }
 
-  /** Asset `name`'s renders that wait for a person's word may download to this computer; with `budget`, the models there may take that much. */
-  async agreeToDownloads(id: string, name: string, budget?: number, once?: AbortSignal): Promise<void> {
-    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/downloads`, { method: "POST", body: JSON.stringify({ budget_bytes: budget }), headers: { "Content-Type": "application/json" } }, { once })
+  /** Asset `name`'s renders that wait for a person's word may download what they were `shown`, and no more, to this computer; with `budget`,
+   *  the models there may take that much. */
+  async agreeToDownloads(id: string, name: string, shown?: Pick<Asks, "bytes" | "models">, budget?: number, once?: AbortSignal): Promise<void> {
+    const said = { bytes: shown?.bytes ?? 0, models: shown?.models ?? [], budget_bytes: budget }
+    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/downloads`, { method: "POST", body: JSON.stringify(said), headers: { "Content-Type": "application/json" } }, { once })
   }
 
   /** These takes, by id, dropped from the queue or their runs canceled (cl-945). */

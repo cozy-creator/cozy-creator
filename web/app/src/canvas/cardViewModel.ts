@@ -26,6 +26,9 @@ import type { NodeRecord } from "./state"
 import { isVideoTimelineNode } from "./timeline/opens"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
 
+/** An empty box for a picture, a video or a sound whose model was taken off: it asks for one. */
+const wantsModel = (asset: Asset) => ["image", "video", "audio"].includes(asset.kind) && !asset.fields?.character && !asset.sha256 && !asset.prefixes?.some((version) => !version.failure)
+
 /** How wide a picture is asked for while the canvas is drawn in on it. */
 export const HERE_THUMB = 960
 
@@ -209,16 +212,19 @@ export function compactAutoFrom(autoFrom: string): string {
   return stripRolePrefix(autoFrom.replace(/^<|>$/g, ""))
 }
 
+/** The ratio Auto makes, once nobody's words can ask for another. */
+const autoRatio = (view: NodeRecord) => (view.ui.autoUnread ? undefined : view.ui.auto)
+
 /** Auto, as what it makes: `Auto · 9:16 from first frame` (se-128) for tooltip, and compact `Auto · 9:16` for display. */
 export const autoWords = (view: NodeRecord): string =>
-  view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}${view.ui.autoFrom ? ` from ${view.ui.autoFrom}` : ""}` : "Auto"
+  autoRatio(view) ? `Auto · ${ratioWords(autoRatio(view)!)}${view.ui.autoFrom ? ` from ${view.ui.autoFrom}` : ""}` : "Auto"
 
 export const shortAutoWords = (view: NodeRecord): string =>
-  view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}` : "Auto"
+  autoRatio(view) ? `Auto · ${ratioWords(autoRatio(view)!)}` : "Auto"
 
 export const compactAutoWords = (view: NodeRecord): string =>
-  view.ui.auto
-    ? `Auto · ${ratioWords(view.ui.auto)}${view.ui.autoFrom ? ` · ${compactAutoFrom(view.ui.autoFrom)}` : ""}`
+  autoRatio(view)
+    ? `Auto · ${ratioWords(autoRatio(view)!)}${view.ui.autoFrom ? ` · ${compactAutoFrom(view.ui.autoFrom)}` : ""}`
     : "Auto"
 
 /** What a shape field makes with none set, past Auto: its default, else its first ratio, else 1:1. */
@@ -445,7 +451,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     inFrameMode,
     showCorner,
     showFocusActions: !cut && !isTimeline,
-    showToolLine: Boolean(here && !isCropping && !isTimeline && asset?.tool && (isEditingWords || cut)),
+    showToolLine: Boolean(here && !isCropping && !isTimeline && asset && (asset.tool ? isEditingWords || cut : wantsModel(asset))),
     showTakeDetails,
     inspectedVersion: showTakeDetails ? (failedTake?.number ?? shown?.number) : undefined,
     showShapeLine: Boolean(here && !isCropping && !isTimeline && asset && asset.kind !== "image" && !isEditingWords && !looking),

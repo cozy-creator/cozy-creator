@@ -192,11 +192,6 @@ impl Hubs {
         closing(&self.rental(&row.hub, row.rental_id.as_deref()?)?)
     }
 
-    /// A rental's price an hour as its Hub last said it.
-    pub(crate) fn hourly(&self, row: &MachineRow) -> Option<i64> {
-        Some(hourly(&self.rental(&row.hub, row.rental_id.as_deref()?)?))
-    }
-
     /// A rental's provider as its Hub last said it.
     pub(crate) fn provider(&self, row: &MachineRow) -> Option<String> {
         self.rental(&row.hub, row.rental_id.as_deref()?)?.provider.filter(|provider| !provider.is_empty())

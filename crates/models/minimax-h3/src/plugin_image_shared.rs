@@ -20,6 +20,8 @@ use strassen_media::edit_frame::{
     plan_unpadded_overlap_placement, prepare_edit_frame_with_options,
 };
 use strassen_media::edit_preserve::SourceImage;
+use strassen_media::kept_size::KeptSize;
+use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 use strassen_model::diffusion::{
     FlowOutpaintDevice, ImageDitEditFinish, OriginalInExtension, apply_flow_outpaint_velocity,
     attach_flow_outpaint_tables, encode_image_dit_prompt, finish_image_dit_edit_rgb8,
@@ -81,6 +83,14 @@ pub(crate) async fn open_staged_references(
         images.push((host_img.width(), host_img.height(), rgb));
     }
     Ok(images)
+}
+
+/// The whole picture at another size, as both originals resize a reference (`image_processor.resize`).
+pub(crate) fn resized_whole(rgb: &[u8], (w, h): (u32, u32), (to_w, to_h): (u32, u32)) -> AuthorResult<Vec<u8>> {
+    if (w, h) == (to_w, to_h) {
+        return Ok(rgb.to_vec());
+    }
+    resize_lanczos3_rgb8(rgb, w as usize, h as usize, to_w as usize, to_h as usize, RoundingMode::TiesToEven).map_err(|e| invalid_op("resized_whole", e))
 }
 
 /// Result of applying an explicit `edit_frame` to `<Picture 1>` in `minimax-h3-image` / `p-h3-image`.
@@ -1081,6 +1091,7 @@ pub(crate) struct H3ImageDecodeSpec<'a> {
     pub(crate) outpaint_paste: bool,
     /// Whether an extended picture is handed over even if its added sides weren't painted.
     pub(crate) last_try: bool,
+    pub(crate) kept_size: Option<KeptSize>,
     /// Parameters for automatic drift-less localized edit snapback (`cr-667`) on in-place
     /// `<edit:name>` runs (non-upscale, non-outpaint).
     pub(crate) snapback: InPlaceEditSnapback<'a>,
@@ -1114,17 +1125,17 @@ pub(crate) async fn decode_and_finish_h3_image(
     .await
     .map_err(|e| e.into_author_error(spec.decode_op_name))?;
 
-    let (out_w, out_h) = (chunk.width as u32, chunk.height as u32);
-    let rgb = finish_image_dit_edit_rgb8(
+    let (rgb, out_w, out_h) = finish_image_dit_edit_rgb8(
         req,
         chunk.data,
-        out_w,
-        out_h,
+        chunk.width as u32,
+        chunk.height as u32,
         ImageDitEditFinish {
             outpaint_mask,
             edit_source: raw_edit_source,
             original: if spec.outpaint_paste { OriginalInExtension::PastedBack } else { OriginalInExtension::ColourMatched },
             crop_box: None,
+            kept_size: spec.kept_size,
             snapback: spec.snapback,
         },
     )

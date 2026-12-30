@@ -1,3 +1,4 @@
+import { playsOf } from "./versions"
 import type { MainFile, Tool } from "../api/calcifer"
 import type { IconName } from "../ui/Icon"
 import { fieldsOf } from "./controls"
@@ -154,10 +155,10 @@ function imageBufferFor(asset: NodeRecord["asset"], nearImage: Shown | null, dra
 /** The videos of the takes beside `here`, the likeliest stepped to first. */
 function besideOf(asset: NodeRecord["asset"], here: Shown | null, pathOf: (main: MainFile) => string | undefined): string[] {
   const takes = (asset?.prefixes ?? []).filter((take) => take.main?.field === "video" && !take.main.absent)
-  const at = takes.findIndex((take) => take.main?.sha256 === here?.sha256)
+  const at = takes.findIndex((take) => (here?.number === undefined ? take.main?.sha256 === here?.sha256 : take.number === here.number))
   if (at < 0) return []
   return [1, -1, 2, -2].flatMap((by) => {
-    const main = takes[at + by]?.main
+    const main = playsOf(takes[at + by])
     return (main && pathOf(main)) || []
   })
 }

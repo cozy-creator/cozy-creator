@@ -76,6 +76,14 @@ pub(crate) struct EnhancedPrompt {
     pub timing_ms: Option<u64>,
     /// Invocation parameters inferred by the enhancer for user-unset inferable fields (`xs-291`).
     pub inferred_params: BTreeMap<String, Value>,
+    /// The workflow the enhancer chose for words that name none (`cl-1912`).
+    pub workflow: Option<::api::workflow::WorkflowChoice>,
+    /// Semantic reference IDs chosen by the enhancer (`cl-1851`).
+    pub selected_references: Vec<String>,
+    /// Semantic reference IDs omitted by the enhancer (`cl-1851`).
+    pub omitted_references: Vec<String>,
+    /// Semantic reference IDs explicitly pinned by the user (`locked_include: true`, `cl-1851`).
+    pub pinned_references: Vec<String>,
 }
 
 impl EnhancedPrompt {
@@ -123,6 +131,18 @@ impl EnhancedPrompt {
         if !self.inferred_params.is_empty() {
             map.insert("inferred_params".to_owned(), json!(self.inferred_params));
         }
+        if let Some(workflow) = &self.workflow {
+            map.insert("workflow".to_owned(), json!(workflow));
+        }
+        if !self.selected_references.is_empty() {
+            map.insert("selected_references".to_owned(), json!(self.selected_references));
+        }
+        if !self.omitted_references.is_empty() {
+            map.insert("omitted_references".to_owned(), json!(self.omitted_references));
+        }
+        if !self.pinned_references.is_empty() {
+            map.insert("pinned_references".to_owned(), json!(self.pinned_references));
+        }
         Value::Object(map)
     }
 }
@@ -132,10 +152,15 @@ const ACTIVE: &str = "active";
 /// `enhanced[model_key].basis`: what the draft was written from (`Doc::basis`).
 const BASIS: &str = "basis";
 
+/// Ends the basis of a box whose megapixels are set by hand. Nobody read those from its words, so given back to Auto it needs another rewrite.
+/// One written before they were set stands: no words differ for them (cl-1806).
+const SIZED: &str = "+sized";
+
 /// Whether a rewrite written from `held` is one of what the box says `now`. One that was saved without a length and sound stands whatever they
 /// are: else finished takes of it would look outdated, and rendered again they'd be other videos (xs-291).
 pub(super) fn basis_holds(held: Option<&str>, now: Option<&str>) -> bool {
-    held == now || held.is_some() && held == now.and_then(|now| Some(now.split_once('+')?.0))
+    let without = |part: &str| now.and_then(|now| Some(now.split_once(part)?.0));
+    held == now || held.is_some() && (held == without("+") || held == without(SIZED))
 }
 
 /// The rewrites somebody sends. A field that this Cozy doesn't know is a slip there, and said.
@@ -284,6 +309,36 @@ fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Resu
                 }
                 _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.inferred_params must be an object or null."))),
             },
+            "workflow" => match v {
+                Value::Null => {}
+                chosen => {
+                    ep.workflow = Some(serde_json::from_value(chosen.clone()).map_err(|_| {
+                        invalid(ENHANCED, format!("enhanced.{model_key}.workflow must be an object with a keyword, or null."))
+                    })?);
+                }
+            },
+            "selected_references" | "omitted_references" | "pinned_references" => match v {
+                Value::Null => {}
+                Value::Array(items) => {
+                    let target = match k.as_str() {
+                        "selected_references" => &mut ep.selected_references,
+                        "omitted_references" => &mut ep.omitted_references,
+                        _ => &mut ep.pinned_references,
+                    };
+                    for item in items {
+                        let Some(s) = item.as_str().map(str::trim) else {
+                            return Err(invalid(
+                                ENHANCED,
+                                format!("enhanced.{model_key}.{k} must be an array of strings or null."),
+                            ));
+                        };
+                        if !s.is_empty() && !target.iter().any(|held| held == s) {
+                            target.push(s.to_owned());
+                        }
+                    }
+                }
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.{k} must be an array of strings or null."))),
+            },
             // Fields earlier builds stored: pre-#5100 `beats`, and `manual` on a rewrite edited by hand (cl-1476).
             // Ignore and drop them on read so existing projects open cleanly instead of failing `Doc::of`.
             "beats" | "manual" => {}
@@ -386,6 +441,17 @@ fn model_ref_of(entry: &Value) -> Option<String> {
     }
 }
 
+/// The slots of `callable` that a box's `models` choose for. A slot's own default, which a box may hold too, is no choice.
+pub(crate) fn slots_chosen<'a>(made: &'a Map<String, Value>, callable: &'a api::interface::Callable) -> impl Iterator<Item = &'a str> {
+    let models = made.get("models").and_then(Value::as_object).into_iter().flatten();
+    models.filter_map(|(slot, held)| {
+        let default = callable.models.iter().find(|own| own.param == api::model_ref::slot_leaf(slot)).and_then(|own| own.default.as_deref());
+        let other = held.get("ref").and_then(Value::as_str).is_some_and(|held| default.is_none_or(|default| held != default && default.split_once('@').map(|(model, _)| model) != Some(held)));
+        let lora = held.get("lora").and_then(Value::as_array).is_some_and(|lora| !lora.is_empty());
+        (other || lora).then_some(slot.as_str())
+    })
+}
+
 /// Extracts the explicit primary checkpoint/model reference from a box's `models` field,
 /// ignoring auxiliary slots (`vae`, `lora`, `controlnet`, `text_encoder`, `clip`, `mmproj`, etc.).
 pub(crate) fn primary_model_ref(models_field: Option<&Value>) -> Option<String> {
@@ -445,6 +511,12 @@ pub(crate) fn made_here(tool: &str) -> bool {
     }
     let path = api::target::written_as_path(tool) || tool.ends_with(".py");
     !path && tool.split(['@', '/']).find(|part| *part != "_") == Some(COZY)
+}
+
+/// What a box of `plain` is: what its function makes, as its interface last said, else what its model does.
+pub(super) fn tool_kind(lock: &Lock, plain: &str, node_kind: Option<&str>) -> Option<&'static str> {
+    let made = lock.makes.get(plain).map(String::as_str).or_else(|| super::workflows::makes(lock, plain, node_kind))?;
+    KINDS.iter().copied().find(|known| *known == made)
 }
 
 /// What `plain` makes, if Calcifer makes it: `cozy/edit` a video, `cozy/frame` a picture.
@@ -531,6 +603,14 @@ pub(crate) struct Asset {
     pub inputs: Map<String, Value>,
     /// Its inputs as its box says them, when that isn't `inputs`: what the page shows, and what its key holds.
     pub written: Option<Map<String, Value>>,
+    /// What its box says, where its words asked for a function (`workflows`): `target` and the fields above are that function's then.
+    pub said: Option<super::workflows::Said>,
+    /// The function that runs, and why. None: this project knows no workflows of what makes it.
+    pub runs: Option<api::workflow::Runs>,
+    /// Its prompt where no language model writes one.
+    pub told: Option<String>,
+    /// Why its words can't be made, and what to do.
+    pub refused: Option<(String, Option<String>)>,
     /// Per-model Enhanced drafts (`enhanced[model_key] -> { prompt, negative_prompt, active, basis }`), as authored.
     pub enhanced: BTreeMap<String, EnhancedPrompt>,
     /// Optional prompt rewriter override (`"native"` or explicit model reference; `None` = default Qwen-4).
@@ -558,11 +638,11 @@ pub(crate) struct Asset {
 impl Asset {
     /// Deterministic per-model key for this asset's currently selected tool and primary checkpoint.
     pub(crate) fn active_model_key(&self) -> Option<String> {
-        let tool = self.tool.as_deref()?;
+        let tool = self.holds()?;
         if made_here(tool) {
             return None;
         }
-        let key = model_key(tool, self.made.get("models"));
+        let key = model_key(tool, self.made_said().get("models"));
         (!key.is_empty()).then_some(key)
     }
 
@@ -613,7 +693,9 @@ pub(crate) struct Doc {
     /// Each package's own tags, as the lock last read them. A package not here hasn't been read yet.
     reserved: BTreeMap<String, Vec<String>>,
     /// What each tool makes, as the lock last read it.
-    makes: BTreeMap<String, String>,
+    pub(super) makes: BTreeMap<String, String>,
+    /// What each package of others declares of its words, as the lock last read it.
+    pub(super) workflows: BTreeMap<String, api::workflow::Workflows>,
     /// Mentions naming nothing and no tag its package is known to have. Until a package is read its tags may be among them, so
     /// nothing is made of these before then.
     unread: Vec<(usize, String)>,
@@ -716,7 +798,7 @@ impl Doc {
                 return Err(one_name_twice(&first, name));
             }
         }
-        let mut doc = Self { vocab: written.vocab(), assets: vec![], upstream: vec![], order: vec![], warnings, index: HashMap::new(), reserved: lock.reserved.clone(), makes: lock.makes.clone(), unread: vec![], dir: folder.dir.clone(), dotted: HashMap::new() };
+        let mut doc = Self { vocab: written.vocab(), assets: vec![], upstream: vec![], order: vec![], warnings, index: HashMap::new(), reserved: lock.reserved.clone(), makes: lock.makes.clone(), workflows: lock.workflows.clone(), unread: vec![], dir: folder.dir.clone(), dotted: HashMap::new() };
         for name in &listed {
             let Some(written) = declared.get(name) else { continue };
             let shown = read_as(name);
@@ -750,6 +832,7 @@ impl Doc {
             }
         }
         doc.inline();
+        doc.decide();
         doc.resolve();
         Ok(doc)
     }
@@ -800,7 +883,7 @@ impl Doc {
         let held = lock.asset(name).and_then(folder::Asset::latest_succeeded);
         let made = held.and_then(|version| KINDS.iter().copied().find(|kind| version.files.contains_key(*kind)));
         let of_file = pin.as_ref().and_then(|sha256| lock.files.get(sha256)).and_then(folder::File::media);
-        let makes = tool.as_ref().and_then(|tool| lock.makes.get(tool)).and_then(|kind| KINDS.iter().copied().find(|known| known == kind));
+        let makes = tool.as_ref().and_then(|tool| tool_kind(lock, tool, node_kind.as_deref()));
         // No tool and no images: it's words, in whichever field they stayed. A Text box keeps what a tool wrote on it once it's off (xs-204).
         let words = match node_kind.as_deref() { Some(TEXT) => true, Some(_) => false, None => held.is_none() };
         let text = (tool.is_none() && pin.is_none() && words).then(|| body.get(TEXT).or_else(|| body.get(PROMPT))).flatten().map(|words| text_of(Some(words)).trim_end().to_owned());
@@ -843,7 +926,7 @@ impl Doc {
             self.warn(name, format!("{name} has a rewritten prompt for {model_key} that this Cozy can't read, so it isn't used. It's kept as it is. {UPDATE}"));
         }
         let rewriter = rewriter_choice(body.get(REWRITER)).ok().flatten();
-        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, video_timeline: body.get(VIDEO_TIMELINE).cloned(), selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
+        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, video_timeline: body.get(VIDEO_TIMELINE).cloned(), selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, said: None, runs: None, told: None, refused: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
 
     /// Each mention of a text asset in what a tool is given replaced by its words, and theirs in turn. Only here: what's read, what's sent and
@@ -1246,6 +1329,14 @@ impl Doc {
         inputs
     }
 
+    /// [`Self::inputs_of`] for `callable`, with the settings that asset `i`'s models name by themselves (`choices::named`).
+    pub(crate) fn inputs_for(&self, i: usize, callable: &api::interface::Callable) -> Map<String, Value> {
+        let mut inputs = self.inputs_of(i);
+        let named = api::choices::named(callable, slots_chosen(&self.assets[i].made, callable), &inputs);
+        inputs.extend(named);
+        inputs
+    }
+
     /// The Enhanced draft a render of asset `i` sends (text boxes inlined): the one its box shows, written from its Original and
     /// references as they stand now. Else Original's words go.
     pub(crate) fn enhanced_in_force(&self, i: usize, stand: &[Standing]) -> Option<&EnhancedPrompt> {
@@ -1262,7 +1353,7 @@ impl Doc {
     /// each box it mentions numbered as the key numbers it, and what each of those sends now (`reads`).
     /// A rename of a referenced box changes nothing; changing any prompt/setting/model/rewriter
     /// or referenced version/order invalidates the basis (`cl-1425` / `cl-1426`).
-    /// After a `+` stand the length and sound that are set, as a rewrite is written for them too (`basis_holds`, cr-675).
+    /// After a `+` stand the length and sound that are set, as a rewrite is written for them too (`basis_holds`, cr-675), and [`SIZED`].
     pub(crate) fn basis(&self, i: usize, reads: &[ReadNow]) -> Option<String> {
         let asset = &self.assets[i];
         let written = asset.written.as_ref().unwrap_or(&asset.inputs);
@@ -1307,16 +1398,17 @@ impl Doc {
             let value = set(field)?;
             Some(value.as_f64().map_or_else(|| format!("{field}={value}"), |number| format!("{field}={number}")))
         });
-        Some(format!("{}+{}", &digest(&Value::Object(payload))[..BASIS_PART], heard.collect::<Vec<_>>().join(",")))
+        let sized = if set("megapixels").is_some() { SIZED } else { "" };
+        Some(format!("{}+{}{sized}", &digest(&Value::Object(payload))[..BASIS_PART], heard.collect::<Vec<_>>().join(",")))
     }
 
     /// Editable inputs from this frozen document, before binding or text-asset expansion.
     pub(crate) fn authoring_fields(&self, i: usize) -> Map<String, Value> {
         let asset = &self.assets[i];
-        let mut fields = asset.written.clone().unwrap_or_else(|| self.inputs_of(i));
+        let mut fields = asset.typed().clone();
         super::migrate::request_vocab::omit_inherited_aliases(asset, &mut fields);
         fields.values_mut().for_each(end_trimmed);
-        fields.extend(asset.made.iter().map(|(field, value)| (field.clone(), value.clone())));
+        fields.extend(asset.made_said().iter().map(|(field, value)| (field.clone(), value.clone())));
         if !asset.enhanced.is_empty() {
             fields.insert(ENHANCED.to_owned(), enhanced_to_value(&asset.enhanced));
         }
@@ -1329,9 +1421,12 @@ impl Doc {
     /// What asset `i` says, flat, by each control's `field`: its inputs, defaults too, and the platform's words. An edit's tracks are the wire's `timeline`.
     pub(crate) fn flat_fields(&self, i: usize) -> Map<String, Value> {
         let asset = &self.assets[i];
-        let mut flat = asset.written.clone().unwrap_or_else(|| self.inputs_of(i));
+        let mut flat = asset.typed().clone();
+        if asset.written.is_none() {
+            super::migrate::request_vocab::omit_inherited_aliases(asset, &mut flat);
+        }
         flat.values_mut().for_each(end_trimmed);
-        flat.extend(asset.made.iter().map(|(field, value)| (field.clone(), value.clone())));
+        flat.extend(asset.made_said().iter().map(|(field, value)| (field.clone(), value.clone())));
         flat.extend(asset.text.iter().map(|text| (TEXT.to_owned(), json!(text))));
         if let Some(kind) = &asset.node_kind { flat.insert(NODE_KIND.to_owned(), json!(kind)); }
         if let Some(timeline) = &asset.video_timeline { flat.insert(VIDEO_TIMELINE.to_owned(), super::video_timeline::served(timeline)); }
@@ -1615,7 +1710,7 @@ impl Doc {
     /// Every asset's state, in the project's terms.
     /// Whether this was read with the package tags `lock` knows now.
     pub(crate) fn knows_tags_of(&self, lock: &Lock) -> bool {
-        self.reserved == lock.reserved && self.makes == lock.makes
+        self.reserved == lock.reserved && self.makes == lock.makes && self.workflows == lock.workflows
     }
 
     pub(crate) fn stand(&self, lock: &Lock) -> Vec<Standing> {
@@ -1703,6 +1798,14 @@ impl Doc {
                 Some(files) => reads.push(ReadNow { name, asset: j, files: files.clone(), number: None }),
                 None if tool => {}
                 None => return None,
+            }
+        }
+        // A timeline shows a take as its person picked it: larger. All else reads the take itself.
+        if self.tool(i) == Some(Tool::Cut) {
+            for read in &mut reads {
+                let number = read.number.or_else(|| done[read.asset].version());
+                let picked = number.and_then(|number| { let held = self.held(read.asset, lock)?; held.picked(held.version(number)?) });
+                if let Some(upscale) = picked { read.files.clone_from(&upscale.files); }
             }
         }
         (!tool || !reads.is_empty()).then_some(reads)
@@ -1810,12 +1913,18 @@ impl Doc {
                 own.insert("original_refs".into(), carried_val);
             }
         }
+        if let Some(told) = asset.told.as_ref().filter(|_| !override_pos) {
+            own.insert("told".into(), json!(told));
+        }
         if let Some(ep) = active_enh {
             // Preserve model-native labels literally. Number only Original bindings above. Its words alone: `basis` is in the parts.
             let words = EnhancedPrompt {
                 prompt: ep.prompt.clone(),
                 negative_prompt: ep.negative_prompt.clone(),
                 inferred_params: ep.inferred_params.clone(),
+                selected_references: ep.selected_references.clone(),
+                omitted_references: ep.omitted_references.clone(),
+                pinned_references: ep.pinned_references.clone(),
                 ..Default::default()
             };
             own.insert(ENHANCED.into(), words.to_value());
@@ -2155,7 +2264,7 @@ const READ_PART: usize = 12;
 const GONE: &str = "------------";
 
 /// Each text under `value`, changed by `with`.
-fn each_text(value: &mut Value, with: &mut dyn FnMut(&mut String)) {
+pub(super) fn each_text(value: &mut Value, with: &mut dyn FnMut(&mut String)) {
     match value {
         Value::String(text) => with(text),
         Value::Array(items) => items.iter_mut().for_each(|item| each_text(item, with)),
@@ -2712,6 +2821,10 @@ mod tests {
         assert!(holds(&unset, &unset) && holds(&silent, &silent));
         assert!(!holds(&silent, &basis(vec![("generate_audio", json!(true))])) && !holds(&silent, &unset) && !holds(&unset, &silent));
         assert!(!holds(&unset, &basis(vec![("hear_source_audio", json!(true))])) && !holds(&unset, &basis(vec![("duration_s", json!(8))])));
+        // Megapixels change no words, but one that was written while they were set by hand hasn't read them (cl-1806).
+        let sized = |megapixels: u32| basis(vec![("megapixels", json!(megapixels))]);
+        assert!(holds(&unset, &sized(4)) && holds(&sized(2), &sized(4)) && !holds(&sized(4), &unset));
+        assert!(!holds(&silent, &sized(4)));
         // Set and unset again, by its other name, and as another kind of number.
         assert_eq!(basis(vec![("generate_audio", Value::Null)]), unset);
         assert_eq!(basis(vec![("duration", json!(15))]), basis(vec![("duration_s", json!(15.0))]));

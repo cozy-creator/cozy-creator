@@ -743,6 +743,43 @@ pub struct Callable {
     /// How it goes on from its own take, so that several goes make any length. None: a take is what one go makes.
     #[serde(default, deserialize_with = "or_default")]
     pub goes_on: Option<GoesOn>,
+    /// Runs for a box of this model whose words ask for nothing else (`crate::workflow`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub ordinary: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    pub workflows: Vec<Workflow>,
+}
+
+/// A word before a mention that asks for a function (`cozy_plugin_spec::WorkflowSpec`): `<Motion:Video1>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Workflow {
+    pub keyword: String,
+    #[serde(default)]
+    pub does: String,
+    /// The field that the mentioned file goes into.
+    pub field: String,
+    /// What may be mentioned with it: `video`, `image`, `character`.
+    pub kinds: Vec<String>,
+    /// The words have to mention one of these beside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<String>,
+    /// The settings that come with it.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, JsonValue>"))]
+    pub sets: serde_json::Map<String, Value>,
+    /// What the function is told where no language model writes it (`WorkflowSpec::text`). Empty: the person's words as they are.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// The mentioned file in the words, where the function has it in a field and not by name: `the guide video`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub called: String,
+    /// The words of a file of `kinds` begin with it as this model is put on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
+    /// Works on something finished: a button there too, and a keyword in any model's box.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_take: bool,
 }
 
 /// What a function makes in one go, and how the next goes on from it (`cozy_plugin_spec::GoesOnSpec`).

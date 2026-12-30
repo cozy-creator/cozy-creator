@@ -95,8 +95,8 @@ function InstalledTab() {
                 ? `No installed .wasm packages match “${typed.trim()}”.`
                 : `No installed tools match “${typed.trim()}”.`
               : dev
-                ? "No custom .wasm packages installed yet. Use More tools to add packages from TensorHub or a local .wasm file."
-                : "No extra tools installed yet. Open More tools to browse and install tools."}
+                ? "No custom .wasm packages installed yet. Use More models to add packages from TensorHub or a local .wasm file."
+                : "No extra models installed yet. Open More models to browse and install them."}
           </p>
         )}
       </Section>
@@ -346,7 +346,7 @@ export function Packages() {
           className={`tab ${tab === "browse" ? "on" : ""}`}
           onClick={() => selectTab("browse")}
         >
-          More tools
+          More models
         </button>
       </div>
       {tab === "installed" ? <InstalledTab /> : <BrowseInstallTab />}
@@ -354,7 +354,7 @@ export function Packages() {
   )
 }
 
-function Remove({ name }: { name: string }) {
+function Remove({ name, onHub }: { name: string; onHub: boolean }) {
   const { client } = useConnection()
   const navigate = useNavigate()
   const to = useTo()
@@ -365,6 +365,15 @@ function Remove({ name }: { name: string }) {
   const on = chosen || machines[0]?.name || ""
   const asked = useRef<{ on: string; key: string } | null>(null)
   if (!machines.length) return null
+  const remove = () => {
+    if (asked.current?.on !== on) asked.current = { on, key: `remove-${crypto.randomUUID()}` }
+    const { key } = asked.current
+    void ask.run(async () => {
+      const { run } = await client.job("cozy/package_remove", { packages: [name], on: [on] }, key)
+      asked.current = null
+      navigate(to(`machines/${run.machine ?? on}`))
+    })
+  }
   return (
     <div className="row center">
       <label className="check">
@@ -377,21 +386,25 @@ function Remove({ name }: { name: string }) {
           ))}
         </select>
       </label>
-      <Confirm
-        label="Remove"
-        disabled={ask.busy || !on}
-        says={`Remove every release of ${shown(name)} from ${on}, with its environment? The Hub and other machines keep it, and using it on ${on} installs it again.`}
-        yes="Remove"
-        onYes={() => {
-          if (asked.current?.on !== on) asked.current = { on, key: `remove-${crypto.randomUUID()}` }
-          const { key } = asked.current
-          void ask.run(async () => {
-            const { run } = await client.job("cozy/package_remove", { packages: [name], on: [on] }, key)
-            asked.current = null
-            navigate(to(`machines/${run.machine ?? on}`))
-          })
-        }}
-      />
+      {onHub ? (
+        <button
+          type="button"
+          className="tb danger"
+          disabled={ask.busy || !on}
+          title={`Removes every release of ${shown(name)} from ${on}, with its environment. The Hub and other machines keep it, and using it on ${on} installs it again.`}
+          onClick={remove}
+        >
+          Remove
+        </button>
+      ) : (
+        <Confirm
+          label="Remove"
+          disabled={ask.busy || !on}
+          says={`Remove every release of ${shown(name)} from ${on}, with its environment? The Hub hasn't shown it, so this may be the last copy.`}
+          yes="Remove"
+          onYes={remove}
+        />
+      )}
       <Failure error={ask.error} lead="Couldn't remove the package" />
     </div>
   )
@@ -461,7 +474,8 @@ export function PackageDrawer() {
               ))}
           </select>
         </OnMachine>
-        <Remove name={name} />
+        {/* One of the person's own is known here alone, and was never published. */}
+        <Remove name={name} onHub={!error && Boolean(data?.releases.some((row) => row.published))} />
       </Section>
       <Section title="Releases">
         <table className="grid">
@@ -473,13 +487,15 @@ export function PackageDrawer() {
                 <td>{row.yanked && <span className="warn">Yanked</span>}</td>
                 <td className="end">
                   {signedIn && !row.yanked && (
-                    <Confirm
-                      label="Yank"
+                    <button
+                      type="button"
+                      className="tb danger"
                       disabled={ask.busy}
-                      says={`Yank ${shown(name)} ${row.release}? Machines that have it keep it, and only a request for exactly this version installs it. You can undo this.`}
-                      yes="Yank"
-                      onYes={() => yank(row.release, false)}
-                    />
+                      title="Machines that have it keep it, and only a request for exactly this version installs it. You can undo this."
+                      onClick={() => yank(row.release, false)}
+                    >
+                      Yank
+                    </button>
                   )}
                   {signedIn && row.yanked && (
                     <button type="button" className="tb" disabled={ask.busy} onClick={() => yank(row.release, true)}>
@@ -505,6 +521,7 @@ export function PackageDrawer() {
                 say(`Deleted ${shown(name)}.`)
                 void queries.invalidateQueries({ queryKey: ["packages"] })
                 navigate(to("packages"))
+                queries.removeQueries({ queryKey: ["package", name] })
               })
             }
           />

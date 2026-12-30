@@ -1,4 +1,4 @@
-import type { Asset, Run } from "../../api/calcifer"
+import type { Asset, Run, With } from "../../api/calcifer"
 import { settled } from "../../panels/runs/words"
 import {
   EMPTY_SET,
@@ -84,6 +84,7 @@ export function addOptimisticTake(
   takeId: string,
   characterLook?: string,
   createdAt?: number,
+  made?: With,
 ): RenderOverlay {
   const existing = render.kind === "queued" || render.kind === "streaming" ? render.takes : []
   if (existing.some((t) => t.id === takeId)) return render
@@ -94,6 +95,7 @@ export function addOptimisticTake(
       ackSeq: null,
       ...(characterLook ? { characterLook } : {}),
       ...(createdAt !== undefined ? { createdAt } : {}),
+      ...(made ? { with: made } : {}),
     },
   ]
   const suppressed = withoutSuppressed(render.suppressedTakes, takeId)
@@ -485,7 +487,6 @@ export function reconcileRenderFromSnapshot(
 
     // Reconcile watched take
     if (watchTakeId !== undefined) {
-      const still = listed.has(watchTakeId) || takes.some((t) => t.id === watchTakeId)
       if (!opts.here && !asset.takes?.length && !takes.length && !opts.queued && askSeq === null) {
         watchTakeId = undefined
       } else {
@@ -503,13 +504,13 @@ export function reconcileRenderFromSnapshot(
             watchTakeId = undefined
             viewedChange = { set: true, value: landedNumber === asset.version ? undefined : landedNumber }
             if (asset.kind === "video") clearVideoDraftMode = true
-          } else if (!still) {
-            watchTakeId = undefined
           }
         }
       }
     }
   }
+  // Gone without a version: it made nothing, which leaves the box just as it was before it.
+  if (watchTakeId !== undefined && !listed.has(watchTakeId) && !takes.some((t) => t.id === watchTakeId)) watchTakeId = undefined
 
   const making = asset.making ?? []
   const latest = latestSucceeded(asset)

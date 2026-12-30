@@ -43,6 +43,8 @@ pub(super) struct Document {
     heads: Arc<Vec<ChangeHash>>,
     /// The installed packages, whose tools say which of their fields are prose; none where only Cozy's own are known.
     pub(super) packages: Option<Arc<PackagesStore>>,
+    /// How much was added to it since it was written whole, as it was read from its file; 0 once an edit had the chance to (`db::commit`).
+    pub(super) added: i64,
 }
 
 /// A single value that a merge took, and what the others were: where, what stands, and those that say something else.
@@ -256,6 +258,10 @@ fn conflict_at(doc: &AutoCommit, object: &ObjId, property: Prop, path: &str, chi
     }
 }
 
+fn head_ids(heads: &[ChangeHash]) -> BTreeSet<ChangeHash> {
+    heads.iter().copied().collect()
+}
+
 pub(super) fn head_set(heads: &str) -> Result<BTreeSet<ChangeHash>, Error> {
     let heads: Vec<String> = serde_json::from_str(heads).map_err(invalid)?;
     heads.into_iter().map(|head| head.parse().map_err(invalid)).collect()
@@ -301,6 +307,7 @@ impl Document {
             beside: Arc::new(OnceLock::from(found)),
             heads,
             packages: None,
+            added: 0,
         })
     }
 
@@ -311,6 +318,7 @@ impl Document {
             beside: Arc::new(OnceLock::new()),
             heads: Arc::default(),
             packages: None,
+            added: 0,
         }
     }
 
@@ -331,6 +339,7 @@ impl Document {
             beside: Arc::new(OnceLock::from(found)),
             heads,
             packages: None,
+            added: 0,
         })
     }
 
@@ -843,6 +852,11 @@ impl Document {
         }
         self.beside = Arc::new(beside);
         Ok(())
+    }
+
+    /// Whether `other` stands where it does and says the same, alternatives included.
+    pub(super) fn says_the_same(&self, other: &Self) -> bool {
+        head_ids(&self.heads) == head_ids(&other.heads) && self.projection == other.projection && self.conflicts() == other.conflicts()
     }
 
     /// Whether it has all that was written up to `heads`.
@@ -2362,6 +2376,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "seams": version.seams,
         "shot": version.shot,
         "of_shot": version.of_shot,
+        "upscale_of": version.upscale_of,
         "run_id": version.run_id,
         "execution_ms": version.execution_ms,
         "tool": version.tool,
@@ -2373,8 +2388,11 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "warnings": version.warnings,
         "text": asset.text_of(version.number),
         "fields": version.fields,
+        "with": version.with,
         "routed": version.routed,
         "inferred_params": version.inferred_params,
+        "selected_references": version.selected_references,
+        "omitted_references": version.omitted_references,
         "failure": version.failure,
     })
 }
@@ -2534,6 +2552,9 @@ fn known_version(
     if version.of_shot.is_some() {
         map.insert("of_shot".into(), encoded(&version.of_shot));
     }
+    if version.upscale_of.is_some() {
+        map.insert("upscale_of".into(), encoded(&version.upscale_of));
+    }
     map.insert("run_id".into(), encoded(&version.run_id));
     map.insert("execution_ms".into(), json!(version.execution_ms));
     map.insert("tool".into(), encoded(&version.tool));
@@ -2547,9 +2568,18 @@ fn known_version(
     map.insert("warnings".into(), encoded(&version.warnings));
     map.insert("text".into(), encoded(&full_text));
     map.insert("fields".into(), encoded(&version.fields));
+    if version.with.is_some() {
+        map.insert("with".into(), encoded(&version.with));
+    }
     map.insert("routed".into(), encoded(&version.routed));
     if !version.inferred_params.is_empty() {
         map.insert("inferred_params".into(), encoded(&version.inferred_params));
+    }
+    if !version.selected_references.is_empty() {
+        map.insert("selected_references".into(), encoded(&version.selected_references));
+    }
+    if !version.omitted_references.is_empty() {
+        map.insert("omitted_references".into(), encoded(&version.omitted_references));
     }
     map.insert("failure".into(), encoded(&version.failure));
     map.insert("discarded".into(), Value::Bool(discarded));
@@ -3098,7 +3128,7 @@ fn project_asset_numbers(
                 .ok_or_else(|| Error::conflict("vault_take_number", "No free take number."))?,
         );
         prev = assigned;
-        // The films of a box's shots count on their own.
+        // The films of a box's shots and its takes' upscales count on their own.
         if assigned <= folder::FILMS { own = assigned; }
         if entry.purged {
             continue;
@@ -3110,7 +3140,7 @@ fn project_asset_numbers(
         };
         take.number = assigned;
         take.original_number = (claimed != assigned).then_some(claimed);
-        let full_text = take.text.take().filter(|_| take.of_shot.is_none());
+        let full_text = take.text.take().filter(|_| !take.is_beside());
         take.text = full_text.clone().filter(|t| Some(t) != last_text.as_ref());
         last_text = full_text.or(last_text);
         if entry.discarded {
@@ -3155,7 +3185,7 @@ fn project_assets_from_doc(
         let entries: Vec<RawVersionDoc> = raw.versions.into_values().collect();
         let (versions, discarded, numbered, unread) = project_asset_numbers(entries, &local_runs)?;
 
-        let (films, versions) = versions.into_iter().partition(|version| version.of_shot.is_some());
+        let (films, versions) = versions.into_iter().partition(|version| version.is_beside());
         let mut asset = Asset {
             id: asset_id.clone(),
             name: raw.name,
@@ -3166,6 +3196,7 @@ fn project_assets_from_doc(
             films,
             tried: local.and_then(|l| l.tried.clone()),
             failed: local.and_then(|l| l.failed.clone()),
+            upscales_failed: local.map(|l| l.upscales_failed.clone()).unwrap_or_default(),
             deleted_ms: raw.deleted_ms,
             held: raw.held,
             held_media: raw.held_media,

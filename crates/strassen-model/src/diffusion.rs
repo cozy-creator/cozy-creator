@@ -23,6 +23,7 @@ use strassen_media::edit_frame::{
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
+use strassen_media::kept_size::KeptSize;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
 
 use crate::ctx::InvocationEnv;
@@ -906,6 +907,8 @@ pub struct ImageDitEditFinish<'a> {
     /// Optional post-decode crop box `(left, top, crop_w, crop_h)` applied after outpaint paste
     /// and before in-place edit snapback.
     pub crop_box: Option<(u32, u32, u32, u32)>,
+    /// The edited picture's own size, to which the pixels are brought back first.
+    pub kept_size: Option<KeptSize>,
     pub snapback: InPlaceEditSnapback<'a>,
 }
 
@@ -963,6 +966,7 @@ impl<'a> ImageDitEditFinish<'a> {
             edit_source,
             original,
             crop_box: layout.single_ref_crop_box,
+            kept_size: layout.kept_size,
             snapback: InPlaceEditSnapback {
                 has_edit_target: layout.has_edit_target,
                 upscale: layout.upscale,
@@ -975,15 +979,23 @@ impl<'a> ImageDitEditFinish<'a> {
     }
 }
 
+/// The pixels and their size: the edited picture's own where that's kept, else as they were made.
+fn at_kept_size<const CHANNELS: usize>(made: Vec<u8>, size: (u32, u32), finish: &ImageDitEditFinish<'_>) -> strassen::prelude::Result<(Vec<u8>, u32, u32)> {
+    let Some(kept) = finish.kept_size else { return Ok((made, size.0, size.1)) };
+    let made = kept.bring_back::<CHANNELS>(made).map_err(|why| strassen::prelude::AuthorError::InvalidOp { op: format!("{}::kept_size", finish.snapback.model_label), detail: why.to_string() })?;
+    Ok((made, kept.source.0, kept.source.1))
+}
+
 /// Apply post-decode Workflow (1) feathered outpaint paste OR `cr-667` drift-less localized
 /// in-place edit snapback (plus optional `single_ref_crop_box`) to decoded RGBA8 pixels.
 pub async fn finish_image_dit_edit_rgba8(
     req: &mut strassen::prelude::Request<'_>,
-    mut rgba_full: Vec<u8>,
+    rgba_full: Vec<u8>,
     width: u32,
     height: u32,
     finish: ImageDitEditFinish<'_>,
 ) -> strassen::prelude::Result<(Vec<u8>, u32, u32)> {
+    let (mut rgba_full, width, height) = at_kept_size::<4>(rgba_full, (width, height), &finish)?;
     if let (Some(mask), Some(canvas)) = (finish.outpaint_mask, finish.edit_source) {
         finish.original.put_back(&mut rgba_full, canvas, mask, finish.snapback.model_label)?;
         Ok(crate::geometry::crop_rgba8_box(
@@ -1015,20 +1027,22 @@ pub async fn finish_image_dit_edit_rgb8(
     width: u32,
     height: u32,
     finish: ImageDitEditFinish<'_>,
-) -> strassen::prelude::Result<Vec<u8>> {
+) -> strassen::prelude::Result<(Vec<u8>, u32, u32)> {
+    let (rgb_full, width, height) = at_kept_size::<3>(rgb_full, (width, height), &finish)?;
     if let (Some(mask), Some(canvas)) = (finish.outpaint_mask, finish.edit_source) {
         let mut rgba = strassen_media::image::rgb8_to_rgba8(&rgb_full);
         finish.original.put_back(&mut rgba, canvas, mask, finish.snapback.model_label)?;
-        Ok(strassen_media::image::rgba8_to_rgb8(&rgba))
+        Ok((strassen_media::image::rgba8_to_rgb8(&rgba), width, height))
     } else {
-        crate::geometry::maybe_apply_in_place_edit_snapback_rgb8(
+        let snapped = crate::geometry::maybe_apply_in_place_edit_snapback_rgb8(
             req,
             rgb_full,
             width,
             height,
             finish.snapback,
         )
-        .await
+        .await?;
+        Ok((snapped, width, height))
     }
 }
 
@@ -1360,9 +1374,13 @@ where
     for (idx, r) in layout.references.iter().enumerate() {
         let img_handle = req.staged_image(&r.artifact_id)?;
         let host_img = req.open_image(&img_handle).await?;
-        let rgba = host_img.to_rgba8()?;
+        let (mut rgba, mut dims) = (host_img.to_rgba8()?, (host_img.width(), host_img.height()));
+        if let Some(kept) = layout.kept_size.filter(|_| idx == 0) {
+            rgba = kept.give(rgba, dims).map_err(|why| strassen::prelude::AuthorError::InvalidOp { op: format!("{}::kept_size", policy.op_prefix), detail: why.to_string() })?;
+            dims = kept.given;
+        }
         let prepared = prepare_image_reference_rgba(
-            &rgba, (host_img.width(), host_img.height()), idx, layout, edit_frame, policy,
+            &rgba, dims, idx, layout, edit_frame, policy,
             |canvas_dims| cond_dims_for_edit(r, canvas_dims),
             |buf, dims| prep_standard(buf, dims, r),
         )?;
@@ -1501,7 +1519,7 @@ mod tests {
             seed: 1, turbo: true, upscale: false, denoise: 1.0, has_edit_target: true,
             edit_frame: Some(EditFrame::rect(0.0, 0.0, 2.0, 1.0).with_preserve_interior(true)),
             references: vec![crate::prepare::ResolvedImageRef { artifact_id: "a".into(), digest: String::new(), is_edit: true, src_width: side, src_height: side, prep_width: side, prep_height: side }],
-            init_artifact_id: None, init_digest: None, single_ref_crop_box: None, total_ref_tokens: 0,
+            init_artifact_id: None, init_digest: None, single_ref_crop_box: None, kept_size: None, total_ref_tokens: 0,
         };
         let mask: Vec<u8> = (0..height * width).map(|i| if i % width < 64 { 0 } else { 255 }).collect();
         let canvas = SourceImage::rgba8(128, 64, [200, 40, 40, 255].repeat(128 * 64)).unwrap();

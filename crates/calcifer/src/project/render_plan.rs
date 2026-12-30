@@ -267,6 +267,8 @@ fn plan_target(
         auto_target(asking, i, frame, full, &mut target);
     } else if let Some(refused) = crate::runs::removed_model(&target.tool) {
         target.blockers.push(refused.into_message());
+    } else if let Some(refused) = asking.doc.assets[i].refusal() {
+        target.blockers.push(refused.into_message());
     } else if !asking.doc.assets[i].hollow {
         match catalog.package(&target.tool) {
             Some((package, card)) => {
@@ -487,8 +489,6 @@ fn local(asking: &Asking, folder: &Folder, i: usize, out: &mut Target, full: boo
         }
     }
     out.request = full.then_some(Value::Object(fields));
-    out.estimate.cost_usd_micros = Some(0);
-    out.estimate.cost_basis = Some("local_composition".into());
 }
 
 // Prompt text, file payloads and arbitrary nested settings are opt-in.
@@ -931,7 +931,6 @@ mod tests {
         assert!(required.contains(&"transformer_ref"), "{required:?}");
         assert!(!required.contains(&"transformer"));
         assert!(target.estimate.run_ms.is_none());
-        assert!(target.estimate.cost_usd_micros.is_none());
     }
 
     #[test]

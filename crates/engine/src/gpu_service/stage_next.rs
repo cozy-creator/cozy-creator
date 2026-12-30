@@ -126,7 +126,7 @@ impl Pool {
             .into_iter()
             .map(|sel| (sel.manifest, sel.components))
             .collect();
-        let chunks = crate::stage::ordered(&self.store, &selected);
+        let chunks = self.to_stage(&selected);
         if chunks.is_empty() {
             return;
         }

@@ -89,6 +89,9 @@ pub(crate) fn forget(store: &crate::store::Store, id: &str) {
 /// deleted asks for no purge (cl-1010: each open asked for one, and a project a run list opens closes again after it, so each ask
 /// loaded it again for a purge).
 pub(crate) fn opened(id: &str, folder: &Folder) {
+    if let Err(e) = super::upscales::follow(id, folder) {
+        warn!(code = %e.code, "upscales whose take is gone stay for now");
+    }
     let set_aside = folder.reading_lock(|lock| lock.assets.keys().any(|key| key.contains(TOMBSTONE)));
     if !matches!(set_aside, Ok(false)) || !matches!(folder.copies(), Ok(copies::Copies::Gone)) {
         due(id, now_ms());

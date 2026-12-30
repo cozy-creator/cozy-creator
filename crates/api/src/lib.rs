@@ -23,6 +23,7 @@ pub mod guides;
 pub mod hub;
 pub mod interface;
 pub mod ids;
+pub mod invocation_plan;
 pub mod machine;
 pub mod model_ref;
 pub mod names;
@@ -44,6 +45,7 @@ pub mod tools;
 pub mod tree;
 #[cfg(feature = "update")]
 pub mod update;
+pub mod workflow;
 pub mod yaml;
 
 pub use cozy_plugin_spec::{

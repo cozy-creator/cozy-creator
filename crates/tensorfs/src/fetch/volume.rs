@@ -8,6 +8,8 @@
 //! - **Room.** A write that finds the volume short, or that it refuses for space (a quota
 //!   `statvfs` does not show), removes temps and blobs unused for the TTL, then the least
 //!   recently used, and is skipped when still short.
+//! - **Shared.** A folder of models that others keep ([`VolumeOrigin::shared`]) is only read. Its large files aren't copied: each is
+//!   hashed once and linked ([`Store::link`]).
 //! - **Liveness.** A read the Fetcher abandoned as stalled (a hung mount cannot be cancelled)
 //!   keeps the volume out of every fetch until it returns.
 
@@ -15,7 +17,7 @@ use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +26,7 @@ use platform::durable::Mode;
 use super::origin::{Boxed, Location, Origin};
 use crate::store::Store;
 use crate::err::Result;
-use crate::format::ObjectRef;
+use crate::format::{Model, ObjectRef};
 
 /// Bytes per read or write call into the volume: each call is progress.
 pub(crate) const STEP: usize = 8 << 20;
@@ -33,6 +35,9 @@ pub(crate) const STEP: usize = 8 << 20;
 const LOOK: usize = 256;
 const STALL: Duration = Duration::from_secs(30);
 const DOCUMENT: u64 = 64 << 20;
+/// A shared folder's files from this length on are linked. Shorter ones are copied: what says what a model is made of (a commit, a header,
+/// a table's index) is always the store's own.
+pub const LINKED: u64 = 16 << 20;
 
 /// A directory in the static-origin layout, read before the origin and filled from fetches.
 #[derive(Clone)]
@@ -41,6 +46,10 @@ pub struct VolumeOrigin(Arc<Inner>);
 struct Inner {
     root: PathBuf,
     ttl: Duration,
+    /// Others keep it (`shared`): nothing here is ever written, or removed.
+    shared: bool,
+    /// The store's disk has links: a shared folder's large files are linked, not copied.
+    links: AtomicBool,
     /// Operations given up on that have not returned.
     abandoned: AtomicUsize,
 }
@@ -62,11 +71,58 @@ const ABANDONED: u8 = 2;
 impl VolumeOrigin {
     /// The directory at `root`; an unused blob stays at least `ttl`.
     pub(crate) fn new(root: impl Into<PathBuf>, ttl: Duration) -> VolumeOrigin {
-        VolumeOrigin(Arc::new(Inner {
-            root: root.into(),
-            ttl,
-            abandoned: AtomicUsize::new(0),
-        }))
+        Self::at(root.into(), ttl, false)
+    }
+
+    /// The TensorFS store at `root`, which others fill: only read, whether it's there now or not.
+    pub fn shared(root: impl Into<PathBuf>) -> VolumeOrigin {
+        Self::at(root.into(), Duration::ZERO, true)
+    }
+
+    fn at(root: PathBuf, ttl: Duration, shared: bool) -> VolumeOrigin {
+        VolumeOrigin(Arc::new(Inner { root, ttl, shared, links: AtomicBool::new(shared && cfg!(unix)), abandoned: AtomicUsize::new(0) }))
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.0.shared
+    }
+
+    /// Whether `object` is linked here, taking no room of the store's disk, and not copied.
+    pub fn links(&self, object: &ObjectRef) -> bool {
+        self.lends() && object.length >= LINKED
+    }
+
+    /// Whether what it has is as good as here: a shared folder's large files are linked, and the short ones are soon copied.
+    pub fn lends(&self) -> bool {
+        self.0.links.load(Ordering::Relaxed)
+    }
+
+    /// The store's disk has no links: from now on all is copied.
+    pub(crate) fn copies(&self) {
+        self.0.links.store(false, Ordering::Relaxed);
+    }
+
+    /// Why a shared folder can't be read now: it isn't there, or doesn't answer. A fetch says so then, and doesn't bring from the origin
+    /// what the folder has. None for any other volume, which a fetch goes on without.
+    pub async fn gone(&self) -> Option<String> {
+        if !self.0.shared {
+            return None;
+        }
+        let root = self.0.root.clone();
+        let look = move || crate::store::ReadOnlyStore::open(root).err().map(|error| error.to_string());
+        let why = match self.answering() {
+            true => blocking(Some(self), look, tokio::time::sleep(STALL)).await,
+            false => None,
+        };
+        let why = why.unwrap_or_else(|| Some(format!("{} doesn't answer", self.0.root.display())))?;
+        Some(format!("The folder of shared models (machine.base_store) can't be read: {why}"))
+    }
+
+    /// The models it names (`refs/`), each record that can be read. None: given up on.
+    pub async fn models(&self) -> Option<Vec<Model>> {
+        let root = self.0.root.clone();
+        let read = move || crate::store::ReadOnlyStore::open(root).and_then(|store| store.refs_best_effort()).unwrap_or_default();
+        blocking(Some(self), read, tokio::time::sleep(STALL)).await
     }
 
     /// The volume at `root` when it is a mount point (its device is not its parent's): a
@@ -121,6 +177,9 @@ impl VolumeOrigin {
 
     /// Its last use is now.
     pub(crate) fn touch(&self, object: &ObjectRef) {
+        if self.0.shared {
+            return;
+        }
         let _ = platform::durable::set_times(&self.blob(object), fs::FileTimes::new().set_modified(SystemTime::now()));
     }
 
@@ -132,6 +191,9 @@ impl VolumeOrigin {
         object: &ObjectRef,
         replace: bool,
     ) -> Wrote {
+        if self.0.shared {
+            return Wrote::Skipped;
+        }
         let path = self.blob(object);
         let present =
             fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == object.length);

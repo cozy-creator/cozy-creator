@@ -43,7 +43,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -57,6 +57,7 @@ use super::Tier;
 use crate::store::{Partial, Store, Stretch};
 use crate::err::{refuse, Code, Refusal, Result};
 use crate::format::ObjectRef;
+use crate::sha256::{hex, Sha256};
 
 /// A range: 16 MiB. A request to R2 for never-read bytes pays a fixed start, so 4 MiB ranges moved
 /// 3-4 MB/s each and 8 MiB about 7.5 (11-04). A dripping one is shared out by stealing (`STEAL`).
@@ -906,6 +907,7 @@ pub(crate) struct Shared {
     write_backs: Semaphore,
     #[cfg(test)]
     write_back_gate: Mutex<Option<watch::Receiver<bool>>>,
+    pub late: Late,
     pub stats: Counters,
 }
 
@@ -1211,6 +1213,27 @@ impl Drop for Part<'_> {
 /// An object's download is one fetch's while it holds this.
 type Claim = Arc<dyn Send + Sync>;
 
+/// What is told of what a fetch left on the disk after its last waiter had gone (`Shared::late`).
+type Late = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
+
+/// A fetch's claim until its last write is over, a commit's too, which goes on for a fetch that's given up.
+struct Claimed {
+    claim: Option<Claim>,
+    task: Arc<Task>,
+    late: Late,
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        self.claim.take();
+        if self.task.waiters.load(Ordering::Acquire) == 0 {
+            if let Some(told) = self.late.get() {
+                told();
+            }
+        }
+    }
+}
+
 /// The partial a fetch writes, and its claim. Cut, both go to a thread that may block, as the partial's drop waits for the
 /// writes under way; the object's next fetch waits for the claim.
 struct Arriving(Option<(Partial, Claim)>);
@@ -1438,6 +1461,7 @@ impl Shared {
             write_backs: Semaphore::new(WRITE_BACKS),
             #[cfg(test)]
             write_back_gate: Mutex::new(None),
+            late: Late::default(),
             stats: Counters::default(),
         }
     }
@@ -2186,12 +2210,79 @@ impl Shared {
         let claim = tokio::task::spawn_blocking(move || Claim::from(store.claim_blocking(&object)))
             .await
             .map_err(|error| Refusal { code: Code::IO_FAILED, detail: error.to_string() })?;
+        let claim: Claim = Arc::new(Claimed { claim: Some(claim), task: Arc::clone(task), late: Arc::clone(&self.late) });
         // It may have landed while another held the claim.
         if self.store.reuse(&task.object).map_err(crate::store::Error::refusal)? {
             return Ok(Tier::Local);
         }
+        // Only a model's files are ever linked: anything else that's large comes from its origin.
+        if let Some(volume) = self.volume.clone().filter(|volume| volume.is_shared() && task.model.load(Ordering::Acquire)) {
+            if let Some(why) = volume.gone().await {
+                return refuse(Code::IO_FAILED, why);
+            }
+            if volume.links(&task.object) && self.link(task, &volume).await? {
+                return Ok(Tier::Volume);
+            }
+        }
         let admission = self.admit(task, &claim).await?;
         self.through_tiers(task, &claim, admission, permit).await
+    }
+
+    /// `task`'s object as a link to its file in `volume`, a shared folder, once that file's bytes are seen to be the object's. False: it
+    /// isn't there whole, or can't be linked.
+    async fn link(&self, task: &Task, volume: &VolumeOrigin) -> Result<bool> {
+        let (path, length) = (volume.blob(&task.object), task.object.length);
+        let silent = || refuse(Code::TRANSFER_FAILED, format!("{}: no step in {} s", path.display(), VOLUME_STALL.as_secs()));
+        let _reading = self.volume_reads.acquire().await;
+        task.enter(Phase::Volume);
+        let opening = path.clone();
+        let open = move || -> std::io::Result<_> {
+            let file = std::fs::File::open(opening)?;
+            let metadata = file.metadata()?;
+            Ok((file, metadata.modified()?, metadata.is_file() && metadata.len() == length))
+        };
+        let (mut file, modified) = match blocking(Some(volume), open, tokio::time::sleep(VOLUME_STALL)).await {
+            Some(Ok((file, modified, true))) => (file, modified),
+            Some(_) => return Ok(false),
+            None => return silent(),
+        };
+        let (mut hash, mut buffer, mut left) = (Sha256::new(), vec![0; STEP], length);
+        while left > 0 {
+            let want = left.min(STEP as u64) as usize;
+            let step = move || {
+                let read = file.read_exact(&mut buffer[..want]).map(|()| hash.update(&buffer[..want]));
+                (file, hash, buffer, read)
+            };
+            let Some((was_file, was_hash, was_buffer, read)) = blocking(Some(volume), step, tokio::time::sleep(VOLUME_STALL)).await else {
+                return silent();
+            };
+            (file, hash, buffer) = (was_file, was_hash, was_buffer);
+            if let Err(error) = read {
+                tracing::warn!("{}: can't be read, so it's downloaded: {error}", path.display());
+                return Ok(false);
+            }
+            left -= want as u64;
+            task.gained(want as u64);
+            self.stats.volume_read.fetch_add(want as u64, Ordering::Relaxed);
+        }
+        let found = hex(&hash.finish());
+        if found != task.object.sha256 {
+            tracing::warn!("{} is damaged, so it's downloaded: its bytes hash to {found}", path.display());
+            return Ok(false);
+        }
+        let (store, object) = (Arc::clone(&self.store), task.object.clone());
+        let linked = tokio::task::spawn_blocking(move || store.link(&object, &path, modified)).await;
+        match linked.map_err(|error| Refusal { code: Code::IO_FAILED, detail: error.to_string() })? {
+            Ok(()) => Ok(true),
+            // Changed as it was read, or here by now.
+            Err(crate::store::Error::Io { source, .. }) if matches!(source.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists) => Ok(false),
+            Err(crate::store::Error::Io { source, .. }) if matches!(source.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) => {
+                tracing::warn!("this disk takes no links, so shared models are copied: {source}");
+                volume.copies();
+                Ok(false)
+            }
+            Err(error) => Err(error.refusal()),
+        }
     }
 
     /// The object's door, with what an earlier fetch left: those bytes count as here already.
@@ -2224,7 +2315,7 @@ impl Shared {
     /// The object from the volume, else the origin.
     async fn through_tiers(self: &Arc<Self>, task: &Arc<Task>, claim: &Claim, mut admission: Arriving, permit: Slot) -> Result<Tier> {
         let mut replace = false;
-        if let Some(volume) = self.volume.clone().filter(VolumeOrigin::answering) {
+        if let Some(volume) = self.volume.clone().filter(|volume| volume.answering() && !volume.links(&task.object)) {
             let _reading = self.volume_reads.acquire().await;
             if volume.answering() {
                 task.enter(Phase::Volume);
@@ -2866,6 +2957,43 @@ mod tests {
                 Ok(out)
             })
         }
+    }
+
+    #[test]
+    fn what_lands_once_nobody_waits_for_it_is_told() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_w, store) = crate::store::test_store(tmp.path().join("store"));
+            let store = Arc::new(store);
+            let ((waited, at), (left, left_at)) = (write_fixture_blob(tmp.path(), "waited", b"waited for"), write_fixture_blob(tmp.path(), "left", b"given up"));
+            let ((entered, mut enters), (release, released)) = (watch::channel(false), watch::channel(false));
+            let origin: Arc<dyn Origin> = Arc::new(BarrierOrigin {
+                files: HashMap::from([(waited.sha256.clone(), at), (left.sha256.clone(), left_at)]),
+                gate_sha: left.sha256.clone(), entered, release: released, located: Arc::default(),
+            });
+            let fetcher = Arc::new(super::super::Fetcher::new(Arc::clone(&store), Client::new(super::super::SourcePolicy::default()), None, Default::default()));
+            let told = Arc::new(AtomicUsize::new(0));
+            let tells = Arc::clone(&told);
+            fetcher.on_late(move || { tells.fetch_add(1, Ordering::AcqRel); });
+            fetcher.objects(&origin, std::slice::from_ref(&waited), &Default::default()).await.unwrap();
+
+            let fetch = tokio::spawn({
+                let (fetcher, origin, left) = (Arc::clone(&fetcher), Arc::clone(&origin), left.clone());
+                async move { fetcher.objects(&origin, std::slice::from_ref(&left), &Default::default()).await.map(drop) }
+            });
+            enters.wait_for(|entered| *entered).await.unwrap();
+            // Its commit can't end while this is held.
+            let commit = store.active.lock().unwrap();
+            release.send(true).unwrap();
+            while !store.object_path(&left.sha256).exists() { tokio::time::sleep(Duration::from_millis(5)).await; }
+            fetch.abort();
+            while fetcher.fetching(std::slice::from_ref(&left))[0].is_some() { tokio::time::sleep(Duration::from_millis(5)).await; }
+            assert_eq!(told.load(Ordering::Acquire), 0, "one that's waited for isn't told, and the other isn't over");
+            drop(commit);
+            while told.load(Ordering::Acquire) == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+            assert!(store.holds(&left) && store.active.lock().unwrap().partials.is_empty());
+        });
     }
 
     fn write_fixture_blob(dir: &std::path::Path, name: &str, bytes: &[u8]) -> (ObjectRef, PathBuf) {

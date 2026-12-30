@@ -96,13 +96,16 @@ import {
   removeKeyframe,
   removeShot,
   removeShotRef,
+  replaceShotRefWithPicture,
   resolveSelectorFrame,
   RULER_HEIGHT,
   shotById,
   shotColorIndex,
   shotDisplayLabel,
   shotNameKey,
+  shotRefIndex,
   trimClip,
+  updateShotRefSelector,
   type EditSourceClip,
   type FrameSelector,
   type ShotBuildStatus,
@@ -112,7 +115,8 @@ import {
   type VideoPlanV2,
   type VideoTrack,
 } from "./videoPlan"
-import { FIELD, isVideoTimelineNode } from "./opens"
+import { versionIn } from "../versions"
+import { droppedFile, FIELD, isVideoTimelineNode } from "./opens"
 import { videoButton } from "./renderButtons"
 import "./VideoTimeline.css"
 
@@ -146,7 +150,7 @@ export function videoView(view: NodeRecord, plays: boolean, inspectSource = fals
   const plan = parsed.plan
   const films = view.asset?.films ?? []
   const firstSrc = plan.edit_sources?.[0]
-  const matchesSource = Boolean(take && firstSrc && firstSrc.sha256 === digestOf(take.file))
+  const matchesSource = Boolean(take && firstSrc && firstSrc.sha256 === digestOf(versionIn(view.asset, take.number ?? -1)?.main ?? take.file))
   const differsFromSource = Boolean(plays && take && firstSrc && !matchesSource)
   const hasPlayableFilm = plan.shots.some((s) => Boolean(playingFilmForShot(films, s.id)))
   const hasEditSource = (plan.edit_sources?.length ?? 0) > 0
@@ -405,6 +409,7 @@ function TimelineWorkspace({
   const [snapGuideFrame, setSnapGuideFrame] = useState<number | null>(null)
   const [kfDropPreview, setKfDropPreview] = useState<{ clipId: string; atS: number; leftPx: number } | null>(null)
   const [editSourceHover, setEditSourceHover] = useState<EditSourceClip | null>(null)
+  const [refSaveCount, setRefSaveCount] = useState(0)
 
   // Hover debounce (80ms enter / 120ms leave, cl-1847 §4.1)
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -654,7 +659,12 @@ function TimelineWorkspace({
         return false
       }
       if (draft) store.setDraft(current.localName, FIELD, persisted)
-      else void store.setField(current.localName, FIELD, persisted)
+      else {
+        setRefSaveCount((n) => n + 1)
+        void store.setField(current.localName, FIELD, persisted).finally(() => {
+          setRefSaveCount((n) => Math.max(0, n - 1))
+        })
+      }
       if (!persisted) store.patchUi(current.localName, { newTimeline: true })
       return true
     },
@@ -669,7 +679,7 @@ function TimelineWorkspace({
       const { load } = (event as LetGo).detail
       if (!load.name) return
       const dropped = store.get(load.name)
-      const file = dropped ? shownOf(dropped) : null
+      const file = dropped ? droppedFile(dropped) : null
       if (!dropped?.asset || !file?.sha256) return
       event.stopPropagation()
 
@@ -903,6 +913,21 @@ function TimelineWorkspace({
       if (selectedAudioId === audioId) setSelectedAudioId(null)
       say("Removed sound track (Ctrl+Z to undo)")
     }
+  }
+
+  /** Changes one reference in the plan as it is now: an upload takes its time, and others may be taken out meanwhile. */
+  const changeRef = (shotId: string, ref: ShotRef, change: (plan: VideoPlanV2, at: number) => VideoPlanV2) => {
+    const current = store.getById(view.id)
+    if (!current || !store.active) return
+    const parsed = parseVideoPlan(valueIn(current, FIELD), take)
+    if (parsed.invalid) return
+    const live = parsed.plan
+    const at = shotRefIndex(live, shotId, ref)
+    if (at < 0) return void say("Not replaced: that reference was changed meanwhile.")
+    const next = change(live, at)
+    if (canonicalPlanJson(next) === canonicalPlanJson(live)) return
+    setRefSaveCount((n) => n + 1)
+    void store.setField(current.localName, FIELD, next).finally(() => setRefSaveCount((n) => Math.max(0, n - 1)))
   }
 
   const handlePinAsRef = (targetShotId: string, frame: ActivePinFrame) => {
@@ -2345,6 +2370,9 @@ function TimelineWorkspace({
             }}
             onAddRef={(ref) => commitPlan(addShotRef(plan, selectedShot.id, ref))}
             onRemoveRef={(idx) => commitPlan(removeShotRef(plan, selectedShot.id, idx))}
+            onUpdateRefSelector={(ref, selector) => changeRef(selectedShot.id, ref, (plan, at) => updateShotRefSelector(plan, selectedShot.id, at, selector))}
+            onSwapRefWithPicture={(ref, picture) => changeRef(selectedShot.id, ref, (plan, at) => replaceShotRefWithPicture(plan, selectedShot.id, at, picture))}
+            refSaving={refSaveCount > 0}
             onPinKeyframeImage={(imageMention, atS) => handlePinImageKeyframe(selectedShot.id, imageMention, atS)}
             onUpdateKeyframeTime={(idx, atS) => {
               const res = moveKeyframe(plan, selectedShot.id, idx, atS)

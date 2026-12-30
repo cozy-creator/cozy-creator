@@ -16,9 +16,11 @@
 
 mod estimate;
 mod expr;
+pub mod invocation_plan;
 pub mod labels;
 pub use estimate::{Card, Cost, Declared, Estimated, Pictures, pictures, OUTPUTS};
 pub use expr::{MAX_ALLOC_BYTES, MAX_STEPS};
+pub use invocation_plan::{BoundInvocationPlan, bind_invocation_plan};
 
 use std::{
     collections::{BTreeMap, BTreeSet},

@@ -1263,14 +1263,7 @@ fn strip_assets_namespace_for_legacy_db(dir: &FsPath) {
     let mut doc = db::document(&conn, &at).unwrap();
     doc.doc.delete(automerge::ROOT, "assets").unwrap();
     doc.doc.commit();
-    let bytes = doc.doc.save();
-    let heads: Vec<String> = doc.doc.get_heads().iter().map(ToString::to_string).collect();
-    let heads_json = serde_json::to_string(&heads).unwrap();
-    conn.execute(
-        "UPDATE crdt_document SET snapshot = ?1, heads = ?2 WHERE id = 1",
-        rusqlite::params![bytes, heads_json],
-    )
-    .unwrap();
+    db::set_document(&conn, &mut doc.doc);
     // Clear ROWS_AT so any subsequent load/integrity sees the exact state cleanly without stale digest.
     conn.execute("DELETE FROM meta WHERE key = 'rows_at'", []).unwrap();
 }
@@ -2117,6 +2110,90 @@ async fn takes_this_cozy_cant_read_come_with_a_sync_and_stay() {
         let at = dir.join(db::DB);
         let take = db::document(&db::open(&at).unwrap(), &at).unwrap().record_in("assets", &id).unwrap()["versions"]["take-1"].clone();
         assert_eq!((take["purged"].clone(), take["files"][0]["in"].clone()), (serde_json::json!(false), serde_json::json!("another shape")), "{}", dir.display());
+    }
+}
+
+/// Two computers upscale the same take to the same size, and one picks its own (cl-1912). Both upscales are on both computers, called alike there, the
+/// picked one is picked, and the box has no take more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upscales_of_one_take_made_on_two_computers_come_together() {
+    let upscale = |dir: &FsPath, media: &'static [u8], at: i64| {
+        let id = crate::project::new_key();
+        let (made, sha256) = (id.clone(), format!("sha256:{}", write_media(dir, "png", media)));
+        edit(dir, move |lock, _| {
+            let take = lock.asset("one").unwrap().versions[0].id.clone();
+            let of = folder::UpscaleOf { take, size: "2K".into(), nth: 1 };
+            let mut version = folder::Version { id: made, files: BTreeMap::from([("image".to_owned(), sha256)]), upscale_of: Some(of), created_at_ms: Some(at), ..Default::default() };
+            version.number = lock.number_for("one", "image", &version);
+            lock.asset_mut("one", "image").list(version);
+        });
+        id
+    };
+    let f = Fixture::new().await;
+    import(&f.a, MEDIA);
+    f.replicas().await;
+    let (later, first) = (upscale(&f.a, b"upscale A", 20), upscale(&f.b, b"upscale B", 10));
+    let picked = later.clone();
+    edit(&f.a, move |lock, _| crate::project::assets::set_metadata(lock, "one", 1, folder::UPSCALE, folder::picking(&picked)));
+    import(&f.b, b"take of B");
+    for dir in [&f.a, &f.b, &f.a, &f.b] { f.sync(dir).await; }
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    for dir in [&f.a, &f.b, &c] {
+        let at = dir.join(db::DB);
+        let conn = db::open(&at).unwrap();
+        let stored = db::load(&conn, &at).unwrap();
+        let asset = stored.lock.asset("one").unwrap();
+        let take = &asset.versions[0];
+        let called: Vec<_> = asset.upscales(take, &stored.lock.files).into_iter().map(|(upscale, of)| (upscale.id.clone(), of.size, of.nth)).collect();
+        assert_eq!(called, [(first.clone(), "2K".to_owned(), 1), (later.clone(), "2K".to_owned(), 2)], "in {}", dir.display());
+        assert_eq!(asset.picked(take).map(|upscale| &upscale.id), Some(&later), "in {}", dir.display());
+        assert_eq!(asset.versions.iter().map(|take| take.number).collect::<Vec<_>>(), [1, 2], "the box's own takes");
+        assert!(db::integrity(&conn, &at).unwrap().is_empty());
+    }
+}
+
+/// One computer deletes a take for good while another upscales it: the upscale goes with its take, with its file, on both and in a clone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upscale_goes_with_the_take_that_another_computer_deleted_for_good() {
+    let f = Fixture::new().await;
+    let (take, _) = import(&f.a, MEDIA);
+    import(&f.a, b"a take that stays");
+    f.replicas().await;
+    edit(&f.a, |lock, _| {
+        let one = lock.asset_mut("one", "image");
+        one.discard(1);
+        one.clear_discarded(None);
+    });
+    let id = crate::project::new_key();
+    let sha256 = format!("sha256:{}", write_media(&f.b, "png", b"an upscale of it"));
+    let (made, file, of) = (id.clone(), sha256.clone(), take.clone());
+    edit(&f.b, move |lock, _| {
+        let path = format!("files/{}.png", folder::hex_of(&file));
+        lock.files.insert(file.clone(), folder::File { path, ext: ".png".into(), row: true, ..Default::default() });
+        let of = folder::UpscaleOf { take: of, size: "2K".into(), nth: 1 };
+        let mut version = folder::Version { id: made, files: BTreeMap::from([("image".to_owned(), file)]), upscale_of: Some(of), ..Default::default() };
+        version.number = lock.number_for("one", "image", &version);
+        lock.asset_mut("one", "image").list(version);
+    });
+    for dir in [&f.a, &f.b, &f.a] { f.sync(dir).await; }
+    let load = |dir: &FsPath| { let at = dir.join(db::DB); db::load(&db::open(&at).unwrap(), &at).unwrap() };
+    let films = |dir: &FsPath| load(dir).lock.asset("one").unwrap().films.iter().map(|film| film.id.clone()).collect::<Vec<_>>();
+    let file = |dir: &FsPath| dir.join(folder::FILES).join(format!("{}.png", folder::hex_of(&sha256)));
+    for dir in [&f.a, &f.b] {
+        assert!(file(dir).exists() && load(dir).lock.has_left_alone(), "it's there without its take in {}", dir.display());
+        // As it is right after the sync where the project is open, else as it opens.
+        let folder = folder::Folder::at(dir);
+        crate::project::upscales::follow("synced", &folder).unwrap();
+        assert_eq!(films(dir), Vec::<String>::new(), "{}", dir.display());
+        crate::project::purge::purge(&folder, crate::project::now_ms()).unwrap();
+        assert!(!file(dir).exists(), "the purge took its file in {}", dir.display());
+    }
+    names::settled(&f, &[&f.a, &f.b]).await;
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    for dir in [&f.a, &f.b, &c] {
+        assert_eq!((films(dir), load(dir).lock.asset("one").unwrap().versions.len(), file(dir).exists()), (vec![], 1, false), "{}", dir.display());
     }
 }
 

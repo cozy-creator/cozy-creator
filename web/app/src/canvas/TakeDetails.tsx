@@ -171,13 +171,17 @@ export function TakeDetailsView({
         (hasMeasured ? measuredOverflow!.overflows : isLongOriginalPrompt(originalPrompt))),
   )
   const inferredParams = details?.inferredParams ?? []
+  const hasReferences = Boolean(
+    details && (details.selectedReferences.length > 0 || details.omittedReferences.length > 0),
+  )
   const hasDetailsBody = Boolean(
     details &&
       (details.model ||
         details.loras.length > 0 ||
         details.seed !== null ||
         details.negativePrompt ||
-        inferredParams.length > 0),
+        inferredParams.length > 0 ||
+        hasReferences),
   )
 
   const expandedToggleButton = enhancedPrompt ? (
@@ -409,7 +413,7 @@ export function TakeDetailsView({
                 </p>
               ) : (
                 <>
-                  {(details.model || details.loras.length > 0 || details.seed !== null || inferredParams.length > 0) && (
+                  {(details.model || details.loras.length > 0 || details.seed !== null || inferredParams.length > 0 || hasReferences) && (
                     <dl className="take-details-meta">
                       {details.model && (
                         <div className="take-details-row" data-detail-row="model">
@@ -480,6 +484,24 @@ export function TakeDetailsView({
                                 </span>
                               ))}
                             </div>
+                          </dd>
+                        </div>
+                      )}
+
+                      {hasReferences && (
+                        <div className="take-details-row" data-detail-row="references">
+                          <dt>References</dt>
+                          <dd className="take-details-refs">
+                            <span className="take-details-refs-used">
+                              {details.selectedReferences.length > 0
+                                ? `Used: ${details.selectedReferences.join(", ")}`
+                                : "Used: none"}
+                            </span>
+                            {details.omittedReferences.length > 0 && (
+                              <span className="take-details-refs-skipped">
+                                {`Skipped: ${details.omittedReferences.join(", ")}`}
+                              </span>
+                            )}
                           </dd>
                         </div>
                       )}

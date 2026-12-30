@@ -543,6 +543,19 @@ fn settings(node_fields: &Map<String, Value>, shot: &Shot, hears: bool, is_edit:
     ].into_iter().filter_map(|(field, value)| Some((field.to_owned(), value?))).collect()
 }
 
+/// What asset `i` would say if it were its timeline's `shot` alone: the function that makes it, its words, length and settings.
+pub(super) fn alone(doc: &Doc, i: usize, shot: &str) -> Option<Map<String, Value>> {
+    let timeline = Timeline::from_value(doc.assets[i].video_timeline.as_ref()?).ok()?;
+    let shot = timeline.shot(shot)?;
+    let is_edit = edit_plate(&timeline, shot).is_some();
+    let mut fields = settings(&doc.inputs_of(i), shot, !sound_along(&timeline, shot).is_empty(), is_edit);
+    fields.insert("tool".to_owned(), json!(if is_edit { "_/minimax-h3/edit" } else { "_/minimax-h3/generate" }));
+    fields.insert("prompt".to_owned(), json!(shot.prompt));
+    fields.insert("duration_s".to_owned(), json!(f64::from(shot.frames) / timeline.fps.as_f64()));
+    fields.insert(VIDEO_TIMELINE.to_owned(), Value::Null);
+    Some(fields)
+}
+
 fn take_of(film: &Version) -> Option<ShotTake> {
     let of = film.of_shot.as_ref()?;
     let latents = film.files.get("latents").cloned();
@@ -645,6 +658,46 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
     now
 }
 
+/// How a shot's words name somebody.
+#[derive(Debug, PartialEq)]
+pub(super) enum Said {
+    /// As a mention: `<Mara>`.
+    Mentioned,
+    /// As words of their own, first here.
+    Plainly(std::ops::Range<usize>),
+    Never,
+}
+
+/// How `text` names `name`, in any case. What's spoken (`<d>…</d>`) names nobody, nor does another mention that holds the name, nor the longer name of one
+/// of `others`: "Mara Lind" isn't Mara.
+pub(super) fn says(text: &str, name: &str, others: &[&str]) -> Said {
+    if extract_bracketed_mentions(text).iter().any(|inner| name_key(inner) == name_key(name)) {
+        return Said::Mentioned;
+    }
+    let alone = |next: Option<char>| next.is_none_or(|next| !next.is_alphanumeric());
+    // Where `who` ends if it stands at `at` as words of its own.
+    let ends = |at: usize, who: &str| {
+        let rest = &text[at..];
+        let end = at + rest.char_indices().nth(who.chars().count()).map_or(rest.len(), |(end, _)| end);
+        (!who.is_empty() && text[at..end].to_lowercase() == who.to_lowercase() && alone(text[..at].chars().next_back()) && alone(text[end..].chars().next())).then_some(end)
+    };
+    let (mut at, mut spoken) = (0, false);
+    while let Some(first) = text[at..].chars().next() {
+        let rest = &text[at..];
+        if first == '<' && let Some(end) = rest[1..].find(['<', '>', '\n']).filter(|end| rest[1 + end..].starts_with('>')) {
+            spoken = match &rest[1..1 + end] { "d" => true, "/d" => false, _ => spoken };
+            at += end + 2;
+        } else if let Some(end) = others.iter().filter(|other| other.len() > name.len()).filter_map(|other| ends(at, other)).max() {
+            at = end;
+        } else if !spoken && let Some(end) = ends(at, name) {
+            return Said::Plainly(at..end);
+        } else {
+            at += first.len_utf8();
+        }
+    }
+    Said::Never
+}
+
 /// The sound that H3 hears as it makes `shot`: where in the shot each piece begins, and where it ends by itself.
 fn sound_along(timeline: &Timeline, shot: &Shot) -> Vec<Along> {
     let Some((origin, _)) = shot_audio_origin(timeline, shot) else { return vec![] };
@@ -672,10 +725,16 @@ pub(super) fn called(doc: &Doc, i: usize, shots: &[String]) -> Vec<String> {
 /// What a render of asset `i`'s timeline makes as it stands, and of each of its shots alone. None: it isn't made shot by shot.
 pub(super) fn will_make(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize) -> Option<api::calcifer::project::WillMake> {
     use api::calcifer::project::{ToMake, WillMake};
-    let value = doc.assets[i].video_timeline.as_ref().filter(|value| old_over_a_source(value) || uses_timeline_executor(Some(value), None))?;
+    // Rendered as its box is, a box without a model makes nothing: it says so, and what helps.
+    let no_model = |value: &Value| doc.assets[i].tool.is_none() && plain_shot(value).is_some();
+    let value = doc.assets[i].video_timeline.as_ref().filter(|value| old_over_a_source(value) || no_model(value) || uses_timeline_executor(Some(value), None))?;
     let refused = |why: String| ToMake { shots: vec![], refused: Some(why) };
     let plan = match Timeline::from_value(value) { Ok(plan) => plan, Err(why) => return Some(WillMake { video: refused(why.to_string()), ..WillMake::default() }) };
     let whole = |why: String| Some(WillMake { shots: plan.shots.iter().map(|shot| (shot.id.clone(), refused(why.clone()))).collect(), video: refused(why) });
+    if no_model(value) {
+        let helps = if plan.one_long_shot().is_some() { "Shorten its shot to 15 seconds or less" } else { "Change its timeline" };
+        return whole(format!("This box has no model. {helps}, and H3 makes it."))
+    }
     if let Some(issue) = plan.validate_detailed().into_iter().find(|issue| issue.code != "timeline_dependency_cycle") { return whole(issue.message) }
     let order = match plan.schedule() { Ok(schedule) => schedule.order, Err(_) => return whole("Some shots wait for each other. Remove one of their links.".into()) };
     let now = shots_now(&plan, &order, doc, lock, stand, i, &BTreeSet::new(), None);
@@ -1117,7 +1176,8 @@ pub(super) fn prepare_shot_inputs(
     for (at, one) in shot.refs.iter().enumerate() {
         let (ShotRef::ShotFrame { place, .. }, Some((name, looks))) = (one, one.whom()) else { continue };
         let key = cutouts.get(&at).map(|(file, path)| {
-            let taken = doc.find(name).is_some() || timeline.shot(name).is_some();
+            // The binder has a box or a shot of that name, or can't read it: "Mara Lind" is two words.
+            let taken = doc.find(name).is_some() || timeline.shot(name).is_some() || !super::graph::is_name(name);
             let key = if taken { alloc_inline_name("tlwho") } else { name.to_owned() };
             extra_clips.push((file.clone(), path.clone()));
             let kind = if *place { "background" } else { "character" };
@@ -1128,7 +1188,16 @@ pub(super) fn prepare_shot_inputs(
     }
 
     // 1. Expand text-box mentions and rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
-    let expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
+    let mut expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
+    // H3 only looks at a picture whose name stands in angle brackets. Whoever is taken over is meant by their plain name too, the longer name first.
+    let names: Vec<&str> = whom.values().map(|(name, _)| *name).collect();
+    let mut seen: Vec<&str> = whom.values().filter(|(_, key)| key.is_some()).map(|(name, _)| *name).collect();
+    seen.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    for name in seen {
+        if let Said::Plainly(said) = says(&expanded_prompt, name, &names) {
+            expanded_prompt.replace_range(said, &format!("<{name}>"));
+        }
+    }
     let mut rewritten_prompt = String::with_capacity(expanded_prompt.len());
     let mut rest = expanded_prompt.as_str();
     let mut inline_seen: BTreeMap<(String, String), String> = BTreeMap::new();

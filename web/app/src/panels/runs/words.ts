@@ -1,5 +1,5 @@
 import type { Progress, Retry, Run, Stalled } from "../../api/calcifer"
-import { ordinal, percentOf, shown, span, usd, usdAnHour } from "../format"
+import { ordinal, percentOf, shown, span } from "../format"
 import stages from "./stages.json"
 
 export const settled = (run: Run) => run.status === "completed" || run.status === "failed" || run.status === "canceled"
@@ -24,12 +24,10 @@ export function statusWord(run: Run): string {
 export const statusClass = (run: Run) =>
   run.status === "completed" ? "s-current" : run.status === "failed" ? "s-bad" : run.status === "canceled" ? "s-missing" : run.status === "in_progress" ? "s-making" : "s-queued"
 
-/** How long it stopped, where, and what that has cost: by the minute. */
+/** How long it stopped, and where: by the minute. */
 export function stalledWords(stalled: Stalled, now: number): string {
   const minutes = Math.floor(Math.max(0, now - stalled.since_ms) / 60_000)
-  const hourly = stalled.usd_micros_per_hour
-  const cost = hourly == null ? "" : ` (${usd((hourly * minutes) / 60)} so far at ${usdAnHour(hourly)}/h)`
-  return `No progress for ${span(minutes * 60)} on ${stalled.machine}${cost}`
+  return `No progress for ${span(minutes * 60)} on ${stalled.machine}`
 }
 
 /** The positive seconds the run has left, as Calcifer estimates them for every client. */

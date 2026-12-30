@@ -2,15 +2,18 @@
 
 use cozy_plugin_spec::{
     EntrypointSpec, ImageFormat, ModelChoice, ModelInputs, ModelSpec, OutputKind, PromptingSpec,
-    RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
+    RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WorkflowSpec, entrypoint_spec,
 };
 
 /// Output rendering mode for `_/birefnet/remove_background`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
 pub enum RemoveBackgroundMode {
+    #[cozy(label = "Transparent")]
     Rgba,
     #[default]
+    #[cozy(label = "White")]
     White,
+    #[cozy(label = "Mask alone")]
     Mask,
 }
 
@@ -45,7 +48,7 @@ impl From<RemoveBackgroundFormat> for ImageFormat {
 pub struct RemoveBackgroundInput {
     #[cozy(staged_media(image), alias = "picture", alias = "input")]
     pub image: StagedMedia,
-    #[cozy(choice, default, alias = "mode")]
+    #[cozy(choice, default, alias = "mode", extra_json = "{\"label\":\"Background\"}")]
     pub output_mode: RemoveBackgroundMode,
     #[cozy(choice, default, hidden)]
     pub output_format: RemoveBackgroundFormat,
@@ -74,6 +77,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("birefnet")
         .with_memoize(true, &[])
         .with_tool("Remove background", "image")
+        .with_workflows(&[WorkflowSpec { on_take: true, sets: &[("output_mode", "\"rgba\"")], ..WorkflowSpec::new("Cutout", "image", &["image"], "Takes the background away") }])
         .with_role(ToolRole::RemoveBackground)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":268435456,\"media_types\":[\"image/png\",\"image/webp\"]},\"name\":\"image\",\"type\":{\"asset\":\"image\"}}]}"),
 ];
