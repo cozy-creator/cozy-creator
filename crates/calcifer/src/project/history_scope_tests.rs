@@ -342,6 +342,19 @@ fn a_deletion_outstays_the_others_only_while_its_box_can_come_back() {
         (0..11 * KEPT_PER_SCOPE).for_each(|n| did(typed(n % 11), &mut entries));
         assert_eq!((there(&entries), entries.len()), (stays, KEPT_TOTAL + usize::from(stays)));
     }
+    // A take stays in reach for as long as it's off its box, however much is done after it, and no longer.
+    let take = |before, after| Change::Take { name: "Box0".into(), id: "take-1".into(), number: 1, noun: "take".into(), before, after };
+    for came_back in [false, true] {
+        let mut entries = vec![];
+        let did = |change: Change, entries: &mut Vec<Entry>| drop(add(entries, by.clone(), vec![], None, vec![change], &written, None));
+        did(take(Took::Listed, Took::Discarded), &mut entries);
+        entries[0].at_ms -= super::super::purge::window_ms() + 1000;
+        if came_back {
+            did(take(Took::Discarded, Took::Listed), &mut entries);
+        }
+        (0..12 * KEPT_PER_SCOPE).for_each(|n| did(typed(n % 11), &mut entries));
+        assert_eq!(entries.iter().any(|entry| entry.changes == [take(Took::Listed, Took::Discarded)]), !came_back);
+    }
     // As many deletions as are kept, and one more edit.
     let mut entries = vec![];
     (0..KEPT_PER_SCOPE).for_each(|n| drop(add(&mut entries, by.clone(), vec![], None, vec![gone(n)], &written, None)));

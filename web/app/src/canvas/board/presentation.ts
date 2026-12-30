@@ -22,7 +22,7 @@ import { percentOf } from "../../panels/format"
 import type { Installing } from "../../panels/machines/activity"
 import { settled } from "../../panels/runs/words"
 import { type NodeState, viewState } from "../StateDot"
-import { aspectOf, displayAspect, HEAD, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf, whyFailed } from "../shown"
+import { aspectOf, displayAspect, HEAD, madeHere, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf, whyFailed } from "../shown"
 import { streamedWords } from "../streamed"
 import { clock, lineAt, mentionsIn } from "../text"
 import { pickedUpscale, versionIn } from "../versions"
@@ -250,12 +250,13 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   return {
     struck, literalWords,
     title: view.localName,
-    version: asset?.kind !== "text" && shown?.number !== undefined ? [`v${shown.number}`, pickedUpscale(versionIn(asset, shown.number))?.size].filter(Boolean).join(" · ") : undefined,
+    version: [asset?.starred && "★", ...(asset?.kind !== "text" && shown?.number !== undefined ? [`v${shown.number}`, pickedUpscale(versionIn(asset, shown.number))?.size] : [])].filter(Boolean).join(" · ") || undefined,
     state: view.entity ? view.ui.linked === "failed" ? "failed" : view.ui.linked === "making" ? "running" : null : viewState(view),
     unseen: asset?.unseen?.length ?? 0, kind, picture: output, references, words, note,
     unused,
     error: view.ui.refused,
-    tool: asset?.tool ? tool ? toolName(tool) : asset.tool : "",
+    // A Timeline is no model's: its name and what's in it say what it is.
+    tool: asset?.tool && !madeHere(asset.tool) ? tool ? toolName(tool) : asset.tool : "",
     toolFields: tool?.fields,
     shape: shapeOf(view, tools), from, progress,
     duration: shown?.duration_ms ? clock(shown.duration_ms) : "",

@@ -153,19 +153,27 @@ fn normalize_scopes(entries: &mut [Entry], written: Option<&Written>) {
     }
 }
 
-/// All but the last `KEPT_PER_SCOPE` of each scope and `KEPT_TOTAL` in all, off `entries`. An older one that deleted a box stays while the box can still
-/// come back: only it has the box's words and place.
+/// All but the last `KEPT_PER_SCOPE` of each scope and `KEPT_TOTAL` in all, off `entries`. An older one that deleted something stays while that can still
+/// come back, as "Recently deleted" goes by it: a box, whose words and place only it has, for its window, and a take for as long as it's off its box.
 fn trim_kept(entries: &mut Vec<Entry>) -> Vec<(String, u64)> {
     let since = now_ms() - super::purge::window_ms();
-    let deleted = |entry: &Entry| entry.at_ms > since && entry.undone.is_none() && entry.changes.iter().any(|change| matches!(change, Change::Asset { before: Some(_), after: None, .. }));
     // The newest first, taken off the end as the oldest is looked at.
     let mut stays = Vec::with_capacity(entries.len());
     {
-        let (mut counts, mut all) = (BTreeMap::<&str, usize>::new(), 0);
+        let (mut counts, mut all, mut takes) = (BTreeMap::<&str, usize>::new(), 0, BTreeSet::new());
         for entry in entries.iter().rev() {
             let of_scope = counts.entry(entry.scope.as_str()).or_default();
             *of_scope += 1;
-            let kept = (*of_scope <= KEPT_PER_SCOPE && all < KEPT_TOTAL) || deleted(entry);
+            let mut deleted = false;
+            for change in entry.changes.iter().filter(|_| entry.undone.is_none()) {
+                deleted |= match change {
+                    Change::Asset { before: Some(_), after: None, .. } => entry.at_ms > since,
+                    // Only the last that was done to it says where it is.
+                    Change::Take { name, id, number, after, .. } => takes.insert(take_key(name, id, *number)) && *after == Took::Discarded,
+                    _ => false,
+                };
+            }
+            let kept = (*of_scope <= KEPT_PER_SCOPE && all < KEPT_TOTAL) || deleted;
             all += usize::from(kept);
             stays.push(kept);
         }
