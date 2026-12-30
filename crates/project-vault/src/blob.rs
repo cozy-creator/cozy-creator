@@ -535,6 +535,53 @@ impl DecryptingFileReader {
         result
     }
 
+    /// Reads exact plaintext bytes at `offset`, preserving typed vault [`Error`]s (such as
+    /// [`Error::Unlock`] on AEAD tag failure) without downgrading them to `io::Error`.
+    pub(crate) fn read_exact_at_checked(&mut self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let len_u64 = u64::try_from(buf.len()).map_err(|_| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "byte range length overflow",
+            ))
+        })?;
+        let end = offset.checked_add(len_u64).ok_or_else(|| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "byte range offset overflow",
+            ))
+        })?;
+        if end > self.plaintext_len {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "byte range out of bounds",
+            )));
+        }
+        if buf.is_empty() {
+            if self.plaintext_len > 0 {
+                let probe_chunk = offset.min(self.plaintext_len - 1) / BLOB_CHUNK_BYTES as u64;
+                self.load_chunk(probe_chunk)?;
+            }
+            return Ok(());
+        }
+        let mut cur_offset = offset;
+        let mut written = 0usize;
+        while written < buf.len() {
+            let chunk_index = cur_offset / BLOB_CHUNK_BYTES as u64;
+            let in_chunk = (cur_offset % BLOB_CHUNK_BYTES as u64) as usize;
+            self.load_chunk(chunk_index)?;
+            let available = self.cached_chunk.len().saturating_sub(in_chunk);
+            if available == 0 {
+                return Err(Error::Unlock);
+            }
+            let take = (buf.len() - written).min(available);
+            buf[written..written + take]
+                .copy_from_slice(&self.cached_chunk[in_chunk..in_chunk + take]);
+            written += take;
+            cur_offset += take as u64;
+        }
+        Ok(())
+    }
+
     fn load_chunk(&mut self, chunk_index: u64) -> Result<()> {
         if self.cached_index == Some(chunk_index) {
             return Ok(());

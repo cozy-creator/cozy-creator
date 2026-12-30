@@ -13,12 +13,25 @@
 #![deny(unreachable_pub)]
 
 pub mod blob;
+pub mod sealed_store;
 #[cfg(feature = "keybag")]
 pub mod sync;
 #[cfg(feature = "wrap")]
 pub mod wrap;
 
 use std::io;
+
+const BLOB_NAME_DOMAIN: &[u8] = b"cozy-blob-name/1\0";
+
+/// Computes a deterministic, keyed HMAC-SHA256 hex filename using the canonical
+/// `cozy-blob-name/1\0` domain separator shared by [`wrap::hmac_blob_name`] and [`sealed_store`].
+pub(crate) fn hmac_blob_name_impl(key: &[u8; 32], logical_name: &str) -> String {
+    let hmac_key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+    let mut ctx = aws_lc_rs::hmac::Context::with_key(&hmac_key);
+    ctx.update(BLOB_NAME_DOMAIN);
+    ctx.update(logical_name.as_bytes());
+    hex::encode(ctx.sign().as_ref())
+}
 
 #[cfg(feature = "keybag")]
 use std::{
@@ -318,8 +331,9 @@ impl Keybag {
         check_passphrase(&passphrase)?;
         let mut bytes = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *bytes).map_err(|_| Error::Random)?;
-        let value =
-            SecretString::from(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&*bytes));
+        let value = SecretString::from(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes.as_slice()),
+        );
         let key_id = key_fingerprint(value.expose_secret().as_bytes());
         let secret = ProjectSecret {
             project_id: project_id.to_owned(),
