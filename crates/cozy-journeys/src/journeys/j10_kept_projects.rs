@@ -537,8 +537,16 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     }
     clean("after it left by itself")?;
 
-    // An ordinary project's own packages are among the rental's, as every machine keeps them.
-    let packages = scan_dir_for_plaintext(&at, users[0].package.as_bytes())?.len();
+    // Nothing that it runs lies in its folders: not even an ordinary project's own package, which each has run here after each start.
+    let packages = scan_dir_for_plaintext(&at, users[0].package.as_bytes())?;
+    let mut folders = vec![at.clone()];
+    while let Some(folder) = folders.pop() {
+        for path in std::fs::read_dir(&folder)?.flatten().map(|entry| entry.path()).filter(|path| path.is_dir() && !path.is_symlink()) {
+            if path.ends_with("generations") || path.ends_with("gpu/kernels") || path.ends_with("gpu/home") { return Err(failed(format!("what it runs lies in {}", path.display()))); }
+            folders.push(path);
+        }
+    }
+    if !packages.is_empty() { return Err(failed(format!("an ordinary project's package lies in {packages:#?}"))); }
 
     // Another machine in its place is refused.
     let sent = way.sent();
@@ -561,6 +569,6 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     Ok(json!({
         "card": its_card, "volume_runs_programs": runs_programs, "searched": searched, "first": began, "after_a_new_start": again, "projects": all, "line": line.len(), "uses_until_open": uses, "unfinished_at_the_cut": before,
         "began_while_cut_off": meanwhile, "began_afterwards": afterwards, "closed_after_a_cut_s": closes_after_a_cut, "closed_after_silence_s": closes_after_silence, "left_unused_after_s": leaves_after,
-        "sent_to_another_machine": way.sent() - sent, "files_with_the_ordinary_projects_package": packages,
+        "sent_to_another_machine": way.sent() - sent,
     }))
 }
