@@ -10,14 +10,16 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      matrix: {head: [d2590b5a8119665446d2543b9df9be96a499918e, da34c7c724eb7e560f6121a54b82400134f4c4e4]}
+      max-parallel: 1
+      matrix: {head: [fac739e818648248be54e16b6092f2d27559a9f9, bbb8e2786780d00ef0555c5bfa3c45503fd4ee8a]}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: {ref: "${{ matrix.head }}"}
+      - uses: ./.github/actions/ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends fuse3 > /dev/null; bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
       - run: |
           set +e; mkdir -p web/app/dist
-          t() { cargo test --locked --no-fail-fast "$@" > out.txt 2>&1; echo "RESULT $?: $*"; grep -E "^test result|^test .*FAILED|^error" out.txt; grep -E "panicked|^error" -A8 out.txt | head -150; }
+          t() { cargo test --locked --no-fail-fast "$@" > out.txt 2>&1; echo "RESULT $?: $*"; grep -E "^test result|^test .*FAILED|^error" out.txt; grep -E "panicked|^error" -A8 out.txt | head -100; }
           t -p platform --lib durable; t -p calcifer --lib; t -p engine --lib -- execution in_process
           bash scripts/web-types.sh 2>&1 | tail -5
