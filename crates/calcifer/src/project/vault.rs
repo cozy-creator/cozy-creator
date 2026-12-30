@@ -5568,7 +5568,7 @@ fn set_aside(root: &FsPath, from: &FsPath, copy: impl Fn(PathBuf, [u64; 2]) -> K
     copy.of = Some(directory_id(root)?);
     let aside = copy.path.clone();
     // First, so that no stop and no lost reply leaves a copy the person isn't told of.
-    let mut copies = kept(root);
+    let mut copies = recorded(root)?;
     copies.retain(|copy| !copy.gone(root));
     copies.push(copy);
     keep(root, &copies)?;
@@ -5665,9 +5665,20 @@ impl KeptCopy {
     }
 }
 
-fn kept(root: &FsPath) -> Vec<KeptCopy> {
-    let records: Vec<serde_json::Value> = read_record(&root.join(KEPT_COPIES)).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-    records.into_iter().filter_map(|record| serde_json::from_value(record).ok()).filter(KeptCopy::sound).collect()
+/// To be shown: none if the record can't be read.
+fn kept(root: &FsPath) -> Vec<KeptCopy> { recorded(root).unwrap_or_default() }
+
+/// To be written again: a record that can't be read is an error, or it would be replaced by one that lacks what it says.
+fn recorded(root: &FsPath) -> Result<Vec<KeptCopy>, Error> {
+    let path = root.join(KEPT_COPIES);
+    let bytes = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => fs::read(&path).map_err(io)?,
+        Ok(_) => return Ok(vec![]),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(why) => return Err(io(why)),
+    };
+    let records: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap_or_default();
+    Ok(records.into_iter().filter_map(|record| serde_json::from_value(record).ok()).filter(KeptCopy::sound).collect())
 }
 
 fn keep(root: &FsPath, copies: &[KeptCopy]) -> Result<(), Error> {
@@ -5685,7 +5696,7 @@ const COPIED_PART: &str = "part of an earlier storage change";
 
 /// Marks the copies somebody has opened as projects of their own since: they're in use, unencrypted, and nothing Cozy left there.
 fn mark_own_projects(api: &Api, root: &FsPath) -> Result<(), Error> {
-    let (mut copies, mut changed) = (kept(root), false);
+    let (mut copies, mut changed) = (recorded(root)?, false);
     for copy in &mut copies {
         let own = is_own(api, root, copy)?;
         changed |= std::mem::replace(&mut copy.own, own) != own;
@@ -5707,7 +5718,7 @@ fn is_own(api: &Api, root: &FsPath, copy: &KeptCopy) -> Result<bool, Error> {
 fn take_in(api: &Api, root: &FsPath, progress: &mut Progress) -> Result<(), Error> {
     mark_own_projects(api, root)?;
     let view = work_view(root)?;
-    let (mut copies, mut at) = (kept(root), 0);
+    let (mut copies, mut at) = (recorded(root)?, 0);
     while at < copies.len() {
         if let Some(from) = copies[at].to_take_in(root) {
             progress.phase("copying");
@@ -5977,9 +5988,11 @@ pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
     let copies = kept(root);
     // Its record goes once it has. While a storage change is going, a copy is recorded before it's there.
     if copies.iter().any(|copy| copy.gone(root)) && let Some(_operation) = operating_now(root) && !receipt_path(root).exists() {
-        let mut copies = kept(root);
-        copies.retain(|copy| !copy.gone(root));
-        if let Err(why) = keep(root, &copies) { once(root, "kept", &why.code, || format!("a project: copies of its files stay in its place: {}", why.code)); }
+        let written = recorded(root).and_then(|mut copies| {
+            copies.retain(|copy| !copy.gone(root));
+            keep(root, &copies)
+        });
+        if let Err(why) = written { once(root, "kept", &why.code, || format!("a project: copies of its files stay in its place: {}", why.code)); }
     }
     let inside = leftover(root).map(|record| {
         let unreadable = || work_view(root).is_ok_and(|view| super::kept_identity(&view).map(|(id, _)| id) != project_id(root));
