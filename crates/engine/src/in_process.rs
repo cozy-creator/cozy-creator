@@ -402,7 +402,7 @@ impl InProcessHost {
                 false,
                 crate::sealed_vault::swap,
                 false,
-        )?;
+            )?;
             service.configure_store_writer(store_writer.clone());
             let mut service_guard = ServiceGuard(Some(service.clone()));
             crate::objects::restore(&service.engine)?;

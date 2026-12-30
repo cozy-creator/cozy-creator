@@ -159,6 +159,11 @@ pub(crate) struct GpuConfig {
     pub programs_root: Option<PathBuf>,
 }
 impl GpuConfig {
+    /// Where the card's compiled programs and the executors' home lie, `root` being the pool's folder.
+    fn programs_root<'a>(&'a self, root: &'a Path) -> &'a Path {
+        self.programs_root.as_deref().unwrap_or(root)
+    }
+
     /// The config, refused when its GPU scope repeats a device.
     pub(crate) fn checked(self) -> io::Result<Self> {
         let envelope = self.envelope();
@@ -1121,7 +1126,7 @@ impl WorkerSpawner for PoolWorkerSpawner {
         };
         let (root, socket, directory) = self.ctx.endpoint()?;
         let mut seal = Seal::prepare(
-            &self.ctx.root,
+            self.ctx.config.programs_root(&self.ctx.root),
             &self.ctx.incarnation,
             "node-worker",
             gpu.as_str(),
@@ -2479,14 +2484,10 @@ impl Pool {
         self.memo.as_deref()
     }
 
-    fn programs_root(&self) -> &Path {
-        self.config.programs_root.as_deref().unwrap_or(&self.root)
-    }
-
     /// The kernel store; live executors and kernel boots hold their namespace's lock.
     pub(crate) fn kernel_caches(&self) -> crate::reclaim::KernelCaches {
         crate::reclaim::KernelCaches {
-            root: self.programs_root().join("kernels"),
+            root: self.config.programs_root(&self.root).join("kernels"),
         }
     }
     /// GPUs this machine may group.
@@ -3932,7 +3933,7 @@ impl Pool {
                 root: root.clone(),
             };
             let mut seal =
-                Seal::prepare(self.programs_root(), &self.incarnation, "option-b-probe", "")?;
+                Seal::prepare(self.config.programs_root(&self.root), &self.incarnation, "option-b-probe", "")?;
             seal.group = false;
             seal.tensorfs_home = Some(self.store.root().to_path_buf());
             seal.ephemeral_tmp = self.ephemeral_tmp()?;
@@ -6237,7 +6238,7 @@ impl Pool {
                 .or_else(|| self.devices.get(start).map(|d| d.entry.clone()))
                 .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "GPU ordinal out of range"))?
         };
-        let mut seal = Seal::prepare(self.programs_root(), &self.incarnation, &held.record.identity, &device_str)?;
+        let mut seal = Seal::prepare(self.config.programs_root(&self.root), &self.incarnation, &held.record.identity, &device_str)?;
         seal.multi_gpu = self.devices.len() > 1 && degree > 0;
         seal.tensorfs_home = Some(self.store.root().to_path_buf());
         seal.ephemeral_tmp = self.spawner_ctx.ephemeral_tmp()?;

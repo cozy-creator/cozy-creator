@@ -542,7 +542,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let mut folders = vec![at.clone()];
     while let Some(folder) = folders.pop() {
         for path in std::fs::read_dir(&folder)?.flatten().map(|entry| entry.path()).filter(|path| path.is_dir() && !path.is_symlink()) {
-            if path.ends_with("generations") || path.ends_with("gpu/kernels") || path.ends_with("gpu/home") { return Err(failed(format!("what it runs lies in {}", path.display()))); }
+            if path.ends_with("generations") || ["kernels", "home", "jit"].iter().any(|made| path.ends_with(Path::new("gpu").join(made))) { return Err(failed(format!("what it runs lies in {}", path.display()))); }
             folders.push(path);
         }
     }
