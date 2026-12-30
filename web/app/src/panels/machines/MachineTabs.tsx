@@ -102,7 +102,6 @@ function Row({
   to,
   activity,
   now,
-  rowGpus,
   cancelingKeys,
   onCancel,
 }: {
@@ -112,7 +111,6 @@ function Row({
   to: (rest?: string) => string
   activity: Operation[]
   now: number
-  rowGpus: number[]
   cancelingKeys: ReadonlySet<string>
   onCancel: (targets: CancelTarget[]) => void
 }) {
@@ -139,7 +137,6 @@ function Row({
         <MarkOf mark={other.running ? "work" : other.bytes_left ? "download" : "idle"} />
         <b title={other.function}>{clientFunction(other)}</b>
         <span className="row-end">
-          <GpuTag gpus={rowGpus} />
           <span className="kind">{clientFrom(other)}</span>
         </span>
         {fraction !== undefined && <Bar fraction={fraction} />}
@@ -153,7 +150,6 @@ function Row({
         <MarkOf mark={doing.state === "running" ? "work" : "idle"} />
         <b>{doing.locked ? "A locked project's run" : doing.own ? "This project's run" : "Another project's run"}</b>
         <span className="row-end">
-          <GpuTag gpus={rowGpus} />
           <span className="kind">{sentence(doing.state)}</span>
         </span>
       </li>
@@ -220,7 +216,6 @@ function Row({
         <b>{runName(run, boxes)}</b>
       </Link>
       <span className="row-end">
-        <GpuTag gpus={!waited.length ? rowGpus : undefined} />
         <span className="kind">{run.project_id ? `Run ${runLabel(run)}` : "Job"}</span>
         {cancelTarget && !canceling && (
           <button
@@ -397,7 +392,6 @@ function Activity({
                       to={to}
                       activity={activity}
                       now={now}
-                      rowGpus={doingGpus(one, machine)}
                       cancelingKeys={cancelingKeys}
                       onCancel={onCancel}
                     />
@@ -408,7 +402,7 @@ function Activity({
           ))}
         </div>
       ) : (
-        <p className="said">Nothing running.</p>
+        machine.state !== "booting" && <p className="said">Nothing running.</p>
       )}
       {speculative.length > 0 && (
         <ul className="speculative-list" aria-label="Preloads">

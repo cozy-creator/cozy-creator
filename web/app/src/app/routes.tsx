@@ -11,7 +11,6 @@ const Files = lazy(() => import("../panels/Files").then((m) => ({ default: m.Fil
 const Models = lazy(() => import("../panels/library/Models").then((m) => ({ default: m.Models })))
 const ModelDrawer = lazy(() => import("../panels/library/Models").then((m) => ({ default: m.ModelDrawer })))
 const Packages = lazy(() => import("../panels/library/Packages").then((m) => ({ default: m.Packages })))
-const PackageDrawer = lazy(() => import("../panels/library/Packages").then((m) => ({ default: m.PackageDrawer })))
 const MachineDrawer = lazy(() => import("../panels/machines/MachineDrawer").then((m) => ({ default: m.MachineDrawer })))
 const Machines = lazy(() => import("../panels/machines/Machines").then((m) => ({ default: m.Machines })))
 const NewMachine = lazy(() => import("../panels/machines/Machines").then((m) => ({ default: m.NewMachine })))
@@ -47,7 +46,6 @@ const drawers: RouteObject[] = [
   drawer("machines/:name", <MachineDrawer />),
   drawer("machines/new", <NewMachine />),
   drawer("packages", <Packages />, "wide"),
-  drawer("packages/:name", <PackageDrawer />, "wide"),
   drawer("models", <Models />, "wide"),
   drawer("models/:name", <ModelDrawer />, "wide"),
   drawer("datasets", <Datasets />, "wide"),

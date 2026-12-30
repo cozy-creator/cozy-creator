@@ -1,9 +1,10 @@
 // An Edit as the box holds it: clips end to end on one track, every point a whole frame at the edit's rate. No gaps and no overlaps
 // can be written, since a clip has no place of its own: where it sits is the sum of what's before it. Time runs left to right at one scale.
-import type { Asset, Clip, ClipNow } from "../../api/calcifer"
+import type { Asset, Clip, ClipNow, Framing, TimelineNow } from "../../api/calcifer"
 import type { CanvasStore } from "../CanvasStore"
 import { baseOf, frameParts, frameRate, framesIn } from "../ranges"
-import { shownOf, valueIn } from "../shown"
+import { ratioWords } from "../ratios"
+import { displayAspect, isRatio, ratioOf, shownOf, valueIn } from "../shown"
 
 /** How long a still lasts until a handle says otherwise, as Calcifer reads one with no `frames`. */
 export const STILL_S = 3
@@ -35,6 +36,53 @@ export interface Placed {
   x: number
   w: number
 }
+
+/** The first clip whose size is known: what a cut's own size is read from. */
+const measured = (clips: ClipNow[]) => clips.find((clip) => displayAspect(clip) !== undefined)
+
+/** An Edit's shape while it has none of its own: the standard ratio nearest its first clip's, 16:9 with none. */
+export function cutShape(clips: ClipNow[]): string {
+  const first = measured(clips)
+  const own = displayAspect(first)
+  return own ? ratioWords(own) : "16:9"
+}
+
+/** What's written as a cut goes from `before` to `after`. With no shape of its own yet (`shape`), its first clip gives it one, once:
+ *  from then on clips come and go in it, and only the person changes it. */
+export function cutFields(before: ClipNow[], after: ClipNow[], shape: unknown): { timeline: ReturnType<typeof wire>; aspect_ratio?: string } {
+  const gives = isRatio(shape) ? undefined : [before, after].find(measured)
+  return { timeline: wire(after), ...(gives ? { aspect_ratio: cutShape(gives) } : {}) }
+}
+
+/** What a cut is made with beside its clips. */
+export type CutSettings = Partial<Omit<TimelineNow, "tracks">>
+const UNSET = { fps: 24, aspect_ratio: null, resolution: null, framing: "fill" } as const
+
+/** Of what a version was cut with, what its box doesn't say `now`: an edit that carries on from the version brings it back. */
+export const broughtBack = (from: CutSettings, now: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries((Object.keys(UNSET) as (keyof typeof UNSET)[]).filter((field) => (from[field] ?? UNSET[field]) !== (now[field] ?? UNSET[field])).map((field) => [field, from[field] ?? null]))
+
+/** How far a clip's shape may be from its frame's and still be it, as models round their sizes (Calcifer's `ROUNDED`). */
+const ROUNDED = 0.03
+const roundsTo = (clip: ClipNow, aspect: number) => {
+  const own = displayAspect(clip)
+  return own !== undefined && Math.abs(own / aspect - 1) <= ROUNDED
+}
+
+/** The film's own shape: its frame's, or its first clip's where that is of this shape and sets the size (Calcifer's `Canvas::edit_size`). */
+export function filmAspect(shape: string, clips: ClipNow[], resolution: unknown): number {
+  const aspect = ratioOf(shape) ?? 16 / 9
+  const first = measured(clips)
+  const own = displayAspect(first)
+  if (!first || !first.width || !first.height || !own || resolution || !roundsTo(first, aspect) || first.width % 2 || first.height % 2) return aspect
+  const coded = first.width / first.height
+  if (Math.abs(coded / own - 1) > 1e-3) return aspect
+  return coded
+}
+
+/** How `clip` lies in a frame of `aspect`: one of its shape fills it either way. */
+export const liesIn = (clip: ClipNow | undefined, framing: Framing, aspect: number): Framing =>
+  clip && !roundsTo(clip, aspect) ? (clip.framing ?? framing) : "fill"
 
 export interface Layout {
   placed: Placed[]
@@ -125,8 +173,9 @@ export const wire = (clips: ClipNow[]) => ({
   tracks: [
     {
       clips: clips.map((clip): Clip => {
-        if (isStill(clip)) return { clip: clip.clip, ...(clip.frames == null ? {} : { frames: clip.frames }) }
-        return { clip: clip.clip, ...(clip.in ? { in: clip.in } : {}), ...(clip.out == null ? {} : { out: clip.out }) }
+        const framing = clip.framing ? { framing: clip.framing } : {}
+        if (isStill(clip)) return { clip: clip.clip, ...(clip.frames == null ? {} : { frames: clip.frames }), ...framing }
+        return { clip: clip.clip, ...(clip.in ? { in: clip.in } : {}), ...(clip.out == null ? {} : { out: clip.out }), ...framing }
       }),
     },
   ],
@@ -172,6 +221,7 @@ export function clipOf(store: CanvasStore, name: string, fps: number): ClipNow |
     path: shown?.path || store.files.get(shown?.sha256)?.plays,
     width: shown?.width,
     height: shown?.height,
+    display_aspect: shown?.display_aspect,
     holds: field === "video" && (shown?.frames || shown?.duration_ms) ? framesIn(shown, fps) : undefined,
     missing: shown ? undefined : UNMADE,
   }

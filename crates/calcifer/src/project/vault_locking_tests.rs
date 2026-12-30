@@ -20,6 +20,8 @@ pub(super) struct FakeMount {
     /// Its unmount waits for this. The view stays, unless `gone_first`: then what served it hasn't ended, which is an error the first time.
     held_up: Arc<Mutex<()>>,
     gone_first: Arc<AtomicBool>,
+    /// What its keeper was told: the end of its maximum, and what holds it. A `reauth` says that nothing does.
+    told: Arc<Mutex<Vec<(Option<i64>, u8)>>>,
 }
 
 impl MountHandle for FakeMount {
@@ -62,9 +64,10 @@ impl MountHandle for FakeMount {
     fn touch(
         &self,
         _idle_deadline_ms: Option<i64>,
-        _hard_deadline_ms: Option<i64>,
-        _held: u8,
+        hard_deadline_ms: Option<i64>,
+        held: u8,
     ) -> project_mount::Result<()> {
+        self.told.lock().unwrap().push((hard_deadline_ms, held));
         Ok(())
     }
 
@@ -72,8 +75,9 @@ impl MountHandle for FakeMount {
         &self,
         _idle_timeout_s: u64,
         _idle_deadline_ms: Option<i64>,
-        _hard_deadline_ms: Option<i64>,
+        hard_deadline_ms: Option<i64>,
     ) -> project_mount::Result<()> {
+        self.told.lock().unwrap().push((hard_deadline_ms, 0));
         Ok(())
     }
 }
@@ -148,6 +152,7 @@ pub(super) fn hold(api: &Api, root: &FsPath, view: &FsPath, keybag: Keybag, secr
         detached: Arc::new(AtomicBool::new(false)),
         held_up: Arc::default(),
         gone_first: Arc::default(),
+        told: Arc::default(),
     };
     ROOTS.lock().unwrap().insert(view.to_owned(), root.to_owned());
     RUNTIMES.lock().unwrap().insert(root.to_owned(), (runtime.clone(), outside(&runtime)));
@@ -2161,6 +2166,83 @@ async fn mount_record_has_zero_keys_and_adopted_session_requires_reauth_for_key_
     let rotated_recovery = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut recovery_ask, &mut Progress::quiet()))
         .expect("recovery replacement must succeed after in-place reauth");
     assert!(rotated_recovery.recovery_secret.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlocking_an_open_project_again_keeps_the_times_it_was_opened_with() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "keeps-its-times", "a passphrase of some length");
+    clocks_off(&vault.root);
+    let unlock = |idle, maximum| {
+        let mut ask = VaultAsk { action: "unlock".into(), passphrase: Some(vault.passphrase.clone()), recovery_secret: None, idle_timeout_s: idle, max_duration_s: maximum };
+        tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).unwrap();
+    };
+    let times = || { let session = held(&vault.root).unwrap(); let session = session.lock().unwrap(); (session.idle, session.maximum, session.began_ms) };
+    unlock(Some(300), Some(3600));
+
+    // Opened 50 minutes ago and in use since, and Calcifer restarted: it no longer has the secret, and work waits for a machine.
+    let opened = super::super::now_ms() - 50 * 60_000;
+    let ends = {
+        let session = held(&vault.root).unwrap();
+        let mut session = session.lock().unwrap();
+        session.began_ms = opened;
+        session.timer = SessionTimer::restore(SessionPolicy { idle_seconds: Some(300), maximum_seconds: Some(3600) }, ms_to_system_time(opened), SystemTime::now());
+        session.timer.hold(Hold::Waiting);
+        session.secret = None;
+        session.timer.deadline().unwrap()
+    };
+    unlock(None, None);
+    assert_eq!(times(), (300, 3600, opened));
+    {
+        let session = held(&vault.root).unwrap();
+        let session = session.lock().unwrap();
+        assert!(session.secret.is_some() && session.timer.held() == Hold::Waiting);
+        assert!(session.timer.deadline().unwrap() < ends + Duration::from_secs(5), "its hour began anew");
+    }
+
+    // A render goes on past its maximum. Its keeper is never told of a maximum that has passed with nothing at work: that ends the project.
+    unlock(Some(300), Some(1));
+    held(&vault.root).unwrap().lock().unwrap().timer.hold(Hold::Working);
+    let (_, _, began) = times();
+    std::thread::sleep(Duration::from_millis(1100));
+    for (idle, now) in [(None, 300), (Some(600), 600)] {
+        vault.mount.told.lock().unwrap().clear();
+        unlock(idle, None);
+        assert_eq!(times(), (now, 1, began));
+        let told = vault.mount.told.lock().unwrap().clone();
+        assert!(told.last() == Some(&(Some(began + 1000), 2)) && told.iter().all(|(end, held)| end.is_none() || *held == 2), "{told:?}");
+        assert!(held(&vault.root).unwrap().lock().unwrap().timer.held() == Hold::Working && status(&vault.root).state == "unlocked");
+    }
+
+    unlock(Some(300), Some(3600));
+    // What another key opens it with: its own times unless named, counted from its opening, and none if they're over by then.
+    {
+        let session = held(&vault.root).unwrap();
+        let mut session = session.lock().unwrap();
+        let ask = |idle_timeout_s, max_duration_s| VaultAsk { action: "rotate".into(), passphrase: None, recovery_secret: None, idle_timeout_s, max_duration_s };
+        let now = super::super::now_ms();
+        (session.began_ms, session.timer) = (now - 50 * 60_000, timer(300, 3600));
+        let kept = Times::of(Some(&session), &ask(None, None));
+        assert_eq!((kept.idle, kept.maximum, kept.began_ms, kept.over()), (300, 3600, Some(session.began_ms), false));
+        let left = kept.timer(now).deadline().unwrap().duration_since(SystemTime::now()).unwrap();
+        assert!(left <= Duration::from_secs(300));
+        assert!(Times { began_ms: Some(now - 70 * 60_000), ..kept }.over());
+        let named = Times::of(Some(&session), &ask(Some(900), Some(0)));
+        assert_eq!((named.idle, named.maximum, named.began_ms, named.over()), (900, 0, None, false));
+        let shut = Times::of(None, &ask(None, None));
+        assert_eq!((shut.idle, shut.maximum, shut.began_ms), (DEFAULT_IDLE, 0, None));
+        (session.began_ms, session.timer) = (now, timer(300, 3600));
+    }
+
+    // Out of a lock it's opened anew, and its limits stay. Times that are named count from then on.
+    held(&vault.root).unwrap().lock().unwrap().closing = true;
+    unlock(None, None);
+    let (idle, maximum, began) = times();
+    assert!((idle, maximum) == (300, 3600) && began > opened);
+    unlock(Some(900), Some(0));
+    assert_eq!((times().0, times().1), (900, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

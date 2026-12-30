@@ -191,6 +191,7 @@ fn plan(root: &Path) -> Result<Checkout, Error> {
     }
     let mut args = vec!["ls-files", "-z", "--stage", "--"];
     args.extend_from_slice(ROOT_FILES);
+    args.push(api::machine::DEV_BUILD_SETTINGS);
     args.extend_from_slice(TREES);
     let tracked = git(root, &args)?;
     let root = fs::canonicalize(root).map_err(failed)?;
@@ -356,6 +357,8 @@ mod tests {
             ("Cargo.toml", "[workspace]\nmembers = [\"crates/cozy\"]\n"),
             ("Cargo.lock", "version = 4\n"),
             ("rust-toolchain.toml", ""),
+            (".cargo/config.toml", "[env]\n"),
+            (".cargo/credentials.toml", "not a build input"),
             ("crates/image.png", "unrelated media"),
             ("crates/notes.md", "unrelated document"),
             ("crates/cozy/Cargo.toml", "[package]\nname = \"cozy\"\n"),
@@ -433,10 +436,11 @@ mod tests {
         let b = pack_checkout(root).unwrap();
         assert_eq!(fs::read(a.path()).unwrap(), fs::read(b.path()).unwrap());
         let mut zip = ZipArchive::new(a.as_file()).unwrap();
-        assert_eq!(zip.len(), 9);
+        assert_eq!(zip.len(), 10);
         let head = git(root, &["rev-parse", "HEAD"]).unwrap();
         for (name, expected) in [
             ("COZY_COMMIT", head.trim()),
+            (".cargo/config.toml", "[env]\n"),
             ("crates/cozy/src/main.rs", "working copy"),
             ("crates/new file.rs", "added"),
             ("vendor/new.rs", "intent to add"),
@@ -456,6 +460,7 @@ mod tests {
             0o755
         );
         for absent in [
+            ".cargo/credentials.toml",
             "crates/.env",
             "scripts/not-for-build",
             "crates/image.png",

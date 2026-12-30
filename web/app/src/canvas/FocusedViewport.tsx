@@ -16,7 +16,10 @@ import { lookupTool } from "./autoRoute"
 import { fieldsOf, optionWord } from "./controls"
 import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
+import { characterOf } from "./character/model"
 import { NameField } from "./NameField"
+import { canDraftNewTake } from "./takeOrder"
+import { wantsModel } from "./cardViewModel"
 import { isDraftMode, makingRun, orbitOf, shownOf, takeScope, takingOf, valueIn, viewedFailedVersion, watched } from "./shown"
 import { RunDone, RunFace, useArriving } from "./RunFace"
 import { WhyItFailed } from "./FailedTakePanel"
@@ -146,6 +149,20 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     if (words) store.ensureDraftForLive(name)
     store.patchUi(name, { focusTab: undefined, newTimeline: undefined, hereWords: words || undefined })
   }, [name, timeline, planned, view, store])
+  // One that makes something and has nothing to show has its words up, however it came to that: a model picked, an Undo, its last take deleted.
+  const nothingYet = Boolean(
+    view?.ui.here && canDraftNewTake(view.asset) && !timeline && !store.chatOf(name) && !view.asset?.fields?.character &&
+      !view.asset?.sha256 && !view.asset?.prefixes?.some((take) => !take.failure) && !viewedFailedVersion(view) && going === undefined && view.asset?.standing !== "making" && !view.ui.queued && !isRenderAsked(view) && !watched(view),
+  )
+  const lacksWords = nothingYet && !(hereWords && draftState.drafts.length)
+  useEffect(() => {
+    if (lacksWords && !entering) store.openDraft(name)
+  }, [lacksWords, entering, name, store])
+  // Its model undone, there's nothing to write for: a file shows again, and an empty box asks for a model.
+  const wordsForNothing = Boolean(hereWords && view?.asset && !view.asset.tool && view.asset.kind !== "text" && !timeline)
+  useEffect(() => {
+    if (wordsForNothing) store.patchUi(name, { hereWords: undefined })
+  }, [wordsForNothing, name, store])
   const [spoke, setSpoke] = useState<{ name: string; run: number } | null>(null)
   useEffect(() => {
     if (going !== undefined) setSpoke({ name, run: going })
@@ -167,7 +184,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   const viewedTake = version === undefined ? undefined : versionIn(view.asset, version)
   // An Edit is never written as a take: what it shows is its cut, its versions joined from it (cl-957).
   const writing = isDraftMode(view) && !watched(view) && !view.asset?.timeline
-  const canDownload = Boolean(!writing && !failedTake && viewedFile && downloadable(viewedFile) && store.projectId)
+  const canDownload = Boolean(!writing && !store.chatOf(name) && !failedTake && viewedFile && downloadable(viewedFile) && store.projectId)
   const downloadFilename = version !== undefined ? `${view.localName}.${version}` : view.localName
   // A render on its way says how between its name and its picture, large, and covers none of it (Paul, 11-12).
   const onItsWay = view.asset?.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)
@@ -175,7 +192,8 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   // What the run of the take in view said is a line of its own under it, but not in a chat, whose answers have a place of their own.
   const said = writing || failedTake || store.chatOf(name) ? [] : view.asset?.prefixes?.find((held) => held.number === version)?.said ?? []
   const lacks = lookupTool(tools, view.asset?.tool, view.asset?.kind)?.lacks_cozy
-  const warnings = (view.ui.warnings ?? []).filter((warning) => !said.some((line) => warning.endsWith(line)))
+  // A box without a model says so by asking for one.
+  const warnings = (view.asset && !view.asset.tool && wantsModel(view.asset) ? [] : view.ui.warnings ?? []).filter((warning) => !said.some((line) => warning.endsWith(line)))
   const missingCount = view.asset?.missing?.length ?? 0
   const warningLabel = missingCount > 0 && warnings.length <= missingCount
     ? `${missingCount} missing ${missingCount === 1 ? "ref" : "refs"}`
@@ -235,7 +253,8 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
                       ? "Waiting"
                       : "Rendering"
                     : null
-            const labelText = activeLook ? (statusText ? `${activeLook.name} · ${statusText}` : activeLook.name) : statusText
+            const oneLook = Boolean(scope) && (characterOf(valueIn(view, "character"))?.looks.length ?? 0) < 2
+            const labelText = activeLook && !oneLook ? (statusText ? `${activeLook.name} · ${statusText}` : activeLook.name) : statusText
             return labelText ? (
               <span className={`focus-version-label ${writing ? "writing" : failedTake ? "failed" : ""}`} aria-label="Take">
                 {labelText}

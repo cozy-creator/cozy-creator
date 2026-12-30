@@ -2,13 +2,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { AS_WRITTEN } from "../ui/errorCopy"
 import { useCallback, useState } from "react"
 import type { Asks, Budget, MissedRental, NoRoom, Rented } from "../api/calcifer"
-import { projectQuery } from "../api/queries"
+import { machinesQuery, projectQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { diskBytes } from "../panels/format"
 import { Order } from "../panels/machines/Rent"
 import { order, place } from "../panels/machines/order"
 import { useRemovable } from "../panels/machines/removable"
-import { called, stableName } from "../panels/machines/words"
+import { named, stableName } from "../panels/machines/words"
 import type { Project } from "../types"
 import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
@@ -68,11 +68,11 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
 const GB = 1e9
 
 /** How much of this computer Cozy's models may take, in GB, inside the sentence that says it. */
-export function BudgetField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+export function BudgetField({ value, placeholder, onChange }: { value: string; placeholder?: string; onChange: (value: string) => void }) {
   return (
-    <>
-      <input className="budget canvas-control" inputMode="decimal" aria-label="GB for Cozy's models" value={value} size={Math.max(3, value.length)} onChange={(event) => onChange(event.target.value.replace(/[^\d.]/g, "").slice(0, 13))} /> GB
-    </>
+    <span className="budget-gb">
+      <input className="budget canvas-control" inputMode="decimal" aria-label="GB for Cozy's models" placeholder={placeholder} value={value} size={Math.max(3, value.length)} onChange={(event) => onChange(event.target.value.replace(/[^\d.]/g, "").slice(0, 13))} /> GB
+    </span>
   )
 }
 
@@ -131,14 +131,45 @@ export function AsksNotice({ name, asks, chat = false }: { name: string; asks: A
   )
 }
 
+/** A render none of its machines can run (cl-1279, cl-1585): why, and a machine rented for it. */
+export function NoMachineNotice({ name, line }: { name: string; line: string }) {
+  const [renting, setRenting] = useState(false)
+  const [rented, setRented] = useState<string>()
+  const coming = useComing(rented)
+  // Until Calcifer counts the new one in, which takes this notice away.
+  if (coming) return <div className="status mak">It renders on the new rental once that's up.</div>
+  if (renting) return <RentInstead name={name} why={line} onDone={() => setRenting(false)} onRented={(rental) => { setRented(rental); setRenting(false) }} />
+  return (
+    <div className="status no-room canvas-control" role="group" aria-label="Waiting for a machine">
+      <div>
+        <p>{line}</p>
+        <div className="ways">
+          <button type="button" className="tb primary canvas-control" onClick={() => setRenting(true)}>
+            Render on a new rental
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** Whether `rental` is there, not on its way out, and one this project renders on. */
+function useComing(rental: string | undefined): boolean {
+  const { client, stream } = useConnection()
+  const id = useCanvasStore().projectId ?? ""
+  const { data: only } = useQuery({ ...projectQuery(client, stream, id), enabled: Boolean(id), select: pinned })
+  const { data: machine } = useQuery({ ...machinesQuery(client), select: (list) => list.machines.find((one) => rental && named(one, rental)) ?? null })
+  return Boolean(machine && machine.state !== "ending" && machine.state !== "ended" && only && (!only.length || only.includes(machine.name)))
+}
+
 /** The other way for a render that waits: a machine rented for it. */
-function RentInstead({ name, missed, why, onDone }: { name: string; missed?: MissedRental | null; why: string; onDone: () => void }) {
+function RentInstead({ name, missed, why, onDone, onRented = onDone }: { name: string; missed?: MissedRental | null; why: string; onDone: () => void; onRented?: (rental: string) => void }) {
   return (
     <div className="status no-room canvas-control" role="group" aria-label="Render on a new rental">
       <div>
         {missed && <p role="alert">{missed.line}</p>}
         <p>{why}</p>
-        <RentFor name={name} again={missed?.sku ? { on: `new:${missed.sku}`, gpus: missed.gpus ?? undefined } : undefined} onRented={onDone} />
+        <RentFor name={name} again={missed?.sku ? { on: `new:${missed.sku}`, gpus: missed.gpus ?? undefined } : undefined} onRented={onRented} />
         <button type="button" className="act canvas-control" onClick={onDone}>
           Back
         </button>
@@ -149,7 +180,7 @@ function RentInstead({ name, missed, why, onDone }: { name: string; missed?: Mis
 
 /** A machine rented for render `name`, which waits and goes there once it's up: the card picked, its price for this render, and one click.
  *  `again`: the card of the one that never came, whose price is here at once. */
-function RentFor({ name, again, onRented }: { name: string; again?: Card; onRented: () => void }) {
+function RentFor({ name, again, onRented }: { name: string; again?: Card; onRented: (rental: string) => void }) {
   const { client, stream } = useConnection()
   const store = useCanvasStore()
   const queries = useQueryClient()
@@ -160,13 +191,13 @@ function RentFor({ name, again, onRented }: { name: string; again?: Card; onRent
   const rented = async ({ machine }: Rented) => {
     const rental = stableName(machine)
     void queries.invalidateQueries({ queryKey: ["machines"] })
-    onRented()
+    onRented(rental)
     try {
       // A project that renders on chosen machines alone renders on this one too.
       const { said } = only?.length ? await client.setMachines(id, [...only, rental]) : {}
       if (said?.length) here(said.join(" "), undefined, { box: name })
     } catch (error) {
-      here(`${called(machine)} is rented, but this project doesn't render on it yet`, error)
+      here("The new rental doesn't belong to this project's machines yet", error, { box: name })
     }
   }
   if (now.state !== "idle") return <Order onRented={(machine) => void rented(machine)} />

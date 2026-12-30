@@ -140,12 +140,11 @@ import {
 } from "./draftTakes"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
 import { indefiniteArticle, isEditPlate, mentionsIn, mentionsMoved, mentionsSaid, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
-import { clipOf, wire } from "./timeline/model"
+import { clipOf, cutFields, cutShape } from "./timeline/model"
 import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
   addOnsOn,
-  comingOff,
   goingOn,
   hiddenFieldsClearedOnSwitch,
   holdsPictures,
@@ -1148,12 +1147,17 @@ export class CanvasStore {
   /** The shape a render makes while none is set: the one the words ask for, else its own. */
   private autoOf(rec: NodeRecord): { ratio?: number; from?: string; unread?: boolean } {
     const usual = this.usualShapeOf(rec)
-    const control = rec.asset && fieldsOf(rec.asset, this.tools.get()).find((held) => held.type === "shape")
+    const fields = rec.asset ? fieldsOf(rec.asset, this.tools.get()) : []
+    const control = fields.find((held) => held.type === "shape")
     const mode = resolveEnhancerMode(valueIn(rec, "rewriter"), this.rewriter)
     if (!usual.ratio || !control?.inferable || mode === "off") return usual
     const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
     const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
-    if (!rewrite) return { ...usual, unread: true }
+    if (!rewrite) {
+      // While what's typed is unread, the frame stays as the words before it had it, and the prompt where it is.
+      const typing = !usual.from && rec.ui.autoFrom === "your words" && textsIn(valueIn(rec, mainText(fields)?.field ?? "")).some((text) => text.trim())
+      return typing && rec.ui.auto ? { ratio: heldTo(control, rec.ui.auto), from: rec.ui.autoFrom, unread: true } : { ...usual, unread: true }
+    }
     const read = ratioOf(rewrite.inferred_params?.[control.field])
     return read ? { ratio: heldTo(control, read), from: "your words" } : usual
   }
@@ -1164,6 +1168,7 @@ export class CanvasStore {
     const fields = asset && makes(rec) ? fieldsOf(asset, tools) : []
     const control = fields.find((held) => held.type === "shape")
     if (!asset || !control) return {}
+    if (isEdit(asset)) return { ratio: ratioOf(cutShape(asset.timeline?.tracks[0]?.clips ?? [])) }
     if (!control.auto) return { ratio: heldTo(control, ratioOf(control.default) ?? 1) }
     const kind = lookupTool(tools, asset.tool, asset.kind)?.makes ?? asset.kind
     const shapeOf = (mention: string, media: string[]) => {
@@ -4585,19 +4590,6 @@ export class CanvasStore {
     )
   }
 
-  takeToolOff(name: string) {
-    const rec = this.get(name)
-    if (!rec?.asset || isEdit(rec.asset)) return
-    const key = rec.localName
-    this.setDrafts(rec.id, EMPTY_NODE_DRAFTS, [])
-    void this.keepDrafts(rec.id)
-    void this.save(key)
-    const before = rec.asset.tool ?? ""
-    const known = lookupTool(this.tools.get(), before, rec.asset.kind)
-    const word = known ? toolName(known) : isAutoTool(before) ? "Auto" : "the tool"
-    this.retool(rec.id, key, comingOff(rec.asset, valuesOf(rec), known), `Took ${word} off ${name}`)
-  }
-
   private retool(id: NodeId, key: string, step: ToolStep, words: string): void {
     const edit = this.stepNode(key, words)
     const touched = new Set([...Object.keys(step.fields), ...Object.keys(step.row.fields ?? {})])
@@ -4615,7 +4607,6 @@ export class CanvasStore {
         },
       },
     )
-    if (!step.row.tool) this.patchUiById(id, { hereWords: undefined })
     this.reshape(key)
   }
 
@@ -6161,7 +6152,7 @@ export class CanvasStore {
       const taken = given.flatMap((name) => clipOf(this, name, asset.timeline?.fps ?? 24) ?? [])
       if (taken.length < given.length) this.here("Only videos and images can go on a Timeline")
       if (!taken.length) return
-      void this.setFields(target, { timeline: wire([...clips, ...taken]) })
+      void this.setFields(target, cutFields(clips, [...clips, ...taken], this.valueOf(target, "aspect_ratio")))
       this.join(target)
       return
     }
@@ -7159,6 +7150,11 @@ export class CanvasStore {
 
   setShape(name: string, control: BoxField, width: number | undefined, shape: string) {
     const held = this.valueOf(name, control.field)
+    if (held === shape && width === undefined) {
+      this.patchUi(name, { shape: undefined })
+      this.reshape(name)
+      return
+    }
     const edit = width !== undefined ? this.step(`Reshaped ${name}`, [name], undefined, SCOPE_CANVAS, undefined, true) : this.stepNode(name, `Reshaped ${name}`)
     if (held !== shape) void this.setField(name, control.field, shape, edit)
     this.patchUi(name, { shape: undefined })

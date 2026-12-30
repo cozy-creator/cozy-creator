@@ -12,6 +12,9 @@ const LET_GO_MS = 1500
 /** A frame's middle: exact at the edit's rate, and nearest at any other. */
 const timeOf = (place: Placed, frame: number, fps: number) => (place.in + (frame - place.at) + 0.5) / fps
 
+/** What a frame kept of `clip` goes by. */
+export const fileOf = (clip: Placed["clip"]) => clip.path ?? clip.sha256 ?? ""
+
 export class Preview {
   readonly frame = signal(0)
   readonly playing = signal(false)
@@ -268,7 +271,7 @@ export class Preview {
     const still = this.still
     if (!this.holder || !still || place?.index !== index || place.clip.sha256 !== sha256 || !isStill(place.clip) || !image.complete || !image.naturalWidth) return
     if (!this.drawStill(still, image, image.naturalWidth, image.naturalHeight)) return
-    this.kept.set({ path: place.clip.path ?? place.clip.sha256 ?? "", at: 0 })
+    this.kept.set({ path: fileOf(place.clip), at: 0 })
     this.ready.set(true)
   }
 

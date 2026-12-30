@@ -24,6 +24,9 @@
   min-width: 7em;
   color: var(--mute);
 }
+.choices-label.over {
+  flex-basis: 100%;
+}
 /* A project's leftover files (cl-1841). */
 .leftovers {
   display: grid;

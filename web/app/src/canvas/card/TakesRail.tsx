@@ -1,5 +1,5 @@
 import { UpscaleSign } from "./UpscaleSign"
-import { type CSSProperties, useState } from "react"
+import { type CSSProperties, useEffect, useRef, useState } from "react"
 import type { MainFile, Tool } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
@@ -17,7 +17,7 @@ import { activeTakeOf, makingShape, shownOf, takeScope, toolName, viewedFailedVe
 import type { NodeRecord } from "../state"
 import { projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
-import { rowsIn, took } from "../text"
+import { chipWords, rowsIn, took, withMentions } from "../text"
 
 type Version = NonNullable<NonNullable<NodeRecord["asset"]>["prefixes"]>[number]
 
@@ -99,7 +99,8 @@ function draftPromptSummary(
         })
         .find(Boolean) ?? ""
     : ""
-  return truncatePromptPreview(rawMainPrompt || fallbackBeatPrompt, 54)
+  const words = withMentions(rawMainPrompt || fallbackBeatPrompt).map((part) => (part.mention ? chipWords(part.text.slice(1, -1), fields) : part.text)).join("")
+  return truncatePromptPreview(words, 54)
 }
 
 /** Collapse the rail without unmounting its queue, changing the selected take or moving a viewer. */
@@ -135,8 +136,13 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
   const shown = look ? (view.ui.characterDraft ? null : shownOf(view)) : onWords || watch ? null : shownOf(view)
   const viewedFailed = onWords || watch ? null : viewedFailedVersion(view)
   const { drafts, activeDraftId } = useDraftTakes(name)
-  const { items, hasTakes } = projectNodeTakes(view, look ? [] : drafts, drafts.length)
+  const { items, hasTakes } = projectNodeTakes(view, look ? [] : drafts)
   const canDraft = newTake !== undefined || store.startsTakes(name)
+  // Opened on a take far down its row, that take is in sight.
+  const rail = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    rail.current?.querySelector(".take.on")?.scrollIntoView({ block: "nearest" })
+  }, [view.id, hasTakes])
   if (!hasTakes) return null
   const isImage = asset.kind === "image"
   const isVideo = asset.kind === "video"
@@ -179,7 +185,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
     <>
     <RailToggle />
     <div aria-label="Takes" ref={list} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
-      <div className="takes canvas-control">
+      <div ref={rail} className="takes canvas-control">
         {canDraft && (
           <button
             type="button"
