@@ -233,6 +233,25 @@ async fn a_change_right_after_opening_another_draft_is_in_that_one() {
     assert_eq!(drafts[1].fields["prompt"], "a red fox");
 }
 
+/// A draft is opened, and deleted while it's open: its words are the box's alone then, and Undo of the opening leaves them there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_of_opening_a_draft_thats_deleted_since_loses_no_words() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "a red fox" } })).await;
+    page.put("Performer", "a", 1, true, "a red fox").await;
+    page.put("Performer", "b", 2, false, "a lighthouse").await;
+    page.patch("assets/Performer/drafts/b", json!({ "active": true })).await;
+    page.delete("assets/Performer/drafts/b").await;
+    page.http.post(format!("{}/history/undo", page.at)).json(&json!({})).send().await.unwrap();
+    let words: Vec<String> = project.folder.reading_boxes(|written| {
+        let held = written.get("Performer").unwrap();
+        list(held).iter().filter(|draft| !draft.active).map(|draft| draft.fields["prompt"].clone()).chain(held.get("prompt").cloned()).map(|words| words.as_str().unwrap().to_owned()).collect()
+    }).unwrap();
+    assert_eq!(words, ["a red fox", "a lighthouse"]);
+}
+
 /// Several drafts of several boxes are one act and one Undo, or none if one is refused. What a person was writing stays, open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn several_drafts_are_one_step() {

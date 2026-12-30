@@ -692,3 +692,52 @@ async fn a_draft_taken_out_here_and_written_on_there_stays() {
         if there == "sets" { assert_eq!(field(&b, "one", "drafts")["kept"]["night"]["fields"]["aspect_ratio"], "3:2"); }
     }
 }
+
+/// Two computers have the words that a third wrote in the box, and changed other boxes since. One more, that hasn't heard of any of it, opens a draft:
+/// those words become a draft on all, in whatever order the merge takes the three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_that_two_computers_have_stay_as_a_third_opens_a_draft() {
+    for round in 0..6 {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.boxes[0].set("prompt", json!(FOX));
+            for name in ["two", "three"] { written.added(name, KLEIN, json!({"node_kind": "image", "prompt": name}).as_object().unwrap()).unwrap(); }
+        });
+        f.replicas().await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        let (a, b, c) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await, calcifer(&f, "cc", &c).await);
+        save(&b, "one", json!({"prompt": LIGHTHOUSE})).await;
+        for of in [&b, &c] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        save(&b, "two", json!({"prompt": format!("Two brass lamps, {round}")})).await;
+        save(&c, "three", json!({"prompt": format!("Gulls over a grey sea, {round}")})).await;
+        for of in [&b, &c] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        does(&a, "PUT", "night", picture(STORM, "1:1")).await;
+        does(&a, "PATCH", "night", json!({"active": true})).await;
+        for of in [&a, &b, &c, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        for of in [&a, &b, &c] {
+            let (drafts, says) = drafts_on(of);
+            assert_eq!((drafts, &says[1]), ([(false, FOX.to_owned()), (false, LIGHTHOUSE.to_owned()), (true, STORM.to_owned())].into(), &json!(STORM)), "round {round}");
+        }
+    }
+}
+
+/// One computer opens a draft while the other takes out the only one it knows of: the first stays open, on both, and isn't there twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_just_opened_stays_open_as_another_computer_takes_out_its_last() {
+    for b_first in [false, true] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.boxes[0].set("prompt", json!(FOX)));
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        does(&a, "PUT", "noon", picture(STORM, "4:3")).await;
+        for of in [&a, &b] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        does(&a, "PUT", "night", picture(LIGHTHOUSE, "1:1")).await;
+        does(&a, "PATCH", "night", json!({"active": true})).await;
+        does(&b, "DELETE", "noon", Value::Null).await;
+        for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        for of in [&a, &b] {
+            assert_eq!(drafts_on(of), ([(false, FOX.to_owned()), (true, LIGHTHOUSE.to_owned())].into(), json!([KLEIN, LIGHTHOUSE, "1:1"])), "B first: {b_first}");
+        }
+    }
+}

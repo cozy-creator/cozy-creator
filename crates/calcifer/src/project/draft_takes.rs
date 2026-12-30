@@ -169,6 +169,10 @@ pub(super) fn typed_on(held: &Boxed, fields: &BTreeMap<String, (Value, Value)>, 
     if found.get(OPEN) == wanted.get(OPEN) {
         return false;
     }
+    // Deleted or closed since: the box is all that still has its words.
+    if found.get(OPEN).and_then(Value::as_str) != open_of(held).map(String::as_str) {
+        return true;
+    }
     let own = |field: &str| !OF_BOX.contains(&field) && field != ENHANCED;
     let changed = |(field, (before, after)): (&String, &(Value, Value))| own(field) && held.get(field).unwrap_or(&Value::Null) != if back { after } else { before };
     let as_opened = found.get(OPEN).and_then(Value::as_str).filter(|_| back).and_then(|open| serde_json::from_value::<Draft>(found.get(KEPT)?.get(open)?.clone()).ok());

@@ -147,7 +147,9 @@ impl Document {
             let Some(record) = root_records(&self.projection, "boxes").and_then(|boxes| boxes.get(id)).filter(|held| present(held)).map(|held| (**held).clone()) else { continue };
             let is = object(&record, "fields").cloned().unwrap_or_default();
             let mut its: Option<Its> = None;
-            let mut loose = None;
+            // What the box said with none open where a side that has one open now parted: it knew that, and left it as it does.
+            let mut left = vec![];
+            let mut newly = None;
             for nth in 0..sides.len() {
                 let Some(mine) = self.drafts_at(seen, id, &sides[nth..=nth])? else { continue };
                 its = Some(match its {
@@ -155,15 +157,18 @@ impl Document {
                     Some(now) => {
                         let parted = self.parted(&sides[..nth], &sides[nth..=nth]);
                         let was = self.drafts_at(seen, id, &parted)?.unwrap_or_default();
-                        loose = loose.or_else(|| was.get(NONE).cloned());
+                        if now.contains_key(NONE) != mine.contains_key(NONE) { left.extend(was.get(NONE).cloned()); }
                         let open_then = self.open_at(seen.boxes, id, &parted);
                         let opened = sides[..=nth].iter().filter_map(|side| self.open_at(seen.boxes, id, std::slice::from_ref(side))).filter(|open| Some(open) != open_then.as_ref()).collect();
+                        newly = newly.max(BTreeSet::last(&opened).cloned());
                         self.drafts_of_both(&was, mine, now, &opened)?
                     }
                 });
             }
             let Some(mut its) = its else { continue };
             let open = is.get(format::DRAFTS).and_then(|drafts| drafts.get(OPEN)?.as_str()).filter(|open| its.contains_key(*open)).map(str::to_owned);
+            // One that a side has just opened stays open, also where another took out its last one, and the merge knows of none.
+            let open = open.or_else(|| newly.filter(|open| its.contains_key(open)));
             let none = its.remove(NONE);
             // With none open it goes on saying what it does.
             let as_it_is = || {
@@ -172,7 +177,7 @@ impl Document {
             };
             let says = open.as_ref().map(|open| its[open].clone()).or_else(|| none.clone()).unwrap_or_else(as_it_is);
             // Written while none was open, where another computer has one open now.
-            if let Some(none) = none.filter(|none| open.is_some() && Some(none) != loose.as_ref() && !words(none).is_empty()) {
+            if let Some(none) = none.filter(|none| open.is_some() && !left.contains(none) && !words(none).is_empty()) {
                 apart(&mut its, none);
             }
             let mut fields: Map<String, Value> = is.iter().filter(|(field, _)| OF_BOX.contains(&field.as_str()) && *field != format::DRAFTS).map(|(field, value)| (field.clone(), value.clone())).collect();
