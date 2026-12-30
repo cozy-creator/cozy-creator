@@ -4226,6 +4226,10 @@ use_ssh: boolean,
  */
 prompt_enhancer: string,
 /**
+ * The model the assistant is, in every project (`calcifer.assistant`).
+ */
+assistant?: string,
+/**
  * Full list of effective configuration keys known to this build (`cozy config`).
  */
 entries?: Array<ConfigEntry>, };

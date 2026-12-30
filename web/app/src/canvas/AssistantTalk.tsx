@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { machinesQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
-import { useRewriterSetting } from "../panels/common"
+import { useAssistantSetting } from "../panels/common"
 import { percentOf } from "../panels/format"
 import { called } from "../panels/machines/words"
 import { Icon } from "../ui/Icon"
@@ -241,7 +241,7 @@ export function AssistantTalk({ project }: { project: string }) {
   // Who it is and whether it can work follow the setting and the machines.
   const { data: machines } = useQuery(machinesQuery(client))
   const { name, view } = useAssistant()
-  const follows = [useRewriterSetting(), Boolean(view.ui.noMachine), ...(machines?.machines ?? []).map((machine) => `${machine.name} ${machine.state} ${Boolean(machine.unreachable_since_ms)} ${machine.status?.gpus?.length}`)].join()
+  const follows = [useAssistantSetting(), Boolean(view.ui.noMachine), ...(machines?.machines ?? []).map((machine) => `${machine.name} ${machine.state} ${Boolean(machine.unreachable_since_ms)} ${machine.status?.gpus?.length}`)].join()
   const followed = useRef(follows)
   useEffect(() => {
     if (followed.current === follows) return
