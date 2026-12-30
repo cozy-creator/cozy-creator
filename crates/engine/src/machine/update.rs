@@ -198,12 +198,14 @@ pub(crate) struct Request {
 }
 
 impl Request {
+    /// Whether it brings the machine a program.
+    fn build(&self) -> bool {
+        self.cozy.is_some() || self.binary.is_some() || self.source.is_some() || self.strassen.is_some()
+    }
+
     /// Whether it changes the machine's software or settings.
     fn software(&self) -> bool {
-        self.cozy.is_some()
-            || self.binary.is_some()
-            || self.source.is_some()
-            || self.strassen.is_some()
+        self.build()
             || self.gpu_memory_limit.is_some()
             || self.mode.is_some()
     }
@@ -295,6 +297,8 @@ pub(crate) struct Paths {
     /// (used in unit tests; production derives from `binary::launch()` / `current_exe()`).
     strassen_bin: Option<PathBuf>,
     strassen_lib: Option<PathBuf>,
+    /// This machine runs only the program it was started as (`--fixed-build`), whatever its folders say.
+    fixed: bool,
 }
 impl Paths {
     pub(crate) fn new(engine: &Path, root: &Path) -> Self {
@@ -310,7 +314,11 @@ impl Paths {
             config: home.config(),
             strassen_bin: None,
             strassen_lib: None,
+            fixed: false,
         }
+    }
+    pub(crate) fn fixed(self, fixed: bool) -> Self {
+        Self { fixed, ..self }
     }
     #[cfg(test)]
     pub(crate) fn with_strassen_dirs(mut self, bin: PathBuf, lib: PathBuf) -> Self {
@@ -462,6 +470,9 @@ pub(crate) fn recover_activation(paths: &Paths) -> io::Result<Recovered> {
 }
 
 fn read_pending(paths: &Paths) -> io::Result<Option<Pending>> {
+    if paths.fixed {
+        return Ok(None);
+    }
     match fs::read(paths.update("pending.json")) {
         Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -611,13 +622,14 @@ impl Updates {
             .ok()
             .and_then(|raw| serde_json::from_slice::<Status>(&raw).ok());
         // An update the service stopped during before activation ran no further: it failed.
-        let pending = paths.update("pending.json").is_file();
+        let pending = !paths.fixed && paths.update("pending.json").is_file();
         if let Some(stopped) = status.as_mut().filter(|s| !s.terminal() && !pending) {
             stopped.error = "machine_restarted: the machine stopped before the update activated".into();
             stopped.enter("failed");
             write_json(&paths.update("status.json"), stopped)?;
         }
         let mut queued: Vec<Queued> = read_json(&paths.update("queued.json")).unwrap_or_default();
+        queued.retain(|q| !(paths.fixed && q.request.build()));
         let mut ended: Vec<Status> = read_json(&paths.update("ended.json")).unwrap_or_default();
         // Migrate any stale terminal entries (e.g. canceled under an older binary) out of
         // `queued.json` into `ended.json` so they remain queryable without blocking future updates.
@@ -712,6 +724,11 @@ impl Updates {
             dev,
             allow_unpinned_kernels,
         });
+    }
+
+    /// Whether this machine runs only the program it was started as.
+    pub(crate) fn fixed(&self) -> bool {
+        self.paths.fixed
     }
 
     /// Whether `cozy machine serve --allow-unpinned-kernels` was passed explicitly (`cl-1446`).
@@ -1082,6 +1099,9 @@ impl Updates {
         body: &mut dyn Read,
         allow_dev_sidecar: bool,
     ) -> Result<(String, u64), (u16, String)> {
+        if self.paths.fixed {
+            return Err(fixed_build());
+        }
         let dev_sidecar_allowed = (allow_dev_sidecar || self.allow_dev_sidecar_upload())
             && platform::release::is_exact_cuda_sidecar_filename(file);
         if file.contains(['/', '\\', '\0'])
@@ -1146,6 +1166,9 @@ impl Updates {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
             && request.software();
+        if self.paths.fixed && request.build() {
+            return Err(fixed_build());
+        }
         if !valid {
             return Err((400, "an update requires operation and native engine (`--engine`), Strassen runtime (`--strassen`), or machine settings".into()));
         }
@@ -1777,7 +1800,7 @@ impl Updates {
 
     /// Whether this machine runs a dev binary: one a committed dev update activated.
     pub(crate) fn dev(&self) -> bool {
-        self.paths.engine.join(DEV).exists()
+        !self.paths.fixed && self.paths.engine.join(DEV).exists()
     }
 
 /// Holds new runs behind it (accepted, queued) and waits for the runs in flight to end, naming
@@ -2087,6 +2110,11 @@ struct PreparedStrassen {
     sha256: String,
     items: Vec<StrassenSwapItem>,
     staging_dir: PathBuf,
+}
+
+/// The refusal of a machine that runs only the program it was started as.
+fn fixed_build() -> (u16, String) {
+    (403, "fixed_build: This machine runs only the Cozy it was started with.".into())
 }
 
 fn is_strassen_stage_file(file: &str) -> bool {

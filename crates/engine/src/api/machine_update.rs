@@ -61,6 +61,10 @@ struct Cohort {
 }
 
 impl Cohort {
+    fn brings_a_build(&self) -> bool {
+        self.source.is_some() || self.engine.is_some() || self.strassen.is_some() || self.cozy.is_some()
+    }
+
     fn validate_source(&self, inputs: &[v1::InputFile], owns: bool, supported: bool) -> Result<(), Error> {
         if !owns || !supported {
             return Err(Error::forbidden("dev_build_only", "only the owner can compile source on a machine running a development engine"));
@@ -223,6 +227,9 @@ fn stage(
             "update_owner_only",
             "only this machine's owner may update it",
         ));
+    }
+    if updates.fixed() && (cohort.brings_a_build() || !spec.inputs.is_empty()) {
+        return Err(Error::forbidden("fixed_build", "this machine runs only the Cozy it was started with"));
     }
     if cohort.source.is_some() {
         cohort.validate_source(&spec.inputs, owns, updates.accepts_source())?;
