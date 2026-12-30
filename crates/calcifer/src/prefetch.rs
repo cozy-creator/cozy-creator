@@ -276,6 +276,9 @@ impl Lists {
         on.iter().any(|machine| machines.live_frame(machine).is_none())
     }
 
+    /// Whether the assistant's model is among `project`'s guesses.
+    pub(crate) fn guesses_chat(&self, project: &str) -> bool { lock(&self.guessed).get(project).is_some_and(|guesses| guesses.iter().any(|guess| guess.chat)) }
+
     /// Clears all planned, guessed, and pinned prefetch items for `machine` and pauses speculative
     /// prewarm so `DELETE /v1/upcoming` or `POST /v1/machines/{name}/evict` stops in-progress
     /// background downloads cleanly without `Lists::seen()` immediately re-sending `qwen4` (`ev-025`).

@@ -367,6 +367,10 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
                 // to now. Any other move changes nothing here.
                 changed = machines.changed() => match changed {
                     Ok(()) if api.machines.lists.guess_left(&api.machines, &folder) => (stale, why) = (true, Cow::Borrowed("a machine it guessed on left")),
+                    // Its machine has just started, or its download is over.
+                    Ok(()) if open.upgrade().is_some_and(|project| *project.chat_open.borrow() && !api.machines.lists.guesses_chat(&folder) && super::assistant::ahead(&api, &project).is_some()) => {
+                        (stale, why) = (true, Cow::Borrowed("the assistant's model is here"));
+                    }
                     Ok(()) if loads() != load => {
                         if let Some(moved) = api.machines.lists.could_move(&folder, load, now_ms()) {
                             (stale, why) = (true, Cow::Owned(format!("load moved: {moved}")));

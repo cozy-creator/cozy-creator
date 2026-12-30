@@ -1709,6 +1709,27 @@ fn the_assistants_models_are_made_ready_while_its_chat_is_open() {
         assert_eq!(made().await, [], "its chat is shut");
         project.chat_open.send_replace(true);
         assert_eq!(made().await, [(true, "card".into())]);
+
+        // The machine says only later that it has them, as one that has just started does.
+        holds(7);
+        super::guess::keep(&api, &project);
+        let folder = project.folder.dir.to_string_lossy().into_owned();
+        let listed = async |wanted: bool| {
+            for _ in 0..200 {
+                if api.machines.lists.guesses_chat(&folder) == wanted {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!api.machines.lists.guesses_chat(&folder), "a part of them is there");
+        holds(20 * GB);
+        api.calcifer.machine_changed();
+        assert!(listed(true).await, "they came while the chat is open");
+        project.chat_open.send_replace(false);
+        assert!(listed(false).await, "the chat is shut");
         api.down().await.unwrap();
     });
 }
