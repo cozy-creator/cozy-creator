@@ -18,6 +18,10 @@ pub(crate) struct Own {
 }
 
 impl Own {
+    pub(crate) fn new(seed: [u8; 32]) -> Self {
+        Self { seed: Zeroizing::new(seed) }
+    }
+
     pub(crate) fn read(file: &Path) -> io::Result<Self> {
         let refused = |why: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {why}", file.display()));
         let raw = Zeroizing::new(fs::read(file).map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", file.display())))?);

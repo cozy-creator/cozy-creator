@@ -596,7 +596,10 @@ impl Engine {
                 has_active_in_memory: Box::new(move |scope_id| {
                     weak_active
                         .upgrade()
-                        .is_some_and(|e| e.run_table.has_nonterminal_in_scope(Some(scope_id))
+                        .is_some_and(|e| match e.backend.sealed_vault.as_ref().is_some_and(|vault| vault.keeps()) {
+                                true => e.run_table.has_started_in_scope(scope_id),
+                                false => e.run_table.has_nonterminal_in_scope(Some(scope_id)),
+                            }
                             // Ended, a run's thread still puts away what it used.
                             || e.owned.shown().iter().any(|key| key.scope.as_deref() == Some(scope_id)))
                 }),
@@ -3330,6 +3333,11 @@ impl Engine {
     pub(crate) fn hold_while(&self, held: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.held.set(Box::new(held));
     }
+    /// `SealedVaultManager::left_alone` of the scope this is asked in.
+    pub(crate) fn left_alone(&self) -> bool {
+        let scope = self.current_vault_scope();
+        scope.is_some_and(|scope| self.backend.sealed_vault.as_ref().is_some_and(|vault| vault.left_alone(&scope)))
+    }
     pub(crate) fn held(&self) -> bool {
         self.held.get().is_some_and(|held| held())
     }
@@ -3361,8 +3369,8 @@ impl Engine {
         })? {
             pending_waiters = waiters;
             ok
-        } else if self.held() && self.going(id)?.is_some_and(|record| record.invocation.parent.is_empty()) {
-            // It stays in line, and is sent again once the hold ends.
+        } else if (self.held() || self.left_alone()) && self.going(id)?.is_some_and(|record| record.invocation.parent.is_empty()) {
+            // It stays in line, and is sent again once the hold ends or its project is opened again.
             false
         } else {
             self.with_journal_coalesced(|j| j.claim(id, width))?
@@ -8454,6 +8462,48 @@ pub(crate) mod tests {
                 assert_eq!(engine.failure_detail(&failed).unwrap().as_deref(), Some(traceback.as_str()));
             });
         }
+    }
+
+    /// On a machine that keeps its stores, the run that goes is finished once its person has left, the next in line doesn't begin, and it's
+    /// there again when they're back.
+    #[test]
+    fn what_is_in_line_waits_for_its_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open_with_zero_trace(&dir.path().join("exec"), store, true, false).unwrap();
+        let vault = engine.sealed_vault().unwrap().clone();
+        vault.keep();
+        let scope = "project:alpha";
+        let connected = vault.connect("actor");
+        vault.unlock_scope(scope, [0x77; 32], "actor").unwrap();
+        let within = |f: &dyn Fn() -> bool| crate::sealed_vault::within_scope(scope.into(), f);
+        fn made() -> ResultRecord {
+            ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] }
+        }
+        let accept = |name: &str| {
+            crate::sealed_vault::within_scope(scope.into(), || {
+                let accepting = crate::journal::Accepting { id: name, digest: name, invocation: Invocation::default(), objects: &[], spec: b"{}" };
+                let id = engine.accept_runs("actor", vec![accepting], false).unwrap().remove(0).unwrap().0.id;
+                let invocation = Invocation { package: "maker".into(), ..Default::default() };
+                engine.bind_prepared(&id, invocation, "bound", CallMemo::default(), None).map(drop).unwrap();
+                id
+            })
+        };
+        let begins = |id: &str| engine.dispatch_managed(id, 0, |_, _| Ok(()), |engine, id, _| engine.finish(&id, Outcome::Completed(made())).map(drop)).unwrap();
+        let (going, waiting) = (accept("going"), accept("waiting"));
+        assert!(within(&|| engine.claim_for_test(&going).unwrap()));
+
+        drop(connected);
+        assert!(!vault.lock_if_unused(scope).unwrap(), "a run goes");
+        assert!(!within(&|| begins(&waiting)), "nobody is there");
+        assert!(within(&|| engine.finish(&going, Outcome::Completed(made())).is_ok()));
+        assert!(vault.lock_if_unused(scope).unwrap());
+
+        let _connected = vault.connect("actor");
+        vault.unlock_scope(scope, [0x77; 32], "actor").unwrap();
+        assert!(within(&|| engine.reconcile().is_ok() && engine.get(&waiting).unwrap().state == State::Queued));
+        assert!(within(&|| engine.get(&going).unwrap().state == State::Completed));
+        assert!(within(&|| begins(&waiting)));
     }
 
     #[test]

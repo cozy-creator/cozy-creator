@@ -2189,6 +2189,10 @@ sidecar_schema_hash?: string | null,
  */
 sidecar_sha256?: string | null,
 /**
+ * It stays the same machine wherever it runs, and keeps what projects have there.
+ */
+keeps_projects?: boolean,
+/**
  * `os/arch`.
  */
 platform: string,

@@ -2325,7 +2325,25 @@ impl SealedVaultWorkerServer {
         dir: &Path,
         client_keys: Vec<::api::machine::capability::MlDsa65VerifyingKey>,
     ) -> io::Result<Self> {
-        Self::start_with(dir, client_keys, ::api::config::EncryptObjects::Ephemeral).await
+        Self::start_with(dir, client_keys, ::api::config::EncryptObjects::Ephemeral, None).await
+    }
+
+    /// The same as a rental that is told who it is (`cozy machine serve --identity`): it's `seed`'s machine, and admits `client_keys`.
+    pub async fn start_hosted(dir: &Path, seed: [u8; 32], client_keys: Vec<::api::machine::capability::MlDsa65VerifyingKey>) -> io::Result<Self> {
+        let own = crate::machine::own::Own::new(seed);
+        Self::start_with(dir, client_keys, ::api::config::EncryptObjects::Ephemeral, Some(own)).await
+    }
+
+    /// The machine that [`Self::start_hosted`] starts, as it answers before its service is there. It answers until the task is aborted.
+    pub fn booting(dir: &Path, seed: [u8; 32]) -> io::Result<(String, tokio::task::AbortHandle)> {
+        let layout = crate::machine::grant::Layout::new(&dir.join("root"), None);
+        let lifetime = crate::machine::identity::open_as(&layout, Some(&crate::machine::own::Own::new(seed)))?;
+        let readiness = crate::machine::receipt::Readiness::open(None, true)?;
+        let leaf = crate::api::Leaf::machine(None, true, crate::api::auth::Keys::fixed(vec![]), lifetime, readiness)?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?.to_string();
+        Ok((address, tokio::spawn(crate::api::booting(listener, &leaf, crate::api::Boot::new(), true)?).abort_handle()))
     }
 
     /// The same without a sealed vault, as a computer that was joined.
@@ -2333,13 +2351,14 @@ impl SealedVaultWorkerServer {
         dir: &Path,
         client_keys: Vec<::api::machine::capability::MlDsa65VerifyingKey>,
     ) -> io::Result<Self> {
-        Self::start_with(dir, client_keys, ::api::config::EncryptObjects::Off).await
+        Self::start_with(dir, client_keys, ::api::config::EncryptObjects::Off, None).await
     }
 
     async fn start_with(
         dir: &Path,
         client_keys: Vec<::api::machine::capability::MlDsa65VerifyingKey>,
         encrypt_objects: ::api::config::EncryptObjects,
+        own: Option<crate::machine::own::Own>,
     ) -> io::Result<Self> {
         use hyper_util::{
             rt::{TokioExecutor, TokioIo},
@@ -2350,7 +2369,7 @@ impl SealedVaultWorkerServer {
 
         let root = dir.join("root");
         let layout = crate::machine::grant::Layout::new(&root, None);
-        let lifetime = crate::machine::identity::open(&layout)?;
+        let lifetime = crate::machine::identity::open_as(&layout, own.as_ref())?;
         let cert_pin: [u8; 32] = Sha256::digest(&lifetime.cert_der).into();
         let spki_id = project_vault::wrap::x509_spki_sha256(&lifetime.cert_der)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
@@ -2380,6 +2399,9 @@ impl SealedVaultWorkerServer {
             crate::sealed_vault::no_swap,
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
+        if let (Some(_), Some(vault)) = (&own, service.engine.sealed_vault()) {
+            vault.keep();
+        }
         let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
         let paths = crate::machine::update::Paths::new(&engine_dir, &root);
         let publisher = crate::published::Publisher::new(origin.clone());
@@ -2487,6 +2509,16 @@ impl SealedVaultWorkerServer {
         let actor = actor_id(VerifiedActor { public_key: key.actor_bytes(), owner: true, owns_machine: true });
         let run = crate::journal::Accepting { id, digest: id, invocation: Default::default(), objects: &[], spec: b"{}" };
         crate::sealed_vault::within_scope(scope.to_owned(), || self.runs.service.engine.accept_runs(&actor, vec![run], false)?.remove(0).map(drop))
+    }
+
+    /// The projects that are open here.
+    pub fn open_scopes(&self) -> Vec<String> {
+        self.runs.service.engine.sealed_vault().map(|vault| vault.unlocked_scopes()).unwrap_or_default()
+    }
+
+    /// [`Self::over`] in the open `scope`.
+    pub fn over_in(&self, scope: &str, key: &::api::machine::capability::MlDsa65VerifyingKey, id: &str, file: Option<(&str, &[u8])>) -> io::Result<()> {
+        crate::sealed_vault::within_scope(scope.to_owned(), || self.over(key, id, file))
     }
 
     /// Run `id` of `key`, in no project's scope, is over here. It made `file`, given by its output's name.
