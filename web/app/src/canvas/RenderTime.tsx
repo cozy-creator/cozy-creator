@@ -1,6 +1,7 @@
 import { AnimatePresence, m } from "framer-motion"
-import { useEffect, useRef } from "react"
-import type { BoxEstimate } from "../api/calcifer"
+import { useEffect, useRef, useState } from "react"
+import type { BoxEstimate, With } from "../api/calcifer"
+import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { about } from "../panels/format"
 import { POPOVER_TRANSITION } from "../ui/motion"
@@ -36,6 +37,23 @@ export function TimeNote({ estimate, length }: { estimate?: BoxEstimate; length?
       {about(estimate.run_ms)}{length !== undefined && ` for ${length} s`}
     </span>
   )
+}
+
+/** How long what's made of a finished take runs where it would go, or on a card for rent where no machine here can run it. */
+export function ActionTime({ name, made }: { name: string; made: With }) {
+  const { client } = useConnection()
+  const store = useCanvasStore()
+  const [estimate, setEstimate] = useState<BoxEstimate>()
+  useEffect(() => {
+    let over = false
+    const box = store.get(name)
+    if (!store.projectId || !box) return
+    void client.fit(store.projectId, [box.serverName ?? box.localName], made).then((fit) => !over && setEstimate(fit.estimates?.[0]), () => {})
+    return () => {
+      over = true
+    }
+  }, [client, store, name, made])
+  return estimate?.faster ? <p>{estimate.faster.line}</p> : <TimeNote estimate={estimate} />
 }
 
 /** Beside Render: how long a render of it runs where it would go now, from 15 s, and Slow here when a rented GPU runs it far faster

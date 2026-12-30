@@ -89,6 +89,8 @@ mod take_with;
 #[cfg(test)]
 mod take_with_tests;
 #[cfg(test)]
+mod upscales_tests;
+#[cfg(test)]
 mod character_tests;
 mod view;
 pub(crate) mod model;
@@ -135,6 +137,7 @@ pub(crate) use binder::Inline;
 mod tools;
 mod unknown;
 mod unseen;
+mod upscales;
 mod draft_takes;
 mod edits;
 mod values;
@@ -477,6 +480,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/shots/{shot}/refs/{index}/picture", get(cutouts::picture))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}/seen", post(unseen::seen))
+        .route("/v1/projects/{id}/assets/{name}/versions/{number}/upscale", post(upscales::pick))
+        .route("/v1/projects/{id}/assets/{name}/upscales/{upscale}", delete(upscales::discard).post(upscales::bring_back))
         .route("/v1/projects/{id}/assets/{name}/drafts/{draft}", put(draft_takes::put).delete(draft_takes::delete))
         .route("/v1/projects/{id}/files/{file}", get(file))
         .route("/v1/projects/{id}/cuts/{cut}", get(cut))
@@ -3158,7 +3163,11 @@ fn cut_from(lock: &Lock, version: &Version) -> Vec<String> {
     let mut from: Vec<String> = vec![];
     for clip in &version.clips {
         let name = graph::mentions(&clip.clip).first().map_or_else(|| clip.clip.clone(), |name| (*name).to_owned());
-        let number = clip.sha256.as_ref().and_then(|sha256| lock.asset(&name)?.versions.iter().find(|held| held.main() == Some(sha256)));
+        let number = clip.sha256.as_ref().and_then(|sha256| {
+            let held = lock.asset(&name)?;
+            let of = held.films.iter().find(|film| film.main() == Some(sha256)).and_then(|film| film.upscale_of.as_ref()).map(|of| of.take.as_str());
+            held.versions.iter().find(|version| version.main() == Some(sha256) || of == Some(version.id.as_str()))
+        });
         let said = number.map_or_else(|| name.clone(), |held| format!("{name} {}", held.number));
         if !from.iter().any(|there| there.split(' ').next() == Some(name.as_str())) {
             from.push(said);
@@ -3330,7 +3339,7 @@ struct Reading<'a> {
 /// The runs making each asset, by name key.
 fn making_now(walk: &folder::WalkFile) -> HashMap<String, Vec<u64>> {
     let mut making: HashMap<String, Vec<u64>> = HashMap::new();
-    for pending in walk.pending.values().filter(|pending| pending.run > 0) {
+    for pending in walk.pending.values().filter(|pending| pending.run > 0 && pending.version.upscale_of.is_none()) {
         making.entry(name_key(&pending.asset)).or_default().push(pending.run);
     }
     making
@@ -3357,6 +3366,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
     };
     let withs: HashMap<&str, &With> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.with.as_ref()?))).collect();
     let numbers: HashMap<&str, u32> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| (take.key.as_str(), take.number)).collect();
+    let upscales: HashMap<&str, &str> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.upscales()?))).collect();
     let times: HashMap<&str, i64> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.created_at_ms?))).collect();
     let mut list = |asset: &str, id: &str| {
         if listed.insert(id.to_owned()) {
@@ -3386,6 +3396,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 why: held(id),
                 summing: sums.of(id),
                 summary: pending.and_then(|pending| chat::summary(&pending.version)),
+                upscale_of: pending.and_then(|pending| pending.version.upscale_of.as_ref()).map(|of| of.take.clone()).or_else(|| upscales.get(id).map(|of| (*of).to_owned())),
             });
         }
     };
@@ -3486,6 +3497,9 @@ fn row(reading: &Reading, i: usize) -> Row {
                     main: main_file(folder, lock, version),
                     character_look: character_look_of(asset, version),
                     with: version.with.clone(),
+                    upscales: held.map(|held| upscales::listed(folder, lock, held, version)).unwrap_or_default(),
+                    upscaling: vec![],
+                    upscale_failed: held.and_then(|held| held.upscales_failed.get(&version.id).cloned()),
                     face: character_face(folder, lock, asset, version),
                     said: version.warnings.iter().map(|line| line.strip_prefix(&format!("{}: ", asset.name)).unwrap_or(line).to_owned()).collect(),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
@@ -4558,7 +4572,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             with: asked.with.clone(),
             video_shot: asked.video_shot.clone(),
             video_span: asked.video_span.clone(),
-            seed: asked.seeds.get(idx as usize).copied(),
+            // Each upscale is a run of its own, a retried one too.
+            seed: asked.seeds.get(idx as usize).copied().filter(|_| asked.with.as_ref().is_none_or(|with| with.of.is_none())),
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance
                 || asked.character_look.is_some()
@@ -4682,10 +4697,13 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
             let mut ask = ask.clone();
             for take in &mut ask.takes {
                 if let Some(held) = lock.assets.get_mut(&name_key(&take.asset)) {
-                    held.failed = None;
+                    match take.upscales() {
+                        Some(of) => drop(held.upscales_failed.remove(of)),
+                        None => held.failed = None,
+                    }
                 }
                 // In the order asked, whichever is sent or lands first: `--seed 101,102` makes 101 the first of the two (cl-1573).
-                if let Some(i) = doc.find(&take.asset).filter(|&i| begun.is_some() && doc.tool(i).is_none()) {
+                if let Some(i) = doc.find(&take.asset).filter(|&i| begun.is_some() && doc.tool(i).is_none() && take.upscales().is_none()) {
                     take.number = lock.number(&take.asset, &doc.assets[i].kind);
                 }
                 if take.created_at_ms.is_none() {
@@ -8296,7 +8314,10 @@ impl Walk {
                     Some(key) if lock.fails(key, kind, failed.clone(), |_| !gone) => {}
                     _ if gone || error.code == CANCELED => {}
                     // It had left before: its version is listed, say.
-                    _ => lock.asset_mut(name, kind).failed = Some(failed),
+                    _ => {
+                        let upscale = key.and_then(|key| Some((lock.asset(name)?.upscale(key)?.upscale_of.as_ref()?.take.clone(), key)));
+                        lock.failed(name, kind, upscale, failed);
+                    }
                 }
             })
         });
@@ -9067,12 +9088,14 @@ impl Walk {
             let version_text = doc.text(i, false);
             // Its id is its take's, from the render that asked it (cl-945).
             let mut number = next.take.as_ref().map_or(0, |take| take.number);
-            if number == 0 {
+            // An upscale is numbered as it lands, and not among the takes.
+            let upscale_of = next.take.as_ref().and_then(|take| Some(folder::UpscaleOf { take: take.upscales()?.to_owned(), ..Default::default() }));
+            if number == 0 && upscale_of.is_none() {
                 // Asked of an older build, which numbered a take as it was sent (cl-1573).
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
             let created_at_ms = next.take.as_ref().and_then(|take| take.created_at_ms).or_else(|| Some(now_ms()));
-            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), with: next.take.as_ref().and_then(|take| Some(take.with.as_ref()?.tool.clone())), routed: routed_provenance, inferred_params, selected_references, omitted_references, ..Default::default() };
+            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text.filter(|_| upscale_of.is_none()), upscale_of, fields: Some(version_fields), with: next.take.as_ref().and_then(|take| Some(take.with.as_ref()?.tool.clone())), routed: routed_provenance, inferred_params, selected_references, omitted_references, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
@@ -9098,7 +9121,8 @@ impl Walk {
             version.turn = turn;
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
             let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, take: next.take.clone().map(|take| Box::new(folder::Take { number, ..take })), words, target: send_target, stopped: false, box_id: asset.id.clone() };
-            if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
+            // What failed of the box isn't mended by an upscale.
+            if pending.version.upscale_of.is_none() && now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
                     if let Some(held) = lock.assets.get_mut(&name_key(&name)) {
                         held.failed = None;
@@ -10511,7 +10535,7 @@ impl Walk {
             let lost = run.status == RunStatus::Failed && run.reason.as_ref().is_some_and(|reason| reason.code == api::calcifer::MACHINE_LOST);
             let err = failed_run_error(&name, run, lost, pending.version.of_shot.is_some());
             // Made again with what it asked, its seed too; and its number stays taken, so the next try is the next.
-            let tried = pending.version.seed.map(|seed| Tried { inputs: pending.version.inputs.clone(), seed });
+            let tried = pending.version.seed.filter(|_| pending.version.upscale_of.is_none()).map(|seed| Tried { inputs: pending.version.inputs.clone(), seed });
             let words = partway.map(|words| folder.keep_words(&words)).transpose()?;
             let failed_version = (run.status == RunStatus::Failed && pending.version.number > 0).then(|| {
                 let mut version = pending.version.clone();
@@ -10707,7 +10731,7 @@ impl Walk {
         // An answer stopped partway is no one's choice: it's neither approved nor what the rest of its render reads. Nor is a shot that
         // ended before all of it was made.
         let stopped = stopped || version.stopped();
-        let film = version.of_shot.is_some();
+        let film = version.is_beside();
         let selected = (!stopped && !film && format::KINDS.contains(&kind.as_str())).then(|| version.main().cloned()).flatten();
         let recorded = match film {
             true => self.keep_film(key, &name, &kind, version, list_away)?,
@@ -10719,6 +10743,10 @@ impl Walk {
             self.deleted_as(pending.job_of(key), &name, why);
             return Ok(None);
         };
+        // Its take can have been deleted for good meanwhile: then it's on its way out with its file (`Lock::settle_upscales`).
+        if film && self.folder().reading_lock(|lock| lock.asset(&name).is_none_or(|held| held.on_record().all(|version| version.id != id)))? {
+            purge::due(&self.project.id, now_ms());
+        }
         if coming && !film {
             keep_job(self.folder(), self.project.jobs.why(&name, number, "its file is on its way here".into()));
         }

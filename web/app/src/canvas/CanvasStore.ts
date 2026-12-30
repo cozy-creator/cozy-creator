@@ -36,6 +36,7 @@ import type {
   ToolField as BoxField,
   VersionMoved,
   VersionPrefix,
+  With,
   MessageNow,
   WorkNow,
   WorkSay,
@@ -150,7 +151,7 @@ import {
   readsFrom,
   type ToolStep,
 } from "./toolchange"
-import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
+import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf, pickedUpscale } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
 import { plainProject, saveViewed } from "../app/view"
@@ -451,6 +452,9 @@ function failedTakeKeys(version: VersionPrefix): string[] {
   keys.push(`v:${version.number}`)
   return keys
 }
+
+/** An upscale that failed is its take's to say, and no failed take. */
+const failedUpscaleKey = (version: VersionPrefix) => (version.upscale_failed ? `upscale:${version.upscale_failed.id}` : undefined)
 
 function assetFailureKey(failure: ErrorBody): string {
   const meta = bodyDiagnostics(failure.metadata)
@@ -2536,6 +2540,13 @@ export class CanvasStore {
         }
       }
       for (const version of asset.prefixes ?? []) {
+        const upscale = failedUpscaleKey(version)
+        if (!upscale || seen?.has(upscale)) continue
+        if (!seen) this.notifiedFailedTakes.set(id, (seen = new Set()))
+        seen.add(upscale)
+        this.note(`Couldn't upscale ${cur.localName} v${version.number}`, new ApiError(0, version.upscale_failed!.error))
+      }
+      for (const version of asset.prefixes ?? []) {
         if (!version.with || version.failure || !asset.pinned || asset.approved === version.number || prevAsset?.prefixes?.some((held) => held.number === version.number)) continue
         this.note(`${asset.noun === "take" ? "Take" : "Version"} ${version.number} of ${cur.localName} is ready`, undefined, {
           action: { label: `Use this ${asset.noun}`, run: () => this.pin(this.getById(id)?.localName ?? cur.localName, version.number) },
@@ -3282,7 +3293,10 @@ export class CanvasStore {
     const rec = this.get(name)
     const asset = rec?.asset
     if (!rec || !asset) return
-    const from = asset.prefixes?.find((held) => held.number === number)?.main ?? shownOf(rec)
+    // What's cut is what's shown: its take's picked upscale, but while a prompt is written the take itself, which that changes.
+    const take = versionIn(asset, number ?? shownOf(rec)?.number ?? -1)
+    const larger = rec.ui.hereWords ? undefined : pickedUpscale(take)
+    const from = larger?.main ?? take?.main ?? shownOf(rec)
     if (!from) return
     const key = rec.localName
     const { viewed } = rec.ui
@@ -3294,7 +3308,7 @@ export class CanvasStore {
     this.over<CropAssetResponse>(
       key,
       (now) => ({ ...row(now), version: next, approved: next, pinned: true }),
-      (served, write) => this.client.cropAsset(this.projectId!, served, { ...(version && { version: version() }), ...rect }, write),
+      (served, write) => this.client.cropAsset(this.projectId!, served, { ...(version && { version: version() }), ...(larger && { version: take!.number, upscale: larger.id }), ...rect }, write),
       "crop",
       edit,
       {
@@ -3695,6 +3709,7 @@ export class CanvasStore {
     const rec = this.get(name)
     const asset = rec?.asset
     if (!rec || !asset) return
+    if (also.with?.of) return this.upscale(rec, { ...also, with: also.with })
     const key = rec.localName
     const id = rec.id
     // A timeline render owns the selected shot/interval, and another tool's take its own fields, independently of a draft prompt or pickup.
@@ -3811,18 +3826,28 @@ export class CanvasStore {
     }, saved)
   }
 
+  /** What of `name` Calcifer holds till a machine can run it: another tool's take or an upscale is made with its own, not the box's. */
+  held(name: string): Also {
+    const { takes, prefixes } = this.get(name)?.asset ?? {}
+    const going = [...(takes ?? []), ...(prefixes ?? []).flatMap((take) => take.upscaling ?? [])].filter((take) => !take.run)
+    return { with: (going.find((take) => take.why) ?? going[0])?.with ?? undefined }
+  }
+
   async renderQuote(name: string, { on, gpus }: { on: string; gpus?: number }, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.ready(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_shot: also.videoShot, video_span: also.videoSpan, video_makes: also.videoMakes, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_shot: also.videoShot, video_span: also.videoSpan, video_makes: also.videoMakes, with: also.with, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {
     if (!asset) return
     let seen = this.notifiedFailedTakes.get(id)
     for (const version of asset.prefixes ?? []) {
-      if (!version.failure) continue
+      const upscale = failedUpscaleKey(version)
+      if (!version.failure && !upscale) continue
       if (!seen) this.notifiedFailedTakes.set(id, (seen = new Set()))
+      if (upscale) seen.add(upscale)
+      if (!version.failure) continue
       for (const key of failedTakeKeys(version)) seen.add(key)
     }
     if (asset.failure) {
@@ -3905,6 +3930,65 @@ export class CanvasStore {
       return
     }
     this.run(rec.localName, also)
+  }
+
+  /** An upscale of the take `made.of`, a new run each time: beside that take, and no take of its own. */
+  private upscale(rec: NodeRecord, also: Also & { with: With }) {
+    const waits = !also.on && !this.ports.machines().length
+    this.patchUiById(rec.id, { waiting: waits ? also : undefined })
+    if (waits) return this.ports.askMachine()
+    const [key, take] = [`take-${crypto.randomUUID()}`, newTakeId()]
+    const typed = also.asking === undefined ? undefined : this.asking.get().get(also.asking)
+    const saying = this.saying(rec.id, { with: also.with })
+    let made: With | undefined
+    this.start(rec.id, [rec.id], {
+      send: (served, write) => this.client.render(this.projectId!, [served], also.on ? [also.on] : [], key, { takes: [take], with: (made ??= this.goingOut(saying).with as With), gpus: also.gpus, ...(also.agreed && { agreed: also.agreed }) }, write),
+      done: () => {
+        this.readAfter([rec.id])
+        if (typed && this.asking.get().get(also.asking!) === typed) this.setAsking(also.asking!, this.getById(rec.id)?.localName ?? rec.localName)
+      },
+      refused: (error) => {
+        this.sayings.delete(saying)
+        this.note(`Couldn't upscale ${this.getById(rec.id)?.localName ?? rec.localName}`, error)
+      },
+    })
+  }
+
+  /** Shows take `number` as `upscale` has it, which stands for it from now on; null: as it was made. */
+  pickUpscale(name: string, number: number, upscale: string | null) {
+    this.pickTake(name, number)
+    this.onUpscale(name, "Couldn't choose that size", (served) => this.client.pickUpscale(this.projectId!, served, number, upscale))
+  }
+
+  dropUpscale(name: string, upscale: string, called: string) {
+    const back = () => this.onUpscale(name, `Couldn't bring back ${called}`, (served) => this.client.moveUpscale(this.projectId!, served, upscale, true))
+    this.onUpscale(name, `Couldn't delete ${called}`, (served) => this.client.moveUpscale(this.projectId!, served, upscale), () =>
+      this.note(`Deleted ${called} of ${name}`, undefined, { action: { label: "Undo", run: back } }))
+  }
+
+  /** One that failed, asked for again as it was. */
+  retryUpscale(name: string, run: number) {
+    const id = this.get(name)?.id
+    if (id) this.retryRun(id, name, run)
+  }
+
+  cancelUpscale(name: string, take: string) {
+    this.onUpscale(name, "Couldn't cancel the upscale", () => this.client.cancelTakes(this.projectId!, [take]))
+  }
+
+  private onUpscale(name: string, failed: string, send: (served: string) => Promise<unknown>, then?: () => void) {
+    const rec = this.get(name)
+    if (!rec) return
+    this.act(rec.id, {
+      changes: [],
+      atOnce: true,
+      send,
+      done: () => {
+        this.readAfter([rec.id])
+        then?.()
+      },
+      refused: (error) => this.note(failed, error),
+    })
   }
 
   private retryRun(id: NodeId, name: string, run: number) {
@@ -4864,7 +4948,7 @@ export class CanvasStore {
       ? (takingOf(rec)[0]?.characterLook ?? takeScope(rec).look?.id ?? "default")
       : undefined
     // Undone, each comes back as it was asked: another tool's by that tool, and the box's own once.
-    const going = takingOf(rec)
+    const going = [...takingOf(rec), ...(rec.asset?.prefixes ?? []).flatMap((take) => take.upscaling ?? [])]
     const apart = going.flatMap((take) => take.with ?? [])
     const own = !going.length || going.some((take) => !take.with)
     const priorRun = rec.run && !settled(rec.run) && !rec.run.cancel_requested ? rec.run : undefined

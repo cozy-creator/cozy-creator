@@ -21,7 +21,10 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
       if (!shell.current?.contains(event.target as globalThis.Node)) close()
     }
     const key = (event: KeyboardEvent) => {
-      if (event.key === "Escape") return close()
+      if (event.key === "Escape") {
+        event.preventDefault()
+        return close()
+      }
       if (!shell.current?.contains(document.activeElement)) return
       const rows = items(), at = rows.indexOf(document.activeElement as HTMLElement)
       const to = ({ ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: rows.length - 1 } as Record<string, number>)[event.key]
@@ -30,10 +33,11 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
       rows[(to + rows.length) % rows.length].focus({ preventScroll: true })
     }
     window.addEventListener("pointerdown", away)
-    window.addEventListener("keydown", key)
+    // Before what's under it hears the key: Esc shuts the menu alone, not Focus too.
+    window.addEventListener("keydown", key, true)
     return () => {
       window.removeEventListener("pointerdown", away)
-      window.removeEventListener("keydown", key)
+      window.removeEventListener("keydown", key, true)
     }
   }, [close])
   const left = Math.max(8, Math.min(x, window.innerWidth - 300))
