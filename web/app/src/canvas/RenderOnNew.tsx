@@ -125,7 +125,7 @@ export function NewRental({ quote, first, disabled, onAgree }: { quote: (card: C
           <option value="" disabled>
             Choose a card to rent
           </option>
-          <NewOptions skus={skus} />
+          <NewOptions skus={skus?.filter((sku) => sku.vram_gb > 0)} />
         </select>
         {card && <GpuCount sku={cardAt(skus, card.on)} gpus={card.gpus} onChange={(gpus) => setCard({ on: card.on, gpus: counted(gpus) })} />}
         {card && current && !answer && <span className="muted">Nothing it renders needs a machine.</span>}

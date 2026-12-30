@@ -7,8 +7,9 @@ export const settled = (run: Run) => run.status === "completed" || run.status ==
 /** What names it anywhere (cl-987): `SE-5`, its project's key and its number there. */
 export const runName = (run: Run) => run.name || String(run.number)
 
-/** A job's target says what it does (`install …`, `remove …`, a download's `file → model`), but an update's names only its parts. */
-export const target = (run: Run) => (run.kind === "update" ? `update ${shown(run.target)}` : shown(run.target))
+/** A job's target says what it does (`install …`, `remove …`, a download's `file → model`), but an update's names only its parts. A run
+ *  goes without its release, which its title says. */
+export const target = (run: Run) => (run.kind === "update" ? `update ${shown(run.target)}` : run.kind === "call" ? shown(run.target).replace(/@[^/\s]+$/, "") : shown(run.target))
 
 /** Sent again, its machine lost or its GPU failed (cl-1173): `attempt 2 of 3: stand-r shut down`. */
 export const attemptWords = (retry: Retry) => `attempt ${retry.attempt} of ${retry.attempts}${retry.why ? `: ${retry.why}` : ""}`
@@ -277,14 +278,6 @@ export const waitFor = (waiting: string | null | undefined) => sentence(waitReas
  *  download's to show (Paul: the jobs waiting "don't need to independently report the progress"), so a download wait reads one way. */
 export const downloadWait = (run: Run) => Boolean(run.progress?.waiting_on?.length)
 
-/** What a waiting run waits for, whole, as a row says it: a download wait its stage (`downloadWait`), any other its reason
- *  (`waitWords`). None while it waits for nothing. */
-export function waitLine(run: Run): string {
-  if (!downloadWait(run)) return waitWords(run.waiting)
-  const own = run.progress?.stage.split(/\s+\/\s+/).at(-1)?.trim()
-  return own ? stageName(own) : "Waiting for download"
-}
-
 /** What it's doing, as a person reads it: what it waits for while it waits (cl-1197; Paul read a 96 s wait for GPUs, shown as its stage
  *  "Preparing, time left unknown", as stuck), else its stage and what it counts, `Rendering, step 6 of 8, 3s left`, `Rewriting the
  *  prompt, 65 tokens`. When no time left is known yet (e.g. a first run before its first step), show first-run context and live
@@ -321,32 +314,13 @@ export function long(run: Run, now: number): boolean {
 }
 
 /** Its stage, how far, and how fast bytes move; what it waits on says first, a download wait by its stage alone (`downloadWait`). */
-export function progressWords(run: Run, options?: { includeEta?: boolean; now?: number }): string {
+export function progressWords(run: Run, options?: { includeEta?: boolean }): string {
   if (run.status === "canceled") return run.reason?.message || "Canceled"
   if (run.cancel_requested && !settled(run)) return "Canceling…"
-  const includeEta = options?.includeEta ?? true
-  const now = options?.now
   const progress = run.progress
   const wait = downloadWait(run) ? "" : waitWords(run.waiting)
-  const began = run.started_at_ms ?? run.accepted_at_ms ?? run.created_at_ms
-  const elapsed = now !== undefined && began != null && !settled(run) ? span(Math.max(0, now - began) / 1000) : ""
-  if (!progress) {
-    const base = wait || sentence(run.machine_state ?? "")
-    return [base, elapsed].filter(Boolean).join(" · ")
-  }
-  const parts = [stageWords(progress, run.display_label || undefined)]
-  parts.push(countWords(progress))
-  if (progress.bytes_per_s) parts.push(rateWords(progress.bytes_per_s))
-  if (includeEta) {
-    const left = secondsLeft(run) !== undefined ? eta(run) : null
-    if (left) parts.push(left)
-    else if (elapsed && firstRun(run)) parts.push(`${elapsed} (first run)`)
-    else if (elapsed) parts.push(elapsed)
-    else {
-      const fallback = eta(run)
-      if (fallback) parts.push(fallback)
-    }
-  }
+  if (!progress) return wait || sentence(run.machine_state ?? "")
+  const parts = [stageWords(progress, run.display_label || undefined), countWords(progress), progress.bytes_per_s ? rateWords(progress.bytes_per_s) : "", options?.includeEta === false ? "" : eta(run)]
   const line = parts.filter(Boolean).join(" · ")
   return wait ? `${wait} · ${line}` : line
 }

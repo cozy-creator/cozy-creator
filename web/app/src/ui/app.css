@@ -1981,9 +1981,8 @@ input.budget {
   padding-top: 2px;
 }
 .on-new .row .field {
-  flex: 1 1 180px;
-  min-width: 0;
-  max-width: 260px;
+  flex: 0 1 auto;
+  max-width: 100%;
 }
 .on-new .tb {
   height: auto;
@@ -2461,6 +2460,9 @@ button:disabled {
 }
 .runrow b {
   font: var(--w-heading) var(--heading) var(--mono);
+}
+.runrow .line b {
+  white-space: nowrap;
 }
 .runrow small,
 .outputs small {
