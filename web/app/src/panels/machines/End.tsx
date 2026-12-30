@@ -13,8 +13,8 @@ function useKeepInList() {
     queries.setQueryData<MachineList>(["machines"], (list) => list && { ...list, machines: list.machines.map((held) => (held.name === machine.name ? machine : held)) })
 }
 
-/** Ends it: what it waits for, then until the Hub confirms it has ended. Nothing here says it's gone until the Hub has. */
-export function End({ machine }: { machine: Machine }) {
+/** Asks for its end, and for a yes first; an added computer is taken off the list. */
+export function EndButton({ machine }: { machine: Machine }) {
   const { client } = useConnection()
   const keep = useKeepInList()
   const ask = useAsk()
@@ -33,7 +33,7 @@ export function End({ machine }: { machine: Machine }) {
       if (ended.abandoned?.length) here(`Ended without downloading these results: ${ended.abandoned.join(", ")}`)
     })
 
-  if (machine.kind === "local" || machine.state === "ended") return null
+  if (machine.kind === "local" || machine.state === "ended" || machine.state === "ending") return null
   if (machine.kind === "peer") {
     return (
       <>
@@ -51,27 +51,34 @@ export function End({ machine }: { machine: Machine }) {
   const order = !machine.rental_id
   return (
     <>
-      {machine.state !== "ending" && (
-        <Confirm
-          label="End"
-          disabled={ask.busy}
-          says={
-            order
-              ? `Cancel ${machine.placeholder ? "this order" : `the order for ${machine.name}`}? Nothing more will be rented, and anything it already rented will be ended.`
-              : `End ${it}? What it's working on stops. Results already on this computer stay, anything else on it is deleted.`
-          }
-          yes={order ? "Cancel order" : "End rental"}
-          onYes={() => end(false)}
-        />
-      )}
-      {machine.state === "ending" && <p>{order && !machine.ending ? "Shutting down. Nothing more will be rented, and it leaves this list once the Hub confirms." : endingWords(machine)}</p>}
-      {machine.end_failed && (
+      <Confirm
+        label="End"
+        disabled={ask.busy}
+        says={
+          order
+            ? `Cancel ${machine.placeholder ? "this order" : `the order for ${machine.name}`}? Nothing more will be rented, and anything it already rented will be ended.`
+            : `End ${it}? What it's working on stops. Results already on this computer stay, anything else on it is deleted.`
+        }
+        yes={order ? "Cancel order" : "End rental"}
+        onYes={() => end(false)}
+      />
+      <Failure error={ask.error} lead={order ? "Couldn't cancel the order" : "Couldn't end the rental"} />
+    </>
+  )
+}
+
+/** Its end on its own page: the button, then what it waits for until the Hub confirms. Nothing here says it's gone until the Hub has. */
+export function End({ machine }: { machine: Machine }) {
+  return (
+    <>
+      <EndButton machine={machine} />
+      {machine.state === "ending" && machine.kind === "rental" && <p>{!machine.rental_id && !machine.ending ? "Shutting down. Nothing more will be rented, and it leaves this list once the Hub confirms." : endingWords(machine)}</p>}
+      {machine.end_failed && machine.kind === "rental" && (
         <div className="failure" role="alert">
           <span>{called(machine)} didn't shut down: {machine.end_failed}</span>
           <span className="remedy">It may still be costing money. Press End to try again.</span>
         </div>
       )}
-      <Failure error={ask.error} lead={order ? "Couldn't cancel the order" : "Couldn't end the rental"} />
     </>
   )
 }

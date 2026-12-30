@@ -10,7 +10,7 @@ import { Failure, useAsk, useCanRent, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
 import { bytes, usdAnHour } from "../format"
 import { nearlyFull } from "./Disk"
-import { End } from "./End"
+import { EndButton } from "./End"
 import { GpuStrip } from "./GpuGauges"
 import { Rent } from "./Rent"
 import { Checks, Spec, useRenderMachines } from "./RenderHere"
@@ -66,7 +66,7 @@ function MachineRow({ machine, now, here, tabbed, project }: { machine: Machine;
         <Link className="more" to={to(`machines/${encodeURIComponent(stableName(machine))}`)}>
           Details
         </Link>
-        {trying && <End machine={machine} />}
+        {machine.kind === "rental" && <EndButton machine={machine} />}
       </Checks>
     </li>
   )
