@@ -161,16 +161,12 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     until("the waiting run's word of it", waits)?;
     runner.run_ok("a render that waits", &["render", "lantern", "--detach"], &user.folder)?;
     let (calcifer, token) = calcifer(&runner)?;
-    let waits = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        let asked = http_client()?.get(format!("{calcifer}/v1/projects/{}", user.id)).bearer_auth(&token).send().await.map_err(|e| failed(e.to_string()))?;
-        let project: Value = asked.json().await.map_err(|e| failed(e.to_string()))?;
-        match &project["queue"][0]["no_machine"]["line"] {
-            Value::String(line) if line.contains(CHANGED) => break,
-            _ if tokio::time::Instant::now() > waits => return Err(failed(format!("the waiting render doesn't say so: {}", project["queue"]))),
-            _ => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
-        }
-    }
+    let asks = http_client()?.get(format!("{calcifer}/v1/projects/{}", user.id)).bearer_auth(&token);
+    let queue = || {
+        let asked = async { asks.try_clone().expect("a request without a body").send().await?.json::<Value>().await };
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(asked)).map(|project| project["queue"].clone()).map_err(|e| failed(e.to_string()))
+    };
+    until("the waiting render's word of it", || Ok(queue()?[0]["no_machine"]["line"].as_str().is_some_and(|line| line.contains(CHANGED))))?;
     let (came_before, found) = (came.load(Ordering::SeqCst), scan_dir_for_plaintext(second.at, user.marker.as_bytes())?);
     if came_before != 0 || !found.is_empty() || made()? {
         return Err(failed(format!("the other machine should have heard nothing: {came_before} connections, {found:?}")));
