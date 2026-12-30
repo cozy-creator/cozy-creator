@@ -122,6 +122,46 @@ async fn not_rendered(film: &Film, name: &str, why: &str) {
     assert!(status.is_success() && !said.contains("run_ms"), "{status} {said}");
 }
 
+/// Two releases of one package on their way at once, neither installed here, and each turn right after the other's: each finds the other's
+/// declaration kept, and both are sent all the same.
+#[test]
+fn two_releases_of_one_package_are_both_sent() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let api = super::migrate_tests::build_test_api(root.path());
+        let dir = root.path().join("harbour");
+        std::fs::create_dir(&dir).unwrap();
+        let at = super::made_new(&api, &dir, "harbour", false).unwrap();
+        let project = api.projects.open(&api, &at).unwrap();
+        let releases = [("1.0.0", "Slow"), ("2.0.0", "Fast")].map(|(release, word)| {
+            let mut other = sharpens(word, 1);
+            other["name"] = json!("other");
+            let film = json!({"name": "film", "module": "reel", "export": "film", "ordinary": true, "tool": {"label": "Film"},
+                "request": {"fields": [{"name": "prompt", "type": "str", "wire": "required"}]}, "result": {"fields": [{"name": "video", "type": {"asset": "video"}}]}});
+            let interface = json!({"format": "cozy.package/1", "package": "acme/reel", "release": release, "functions": [film, other]});
+            let parsed = ::api::interface::Interface::parse(&interface).unwrap();
+            (release, ::api::hub::cards::Card::from_wasm(release.into(), "", "", "", 1, interface, parsed))
+        });
+        project.folder.edit(|written| {
+            for (release, _) in &releases {
+                written.added(&format!("film-{}", &release[..1]), &format!("acme/reel@{release}"), json!({"node_kind": "video", "prompt": "a harbour"}).as_object().unwrap())?;
+            }
+            Ok(())
+        }).unwrap();
+        let (mut declared, mut sent) = (std::collections::HashSet::new(), [false; 2]);
+        for turn in 0..12 {
+            let n = turn % 2;
+            if sent[n] { continue }
+            let (doc, lock, (release, card)) = (super::Doc::load(&project.folder).unwrap(), project.folder.lock().unwrap(), &releases[n]);
+            let i = doc.find(&format!("film-{}", &release[..1])).unwrap();
+            let function = doc.assets[i].tool.as_deref().unwrap().strip_prefix("acme/reel/").map(str::to_owned);
+            let package = super::host::Package::of_card("acme/reel".into(), function, card, false);
+            sent[n] = !super::read_tags(&doc, &project.folder, &lock, i, &package, false, || declared.insert(n));
+        }
+        assert_eq!(sent, [true; 2], "one of them is planned again for ever");
+    });
+}
+
 /// An edit of something that isn't there: a model that declares an edit refuses it, and another leaves it out, says so and renders.
 #[test]
 fn an_edit_of_nothing_is_refused_where_the_model_declares_one() {
