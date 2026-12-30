@@ -12,7 +12,7 @@ import {
 import { compactAutoWords, shapeFallback } from "../cardViewModel"
 import { actionsOn } from "../finished"
 import type { Box } from "../graph"
-import { fieldsOf } from "../controls"
+import { fieldsOf, isEdit } from "../controls"
 import { onlyHere } from "../pageFiles"
 import { lookupTool } from "../autoRoute"
 import { ratioWords } from "../ratios"
@@ -22,7 +22,7 @@ import { percentOf } from "../../panels/format"
 import type { Installing } from "../../panels/machines/activity"
 import { settled } from "../../panels/runs/words"
 import { type NodeState, viewState } from "../StateDot"
-import { aspectOf, displayAspect, HEAD, madeHere, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf, whyFailed } from "../shown"
+import { aspectOf, displayAspect, HEAD, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf, whyFailed } from "../shown"
 import { streamedWords } from "../streamed"
 import { clock, lineAt, mentionsIn } from "../text"
 import { pickedUpscale, versionIn } from "../versions"
@@ -244,7 +244,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   else if (!output && asset?.fields?.character) {
     const count = characterOf(valueIn(view, "character"))?.raws.length
     note = count ? `${count} photo${count === 1 ? "" : "s"}` : "Drop photos here"
-  } else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : store.chatOf(name) ? "Double-click to chat" : "" : ""
+  } else if (!output && !words) note = isEdit(asset) ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : store.chatOf(name) ? "Double-click to chat" : "" : ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)
   const struck = literalWords ? [] : mentionsIn(words).filter((mention) => asset?.missing?.includes(mention) || unused.includes(mention) || store.mentionOf(mention, name)?.gone)
   return {
@@ -255,10 +255,9 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     unseen: asset?.unseen?.length ?? 0, kind, picture: output, references, words, note,
     unused,
     error: view.ui.refused,
-    // A Timeline is no model's: its name and what's in it say what it is.
-    tool: asset?.tool && !madeHere(asset.tool) ? tool ? toolName(tool) : asset.tool : "",
+    tool: asset?.tool && !isEdit(asset) ? tool ? toolName(tool) : asset.tool : "",
     toolFields: tool?.fields,
-    shape: shapeOf(view, tools), from, progress,
+    shape: shapeOf(view, tools), from: isEdit(asset) ? "Timeline" : from, progress,
     duration: shown?.duration_ms ? clock(shown.duration_ms) : "",
     orbit: shown?.field === "video" && !shown.absent && orbitOf(shown) !== null,
     more: !onItsWay && actionsOn(view, tools).length > 0,

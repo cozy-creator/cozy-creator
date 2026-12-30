@@ -66,7 +66,7 @@ import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
 import { counted, pastedAfter, type Pasted, pastedOf } from "./pasted"
 import { chatField, type Turn, turnsOf, wentOn } from "./chat"
-import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
+import { fieldsOf, fullRows, heldTo, isEdit, mainText, startingFields } from "./controls"
 import {
   angleOf,
   baseOf,
@@ -4570,7 +4570,7 @@ export class CanvasStore {
 
   takeToolOff(name: string) {
     const rec = this.get(name)
-    if (!rec?.asset) return
+    if (!rec?.asset || isEdit(rec.asset)) return
     const key = rec.localName
     this.setDrafts(rec.id, EMPTY_NODE_DRAFTS, [])
     void this.keepDrafts(rec.id)
