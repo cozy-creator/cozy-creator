@@ -119,8 +119,8 @@ const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 export function Unopened({ error, gone }: { error?: unknown; gone?: string }) {
   if (gone) return (
     <div>
-      <h2>This project isn't reachable: {gone}</h2>
-      <p>Connect its drive, put its folder back, or open it where it is now.</p>
+      <h2>This project isn't there now: {gone}</h2>
+      <p>If its drive is away, connect it. Otherwise put its folder back, or open it where it is now.</p>
       <AllProjects />
     </div>
   )

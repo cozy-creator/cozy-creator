@@ -1041,7 +1041,7 @@ pub(crate) fn gone(api: &Api, id: &str) -> Option<PathBuf> {
 
 /// What is said of a project whose folder can't be seen: never that it's no project, or none of this computer's.
 fn out_of_reach(path: &FsPath) -> Error {
-    Error::new(Kind::Unavailable, "project_out_of_reach", format!("The project in {} isn't reachable now.", path.display()))
+    Error::new(Kind::Conflict, "project_out_of_reach", format!("The project in {} isn't reachable now.", path.display()))
         .remedy("Connect its drive, or put its folder back. If it's gone for good, remove it from the list under Projects.")
 }
 
@@ -1106,8 +1106,8 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
     }).map(|entry| entry.id.clone()).collect();
     let (mut here, mut gone) = (vec![], vec![]);
     for mut entry in known {
-        match if stuck.contains(&entry.id) { Look::There } else { entry.seen.look(&entry.path) } {
-            Look::Gone => gone.push(entry),
+        match entry.seen.look(&entry.path) {
+            Look::Gone if !stuck.contains(&entry.id) => gone.push(entry),
             look => {
                 entry.away = look == Look::Away;
                 here.push(entry);
@@ -4070,10 +4070,9 @@ async fn delete_project(State(api): State<Arc<Api>>, Path(named): Path<String>) 
 /// it, the project is back. One that is reachable stays listed.
 async fn unlist(State(api): State<Arc<Api>>, Path(named): Path<String>) -> Result<Json<ProjectMoved>, Refusal> {
     let entry = listed_as(&api, named.trim()).map_err(Refusal)?;
-    if !entry.away {
-        return Err(Refusal(Error::new(Kind::Conflict, "project_reachable", format!("{} is reachable again, so it stays on the list.", entry.name))));
-    }
-    let_go(&api, &[(entry.id.clone(), entry.path.clone())]).map_err(Refusal)?;
+    let back = || Refusal(Error::new(Kind::Conflict, "project_reachable", format!("{} is reachable again, so it stays on the list.", entry.name)));
+    if !entry.away { return Err(back()); }
+    if !let_go(&api, &[(entry.id.clone(), entry.path.clone())]).map_err(Refusal)? { return Err(back()); }
     crate::events::project_deleted(&entry.id, &entry.path);
     crate::events::projects_changed();
     Ok(Json(ProjectMoved { id: entry.id, name: entry.name, path: entry.path, trashed: None, kept: vec![] }))

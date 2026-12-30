@@ -6592,8 +6592,8 @@ pub(crate) mod tests {
         assert!(says(&full).contains("os error 28") && says(&short).contains("too little memory"));
     }
 
-    /// A machine stopped as a project rendered, and the project's folder is deleted before the next start: that ends the run's process,
-    /// then erases the records which named it.
+    /// A machine stopped as a project rendered, and the project's folder is deleted before the next start: that ends the run's process.
+    /// The records which named it go only once Calcifer says that the project is gone.
     #[cfg(unix)]
     #[test]
     fn a_start_ends_a_deleted_projects_process_before_its_records_go() {
@@ -6617,6 +6617,8 @@ pub(crate) mod tests {
         fs::remove_dir_all(&view).unwrap();
 
         let service = crate::service::Service::open(&base.join("machine"), &base.join("generations"), 1, store()).unwrap();
+        assert!(!service.engine.read_journal(|journal| journal.project_roots()).unwrap().is_empty());
+        service.engine.forget_gone_projects(Arc::new(|_| true));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !service.engine.read_journal(|journal| journal.project_roots()).unwrap().is_empty() {
             assert!(std::time::Instant::now() < until, "its records stay");

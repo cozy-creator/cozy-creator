@@ -692,7 +692,7 @@ read settles and on `approve`, reading each asset's state, else its newest versi
   page's New alike; there is no other create). `409 project_exists` for a project there, `409 project_not_empty` for encrypted creation in
   a folder with anything in it, `403 project_permission` where it can't be made, `400 project_path` for a relative one; `starter`: it holds
   the starter film. The same `Idempotency-Key` again answers the same ordinary project. Answers `{id, code, path, name, next, said?, recovery_secret?}` and records it in the index as used now. An existing
-  project needs no call here: a route names it, and `404 project_unknown`, `503 project_out_of_reach` (one whose folder can't be seen now, as its
+  project needs no call here: a route names it, and `404 project_unknown`, `409 project_out_of_reach` (one whose folder can't be seen now, as its
   drive is away, naming where it was), `409 project_ambiguous` (a name two projects share, which they never
   do once each is opened here) or `404 project_not_found` (a folder in none) refuse one that names none. A folder of
   files from before `project.db` is imported by the first call that names it, a format 2 one upgraded first, and `GET /v1/projects/{id}` says it in

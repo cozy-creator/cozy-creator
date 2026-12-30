@@ -243,39 +243,56 @@ async fn projects_out_of_reach_stay_listed() {
         rows.sort();
         rows
     };
-    let asked = async |named: &str| crate::project::address(State(api.clone()), Path(named.to_owned())).await.map(|found| found.0.id).map_err(|refused| refused.0.code);
-    let unlist = async |named: &str| crate::project::unlist(State(api.clone()), Path(named.to_owned())).await.map(drop).map_err(|refused| refused.0.code);
+    let asked = async |named: &str| crate::project::address(State(api.clone()), Path(named.to_owned())).await.map(|found| found.0.id).map_err(|refused| refused.0.code.clone());
+    let unlist = async |named: &str| crate::project::unlist(State(api.clone()), Path(named.to_owned())).await.map(drop).map_err(|refused| refused.0.code.clone());
     let away = || Err("project_out_of_reach".to_owned());
     let before = listed().await;
     let id = before[1].2.clone();
     assert_eq!((before.len(), &before[0].0, &before[1].0), (2, &vault.root, &film));
     assert_eq!(unlist("film").await, Err("project_reachable".to_owned()));
 
-    // Not mounted: an empty folder is there, or none.
+    // Not mounted: an empty folder is there, looked at more than once.
     fs::rename(&drive, &aside).unwrap();
-    for empty in [false, true] {
-        if empty { fs::create_dir(&drive).unwrap(); }
+    fs::create_dir(&drive).unwrap();
+    for _ in 0..2 {
         let now = listed().await;
         assert!(now.len() == 2 && now.iter().all(|row| row.1) && now[1].2 == id && now[1].3 == before[1].3, "{now:?}");
         for named in [&id, &before[1].3, "film", &*film.to_string_lossy(), "diary", &*vault.root.to_string_lossy()] { assert_eq!(asked(named).await, away(), "{named}"); }
         assert_eq!(super::super::gone(&api, &id), Some(film.clone()));
         assert!(!super::super::nowhere(api.calcifer.store(), &id) && !super::super::nowhere(api.calcifer.store(), &vault.id));
         let new = serde_json::json!({ "path": film, "unencrypted": true }).to_string();
-        let made = crate::project::open(State(api.clone()), Default::default(), None, Ok(new.into())).await.map(drop).map_err(|refused| refused.0.code);
-        assert_eq!(made, away());
+        let made = crate::project::open(State(api.clone()), Default::default(), None, Ok(new.into())).await.map(drop).map_err(|refused| refused.0.code.clone());
+        assert_eq!(made.unwrap_err(), "project_out_of_reach");
         assert!(!film.exists());
     }
     fs::remove_dir(&drive).unwrap();
     fs::rename(&aside, &drive).unwrap();
     assert_eq!((listed().await, asked("film").await), (before.clone(), Ok(id.clone())));
 
+    // Mounted, and not to be read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |mode| fs::set_permissions(&drive, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        // Root reads it all the same.
+        if fs::read_dir(&drive).is_err() {
+            assert!(listed().await.iter().all(|row| row.1));
+            assert_eq!((asked("film").await, asked("diary").await), (away(), away()));
+        }
+        mode(0o700);
+        assert_eq!(listed().await, before);
+    }
+
     // Off the list, and back once it's opened from its folder.
     fs::rename(&drive, &aside).unwrap();
+    fs::create_dir(&drive).unwrap();
     assert_eq!(unlist("film").await, Ok(()));
     assert_eq!(listed().await.into_iter().map(|row| row.0).collect::<Vec<_>>(), [vault.root.clone()]);
     assert_eq!(asked("film").await, Err("project_unknown".to_owned()));
     // The locked one may be it, for all that can be told now.
     assert!(!super::super::nowhere(api.calcifer.store(), &id));
+    fs::remove_dir(&drive).unwrap();
     fs::rename(&aside, &drive).unwrap();
     assert_eq!(asked(&film.to_string_lossy()).await, Ok(id.clone()));
     assert_eq!(listed().await, before);
