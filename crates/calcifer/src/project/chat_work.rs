@@ -313,7 +313,8 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
             return keep(project, answer, &call.id, did(Did::failed(output, "Not asked again: you said no"))).map(|_| true);
         }
         let takes = wants.takes.values().map(|n| *n as usize).sum();
-        if assistant::unasked(api, project, name, answer, takes)? {
+        // After a no, nothing starts without a yes until they write again.
+        if refused.is_empty() && assistant::unasked(api, project, name, answer, takes)? {
             return match done(api, project, name, answer, call, doing, None, &did).await {
                 // Planned otherwise by now: it's worked out again.
                 Err(error) if matches!(&*error.code, functions::CHANGED | super::PLAN_CHANGED) => Err(Error::new(Kind::Conflict, RACED, error.message.clone())),
@@ -330,8 +331,8 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         return Ok(true);
     }
     if let Some(what) = functions::takes(project, name, &edit_of(project, name, answer)?, &call.name, &arguments)? {
-        // Which one to delete is never guessed. Once they were asked, their model says whether they answered it.
-        if what.does == "delete" && !what.like.is_empty() && !what.asked {
+        // Which one of theirs to delete or to change is never guessed. Once they were asked, their model says whether they answered it.
+        if what.open() {
             return keep(project, answer, &call.id, did(Asked::No.not_done(&what, &[]))).map(|_| true);
         }
         match now.work.asked.get(&call.id) {
@@ -360,7 +361,10 @@ async fn judged(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now)
     let (edit, mut takes) = (edit_of(project, name, answer)?, vec![]);
     for call in now.turn.own().filter(|call| !now.turn.did.contains_key(&call.id)) {
         if let Some(what) = functions::takes(project, name, &edit, &call.name, &Value::String(call.arguments.clone()))? {
-            takes.push((call.id.clone(), what));
+            // One that they're asked about first isn't the model's to judge.
+            if !what.open() {
+                takes.push((call.id.clone(), what));
+            }
         }
     }
     if takes.is_empty() {

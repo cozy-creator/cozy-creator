@@ -393,15 +393,12 @@ fn what_fits_two_boxes_is_asked_first() {
         let did = chat.does("Delete the ferry", &[read("Ferry"), deletes("Ferry")]).await;
         assert_eq!((&*did[1].said, did[1].failed), ("Asks first: it could be Ferry or Ferry_night", true));
         assert!(did[1].output.starts_with("Not deleted: the box Ferry is still there. What the person wrote fits more than one box: Ferry, Ferry_night."), "{}", did[1].output);
-        assert!(chat.judge.heard.lock().unwrap().is_empty(), "no model has a say in that");
-
-        *chat.judge.says.lock().unwrap() = Some(json!([]));
+        chat.does("Never mind", &[read("Ferry")]).await;
         let did = chat.does("Paint the ferry green", &[read("Ferry"), green.clone()]).await;
         assert_eq!(did[1].said, "Asks first: it could be Ferry or Ferry_night");
-        assert!(chat.judge.heard.lock().unwrap()[0].to_string().contains("fits the box Ferry_night as well, so that alone doesn't count"));
+        assert!(chat.judge.heard.lock().unwrap().is_empty(), "no model has a say in that");
         assert_eq!(chat.boxes(), before);
 
-        *chat.judge.says.lock().unwrap() = None;
         let did = chat.does("The ferry in the fog, green please", &[read("Ferry"), green]).await;
         assert_eq!(did[1].said, "Changed Ferry: prompt");
         let changed = chat.boxes();
@@ -2035,7 +2032,7 @@ fn a_canceled_render_lets_its_chat_go_on() {
             assert_eq!((status, &canceled["dropped"]), (200, &json!(["shot_2"])), "{canceled}");
             chat.till(|chat| chat.went_on(&answer)).await;
             let did = chat.turn(&answer).did["call_0"].clone();
-            assert!(did.failed && did.output == "shot_2 was canceled.", "{did:?}");
+            assert!(did.failed && did.output.starts_with("shot_2 was canceled. Don't start it again"), "{did:?}");
             if rewriting {
                 chat.canceled(1).await;
             }
@@ -2469,6 +2466,14 @@ fn the_assistant_writes_and_renders_without_asking_back() {
         }
         let list = told(None);
         assert!(list.contains("<shot_1> (image, take 1, the last made): A fox in snow") && list.contains("<shot_3> (image, take 1): A crow"), "{list}");
+
+        // After a no, not even one take of another box starts without a yes.
+        let call = chat.asked().unwrap().call;
+        assert_eq!(chat.asks(reqwest::Method::POST, "assets/assistant/work", json!({"say": "refuse", "answer": id_of(2), "call": call})).await.0, 200);
+        chat.n = 9;
+        chat.answers_after(Some(2), "", &[("render", json!({"names": ["shot_3"]}))]);
+        chat.till(|chat| chat.asked().is_some()).await;
+        assert_eq!(chat.asked().unwrap().what, "render shot_3");
         chat.api.down().await.unwrap();
     });
 }

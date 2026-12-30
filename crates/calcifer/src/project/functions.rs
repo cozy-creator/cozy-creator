@@ -445,6 +445,11 @@ pub(super) struct Takes {
 }
 
 impl Takes {
+    /// Whether what the person wrote fits other boxes as well and they weren't asked yet which one they mean.
+    pub(super) fn open(&self) -> bool {
+        !self.like.is_empty() && !self.asked
+    }
+
     pub(super) fn said(&self) -> String {
         format!("{} the box {} ({})", self.does, self.name, self.kind)
     }
@@ -940,7 +945,7 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
         match (job.state, job.number) {
             (JobState::Done, Some(number)) => format!("{} take {number} is done.", job.asset),
             (JobState::Done, None) => format!("{}: {}", job.asset, why().unwrap_or_else(|| "it was made already".into())),
-            (JobState::Canceled, _) => format!("{} was canceled.", job.asset),
+            (JobState::Canceled, _) => format!("{} was canceled. Don't start it again unless the person asks for it.", job.asset),
             _ => format!("{} didn't render: {}", job.asset, why().unwrap_or_else(|| "it was never sent".into())),
         }
     };
@@ -1349,7 +1354,11 @@ async fn tool(at: &At<'_>, asked: &str) -> Result<Tool, Error> {
         return Ok(tools.swap_remove(i));
     }
     let near = node::near(&key, tools.iter().map(|tool| tool.id.as_str())).map_or_else(String::new, |near| format!(" Did you mean {near}?"));
-    Err(wrong(format!("There's no tool {asked} here.{near} list_tools says which there are.")))
+    // What it's to make is mostly in the name that was guessed.
+    let kind = ["image", "video", "audio", "text"].into_iter().find(|kind| key.contains(kind));
+    let these: Vec<&str> = tools.iter().filter(|tool| kind == Some(tool.makes.as_str()) && !tool.hidden_in_palette).map(|tool| tool.id.as_str()).collect();
+    let these = if these.is_empty() { String::new() } else { format!(" These make {}: {}.", if kind == Some("text") { "words" } else { kind.unwrap_or_default() }, these.join(", ")) };
+    Err(wrong(format!("There's no tool {asked} here.{near}{these} list_tools says which there are.")))
 }
 
 async fn list_tools(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
