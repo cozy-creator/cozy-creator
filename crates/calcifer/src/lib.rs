@@ -1952,20 +1952,24 @@ impl Calcifer {
                 return Ok(None);
             }
         }
-        let past = lock(&self.past_cancel);
-        if past.contains(id) {
+        // Only a run of Calcifer's own is ever in it. A project's save can take long, and its stop holds up nobody else's.
+        let own = matches!(self.run_store(id.as_str())?, store::RunStore::Maintenance(_));
+        let past = own.then(|| lock(&self.past_cancel));
+        if past.as_ref().is_some_and(|past| past.contains(id)) {
             return Err(Error::Refused(::api::error::Error::conflict("operation_goes_on", "This can't be stopped once it began.")));
         }
+        // Its machine hears it before it's written down: that write may wait for a disk that this very run keeps busy (cl-1906), or for another
+        // program that has the project's file.
+        let there = |row: &Option<RunRow>| row.as_ref().filter(|row| should_stop_at_machine(row.state)).map(|row| row.attempt);
+        let told = there(&self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?);
+        if told.is_some() { self.stop_at_machine(id); }
         let events = self.with_run_store(id.as_str(), |store| store.request_cancel(id.as_str()))?;
         drop(past);
         self.publish(id, events);
         self.wake(id);
         let row = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
-        // Tell the machine immediately in parallel with waking the driver, so a run whose driver is
-        // blocked on attach/send/retry (or a repeated cancel request) still delivers cancel promptly.
-        if row.as_ref().is_some_and(|row| should_stop_at_machine(row.state)) {
-            self.stop_at_machine(id);
-        }
+        // One that was sent meanwhile: its driver may be blocked on attach/send/retry.
+        if there(&row).is_some_and(|attempt| told != Some(attempt)) { self.stop_at_machine(id); }
         Ok(match row {
             Some(row) => Some(self.record(&row)?),
             None => None,
@@ -2575,6 +2579,14 @@ impl Calcifer {
             Ok(events) => self.publish(id, events),
             Err(e) => warn!(run = %id, "{e}"),
         }
+    }
+
+    /// Whether unsent `run` stays with its machine, which can't be reached (`error`, `Machines::reach`'s): it's a call asked on that rental
+    /// (`--on`), and the Hub doesn't say that it ended. Not one that Cozy asked for itself and waits for (`awaited`): that goes on without it.
+    fn stays_there(&self, run: &RunRow, error: &::api::error::Error) -> bool {
+        let rental = |name: &str| self.store.machine(name).ok().flatten().is_some_and(|row| row.kind == ::api::calcifer::MachineKind::Rental);
+        let asked = run.pinned && run.kind == ::api::calcifer::Kind::Call && !lock(&self.awaited).contains_key(&run.id);
+        asked && error.code == machines::UNREACHABLE && run.machine.as_deref().is_some_and(rental)
     }
 
     /// An unsent run whose machine can't take it now (`why`): a call returns to Calcifer's queue (cl-1132); a machine's own job fails
@@ -3282,7 +3294,10 @@ impl Calcifer {
             // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
             Ok(EnhanceOutcome::Skipped { note, .. }) => {
                 let leaves = match api.machines.gone(machine) {
-                    None => Box::pin(api.machines.reach(machine)).await.err().map(|e| format!("{machine} didn't answer ({})", e.message.trim_end_matches('.'))),
+                    None => match Box::pin(api.machines.reach(machine)).await {
+                        Err(e) if self.stays_there(run, &e) => return Ok(true),
+                        reached => reached.err().map(|e| format!("{machine} didn't answer ({})", e.message.trim_end_matches('.'))),
+                    },
                     gone => gone,
                 };
                 if let Some(why) = leaves {
@@ -3541,6 +3556,8 @@ impl Calcifer {
     }
 
     async fn follow_to_end(self: &Arc<Self>, id: &RunId, wake: &Notify) {
+        // Whether the Hub was asked about its rental since that stopped answering.
+        let mut looked = false;
         let mut pause = Pause::default();
         // When its machine began failing it, and how often it has been asked since; an attach that answers doesn't reset it.
         let mut broken: Option<(Instant, u32)> = None;
@@ -3765,6 +3782,21 @@ impl Calcifer {
                 self.left_unsent(&run, &format!("{name} isn't working ({})", broken.message), "machine_broken");
                 continue;
             }
+            // Asked on a rental that doesn't answer, it waits: that may be starting again (cl-1921). The Hub is asked once here; the rental's
+            // own follower goes on asking, and says when it answers or has ended.
+            let silent = self.machines().filter(|machines| run.state == State::Queued && run.pinned && machines.no_answer(&name));
+            looked &= silent.is_some();
+            if let Some(machines) = silent {
+                looked = looked || Box::pin(machines.reach(&name)).await.is_err_and(|e| self.stays_there(&run, &e));
+                if looked {
+                    self.waiting(id, format!("waiting for {name}, which doesn't answer. It may be starting again"));
+                    tokio::select! {
+                        _ = changed.changed() => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
+            }
             let Some(link) = link else {
                 self.waiting(id, format!("waiting for {name} to start up"));
                 tokio::select! {
@@ -3865,7 +3897,9 @@ impl Calcifer {
                         && let Some(machines) = self.machines()
                         && let Err(e) = Box::pin(machines.reach(&name)).await
                     {
-                        self.left_unsent(&run, &format!("{name} didn't answer ({})", e.message.trim_end_matches('.')), "machine_unreachable");
+                        if !self.stays_there(&run, &e) {
+                            self.left_unsent(&run, &format!("{name} didn't answer ({})", e.message.trim_end_matches('.')), "machine_unreachable");
+                        }
                         continue;
                     }
                     let reason = match self.machines() {
