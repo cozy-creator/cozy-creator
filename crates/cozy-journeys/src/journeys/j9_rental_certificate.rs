@@ -21,11 +21,13 @@ const CHANGED: &str = "came back as a new machine";
 async fn hub(says: Arc<Mutex<Value>>) -> Result<String, JourneyError> {
     let listen = TcpListener::bind("127.0.0.1:0").await?;
     let at = format!("http://{}", listen.local_addr()?);
-    let (one, all) = (says.clone(), says);
+    let (one, all, origin, resource) = (says.clone(), says, at.clone(), at.clone());
     let routes = Router::new()
         .route("/v1/rentals", get(move || async move { Json(json!({"rentals": [all.lock().expect("the Hub's word").clone()]})) }))
         .route("/v1/rentals/{id}", get(move || async move { Json(one.lock().expect("the Hub's word").clone()) }))
-        .route("/v1/accounts/current", get(|| async { Json(json!({"name": "a", "user_id": "u", "orgs": []})) }));
+        .route("/v1/accounts/current", get(|| async { Json(json!({"name": "a", "user_id": "u", "orgs": []})) }))
+        .route("/v1/execution-environment", get(move || async move { Json(json!({"environment": {"TENSORHUB_ORIGIN": origin, "TENSORHUB_PUBLIC_ORIGIN": origin}})) }))
+        .route("/.well-known/oauth-protected-resource", get(move || async move { Json(json!({"resource": resource, "authorization_servers": [], "authorization_details_types_supported": []})) }));
     tokio::spawn(async move { axum::serve(listen, routes).await });
     Ok(at)
 }
