@@ -545,7 +545,8 @@ fn what_a_person_typed_in_between_stays() {
         chat.does("Darker", &write("A dark fox.")).await;
         chat.edits("shot_2", json!({"fields": {"prompt": "A dark fox. Bells ring."}})).await;
         let did = chat.does("At night", &write("A fox at night.")).await;
-        assert!(did[1].failed && did[1].output.contains("The person has typed \"Bells ring.\" in prompt of shot_2") && did[1].output.ends_with("A fox at night. Bells ring."), "{}", did[1].output);
+        assert!(did[1].failed && did[1].output.starts_with("Not done: shot_2 is as it was") && did[1].output.contains("The person has typed \"Bells ring.\" in its prompt"), "{}", did[1].output);
+        assert!(!did[1].output.contains("A fox at night"), "what isn't written isn't said as if it were: {}", did[1].output);
         // Called so again, their model is asked, and it knows what would go.
         *chat.judge.says.lock().unwrap() = Some(json!([]));
         let did = chat.does("", &write("A fox at night.")).await;

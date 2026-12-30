@@ -556,12 +556,12 @@ pub(super) fn told_first(project: &Project, chat: &str, question: &str, name: &s
         .or_else(|| if matches!(kind.as_deref(), Some("text" | "audio")) { None } else { told_who(&read, &own, &words.iter().map(|(_, words)| *words).collect::<Vec<_>>(), args.named("name").as_slice()) }))
 }
 
-/// `writes`: boxes, each with a field and its new words.
+/// `writes`: boxes, each with a field and its new words. Those aren't said back to the model: it took them for done (cl-1928).
 fn told_of(folder: &folder::Folder, writes: &[(&Boxed, &str, &str)]) -> Option<Did> {
     writes.iter().find_map(|(held, field, new)| {
         let gone = dropped(folder, held, field, new);
         let quoted = gone.iter().map(|sentence| format!("\"{sentence}\"")).collect::<Vec<_>>().join(" and ");
-        let output = format!("Not done: this call changed nothing. The person has typed {quoted} in {field} of {} since you last wrote it, and what you gave leaves that out. If what they ask for changes that, or they want all of it written anew, call it again just as it is. Else it stays, and {field} is:\n{} {}", held.name, new.trim_end(), gone.join(" "));
+        let output = format!("Not done: {} is as it was, without what you wanted to change. The person has typed {quoted} in its {field} since you last wrote it, and what you gave leaves that out. Call it again with that kept, word for word. Only if what they ask for changes just that, or they want all of it written anew, call it again as it is.", held.name);
         (!gone.is_empty()).then(|| Did::failed(output, format!("Didn't change {}: it would have lost what you typed there", held.name)))
     })
 }
