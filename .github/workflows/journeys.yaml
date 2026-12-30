@@ -77,13 +77,14 @@ on:
         required: false
         default: ""
       build_profile:
-        description: "Cargo build profile when not testing a release binary (release, rc-dev, or debug)"
+        description: "Cargo build profile when not testing a release binary; usual: debug without a GPU, as the RC's own runs, whose cache holds that alone, and rc-dev with one"
         type: choice
         options:
+          - usual
           - rc-dev
           - release
           - debug
-        default: rc-dev
+        default: usual
       candidate_sidecar:
         description: "Optional candidate Strassen sidecar tag (strassen-*) or HTTPS URL to install on the pod via --strassen"
         type: string
@@ -138,7 +139,8 @@ jobs:
           fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             [ -z "$REF" ] || [ "$SCOPE" = cpu ] || { echo "::error::a run with a rented GPU tests the ref it runs on: start it with --ref $REF"; exit 1; }
-            target=$GITHUB_REF_NAME; [ -z "$REF" ] || target=refs/heads/$REF
+            # Its commit now, so that each job tests the same one.
+            target=$GITHUB_REF_NAME; [ -z "$REF" ] || target=$(git ls-remote --exit-code origin "refs/heads/$REF" | cut -f1)
             echo "target_ref=$target" >> "$GITHUB_OUTPUT"
             case "$SCOPE" in
               cpu) echo "run_cpu=true" >> "$GITHUB_OUTPUT"; echo "run_gpu=false" >> "$GITHUB_OUTPUT" ;;
@@ -229,7 +231,7 @@ jobs:
           TAG: ${{ inputs.tag || '' }}
           RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
           RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
-          BUILD_PROFILE: ${{ inputs.build_profile || 'debug' }}
+          BUILD_PROFILE: ${{ inputs.build_profile != 'usual' && inputs.build_profile || 'debug' }}
         run: |
           set -euo pipefail
           CAND_DIR="$RUNNER_TEMP/candidate-bin"
@@ -372,7 +374,7 @@ jobs:
           TAG: ${{ inputs.tag || '' }}
           RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
           RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
-          BUILD_PROFILE: ${{ inputs.build_profile || 'debug' }}
+          BUILD_PROFILE: ${{ inputs.build_profile != 'usual' && inputs.build_profile || 'debug' }}
         run: |
           set -euo pipefail
           CAND_DIR="$RUNNER_TEMP/candidate-bin"
@@ -550,7 +552,7 @@ jobs:
           RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
           RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
           CANDIDATE_SIDECAR: ${{ inputs.candidate_sidecar || '' }}
-          BUILD_PROFILE: ${{ inputs.build_profile || 'rc-dev' }}
+          BUILD_PROFILE: ${{ inputs.build_profile != 'usual' && inputs.build_profile || 'rc-dev' }}
         run: |
           set -euo pipefail
           CAND_DIR="$RUNNER_TEMP/candidate-bin"
