@@ -169,6 +169,26 @@ pub(super) fn typed_on(held: &Boxed, fields: &BTreeMap<String, (Value, Value)>, 
     if found.get(OPEN) == wanted.get(OPEN) {
         return false;
     }
+    // Deleted or closed since: the box is all that still has its words.
+    if found.get(OPEN).and_then(Value::as_str) != open_of(held).map(String::as_str) {
+        return true;
+    }
+    // The box is to say what the draft does that's open then. That can have been written on since, or be gone.
+    if let Some(id) = wanted.get(OPEN).and_then(Value::as_str) {
+        let (mut tool, mut to) = said(held);
+        for (field, (before, after)) in fields.iter().filter(|(field, _)| !OF_BOX.contains(&field.as_str())) {
+            let value = if back { before } else { after }.clone();
+            match field.as_str() {
+                TOOL => tool = value.as_str().map(str::to_owned),
+                _ => drop(to.insert(field.clone(), value)),
+            }
+        }
+        match list(held).into_iter().find(|draft| draft.id == id) {
+            Some(draft) if says(draft.tool.as_deref(), &draft.fields) != says(tool.as_deref(), &to) => return true,
+            None if found.get(KEPT).and_then(|kept| kept.get(id)).is_some() => return true,
+            _ => {}
+        }
+    }
     let own = |field: &str| !OF_BOX.contains(&field) && field != ENHANCED;
     let changed = |(field, (before, after)): (&String, &(Value, Value))| own(field) && held.get(field).unwrap_or(&Value::Null) != if back { after } else { before };
     let as_opened = found.get(OPEN).and_then(Value::as_str).filter(|_| back).and_then(|open| serde_json::from_value::<Draft>(found.get(KEPT)?.get(open)?.clone()).ok());
