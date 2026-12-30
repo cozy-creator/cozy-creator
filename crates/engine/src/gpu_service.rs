@@ -154,6 +154,9 @@ pub(crate) struct GpuConfig {
     /// The folder in memory (`Engine::memory_root`) of encrypted projects' files and of all executors' roots and logs.
     #[serde(default)]
     pub memory_root: Option<PathBuf>,
+    /// The folder of the card's compiled programs and the executors' home, where it isn't the pool's own.
+    #[serde(default)]
+    pub programs_root: Option<PathBuf>,
 }
 impl GpuConfig {
     /// The config, refused when its GPU scope repeats a device.
@@ -2476,10 +2479,14 @@ impl Pool {
         self.memo.as_deref()
     }
 
+    fn programs_root(&self) -> &Path {
+        self.config.programs_root.as_deref().unwrap_or(&self.root)
+    }
+
     /// The kernel store; live executors and kernel boots hold their namespace's lock.
     pub(crate) fn kernel_caches(&self) -> crate::reclaim::KernelCaches {
         crate::reclaim::KernelCaches {
-            root: self.root.join("kernels"),
+            root: self.programs_root().join("kernels"),
         }
     }
     /// GPUs this machine may group.
@@ -3925,7 +3932,7 @@ impl Pool {
                 root: root.clone(),
             };
             let mut seal =
-                Seal::prepare(&self.root, &self.incarnation, "option-b-probe", "")?;
+                Seal::prepare(self.programs_root(), &self.incarnation, "option-b-probe", "")?;
             seal.group = false;
             seal.tensorfs_home = Some(self.store.root().to_path_buf());
             seal.ephemeral_tmp = self.ephemeral_tmp()?;
@@ -6230,7 +6237,7 @@ impl Pool {
                 .or_else(|| self.devices.get(start).map(|d| d.entry.clone()))
                 .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "GPU ordinal out of range"))?
         };
-        let mut seal = Seal::prepare(&self.root, &self.incarnation, &held.record.identity, &device_str)?;
+        let mut seal = Seal::prepare(self.programs_root(), &self.incarnation, &held.record.identity, &device_str)?;
         seal.multi_gpu = self.devices.len() > 1 && degree > 0;
         seal.tensorfs_home = Some(self.store.root().to_path_buf());
         seal.ephemeral_tmp = self.spawner_ctx.ephemeral_tmp()?;
@@ -10939,7 +10946,7 @@ mod option_b_pool_tests {
             let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": functions});
             crate::published::publish_native_generation(&dir.path().join("gens"), Self::GENERATION, "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
             let encrypt = if zero_trace { api::config::EncryptObjects::Ephemeral } else { api::config::EncryptObjects::Off };
-            let service = crate::service::Service::open_with_options(&dir.path().join("exec"), &dir.path().join("gens"), 4, store.clone(), zero_trace, encrypt, false, swap).unwrap();
+            let service = crate::service::Service::open_with_options(&dir.path().join("exec"), &dir.path().join("gens"), 4, store.clone(), zero_trace, encrypt, false, swap, false).unwrap();
             if zero_trace {
                 service.engine.sealed_vault().unwrap().unlock_scope(Self::PROJECT, [0x77; 32], "u").unwrap();
                 (cfg.zero_trace, cfg.ephemeral_root, cfg.memory_root) = (true, Some(service.engine.run_data_root().to_path_buf()), service.engine.memory_root().map(Path::to_path_buf));

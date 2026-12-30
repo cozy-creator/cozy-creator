@@ -111,6 +111,7 @@ impl Service {
             api::config::EncryptObjects::Off,
             false,
             crate::sealed_vault::no_swap,
+            false,
         )
     }
 
@@ -136,6 +137,7 @@ impl Service {
             encrypt_objects,
             register_global_ephemeral,
             crate::sealed_vault::no_swap,
+            false,
         )
     }
 
@@ -148,6 +150,7 @@ impl Service {
         encrypt_objects: api::config::EncryptObjects,
         register_global_ephemeral: bool,
         swap: fn() -> api::machine::Swap,
+        keeps: bool,
     ) -> io::Result<Arc<Self>> {
         if parallelism == 0 {
             return Err(io::Error::new(
@@ -163,6 +166,16 @@ impl Service {
             register_global_ephemeral,
             swap,
         )?;
+        // A machine that keeps projects runs nothing that lies in its folders: what's installed is in memory, and none is at each start.
+        let in_memory = match (keeps, engine.sealed_vault()) {
+            (false, _) => None,
+            (true, None) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "--identity needs encrypted projects (machine.encrypt_objects)")),
+            (true, Some(vault)) => {
+                vault.keep();
+                Some(vault.memory_root().unwrap_or(vault.scratch_root()).join("generations"))
+            }
+        };
+        let generations = in_memory.as_deref().unwrap_or(generations);
         // A completed request does not prove its retained CUDA context ended. A prior
         // machine's executor cannot be adopted (nothing can reach it), so it is ended now
         // and GPU admission stays fenced until its exit is observed.
@@ -674,6 +687,47 @@ impl Service {
         let idle = self.pool().map(|pool| pool.idle_executors().into_iter().flat_map(|(pids, _)| pids).collect()).unwrap_or_default();
         (idle, self.pool().map(|pool| pool.idle_models()).unwrap_or_default())
     }
+    /// Whether what's installed here is gone with each start.
+    fn begins_empty(&self) -> bool {
+        self.engine.sealed_vault().is_some_and(|vault| vault.keeps())
+    }
+
+    /// Keeps the installation `identity` with the project that has it now, encrypted, where installations are gone with each start.
+    pub(crate) fn keep_installed(&self, identity: &str) {
+        let kept = || -> io::Result<()> {
+            let at = self.catalog.directory(identity)?;
+            let mut files = vec![];
+            for name in crate::published::INSTALLED {
+                match std::fs::read(at.join(name)) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    read => files.push((name.to_owned(), read?)),
+                }
+            }
+            self.engine.active_scope()?.keep_package(identity, &files)
+        };
+        if self.begins_empty() {
+            if let Err(error) = kept() {
+                tracing::warn!("a package isn't kept for the next start, and is installed again then: {}", crate::private_io::kind(&error));
+            }
+        }
+    }
+
+    /// Puts back what the project that just opened had installed, before anything of it goes on. What nothing of it names any more goes.
+    pub(crate) fn bring_back_installed(&self) -> io::Result<()> {
+        if !self.begins_empty() {
+            return Ok(());
+        }
+        let scope = self.engine.active_scope()?;
+        let named = self.engine.read_journal(|journal| journal.bound_generations())?;
+        for (identity, files) in scope.kept_packages()? {
+            match named.contains(&identity) {
+                true => crate::published::put_back(&self.catalog, &identity, &files)?,
+                false => scope.drop_package(&identity),
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes projects' own packages that nothing here names any more. One that can't be deleted is the sweep's (`reclaim`).
     fn clear_unnamed_packages(&self) {
         let unnamed = || {
@@ -1536,7 +1590,16 @@ impl Service {
     /// The package `record` runs, as it was found when the run was prepared: dispatch asks no project's folder.
     fn held(&self, record: &Execution) -> io::Result<HeldGeneration> {
         let held = self.retained.lock().unwrap().get(&self.engine.run_key(&record.id)).cloned();
-        held.map_or_else(|| self.catalog.resolve(&record.invocation.generation), Ok)
+        if let Some(held) = held {
+            return Ok(held);
+        }
+        let found = self.catalog.resolve(&record.invocation.generation);
+        if found.is_ok() || !self.begins_empty() {
+            return found;
+        }
+        // Its project opened just now, and what it had installed isn't all back yet.
+        self.bring_back_installed()?;
+        self.catalog.resolve(&record.invocation.generation)
     }
     /// The plan `record` runs: its journaled preparation's, else a weightless call's.
     fn plan(&self, pool: &Pool, record: &Execution) -> io::Result<Plan> {
@@ -1780,7 +1843,7 @@ mod tests {
         for (encrypt, scope, says) in [(api::config::EncryptObjects::Ephemeral, Some("project:a"), ""), (api::config::EncryptObjects::Off, None, WHY)] {
             let dir = tempfile::tempdir().unwrap();
             let store = crate::storage::open(&dir.path().join("store")).unwrap();
-            let service = Service::open_with_options(&dir.path().join("engine"), &dir.path().join("generations"), 1, store, false, encrypt, false, crate::sealed_vault::no_swap).unwrap();
+            let service = Service::open_with_options(&dir.path().join("engine"), &dir.path().join("generations"), 1, store, false, encrypt, false, crate::sealed_vault::no_swap, false).unwrap();
             if let Some(vault) = service.engine.sealed_vault() {
                 vault.unlock_scope("project:a", [1; 32], "actor").unwrap();
             }
@@ -1796,6 +1859,74 @@ mod tests {
                 // What the log says of it, now and when it goes; nothing if empty.
                 assert_eq!(service.waits.lock().unwrap()[&key].1, says);
             });
+        }
+    }
+
+    /// A machine that keeps projects runs nothing that lies in its folders. What a project had installed is back once it's open again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_machine_that_keeps_projects_begins_with_nothing_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("generations");
+        let starts = || {
+            let store = crate::storage::open(&dir.path().join("store")).unwrap();
+            Service::open_with_options(&dir.path().join("engine"), &folder, 1, store, true, api::config::EncryptObjects::Ephemeral, false, crate::sealed_vault::no_swap, true).unwrap()
+        };
+        let opened = |service: &Arc<Service>, project: &str, key: u8| {
+            service.engine.sealed_vault().unwrap().unlock_scope(project, [key; 32], "actor").unwrap();
+        };
+        let interface = serde_json::json!({"format": "cozy.package/1", "package": "acme/tool", "release": "1.0.0", "functions": [{"name": "run", "request": {"fields": []}, "result": {"fields": []}}]});
+        let native = crate::native_executor::NativeExecutor::InProcessWasm { wasm_module: "module.wasm".into(), wasm_sha256: "a".repeat(64) };
+        let publish = |root: &Path, identity: &str, module: &[u8]| {
+            crate::published::publish_native_generation(root, identity, "acme/tool", "1.0.0", &interface, "", &native).unwrap();
+            std::fs::write(root.join(identity).join("module.wasm"), module).unwrap();
+        };
+        let (named, unnamed, planted) = ("1".repeat(32), "2".repeat(32), "3".repeat(32));
+
+        let service = starts();
+        opened(&service, "project:a", 1);
+        crate::sealed_vault::within_scope("project:a".into(), || {
+            for identity in [&named, &unnamed] {
+                publish(service.catalog.root(), identity, b"\0asm as installed");
+                service.keep_installed(identity);
+            }
+            let installed = crate::journal::Installation { actor: "actor".into(), alias: "tool".into(), generation: named.clone(), package: "acme/tool".into(), release: "1.0.0".into(), ..Default::default() };
+            service.engine.bind_installation(installed).unwrap();
+        });
+        assert!(service.catalog.root().starts_with("/dev/shm") && !folder.exists());
+        let words = tensorfs::sha256::hex_digest(b"as installed");
+        service.engine.sealed_vault().unwrap().flush_and_lock_all();
+        drop(service);
+
+        // Whatever lies in its folders by now, the names it had among them.
+        for identity in [&named, &planted] { publish(&folder, identity, b"\0asm planted"); }
+        let service = starts();
+        let there = |identity: &str| service.catalog.resolve(identity).is_ok();
+        assert!(!there(&named) && !there(&planted));
+        // Another project's opening brings back nothing of it.
+        opened(&service, "project:b", 2);
+        crate::sealed_vault::within_scope("project:b".into(), || service.bring_back_installed()).unwrap();
+        assert!(!there(&named));
+        opened(&service, "project:a", 1);
+        crate::sealed_vault::within_scope("project:a".into(), || {
+            service.bring_back_installed().unwrap();
+            assert!(there(&named) && !there(&unnamed) && !there(&planted));
+            assert_eq!(std::fs::read(service.catalog.directory(&named).unwrap().join("module.wasm")).unwrap(), b"\0asm as installed");
+            // What nothing names any more isn't kept for ever.
+            let kept: Vec<String> = service.engine.active_scope().unwrap().kept_packages().unwrap().into_iter().map(|(identity, _)| identity).collect();
+            assert_eq!(kept, [named.clone()]);
+        });
+
+        // On the disk it's encrypted, its name too.
+        let mut at = vec![dir.path().join("engine")];
+        while let Some(folder) = at.pop() {
+            for path in std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()) {
+                if path.is_dir() { at.push(path); continue; }
+                let bytes = std::fs::read(&path).unwrap();
+                for word in [&b"as installed"[..], b"acme/tool", named.as_bytes(), words.as_bytes()] {
+                    assert!(!bytes.windows(word.len()).any(|at| at == word) && !path.to_string_lossy().contains(&named), "{path:?}");
+                }
+            }
         }
     }
 }

@@ -401,7 +401,8 @@ impl InProcessHost {
                 encrypt_objects,
                 false,
                 crate::sealed_vault::swap,
-            )?;
+                false,
+        )?;
             service.configure_store_writer(store_writer.clone());
             let mut service_guard = ServiceGuard(Some(service.clone()));
             crate::objects::restore(&service.engine)?;
@@ -2397,6 +2398,7 @@ impl SealedVaultWorkerServer {
             encrypt_objects,
             false,
             crate::sealed_vault::no_swap,
+            false,
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
         if let (Some(_), Some(vault)) = (&own, service.engine.sealed_vault()) {

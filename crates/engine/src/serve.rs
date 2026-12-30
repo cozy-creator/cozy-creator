@@ -327,12 +327,9 @@ fn run_machine(
         encrypt_objects,
         true,
         crate::sealed_vault::swap,
+        hosted,
     )?;
     service.configure_store_writer(store_writer.clone());
-    if hosted {
-        let needs = || io::Error::new(io::ErrorKind::InvalidInput, "--identity needs encrypted projects (machine.encrypt_objects)");
-        service.engine.sealed_vault().ok_or_else(needs)?.keep();
-    }
     let sealed_boot = service.engine.sealed_vault().is_some();
     if !sealed_boot {
         crate::objects::restore(&service.engine)?;
@@ -457,7 +454,11 @@ fn run_machine(
     boot.at("pool");
     {
         let devices: Vec<String> = gpus.iter().map(|g| g.device_index.to_string()).collect();
-        let home = if zero_trace {
+        // Where nothing that lies in the machine's folders is run: the card's compiled programs begin anew with each start too.
+        let programs = hosted.then(|| service.engine.memory_root().unwrap_or(service.engine.run_data_root()).join("programs"));
+        let home = if let Some(programs) = &programs {
+            programs.join("executor-home")
+        } else if zero_trace {
             service.engine.run_data_root().join("executor-home")
         } else {
             engine.join("executor-home")
@@ -486,6 +487,7 @@ fn run_machine(
             "zero_trace": zero_trace,
             "ephemeral_root": zero_trace.then(|| service.engine.run_data_root().to_path_buf()),
             "memory_root": service.engine.memory_root(),
+            "programs_root": programs,
         });
         let config = serde_json::from_value::<crate::gpu_service::GpuConfig>(config)
             .map_err(io::Error::other)?

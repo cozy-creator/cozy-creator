@@ -53,11 +53,13 @@ const JOURNAL_AAD_DOMAIN: &[u8] = b"cozy-engine-journal/1\0";
 const OBJECT_AAD_DOMAIN: &[u8] = b"cozy-engine-obj/1\0";
 const RESULT_AAD_DOMAIN: &[u8] = b"cozy-engine-res/1\0";
 const PARTIAL_AAD_DOMAIN: &[u8] = b"cozy-engine-part/1\0";
+const PACKAGE_AAD_DOMAIN: &[u8] = b"cozy-engine-pkg/1\0";
 
 const SUB_JOURNAL: &str = "journal";
 const SUB_OBJECTS: &str = "objects";
 const SUB_RESULTS: &str = "results";
 const SUB_PARTIALS: &str = "partials";
+const SUB_PACKAGES: &str = "packages";
 
 const KEYBAG_FILE: &str = "keybag.json";
 const JOURNAL_FILE: &str = "journal.sealed";
@@ -988,6 +990,74 @@ impl UnlockedScope {
             sync_dir(&self.results_dir)?;
         }
         Ok((digest, plaintext_len, format!("results/{filename}")))
+    }
+
+    /// Where the installation `identity` is kept, and its name there.
+    fn package_path(&self, identity: &str) -> (PathBuf, String) {
+        let name = hmac_blob_name(self.key.as_bytes(), &format!("pkg:{identity}"));
+        (self.dir.join(SUB_PACKAGES).join(&name), name)
+    }
+
+    fn package_context<'a>(&'a self, name: &'a str) -> BlobAadContext<'a> {
+        BlobAadContext { domain: PACKAGE_AAD_DOMAIN, scope: &self.scope_id, generation: 1, blob_id: name }
+    }
+
+    /// Keeps the installation `identity`, its `files` by name, for the next start of a machine whose installations lie in memory.
+    pub(crate) fn keep_package(&self, identity: &str, files: &[(String, Vec<u8>)]) -> io::Result<()> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let (path, name) = self.package_path(identity);
+        if path.try_exists()? {
+            return Ok(());
+        }
+        let folder = self.dir.join(SUB_PACKAGES);
+        create_private_dir(&folder)?;
+        let files: Vec<(&str, String)> = files.iter().map(|(name, bytes)| (name.as_str(), STANDARD.encode(bytes))).collect();
+        let plain = Zeroizing::new(serde_json::to_vec(&(identity, files))?);
+        let part = folder.join(format!(".pending-{}", &crate::uuid::simple()[..16]));
+        let written = (|| {
+            let mut file = create_private_file(&part)?;
+            seal_stream(&self.subkey(SUB_PACKAGES)?, self.package_context(&name), Cursor::new(&*plain), &mut file).map_err(vault_io_error)?;
+            file.sync_all()?;
+            fs::rename(&part, &path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&part);
+        }
+        written.and_then(|()| Ok(platform::durable::sync_dir(&folder)?))
+    }
+
+    /// Every installation kept here that opens, as `keep_package` was given it.
+    pub(crate) fn kept_packages(&self) -> io::Result<Vec<(String, Vec<(String, Vec<u8>)>)>> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let key = self.subkey(SUB_PACKAGES)?;
+        let entries = match fs::read_dir(self.dir.join(SUB_PACKAGES)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            entries => entries?,
+        };
+        let mut kept = vec![];
+        for path in entries.flatten().map(|entry| entry.path()) {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            if name.starts_with('.') {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let read = || -> io::Result<(String, Vec<(String, Vec<u8>)>)> {
+                let mut plain = Zeroizing::new(Vec::new());
+                open_stream(&key, self.package_context(name), File::open(&path)?, &mut *plain).map_err(vault_io_error)?;
+                let (identity, files): (String, Vec<(String, String)>) = serde_json::from_slice(&plain)?;
+                let files = files.into_iter().map(|(name, bytes)| Ok((name, STANDARD.decode(bytes).map_err(io::Error::other)?)));
+                Ok((identity, files.collect::<io::Result<_>>()?))
+            };
+            match read() {
+                Ok(package) => kept.push(package),
+                Err(error) => tracing::warn!("a package kept for the next start doesn't open, and is installed again: {}", crate::private_io::kind(&error)),
+            }
+        }
+        Ok(kept)
+    }
+
+    pub(crate) fn drop_package(&self, identity: &str) {
+        let _ = fs::remove_file(self.package_path(identity).0);
     }
 
     /// Opens an encrypted result artifact file as an O(1)-seekable `Part::Encrypted`.

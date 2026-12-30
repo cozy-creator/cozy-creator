@@ -1829,6 +1829,7 @@ impl Publisher {
                 manifest: String::new(),
             })
             .map_err(io_failure)?;
+        service.keep_installed(&installed.generation);
         Ok(installed)
     }
 
@@ -1912,6 +1913,7 @@ impl Publisher {
                 manifest: String::new(),
             })
             .map_err(io_failure)?;
+        service.keep_installed(&installed.generation);
         let unsettled = service
             .engine
             .read_journal(|j| j.unsettled_generations())
@@ -3808,6 +3810,8 @@ fn own_card(builtin: &api::builtins::BuiltinPackage) -> Card {
 const CARD: &str = "release.json";
 /// A package's interface, for its workers.
 pub(crate) const INTERFACE: &str = "interface.json";
+/// All that an installation is, the file that makes it one last.
+pub(crate) const INSTALLED: [&str; 4] = ["module.wasm", CARD, INTERFACE, "generation.json"];
 
 /// The module's SHA-256 (hex) that the install card `bytes` names, if it's of a `.wasm` package.
 pub(crate) fn card_wasm_sha256(bytes: &[u8]) -> Option<String> {
@@ -3838,6 +3842,29 @@ pub(crate) fn card_objects(objects: &crate::objects::Objects, actor: &str, diges
 /// The card kept beside the environment at `generation`, if it's still what its digest says.
 fn kept_card(generation: &Path) -> Option<Card> {
     Card::sent(&fs::read(generation.join(CARD)).ok()?, "").ok()
+}
+
+/// Writes the installation `identity` as a project kept it (`Service::keep_installed`), unless it's there.
+pub(crate) fn put_back(catalog: &crate::catalog::Catalog, identity: &str, files: &[(String, Vec<u8>)]) -> io::Result<()> {
+    let locks = catalog.root().join(".locks");
+    fs::create_dir_all(&locks)?;
+    let lock = File::create(locks.join(format!("{identity}.lock")))?;
+    lock.lock()?;
+    if catalog.resolve(identity).is_ok() {
+        return Ok(());
+    }
+    let at = catalog.root().join(identity);
+    if at.exists() {
+        fs::remove_dir_all(&at)?;
+    }
+    fs::create_dir_all(&at)?;
+    hold_generation(&at).map_err(|(_, why)| io::Error::other(why))?;
+    for name in INSTALLED {
+        if let Some((_, bytes)) = files.iter().find(|(kept, _)| kept == name) {
+            fs::write(at.join(name), bytes)?;
+        }
+    }
+    Ok(())
 }
 
 /// The digest of the checked release in `generation`.
@@ -5680,6 +5707,7 @@ mod tests {
             api::config::EncryptObjects::Ephemeral,
             false,
             crate::sealed_vault::no_swap,
+            false,
         )
         .unwrap();
         let publisher = Publisher::new(Machine::new(local_store, None).unwrap());

@@ -202,6 +202,9 @@ impl Runs {
                 let _ = self.service.engine.reconcile();
                 let _ = crate::objects::restore(&self.service.engine);
                 self.service.engine.finish_purges();
+                if let Err(error) = self.service.bring_back_installed() {
+                    tracing::warn!("what a project had installed here is installed again: {}", crate::private_io::kind(&error));
+                }
                 if let Some(pool) = self.service.pool() {
                     let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(&self.service.engine, Some(scope));
                 }
