@@ -71,13 +71,14 @@ fn default_cozy_req() -> String {
 
 /// One cross-package call declared in `cozy.toml` (`[[calls]]`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CozyTomlCall {
     pub package: String,
     pub function: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<String>,
+    pub release_digest: Option<String>,
     /// Optional function name inside this package that makes the call; if omitted, attached to the first function.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<String>,
@@ -110,11 +111,12 @@ fn default_lock_version() -> u32 {
 
 /// One locked cross-package call entry in `cozy.lock`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockedCall {
     pub package: String,
     pub function: String,
     pub release: String,
-    pub digest: String,
+    pub release_digest: String,
 }
 
 impl CozyLock {
@@ -125,8 +127,8 @@ impl CozyLock {
     pub fn to_canonical_toml(&self) -> String {
         let mut sorted = self.clone();
         sorted.calls.sort_by(|a, b| {
-            (&a.package, &a.function, &a.release, &a.digest)
-                .cmp(&(&b.package, &b.function, &b.release, &b.digest))
+            (&a.package, &a.function, &a.release, &a.release_digest)
+                .cmp(&(&b.package, &b.function, &b.release, &b.release_digest))
         });
         sorted.calls.dedup();
         let mut out = format!(
@@ -138,7 +140,7 @@ impl CozyLock {
             out.push_str(&format!("package = {:?}\n", call.package));
             out.push_str(&format!("function = {:?}\n", call.function));
             out.push_str(&format!("release = {:?}\n", call.release));
-            out.push_str(&format!("digest = {:?}\n", call.digest));
+            out.push_str(&format!("release_digest = {:?}\n", call.release_digest));
         }
         out
     }
@@ -276,16 +278,16 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
             .clone()
             .or_else(|| locked.as_ref().map(|l| l.release.clone()));
         let digest = call
-            .digest
+            .release_digest
             .clone()
-            .or_else(|| locked.as_ref().map(|l| l.digest.clone()));
+            .or_else(|| locked.as_ref().map(|l| l.release_digest.clone()));
         if let (Some(rel), Some(dig)) = (&release, &digest) {
             if lock.find(&call.package, &call.function).is_none() {
                 lock.calls.push(LockedCall {
                     package: call.package.clone(),
                     function: call.function.clone(),
                     release: rel.clone(),
-                    digest: dig.clone(),
+                    release_digest: dig.clone(),
                 });
             }
         }
@@ -296,7 +298,7 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
             call_obj.insert("release".into(), Value::String(rel));
         }
         if let Some(dig) = digest {
-            call_obj.insert("digest".into(), Value::String(dig));
+            call_obj.insert("release_digest".into(), Value::String(dig));
         }
         if let Some(needs_expr) = &call.needs {
             call_obj.insert("needs".into(), Value::String(needs_expr.clone()));
@@ -546,7 +548,7 @@ version = 1
 package = "_/flux.3-klein"
 function = "generate"
 release = "0.14.0"
-digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+release_digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 "#;
 
     #[test]
@@ -577,7 +579,7 @@ digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["release"], "0.14.0");
         assert_eq!(
-            calls[0]["digest"],
+            calls[0]["release_digest"],
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
         assert_eq!(

@@ -3445,7 +3445,7 @@ impl Runs {
             .map(str::to_owned)
             .or_else(|| target.release.clone().filter(|s| !s.trim().is_empty()));
         let pinned_digest = matched_declared_call
-            .and_then(|c| c.get("digest").and_then(Value::as_str))
+            .and_then(|c| c.get("release_digest").and_then(Value::as_str))
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .or_else(|| target.digest.clone().filter(|s| !s.trim().is_empty()));
@@ -5952,7 +5952,7 @@ mod model_need_tests {
                 "result": { "fields": [{ "name": "text", "type": "str" }] },
                 "calls": [
                     { "package": "acme/child-filter", "function": "apply" },
-                    { "package": "acme/remote-pkg", "function": "render", "release": "0.3.0", "digest": format!("sha256:{}", "b".repeat(64)), "schema_hash": "aabbccddeeff0011" },
+                    { "package": "acme/remote-pkg", "function": "render", "release": "0.3.0", "release_digest": format!("sha256:{}", "b".repeat(64)), "schema_hash": "aabbccddeeff0011" },
                     { "package": "_/flux.3-klein", "function": "image", "release": "0.13.2" }
                 ]
             },
