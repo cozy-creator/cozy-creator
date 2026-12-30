@@ -1,6 +1,7 @@
 import { AnimatePresence, m } from "framer-motion"
 import { useEffect, useRef } from "react"
 import { Icon } from "../ui/Icon"
+import { about } from "../panels/format"
 import { POPOVER_TRANSITION } from "../ui/motion"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
@@ -15,14 +16,6 @@ import { valuesOf } from "./shown"
 const SHOWN_MS = 15_000
 /** What's typed settles this long before the estimate is asked again. */
 const SETTLE_MS = 600
-
-/** `about 40 s`, `about 6 min`, `about 1.5 h`: as Calcifer says a time. */
-export function about(ms: number): string {
-  const seconds = ms / 1000
-  if (seconds < 90) return `about ${Math.max(1, Math.round(seconds))} s`
-  if (seconds < 90 * 60) return `about ${Math.round(seconds / 60)} min`
-  return `about ${(seconds / 3600).toFixed(1)} h`
-}
 
 /** Beside Render: how long a render of it runs where it would go now, from 15 s, and Slow here when a rented GPU runs it far faster
  *  (cl-1004). Asked of Calcifer while it shows, and again once what's typed settles, a take lands or the machines change. */

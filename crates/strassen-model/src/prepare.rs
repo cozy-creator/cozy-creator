@@ -7,8 +7,7 @@ use std::sync::Arc;
 use cozy_plugin_spec::{AspectRatio, ModelSpec, PromptInput, StagedMedia};
 use serde_json::Value;
 use strassen::adapter::ModelWorkload;
-use strassen_media::character_picture_size;
-use strassen_media::edit_frame::EditFrame;
+use strassen_media::{character_picture_size, edit_frame::EditFrame, kept_size::{Fit, KeptSize}};
 
 use crate::boundary::BoundaryWirePolicy;
 use crate::ctx::BoundReferenceRecord;
@@ -155,6 +154,8 @@ pub struct ImageDitResolvedLayout {
     pub init_artifact_id: Option<String>,
     pub init_digest: Option<String>,
     pub single_ref_crop_box: Option<(u32, u32, u32, u32)>,
+    /// How the first reference comes in, and how the result goes back to its size (`ImageDitEditFinish`).
+    pub kept_size: Option<KeptSize>,
     pub total_ref_tokens: u32,
 }
 
@@ -193,6 +194,8 @@ pub struct ImageDitRequestInput {
     pub denoise: Option<f64>,
     /// The body sheet of each reference that is a Character's face sheet, in the references' order (`join_character_sheets`).
     pub body_sheets: Vec<Option<StagedMedia>>,
+    /// The result is as large as the edited picture, to the pixel.
+    pub keep_size: bool,
 }
 
 impl ImageDitRequestInput {
@@ -219,6 +222,8 @@ pub struct ImageDitGeometryPolicy<'a> {
     pub inherits_target: bool,
     pub has_edit_target: bool,
     pub fallback_ref_dims: Option<(u32, u32)>,
+    /// How the original brings in a picture whose sides don't fit its steps.
+    pub fit: Fit,
 }
 
 /// Model-specific derived values finalizing a [`PlannedImageDitGeometry`] into
@@ -248,6 +253,7 @@ pub struct PlannedImageDitGeometry {
     pub first_media_dims: Option<(u32, u32)>,
     pub references: Vec<ResolvedImageRef>,
     pub total_ref_tokens: u32,
+    pub kept_size: Option<KeptSize>,
     pub staged_media: Vec<StagedMediaRegistration>,
     pub staged_media_digests: BTreeMap<String, String>,
     pub bound_references: Vec<BoundReferenceRecord>,
@@ -286,7 +292,8 @@ impl PlannedImageDitGeometry {
             has_edit_target: self.has_edit_target,
             edit_frame: self.edit_frame,
             references: self.references, init_artifact_id: self.init_artifact_id,
-            init_digest: self.init_digest, single_ref_crop_box: extras.single_ref_crop_box,
+            init_digest: self.init_digest, single_ref_crop_box: extras.single_ref_crop_box.filter(|_| self.kept_size.is_none()),
+            kept_size: self.kept_size,
             total_ref_tokens: self.total_ref_tokens,
         };
         (layout, summary)
@@ -332,10 +339,17 @@ where
         }
     }
 
-    let (width, height) = policy.canvas.apply_inherited_aspect(
-        policy.model_name, &base, policy.block_inheritance, policy.inherits_target,
-        if input.upscale { None } else { edit_frame }, first_media_dims,
-    )?;
+    // A size, a shape or a frame that the caller names goes first.
+    let keeps = input.keep_size && !base.explicit_dimensions && edit_frame.is_none_or(|frame| frame.is_identity())
+        && policy.has_edit_target && !policy.block_inheritance && !input.upscale && input.init_image.is_none();
+    let kept_size = first_media_dims.filter(|_| keeps).and_then(|size| KeptSize::plan(size, &policy.canvas.makes(), input.megapixels.unwrap_or(0.0), policy.fit));
+    let (width, height) = match kept_size {
+        Some(kept) => kept.canvas,
+        None => policy.canvas.apply_inherited_aspect(
+            policy.model_name, &base, policy.block_inheritance, policy.inherits_target,
+            if input.upscale { None } else { edit_frame }, first_media_dims,
+        )?,
+    };
 
     let default_src = policy.fallback_ref_dims.unwrap_or((width, height));
     let mut resolved_refs = Vec::with_capacity(references.len());
@@ -346,7 +360,8 @@ where
         if let Some(body) = body {
             (src_w, src_h) = character_picture_size((src_w, src_h), probe_staged_image_dims(body).unwrap_or(default_src));
         }
-        let (prep_w, prep_h) = resolve_ref_dims(idx, src_w, src_h, width, height, edit_frame)?;
+        let (read_w, read_h) = kept_size.filter(|_| idx == 0).map_or((src_w, src_h), |kept| kept.given);
+        let (prep_w, prep_h) = resolve_ref_dims(idx, read_w, read_h, width, height, edit_frame)?;
         total_ref_tokens = total_ref_tokens.saturating_add(policy.canvas.token_count(prep_w, prep_h));
         let art_id = format!("{}_{idx}", policy.ref_id_prefix);
         let is_edit = policy.has_edit_target && idx == 0;
@@ -382,7 +397,7 @@ where
     Ok(PlannedImageDitGeometry {
         width, height, patch_px: policy.canvas.patch_px, has_edit_target: policy.has_edit_target,
         explicit_dimensions: base.explicit_dimensions, adjustments: base.adjustments, edit_frame,
-        first_media_dims, references: resolved_refs, total_ref_tokens, staged_media,
+        first_media_dims, references: resolved_refs, total_ref_tokens, kept_size, staged_media,
         staged_media_digests, bound_references, init_artifact_id, init_digest,
     })
 }
@@ -539,6 +554,49 @@ mod tests {
         assert_eq!(take(&mut json!({"steps":null})).unwrap(), None);
     }
 
+    /// An edited picture that keeps its size is brought in as its model's original does. A shape, a size or a frame that the caller names
+    /// goes first, and without an edit there's nothing to keep.
+    #[test]
+    fn an_edit_keeps_its_size_unless_another_is_named() {
+        use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
+
+        let picture = |id: &str, width: u32, height: u32| {
+            let mut item = ResolvedStagedMedia::from_path(id, MediaKind::Image, std::path::PathBuf::from("/virtual/a.png"));
+            (item.width, item.height, item.sha256) = (Some(width), Some(height), Some("a".repeat(64)));
+            let (mut staged, mut media) = (StagedInputs::new(), StagedMedia::new(id).unwrap());
+            staged.insert(item);
+            media.resolve(id, MediaKind::Image, &staged).unwrap();
+            media
+        };
+        let canvas = ImageCanvasSpec { aspect_grid: 32, override_grid: 16, min_side: 64, max_side: 4096, override_max_side: 4096, max_pixels: 4 << 20, patch_px: 16 };
+        let plan = |input: ImageDitRequestInput, has_edit_target: bool, size: (u32, u32), fit: Fit| {
+            let policy = ImageDitGeometryPolicy {
+                model_name: "Test", ref_id_prefix: "ref", init_id_prefix: "init", canvas, block_inheritance: false, inherits_target: has_edit_target, has_edit_target,
+                fallback_ref_dims: None, fit,
+            };
+            let planned = plan_image_dit_geometry(policy, &input, &[picture("img0", size.0, size.1), picture("img1", 700, 500)], (None, None), true, |_, w, h, _, _, _| Ok((w, h))).unwrap();
+            let reads: Vec<_> = planned.references.iter().map(|read| (read.prep_width, read.prep_height)).collect();
+            (planned.kept_size, (planned.width, planned.height), reads)
+        };
+        let keep = || ImageDitRequestInput { keep_size: true, megapixels: Some(1.98), ..Default::default() };
+        let kept = |given: (u32, u32)| Some(KeptSize { source: (1920, 1080), given, canvas: (1920, 1088) });
+        assert_eq!(plan(keep(), true, (1920, 1080), Fit::Margin), (kept((1920, 1088)), (1920, 1088), vec![(1920, 1088), (700, 500)]));
+        assert_eq!(plan(keep(), true, (1920, 1080), Fit::Stretch), (kept((1920, 1080)), (1920, 1088), vec![(1920, 1080), (700, 500)]));
+
+        let square: AspectRatio = serde_json::from_value(json!("1:1")).unwrap();
+        for (input, has_edit_target, size) in [
+            (ImageDitRequestInput { keep_size: false, ..keep() }, true, (1920, 1080)),
+            (keep(), false, (1920, 1080)),
+            (ImageDitRequestInput { aspect_ratio: Some(square), ..keep() }, true, (1920, 1080)),
+            (ImageDitRequestInput { edit_frame: Some(EditFrame::rect(-0.5, 0.0, 2.0, 1.0)), ..keep() }, true, (1920, 1080)),
+            // Larger than the model makes.
+            (keep(), true, (4000, 3000)),
+        ] {
+            let (kept, _, reads) = plan(input, has_edit_target, size, Fit::Margin);
+            assert_eq!((kept, reads[0]), (None, size));
+        }
+    }
+
     #[test]
     fn plan_image_dit_geometry_stages_init_refs_tokens_and_finishes_layout() {
         use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
@@ -571,7 +629,7 @@ mod tests {
         let policy = ImageDitGeometryPolicy {
             model_name: "TestModel", ref_id_prefix: "test_ref", init_id_prefix: "test_init",
             canvas, block_inheritance: false, inherits_target: true, has_edit_target: true,
-            fallback_ref_dims: None,
+            fallback_ref_dims: None, fit: Fit::Stretch,
         };
 
         let planned = plan_image_dit_geometry(

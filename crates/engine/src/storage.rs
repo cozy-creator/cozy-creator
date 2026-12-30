@@ -241,15 +241,55 @@ pub(crate) fn local(store: &Store, model: &str) -> io::Result<Option<Local>> {
 }
 
 /// Names `header` (with its source's model `files`, in lane `lane`) the local model
-/// `local/<name>`: a new commit, replacing what the name held.
+/// `local/<name>`: a new commit, replacing what the name held. It's kept here for good, so what of it is only linked, from the folder of
+/// shared models, is copied in first.
 pub(crate) fn set_local(store: &Store, name: &str, header: &ObjectRef, files: &BTreeMap<String, ObjectRef>, lane: &str) -> io::Result<ObjectRef> {
-    let tree = Tree::of(lane, header.clone(), files).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let tree = store.put_tree(&tree).map_err(io_error)?;
+    set_local_with_room(store, name, header, files, lane, None)
+}
+
+/// Like [`set_local`], asking `room` for model disk headroom for any linked bytes before copying
+/// them in. All objects in the checkpoint's closure and the new commit tree stay held against GC
+/// until `update_ref` commits; if any copy or ref update fails, newly copied own blobs are
+/// immediately reverted so no orphaned copies stay on disk.
+pub(crate) fn set_local_with_room(
+    store: &Store,
+    name: &str,
+    header: &ObjectRef,
+    files: &BTreeMap<String, ObjectRef>,
+    lane: &str,
+    room: Option<&dyn Fn(&[ObjectRef]) -> Result<(), String>>,
+) -> io::Result<ObjectRef> {
     let model = format!("local/{name}");
-    store
+    if !tensorfs::format::model_name(&model) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{model:?} is not org/name")));
+    }
+    let tree_doc = Tree::of(lane, header.clone(), files).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mut closure = store.closure(header).map_err(io_error)?;
+    closure.extend(files.values().cloned());
+    let owned = store.own_objects_with(
+        &closure,
+        |linked| match room {
+            Some(room) => room(linked).map_err(|why| io::Error::new(io::ErrorKind::StorageFull, why)),
+            None => Ok(()),
+        },
+        io_error,
+    )?;
+    let (tree, tree_pin) = store.put_tree_pinned(&tree_doc).map_err(io_error)?;
+    let updated = store
         .update_ref(&model, |_| { let mut model = Model::new(&model); model.add_checkpoint(tree.clone()); Some(model) })
-        .map_err(io_error)?;
-    Ok(tree)
+        .map_err(io_error);
+    match updated {
+        Ok(_) => {
+            owned.commit();
+            drop(tree_pin);
+            Ok(tree)
+        }
+        Err(error) => {
+            drop(tree_pin);
+            drop(owned);
+            Err(error)
+        }
+    }
 }
 
 /// Whether `model` is one of the names this machine's owner gives (`local/<name>`), in any case, as the store reads names.

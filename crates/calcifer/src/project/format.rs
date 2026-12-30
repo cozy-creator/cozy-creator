@@ -76,6 +76,12 @@ pub(crate) struct EnhancedPrompt {
     pub timing_ms: Option<u64>,
     /// Invocation parameters inferred by the enhancer for user-unset inferable fields (`xs-291`).
     pub inferred_params: BTreeMap<String, Value>,
+    /// Semantic reference IDs chosen by the enhancer (`cl-1851`).
+    pub selected_references: Vec<String>,
+    /// Semantic reference IDs omitted by the enhancer (`cl-1851`).
+    pub omitted_references: Vec<String>,
+    /// Semantic reference IDs explicitly pinned by the user (`locked_include: true`, `cl-1851`).
+    pub pinned_references: Vec<String>,
 }
 
 impl EnhancedPrompt {
@@ -123,6 +129,15 @@ impl EnhancedPrompt {
         if !self.inferred_params.is_empty() {
             map.insert("inferred_params".to_owned(), json!(self.inferred_params));
         }
+        if !self.selected_references.is_empty() {
+            map.insert("selected_references".to_owned(), json!(self.selected_references));
+        }
+        if !self.omitted_references.is_empty() {
+            map.insert("omitted_references".to_owned(), json!(self.omitted_references));
+        }
+        if !self.pinned_references.is_empty() {
+            map.insert("pinned_references".to_owned(), json!(self.pinned_references));
+        }
         Value::Object(map)
     }
 }
@@ -132,10 +147,15 @@ const ACTIVE: &str = "active";
 /// `enhanced[model_key].basis`: what the draft was written from (`Doc::basis`).
 const BASIS: &str = "basis";
 
+/// Ends the basis of a box whose megapixels are set by hand. Nobody read those from its words, so given back to Auto it needs another rewrite.
+/// One written before they were set stands: no words differ for them (cl-1806).
+const SIZED: &str = "+sized";
+
 /// Whether a rewrite written from `held` is one of what the box says `now`. One that was saved without a length and sound stands whatever they
 /// are: else finished takes of it would look outdated, and rendered again they'd be other videos (xs-291).
 pub(super) fn basis_holds(held: Option<&str>, now: Option<&str>) -> bool {
-    held == now || held.is_some() && held == now.and_then(|now| Some(now.split_once('+')?.0))
+    let without = |part: &str| now.and_then(|now| Some(now.split_once(part)?.0));
+    held == now || held.is_some() && (held == without("+") || held == without(SIZED))
 }
 
 /// The rewrites somebody sends. A field that this Cozy doesn't know is a slip there, and said.
@@ -284,6 +304,28 @@ fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Resu
                 }
                 _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.inferred_params must be an object or null."))),
             },
+            "selected_references" | "omitted_references" | "pinned_references" => match v {
+                Value::Null => {}
+                Value::Array(items) => {
+                    let target = match k.as_str() {
+                        "selected_references" => &mut ep.selected_references,
+                        "omitted_references" => &mut ep.omitted_references,
+                        _ => &mut ep.pinned_references,
+                    };
+                    for item in items {
+                        let Some(s) = item.as_str().map(str::trim) else {
+                            return Err(invalid(
+                                ENHANCED,
+                                format!("enhanced.{model_key}.{k} must be an array of strings or null."),
+                            ));
+                        };
+                        if !s.is_empty() && !target.iter().any(|held| held == s) {
+                            target.push(s.to_owned());
+                        }
+                    }
+                }
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.{k} must be an array of strings or null."))),
+            },
             // Fields earlier builds stored: pre-#5100 `beats`, and `manual` on a rewrite edited by hand (cl-1476).
             // Ignore and drop them on read so existing projects open cleanly instead of failing `Doc::of`.
             "beats" | "manual" => {}
@@ -384,6 +426,17 @@ fn model_ref_of(entry: &Value) -> Option<String> {
             .map(str::to_owned),
         _ => None,
     }
+}
+
+/// The slots of `callable` that a box's `models` choose for. A slot's own default, which a box may hold too, is no choice.
+pub(crate) fn slots_chosen<'a>(made: &'a Map<String, Value>, callable: &'a api::interface::Callable) -> impl Iterator<Item = &'a str> {
+    let models = made.get("models").and_then(Value::as_object).into_iter().flatten();
+    models.filter_map(|(slot, held)| {
+        let default = callable.models.iter().find(|own| own.param == api::model_ref::slot_leaf(slot)).and_then(|own| own.default.as_deref());
+        let other = held.get("ref").and_then(Value::as_str).is_some_and(|held| default.is_none_or(|default| held != default && default.split_once('@').map(|(model, _)| model) != Some(held)));
+        let lora = held.get("lora").and_then(Value::as_array).is_some_and(|lora| !lora.is_empty());
+        (other || lora).then_some(slot.as_str())
+    })
 }
 
 /// Extracts the explicit primary checkpoint/model reference from a box's `models` field,
@@ -1246,6 +1299,14 @@ impl Doc {
         inputs
     }
 
+    /// [`Self::inputs_of`] for `callable`, with the settings that asset `i`'s models name by themselves (`choices::named`).
+    pub(crate) fn inputs_for(&self, i: usize, callable: &api::interface::Callable) -> Map<String, Value> {
+        let mut inputs = self.inputs_of(i);
+        let named = api::choices::named(callable, slots_chosen(&self.assets[i].made, callable), &inputs);
+        inputs.extend(named);
+        inputs
+    }
+
     /// The Enhanced draft a render of asset `i` sends (text boxes inlined): the one its box shows, written from its Original and
     /// references as they stand now. Else Original's words go.
     pub(crate) fn enhanced_in_force(&self, i: usize, stand: &[Standing]) -> Option<&EnhancedPrompt> {
@@ -1262,7 +1323,7 @@ impl Doc {
     /// each box it mentions numbered as the key numbers it, and what each of those sends now (`reads`).
     /// A rename of a referenced box changes nothing; changing any prompt/setting/model/rewriter
     /// or referenced version/order invalidates the basis (`cl-1425` / `cl-1426`).
-    /// After a `+` stand the length and sound that are set, as a rewrite is written for them too (`basis_holds`, cr-675).
+    /// After a `+` stand the length and sound that are set, as a rewrite is written for them too (`basis_holds`, cr-675), and [`SIZED`].
     pub(crate) fn basis(&self, i: usize, reads: &[ReadNow]) -> Option<String> {
         let asset = &self.assets[i];
         let written = asset.written.as_ref().unwrap_or(&asset.inputs);
@@ -1307,7 +1368,8 @@ impl Doc {
             let value = set(field)?;
             Some(value.as_f64().map_or_else(|| format!("{field}={value}"), |number| format!("{field}={number}")))
         });
-        Some(format!("{}+{}", &digest(&Value::Object(payload))[..BASIS_PART], heard.collect::<Vec<_>>().join(",")))
+        let sized = if set("megapixels").is_some() { SIZED } else { "" };
+        Some(format!("{}+{}{sized}", &digest(&Value::Object(payload))[..BASIS_PART], heard.collect::<Vec<_>>().join(",")))
     }
 
     /// Editable inputs from this frozen document, before binding or text-asset expansion.
@@ -1816,6 +1878,9 @@ impl Doc {
                 prompt: ep.prompt.clone(),
                 negative_prompt: ep.negative_prompt.clone(),
                 inferred_params: ep.inferred_params.clone(),
+                selected_references: ep.selected_references.clone(),
+                omitted_references: ep.omitted_references.clone(),
+                pinned_references: ep.pinned_references.clone(),
                 ..Default::default()
             };
             own.insert(ENHANCED.into(), words.to_value());
@@ -2712,6 +2777,10 @@ mod tests {
         assert!(holds(&unset, &unset) && holds(&silent, &silent));
         assert!(!holds(&silent, &basis(vec![("generate_audio", json!(true))])) && !holds(&silent, &unset) && !holds(&unset, &silent));
         assert!(!holds(&unset, &basis(vec![("hear_source_audio", json!(true))])) && !holds(&unset, &basis(vec![("duration_s", json!(8))])));
+        // Megapixels change no words, but one that was written while they were set by hand hasn't read them (cl-1806).
+        let sized = |megapixels: u32| basis(vec![("megapixels", json!(megapixels))]);
+        assert!(holds(&unset, &sized(4)) && holds(&sized(2), &sized(4)) && !holds(&sized(4), &unset));
+        assert!(!holds(&silent, &sized(4)));
         // Set and unset again, by its other name, and as another kind of number.
         assert_eq!(basis(vec![("generate_audio", Value::Null)]), unset);
         assert_eq!(basis(vec![("duration", json!(15))]), basis(vec![("duration_s", json!(15.0))]));

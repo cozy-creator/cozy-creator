@@ -122,8 +122,8 @@ pub(crate) struct Calcifer {
     /// The runs whose asker waits for their answer here, as a prompt's rewrite, each with the machine it was placed on last (empty: none yet).
     /// One that no machine can run any more is refused, for its asker to go on, and doesn't wait where nobody sees it (cl-1799).
     pub(crate) awaited: Mutex<HashMap<RunId, String>>,
-    /// The searches whose pictures a plan's shot is about to take over (`Taking`).
-    taken: Mutex<HashSet<RunId>>,
+    /// Whose pictures a plan's shot is about to take over (`Taking`).
+    taken: Mutex<Taken>,
     /// While a test holds it, a run is recorded and whoever asked for it hasn't noted that yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) unnoted: Unnoted,
@@ -328,6 +328,10 @@ struct Live {
     attempt: u32,
     /// Monotonic sequence counter for committed `Event::OutputTextDelta` notifications on this run.
     text_seq: u64,
+    /// Whether this unsettled run was submitted as a speculative prompt-enhancement rewrite (`cl-1855`).
+    speculative_rewrite: bool,
+    /// Whether this unsettled run has been granted a GPU on its current machine (`cl-1855`).
+    had_gpu: bool,
 }
 
 impl Live {
@@ -690,10 +694,10 @@ impl Drop for Driving {
 }
 
 /// The machines with a run in `store` not yet settled, and their names for each.
-fn unsettled_by_machine(store: &impl store::RunJournal) -> Result<BTreeMap<String, Vec<String>>, Error> {
+fn unsettled_by_machine(store: &impl store::RunJournal, which: impl Fn(&store::RunRow) -> bool) -> Result<BTreeMap<String, Vec<String>>, Error> {
     let mut machines: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for id in store.unsettled()? {
-        if let Some(row) = store.run(id.as_str())? && let Some(machine) = row.machine.clone() {
+        if let Some(row) = store.run(id.as_str())?.filter(&which) && let Some(machine) = row.machine.clone() {
             machines.entry(machine).or_default().push(row.sent_id().as_str().to_owned());
         }
     }
@@ -704,12 +708,13 @@ fn unsettled_by_machine(store: &impl store::RunJournal) -> Result<BTreeMap<Strin
 /// project's own store, or a lock's transition's (cl-1259), whose journal methods are the same. Its driver let go, its events
 /// published; the machine cancels each when it next answers, before anything else is sent to it. Its numbers.
 macro_rules! cancel_unanswered {
-    ($calcifer:expr, $store:expr, $machine:expr) => {{
-        let (calcifer, store, machine) = ($calcifer, $store, $machine);
+    ($calcifer:expr, $store:expr, $machine:expr) => { cancel_unanswered!($calcifer, $store, $machine, |_: &store::RunRow| true) };
+    ($calcifer:expr, $store:expr, $machine:expr, $which:expr) => {{
+        let (calcifer, store, machine, which) = ($calcifer, $store, $machine, $which);
         let mut canceled = vec![];
         for id in store.unsettled()? {
             let Some(row) = store.run(id.as_str())? else { continue };
-            if row.machine.as_deref() != Some(machine) { continue; }
+            if row.machine.as_deref() != Some(machine) || !which(&row) { continue; }
             let mut events = store.cancel_for_lock(id.as_str())?;
             events.extend(store.cancel_unanswered(id.as_str(), machine, "machine_not_answering", "the project was locked", &|id| calcifer.unkept(id))?);
             if lock(&calcifer.driving).contains_key(&id) { lock(&calcifer.let_go).insert(id.clone()); }
@@ -719,27 +724,44 @@ macro_rules! cancel_unanswered {
     }};
 }
 
-/// Pictures a plan's shot has looked for: they stay until it has them, and go then, whatever became of the search.
-pub(crate) struct Taking(Arc<Calcifer>, std::sync::OnceLock<RunId>);
+/// The searches under way for a plan's shot, and the films of those whose run it doesn't know yet: one may have found somebody by then.
+#[derive(Default)]
+struct Taken {
+    searches: HashSet<RunId>,
+    films: Vec<String>,
+}
+
+impl Taken {
+    fn known(&mut self, film: &str) {
+        if let Some(at) = self.films.iter().position(|one| one == film) { self.films.swap_remove(at); }
+    }
+}
+
+/// Pictures a plan's shot has looked for in `film`: they stay until it has them, and go then, whatever became of the search.
+pub(crate) struct Taking { calcifer: Arc<Calcifer>, film: String, search: std::sync::OnceLock<RunId> }
 
 impl Taking {
-    pub(crate) fn new(calcifer: &Arc<Calcifer>) -> Arc<Self> {
-        Arc::new(Self(calcifer.clone(), Default::default()))
+    /// Before the search is asked for.
+    pub(crate) fn new(calcifer: &Arc<Calcifer>, film: &str) -> Arc<Self> {
+        lock(&calcifer.taken).films.push(film.to_owned());
+        Arc::new(Self { calcifer: calcifer.clone(), film: film.to_owned(), search: Default::default() })
     }
 
     pub(crate) fn began(&self, search: &RunId) {
-        lock(&self.0.taken).insert(search.clone());
-        let _ = self.1.set(search.clone());
+        if self.search.set(search.clone()).is_err() { return }
+        let mut taken = lock(&self.calcifer.taken);
+        taken.searches.insert(search.clone());
+        taken.known(&self.film);
     }
 }
 
 impl Drop for Taking {
     fn drop(&mut self) {
-        let Some(search) = self.1.get() else { return };
-        lock(&self.0.taken).remove(search);
+        let Some(search) = self.search.get() else { return lock(&self.calcifer.taken).known(&self.film) };
+        lock(&self.calcifer.taken).searches.remove(search);
         // What lands later goes as it lands (`found_late`).
-        let found = self.0.with_run_store(search.as_str(), |store| store.run(search.as_str())).ok().flatten();
-        found.filter(|run| run.state == State::Settled).iter().for_each(|run| self.0.forget_pictures(run));
+        let found = self.calcifer.with_run_store(search.as_str(), |store| store.run(search.as_str())).ok().flatten();
+        found.filter(|run| run.state == State::Settled).iter().for_each(|run| self.calcifer.forget_pictures(run));
     }
 }
 
@@ -1538,7 +1560,8 @@ impl Calcifer {
     /// Existing accepted work can settle after viewing closes. This never
     /// constructs a public run response or admits another execution.
     /// Ends `project`'s runs their machines haven't begun, as its vault locks past its deadline (cl-1082): each in one guarded
-    /// transaction (`Store::end_unstarted`), so a run begun meanwhile is never touched.
+    /// transaction (`Store::end_unstarted`), so a run begun meanwhile is never touched. A rewrite made ahead that stands in line on its
+    /// machine, begun there or not, is told to stop as an explicit lock tells a render (cl-1855).
     pub(crate) fn end_unstarted(&self, project: &str) -> Result<Vec<u64>, Error> {
         let Some(owner) = self.owner_of(project) else { return Ok(vec![]) };
         let store = owner.store()?;
@@ -1549,6 +1572,12 @@ impl Calcifer {
             self.publish(&id, events);
             self.wake(&id);
             if let Some(row) = store.run(id.as_str())? { ended.push(row.number); }
+        }
+        for id in store.unsettled()? {
+            let Some(row) = store.run(id.as_str())?.filter(|row| self.rewrite_in_line(row)) else { continue };
+            self.publish(&id, store.cancel_for_lock(id.as_str())?);
+            self.wake(&id);
+            ended.push(row.number);
         }
         Ok(ended)
     }
@@ -1568,17 +1597,17 @@ impl Calcifer {
 
     /// Whether `project` has a run on `machine` not yet settled.
     pub(crate) fn unsettled_on(&self, project: &str, machine: &str) -> Result<bool, Error> {
-        Ok(self.unsettled_by_machine(project)?.contains_key(machine))
+        Ok(self.unsettled_by_machine(project, |_| true)?.contains_key(machine))
     }
 
     /// [`Self::unsettled_on`] inside a lock's own transition, through its store (`cancel_unanswered_sealing`).
     pub(crate) fn unsettled_on_sealing(&self, store: &crate::project::journal::SealingStore<'_>, machine: &str) -> Result<bool, Error> {
-        Ok(unsettled_by_machine(store)?.contains_key(machine))
+        Ok(unsettled_by_machine(store, |_| true)?.contains_key(machine))
     }
 
     /// The machines with runs of `project` not yet settled, and their names for each.
-    pub(crate) fn unsettled_by_machine(&self, project: &str) -> Result<BTreeMap<String, Vec<String>>, Error> {
-        self.owner_of(project).map_or(Ok(BTreeMap::new()), |owner| unsettled_by_machine(&owner.store()?))
+    pub(crate) fn unsettled_by_machine(&self, project: &str, which: impl Fn(&store::RunRow) -> bool) -> Result<BTreeMap<String, Vec<String>>, Error> {
+        self.owner_of(project).map_or(Ok(BTreeMap::new()), |owner| unsettled_by_machine(&owner.store()?, which))
     }
 
     /// Whether a run of `project` is driven here still, other than those a lock let go of (`cancel_unanswered_for_lock`).
@@ -1588,10 +1617,10 @@ impl Calcifer {
 
     /// A lock ends `project`'s runs on `machine`, which doesn't answer (cl-1064): each settles here as canceled, never waiting for
     /// it; the machine cancels them when it next answers, before anything else is sent to it.
-    pub(crate) fn cancel_unanswered_for_lock(&self, project: &str, machine: &str) -> Result<Vec<u64>, Error> {
+    pub(crate) fn cancel_unanswered_for_lock(&self, project: &str, machine: &str, which: impl Fn(&store::RunRow) -> bool) -> Result<Vec<u64>, Error> {
         let Some(owner) = self.owner_of(project) else { return Ok(vec![]) };
         let store = owner.store()?;
-        cancel_unanswered!(self, &store, machine)
+        cancel_unanswered!(self, &store, machine, which)
     }
 
     /// [`Self::cancel_unanswered_for_lock`] inside the lock's own transition (`vault::close`), through its store: the project's
@@ -2068,6 +2097,9 @@ impl Calcifer {
         run.display_label = display_label::for_run(run.kind, &run.target, self.packages().as_deref());
         if let Some(machine) = &run.machine { run.machine = Some(self.machine_name_now(machine)); }
         let owned=match &journal {store::RunStore::Project(store)=>row.owner==store.project_id(),store::RunStore::Maintenance(_)=>true};
+        if owned && let Some(label) = self.api().and_then(|api| api.enhancer.run_display_label(&row.id)) {
+            run.display_label = label;
+        }
         if let Some((id, name)) = project_of(row) {
             (run.project_id, run.project) = (Some(id), Some(name));
         }
@@ -2119,7 +2151,6 @@ impl Calcifer {
             .and_then(|r| r.liveness.as_ref())?;
         report.is_stalled().then(|| Stalled {
             since_ms: report.since_ms,
-            usd_micros_per_hour: self.machines().and_then(|machines| machines.hourly(&machine)),
             machine,
         })
     }
@@ -2142,7 +2173,7 @@ impl Calcifer {
         self.opened_ms.store(store::now_ms(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Says once, on its record, that a run stopped moving: where, and what that costs. The run
+    /// Says once, on its record, that a run stopped moving, and where. The run
     /// goes on: only its owner ends it. False when no run is unsettled, Calcifer's own or an open project's, so none can stall.
     pub(crate) fn notice_stalled(&self) -> bool {
         let Ok(unsettled) = self.each_store(|store| store.unsettled()).map(|lists| lists.into_iter().flatten().collect::<Vec<_>>()) else { return true };
@@ -2154,16 +2185,15 @@ impl Calcifer {
             if run.warnings.iter().any(|warning| warning.code == "no_progress") {
                 continue;
             }
-            let rate = stalled.usd_micros_per_hour.map_or(String::new(), |micros| format!(", which costs {}/h", ::api::calcifer::usd_an_hour(micros)));
             let minutes = (store::now_ms() - stalled.since_ms) / 60_000;
             let warning = Warning {
                 code: "no_progress".into(),
                 message: format!(
-                    "Run {} hasn't made progress for {minutes}m on {}{rate}. It keeps running until you cancel it.",
+                    "Run {} hasn't made progress for {minutes}m on {}. It keeps running until you cancel it.",
                     run.name, stalled.machine
                 ),
             };
-            warn!(run = %id, "no progress for {minutes}m on {}{rate}", stalled.machine);
+            warn!(run = %id, "no progress for {minutes}m on {}", stalled.machine);
             if let Err(e) = self.warn(&id, &warning) {
                 warn!(run = %id, "{e}");
             }
@@ -2728,12 +2758,14 @@ impl Calcifer {
     }
 
     /// The run waits no longer: its record says so, and its followers hear an empty reason.
-    fn not_waiting(&self, id: &RunId) {
+    fn not_waiting(&self, id: &RunId) -> bool {
         let cleared = lock(&self.live).get_mut(id).filter(|live| !self.waits_for_its_project(id, live)).and_then(Live::waits_no_more);
         if cleared.is_some() {
             let reason = String::new();
             let _ = self.events.send((id.clone(), Event::Waiting { reason, gpus: None }));
+            return true;
         }
+        false
     }
 
     pub(crate) fn waiting(&self, id: &RunId, reason: String) {
@@ -3066,6 +3098,27 @@ impl Calcifer {
         lock(&self.live).get(id).map(|l| l.gpu_indices.clone()).unwrap_or_default()
     }
 
+    pub(crate) fn mark_speculative_rewrite(&self, id: &RunId) {
+        lock(&self.live).entry(id.clone()).or_default().speculative_rewrite = true;
+    }
+
+    pub(crate) fn is_speculative_rewrite(&self, id: &RunId) -> bool {
+        lock(&self.live)
+            .get(id)
+            .is_some_and(|l| l.speculative_rewrite)
+    }
+
+    /// Whether `row` is a rewrite made ahead that has no GPU yet: its machine may have begun it, but it only stands in line there.
+    pub(crate) fn rewrite_in_line(&self, row: &store::RunRow) -> bool {
+        !self.had_gpu(&row.id) && self.machines().is_some_and(|machines| machines.is_speculative_rewrite(row))
+    }
+
+    pub(crate) fn had_gpu(&self, id: &RunId) -> bool {
+        lock(&self.live)
+            .get(id)
+            .is_some_and(|l| l.had_gpu || l.width > 0 || !l.gpu_indices.is_empty())
+    }
+
     /// Real allocated GPU width for an unsettled run from live `GpuAllocation` / `RunState` events
     /// or its machine's latest `StatusFrame`.
     fn live_gpu_width(&self, run: &Run) -> Option<u32> {
@@ -3213,19 +3266,16 @@ impl Calcifer {
             self.publish(id, events);
             Ok(true)
         };
-        let (payload, level, said) = match outcome {
+        let (payload, spec_inputs, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
-                let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
-                let payload = unwritten.payload(run, &made.prompt, &made.params).map(|(payload, typed, applied)| {
-                    if !applied.is_empty() {
-                        let summary: Vec<String> = applied.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                        said = format!("{said} Inferred params: {}.", summary.join(", "));
+                match unwritten.apply_plan(run, &made) {
+                    Some(applied) => {
+                        let said = applied.said(&made);
+                        let (payload, spec_inputs) = applied.told_in(&mut asked);
+                        (Some(payload), spec_inputs, "info", said)
                     }
-                    asked.typed = typed;
-                    asked.inferred_params = applied;
-                    payload
-                });
-                (payload, "info", said)
+                    None => (None, None, "warning", runs::UNFIT.into()),
+                }
             }
             // More to download than its person agreed to, as its machine says, and how to agree.
             Ok(EnhanceOutcome::Skipped { unagreed: Some(error), .. }) => return ends(&error, error.message.clone()),
@@ -3239,20 +3289,25 @@ impl Calcifer {
                     self.requeue(id, &why, true);
                     return Ok(true);
                 }
-                (None, "warning", note)
+                (None, None, "warning", note)
             }
             Ok(EnhanceOutcome::Unwritten(error)) => {
                 let why = error.remedy.as_deref().unwrap_or_default();
                 return ends(&error, format!("{} {why} Run it again, or with --no-enhance to send your prompt as you wrote it.", error.message));
             }
-            Ok(EnhanceOutcome::Off) => (None, "info", "Prompt used as written.".into()),
+            Ok(EnhanceOutcome::Canceled { note }) => (None, None, "warning", note),
+            Ok(EnhanceOutcome::Off) => (None, None, "info", "Prompt used as written.".into()),
             // Only Calcifer's stop.
             Err(_) => {
                 wake.notified().await;
                 return Ok(true);
             }
         };
-        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, runs::Prompt { unwritten: None, asked, goes }.job(), level, &said))?;
+        // The rewrite chose what they're for, or it stays at its default.
+        let sent = payload.as_ref().or(run.spec.payload.as_ref()).and_then(|sent| serde_json::from_str(sent.get()).ok()).unwrap_or_default();
+        let unused = unwritten.chosen.iter().filter_map(|choice| choice.unused(&sent)).map(|unused| ("warning", unused));
+        let said: Vec<(&str, String)> = std::iter::once((level, said)).chain(unused).collect();
+        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, spec_inputs, runs::Prompt { unwritten: None, asked, goes }.job(), &said))?;
         self.publish(id, noted);
         Ok(true)
     }
@@ -4215,7 +4270,7 @@ impl Calcifer {
         self.follow(run, machine, stream, link, wake, canceled, state_now).await
     }
 
-    /// Sends `run`, and every other run of its batch its machine hasn't accepted (`Store::batched`), under the machine's send lock
+    /// Sends `run`, and every other run of its batch that's ready and not sent yet (`Store::batched`), under the machine's send lock
     /// the caller holds: in one admission (`POST /v1/runs/batch`), so it packs them together as its estimate quoted them (cl-816). A
     /// run alone is a batch of one; an update goes alone, by `POST /v1/runs`. Another run whose inputs or spec fail is left to its own
     /// driver. Its own state; none when another driver sent it meanwhile, or a cancel won.
@@ -4506,27 +4561,38 @@ impl Calcifer {
                     }
                 }
                 Frame::Gpu(gpu) => {
-                    let gpus_changed = {
+                    let (gpus_changed, granted) = {
                         let mut live = lock(&self.live);
                         let live = live.entry(id.clone()).or_default();
                         let mut changed = false;
+                        let mut granted = false;
                         if gpu.state == "grant" {
                             let width = if gpu.width > 0 { gpu.width } else { u32::try_from(gpu.gpus.len()).unwrap_or(0) };
-                            if width > 0 { live.width = width; }
-                            if !gpu.gpus.is_empty() && live.gpu_indices != gpu.gpus {
-                                live.gpu_indices = gpu.gpus.clone();
-                                changed = true;
+                            if width > 0 {
+                                granted = live.width == 0;
+                                live.width = width;
+                                live.had_gpu = true;
+                            }
+                            if !gpu.gpus.is_empty() {
+                                live.had_gpu = true;
+                                if live.gpu_indices != gpu.gpus {
+                                    live.gpu_indices = gpu.gpus.clone();
+                                    changed = true;
+                                    granted = true;
+                                }
                             }
                         }
                         if let Some(clock) = live.clock.as_mut() {
                             clock.has_gpus();
                         }
-                        changed
+                        (changed, granted)
                     };
                     if gpus_changed {
                         self.machine_changed();
                     }
-                    self.not_waiting(id)
+                    if !self.not_waiting(id) && granted {
+                        let _ = self.events.send((id.clone(), Event::Waiting { reason: String::new(), gpus: None }));
+                    }
                 }
                 Frame::OutputTextDelta(delta) | Frame::ReasoningTextDelta(delta) => {
                     let thinking = delta.kind == ::api::machine::REASONING_TEXT_DELTA;
@@ -4583,6 +4649,7 @@ impl Calcifer {
                         let entry = live.entry(id.clone()).or_default();
                         entry.place = state.place;
                         if !state.gpus.is_empty() {
+                            entry.had_gpu = true;
                             if let Ok(width) = u32::try_from(state.gpus.len()) {
                                 entry.width = width;
                             }
@@ -4655,6 +4722,7 @@ impl Calcifer {
                                 live.clock = None;
                                 live.width = 0;
                                 live.gpu_indices.clear();
+                                live.had_gpu = false;
                             }
                             self.publish(id, events);
                             return Ok(());
@@ -5325,7 +5393,10 @@ impl Calcifer {
 
     /// Something of `run` has landed. A picture that was found for a shot goes at once if the shot has ended meanwhile: nobody else lets it go.
     pub(crate) fn found_late(&self, run: &RunRow) {
-        let Some(film) = self.searched_film(run).filter(|_| !lock(&self.taken).contains(&run.id)) else { return };
+        let Some(film) = self.searched_film(run) else { return };
+        let taken = lock(&self.taken);
+        if taken.searches.contains(&run.id) || taken.films.contains(&film) { return }
+        drop(taken);
         let Ok(unsettled) = self.with_run_store(run.id.as_str(), |store| store.unsettled()) else { return };
         let its = |id: &RunId| {
             let shot = self.with_run_store(id.as_str(), |store| store.run(id.as_str())).ok().flatten();

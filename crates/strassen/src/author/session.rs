@@ -2544,8 +2544,8 @@ impl AuthorSession {
 
     /// Whether all that `graph` reads or makes where it lies can be on the card for the whole run, as it is in `on_card`, and
     /// the tensors beside its plan then: if nothing that travels is in RAM, as bringing it back costs a step more than it
-    /// gains, and all of it has room beside the smallest plan. Where less than a block lacks by the count, only a try tells
-    /// whether it does.
+    /// gains, all of it has room beside the smallest plan, and the step doesn't lose its second slot by it. Where less than a
+    /// block lacks by the count, only a try tells whether it does.
     fn can_stay(
         &mut self,
         graph: &OpGraph,
@@ -2573,6 +2573,27 @@ impl AuthorSession {
         let room = self.backend.room().unwrap_or(u64::MAX);
         let nearly = needs < room.saturating_add(ladder.largest_block());
         tracing::info!(needs_mib = needs >> 20, room_mib = room >> 20, nearly, "room for all of it beside the smallest plan");
+        // With room for one slot the card waits for each block it copies. If blocks that bring their own along leave room for two, that
+        // is faster. A block of leeway, as less may be free than was counted, and nobody's RAM is taken for it. Moving costs 0.3 s a GB
+        // once, and a step wins 0.007 to 0.05 s for each GB it copies, the least on a slow card: few steps don't earn it back (cr-808).
+        const MOVING_COSTS: u64 = 40;
+        let ahead = |ladder: &PlanLadder, taken: u64| Some(ladder.start(room.saturating_sub(taken), None)).filter(|&at| ladder.copies_ahead(at));
+        if !graph.travels.is_empty() && ahead(ladder, kept.saturating_add(ladder.largest_block())).is_none() {
+            let beside = self.backend.kept_bytes(&tensors_of(inputs), &planned_tensors(graph, inputs)).saturating_add(surviving_bytes(graph, output_bindings));
+            if let Ok((with_blocks, ..)) = self.resolve_beside(graph, self.steps_own(graph, inputs))
+                && let Some(at) = ahead(&with_blocks.ladder, beside)
+            {
+                let plan = with_blocks.ladder.plan(at)?;
+                let away = graph.travels.keys().filter(|&&val| plan.away(graph, val)).filter_map(|&val| graph.value_desc(val)?.byte_len().ok()).sum::<u64>();
+                let wins = compiled.ladder.plan(compiled.ladder.last())?.bytes_moved_per_step.saturating_mul(self.spec.hw_budget.steps as u64);
+                let pays = wins >= away.saturating_mul(MOVING_COSTS);
+                let has_ram = pays && self.backend.tensor_store().has_free_ram_for(away);
+                tracing::info!(away_mib = away >> 20, pays, has_ram, "beside all of it a step has room for one slot, and with its blocks for two");
+                if has_ram {
+                    return Ok((false, 0));
+                }
+            }
+        }
         Ok((needs <= room || nearly && self.backend.refused_beside.is_none_or(|refused| kept < refused), kept))
     }
 
@@ -3002,24 +3023,25 @@ mod tests {
         assert!((all..all + (8 << 20)).contains(&adapted), "adapted experts stay, and count once: {adapted} for {all}");
     }
 
-    /// Two blocks whose attention reads keys and values of 8,192 rows that travel with their block, with room for all beside; the
-    /// shape of each, and the weights.
-    fn two_blocks_that_read_kept_rows() -> (OpGraph, TensorDesc, Arc<CheckpointWeightStore>) {
+    /// Blocks whose attention reads keys and values of 8,192 rows that travel with their block, with room for all beside; the shape
+    /// of each, and the weights.
+    fn blocks_that_read_kept_rows(blocks: usize) -> (OpGraph, TensorDesc, Arc<CheckpointWeightStore>) {
         use crate::exec::graph::{AttentionMask, AttentionParams};
         const ROWS: usize = 8192;
         const HIDDEN: usize = 128;
         let store = Arc::new(CheckpointWeightStore::new());
         for name in ["to_q", "to_k", "to_v", "to_out"] {
-            for i in 0..2 {
+            for i in 0..blocks {
                 let key = format!("blocks.{i}.{name}.weight");
                 store.insert_f32("model", key, [HIDDEN, HIDDEN], &vec![0.0; HIDDEN * HIDDEN]).unwrap();
             }
         }
         let kept = TensorDesc::contiguous([1, ROWS, 4, HIDDEN / 4], crate::DType::F32);
         let x = TensorDesc::contiguous([ROWS, HIDDEN], crate::DType::F32);
-        let inputs = [("x", x), ("k0", kept.clone()), ("v0", kept.clone()), ("k1", kept.clone()), ("v1", kept.clone())];
+        let names: Vec<String> = (0..blocks).flat_map(|i| [format!("k{i}"), format!("v{i}")]).collect();
+        let inputs: Vec<(&str, TensorDesc)> = std::iter::once(("x", x)).chain(names.iter().map(|name| (name.as_str(), kept.clone()))).collect();
         let graph = Net::record(&inputs, &store, |net, xs| {
-            (0..2).try_fold(xs[0], |x, i| {
+            (0..blocks).try_fold(xs[0], |x, i| {
                 net.block(i, "blocks", |net| {
                     let split = |name: &str| net.reshape(net.linear(name, x, HIDDEN)?, [1, ROWS, 4, HIDDEN / 4]);
                     let k = net.concat(&[xs[1 + 2 * i], split("to_k")?], 1)?;
@@ -3036,11 +3058,44 @@ mod tests {
         (graph.with_in_place(read).with_room_beside(), kept, store)
     }
 
+    /// All keys and values stay on the card only if the step still copies a block while it computes the one before: with room for one
+    /// slot beside them they go with their blocks, which leaves room for two (cr-808). Not if an idle model had to give its RAM for that.
+    #[test]
+    fn keys_and_values_dont_take_the_second_slot() {
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (graph, kept, store) = blocks_that_read_kept_rows(6);
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2000));
+        session.rebind_weights(store);
+        let ram = varena::PinnedHostBudget::with_limit(48 << 20);
+        ram.asks_idle(|_, _| _ = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        session.backend_mut().tensor_store_and_engine_mut().0.set_host_ram_budget(Arc::clone(&ram));
+        let tensors = [(); 12].map(|()| session.backend_mut().import_tensor(kept.clone(), &vec![0; 4 << 20]).unwrap());
+        let inputs: BTreeMap<_, _> = graph.inputs[1..].iter().copied().zip(tensors.map(ExecInput::DeviceDirect)).collect();
+        let on_card = graph.clone().with_all_beside();
+        let ladder = session.resolve_compiled(&on_card).unwrap().0.ladder.clone();
+        let beside = session.backend().kept_bytes(&tensors_of(&inputs), &BTreeSet::new());
+        let two_slots = (0..=ladder.last()).rev().find(|&at| ladder.copies_ahead(at)).unwrap();
+        let [one_slot, two_slots] = [ladder.last(), two_slots].map(|at| ladder.taken(at) + beside);
+        assert!(one_slot < two_slots);
+        let mut stays = |room: u64| {
+            session.backend_mut().config_mut().oom_limit_bytes = Some(room);
+            session.can_stay(&graph, &on_card, &inputs, &BTreeMap::new()).unwrap().0
+        };
+        assert!(!stays(one_slot) && !stays(two_slots - 1), "one slot beside them");
+        assert!(stays(two_slots + ladder.largest_block()), "two, and a block of leeway");
+        let idle = ram.try_reserve(48 << 20).unwrap();
+        assert!(stays(one_slot) && ASKED.load(std::sync::atomic::Ordering::Relaxed) == 0, "an idle model has the RAM, and keeps it");
+        drop(idle);
+        assert!(!stays(one_slot));
+        session.spec.hw_budget.steps = 4;
+        assert!(session.can_stay(&graph, &on_card, &inputs, &BTreeMap::new()).unwrap().0, "four steps don't earn the moving back");
+    }
+
     /// With all it reads on the card a step finds no room: it goes whole with its blocks taking their own along, and only if
     /// that has none either it goes finer (cr-741). That way does, or the one on the card if there's no RAM for the other.
     #[test]
     fn both_ways_of_a_step_are_tried_whole_before_it_goes_finer() {
-        let (graph, kept, store) = two_blocks_that_read_kept_rows();
+        let (graph, kept, store) = blocks_that_read_kept_rows(2);
         for ram_to_travel in [true, false] {
             let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
             session.rebind_weights(store.clone());
@@ -3138,7 +3193,7 @@ mod tests {
 
     #[test]
     fn what_travels_with_blocks_leaves_a_steps_attention_whole() {
-        let (graph, kept, store) = two_blocks_that_read_kept_rows();
+        let (graph, kept, store) = blocks_that_read_kept_rows(2);
         assert_eq!(graph.travels.len(), 4);
 
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));

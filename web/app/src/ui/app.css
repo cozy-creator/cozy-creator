@@ -1871,6 +1871,20 @@ video.preview.on {
 .status.slow-notice p {
   margin: 0;
 }
+/* What changes a clip that this box only makes a new video from: quiet, on one line where there's room. */
+.status.clip-line {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 6px 0;
+  padding-right: 40px;
+  color: var(--mute);
+}
+.status.clip-line p {
+  margin: 0;
+}
 .status.slow-notice > p:first-child {
   padding-right: 34px;
   color: var(--ood);

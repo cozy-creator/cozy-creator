@@ -71,15 +71,25 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
+/** What a prompt's rewriter read of the size, where it reads any. No `read`: it hasn't been there yet. */
+export type SizeFromWords = { read?: { megapixels?: number; original?: boolean } }
+
+/** Auto, as what it makes, once nobody's words can ask for another size. */
+function autoWords(words: SizeFromWords, usual: number | undefined, unit: string): string {
+  if (!words.read) return "Auto"
+  const made = words.read.megapixels ?? usual
+  return words.read.original ? "Auto · original's size" : made === undefined ? "Auto" : `Auto · ${formatMegapixelsValue(made)} ${unit}`
+}
+
 /** Resolves a promoted `megapixels` field and its current stored value into a discrete or continuous bar spec. */
-export function resolveMegapixelsBarSpec(field: ToolField, value: unknown): MegapixelsBarSpec | null {
+export function resolveMegapixelsBarSpec(field: ToolField, value: unknown, words?: SizeFromWords): MegapixelsBarSpec | null {
   if (!isPromotedMegapixelsField(field)) return null
   const unit = field.unit?.trim() || "MP"
 
   if (field.type === "choice") {
     const listed = field.options ?? []
     const automatic = listed.find((option) => typeof option === "string" && option.toLowerCase() === "auto")
-    const held = value ?? field.default ?? (field.auto ? automatic : undefined)
+    const held = value ?? (words ? undefined : field.default) ?? (field.auto ? automatic : undefined)
     const sorted = sortChoiceOptions(listed)
     const options =
       held == null || sorted.some((option) => JSON.stringify(option) === JSON.stringify(held))
@@ -89,7 +99,7 @@ export function resolveMegapixelsBarSpec(field: ToolField, value: unknown): Mega
     const labels = options.map((option) => optionWord(field, option))
     const unitPattern = new RegExp(`\\b${escapeRegExp(unit)}$`, "i")
     const showTrailingUnit = labels.length > 0 && !labels.every((label) => unitPattern.test(label.trim()))
-    const unsetChoice = Boolean(field.auto && automatic === undefined)
+    const unsetChoice = Boolean((field.auto || words) && automatic === undefined)
     return {
       mode: "discrete",
       field,
@@ -99,7 +109,7 @@ export function resolveMegapixelsBarSpec(field: ToolField, value: unknown): Mega
       showTrailingUnit,
       unit,
       unsetChoice,
-      unsetLabel: field.placeholder ?? "Auto",
+      unsetLabel: words ? autoWords(words, typeof field.default === "number" ? field.default : undefined, unit) : (field.placeholder ?? "Auto"),
     }
   }
 
@@ -114,12 +124,14 @@ export function resolveMegapixelsBarSpec(field: ToolField, value: unknown): Mega
   const fallback = hasExplicitDefault
     ? (field.default as number)
     : Math.min(rawMax, Math.max(min, DEFAULT_IMAGE_MEGAPIXELS))
-  const shown = held ?? fallback
-  const isAuto = Boolean(field.auto && held === undefined)
+  const shown = held ?? words?.read?.megapixels ?? fallback
+  const isAuto = Boolean((field.auto || words) && held === undefined)
   const max = Math.max(rawMax, shown)
   const step: number | "any" = field.step ?? (field.integer ? 1 : "any")
   const stepDelta = typeof field.step === "number" && field.step > 0 ? field.step : field.integer ? 1 : 0.5
-  const pillLabel = isAuto
+  const pillLabel = isAuto && words
+    ? autoWords(words, fallback, unit)
+    : isAuto
     ? hasExplicitDefault || hasMin
       ? `Auto · ${formatMegapixelsValue(fallback)} ${unit}`
       : "Auto"

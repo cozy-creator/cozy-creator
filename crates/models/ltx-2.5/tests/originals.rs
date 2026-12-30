@@ -119,6 +119,31 @@ fn text_picture_and_sound_are_the_originals() {
                 close(&format!("{name} {side}"), &ready(req.readback(ours))?.to_f32()?, &given(&format!("{name}_{side}")), share);
             }
         }
+        // A guide clip behind the video, and the same without its middle token.
+        for (name, kept, stripes) in [("guided", KeptTokens::all(3), 1), ("thinned", KeptTokens::from_mask(&[true, false, true]), 4)] {
+            let mut places = video_places(frames, rows, columns, 24.0, 1);
+            places.extend(kept.rows(&video_places(3, 1, 1, 24.0, 2), 1)?);
+            let tables = of_step(&places)?;
+            let guide = kept.rows(&given("guide"), 128)?;
+            let mut inputs = inputs[..5].to_vec();
+            inputs.push(ready(req.import(HostTensor::from_f32_as(&guide, [1, kept.len(), 128], dtype)?))?);
+            for table in tables.iter().flat_map(Tables::inputs) {
+                inputs.push(ready(req.import(table.clone()))?);
+            }
+            let parts = [Part { tokens, noise: 1.0 }, Part { tokens: kept.len(), noise: 0.0 }];
+            let step = ready(req.compute_many(&inputs, |ops, x| {
+                let o = ops.slot("dit")?;
+                let mut rest = x[6..].iter().copied();
+                let (sound, time_turns) = (tables[0].on_card(&o, &mut rest, true)?, tables[1].on_card(&o, &mut rest, stripes < 2)?);
+                let video = Side { latents: o.concat(&[x[0], x[5]], 1)?, text: x[3], parts: &parts, turns: tables[2].on_card(&o, &mut rest, stripes < 2)?, time_turns };
+                let audio = Side { latents: x[1], text: x[4], parts: &[Part { tokens: sounds, noise: 1.0 }], turns: sound, time_turns: sound };
+                let [video, audio] = transformer(&o, &t, [video, audio], x[2], first, &kernel, stripes)?;
+                Ok(vec![o.slice(video, 1, 0, tokens)?, audio])
+            }))?;
+            for (side, ours) in ["video", "audio"].into_iter().zip(&step) {
+                close(&format!("{name} {side}"), &ready(req.readback(ours))?.to_f32()?, &given(&format!("{name}_{side}")), share);
+            }
+        }
         Ok(())
     })
     .unwrap();

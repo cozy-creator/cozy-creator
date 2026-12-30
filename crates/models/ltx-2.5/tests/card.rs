@@ -10,10 +10,12 @@ use strassen::exec::planner::{PlanSearchPolicy, compile_plan_ladder_prepared_wit
 use strassen::exec::{ExecTarget, HardwareBudget, OpGraph, WeightEncoding, bind_cuda_plan, compile_plan_ladder_prepared, recommend_ffn_row_stripes};
 use strassen::prelude::*;
 
-/// One step for `[frames, rows, columns]` of latents.
-fn step(c: &TransformerConfig, weights: &dyn WeightResolver, [frames, rows, columns]: [usize; 3], stripes: usize) -> OpGraph {
+/// One step for `[frames, rows, columns]` of latents with a guide of `behind` tokens.
+fn step(c: &TransformerConfig, weights: &dyn WeightResolver, [frames, rows, columns]: [usize; 3], behind: usize, stripes: usize) -> OpGraph {
     let (tokens, sounds) = (frames * rows * columns, 500);
-    let places = video_places(frames, rows, columns, 24.0, 1);
+    let mut places = video_places(frames, rows, columns, 24.0, 1);
+    places.extend_from_within(..behind);
+    let all = tokens + behind;
     let times: Vec<f32> = places.iter().map(|place| place[0]).collect();
     let tables = [
         Tables::along_one_axis(&audio_places(sounds), c.longest[0], c.rope_theta, c.audio).unwrap(),
@@ -21,15 +23,17 @@ fn step(c: &TransformerConfig, weights: &dyn WeightResolver, [frames, rows, colu
         Tables::of_video(&places, c.longest, c.rope_theta, c.video).unwrap(),
     ];
     let half = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::Bf16);
-    let mut inputs = vec![half(&[1, tokens, 128]), half(&[1, sounds, 128]), TensorDesc::contiguous(vec![1], DType::F32)];
+    let mut inputs = vec![half(&[1, all, 128]), half(&[1, sounds, 128]), TensorDesc::contiguous(vec![1], DType::F32)];
     inputs.extend([half(&[1, TEXT_ROWS, c.video.width()]), half(&[1, TEXT_ROWS, c.audio.width()])]);
     inputs.extend(tables.iter().flat_map(Tables::inputs).map(|table| table.desc().clone()));
     let names: Vec<String> = (0..inputs.len()).map(|at| format!("input_{at}")).collect();
     let inputs: Vec<(&str, TensorDesc)> = names.iter().map(String::as_str).zip(inputs).collect();
+    let parts = [Part { tokens, noise: 1.0 }, Part { tokens: behind, noise: 0.0 }];
+    let parts = if behind > 0 { &parts[..] } else { &parts[..1] };
     Ops::record_multi(&inputs, weights, |ops, x| {
         let mut rest = x[5..].iter().copied();
         let (sound, time_turns) = (tables[0].on_card(ops, &mut rest, true)?, tables[1].on_card(ops, &mut rest, stripes < 2)?);
-        let video = Side { latents: x[0], text: x[3], parts: &[Part { tokens, noise: 1.0 }], turns: tables[2].on_card(ops, &mut rest, stripes < 2)?, time_turns };
+        let video = Side { latents: x[0], text: x[3], parts, turns: tables[2].on_card(ops, &mut rest, stripes < 2)?, time_turns };
         let audio = Side { latents: x[1], text: x[4], parts: &[Part { tokens: sounds, noise: 1.0 }], turns: sound, time_turns: sound };
         Ok(transformer(ops, c, [video, audio], x[2], rows * columns, &DenseAttention::default(), stripes)?.to_vec())
     })
@@ -37,22 +41,22 @@ fn step(c: &TransformerConfig, weights: &dyn WeightResolver, [frames, rows, colu
 }
 
 #[test]
-fn a_card_takes_a_step_whole_and_in_parts() {
+fn a_card_takes_a_step_whole_and_in_parts_and_with_a_guide() {
     let (video, audio) = (Stream { heads: 8, head_dim: 128 }, Stream { heads: 8, head_dim: 64 });
     let c = TransformerConfig { video, audio, layers: 2, eps: 1e-6, rope_theta: 1e4, longest: [20.0, 2048.0, 2048.0] };
     let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
-    for stripes in [1, 8] {
-        let shapes = derive_manifest_from_graph(&step(&c, &ProbeWeightResolver, [8, 8, 12], stripes), |key| key.starts_with("transformer_blocks") && key.ends_with(".weight") && !key.contains("norm")).unwrap();
+    for (behind, stripes) in [(0, 1), (0, 8), (96, 1), (96, 8)] {
+        let shapes = derive_manifest_from_graph(&step(&c, &ProbeWeightResolver, [8, 8, 12], behind, stripes), |key| key.starts_with("transformer_blocks") && key.ends_with(".weight") && !key.contains("norm")).unwrap();
         let mut weights = MemoryWeightResolver::new();
         for weight in &shapes.weights {
             let shape: Vec<usize> = weight.shape.to_u64_vec().into_iter().map(|len| len as usize).collect();
             weights.insert_shaped("model", &weight.key, shape, if weight.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 }).unwrap();
         }
-        let graph = step(&c, &weights, [8, 8, 12], stripes);
+        let graph = step(&c, &weights, [8, 8, 12], behind, stripes);
         for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
             let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20)).unwrap();
             for plan in ladder.plans().unwrap() {
-                bind_cuda_plan(&graph, plan).unwrap_or_else(|e| panic!("{stripes} parts, {target}: {e}"));
+                bind_cuda_plan(&graph, plan).unwrap_or_else(|e| panic!("{behind} behind, {stripes} parts, {target}: {e}"));
             }
         }
     }
@@ -86,7 +90,7 @@ fn a_step_fits_wherever_it_is_let_in() {
             let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 3, block_compute_ms_hint: 100.0 };
             let parts = recommend_ffn_row_stripes(&budget, latents.iter().product(), 4 * video.width());
             let policy = PlanSearchPolicy { tight: true, ..PlanSearchPolicy::default() };
-            let graph = step(&c, &InEightBits, latents, parts);
+            let graph = step(&c, &InEightBits, latents, 0, parts);
             let plans = compile_plan_ladder_prepared_with_policy(&graph, ExecTarget::Sm120, &budget, policy, |_, _| Ok(1 << 20)).unwrap();
             // What a step reads stays beside its plan, and so do the sampler's latents and noise in F32.
             let read: u64 = graph.inputs.iter().map(|&value| graph.value_desc(value).unwrap().byte_len().unwrap()).sum();

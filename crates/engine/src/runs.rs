@@ -1569,8 +1569,13 @@ impl Runs {
             let files = repo_files(upload_store, tree.as_ref())?;
             if let Some(name) = destination.strip_prefix("local/") {
                 // A local alias (`cozy model install … local/name`): the model, held by name.
-                crate::storage::set_local(publisher.store(), name, &header, &files, &spec.lane)
-                    .map_err(|e| refused("local_alias_refused", e.to_string()))?;
+                // Ask `room_for` for what's linked before copying it in, as a download does.
+                let room = |linked: &[ObjectRef]| self.service.room_for(id, crate::reclaim::Coming::of(publisher.store(), linked));
+                crate::storage::set_local_with_room(publisher.store(), name, &header, &files, &spec.lane, Some(&room))
+                    .map_err(|e| match e.kind() {
+                        io::ErrorKind::StorageFull => refused("machine_disk_full", e.to_string().trim_start_matches("machine_disk_full: ")),
+                        _ => refused("local_alias_refused", e.to_string()),
+                    })?;
                 row["published"] = json!({"destination": destination, "checkpoint": header.id(), "converged": false});
             } else if let Some(options) = endpoint {
                 let stage = format!("uploading to {destination}");
@@ -3790,6 +3795,7 @@ impl Runs {
         let hold = crate::storage::hold_components(store, &checkpoint.id().sha256, components)
             .or_else(|_| crate::storage::hold_checkpoint(store, &checkpoint.id().sha256))?;
         let _ = hold.extend(wanted.iter().map(|o| o.sha256.clone()));
+        self.publisher.machine().answers(&wanted).map_err(crate::access::failed)?;
         let absent: Vec<ObjectRef> = wanted
             .into_iter()
             .filter(|object| !store.holds(object))
@@ -3827,7 +3833,7 @@ impl Runs {
                 }
             }
         }
-        crate::reclaim::agreed(store, engine, id, &crate::reclaim::Coming::of(store, &absent)).map_err(roomless)?;
+        crate::reclaim::agreed(store, engine, id, &crate::reclaim::Coming::of(store, &machine.to_come(absent.clone()).map_err(crate::access::failed)?)).map_err(roomless)?;
         crate::private_io::info(engine, id, format_args!("emergency: {model} is read now, before every other download: {}", crate::reclaim::size(bytes)));
         // What it waits on shows on its run and its root's, as a run's own weights do, while it lands (tfs-300, LAB2-47829: an
         // edit's prompt enhancer, 10 GiB on demand, showed as its stage with no progress for 2 minutes).
@@ -3853,7 +3859,7 @@ impl Runs {
                         loop {
                             let states = machine.fetching(&remote, &absent);
                             let done: u64 = (absent.iter().zip(states))
-                                .map(|(object, state)| match store.holds(object) {
+                                .map(|(object, state)| match store.placed(object) {
                                     true => object.length,
                                     false => state.map_or(0, |state| state.reached.min(object.length)),
                                 })
@@ -4128,6 +4134,29 @@ mod model_need_tests {
             opens();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// A run that comes again under its id, while it goes on or once it has ended, is the one that's here: nothing of it is prepared or made again,
+    /// and what it ended with stays. Another request under that id is refused.
+    #[test]
+    fn a_run_that_comes_again_is_the_one_that_is_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, pool) = read::lease_tests::test_runs_and_pool(dir.path());
+        let (engine, runs) = (runs.service.engine.clone(), Arc::new(runs));
+        let run = read::lease_tests::accept_claimed(&runs, "actor", "segment", 1, "", 0).id;
+        let comes = |n: u64| {
+            let spec = Spec { warm: false, digest: format!("sha256:{n:064x}"), ..asked_of("generate", json!({}), &[], (true, "")) };
+            runs.admit("actor", vec![("segment".into(), spec)]).unwrap().remove(0).map(|(same, new)| (same.id, new)).map_err(|refused| refused.code)
+        };
+        let now = || engine.get(&run).map(|run| (run.state, run.revision)).unwrap();
+        for ended in [false, true] {
+            if ended { engine.finish(&run, read::lease_tests::empty_completed()).unwrap(); }
+            let before = now();
+            assert_eq!(before.0 == crate::journal::State::Completed, ended);
+            assert_eq!((comes(1), now()), (Ok((run.clone(), false)), before));
+            assert_eq!((comes(2).unwrap_err().to_string().as_str(), now()), ("run_id_conflict", before));
+        }
+        pool.stop().unwrap();
     }
 
     /// `package`, or H3 under that name, installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.

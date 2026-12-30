@@ -3,7 +3,7 @@
 //! again after model work, eviction, a changed model set or a substantial disk change, not
 //! every status poll. A header alone is listed as partial until its whole closure is cached.
 use crate::api::v1;
-use crate::origin::Machine;
+use crate::origin::{Lent, Machine};
 use crate::storage::{self, Store};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -33,6 +33,34 @@ pub(crate) struct Pulled {
 }
 
 impl Pulled {
+    /// Every checkpoint `model` records, with the Hub that named it (empty when none was kept).
+    pub(crate) fn each(model: &Model) -> Vec<(Pulled, String)> {
+        let one = |(release, lane, tree): (&str, Option<&str>, &ObjectRef)| {
+            let pulled = Pulled {
+                model: model.name.clone(), release: release.into(), lane: lane.unwrap_or_default().into(), tree: tree.clone(),
+            };
+            let at = name_of(&pulled.release, &pulled.lane, &pulled.tree);
+            let hub = model.hubs.iter().find_map(|(hub, names)| (names.get(&at) == Some(tree)).then(|| hub.clone())).unwrap_or_default();
+            (pulled, hub)
+        };
+        entries(model).map(one).collect()
+    }
+
+    /// Whether the store's ref of the model names another checkpoint in this one's release and lane, or this one with its commit and
+    /// header here: the store may have let go of those and kept the name.
+    pub(crate) fn taken(&self, store: &Store) -> bool {
+        let other = |release: &str, lane: Option<&str>, tree: &ObjectRef| !release.is_empty() && release == self.release && lane == Some(&self.lane) && *tree != self.tree;
+        let held = store.get_ref(&self.model).ok().flatten();
+        held.is_some_and(|model| entries(&model).any(|(release, lane, tree)| other(release, lane, tree)))
+            || self.recorded(store) && storage::present(store, &self.tree.id())
+    }
+
+    /// Whether the store's ref of the model records it.
+    pub(crate) fn recorded(&self, store: &Store) -> bool {
+        let held = store.get_ref(&self.model).ok().flatten();
+        held.is_some_and(|model| entries(&model).any(|(release, _, tree)| release == self.release && *tree == self.tree))
+    }
+
     /// Names the pull in the store: `model`'s ref, a cache TensorFS may expire. The tree must be here. One the ref already names writes
     /// nothing. A `local/` name is its owner's to give, never a pull's. What `hub` means by the name is kept apart from what another does
     /// (`names`). The model's own list shows one of them, and has the others by hash; `owner`: the machine's owner pulls it, who may
@@ -189,6 +217,11 @@ pub(crate) fn changed() {
     CHANGED.fetch_add(1, Ordering::AcqRel);
 }
 
+/// How often the models were others by now.
+pub(crate) fn changes() -> u64 {
+    CHANGED.load(Ordering::Acquire)
+}
+
 /// A pull or import refreshes the final inventory even when it failed or was canceled.
 pub(crate) struct ModelChange;
 
@@ -198,7 +231,7 @@ impl Drop for ModelChange {
 
 /// What moves once the models held under `root` are to be read again.
 pub(crate) fn news(root: &Path) -> (u64, u64) {
-    (CHANGED.load(Ordering::Acquire), moved(root))
+    (changes(), moved(root))
 }
 
 /// Where the disk under `root` stands, in hundredths of it free.
@@ -227,6 +260,9 @@ pub(crate) fn listing(store: &Store, drive: Option<&Arc<Machine>>) -> Listing {
     let root = store.root();
     if !root.join("format").is_file() {
         return Listing::default();
+    }
+    if let Some(drive) = drive {
+        drive.look_again();
     }
     let changed = CHANGED.load(Ordering::Acquire);
     let read = ReadOnlyStore::open(root).map_err(storage::io_error).and_then(|ro| Ok((seen(&ro)?, ro)));
@@ -266,7 +302,11 @@ pub fn held_models(root: &Path) -> Vec<v1::Model> {
 }
 
 fn ro_holds(ro: &ReadOnlyStore, obj: &ObjectRef) -> bool {
-    ro.inner().blob_path(&obj.sha256).ok().is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == obj.length))
+    ro.inner().object_path(obj).is_ok()
+}
+
+fn ro_owns(ro: &ReadOnlyStore, obj: &ObjectRef) -> bool {
+    ro.inner().blob_path(&obj.sha256).ok().is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == obj.length))
 }
 
 fn seen(ro: &ReadOnlyStore) -> std::io::Result<Seen> {
@@ -300,7 +340,13 @@ fn list(store: Option<&Store>, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&A
         let mut closure: Vec<ObjectRef> = std::iter::once(header.clone()).chain(parsed.iter().flat_map(|h| h.objects().cloned())).collect();
         closure.sort(); closure.dedup();
         let bytes = closure.iter().map(|o| o.length).sum();
-        let (held, absent): (Vec<ObjectRef>, Vec<ObjectRef>) = closure.into_iter().partition(|o| ro_holds(ro, o));
+        // What the folder of shared models has is as good as here: nothing of it comes. A link is as that folder was last seen.
+        let shared = drive.filter(|drive| drive.shared().is_some());
+        let here = |o: &ObjectRef| if shared.is_some() { store.map_or_else(|| ro_owns(ro, o), |store| store.owns(o)) } else { ro_holds(ro, o) };
+        let lent = |absent: Vec<ObjectRef>| match shared { Some(drive) => drive.lent(absent), None => Lent { coming: absent, ..Default::default() } };
+        let (mut held, absent): (Vec<ObjectRef>, Vec<ObjectRef>) = closure.into_iter().partition(&here);
+        let Lent { lent: linked, coming: absent, unknown } = lent(absent);
+        held.extend(linked);
         let (complete, held_bytes) = (absent.is_empty(), held.iter().map(|o| o.length).sum());
         let near = |absent: &[ObjectRef]| drive.filter(|_| !absent.is_empty()).map_or(0, |drive| drive.near(absent));
         let drive_bytes = near(&absent);
@@ -308,7 +354,7 @@ fn list(store: Option<&Store>, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&A
             let files = storage::repo_files_of_id(store, &tree.id(), header);
             parsed.components().iter().map(|component| {
                 let chunks = storage::chunks_with_tables(store, &header.sha256, parsed, files.as_ref(), std::slice::from_ref(&component.name)).objects;
-                let absent: Vec<ObjectRef> = chunks.iter().filter(|o| !ro_holds(ro, o)).cloned().collect();
+                let absent = lent(chunks.iter().filter(|o| !here(o)).cloned().collect()).coming;
                 let bytes = |objects: &[ObjectRef]| objects.iter().map(|o| o.length).sum();
                 v1::ReadComponent { name: component.name.clone(), bytes: bytes(&chunks), missing: bytes(&absent), drive: near(&absent) }
             }).collect()
@@ -328,7 +374,7 @@ fn list(store: Option<&Store>, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&A
             precision,
             manifest: header.id(),
             role,
-            complete: Some(complete),
+            complete: (!unknown).then_some(complete),
             tree: tree.id(),
             bytes,
             held_bytes,
@@ -343,12 +389,14 @@ fn list(store: Option<&Store>, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&A
             *holders.entry(object.clone()).or_default() += 1;
         }
     }
+    // A model others keep, linked here, takes none of this disk and frees none.
+    let own = |object: &ObjectRef| store.map_or_else(|| ro_owns(ro, object), |store| store.owns(object));
     for model in &mut models {
         let objects = &closures[model.model.as_str()];
         model.total_bytes = objects.iter().map(|o| o.length).sum();
-        model.unique_bytes = objects.iter().filter(|o| holders[*o] == 1).map(|o| o.length).sum();
+        model.unique_bytes = objects.iter().filter(|o| holders[*o] == 1 && own(o)).map(|o| o.length).sum();
     }
-    Ok(Listing { models, bytes: holders.keys().map(|o| o.length).sum() })
+    Ok(Listing { models, bytes: holders.keys().filter(|o| own(o)).map(|o| o.length).sum() })
 }
 
 #[cfg(test)]
@@ -446,5 +494,272 @@ mod tests {
         // One naming what the owner already holds there changes nothing.
         pulled("local/mine", &mine).record(&store, "https://hub.example", true).unwrap();
         pulled("author/model", &theirs).record(&store, "https://hub.example", true).unwrap();
+    }
+
+    /// A model's short file, as its tokenizer is.
+    #[cfg(unix)]
+    const SHORT: &[u8] = b"a tokenizer";
+
+    /// The store lets go of a shared model's commit and header, and keeps its name: the next start has them again, and they stay.
+    #[test]
+    fn a_shared_model_that_lost_its_header_is_named_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = Store::shared(dir.path().join("base")).unwrap();
+        let weights = theirs.put_bytes(b"weights").unwrap();
+        let header = theirs.put_bytes(&Header::new(vec![weights], None, vec![], Default::default()).unwrap().to_cbor().unwrap()).unwrap();
+        let tree = theirs.put_tree(&Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+        let named = Pulled { model: "org/shared".into(), release: "1".into(), lane: "bf16".into(), tree: tree.clone() };
+        named.record(&theirs, "https://hub.example", true).unwrap();
+        let mut writer = tensorfs::store::StoreWriter::open_exclusive(dir.path().join("store")).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let store = Arc::new(writer.store().clone());
+        let mut layout = crate::machine::grant::Layout::new(dir.path(), Some(store.root().to_path_buf()));
+        layout.base_store = Some(theirs.root().to_path_buf());
+        let starts = || {
+            let (machine, since) = (Machine::of_layout(store.clone(), &layout, false).unwrap(), std::time::Instant::now());
+            while !named.taken(&store) {
+                assert!(since.elapsed().as_secs() < 60);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            machine
+        };
+        drop(starts());
+        store.collect_garbage(u64::MAX, std::time::Duration::ZERO).unwrap();
+        assert!(!store.holds(&header) && !store.holds(&tree) && named.recorded(&store));
+        let machine = starts();
+        // Its use is recorded behind the files.
+        let since = std::time::Instant::now();
+        while !store.root().join("uses").join(&tree.sha256).is_file() {
+            assert!(since.elapsed().as_secs() < 60);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        store.put_bytes(b"nothing names it").unwrap();
+        store.collect_garbage(1, std::time::Duration::ZERO).unwrap();
+        assert!(store.holds(&header) && store.holds(&tree));
+        drop(machine);
+    }
+
+    /// `machine.base_store`, a folder of models that others keep: this machine names them as its own pulls, all here and taking no room,
+    /// but for one whose record is damaged. Status never waits for the folder, nor loses this store's own models with it.
+    #[test]
+    #[cfg(unix)]
+    fn shared_models_are_listed_as_here_and_a_name_of_ones_own_keeps_the_bytes() {
+        use crate::origin::{priority, Remote};
+        struct Nowhere;
+        impl tensorfs::fetch::Origin for Nowhere {
+            fn locate<'a>(&'a self, _: &'a [ObjectRef]) -> tensorfs::fetch::Boxed<'a, tensorfs::err::Result<Vec<tensorfs::fetch::Location>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (base, away) = (dir.path().join("base"), dir.path().join("away"));
+        let named = |store: &Store, name: &str, weights: &[u8]| {
+            let weights = store.put_bytes(weights).unwrap();
+            let header = store.put_bytes(&Header::new(vec![weights.clone(), store.put_bytes(SHORT).unwrap()], None, vec![], Default::default()).unwrap().to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            store.update_ref(name, |_| {
+                let mut model = Model::new(name);
+                match storage::is_local(name) {
+                    true => model.add_checkpoint(tree.clone()),
+                    false => model.set_lane("1", "bf16", tree.clone()),
+                }
+                Some(model)
+            }).unwrap();
+            (weights, header)
+        };
+        let (large, short) = (|seed: u8| vec![seed; tensorfs::fetch::LINKED as usize + 1], ObjectRef::of(SHORT));
+        let theirs = Store::shared(&base).unwrap();
+        let (weights, header) = named(&theirs, "org/shared", &large(1));
+        let torn = theirs.path(&named(&theirs, "org/torn", &large(2)).1).unwrap();
+        std::fs::rename(&torn, torn.with_extension("was")).unwrap();
+        std::fs::write(&torn, b"torn").unwrap();
+        named(&theirs, "local/theirs", &large(3));
+        named(&theirs, "org/mine", &large(5));
+        let store = Arc::new(Store::shared(dir.path().join("store")).unwrap());
+        let (own, _) = named(&store, "org/mine", &large(4));
+        let mut layout = crate::machine::grant::Layout::new(dir.path(), Some(store.root().to_path_buf()));
+        layout.base_store = Some(base.clone());
+
+        let until = |machine: &Arc<Machine>, whole: Option<bool>| {
+            let since = std::time::Instant::now();
+            loop {
+                let listed = listing(&store, Some(machine));
+                let shared = listed.models.iter().find(|model| model.model == "org/shared");
+                if shared.is_some_and(|model| model.checkpoints[0].complete == whole) {
+                    return listed;
+                }
+                assert!(since.elapsed().as_secs() < 60, "{listed:?}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let machine = Machine::of_layout(store.clone(), &layout, false).unwrap();
+        let listed = until(&machine, Some(true));
+        assert_eq!(listed.models.iter().map(|model| model.model.as_str()).collect::<Vec<_>>(), ["org/mine", "org/shared"]);
+        let (mine, shared) = (&listed.models[0], &listed.models[1]);
+        assert!(mine.unique_bytes > weights.length && shared.unique_bytes < 4096 && shared.total_bytes > weights.length && listed.bytes < 2 * weights.length);
+        assert!(!store.holds(&weights), "listed, not read");
+        assert_eq!((mine.checkpoints.len(), mine.checkpoints[0].complete, store.holds(&own)), (1, Some(true), true), "what's named here already stays");
+        let other = ObjectRef::of(b"nobody has it");
+        assert_eq!(machine.to_come(vec![weights.clone(), short.clone(), other.clone()]).unwrap(), [short, other]);
+
+        // Gone as the machine runs: a run that needs what it has hears it, and Status goes by it from then on.
+        drop(theirs);
+        std::fs::rename(&base, &away).unwrap();
+        assert!(machine.to_come(vec![weights.clone()]).is_err());
+        until(&machine, None);
+        std::fs::rename(&away, &base).unwrap();
+        until(&machine, Some(true));
+
+        // Away as the machine starts, and found once it's there again.
+        drop(machine);
+        std::fs::rename(&base, &away).unwrap();
+        let machine = Machine::of_layout(store.clone(), &layout, false).unwrap();
+        let listed = until(&machine, None);
+        assert_eq!((listed.models.len(), listed.models[0].checkpoints[0].complete), (2, Some(true)));
+        // Nothing of it is said to come: it isn't downloaded instead, and no room is made for it.
+        assert_eq!(listed.models[1].checkpoints[0].held_bytes, listed.models[1].checkpoints[0].bytes);
+        assert!(machine.to_come(vec![weights.clone()]).unwrap_err().detail.contains("can't be read") && machine.to_come(vec![]).is_ok());
+        std::fs::rename(&away, &base).unwrap();
+        until(&machine, Some(true));
+
+        // A name of this machine's own keeps its model whatever becomes of the folder.
+        let remote = Remote { origin: Arc::new(Nowhere), trust: None };
+        machine.weights(&remote, std::slice::from_ref(&weights), priority::EMERGENCY, &Default::default()).unwrap();
+        assert!(store.is_link(&weights.sha256));
+        storage::set_local(&store, "mine", &header, &Default::default(), "").unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(!store.is_link(&weights.sha256) && store.read(&weights).unwrap() == large(1));
+    }
+
+    /// `set_local` / `set_local_with_room`:
+    /// - Asks `room` for the exact linked bytes before copying, and refuses when model headroom is breached.
+    /// - Keeps in-flight copied blobs and the commit tree pinned against concurrent GC until `update_ref`.
+    /// - Reverts partial copies immediately when a multi-blob `set_local` fails halfway.
+    #[test]
+    #[cfg(unix)]
+    fn set_local_checks_model_room_pins_against_gc_and_cleans_up_halfway_failure() {
+        use crate::origin::{priority, Remote};
+        struct Nowhere;
+        impl tensorfs::fetch::Origin for Nowhere {
+            fn locate<'a>(&'a self, _: &'a [ObjectRef]) -> tensorfs::fetch::Boxed<'a, tensorfs::err::Result<Vec<tensorfs::fetch::Location>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+        }
+        let large = |seed: u8| vec![seed; tensorfs::fetch::LINKED as usize + 1];
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let theirs = Store::shared(&base).unwrap();
+        let mut weights = [
+            (theirs.put_bytes(&large(31)).unwrap(), large(31)),
+            (theirs.put_bytes(&large(32)).unwrap(), large(32)),
+        ];
+        weights.sort_by(|a, b| a.0.cmp(&b.0));
+        let [(first, first_bytes), (second, second_bytes)] = weights;
+        let store = Arc::new(Store::shared(dir.path().join("store")).unwrap());
+        let header = store
+            .put_bytes(&Header::new(vec![first.clone(), second.clone()], None, vec![], Default::default()).unwrap().to_cbor().unwrap())
+            .unwrap();
+        let mut layout = crate::machine::grant::Layout::new(dir.path(), Some(store.root().to_path_buf()));
+        layout.base_store = Some(base.clone());
+        let machine = Machine::of_layout(store.clone(), &layout, false).unwrap();
+        let remote = Remote { origin: Arc::new(Nowhere), trust: None };
+        machine.weights(&remote, &[first.clone(), second.clone()], priority::EMERGENCY, &Default::default()).unwrap();
+        assert!(store.is_link(&first.sha256) && store.is_link(&second.sha256));
+
+        // 1. `room` callback is asked for exact total linked bytes and refuses before copying.
+        let asked = std::sync::atomic::AtomicU64::new(0);
+        let refuse_room = |linked: &[ObjectRef]| -> Result<(), String> {
+            asked.store(linked.iter().map(|object| object.length).sum(), Ordering::Relaxed);
+            Err("machine_disk_full: no model room".into())
+        };
+        let err = storage::set_local_with_room(&store, "denied", &header, &Default::default(), "bf16", Some(&refuse_room)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(asked.load(Ordering::Relaxed), first.length + second.length);
+        assert!(store.is_link(&first.sha256) && store.is_link(&second.sha256));
+        assert!(storage::local(&store, "local/denied").unwrap().is_none());
+
+        // 2. Halfway failure: second blob changed in base_store -> first blob is reverted immediately.
+        let second_path = theirs.path(&second).unwrap();
+        let backup = second_path.with_extension("orig");
+        std::fs::copy(&second_path, &backup).unwrap();
+        let broken = second_path.with_extension("broken");
+        std::fs::write(&broken, b"changed").unwrap();
+        std::fs::rename(&broken, &second_path).unwrap();
+        assert!(storage::set_local(&store, "halfway", &header, &Default::default(), "bf16").is_err());
+        assert!(storage::local(&store, "local/halfway").unwrap().is_none());
+        assert!(!store.owns(&first) && store.is_link(&first.sha256), "first copied blob must be reverted on halfway failure");
+
+        // Restore second blob in base_store and re-link it cleanly for the GC concurrency test.
+        std::fs::rename(&backup, &second_path).unwrap();
+        machine.weights(&remote, std::slice::from_ref(&second), priority::EMERGENCY, &Default::default()).unwrap();
+        assert!(store.is_link(&second.sha256));
+
+        // 3. Concurrent GC hammering while `set_local` copies both linked blobs and commits `update_ref`.
+        // Started inside the `room` callback (once `set_local_with_room` has already acquired its
+        // in-flight `Hold`), with a drop guard so even an assertion failure never deadlocks the scope.
+        let start_gc = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let stop_gc = std::sync::atomic::AtomicBool::new(false);
+        let gc_runs = std::sync::atomic::AtomicUsize::new(0);
+        struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool, &'a (std::sync::Mutex<bool>, std::sync::Condvar));
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                *self.1.0.lock().unwrap() = true;
+                self.1.1.notify_all();
+            }
+        }
+        std::thread::scope(|scope| {
+            let (gc_store, start, stop, runs) = (store.clone(), start_gc.clone(), &stop_gc, &gc_runs);
+            scope.spawn(move || {
+                let mut ready = start.0.lock().unwrap();
+                while !*ready {
+                    ready = start.1.wait(ready).unwrap();
+                }
+                drop(ready);
+                while !stop.load(Ordering::Acquire) {
+                    let _ = gc_store.collect_garbage(u64::MAX, std::time::Duration::ZERO);
+                    runs.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let _stop = StopOnDrop(&stop_gc, &start_gc);
+            let trigger_gc = |_: &[ObjectRef]| -> Result<(), String> {
+                // Synchronous GC inside `room` proves the closure is already pinned before copying begins.
+                let _ = store.collect_garbage(u64::MAX, std::time::Duration::ZERO);
+                gc_runs.fetch_add(1, Ordering::Relaxed);
+                *start_gc.0.lock().unwrap() = true;
+                start_gc.1.notify_all();
+                Ok(())
+            };
+            storage::set_local_with_room(&store, "survives-gc", &header, &Default::default(), "bf16", Some(&trigger_gc)).unwrap();
+        });
+        assert!(gc_runs.load(Ordering::Acquire) > 0, "expected concurrent GC passes during set_local");
+        drop(theirs);
+        drop(machine);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(!store.is_link(&first.sha256) && store.owns(&first));
+        assert!(!store.is_link(&second.sha256) && store.owns(&second));
+        assert!(storage::local(&store, "local/survives-gc").unwrap().is_some());
+        assert!(store.read(&first).unwrap() == first_bytes && store.read(&second).unwrap() == second_bytes);
+
+        // 4. `share_disk` model free-space floor refuses `set_local` directly even without `room` callback.
+        let dir2 = tempfile::tempdir().unwrap();
+        let base2 = dir2.path().join("base");
+        let theirs2 = Store::shared(&base2).unwrap();
+        let w = theirs2.put_bytes(&large(33)).unwrap();
+        let store2 = Arc::new(Store::shared(dir2.path().join("store")).unwrap());
+        let h = store2
+            .put_bytes(&Header::new(vec![w.clone()], None, vec![], Default::default()).unwrap().to_cbor().unwrap())
+            .unwrap();
+        let mut layout2 = crate::machine::grant::Layout::new(dir2.path(), Some(store2.root().to_path_buf()));
+        layout2.base_store = Some(base2);
+        let machine2 = Machine::of_layout(store2.clone(), &layout2, false).unwrap();
+        machine2.weights(&remote, std::slice::from_ref(&w), priority::EMERGENCY, &Default::default()).unwrap();
+        let free = platform::durable::space(store2.root()).unwrap().free;
+        store2.share_disk(free, std::time::Duration::MAX, |_| true);
+        let err = storage::set_local(&store2, "no-room", &h, &Default::default(), "bf16").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert!(store2.is_link(&w.sha256) && !store2.owns(&w));
+        assert!(storage::local(&store2, "local/no-room").unwrap().is_none());
+        drop(machine2);
     }
 }

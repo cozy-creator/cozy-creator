@@ -31,7 +31,7 @@ const WRITTEN_ANEW: [&str; 10] = [
     "document.history.*.record.uid", "document.identity.name", "lock_files.record.ext", "walk.record.walk.messages[].text",
 ];
 /// Rows made of the document's, which each commit writes with it.
-const OF_THE_DOCUMENT: [&str; 7] = ["head", "boxes", "fields", "canvas", "ops", "crdt_document", "crdt_changes"];
+const OF_THE_DOCUMENT: [&str; 6] = ["head", "boxes", "fields", "canvas", "crdt_document", "crdt_tail"];
 
 fn sha(digit: char) -> String {
     format!("sha256:{}", digit.to_string().repeat(64))
@@ -90,7 +90,7 @@ fn version(number: u32) -> Version {
         run: Some(4), run_id: Some(run_id()), execution_ms: 12, tool: Some("painter/image".into()), pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }), turn: Some(turn()),
         clips: vec![Clip { clip: "<pier>".into(), first: Some(0), out: Some(9), frames: Some(9), sha256: Some(sha('2')) }], fps: 24.0,
         without: vec![Without { piece: "part_2".into(), why: "no version yet".into(), absent: true }], warnings: vec!["Soft.".into()], text: Some(format!("A lamp, {number}")),
-        fields: Some(Map::from_iter([("prompt".into(), json!("A lamp"))])), routed: Some(routed), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), failure: Some(refusal()),
+        fields: Some(Map::from_iter([("prompt".into(), json!("A lamp"))])), routed: Some(routed), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()], failure: Some(refusal()),
     }
 }
 
@@ -103,7 +103,7 @@ fn film() -> Version {
 fn boxes() -> Vec<Boxed> {
     let rewrite = EnhancedPrompt {
         prompt: Some("A brass lamp glows in sea fog.".into()), negative_prompt: Some("rain".into()), active: true, basis: Some("0123".into()), rewriter: Some("qwen4".into()),
-        rewriter_label: Some("Qwen-4".into()), checkpoint: Some("qwen4".into()), reused: Some(true), timing_ms: Some(7), inferred_params: BTreeMap::from([("steps".into(), json!(8))]),
+        rewriter_label: Some("Qwen-4".into()), checkpoint: Some("qwen4".into()), reused: Some(true), timing_ms: Some(7), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()], pinned_references: vec!["pier".into()],
     };
     let timeline = json!({
         "version": 1, "fps": {"num": 24, "den": 1}, "frames": 240, "source": {"at": 0, "in": 0, "out": 120, "take_id": "take-1", "sha256": sha('1')},
@@ -320,8 +320,7 @@ impl Visit {
         // The rows stand at the document they were made of.
         if self.at.is_some() && doc.pending_ops() > 0 {
             doc.commit();
-            let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
-            conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
+            db::set_document(&conn, &mut doc);
             conn.execute("DELETE FROM meta WHERE key = 'rows_at'", []).unwrap();
         }
         self
@@ -451,8 +450,7 @@ pub(super) fn unreadable(dir: &Path, of: &str, take: &str) {
     doc.put(&shape, "in", "another shape").unwrap();
     doc.put(&shape, "uses", sha('2')).unwrap();
     doc.commit();
-    let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
-    conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
+    db::set_document(&conn, &mut doc);
 }
 
 /// A version that this Cozy can't read is said on its box, and neither a save nor a rename takes it from the project.
@@ -598,8 +596,7 @@ async fn a_take_is_read_alike_before_and_after_a_save() {
         let held = ["assets", "box-1", "versions", "take-1"].iter().fold(ROOT, |held, key| doc.get(&held, *key).unwrap().unwrap().1);
         doc.put(&held, "seed", "a word").unwrap();
         doc.commit();
-        let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
-        conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
+        db::set_document(&conn, &mut doc);
     });
     let folder = &project.folder;
     let takes = || {

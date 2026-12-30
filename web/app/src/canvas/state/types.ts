@@ -209,7 +209,7 @@ export interface NodeUiState {
   readonly seek?: { readonly at: number; readonly ask: number }
   /** Active Focus tab for generative video nodes (`cl-1847`: defaults to `"video"`). */
   readonly focusTab?: "video" | "chat"
-  /** It was a new, empty H3 box as Focus opened it: its timeline shows, empty. */
+  /** Its timeline shows, empty: a person asked for one in an empty H3 box, or took its last shot out. */
   readonly newTimeline?: boolean
   /** Subtle live status pills rendered on the inactive Video/Chat Focus tab. */
   readonly tabBadge?: {
@@ -239,6 +239,8 @@ export interface NodeUiState {
   readonly shape?: string
   readonly auto?: number
   readonly autoFrom?: string
+  /** The prompt's words may still ask for another shape than `auto`: nobody has read them yet. */
+  readonly autoUnread?: boolean
   readonly warned?: boolean
   readonly hot?: boolean
   readonly refused?: string

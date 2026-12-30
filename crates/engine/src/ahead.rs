@@ -773,7 +773,7 @@ pub(crate) fn brought(store: &crate::storage::Store, selected: &[(String, Vec<St
     for (header, _) in selected {
         let digest = header.trim_start_matches("sha256:");
         if guessed {
-            let held = crate::storage::checkpoint(store, header).is_ok_and(|checkpoint| crate::storage::chunks(&checkpoint, &[]).iter().any(|object| store.holds(object)));
+            let held = crate::storage::checkpoint(store, header).is_ok_and(|checkpoint| crate::storage::chunks(&checkpoint, &[]).iter().any(|object| store.placed(object)));
             if held {
                 continue;
             }

@@ -203,6 +203,61 @@ test("each model has a rewrite of its own", async ({ page }, info) => {
   }
 })
 
+test("size and shape are read from the words, and what's set by hand counts", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("rewrite-size", info)
+  const scratch = createScratchProject("rewrite_size")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Harbour", "image", "testsrc2=size=1920x1080")}shot:\n  kind: image\n  ${OTHER_IMAGE_TOOL}:\n    prompt: ""\n`)
+    const { asked, state, patch, focus, drawer, prompt, words, refresh } = await open(page, scratch)
+    const chips = drawer.locator(".inferred-param-chip")
+    const corner = focus.getByText(/^Auto/).first()
+    const size = focus.locator(".mp-bar-trigger > span").first()
+    // Nobody has read the words yet, so nothing says what they'll make.
+    state.chosen = { aspect_ratio: "16:9", megapixels: 7.91015625 }
+    await expect(corner).toHaveText("Auto")
+    await expect(size).toHaveText("Auto")
+    await prompt.click()
+    await page.keyboard.type("A red lighthouse, wide, in 4K.")
+    await expect(chips).toHaveText(["16:9", "8 MP"])
+    await expect(corner).toHaveText("Auto · 16:9")
+    await expect(size).toHaveText("Auto · 7.91 MP")
+    // Nothing was written into the box for it.
+    expect(saved(scratch)).toMatch(/aspect_ratio: null\n +megapixels: null/)
+    await shots.snap(page, "read")
+
+    // Megapixels change no word of the rewrite. Given back to Auto, one that was written meanwhile is asked for again.
+    const first = await words.innerText()
+    await patch({ megapixels: 2 })
+    await expect(size).toHaveText("2 MP")
+    await expect(words).toHaveText(first)
+    await expect(chips).toHaveText(["16:9"])
+    state.chosen = { aspect_ratio: "16:9" }
+    await refresh.click()
+    await expect(words).not.toHaveText(first)
+    const before = asked.length
+    await patch({ megapixels: null })
+    await expect(words).toHaveCount(0)
+    await expect(drawer).toContainText(OUTDATED)
+    expect(asked.length).toBe(before)
+
+    // An edit that keeps its size says so.
+    state.chosen = { megapixels: 1.977539, keep_size: true }
+    await patch({ prompt: "Make it snow in <edit:Harbour>, same size as the original." })
+    await refresh.click()
+    await expect(chips).toHaveText(["Same size as the original"])
+    await expect(size).toHaveText("Auto · original's size")
+    await shots.snap(page, "original")
+    await patch({ megapixels: 4 })
+    await expect(chips).toHaveCount(0)
+    await expect(size).toHaveText("4 MP")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 test("a prompt that mentions a box that isn't made waits for it", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("rewrite-waits", info)
@@ -240,8 +295,7 @@ test("H3 has only Quality and Turbo to set, and what the rewriter chose is read"
   try {
     const words12 = "A barista greets a regular and hands over a latte. Twelve seconds, no sound."
     const clip = filed(scratch, "Turn", "video", "testsrc=size=832x480:rate=24")
-    // Its seed keeps it on its page: an H3 box with nothing set opens on its timeline.
-    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}shot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: ""\n    seed: 12345\n`)
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}shot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: ""\n`)
     const { state, patch, focus, drawer, prompt, words, skip, badge } = await open(page, scratch)
     const names = focus.locator(".edit-parameters .ctl-name")
     await expect(names).toHaveText(["Turbo", "Quality"], { useInnerText: true })
@@ -281,6 +335,61 @@ test("H3 has only Quality and Turbo to set, and what the rewriter chose is read"
     await page.goto(`${scratch.url}/nodes/cut`)
     await expect(page.locator('section.focus-viewport[data-focused-asset="cut"] .edit-parameters .ctl-name')).toHaveText(["Turbo", "Quality"], { useInnerText: true })
     await shots.snap(page, "edit")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("a new H3 box opens on its words, and on a timeline only if somebody asks for one", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("h3-new", info)
+  const scratch = createScratchProject("h3_new")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `film:\n  kind: video\n  ${VIDEO_TOOL}: {}\n`)
+    const film = page.locator('section.focus-viewport[data-focused-asset="film"]')
+    const words = film.locator('[contenteditable][data-field="prompt"]')
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(words).toBeFocused()
+    await expect(film.locator(".video-workspace")).toHaveCount(0)
+    await shots.snap(page, "words")
+    await film.getByRole("button", { name: "Put on a timeline" }).click()
+    await expect(film.locator(".timeline-quick-prompt")).toBeVisible()
+    await shots.snap(page, "timeline")
+    await film.getByRole("button", { name: "Back to the prompt" }).click()
+    await expect(words).toBeVisible()
+
+    // An empty one isn't kept, but somebody who has written to Qwen4 finds the chat again.
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(words).toBeVisible()
+    await expect(film.locator(".video-workspace")).toHaveCount(0)
+    await film.getByRole("button", { name: "Put on a timeline" }).click()
+    await film.locator("#tab-chat").click()
+    const plan = "Three shots of a harbor at dawn."
+    await film.locator(".director-composer [contenteditable]").click()
+    await page.keyboard.type(plan)
+    await page.keyboard.press("Enter")
+    const log = film.getByRole("log", { name: "Director conversation" })
+    await expect(log).toContainText(plan)
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(film.locator("#tab-chat")).toHaveAttribute("aria-selected", "true")
+    await expect(log).toContainText(plan)
+    await shots.snap(page, "chat-again")
+
+    // Back at its prompt it stays there, also once the words are cleared to be written anew.
+    await film.getByRole("button", { name: "Back to the prompt" }).click()
+    await words.click()
+    await page.keyboard.type("Fog over a quay.")
+    await expect(words).toHaveText("Fog over a quay.")
+    await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toContain("Fog over a quay.")
+    await page.goto(`${scratch.url}/nodes/film`)
+    await words.click()
+    await page.keyboard.press("ControlOrMeta+a")
+    await page.keyboard.press("Delete")
+    await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).not.toContain("Fog over a quay.")
+    await expect(words).toBeFocused()
+    await expect(film.locator(".video-workspace")).toHaveCount(0)
     health.assertClean("at the end")
   } finally {
     await page.close()

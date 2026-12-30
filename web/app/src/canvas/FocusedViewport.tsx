@@ -19,7 +19,8 @@ import { RunDone, RunFace, useArriving } from "./RunFace"
 import { WhyItFailed } from "./FailedTakePanel"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
-import { hasTimeline, isNewVideo, isVideoTimelineNode, makesShots, onTimeline, timelineFromWords } from "./timeline/opens"
+import { hasTimeline, isNewVideo, isVideoTimelineNode, makesShots, onTimeline } from "./timeline/opens"
+import { OntoTimeline } from "./timeline/OntoTimeline"
 import { parseVideoPlan } from "./timeline/videoPlan"
 import { useSignal } from "../ui/signal"
 import "./FocusedViewport.css"
@@ -138,7 +139,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     if (planned && view.ui.newTimeline) store.patchUi(name, { newTimeline: undefined })
     if (was.name !== name || was.timeline === timeline) return
     if (timeline) return store.patchUi(name, { hereWords: undefined, focusTab: view.ui.focusTab ?? "video" })
-    if (isNewVideo(view)) return store.patchUi(name, { newTimeline: true })
+    if (view.ui.newTimeline === undefined && isNewVideo(view)) return store.patchUi(name, { newTimeline: true })
     const words = !view.asset?.sha256 && !view.asset?.prefixes?.some((take) => !take.failure)
     if (words) store.ensureDraftForLive(name)
     store.patchUi(name, { focusTab: undefined, newTimeline: undefined, hereWords: words || undefined })
@@ -158,7 +159,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   const qualityValue = qualityField ? (valueIn(view, "quality") ?? qualityField.default ?? "") : ""
   const turboValue = turboField ? Boolean(valueIn(view, "turbo") ?? turboField.default) : false
   const videoBadge = focusTab === "chat" ? (view.ui.tabBadge?.video ?? (view.asset?.standing === "making" || view.ui.queued ? "working" : undefined)) : undefined
-  const chatBadge = focusTab === "video" ? view.ui.tabBadge?.chat : undefined
+  const chatBadge = focusTab === "video" ? (view.ui.tabBadge?.chat ?? (view.asset?.director === "asks" ? "asks" : undefined)) : undefined
   const version = viewedFile?.number ?? failedTake?.number
   // An Edit is never written as a take: what it shows is its cut, its versions joined from it (cl-957).
   const writing = isDraftMode(view) && !watched(view) && !view.asset?.timeline
@@ -260,17 +261,10 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
           )}
         </div>
         {!timeline && makesShots(view.asset) && !failedTake && !watched(view) && !onItsWay && (
-          <button
-            type="button"
-            className="tb"
-            title="Makes the first shot of a timeline out of this prompt, its length and its pictures"
-            onClick={() => {
-              void store.save(name)
-              void store.setFields(name, timelineFromWords(view))
-            }}
-          >
-            Timeline
-          </button>
+          <OntoTimeline name={name} view={view} />
+        )}
+        {timeline && !planned && isNewVideo(view) && (
+          <button type="button" className="tb onto-timeline" title="Writes this video as one prompt" onClick={() => store.patchUi(name, { newTimeline: false })}>Back to the prompt</button>
         )}
         {video && (
           <>

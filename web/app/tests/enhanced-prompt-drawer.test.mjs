@@ -60,7 +60,17 @@ registerHooks({
   },
 })
 
-const { activeEnhancedModelKey, selectActiveEnhancedEntry } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
+const {
+  activeEnhancedModelKey,
+  buildEnhanceRequestBody,
+  describeEnhancedDrawerState,
+  mergePinnedReferences,
+  removePinnedReference,
+  selectActiveEnhancedEntry,
+  selectActiveEnhancing,
+  skippedRefsPillText,
+} = await import("../src/canvas/EnhancedPromptDrawer.tsx")
+const { matchOmittedReferenceLabel, readDraftOmittedReferences } = await import("../src/canvas/referenceColumn.ts")
 
 describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-1740)", () => {
   it("matches Rust format::model_key across prefixes, releases, primary checkpoints, and auxiliary slots", () => {
@@ -187,6 +197,10 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       )?.prompt,
       "An earlier build's video rewrite without length/sound suffix.",
     )
+    // One written before the megapixels were set by hand stands. One written since hasn't read them, so back on Auto it doesn't (cl-1806).
+    const [unset, sized] = ["991ae6150633f56e+", "991ae6150633f56e++sized"]
+    const stands = (basis, now) => Boolean(selectActiveEnhancedEntry({ "qwen-image-2/image": { ...enhancedMap["minimax-h3/generate"], basis } }, "qwen-image-2/image", now, "qwen4"))
+    assert.deepEqual([stands(unset, sized), stands(sized, sized), stands(sized, unset)], [true, true, false])
     // Cross-model isolation still holds even when the legacy prefix matches another model's entry:
     assert.equal(
       selectActiveEnhancedEntry(
@@ -224,6 +238,163 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
         "qwen4",
       ),
       undefined,
+    )
+  })
+
+  it("shows calm Queued for Qwen-4… -> Enhancing… -> Ready transitions with cross-model isolation (cl-1855)", () => {
+    const queuedLive = {
+      phase: "queued",
+      rewriter_label: "Qwen-4",
+      model_key: "_/minimax-h3-image/generate",
+      machine: "pod-a",
+    }
+
+    // Cross-model isolation: queued status for minimax-h3-image must never leak onto qwen-image-2.
+    assert.equal(selectActiveEnhancing(queuedLive, "qwen-image-2/image", "qwen4"), null)
+    assert.equal(selectActiveEnhancing(queuedLive, "minimax-h3-image/generate", "off"), null)
+    assert.deepEqual(
+      selectActiveEnhancing(queuedLive, "minimax-h3-image/generate", "qwen4"),
+      queuedLive,
+    )
+
+    // Queued behind an active render: calm badge, Refresh enabled (for promotion), Cancel available.
+    const queued = describeEnhancedDrawerState({
+      off: false,
+      waits: false,
+      outdated: false,
+      hasPrompt: true,
+      serverToolMatches: true,
+      localBusy: true,
+      rewrite: "",
+      entryLabel: null,
+      liveEnhancing: queuedLive,
+    })
+    assert.equal(queued.phase, "queued")
+    assert.equal(queued.badge, "Queued for Qwen-4…")
+    assert.match(queued.bodyNote, /Queued for Qwen-4…/)
+    assert.equal(queued.canRefresh, true)
+    assert.equal(queued.canCancel, true)
+
+    // GPU opens -> Enhancing…
+    const enhancing = describeEnhancedDrawerState({
+      off: false,
+      waits: false,
+      outdated: false,
+      hasPrompt: true,
+      serverToolMatches: true,
+      localBusy: true,
+      rewrite: "",
+      entryLabel: null,
+      liveEnhancing: { ...queuedLive, phase: "enhancing" },
+    })
+    assert.equal(enhancing.phase, "enhancing")
+    assert.equal(enhancing.badge, "Enhancing…")
+    assert.equal(enhancing.canRefresh, false)
+    assert.equal(enhancing.canCancel, true)
+
+    // Enhanced prompt lands seamlessly -> Ready.
+    const ready = describeEnhancedDrawerState({
+      off: false,
+      waits: false,
+      outdated: false,
+      hasPrompt: true,
+      serverToolMatches: true,
+      localBusy: false,
+      rewrite: "Cinematic 35mm neon rain street.",
+      entryLabel: "Qwen-4",
+      liveEnhancing: null,
+    })
+    assert.equal(ready.phase, "ready")
+    assert.equal(ready.badge, "Qwen-4")
+    assert.equal(ready.canRefresh, true)
+    assert.equal(ready.canCancel, false)
+  })
+
+  it("formats skipped-ref pills, deduplicates pinned_references, and labels omitted Focus reference chips (cl-1851)", () => {
+    assert.equal(skippedRefsPillText(undefined), null)
+    assert.equal(skippedRefsPillText([]), null)
+    assert.equal(skippedRefsPillText(["ashlyn.face"]), "1 ref skipped")
+    assert.equal(skippedRefsPillText(["ashlyn.body", "ashlyn.face"]), "2 refs skipped")
+
+    assert.deepEqual(mergePinnedReferences(undefined, "ashlyn.face"), ["ashlyn.face"])
+    assert.deepEqual(mergePinnedReferences(["ashlyn.face"], "ASHLYN.FACE"), ["ashlyn.face"])
+    assert.deepEqual(mergePinnedReferences(["ashlyn.face"], "beach"), ["ashlyn.face", "beach"])
+
+    assert.deepEqual(removePinnedReference(["ashlyn.face", "beach"], "ASHLYN.FACE"), ["beach"])
+    assert.deepEqual(removePinnedReference(["ashlyn.face"], "ashlyn.face"), [])
+    assert.deepEqual(removePinnedReference(undefined, "ashlyn.face"), [])
+
+    // Omitting `pinnedReferences` leaves `pinned_references` absent (backend preserves pins);
+    // explicit `[]` sends `pinned_references: []` so unpinning the last pin clears it cleanly.
+    assert.deepEqual(buildEnhanceRequestBody({ speculative: true, force: false }), {
+      speculative: true,
+      force: false,
+    })
+    assert.deepEqual(
+      buildEnhanceRequestBody({ speculative: false, force: true, pinnedReferences: [] }),
+      { speculative: false, force: true, pinned_references: [] },
+    )
+    assert.deepEqual(
+      buildEnhanceRequestBody({ speculative: false, force: true, pinnedReferences: ["ashlyn.face"] }),
+      { speculative: false, force: true, pinned_references: ["ashlyn.face"] },
+    )
+
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.face"], "Ashlyn"), "Face skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.body"], "Ashlyn"), "Body skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.body", "ashlyn.face"], "Ashlyn"), "Skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.face"], "Ashlyn", "default"), "Face skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.face"], "Ashlyn", "Default"), "Face skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.winter.face"], "Ashlyn", "winter"), "Face skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn_girl.winter-coat.body"], "Ashlyn-Girl", "Winter_Coat"), "Body skipped")
+    assert.equal(matchOmittedReferenceLabel(["beach-ref"], "Beach_Ref"), "Skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.face"], "Other"), undefined)
+  })
+
+  it("respects global Settings rewriter mode and entry.rewriter in readDraftOmittedReferences (cl-1851)", () => {
+    const makeStore = (fields) => ({
+      valueOf(_name, field) {
+        return fields[field]
+      },
+    })
+    const enhanced = {
+      "ideogram-4-6/generate": {
+        prompt: "{\"instruction_caption\":{\"high_level_instruction\":\"...\"}}",
+        active: true,
+        basis: "basis-1",
+        rewriter: "qwen4",
+        omitted_references: ["ashlyn.face"],
+      },
+    }
+    const asset = { tool: "ideogram-4-6/generate", basis: "basis-1" }
+
+    // Active qwen4 entry with global Settings = "qwen4" reports omitted refs.
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "qwen4"),
+      ["ashlyn.face"],
+    )
+    // Switching global Settings to "off" or "official" clears stale qwen4 skipped badges!
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "off"),
+      [],
+    )
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "official"),
+      [],
+    )
+    // Explicit per-box rewriter override ("qwen4") still matches even if global Settings is "off".
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced, rewriter: "qwen4" }), "Shot", asset, "off"),
+      ["ashlyn.face"],
+    )
+    // Explicit per-box rewriter = "off" suppresses badges even if global Settings is "qwen4".
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced, rewriter: "off" }), "Shot", asset, "qwen4"),
+      [],
+    )
+    // Missing asset.basis returns [] (matching selectActiveEnhancedEntry).
+    assert.deepEqual(
+      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", { tool: "ideogram-4-6/generate", basis: undefined }, "qwen4"),
+      [],
     )
   })
 })

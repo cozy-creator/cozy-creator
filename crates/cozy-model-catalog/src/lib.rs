@@ -609,11 +609,13 @@ mod tests {
     #[test]
     fn prompt_guide_markdown_is_exported_in_package_manifests_for_core_models() {
         let required: &[(&str, &[&str])] = &[
-            ("_/flux.3-klein", &["image 1", "image 2"]),
-            ("_/qwen-image-2", &["<image1>", "<image2>"]),
-            ("_/minimax-h3", &["subject_definitions:", "retention_analysis:"]),
-            ("_/minimax-h3-image", &["<Picture 1>", "<Subject 1>", "role: \"edit\""]),
-            ("_/p-h3-image", &["Edit <Picture 1>.", "<Picture 2>"]),
+            ("_/flux.3-klein", &["FLUX", "\"references\"", "\"prompt\"", "```json"]),
+            ("_/ideogram-4-6", &["Ideogram 4.6", "instruction_caption", "\"references\"", "```json"]),
+            ("_/qwen-image-2", &["Qwen-Image 2.1", "1-image-per-character", "\"references\"", "\"prompt\"", "```json"]),
+            ("_/minimax-h3", &["\"subject_definitions\"", "\"retention_analysis\"", "\"references\"", "```json"]),
+            ("_/minimax-h3-image", &["MiniMax-H3-Image", "<Subject 1>", "\"references\"", "```json"]),
+            ("_/p-h3-image", &["P-H3-Image", "Edit <edit_asset>.", "\"references\"", "```json"]),
+            ("_/ltx-2.5", &["LTX 2.5", "\"references\"", "\"prompt\"", "```json"]),
         ];
         for &(id, expected_tokens) in required {
             let spec = find_spec(id).unwrap_or_else(|| panic!("missing catalog spec for {id}"));
