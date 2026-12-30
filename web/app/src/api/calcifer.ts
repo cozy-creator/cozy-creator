@@ -1992,8 +1992,8 @@ ending?: string | null,
  */
 end_failed?: string | null,
 /**
- * An ending rental its Hub took the release of minutes ago and has not said is gone: it may still
- * bill, and Calcifer keeps asking (cl-977).
+ * An ending rental its Hub took the release of minutes ago, which ends its charge, and has not said is
+ * gone: Calcifer keeps asking (cl-977).
  */
 end_unconfirmed?: string | null,
 /**

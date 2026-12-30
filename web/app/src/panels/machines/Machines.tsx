@@ -13,9 +13,9 @@ import { nearlyFull } from "./Disk"
 import { End } from "./End"
 import { GpuStrip } from "./GpuGauges"
 import { Rent } from "./Rent"
-import { Checks, RenderCheck, Spec, useRenderMachines } from "./RenderHere"
+import { Checks, Spec, useRenderMachines } from "./RenderHere"
 import { byRelation, clientFrom, clientFunction, clientWords, speculativeOf, speculativeSummary } from "./activity"
-import { endingWords, endsWords, holdWords, stableName } from "./words"
+import { endingWords, endsWords, holdWords, runCounts, stableName } from "./words"
 
 /** Its GPUs' gauges while it's up (cl-1191). */
 function MachineGpus({ machine }: { machine: Machine }) {
@@ -31,13 +31,14 @@ function MachineRow({ machine, now, here, tabbed, project }: { machine: Machine;
   // Seen before a render finds it (cl-1175).
   const full = machine.status && nearlyFull(machine.status)
   const speculative = speculativeOf(machine, project)
+  const { running, queued } = runCounts(machine)
   return (
     <li className={`runrow machine ${trying ? "trying" : ""} ${here ? "render-here" : ""} ${tabbed ? "tabbed" : ""}`} data-machine={machine.name}>
       <Spec machine={machine} now={now} />
       <MachineGpus machine={machine} />
-      {Boolean(machine.running || machine.queued) && (
+      {running + queued > 0 && (
         <small className="under">
-          {machine.running ?? 0} running, {machine.queued ?? 0} queued
+          {running} running, {queued} queued
         </small>
       )}
       {machine.status?.others?.map((other, at) => (
@@ -45,7 +46,7 @@ function MachineRow({ machine, now, here, tabbed, project }: { machine: Machine;
           {clientFrom(other)}: {clientFunction(other)} · {clientWords(other, now)}
         </small>
       ))}
-      {trying && machine.attempt && <small className="under">Starting up, attempt {machine.attempt.number}</small>}
+      {trying && machine.attempt && machine.attempt.number > 1 && <small className="under">Attempt {machine.attempt.number}</small>}
       {machine.state === "ready" && machine.kind === "rental" && (
         <small className="under">{[endsWords(machine, now), ...holdWords(machine, now)].filter(Boolean).join(" · ")}</small>
       )}
@@ -157,40 +158,23 @@ export function Machines() {
   const hourly = rentals.reduce((sum, machine) => sum + (machine.rental?.usd_micros_per_hour ?? 0), 0)
   const signedIn = useCanRent()
   const renting = !client.transport.channel
-  // The project's machines that aren't up are listed too, so each can be taken off.
-  const gone = chosen.filter((name) => !machines.some((machine) => machine.name === name))
 
   return (
     <DrawerFrame title="Machines">
       <Failure error={error} lead="Couldn't load your machines" />
       {rentals.length > 0 && (
         <p className="muted">
-          {rentals.length} {rentals.length === 1 ? "rental" : "rentals"} · {usdAnHour(hourly)}/h · 15m idle timeout
+          {rentals.length} {rentals.length === 1 ? "rental" : "rentals"} · {usdAnHour(hourly)}/h
         </p>
       )}
       {data?.unanswered?.map((problem) => (
-        <p className="warn" key={problem.hub}>
-          {problem.hub} didn't respond ({problem.message}). Its rentals may still be costing money.
+        <p className="warn" key={problem.hub} title={problem.message}>
+          TensorHub didn't respond, so this list may be out of date. Your rentals may still be costing money.
         </p>
       ))}
       <ul className="rows">
         {listed.map((machine, at) => (
           <MachineRow key={machine.name} machine={machine} now={now} here={chosen.includes(machine.name)} project={project ?? null} tabbed={at > 0 && first.has(listed[at - 1].name) && !first.has(machine.name)} />
-        ))}
-        {gone.map((name) => (
-          <li key={name} className="runrow machine render-here" data-machine={name}>
-            <div className="spec">
-              <b>{name}</b>
-              <span>Not running</span>
-            </div>
-            <small className="under warn">This project's renders wait for it or another preferred machine.</small>
-            <div className="checks">
-              <RenderCheck name={name} />
-              <Link className="more" to={to(`machines/${encodeURIComponent(name)}`)}>
-                Details
-              </Link>
-            </div>
-          </li>
         ))}
       </ul>
       {data && !machines.length && (
@@ -213,8 +197,8 @@ export function Machines() {
 export function NewMachine() {
   const signedIn = useCanRent()
   return (
-    <DrawerFrame title="New machine">
-      <Rent signedIn={signedIn} />
+    <DrawerFrame title="Rent a machine">
+      <Rent signedIn={signedIn} titled />
     </DrawerFrame>
   )
 }

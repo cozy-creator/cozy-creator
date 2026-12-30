@@ -5,7 +5,7 @@ import { AssetEdit } from "../AssetEdit"
 import { autoWords, type CardViewModel, compactAutoWords, shapeFallback } from "../cardViewModel"
 import { useCanvasStore } from "../context"
 import { fieldsOf } from "../controls"
-import { AsksNotice, NoRoomNotice } from "../NoRoom"
+import { AsksNotice, NoMachineNotice, NoRoomNotice } from "../NoRoom"
 import { ratioWords } from "../ratios"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "../RenderOnNew"
 import { ActionTime, SlowNotice } from "../RenderTime"
@@ -152,11 +152,7 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
   if (view.ui.asks) return <AsksNotice key={view.ui.asks.missed?.line} name={name} asks={view.ui.asks} />
   // Its machines lack a GPU or memory for it (cl-1279, cl-1585): why, and where to get one that can run it.
   if (view.ui.noMachine) {
-    return (
-      <div className="status mak">
-        {view.ui.noMachine.line} <Act label="Machines" onClick={store.ports.askMachine} />
-      </div>
-    )
+    return <NoMachineNotice name={name} line={view.ui.noMachine.line} />
   }
   if (view.ui.queued || isRenderAsked(view)) return null
   // A failure is its toast; unavailable media is labelled by the media view.

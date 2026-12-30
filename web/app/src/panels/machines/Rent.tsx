@@ -54,10 +54,8 @@ function Sku({ sku, disabled, onPick }: { sku: RentalSku; disabled: boolean; onP
   const cpu = !sku.vram_gb
   return (
     <li className="sku">
-      <b>{sku.name}</b>
-      <small>
-        {cpu ? `${width.vcpu_count ?? "?"} vCPU, no GPU` : `${sku.accelerator_model} · ${sku.vram_gb}GB`}
-      </small>
+      <b>{cards(sku.name)}</b>
+      <small>{!cpu ? `${sku.vram_gb}GB` : width.vcpu_count ? `${width.vcpu_count} cores, no GPU` : "No GPU"}</small>
       <span className="sp" />
       <GpuCount sku={sku} gpus={gpus} onChange={setGpus} />
       <span className="price">{usdAnHour(width.price_usd_micros_per_hour)}/h</span>
@@ -162,7 +160,7 @@ export function Order({ onRented }: { onRented?: (rented: Rented) => void }) {
 }
 
 /** The SKU list. Rent is one click on a stated price from the quote. */
-export function Rent({ signedIn }: { signedIn: boolean }) {
+export function Rent({ signedIn, titled = false }: { signedIn: boolean; /** The drawer's own title says it. */ titled?: boolean }) {
   const { client } = useConnection()
   const to = useTo()
   const now = useSignal(order)
@@ -180,7 +178,7 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
 
   if (!signedIn) {
     return (
-      <Section title="Rent a machine">
+      <Section title={titled ? undefined : "Rent a machine"}>
         <p className="muted">Sign in to rent a GPU.</p>
         <div className="row">
           <Link className="tb primary" to={to("account")}>
@@ -192,7 +190,7 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
   }
 
   return (
-    <Section title="Rent a machine">
+    <Section title={titled ? undefined : "Rent a machine"}>
       {error && isHubUnavailable(error) ? (
         <div className="failure" role="alert">
           <span>TensorHub is temporarily unavailable. Couldn't load machines for rent — please try again in a moment.</span>
@@ -218,7 +216,8 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
         ))}
       </ul>
       {skus && !skus.length && <p className="muted">The Hub has no machines for rent right now.</p>}
-      <details className="sect">
+      {!skus && !error && <p className="muted">Loading…</p>}
+      {skus && <details className="sect">
         <summary>SSH access</summary>
         <input
           className="field wide"
@@ -229,7 +228,7 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
           onChange={(event) => setSshKey(event.target.value)}
         />
         {badKey && <p className="warn">That isn't a single public key line, so it won't be sent.</p>}
-      </details>
+      </details>}
     </Section>
   )
 }

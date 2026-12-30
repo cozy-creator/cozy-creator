@@ -760,13 +760,13 @@ export class CanvasStore {
         this.history.rekeyScope(`node_name:${nameKey(prev.localName)}`, `node:${nextBoxId}`, record.id)
       }
     }
-    if (prev && (prev.ui.viewed !== record.ui.viewed || prev.asset !== record.asset) && viewedTake(prev) !== viewedTake(record)) this.keepViewed()
+    if (prev && (prev.ui.viewed !== record.ui.viewed || prev.asset !== record.asset) && viewedTake(prev)?.id !== viewedTake(record)?.id) this.keepViewed()
   }
 
   /** A reload finds each card as it was looked at last (cl-1711). */
   private keepViewed() {
     const project = this.projectId
-    const viewed = [...this.records.values()].flatMap((rec) => viewedTake(rec) ?? [])
+    const viewed = [...this.records.values()].flatMap((rec) => viewedTake(rec)?.id ?? [])
     if (!project || !saveViewed(project, viewed)) return
     this.outbox.add({ view: `${project} viewed`, send: (once, action) => this.client.patchProjectView(project, { viewed }, { once, action }) })
   }
@@ -2536,6 +2536,8 @@ export class CanvasStore {
         ? cur.asset
         : deriveEffectiveAsset(asset, nextOverlay, cur.localName)
     let nextViewed = renderRes.viewedChange ? renderRes.viewedChange.value : cur.ui.viewed
+    // A take made since it was looked at is the newer thing to see.
+    if (nextViewed !== undefined && !cur.ui.here && nextViewed < (latest?.number ?? 0) && (prevLatest?.number ?? 0) < (latest?.number ?? 0)) nextViewed = undefined
     if (
       nextViewed !== undefined &&
       ((!asset.fields?.character && nextViewed === asset.version) ||

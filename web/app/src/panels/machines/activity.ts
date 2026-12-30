@@ -4,12 +4,12 @@ import { useConnection } from "../../app/Connection"
 import type { ClientRun, Machine, Operation, OperationKind, Readied, Run } from "../../api/calcifer"
 import { incompleteFraction, leftWords, percentOf, shown, span } from "../format"
 import { byteProgress, rateWords, runName as runLabel, settled, size, stageLine, target } from "../runs/words"
-import { endingWords, fetchesToStart, holdWords } from "./words"
+import { endingWords, holdWords } from "./words"
 
 /** One thing a machine is doing, or Calcifer with it: an operation (`KINDS`), a run, a run of another project or of the open one while it's
  *  locked (`own`; its state alone), a locked project's run (`locked`: Calcifer says nothing more of it, cl-1130), a run another computer
- *  sent (`client`, as the machine says it, cl-1193), what holds it up with no job (`hold`: an SSH session, a keepalive), or the machine
- *  coming up. */
+ *  sent (`client`, as the machine says it, cl-1193), what holds it up with no job (`hold`: an SSH session, a keepalive), or a rental
+ *  ending. */
 export type Doing =
   | { kind: "operation"; key: string; operation: Operation }
   | { kind: "run"; key: string; run: Run; on?: Operation; gpus?: number[] }
@@ -498,12 +498,8 @@ export const working = (run: Run, on?: Operation) => run.started_at_ms != null &
  *  `project`'s too while it's `locked` (cl-1099), whose installs and downloads aren't shown. */
 export function doingOf(machine: Machine, project: string | null, locked = false): Doing[] {
   const activity = activeActivity(machine, locked ? null : project)
-  const booting: Doing[] =
-    machine.state === "booting"
-      ? [{ kind: "boot", key: "boot", name: "Starting up", words: fetchesToStart(machine) ? "" : (machine.boot ?? "booting") }]
-      : machine.state === "ending" && machine.kind === "rental"
-        ? [{ kind: "boot", key: "end", name: "Ending", words: endingWords(machine) }]
-        : []
+  const ending: Doing[] =
+    machine.state === "ending" && machine.kind === "rental" ? [{ kind: "boot", key: "end", name: "Ending", words: endingWords(machine) }] : []
   const operations: Doing[] = [...activity]
     .sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
     .map((operation) => ({ kind: "operation", key: operation.id, operation }))
@@ -519,7 +515,7 @@ export function doingOf(machine: Machine, project: string | null, locked = false
     .sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)))
     .map((other, at) => ({ kind: "client", key: `client ${at}`, other }))
   const holds: Doing[] = holdWords(machine, Date.now()).map((words) => ({ kind: "hold", key: `hold ${words}`, words }))
-  return [...booting, ...operations, ...runs.sort((a, b) => going(a) - going(b)), ...clients, ...holds]
+  return [...ending, ...operations, ...runs.sort((a, b) => going(a) - going(b)), ...clients, ...holds]
 }
 
 /** Whether a machine works for `project` now, or the project prefers it (`chosen`): a run, an install or a download of it is that

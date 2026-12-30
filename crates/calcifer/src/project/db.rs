@@ -263,7 +263,8 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
     if read_only && path.with_extension("db-journal").exists() {
         connect(path, false)?.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).map_err(|error| sql(path, error))?;
     }
-    platform::durable::sealed::open(path, flags, WAIT).map_err(|error| match error.sqlite_error_code() {
+    let agrees = |left: &Connection, pages: &[u32]| stands(left, pages, path).unwrap_or(false);
+    platform::durable::sealed::open_if(path, flags, WAIT, Some(&agrees)).map_err(|error| match error.sqlite_error_code() {
         Some(rusqlite::ErrorCode::SystemIoFailure) => shut(&error),
         _ => sql(path, error),
     })
@@ -281,7 +282,6 @@ fn current_reader(path: &Path, read_only: bool) -> Result<Connection, Error> {
     // Only a current one: a project.db not yet migrated is opened as the project's reader opens it, which migrates it.
     require_current(&conn, path)?;
     conn.pragma_update(None, "query_only", "ON").map_err(|error| sql(path, error))?;
-    conn.pragma_update(None, "temp_store", "MEMORY").map_err(|error| sql(path, error))?;
     crate::store::register_owner(&conn, path.parent().map(Path::to_owned)).map_err(|error| sql(path, error))?;
     Ok(conn)
 }
@@ -500,7 +500,6 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(e)?;
     conn.execute_batch(DIRECTOR_LOOP_SCHEMA).map_err(e)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
-    conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
     // What's deleted is overwritten, not left in a free page.
     conn.pragma_update(None, "secure_delete", "ON").map_err(e)?;
     crate::store::register_owner(conn, path.parent().map(Path::to_owned)).map_err(e)?;
@@ -1061,6 +1060,27 @@ pub(crate) fn integrity(conn: &Connection, at: &Path) -> Result<Vec<String>, Err
     Ok(found)
 }
 
+/// Whether the project.db `left` without a lost save is as a whole save left it, though it has these `pages` as the lost one wrote them too
+/// (`torn::Agrees`). A part of a change to the tables that the rows' digest covers shows. Of a page of any other nothing would.
+fn stands(left: &Connection, pages: &[u32], at: &Path) -> Result<bool, Error> {
+    let e = |error| sql(at, error);
+    let mut table = left.prepare("SELECT coalesce(tbl_name, dbstat.name) FROM dbstat LEFT JOIN sqlite_schema ON sqlite_schema.name = dbstat.name WHERE pageno = ?1").map_err(e)?;
+    for page in pages {
+        // One that is in no table holds nothing.
+        let table: Option<String> = table.query_row([page], |row| row.get(0)).optional().map_err(e)?;
+        if table.is_some_and(|table| ![HEAD, BOXES, FIELDS, CANVAS].contains(&table.as_str())) {
+            return Ok(false);
+        }
+    }
+    agrees(left, at)
+}
+
+/// Whether SQLite finds it whole, and its rows, its document and what `meta` says of both agree.
+fn agrees(conn: &Connection, at: &Path) -> Result<bool, Error> {
+    let whole: String = conn.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0)).map_err(|error| sql(at, error))?;
+    Ok(whole == "ok" && integrity(conn, at)?.is_empty())
+}
+
 /// Where `rows` (as a read takes them) and `document` (as it projects, in stored order) say otherwise: boxes, head, canvas, alternatives.
 fn rows_differ(rows: &Stored, document: &Stored) -> Vec<String> {
     let mut found = Vec::new();
@@ -1510,20 +1530,16 @@ fn written_rows(tx: &Transaction, before: &Written, after: &Written, digest: &mu
     }
     for (key, (old, new)) in &rows {
         let Some((ord, held)) = new else { continue };
-        match old {
-            Some((was_ord, was_held)) if was_held == held && was_held.id == held.id => {
-                if was_ord != ord {
-                    gone(tx, digest, BOXES, BOX_OUT, params![key])?;
-                    put(tx, digest, BOXES, BOX_IN, &boxed(key, held, *ord))?;
-                }
-            }
-            _ => {
-                gone(tx, digest, BOXES, BOX_OUT, params![key])?;
-                put(tx, digest, BOXES, BOX_IN, &boxed(key, held, *ord))?;
-                gone(tx, digest, FIELDS, FIELDS_OUT, params![key])?;
-                for (n, (field, value)) in held.fields.iter().enumerate() {
-                    put(tx, digest, FIELDS, "INSERT INTO fields (box, ord, field, value) VALUES (?1, ?2, ?3, ?4)", &[Sql::Text(key.clone()), Sql::Integer(n as i64), Sql::Text(field.clone()), Sql::Text(json(value))])?;
-                }
+        // Only a row that changed: one written as it was looks like a copied one after a power loss (`torn::Agrees`).
+        let row = boxed(key, held, *ord);
+        if old.is_none_or(|(ord, was)| boxed(key, was, ord) != row) {
+            gone(tx, digest, BOXES, BOX_OUT, params![key])?;
+            put(tx, digest, BOXES, BOX_IN, &row)?;
+        }
+        if old.is_none_or(|(_, was)| was != *held || was.id != held.id) {
+            gone(tx, digest, FIELDS, FIELDS_OUT, params![key])?;
+            for (n, (field, value)) in held.fields.iter().enumerate() {
+                put(tx, digest, FIELDS, "INSERT INTO fields (box, ord, field, value) VALUES (?1, ?2, ?3, ?4)", &[Sql::Text(key.clone()), Sql::Integer(n as i64), Sql::Text(field.clone()), Sql::Text(json(value))])?;
             }
         }
     }

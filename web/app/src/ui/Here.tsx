@@ -19,8 +19,7 @@ export function Here({ project }: { project: string | null }) {
     if (!some) return
     let frame = 0
     const place = () => {
-      let under = 0
-      ;[...(own.current?.children ?? [])].forEach((child, i) => {
+      [...(own.current?.children ?? [])].forEach((child, i) => {
         const [box, held] = [child as HTMLElement, now.current[i]]
         if (!held) return
         const at = held[0].rect()
@@ -28,7 +27,6 @@ export function Here({ project }: { project: string | null }) {
         const left = Math.min(Math.max(EDGE, at.left), innerWidth - box.offsetWidth - EDGE)
         const top = Math.min(Math.max(EDGE, below ? at.bottom + EDGE : at.top - EDGE - box.offsetHeight), innerHeight - box.offsetHeight - EDGE)
         box.style.translate = `${Math.round(left)}px ${Math.round(top)}px`
-        box.style.zIndex = String(++under)
       })
       frame = requestAnimationFrame(place)
     }

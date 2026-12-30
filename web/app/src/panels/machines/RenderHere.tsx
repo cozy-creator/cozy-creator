@@ -48,7 +48,7 @@ export function useRenderMachines() {
 }
 
 /** A machine's checkbox, beside it wherever it's listed (Paul 11-12: "Just make it a checkbox"): checked, the open project's renders
- *  go here too, and it's green; several can be checked, the project's preferred machines; none is automatic. */
+ *  go to the machines checked, and it's green; none is automatic. */
 export function RenderCheck({ name, called = name }: { name: string; called?: string }) {
   const { project, known, chosen, toggle } = useRenderMachines()
   const on = chosen.includes(name)
@@ -58,7 +58,7 @@ export function RenderCheck({ name, called = name }: { name: string; called?: st
   if (press && press.from !== on) setPress(null)
   if (!project) return null
   return (
-    <label className="render-prefer" title="Render this project here. With several preferred machines, each render goes to whichever finishes first.">
+    <label className="render-prefer" title="This project renders on the machines ticked, each time on the one that finishes first. With none ticked, or none of them working, Cozy picks.">
       <input
         type="checkbox"
         className="render-check"
@@ -73,7 +73,7 @@ export function RenderCheck({ name, called = name }: { name: string; called?: st
           void pending.finally(() => setPress((now) => (now?.id === id ? null : now)))
         }}
       />
-      Prefer
+      Render here
     </label>
   )
 }
@@ -92,11 +92,12 @@ export function Spec({ machine, now, name = true }: { machine: Machine; now: num
   )
 }
 
-/** The row under a machine's spec: its check, and its Details. */
+/** The row under a machine's spec: its check, which one that's ending has only to be taken off, and its Details. */
 export function Checks({ machine, children }: { machine: Machine; children: ReactNode }) {
+  const { chosen } = useRenderMachines()
   return (
     <div className="checks">
-      <RenderCheck name={machine.name} called={called(machine)} />
+      {(machine.state !== "ending" || chosen.includes(machine.name)) && <RenderCheck name={machine.name} called={called(machine)} />}
       {children}
     </div>
   )

@@ -280,10 +280,10 @@ export function valueIn(node: NodeRecord | undefined, field: string): unknown {
 
 /** The take a card shows because a person looked at it, not because it stands. A Character's card shows its Look's own, and an Edit at an
  *  earlier version is one to go back to: the next change would go onto that one. */
-export function viewedTake(node: NodeRecord): string | undefined {
+export function viewedTake(node: NodeRecord): VersionPrefix | undefined {
   if (node.ui.viewed === undefined || node.asset?.timeline || node.asset?.fields?.character) return undefined
   const take = node.asset?.prefixes?.find((held) => held.number === node.ui.viewed)
-  return take?.failure ? undefined : (take?.id ?? undefined)
+  return take?.failure ? undefined : take
 }
 
 export function watched(node: NodeRecord): { id: string; run?: number; number?: number } | undefined {
