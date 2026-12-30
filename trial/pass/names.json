@@ -1,0 +1,18 @@
+{
+  "": {
+    "klein": "flux.3-klein/image",
+    "qwen_image": "qwen-image-2/image",
+    "film": "minimax-h3/generate",
+    "film_edit": "minimax-h3/edit",
+    "ask": "qwen4/ask"
+  },
+  "head": {
+    "klein": "flux.3-klein/image",
+    "qwen_image": "qwen-image-2/image",
+    "film": "minimax-h3/generate",
+    "film_edit": "minimax-h3/edit",
+    "ask": "qwen4/ask",
+    "klein_box": "flux.3-klein",
+    "film_box": "minimax-h3"
+  }
+}

@@ -1,0 +1,8 @@
+#!/bin/bash
+# prepare.sh, on the rental, as root, once, after setup.sh: FFmpeg (H3's edits, the director's looks at a film), Pillow, and Node, Playwright and Chromium for B4's page, into /opt/room/pw. About 2 minutes, 300 MB.
+set -euo pipefail; F=/opt/room/pw N=v24.11.1 P=1.60.0; [ ! -e $F/ready ] || { echo "PREPARED"; exit 0; }; t=$(date +%s); mkdir -p $F; export DEBIAN_FRONTEND=noninteractive PATH=$F/node/bin:$PATH PLAYWRIGHT_BROWSERS_PATH=$F/browsers npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
+apt-get update -qq > /dev/null 2>&1 || true; apt-get install -y -qq xz-utils curl ca-certificates python3-pil ffmpeg procps > /dev/null 2>&1; mkdir -p $F/node; curl -fsSL --retry 3 -o $F/node.txz https://nodejs.org/dist/$N/node-$N-linux-x64.tar.xz
+curl -fsSL --retry 3 https://nodejs.org/dist/$N/SHASUMS256.txt | grep " node-$N-linux-x64.tar.xz\$" | sed "s# node-.*# $F/node.txz#" | sha256sum --check --status; tar -xJf $F/node.txz -C $F/node --strip-components 1 --no-same-owner; unlink $F/node.txz
+cd $F; echo '{"private":true}' > package.json; npm install --silent --no-save playwright@$P > npm.txt 2>&1 || { tail -5 npm.txt; exit 1; }; npx playwright install --with-deps chromium > browser.txt 2>&1 || { tail -5 browser.txt; exit 1; }
+command -v ffprobe ffmpeg > /dev/null; python3 -c 'import PIL'; chmod -R a+rX $F; su - room -c "PLAYWRIGHT_BROWSERS_PATH=$F/browsers $F/node/bin/node -e 'const {chromium}=require(\"$F/node_modules/playwright\");chromium.launch().then(async b=>{const p=await b.newPage();await p.setContent(\"<h1>x</h1>\");if(await p.locator(\"h1\").innerText()!==\"x\")process.exit(1);await b.close()})'"
+touch $F/ready; echo "PREPARED after $(($(date +%s) - t)) s"

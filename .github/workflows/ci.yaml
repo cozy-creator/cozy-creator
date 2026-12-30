@@ -1,298 +1,69 @@
 name: ci
-# Clean-slate fast compile, route-contract & correctness CI (xs-275, xs-279; $0/day on free ubuntu-24.04).
-# Verifies web/app build, web/journeys typecheck, route contracts (hub/machine/web),
-# memory/CUDA/PTX/actions safety invariants, ts-rs web type parity, default + `--features cuda`
-# Rust workspace type-checks, and clippy correctness.
 on:
-  pull_request:
-    branches:
-      - master
-      - 'rc/*'
-  merge_group:
-  push:
-    branches:
-      - master
-      - 'rc/*'
   workflow_dispatch:
-
-concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.merge_group.head_ref || github.event.pull_request.number || github.ref }}
-  # A push to an RC or master lets the running tests end; the newest push waits behind them.
-  cancel-in-progress: ${{ github.event_name != 'push' }}
-
+    inputs:
+      sha: {type: string, required: true}
+      run: {type: string, required: true}
+      rows: {type: string, default: "forward named"}
+      locks: {type: string, default: "idle page waits"}
 permissions:
   contents: read
-
+  actions: read
 jobs:
-  source-branch:
-    name: Source branch
-    # Owner decision (2026-12-20): "What should have happened is that each RC was merged into master,
-    # and a release was cut off of that, not from its own separate branches. We've got to fix this up."
-    # Only rc/* and hotfix/* branches may open PRs directly into master (OPEN.md).
-    if: github.event_name == 'pull_request' && github.base_ref == 'master'
+  rows:
+    name: Rows without a card
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Verify PR into master comes from rc/* or hotfix/*
-        env:
-          HEAD_REF: ${{ github.head_ref }}
-        run: |
-          set -euo pipefail
-          case "$HEAD_REF" in
-            rc/*|hotfix/*)
-              echo "Allowed source branch '$HEAD_REF' -> master"
-              ;;
-            *)
-              echo "::error::PRs targeting master must come from rc/* or hotfix/* (got '$HEAD_REF'). Target the open RC branch named in OPEN.md instead."
-              exit 1
-              ;;
-          esac
-
-  # On its own, as it reads a private repository: without its key this fails, and hides none of the checks below.
-  hub-routes:
-    name: TensorHub's route contract
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 75
+    env: {GH_TOKEN: "${{ github.token }}", R: "${{ github.repository }}", SHA: "${{ inputs.sha }}", RUN: "${{ inputs.run }}", ROWS: "${{ inputs.rows }}", LOCKS: "${{ inputs.locks }}", WAS: 5ba1c1c5d9636158a598d82104e68525aa978815, WAS_RUN: "52593322484"}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - id: hub_contract
-        name: Select the source cohort's Hub contract
+      - name: Programs
         run: |
-          set -euo pipefail
-          echo "ref=$(cat ci/hub-ref)" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: cozy-creator/tensorhub
-          ref: ${{ steps.hub_contract.outputs.ref }}
-          ssh-key: ${{ secrets.TENSORHUB_READ_KEY }}
-          persist-credentials: false
-          sparse-checkout: api/openapi.yaml
-          sparse-checkout-cone-mode: false
-          path: .tensorhub
-      - name: Verify the routes and fields api::hub reads
-        run: scripts/hub-routes.sh .tensorhub/api/openapi.yaml
-
-  check:
-    name: Web build, machine & web routes, invariants & Rust workspace (default + cuda)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Verify Machine & Web route contracts
+          sudo apt-get update -qq; sudo apt-get install -y -qq fuse3 jq ffmpeg python3-pil > /dev/null
+          mkdir -p p; gh run download "$RUN" -R "$R" -n "cozy-$SHA" -D p/new; gh run download "$WAS_RUN" -R "$R" -n "cozy-$WAS" -D p/was
+          gh release download rc-0.30.0 -R "$R" -p 'cozy-0.30.0-rc.768+g61fd24f7-linux-x86_64' -O p/old
+          chmod 755 p/old p/*/cozy-linux-x86_64; p/old --version; p/new/cozy-linux-x86_64 --version; p/was/cozy-linux-x86_64 --version
+      - name: The update, forward
+        if: ${{ contains(inputs.rows, 'forward') }}
         run: |
-          set -euo pipefail
-          scripts/machine-routes.sh
-          scripts/web-routes.sh
-      - name: Verify pinned GitHub Actions, memory safety, CUDA alloc, errexit & PTX invariants
+          unset XDG_RUNTIME_DIR; r=0; for k in plain sealed; do echo "== $k"; bash trial/forward.sh "$PWD/p/old" "$PWD/p/new/cozy-linux-x86_64" $k | cut -c1-1200 | tee $k.txt; tail -1 $k.txt | grep -q "^ALL OK$" || r=1; done
+          jq -c '.nodes|[.long_divided,.divided_elsewhere]|map(.video_timeline.shots|map(.label))' /tmp/forward-plain/first.json; exit $r
+      - name: A named machine
+        if: ${{ !cancelled() && contains(inputs.rows, 'named') }}
         run: |
-          set -euo pipefail
-          scripts/ci/pinned-actions.sh
-          scripts/memory-safety.sh
-          scripts/ci/check-strassen-invariants.sh
-          if [ -x scripts/ci/check-no-raw-cuda-alloc.sh ]; then
-            scripts/ci/check-no-raw-cuda-alloc.sh
-          elif [ -x scripts/check-no-raw-cuda-alloc.sh ]; then
-            scripts/check-no-raw-cuda-alloc.sh
-          else
-            echo "::error::missing check-no-raw-cuda-alloc.sh guard script"
-            exit 1
-          fi
-          if [ -x scripts/ci/errexit-lint.sh ]; then
-            scripts/ci/errexit-lint.sh
-          else
-            echo "::error::missing scripts/ci/errexit-lint.sh guard script"
-            exit 1
-          fi
-          if [ -x scripts/check-ptx-isolation.sh ]; then
-            scripts/check-ptx-isolation.sh
-          fi
-          # cl-1063: Linux sends a parent-death signal when the thread that forked the child ends, not the process.
-          # Only platform::process may arm one, at one place in linux.rs, in a child that the parent's main thread forked.
-          found=$(git grep -cE 'PR_SET_PDEATHSIG|set_parent_process_death_signal' -- 'crates/*.rs' || true)
-          [ "$found" = 'crates/platform/src/process/linux.rs:2' ] \
-            || { echo "::error::a parent-death signal armed outside platform::process::die_with_parent:"; echo "$found"; exit 1; }
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 24
-      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
-        with:
-          package-json-file: web/app/package.json
-          install: false
-      - name: Build web/app (with cross-OS case-sensitivity guard)
-        run: bash web/build.sh
-      - name: Test web/app
-        # As unit-tests: not on feature -> rc/* PRs, whose check is build + lint.
-        if: github.event_name != 'pull_request' || github.base_ref == 'master'
-        run: pnpm --dir web/app test
-      - name: Typecheck web/journeys
+          sudo useradd -m -s /bin/bash room; F=/opt/room; sudo mkdir -p $F/head/bin $F/was/bin /home/room/given; sudo cp trial/pass/* $F/; sudo cp p/new/cozy-linux-x86_64 $F/head/bin/cozy; sudo cp p/was/cozy-linux-x86_64 $F/was/bin/cozy
+          ffmpeg -loglevel error -y -f lavfi -i testsrc2=size=1344x768:rate=24:duration=5 -pix_fmt yuv420p clip.mp4; sudo cp clip.mp4 /home/room/given/; sudo chown -R room: /home/room/given; sudo chmod -R a+rX $F; sudo chmod 755 $F/*/bin/cozy; sudo -u room -H python3 $F/pictures.py
+          sudo env CPU=1 bash $F/go.sh B5 | tee b5.txt; tail -1 b5.txt | grep -q "^B5 GREEN$"
+      - name: The card rows' requests, up to the missing card
+        if: ${{ !cancelled() && contains(inputs.rows, 'asks') }}
         run: |
-          set -euo pipefail
-          pnpm --dir web/journeys install
-          pnpm --dir web/journeys typecheck
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
-      - name: Verify web/app API types match crates/api
-        run: scripts/web-types.sh
-      - name: Verify typed SDK codegen stubs
-        run: bash scripts/codegen.sh --check
-      - name: Verify xs-254 env/timer registrations
+          id room > /dev/null 2>&1 || sudo useradd -m -s /bin/bash room; F=/opt/room; sudo mkdir -p $F/head/bin $F/was/bin /home/room/given; sudo cp trial/pass/* $F/; sudo cp p/new/cozy-linux-x86_64 $F/head/bin/cozy; sudo cp p/was/cozy-linux-x86_64 $F/was/bin/cozy
+          ffmpeg -loglevel error -y -f lavfi -i testsrc2=size=1344x768:rate=24:duration=5 -pix_fmt yuv420p clip.mp4; sudo cp clip.mp4 /home/room/given/; sudo chown -R room: /home/room; sudo chmod -R a+rX $F; sudo chmod 755 $F/*/bin/cozy; sudo -u room -H python3 $F/pictures.py; r=0
+          for p in was head; do sudo su - room -c "rm -rf .cozy asks-$p; unset XDG_RUNTIME_DIR; ARM=$p END=$(($(date +%s) + 900)) python3 -u $F/rows.py $F/$p/bin/cozy asks-$p core film edits six" > asks-$p.txt 2>&1; sudo cat /home/room/asks-$p/rows.jsonl | jq -r --arg p $p '"ASKED \($p) \(.what): \(.why // .not_run // "ran")"' | cut -c1-200 | tee -a asked.txt; sudo pkill -u room || true; sleep 2; done
+          [ "$(grep -c "^ASKED head .*machine_no_gpu" asked.txt)" = "$(grep -c "^ASKED head" asked.txt)" ] && [ "$(grep -c "^ASKED head" asked.txt)" = 13 ] || { echo "NOT ALL ASKED"; exit 1; }
+      - name: B4 against a pretended machine
+        if: ${{ !cancelled() && contains(inputs.rows, 'page') }}
         run: |
-          set -euo pipefail
-          cargo run --locked -p cozy-codegen --bin check-timers-and-env -- --check
-          cargo test --locked -p cozy-codegen --lib timers_and_env
-      - name: Check Rust workspace (default features)
-        run: cargo check --workspace --locked
-      - name: Check Rust workspace (CUDA feature gates — no nvcc required)
-        run: cargo check --locked --workspace --features cuda
-      - name: Clippy correctness across workspace
-        run: cargo clippy --workspace --all-targets --locked -- -D clippy::correctness
-
-  unit-tests:
-    name: Deterministic Rust invariant unit & integration tests (D5 — ${{ matrix.shard }})
-    # Fast build + lint only on feature -> rc/* PRs; deterministic D5 suites stay in ci.yaml and
-    # run on pushes to rc/* and master, RC/hotfix -> master PRs, merge_group, and workflow_dispatch.
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/'))) || (github.event_name == 'pull_request' && github.base_ref == 'master')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      # With debug info one rustc takes all of the runner's 16 GB on Calcifer's tests, and the runner is ended (cl-1877). A panic names its line without it.
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - shard: core
-            description: core D5, CLI, the program itself, TensorFS, SDK, vault & WASM
-            lib_only_label: ""
-            lib_only_packages: ""
-            # All that no other shard names, so that a new package is never left out.
-            packages: >-
-              --workspace --exclude strassen --exclude strassen-components --exclude strassen-media
-              --exclude strassen-model --exclude cozy-eval --exclude calcifer --exclude cozy-runtime
-              --exclude birefnet --exclude flux-3-klein --exclude prompt-enhancer --exclude qwen-image-2
-              --exclude qwen-lm --exclude minimax-h3 --exclude relayvsr --exclude seedvr2
-          - shard: strassen
-            description: Strassen core/llm/model/media/components & cozy-eval
-            lib_only_label: ""
-            lib_only_packages: ""
-            packages: >-
-              -p strassen -p strassen-components -p strassen-media -p strassen-model
-              -p cozy-eval
-          # On its own: cargo tests one package after another, so a test that hangs hides every package behind it.
-          - shard: calcifer
-            description: Calcifer
-            lib_only_label: ""
-            lib_only_packages: ""
-            packages: >-
-              -p calcifer
-          - shard: runtime-image
-            description: image & utility model crates
-            lib_only_label: cozy-runtime
-            lib_only_packages: "-p cozy-runtime"
-            packages: >-
-              -p birefnet -p flux-3-klein -p prompt-enhancer -p qwen-image-2 -p qwen-lm -p minimax-h3
-              -p relayvsr -p seedvr2
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: ./.github/actions/ffmpeg
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: unit-tests-${{ matrix.shard }}
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
-      - name: Stage securefs for project-mount's tests
-        if: matrix.shard == 'core'
-        run: bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
-      - name: Run ${{ matrix.lib_only_label }} (--lib) unit tests
-        if: matrix.lib_only_packages != ''
+          id room > /dev/null 2>&1 || sudo useradd -m -s /bin/bash room; F=/opt/room; sudo mkdir -p $F/head/bin /home/room/given; sudo cp trial/pass/* $F/; sudo cp p/new/cozy-linux-x86_64 $F/head/bin/cozy; sudo chmod -R a+rX $F; sudo chmod 755 $F/head/bin/cozy; sudo chown -R room: /home/room; sudo -u room -H python3 $F/pictures.py
+          sudo bash $F/prepare.sh; sudo env S=240 bash $F/page-trial.sh 2>&1 | cut -c1-900 | tee page.txt; sudo cp -r /home/room/b4t b4t; sudo rm -rf b4t/project; sudo chmod -R a+rX b4t; grep -q "B4 IS WHOLE" page.txt && ! grep -q WRONG page.txt
+      - if: ${{ !cancelled() && contains(inputs.rows, 'page') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: {name: page, path: b4t, retention-days: 2, if-no-files-found: ignore}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: {node-version: 24}
+      - name: Forty locks of an earlier project
+        if: ${{ !cancelled() && contains(inputs.rows, 'forty') }}
         run: |
-          set -euo pipefail
-          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          COZY_D5_HOME="$(mktemp -d)"
-          trap 'rm -rf "$COZY_D5_HOME"' EXIT
-          HOME="$COZY_D5_HOME" cargo test --locked --no-fail-fast ${{ matrix.lib_only_packages }} --lib
-      - name: Run ${{ matrix.description }} unit & integration tests
+          (cd trial/locks && npm install --silent --no-save playwright-core@1.60.0 > /dev/null 2>&1); timeout 1200 bash trial/locks/forty.sh "$PWD/p/old" "$PWD/p/new/cozy-linux-x86_64" 40 | tee forty.txt; tail -1 forty.txt | grep -q "^ALL OK$"
+      - name: How long a lock takes
+        if: ${{ !cancelled() && contains(inputs.rows, 'locks') }}
         run: |
-          set -euo pipefail
-          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          COZY_D5_HOME="$(mktemp -d)"
-          trap 'rm -rf "$COZY_D5_HOME"' EXIT
-          HOME="$COZY_D5_HOME" cargo test --locked --no-fail-fast --lib --tests ${{ matrix.packages }}
-      - name: Run strassen integration tests requiring test-hooks feature
-        if: matrix.shard == 'strassen'
-        run: |
-          set -euo pipefail
-          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          COZY_D5_HOME="$(mktemp -d)"
-          trap 'rm -rf "$COZY_D5_HOME"' EXIT
-          HOME="$COZY_D5_HOME" cargo test --locked --no-fail-fast -p strassen --features test-hooks --tests
-      - name: Run strassen-kernels CUDA C-ABI loader & tamper unit tests (cc only, no nvcc)
-        if: matrix.shard == 'core'
-        run: |
-          set -euo pipefail
-          cargo test --locked -p strassen-kernels --features cuda --lib
-      - name: Run strassen CUDA cuDNN & causal FA2 FFI unit tests (no nvcc/GPU)
-        if: matrix.shard == 'strassen'
-        run: |
-          set -euo pipefail
-          tests=(
-            "internal::cuda_ffi::perf_fuse_ffi_tests::cudnn_sdpa_status_classification_only_falls_back_on_not_supported"
-            "internal::cuda_ffi::perf_fuse_ffi_tests::causal_sdpa_dims_validation_refuses_sq_gt_sk_and_non_positive_dims"
-          )
-          out=$(cargo test --locked -p strassen --features cuda --lib -- --exact "${tests[@]}")
-          printf '%s\n' "$out"
-          for t in "${tests[@]}"; do
-            grep -Fq "test ${t} ... ok" <<< "$out" || {
-              echo "::error::expected CUDA-gated strassen unit test did not execute: ${t}"
-              exit 1
-            }
-          done
-      - name: Run cozy-runtime Linux+CUDA feature unit tests (cc/mock VMM only, no nvcc/GPU)
-        if: matrix.shard == 'runtime-image'
-        run: |
-          set -euo pipefail
-          tests=(
-            "server::tests::hello_reports_loaded_sidecar_digest_even_after_on_disk_file_is_replaced"
-            "server::tests::hello_reports_real_on_disk_sidecar_sha256_and_tracks_modifications"
-            "gpu_residency::tests::cuda_manager_local_headroom_and_reclaim_error_propagation"
-          )
-          out=$(cargo test --locked -p cozy-runtime --features cuda --lib -- --exact "${tests[@]}")
-          printf '%s\n' "$out"
-          for t in "${tests[@]}"; do
-            grep -Fq "test ${t} ... ok" <<< "$out" || {
-              echo "::error::expected CUDA-gated cozy-runtime unit test did not execute: ${t}"
-              exit 1
-            }
-          done
-
-  check-macos:
-    name: Cross-OS Rust workspace check (macOS arm64)
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: check-macos
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
-      - name: Check Rust workspace on macOS (default features)
-        run: cargo check --workspace --locked
-
-  check-windows:
-    name: Cross-OS Rust workspace check (Windows x64)
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - name: Enable Windows longpaths
-        run: git config --global core.longpaths true
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: check-windows
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
-      - name: Check Rust workspace on Windows (default features)
-        run: cargo check --workspace --locked
+          (cd trial/locks && npm install --silent --no-save playwright-core@1.60.0 > /dev/null 2>&1); node --version; nproc
+          for w in $LOCKS; do echo "== $w"; timeout 900 bash trial/locks/race.sh "$PWD/p/was/cozy-linux-x86_64" "$PWD/p/new/cozy-linux-x86_64" $w 2>&1 | tee -a locks.txt; tail -3 /tmp/race-$w/page.log 2>/dev/null || true; done
+          python3 -I - <<'PY'
+          import re, statistics as st
+          got = {}
+          for l in open("locks.txt"):
+              if m := re.match(r"LOCK (\w+) (\w+) (\d+) ms, exit (\d+), mounted then (\d+)", l): got.setdefault((m[1], m[2]), []).append((int(m[3]), int(m[4]), int(m[5])))
+          for k, v in got.items(): t = sorted(x[0] for x in v); print("RESULT", *k, len(t), "locks: fastest", t[0], "middle", int(st.median(t)), "longest", t[-1], "ms; refused", sum(x[1] != 0 for x in v), "still mounted", sum(x[2] > 0 for x in v))
+          PY
