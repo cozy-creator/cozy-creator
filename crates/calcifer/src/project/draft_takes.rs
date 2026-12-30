@@ -22,8 +22,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Folder, Project, assets,
-    crdt::Prose,
-    edits::{Merged, merged},
+    crdt::{Prose, split_field_path},
+    edits::{Merged, anew, merged},
     folder::Lock,
     format::{ASSET_TYPE, DRAFTS, ENHANCED, NODE_KIND, PROMPT, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, VIDEO_TIMELINE, canonical, end_trimmed},
     unseen::{id_of, key_of},
@@ -358,8 +358,24 @@ pub(super) async fn patch(State(api): State<Arc<Api>>, Path((id, name, draft)): 
                 return Ok(None);
             }
             match &ready {
-                Some(ready) => drop(assets::patched(folder, &name, &own, ready)?),
-                None if !was_open => write_away(folder, &name, &draft, &own)?,
+                Some(ready) => {
+                    let held = folder.reading_boxes(|written| written.get(&name).cloned())?.ok_or_else(|| gone(&name))?;
+                    let (own, beside) = typed_while_closed(folder, &held, &draft, &own)?.unwrap_or_else(|| (own.clone(), None));
+                    assets::patched(folder, &name, &own, ready)?;
+                    if let Some(beside) = beside {
+                        folder.edit(|written| { put_beside(written.get_mut(&name)?, beside); Ok(()) })?;
+                    }
+                }
+                None if !was_open => {
+                    let held = folder.reading_boxes(|written| written.get(&name).cloned())?.ok_or_else(|| gone(&name))?;
+                    let away = list(&held).into_iter().find(|away| away.id == draft).ok_or_else(|| unknown(&name))?;
+                    // Open where they were typed, its words were the box's own.
+                    let then = match (&own.typed, folder.document()?) {
+                        (Some(typed), Some(document)) if document.open_draft_at(&held.id, &typed.heads).as_ref() == Some(&draft) => document.fields_at(&held.id, &typed.heads)?,
+                        _ => None,
+                    };
+                    write_away(folder, &name, away, &own, then.as_ref())?;
+                }
                 None => {}
             }
             act(&project, &name, |written, lock| match asked.active {
@@ -399,36 +415,106 @@ pub(super) async fn patch(State(api): State<Arc<Api>>, Path((id, name, draft)): 
     Ok(Json(DraftPatched { drafts, fields, heads }))
 }
 
-/// What of `asked` was made on box `held` while another of its drafts was open than now: a window that shows that one still writes to it. That draft,
-/// and `asked` parted into what's its and what's the box's.
-pub(super) fn made_elsewhere(folder: &Folder, held: &Boxed, asked: &AssetPatch) -> Result<Option<(String, AssetPatch, AssetPatch)>, Error> {
-    let Some(now) = open_of(held).filter(|_| asked.tool.is_none() && (asked.typed.is_some() || !asked.made_on.is_empty())) else { return Ok(None) };
-    let Some(document) = folder.document()? else { return Ok(None) };
-    let there = |heads: &[String]| document.open_draft_at(&held.id, heads).filter(|then| then != now && kept(held).is_some_and(|kept| kept.contains_key(then)));
-    let its = |field: &str| !OF_BOX.contains(&field);
-    let (mut own, mut rest) = (AssetPatch { fields: Map::new(), tool: None, made_on: BTreeMap::new(), after: None, typed: None }, asked.clone());
-    let mut draft = None;
-    if let Some(typed) = &mut rest.typed && let Some(then) = there(&typed.heads) {
-        let (words, left) = std::mem::take(&mut typed.fields).into_iter().partition(|(path, _)| its(path.split('.').next().unwrap_or(path)));
-        typed.fields = left;
-        own.typed = Some(Typed { fields: words, ..typed.clone() });
-        draft = Some(then);
+/// What of `asked` was written on box `name` while it said another draft than now, or while none was open, goes there: another window still shows that.
+/// The rest of `asked` is the box's; None: all of it.
+pub(super) fn written_elsewhere(folder: &Folder, name: &str, asked: &AssetPatch) -> Result<Option<AssetPatch>, Error> {
+    if asked.tool.is_some() || asked.typed.is_none() && asked.made_on.is_empty() {
+        return Ok(None);
     }
-    for (field, heads) in &asked.made_on {
-        let Some(then) = there(heads).filter(|_| its(field)) else { continue };
-        if draft.get_or_insert_with(|| then.clone()) == &then && let Some(value) = rest.fields.remove(field) {
+    let (Some(held), Some(document)) = (folder.reading_boxes(|written| written.get(name).cloned())?, folder.document()?) else { return Ok(None) };
+    let lock = folder.lock()?;
+    let its = |field: &str| !OF_BOX.contains(&field);
+    let is_kept = |draft: &Draft| kept(&held).is_some_and(|kept| kept.contains_key(&draft.id));
+    let (mut own, mut rest) = (AssetPatch { fields: Map::new(), tool: None, made_on: BTreeMap::new(), after: None, typed: None }, asked.clone());
+    let mut there = None;
+    if let Some(typed) = &mut rest.typed {
+        there = shown_then(&document, &held, &lock, &typed.heads, Some(&*typed))?;
+        if there.is_some() {
+            let (words, left) = std::mem::take(&mut typed.fields).into_iter().partition(|(path, _)| its(path.split('.').next().unwrap_or(path)));
+            typed.fields = left;
+            own.typed = Some(Typed { fields: words, ..typed.clone() });
+        }
+    }
+    for (field, heads) in asked.made_on.iter().filter(|(field, _)| its(field)) {
+        let Some(then) = shown_then(&document, &held, &lock, heads, None)? else { continue };
+        let (draft, _) = there.get_or_insert_with(|| then.clone());
+        if (draft.id == then.0.id || !is_kept(draft) && !is_kept(&then.0)) && let Some(value) = rest.fields.remove(field) {
             rest.made_on.remove(field);
             own.fields.insert(field.clone(), value);
         }
     }
-    Ok(draft.map(|draft| (draft, own, rest)))
+    let Some((draft, then)) = there else { return Ok(None) };
+    write_away(folder, name, draft, &own, Some(&then))?;
+    Ok(Some(rest))
 }
 
-/// `asked` written to draft `id` of box `name`, which isn't the open one.
-pub(super) fn write_away(folder: &Folder, name: &str, id: &str, asked: &AssetPatch) -> Result<(), Error> {
+/// The draft that a window shows which has box `held` as it was at `heads`, if that isn't what the box says now, and the box's fields of then. Where none
+/// was open, or it's gone since: the draft that was made of those words, else a new one with them.
+fn shown_then(document: &super::crdt::Document, held: &Boxed, lock: &Lock, heads: &[String], typed: Option<&Typed>) -> Result<Option<(Draft, Value)>, Error> {
+    let open_then = document.open_draft_at(&held.id, heads);
+    let Some(open) = open_of(held).filter(|now| open_then.as_ref() != Some(*now)) else { return Ok(None) };
+    let Some(then) = document.fields_at(&held.id, heads)? else { return Ok(None) };
+    let drafts = list(held);
+    if let Some(draft) = drafts.iter().find(|draft| Some(&draft.id) == open_then.as_ref()) {
+        return Ok(Some((draft.clone(), then)));
+    }
+    let was = then[PROMPT].as_str().unwrap_or_default();
+    let to = typed.and_then(|typed| typed.to.get(PROMPT)).map(String::as_str);
+    let same = |words: &str| words == was || Some(words) == to;
+    let now = held.get(PROMPT).and_then(Value::as_str).unwrap_or_default();
+    if same(now) || was.trim().is_empty() && typed.is_none() {
+        return Ok(None);
+    }
+    let words = |draft: &Draft| draft.fields.get(PROMPT).and_then(Value::as_str).unwrap_or_default().to_owned();
+    // One that was there beside those words is another.
+    let there = |id: &str| then[DRAFTS][KEPT].get(id).is_some();
+    let since: Vec<&Draft> = drafts.iter().filter(|draft| !draft.active && !there(&draft.id)).collect();
+    let made_of_it = match since.iter().find(|draft| same(&words(draft))) {
+        None if !there(open) && !anew(was, now) => return Ok(None),
+        found => found.or_else(|| since.iter().find(|draft| !anew(was, &words(draft)))),
+    };
+    let draft = match made_of_it {
+        Some(draft) => Draft::clone(draft),
+        None => {
+            let mut fields = then.as_object().cloned().unwrap_or_default();
+            let tool = fields.remove(TOOL).and_then(|tool| tool.as_str().map(str::to_owned));
+            fields.retain(|field, _| !OF_BOX.contains(&field.as_str()));
+            Draft { id: new_id(), number: next_number(held, lock), at_ms: super::now_ms(), tool, fields, ..Draft::default() }
+        }
+    };
+    Ok(Some((draft, then)))
+}
+
+/// `asked` of draft `id`, which box `held` says now but didn't where the words of `asked` were typed: on the draft's own words of then. Each field whole,
+/// and the draft as it was if it was written anew meanwhile. None: they were typed on what the box said.
+fn typed_while_closed(folder: &Folder, held: &Boxed, id: &str, asked: &AssetPatch) -> Result<Option<(AssetPatch, Option<Draft>)>, Error> {
+    let (Some(typed), Some(document)) = (&asked.typed, folder.document()?) else { return Ok(None) };
+    if document.open_draft_at(&held.id, &typed.heads).as_deref() == Some(id) {
+        return Ok(None);
+    }
+    let Some(then) = document.fields_at(&held.id, &typed.heads)?.and_then(|then| then[DRAFTS][KEPT].get(id)?.get("fields").cloned()) else { return Ok(None) };
+    let Some(draft) = list(held).into_iter().find(|draft| draft.id == id) else { return Ok(None) };
+    let (tool, fields) = said(held);
+    let mut draft = Draft { tool, fields, ..draft };
+    let beside = type_in(folder, held, &mut draft, typed, Some(&then))?;
+    let mut asked = AssetPatch { typed: None, ..asked.clone() };
+    for path in typed.fields.keys() {
+        let field = split_field_path(path)[0];
+        if let Some(value) = draft.fields.get(field) { asked.fields.insert(field.to_owned(), value.clone()); }
+    }
+    Ok(Some((asked, beside)))
+}
+
+/// `beside` is one more draft of the box.
+fn put_beside(held: &mut Boxed, beside: Draft) {
+    let number = list(held).iter().map(|draft| draft.number).max().unwrap_or_default() + 1;
+    put_in(held, &Draft { id: new_id(), number, at_ms: super::now_ms(), active: false, ..beside });
+}
+
+/// `asked` written to `draft` of box `name`, which isn't the open one. Its words were typed on `then`, or else on the draft's own.
+fn write_away(folder: &Folder, name: &str, mut draft: Draft, asked: &AssetPatch, then: Option<&Value>) -> Result<(), Error> {
     let written = folder.written()?;
     let held = written.get(name).ok_or_else(|| gone(name))?;
-    let mut draft = list(held).into_iter().find(|draft| draft.id == id).ok_or_else(|| unknown(name))?;
     if let Some(tool) = &asked.tool {
         draft.tool = Some(tool.clone()).filter(|tool| !tool.is_empty());
     }
@@ -440,37 +526,29 @@ pub(super) fn write_away(folder: &Folder, name: &str, id: &str, asked: &AssetPat
     }
     let mut beside = None;
     if let Some(typed) = &asked.typed {
-        beside = type_in(folder, held, &mut draft, typed)?;
+        beside = type_in(folder, held, &mut draft, typed, then)?;
     }
     folder.edit(|written| {
         let held = written.get_mut(name)?;
         put_in(held, &draft);
-        if let Some(beside) = beside {
-            let number = list(held).iter().map(|draft| draft.number).max().unwrap_or_default() + 1;
-            put_in(held, &Draft { id: new_id(), number, at_ms: super::now_ms(), active: false, ..beside });
-        }
+        if let Some(beside) = beside { put_beside(held, beside); }
         Ok(())
     })
 }
 
-/// Words typed on an older project merge with what's been written in this draft since, by character, as the open one's do (`assets::patched`).
-/// The draft as it was, if it was written anew meanwhile and so was this.
-fn type_in(folder: &Folder, held: &Boxed, draft: &mut Draft, typed: &Typed) -> Result<Option<Draft>, Error> {
+/// Words typed on an older project merge with what's been written in this draft since, by character, as the open one's do (`assets::patched`): typed on
+/// the fields `then`, or else on the draft's own of then. The draft as it was, if it was written anew meanwhile and so was this.
+fn type_in(folder: &Folder, held: &Boxed, draft: &mut Draft, typed: &Typed, then: Option<&Value>) -> Result<Option<Draft>, Error> {
     let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document is missing."))?;
     let at = [DRAFTS, KEPT, draft.id.as_str(), "fields"];
-    // Open then, its words were the box's own.
-    let box_then = match document.open_draft_at(&held.id, &typed.heads).as_deref() == Some(draft.id.as_str()) {
-        true => document.fields_at(&held.id, &typed.heads)?,
-        false => None,
-    };
     let mut beside = None;
     for (path, splices) in &typed.fields {
         let to = typed.to.get(path).map(String::as_str);
-        if let Some(then) = &box_then {
-            let steps = format!("/{}", path.replace('.', "/"));
-            let was = then.pointer(&steps).and_then(Value::as_str).unwrap_or_default();
+        if let Some(then) = then {
+            let steps = split_field_path(path);
+            let was = steps.iter().try_fold(then, |at, step| step_in(at, step)).and_then(Value::as_str).unwrap_or_default();
             let mut fields = Value::Object(std::mem::take(&mut draft.fields));
-            let now = fields.pointer(&steps).and_then(Value::as_str).unwrap_or_default().to_owned();
+            let now = steps.iter().try_fold(&fields, |at, step| step_in(at, step)).and_then(Value::as_str).unwrap_or_default().to_owned();
             if to != Some(now.as_str()) {
                 let mine = super::crdt::spliced(was, splices);
                 let words = match merged(was, &mine, &now) {
@@ -482,11 +560,14 @@ fn type_in(folder: &Folder, held: &Boxed, draft: &mut Draft, typed: &Typed) -> R
                         mine
                     }
                 };
-                match fields.pointer_mut(&steps) {
-                    Some(leaf) => *leaf = words.into(),
-                    None if !path.contains('.') => fields[path.as_str()] = words.into(),
-                    None => return Err(moved(held, path)),
-                }
+                let leaf = match steps[..] {
+                    [field] => Some(&mut fields[field]),
+                    _ => steps.iter().try_fold(&mut fields, |at, step| match at {
+                        Value::Array(items) => items.get_mut(step.parse::<usize>().ok()?),
+                        at => at.get_mut(*step),
+                    }),
+                };
+                *leaf.ok_or_else(|| moved(held, path))? = words.into();
             }
             if let Value::Object(fields) = fields { draft.fields = fields; }
             continue;
@@ -507,6 +588,13 @@ fn type_in(folder: &Folder, held: &Boxed, draft: &mut Draft, typed: &Typed) -> R
         *leaf = Value::String(words);
     }
     Ok(beside)
+}
+
+fn step_in<'a>(at: &'a Value, step: &str) -> Option<&'a Value> {
+    match at {
+        Value::Array(items) => items.get(step.parse::<usize>().ok()?),
+        at => at.get(step),
+    }
 }
 
 fn moved(held: &Boxed, path: &str) -> Error {

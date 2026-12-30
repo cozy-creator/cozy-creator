@@ -27,9 +27,10 @@ fn apart(its: &mut Its, mut draft: Value) {
 
 impl Document {
     fn open_at(&self, boxes: &ObjId, id: &str, heads: &[ChangeHash]) -> Option<String> {
-        let drafts = said_in(&self.doc, &self.fields_at_heads(boxes, id, heads)?, format::DRAFTS, heads)?;
-        let open = drafts.get(OPEN)?.as_str()?;
-        drafts.get(KEPT)?.get(open).map(|_| open.to_owned())
+        let (_, drafts) = self.doc.get_at(self.fields_at_heads(boxes, id, heads)?, format::DRAFTS, heads).ok()??;
+        let open = said_in(&self.doc, &drafts, OPEN, heads)?.as_str()?.to_owned();
+        let (_, kept) = self.doc.get_at(&drafts, KEPT, heads).ok()??;
+        self.doc.get_at(&kept, open.as_str(), heads).ok()?.map(|_| open)
     }
 
     /// The draft of box `id` that was open at `heads`, as a page has them. None: none was, or there are no such heads.

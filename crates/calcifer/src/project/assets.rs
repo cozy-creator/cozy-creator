@@ -538,7 +538,9 @@ pub(super) async fn patch(
         };
         // Its answer is kept with it, in its transaction, at the heads it commits (cl-885).
         let mut patched = folder.act(|| {
-            let mut patched = patched(folder, &name, &asked, &ready)?;
+            // What a window wrote in a draft that another window has left since goes there.
+            let rest = super::draft_takes::written_elsewhere(folder, &name, &asked)?;
+            let mut patched = patched(folder, &name, rest.as_ref().unwrap_or(&asked), &ready)?;
             match fields.is_empty() {
                 true => super::keyed::answering(StatusCode::OK, &patched),
                 false => {
@@ -687,18 +689,6 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
     let PatchReady { validated_tool, incoming, start, words } = ready;
     let name = name.to_owned();
     folder.act(|| {
-        // What a window wrote in a draft that another window has left since goes there.
-        let parted = match folder.reading_boxes(|written| written.get(&name).cloned())? {
-            Some(held) => super::draft_takes::made_elsewhere(folder, &held, asked)?,
-            None => None,
-        };
-        let asked = match &parted {
-            Some((draft, own, rest)) => {
-                super::draft_takes::write_away(folder, &name, draft, own)?;
-                rest
-            }
-            None => asked,
-        };
         let holds = match &asked.tool {
             Some(tool) => Some(pictures(folder, &name, tool, true)?.map(|(number, _)| number)),
             None => None,

@@ -200,20 +200,79 @@ async fn two_windows_of_one_box_mix_no_drafts() {
     page.patch("assets/Performer", typed(&shown, 9, " at dusk")).await;
     assert_eq!(says(&project, "Performer").1["prompt"], "a very red fox at dusk", "both windows");
 
+    page.patch("assets/Performer", json!({ "fields": { "enhanced": { "flux.3-klein/image": { "prompt": "A fox, lit" } } } })).await;
     let shown = heads();
     page.patch("assets/Performer/drafts/b", json!({ "active": true })).await;
     page.patch("assets/Performer", typed(&shown, 22, ", in snow")).await;
+    page.patch("assets/Performer", json!({ "typed": { "heads": shown, "fields": { "enhanced.flux.3-klein/image.prompt": [{ "at": 7, "delete": 0, "insert": "softly " }] } } })).await;
     page.patch("assets/Performer", json!({ "fields": { "aspect_ratio": "16:9", "description": "The singer" }, "made_on": { "aspect_ratio": shown, "description": shown } })).await;
     let said_now = says(&project, "Performer").1;
     assert_eq!((&said_now["prompt"], said_now.get("aspect_ratio")), (&json!("a lighthouse"), None));
     let drafts = project.folder.reading_boxes(|written| list(written.get("Performer").unwrap())).unwrap();
     let fox = drafts.iter().find(|draft| draft.id == "a").unwrap();
     assert_eq!((&fox.fields["prompt"], &fox.fields["aspect_ratio"], fox.active), (&json!("a very red fox at dusk, in snow"), &json!("16:9"), false));
+    assert_eq!(fox.fields["enhanced"]["flux.3-klein/image"]["prompt"], "A fox, softly lit");
     let described = project.folder.reading_boxes(|written| written.get("Performer").unwrap().get("description").cloned()).unwrap();
     assert_eq!(described, Some(json!("The singer")), "the box's own, whichever is open");
     // What's typed on what it shows now goes there.
     page.patch("assets/Performer", typed(&heads(), 12, " in fog")).await;
     assert_eq!(says(&project, "Performer").1["prompt"], "a lighthouse in fog");
+}
+
+/// Words meant for a draft by its name are on that draft's own words, though another was open where they were typed and another window has opened it since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_named_gets_its_words_though_it_was_opened_meanwhile() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    let heads = || project.folder.reading_document(|_, heads| heads).unwrap();
+    page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "a red fox", "aspect_ratio": "1:1" } })).await;
+    page.put("Performer", "a", 1, true, "a red fox").await;
+    page.put("Performer", "b", 2, false, "a lighthouse").await;
+    let shown = heads();
+    page.patch("assets/Performer/drafts/b", json!({ "active": true })).await;
+    let typed = |at: u32, insert: &str| json!({ "heads": shown, "fields": { "prompt": [{ "at": at, "delete": 0, "insert": insert }] } });
+    page.patch("assets/Performer/drafts/b", json!({ "typed": typed(12, " in fog"), "fields": { "aspect_ratio": "16:9" } })).await;
+    page.patch("assets/Performer/drafts/b", json!({ "typed": typed(2, "tall ") })).await;
+    let said_now = says(&project, "Performer").1;
+    assert_eq!((&said_now["prompt"], &said_now["aspect_ratio"]), (&json!("a tall lighthouse in fog"), &json!("16:9")));
+    let drafts = project.folder.reading_boxes(|written| list(written.get("Performer").unwrap())).unwrap();
+    let fox = drafts.iter().find(|draft| draft.id == "a").unwrap();
+    assert_eq!((&fox.fields["prompt"], &fox.fields["aspect_ratio"], drafts.len()), (&json!("a red fox"), &json!("1:1"), 2));
+}
+
+/// Another window opens a draft of a box that had none open: what's still typed on the box's words of before goes to the draft they became. If the draft
+/// it was typed in is gone, it's one more, with all its words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_typed_with_no_draft_open_stay_with_theirs() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    let heads = || project.folder.reading_document(|_, heads| heads).unwrap();
+    let typed = |heads: &[String], at: u32, insert: &str| json!({ "typed": { "heads": heads, "fields": { "prompt": [{ "at": at, "delete": 0, "insert": insert }] } } });
+    let words = || {
+        let drafts = project.folder.reading_boxes(|written| list(written.get("Performer").unwrap())).unwrap();
+        let mut words: Vec<(bool, String)> = drafts.iter().map(|draft| (draft.active, draft.fields["prompt"].as_str().unwrap().to_owned())).filter(|(open, _)| !open).collect();
+        words.sort();
+        (says(&project, "Performer").1["prompt"].as_str().unwrap().to_owned(), words.into_iter().map(|(_, words)| words).collect::<Vec<_>>())
+    };
+    page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "a red fox", "aspect_ratio": "1:1" } })).await;
+    page.put("Performer", "b", 2, false, "a lighthouse").await;
+    let shown = heads();
+    page.patch("assets/Performer/drafts/b", json!({ "active": true })).await;
+    page.patch("assets/Performer", typed(&shown, 9, " at dusk")).await;
+    page.patch("assets/Performer", typed(&shown, 2, "very ")).await;
+    page.patch("assets/Performer", json!({ "fields": { "aspect_ratio": "16:9" }, "made_on": { "aspect_ratio": shown } })).await;
+    assert_eq!(words(), ("a lighthouse".into(), vec!["a very red fox at dusk".into()]));
+    let shape = project.folder.reading_boxes(|written| list(written.get("Performer").unwrap()).into_iter().find(|draft| !draft.active).unwrap().fields["aspect_ratio"].clone()).unwrap();
+    assert_eq!((shape, says(&project, "Performer").1.get("aspect_ratio")), (json!("16:9"), None));
+
+    page.put("Performer", "c", 5, false, "a brass lamp").await;
+    let shown = heads();
+    page.patch("assets/Performer/drafts/c", json!({ "active": true })).await;
+    page.delete("assets/Performer/drafts/b").await;
+    page.patch("assets/Performer", typed(&shown, 12, " in fog")).await;
+    assert_eq!(words(), ("a brass lamp".into(), vec!["a lighthouse in fog".into(), "a very red fox at dusk".into()]));
 }
 
 /// Several drafts of several boxes are one act and one Undo, or none if one is refused. What a person was writing stays, open.
