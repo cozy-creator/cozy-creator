@@ -1,7 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query"
 import { useConnection } from "../../app/Connection"
 import type { Machine, MachineList } from "../../api/calcifer"
-import { here } from "../../ui/here"
+import { endedHere } from "./told"
+import { here } from "../../ui/inPlace"
 import { Confirm, Failure, useAsk } from "../common"
 import { usdAnHour } from "../format"
 import { called, stableName } from "./words"
@@ -25,7 +26,11 @@ export function End({ machine }: { machine: Machine }) {
 
   const end = (force: boolean) =>
     void ask.run(async () => {
-      const ended = await client.endMachine(id, force)
+      endedHere.add(id)
+      const ended = await client.endMachine(id, force).catch((error) => {
+        endedHere.delete(id)
+        throw error
+      })
       keep(ended.machine)
       if (ended.abandoned?.length) here(`Ended without downloading these results: ${ended.abandoned.join(", ")}`)
     })

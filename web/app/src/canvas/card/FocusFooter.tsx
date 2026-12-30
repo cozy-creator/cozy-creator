@@ -1,6 +1,6 @@
 import { useRef, useState } from "react"
 import { Icon } from "../../ui/Icon"
-import { here } from "../../ui/here"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import { AssetEdit } from "../AssetEdit"
 import { autoWords, type CardViewModel, compactAutoWords, shapeFallback } from "../cardViewModel"

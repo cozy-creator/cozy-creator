@@ -19,10 +19,9 @@ type Made = "image" | "video" | "audio" | "text"
 export type Happened = { at: Place } & (
   | { what: "done"; kind: string; sha256?: string }
   | { what: "failed"; why: string }
-  | { what: "deleted"; why: string }
+  | { what: "unsent" | "deleted" | "installed"; why: string }
   | { what: "ready" | "ended"; why?: string }
   | { what: "downloaded" | "removed"; model: string }
-  | { what: "installed"; why: string }
 )
 
 export interface Note {
@@ -33,6 +32,8 @@ export interface Note {
   project?: string
 }
 
+/** What each says stands nowhere else, so none of these is counted together with another. */
+const ALONE: readonly Happened["what"][] = ["unsent", "deleted", "installed"]
 /** How long one is up. It stays in the bell's list. */
 const UP_MS = 8_000
 export const KEPT = 100
@@ -64,8 +65,10 @@ function words(all: Happened[]): string {
     }
     case "failed":
       return n === 1 ? first.why : `${n} renders failed`
+    case "unsent":
     case "deleted":
-      return n === 1 ? first.why : `${n} boxes you were typing in were deleted`
+    case "installed":
+      return first.why
     case "ready":
       return n === 1 ? `${name} is ready` : `${n} machines are ready`
     case "ended":
@@ -74,15 +77,13 @@ function words(all: Happened[]): string {
       return n === 1 ? `${first.model} is downloaded on ${name}` : `${n} models are downloaded`
     case "removed":
       return n === 1 ? `${first.model} was removed from ${name} to make room` : `${n} models were removed to make room`
-    case "installed":
-      return n === 1 ? first.why : `${n} installs have ended`
   }
 }
 
 /** Says that it happened, unless the person is watching it: it's open, and the page is in front. One of a kind that's still up says both. */
 export function happened(one: Happened): void {
   if (tabShown.get() && one.at.isOpen()) return
-  const up = notes.get().find((note) => note.what === one.what && note.project === one.at.project)
+  const up = ALONE.includes(one.what) ? undefined : notes.get().find((note) => note.what === one.what && note.project === one.at.project)
   const all = up ? [...up.all, one] : [one]
   const note: Note = { id: up?.id ?? ++last, what: one.what, all, project: one.at.project, message: words(all) }
   const other = (held: Note) => held.id !== note.id
