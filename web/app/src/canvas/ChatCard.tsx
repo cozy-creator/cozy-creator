@@ -27,7 +27,7 @@ import "./ChatCard.css"
 
 const CUT: Record<string, string> = {
   stopped: "You stopped this answer here.",
-  length: "This answer reached its length limit. You can raise the limit in Settings, or ask it to go on.",
+  length: "This answer reached its length limit. Ask it to go on.",
   capacity: "This answer stops here because the conversation is as long as the model can read. Ask it to go on, and it sums up the older messages first.",
   memory: "The GPU ran out of memory here. Ask it to go on, or first close what else uses the GPU.",
 }
