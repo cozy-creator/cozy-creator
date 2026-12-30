@@ -15,6 +15,7 @@ mod chat;
 mod chat_asked;
 mod chat_fit;
 mod check_files;
+pub(crate) use assistant::answers_with;
 pub(crate) use check_files::put_right;
 mod chat_line;
 mod chat_work;
