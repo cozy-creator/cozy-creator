@@ -3460,7 +3460,7 @@ mod tests {
         let sheet = |which: &str, joined, said: &str| (which.to_owned(), joined, said.to_owned());
 
         let (text, references) = run("qwen-image-2", "image", json!({"prompt": "<Alice> greets <Bob>."}));
-        assert_eq!(references, [sheet("face", true, ""), sheet("body", true, ""), sheet("face", true, "a red scarf"), sheet("body", true, "")]);
+        assert_eq!(references, [sheet("face", true, ""), sheet("body", true, ""), sheet("face", true, "a red scarf"), sheet("body", true, "a red scarf")]);
         assert!(!text.contains("prepare") && text.contains("a red scarf"), "{text}");
 
         let (text, references) = run("qwen-image-2", "image", json!({"prompt": "<Alice> greets <Face:Bob>."}));
