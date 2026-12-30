@@ -1,0 +1,84 @@
+/* The prompt's line is as high as a draft's heading "Settings", so nothing moves as a draft becomes a take. */
+.tw-prompt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 27px;
+}
+.tw-prompt > p {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+.tw-prompt[data-open] > p {
+  max-height: min(180px, 14vh);
+  padding-bottom: 6px;
+  overflow-y: auto;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+.tw-prompt > button {
+  flex: none;
+  height: 24px;
+  min-height: 0;
+}
+.tw-prompt[data-open] > button:last-child .icon {
+  transform: rotate(180deg);
+}
+.take-asked .fs-row > :last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+.take-asked .fs-row .tb {
+  height: 26px;
+  min-height: 0;
+  margin-left: 8px;
+  padding: 0 10px;
+  font-size: 14px;
+}
+.tw-plan {
+  border-top: 1px solid var(--line);
+}
+.tw-plan > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.tw-plan > div > button:last-child {
+  height: 24px;
+  min-height: 0;
+}
+.tw-plan > div > [aria-expanded] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+}
+.tw-plan > div > [aria-expanded] .icon {
+  width: 15px;
+  height: 15px;
+}
+.tw-plan > div > [aria-expanded="true"] .icon {
+  transform: rotate(90deg);
+}
+.tw-plan > p {
+  max-height: min(160px, 14vh);
+  margin: 0 0 6px;
+  overflow-y: auto;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  user-select: text;
+}

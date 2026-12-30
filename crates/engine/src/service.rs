@@ -575,11 +575,13 @@ impl Service {
         let mut errors = vec![];
         for scope in &scopes {
             crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
-                errors.extend(self.engine.reconcile_if_needed().err().filter(|error| crate::sealed_vault::downcast_locked(error).is_none()));
+                errors.extend(self.engine.reconcile_if_needed().err());
             });
         }
         self.let_go_of_ended();
         errors.extend(self.dispatch_ready(&scopes).err());
+        // A project closed meanwhile.
+        errors.retain(|error| crate::sealed_vault::downcast_locked(error).is_none());
         errors
     }
     fn dispatch_loop(self: Arc<Self>) {

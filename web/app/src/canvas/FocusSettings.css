@@ -1,6 +1,8 @@
+/* As high for a draft, its render and its take, so that the picture above keeps its size as one becomes the other. */
 .fs-panel {
   position: relative;
   box-sizing: border-box;
+  min-height: 162px;
   padding: 10px 16px;
   border: 1.5px solid var(--line2);
   border-radius: 12px;
@@ -150,7 +152,23 @@
 .fs-status {
   margin-top: 10px;
 }
-@container (max-width: 519px) {
+/* Six sizes and their name fit in half of the least width. */
+@container (max-width: 640px) {
+  .fs-rows {
+    column-gap: 20px;
+  }
+  .fs-rows .mp-bar-discrete {
+    gap: 0;
+  }
+  .fs-rows .mp-seg {
+    min-width: 22px;
+    padding: 0 5px;
+  }
+  .fs-rows .mp-unit {
+    padding: 0 4px 0 2px;
+  }
+}
+@container (max-width: 549px) {
   .fs-rows {
     grid-template-columns: 1fr;
   }

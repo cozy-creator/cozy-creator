@@ -198,6 +198,17 @@
   font: 13px / 20px var(--sans);
   pointer-events: none;
 }
+/* Not looked at yet: its dot is left of its number, in the same sign. */
+.focus-viewport.framed .here-side.media-history .media-version-entry:has(.take-unseen) .variant-number {
+  padding-left: 22px;
+}
+.framed .here-side .take .take-unseen {
+  top: 11px;
+  left: 12px;
+  width: 10px;
+  height: 10px;
+  box-shadow: none;
+}
 .framed .here-side.media-history .media-version-entry > .take {
   box-sizing: border-box;
   width: 100%;
@@ -301,9 +312,31 @@
 .focus-below-end:empty {
   display: none;
 }
+/* What opens it stands beside "Settings": shut, it takes no room of its own. */
+.focus-below > div {
+  position: relative;
+}
 .focus-below-end > .enhanced-drawer {
   width: auto;
   margin: 10px 0 0;
+  /* A blur would hold its opener here. */
+  backdrop-filter: none;
+}
+.focus-below:has(.enhanced-drawer-toggle[aria-expanded="true"]) .active-models {
+  max-height: 62px;
+}
+.focus-below-end > .enhanced-drawer > .enhanced-drawer-toggle {
+  position: absolute;
+  top: 11px;
+  right: 18px;
+  width: auto;
+  height: 27px;
+}
+.focus-below-end:has(.enhanced-drawer-toggle[aria-expanded="false"]) {
+  min-height: 0;
+}
+.focus-below-end > .enhanced-drawer:has(> .enhanced-drawer-toggle[aria-expanded="false"]) {
+  display: contents;
 }
 /* A tall sheet is narrow: its words get what room there is. */
 @container focus-frame (max-width: 360px) {

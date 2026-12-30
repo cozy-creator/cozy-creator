@@ -866,10 +866,17 @@ pub(crate) fn not_written(error: &io::Error) -> io::Error {
     let why = if error.kind() == io::ErrorKind::StorageFull { FULL } else { FAILING };
     io::Error::other(Unrecorded { said: error.to_string(), why: Some(why), open: openly(error) })
 }
-/// Keeps the first error of a pass that goes on past it, naming the run; one that may pass by itself goes before one that won't.
+/// Keeps the first error of a pass that goes on past it, naming the run; one that may pass by itself goes before one that won't. That its project
+/// closed meanwhile stays recognizable (`downcast_locked`), and any other error goes before it.
 pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error) {
-    if first.as_ref().is_none_or(|kept| unwritten(error) && !unwritten(kept)) {
-        *first = Some(said_of(format_args!("run {id}"), error));
+    use crate::sealed_vault::{downcast_locked, locked_io_error};
+    match (first.as_ref(), downcast_locked(error)) {
+        (None, Some(locked)) => *first = Some(locked_io_error(&locked.scope)),
+        (Some(_), Some(_)) => {}
+        (kept, None) if kept.is_none_or(|kept| downcast_locked(kept).is_some() || unwritten(error) && !unwritten(kept)) => {
+            *first = Some(said_of(format_args!("run {id}"), error));
+        }
+        _ => {}
     }
 }
 /// `error`, said of `what`: one that may pass by itself still.
@@ -4819,6 +4826,19 @@ pub(crate) fn holds(dir: &Path, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_that_closed_in_a_pass_is_told_from_an_error() {
+        use crate::sealed_vault::{downcast_locked, locked_io_error};
+        let mut first = None;
+        missed(&mut first, "1", &locked_io_error("project:a"));
+        assert!(downcast_locked(first.as_ref().unwrap()).is_some());
+        missed(&mut first, "2", &io::Error::other("broken"));
+        assert_eq!(first.as_ref().unwrap().to_string(), "run 2: broken");
+        missed(&mut first, "3", &locked_io_error("project:a"));
+        missed(&mut first, "4", &io::Error::other("later"));
+        assert_eq!(first.unwrap().to_string(), "run 2: broken");
+    }
 
     /// What an earlier build wrote of its lists' items is in no byte of the journal once a start erased it.
     #[test]
