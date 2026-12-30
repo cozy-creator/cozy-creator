@@ -350,6 +350,7 @@ fn encode_single_magi2_prompt(
     let mut req = if raw_prompt {
         // The Preview reads the bare text (`qwen35.py`), cut at its token limit.
         TextEncodeRequest::new(crate::caption::preview_text(prompt), PREVIEW_MAX_PROMPT_TOKENS)
+            .with_isolated_chars(&crate::caption::PREVIEW_ISOLATED_CHARS)
             .with_layer_indices(vec![FEATURE_LAYER as i32])
             .with_max_layer(FEATURE_LAYER + 1)
             .with_hf_hidden_state_index(false)

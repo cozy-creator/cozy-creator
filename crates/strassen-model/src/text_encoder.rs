@@ -154,6 +154,9 @@ pub struct TextEncodeRequest {
     /// truncating (`Overflow::Fail` on `StrassenNativeTeService`).
     #[serde(default)]
     pub fail_on_overflow: bool,
+    /// Characters the model's own text encoder splits off before the tokenizer's rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolated_chars: Vec<(char, char)>,
 }
 
 impl TextEncodeRequest {
@@ -183,6 +186,7 @@ impl TextEncodeRequest {
             all_layers_count: None,
             empty_prompt_zeros: false,
             fail_on_overflow: false,
+            isolated_chars: Vec::new(),
         }
     }
 
@@ -269,6 +273,11 @@ impl TextEncodeRequest {
 
     pub fn with_empty_prompt_zeros(mut self, empty_zeros: bool) -> Self {
         self.empty_prompt_zeros = empty_zeros;
+        self
+    }
+
+    pub fn with_isolated_chars(mut self, ranges: &[(char, char)]) -> Self {
+        self.isolated_chars = ranges.to_vec();
         self
     }
 

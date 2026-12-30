@@ -1236,7 +1236,7 @@ impl StrassenNativeTeService {
         }
 
         let cfg_for_depth = self.mounted.config_json_for_depth(depth);
-        let tok_clone = self.mounted.tokenizer.clone();
+        let tok_clone = self.mounted.tokenizer.clone().with_isolated_chars(&req.isolated_chars);
 
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let base_budget = strassen_model::author_host::build_engine_budget(

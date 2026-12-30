@@ -325,9 +325,18 @@ pub struct Tokenizer {
     chat_template: Option<String>,
     byte_encoder: [char; 256],
     byte_decoder: Arc<HashMap<char, u8>>,
+    /// Characters that stand alone before the tokenizer's own splitting (see `with_isolated_chars`).
+    isolated: Vec<(char, char)>,
 }
 
 impl Tokenizer {
+    /// Splits every character within these ranges off by itself before the tokenizer's own rule,
+    /// as an extra `Split(…, behavior="isolated")` in front of a HuggingFace pre-tokenizer does.
+    pub fn with_isolated_chars(mut self, ranges: &[(char, char)]) -> Self {
+        self.isolated = ranges.to_vec();
+        self
+    }
+
     /// Load and parse a HuggingFace `tokenizer.json` file from disk.
     pub fn from_file(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)?;
@@ -770,6 +779,7 @@ impl Tokenizer {
             chat_template: None,
             byte_encoder,
             byte_decoder: Arc::new(byte_decoder),
+            isolated: Vec::new(),
         })
     }
 
@@ -1086,6 +1096,7 @@ impl Tokenizer {
             chat_template: meta.chat_template.clone(),
             byte_encoder,
             byte_decoder: Arc::new(byte_decoder),
+            isolated: Vec::new(),
         })
     }
 
@@ -1132,6 +1143,7 @@ impl Tokenizer {
             chat_template: None,
             byte_encoder,
             byte_decoder: Arc::new(byte_decoder),
+            isolated: Vec::new(),
         }
     }
 
@@ -1356,6 +1368,24 @@ impl Tokenizer {
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> String { String::from_utf8_lossy(&self.decode_bytes(ids, skip_special_tokens)).into_owned() }
 
     fn encode_text_segment(&self, text: &str, out: &mut Vec<u32>) {
+        if self.isolated.is_empty() {
+            return self.encode_piece(text, out);
+        }
+        let mut start = 0;
+        let alone = |c: char| self.isolated.iter().any(|&(a, b)| (a..=b).contains(&c));
+        for (i, c) in text.char_indices().filter(|&(_, c)| alone(c)) {
+            if start < i {
+                self.encode_piece(&text[start..i], out);
+            }
+            start = i + c.len_utf8();
+            self.encode_piece(&text[i..start], out);
+        }
+        if start < text.len() {
+            self.encode_piece(&text[start..], out);
+        }
+    }
+
+    fn encode_piece(&self, text: &str, out: &mut Vec<u32>) {
         if text.is_empty() {
             return;
         }
@@ -3738,6 +3768,21 @@ mod tests {
                 String::from_utf8(bytes).expect("valid UTF-8 pre-token")
             })
             .collect()
+    }
+
+    /// As the MAGI-2 Preview's own encoder, which puts such a rule before Qwen's.
+    #[test]
+    fn isolated_chars_are_split_off_before_the_tokenizers_own_rule() {
+        let plain = build_qwen_style_tokenizer(r"[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+|\s+", false);
+        let split = plain.clone().with_isolated_chars(&[('0', 'U'), ('\u{2e80}', '\u{a4cf}')]);
+        let words = |t: &Tokenizer, s: &str| t.decode(&t.encode(s), false);
+        // " Hello" is one token, but " ", "H" and "ello" are read apart
+        assert_eq!(plain.encode(" Hello"), [273]);
+        assert!(split.encode(" Hello").len() > 3);
+        assert_eq!(split.encode("get"), plain.encode("get"));
+        for s in [" Hello", "a 北京 street 10:30", "Paris"] {
+            assert_eq!(words(&split, s), s);
+        }
     }
 
     fn build_qwen_style_tokenizer(pattern: &str, with_nfc: bool) -> Tokenizer {

@@ -42,7 +42,7 @@ pub use audio_vae::{
     record_ear_vae_oobleck_encoder_ops, record_ear_vae_transformer_ops,
     record_stable_audio_oobleck_decoder_ops,
 };
-pub use caption::{caption_markdown, preview_pieces, preview_text};
+pub use caption::{PREVIEW_ISOLATED_CHARS, caption_markdown, preview_text};
 pub use config::{
     COZY_ARCH_EAR_VAE_AUDIO, COZY_ARCH_MAGI2_DIT, COZY_ARCH_MAGI2_PREVIEW,
     COZY_ARCH_MAGI2_REFINER, COZY_ARCH_MAGI2_TURBO_VAED, COZY_ARCH_STABLE_AUDIO_OPEN,

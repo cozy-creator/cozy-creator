@@ -384,29 +384,19 @@ fn compact_markdown(json: &Json) -> String {
     lines.join("\n")
 }
 
-/// The Preview's tokenizer splits every East Asian character off by itself
-/// (`qwen35.py`, `pre_tokenizers.Split` before the model's own rule). Returns the pieces to
-/// tokenize one after the other; joined they are `text`.
-pub fn preview_pieces(text: &str) -> Vec<&str> {
-    let alone = |c: char| {
-        matches!(u32::from(c),
-            0x1100..=0x11ff | 0x2e80..=0xa4cf | 0xa840..=0xd7af | 0xf900..=0xfaff
-            | 0xfe30..=0xfe4f | 0xff65..=0xffdc | 0x20000..=0x2ffff)
-    };
-    let mut out = Vec::new();
-    let mut start = 0;
-    for (i, c) in text.char_indices().filter(|&(_, c)| alone(c)) {
-        if start < i {
-            out.push(&text[start..i]);
-        }
-        start = i + c.len_utf8();
-        out.push(&text[i..start]);
-    }
-    if start < text.len() {
-        out.push(&text[start..]);
-    }
-    out
-}
+/// Characters the Preview's text encoder splits off by themselves (`qwen35.py`, a rule in front of
+/// the tokenizer's own). It was meant for East Asian characters, but its regex library misreads the
+/// last range, so `0` to `U` stand alone too: digits, `:;<=>?@` and the capitals up to U. Measured
+/// character by character on the original.
+pub const PREVIEW_ISOLATED_CHARS: [(char, char); 7] = [
+    ('0', 'U'),
+    ('\u{1100}', '\u{11ff}'),
+    ('\u{2e80}', '\u{a4cf}'),
+    ('\u{a840}', '\u{d7af}'),
+    ('\u{f900}', '\u{faff}'),
+    ('\u{fe30}', '\u{fe4f}'),
+    ('\u{ff65}', '\u{ffdc}'),
+];
 
 #[cfg(test)]
 mod tests {
@@ -424,11 +414,5 @@ mod tests {
         }
         assert_eq!(preview_text("a red fox"), "a red fox");
         assert_eq!(caption_markdown("a red fox"), None);
-    }
-
-    #[test]
-    fn east_asian_characters_stand_alone_for_the_preview() {
-        assert_eq!(preview_pieces("a 北京 street"), ["a ", "北", "京", " street"]);
-        assert_eq!(preview_pieces("plain"), ["plain"]);
     }
 }

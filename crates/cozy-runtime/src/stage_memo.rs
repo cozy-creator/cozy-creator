@@ -1185,6 +1185,9 @@ fn hash_te_request_key(
     hash_bool(h, req.add_special_tokens);
     hash_bool(h, req.parse_special);
     hash_bool(h, req.fail_on_overflow);
+    for &(a, b) in &req.isolated_chars {
+        hash_u64(h, u64::from(u32::from(a)) << 32 | u64::from(u32::from(b)));
+    }
     hash_opt_str(h, req.drop_prefix.as_deref());
 
     hash_u64(h, req.references.len() as u64);
