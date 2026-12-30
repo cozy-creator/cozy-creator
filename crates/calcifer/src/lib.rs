@@ -2581,13 +2581,17 @@ impl Calcifer {
         }
     }
 
+    /// Whether `run` is a call that somebody asked for: not one that Cozy waits for itself (`awaited`), nor a rewrite ahead of time.
+    fn asked_for(&self, run: &RunRow) -> bool {
+        let awaited = lock(&self.awaited).contains_key(&run.id);
+        run.kind == ::api::calcifer::Kind::Call && !awaited && !self.is_speculative_rewrite(&run.id)
+    }
+
     /// Whether unsent `run` stays with its machine, which can't be reached (`error`, `Machines::reach`'s): it's a call asked on that rental
     /// (`--on`), and the Hub doesn't say that it ended. Not one that Cozy asked for itself and waits for (`awaited`): that goes on without it.
     fn stays_there(&self, run: &RunRow, error: &::api::error::Error) -> bool {
         let rental = |name: &str| self.store.machine(name).ok().flatten().is_some_and(|row| row.kind == ::api::calcifer::MachineKind::Rental);
-        let asleep = self.machines().zip(run.machine.as_deref()).is_some_and(|(machines, name)| machines.asleep(name));
-        let asked = (run.pinned || asleep) && run.kind == ::api::calcifer::Kind::Call && !lock(&self.awaited).contains_key(&run.id);
-        asked && error.code == machines::UNREACHABLE && run.machine.as_deref().is_some_and(rental)
+        (run.pinned || self.machines().zip(run.machine.as_deref()).is_some_and(|(machines, name)| machines.asleep(name))) && self.asked_for(run) && error.code == machines::UNREACHABLE && run.machine.as_deref().is_some_and(rental)
     }
 
     /// An unsent run whose machine can't take it now (`why`): a call returns to Calcifer's queue (cl-1132); a machine's own job fails
@@ -3789,8 +3793,12 @@ impl Calcifer {
             looked &= silent.is_some();
             if let Some(machines) = silent {
                 looked = looked || Box::pin(machines.reach(&name)).await.is_err_and(|e| self.stays_there(&run, &e));
-                // Asleep, it comes up because this run waits for it, and is asked for as long as it does.
+                // Asleep, it comes up because this run waits for it, and is asked for as long as it does. What nobody asked for wakes nothing.
                 if machines.asleep(&name) {
+                    if !self.asked_for(&run) {
+                        self.left_unsent(&run, &format!("{name} is asleep"), machines::UNREACHABLE);
+                        continue;
+                    }
                     machines.wake(&name);
                     self.waiting(id, match machines.not_woken(&name) {
                         Some(why) => format!("waiting for {name}, which can't be woken: {why}"),

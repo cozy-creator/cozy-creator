@@ -138,9 +138,35 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let woken = user.states()?[0].0.clone();
     until("that run's word that it wakes the rental", || waits_for_it(&woken))?;
     until("the Hub to be asked again", || Ok(asks.load(Ordering::Relaxed) == 3))?;
+    // The Hub calls it ready before it answers. The run stays with it.
     is("ready");
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let still = row(&woken)?;
+    if !waits_for_it(&woken)? || still["machine"] != RENTAL {
+        return Err(failed(format!("the run left the rental that it woke: {still}")));
+    }
     rental.start()?;
     until("the run that woke it", || row(&woken).map(|run| run["status"] == "completed" && run["machine"] == RENTAL))?;
+
+    // Its Hub moves it to another host for that. The first order there comes to nothing, so it's asked for again.
+    rental.kill();
+    sleeps();
+    let moves = user.send(&echo, &given, &[])?;
+    until("the run's word that it wakes the rental", || waits_for_it(&moves))?;
+    let ordered = json!({"rental_id": "r-journey", "name": RENTAL, "machine_name": RENTAL, "state": "acquiring", "boot": {"attempt": 2, "replanned_from": {"failure_code": "rental.moved"}}});
+    *says.lock().expect("the Hub's word") = ordered.clone();
+    until("the rental to have no address", || runner.run_json("machine show", &["machine", "show", RENTAL, "--json"], home.path()).map(|shown| shown["state"] == "booting"))?;
+    let before = asks.load(Ordering::Relaxed);
+    let mut nothing = ordered.clone();
+    (nothing["state"], nothing["parked"]) = (json!("pending_acquisition"), json!(true));
+    *says.lock().expect("the Hub's word") = nothing;
+    until("the Hub to be asked again after the order", || Ok(asks.load(Ordering::Relaxed) > before))?;
+    if !waits_for_it(&moves)? {
+        return Err(failed(format!("the run left the rental that moves for it: {}", row(&moves)?)));
+    }
+    rental.start()?;
+    is("ready");
+    until("the run on the rental that moved", || row(&moves).map(|run| run["status"] == "completed" && run["machine"] == RENTAL))?;
 
     // One that doesn't come back.
     rental.kill();
@@ -151,5 +177,5 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     is("released");
     until("the end of the run with its rental", || fails(&last, RENTAL))?;
     project.mark_succeeded();
-    Ok(json!({"started_again": [asked, any], "waited": waits, "woke": woken, "ended": last}))
+    Ok(json!({"started_again": [asked, any], "waited": waits, "woke": woken, "moved": moves, "ended": last}))
 }

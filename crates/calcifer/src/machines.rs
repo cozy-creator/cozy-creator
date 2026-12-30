@@ -155,7 +155,7 @@ pub(crate) struct Seen {
     unanswered: Option<Unanswered>,
     /// When it was last said to be unreachable.
     failed: Option<tokio::time::Instant>,
-    /// Its Hub says that no machine runs for it until somebody asks.
+    /// Its Hub said that no machine runs for it until somebody asks, and it hasn't answered since.
     asleep: bool,
     /// When this computer last asked its Hub for it, and why that refused.
     woken: Option<tokio::time::Instant>,
@@ -2781,7 +2781,7 @@ impl Machines {
     /// `name` was asked and gave no answer, connected or not, and has given none since.
     pub(crate) fn no_answer(&self, name: &str) -> bool { lock(&self.seen).get(name).is_some_and(|seen| seen.unreachable.is_some()) }
 
-    /// Whether the Hub says of rental `name` that no machine runs for it until somebody asks.
+    /// Whether rental `name` is asleep or on its way up from that, here or on another host.
     pub(crate) fn asleep(&self, name: &str) -> bool { lock(&self.seen).get(name).is_some_and(|seen| seen.asleep) }
 
     /// Whether this computer has asked for it lately.
@@ -2789,14 +2789,10 @@ impl Machines {
         lock(&self.seen).get(name).is_some_and(|seen| seen.woken.is_some_and(|at| at.elapsed() < 2 * WAKE_EVERY))
     }
 
-    /// Its Hub said whether rental `name` is asleep.
-    pub(crate) fn sleeps(&self, name: &str, asleep: bool) {
-        let changed = {
-            let mut seen = lock(&self.seen);
-            let seen = seen.entry(name.to_owned()).or_default();
-            std::mem::replace(&mut seen.asleep, asleep) != asleep
-        };
-        if changed {
+    /// Its Hub said that rental `name` is asleep. It counts as that until it answers itself, or ends.
+    pub(crate) fn sleeps(&self, name: &str) {
+        let told = std::mem::replace(&mut lock(&self.seen).entry(name.to_owned()).or_default().asleep, true);
+        if !told {
             self.calcifer.touch(name);
         }
     }
@@ -2935,7 +2931,11 @@ impl Machines {
     /// A rental its Hub is placing on another host (th-405): what its last host said is forgotten, and it shows its new boot.
     pub(crate) fn rebooting(&self, name: &str, boot: Option<String>, attempt: Option<wire::Attempt>) {
         self.calcifer.observe_downloads(name, &[]);
-        lock(&self.seen).insert(name.to_owned(), Seen { boot, attempt, ..Default::default() });
+        {
+            let mut seen = lock(&self.seen);
+            let seen = seen.entry(name.to_owned()).or_default();
+            *seen = Seen { boot, attempt, asleep: seen.asleep, woken: seen.woken, ..Default::default() };
+        }
         self.calcifer.machine_changed();
     }
 
