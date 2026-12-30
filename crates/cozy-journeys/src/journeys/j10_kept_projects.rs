@@ -429,8 +429,12 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
 
     // The computer is cut off while pictures are made. The one that's made is finished, the projects close, and the line waits.
     turn(config)?;
+    way.becomes(Is::Cut);
     rental.kill();
     rental.start()?;
+    // Seen by the second computer, so that what it says of them from now on is of this engine.
+    within(Duration::from_secs(120), "the rental, started anew", || Ok(closed()? == all))?;
+    way.becomes(Is::Open);
     let mut uses = vec![opens()?];
     // A package's picture is made at once, so without a card there's no line.
     let line: Vec<_> = (0..if has_card() { 4 } else { 0 }).map(|n| {
