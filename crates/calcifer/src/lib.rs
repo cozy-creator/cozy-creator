@@ -2069,8 +2069,8 @@ impl Calcifer {
         let here = || self.packages()?.cached_package(&package)?.2.cozy.clone();
         // One that its machine installed from a Hub.
         let kept = || ::api::hub::cards::kept(self.machines()?.hubs.home().root(), row.hub.as_ref()?.as_str(), &package, release)?.interface.cozy;
-        let Some(cozy) = here().or_else(kept).and_then(|req| ::api::package_manifest::lacked_cozy(&req, ::api::RELEASE)) else { return };
-        let lacks = format!("{package} says it needs {cozy}, and this is Cozy {}", ::api::RELEASE);
+        let Some(cozy) = here().or_else(kept).and_then(|req| ::api::package_manifest::lacked_cozy(&req, ::api::release())) else { return };
+        let lacks = format!("{package} says it needs {cozy}, and this is Cozy {}", ::api::release());
         let why = std::mem::take(&mut reason.message);
         // The host's own words are for the package's author, and a page shows nothing of a message they are in: they go to the details.
         reason.message = match reason.code.as_str() {

@@ -67,7 +67,7 @@ import { homesFor } from "./homes"
 import { seen as clearNow } from "./room"
 import { counted, pastedAfter, type Pasted, pastedOf } from "./pasted"
 import { chatField, type Turn, turnsOf, wentOn } from "./chat"
-import { fieldsOf, fullRows, heldTo, isEdit, mainText, startingFields } from "./controls"
+import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
   angleOf,
   baseOf,
@@ -145,7 +145,6 @@ import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
   addOnsOn,
-  comingOff,
   goingOn,
   hiddenFieldsClearedOnSwitch,
   holdsPictures,
@@ -613,7 +612,7 @@ export class CanvasStore {
     this.outbox = outbox
     this.projectId = projectId
     this.ports = { ...DEFAULT_PORTS, ...ports }
-    this.history = new PageHistory(client, () => this.projectId, () => outbox.edits())
+    this.history = new PageHistory(client, () => this.projectId, () => outbox.edits(), (id) => Boolean(this.getById(id as NodeId)))
     this.focusedName.subscribe(() => {
       if (!this.retired) this.history.setScope(this.activeHistoryScope())
     })
@@ -1148,12 +1147,17 @@ export class CanvasStore {
   /** The shape a render makes while none is set: the one the words ask for, else its own. */
   private autoOf(rec: NodeRecord): { ratio?: number; from?: string; unread?: boolean } {
     const usual = this.usualShapeOf(rec)
-    const control = rec.asset && fieldsOf(rec.asset, this.tools.get()).find((held) => held.type === "shape")
+    const fields = rec.asset ? fieldsOf(rec.asset, this.tools.get()) : []
+    const control = fields.find((held) => held.type === "shape")
     const mode = resolveEnhancerMode(valueIn(rec, "rewriter"), this.rewriter)
     if (!usual.ratio || !control?.inferable || mode === "off") return usual
     const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
     const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
-    if (!rewrite) return { ...usual, unread: true }
+    if (!rewrite) {
+      // While what's typed is unread, the frame stays as the words before it had it, and the prompt where it is.
+      const typing = !usual.from && rec.ui.autoFrom === "your words" && textsIn(valueIn(rec, mainText(fields)?.field ?? "")).some((text) => text.trim())
+      return typing && rec.ui.auto ? { ratio: heldTo(control, rec.ui.auto), from: rec.ui.autoFrom, unread: true } : { ...usual, unread: true }
+    }
     const read = ratioOf(rewrite.inferred_params?.[control.field])
     return read ? { ratio: heldTo(control, read), from: "your words" } : usual
   }
@@ -4530,14 +4534,37 @@ export class CanvasStore {
   /** A box of `action`'s tool beside `name`, on its take `number` alone: filled in, nothing rendered, one step to undo. It opens, as it's what comes next. */
   makeFromTake(name: string, number: number | undefined, action: TakeAction) {
     const rec = this.get(name)
-    const from = rec?.localName ?? name
-    const pose = this.poseOf(from)
-    const project = this.projectId
-    if (!rec?.asset || !pose || !project) return
-    const { tool } = action
+    if (!rec?.asset) return
+    const from = rec.localName
     // A Character is meant by its name, whichever of its sheets is shown.
     const take = number === undefined || rec.asset.fields?.character ? `<${from}>` : `<${from}.${number}>`
-    const called = asName(`${from} ${action.label.toLowerCase()}`)
+    const made = this.placeBeside(from, action.tool, asName(`${from} ${action.label.toLowerCase()}`), takeIn(action.tool, action.field, take, action.sets))
+    if (made) this.ports.openHere(made)
+  }
+
+  /** A new video beside the Timeline `name`, with the model the newest video has, `seconds` long. Its name. */
+  addShot(name: string, seconds?: number): string | undefined {
+    const model = this.modelOf("video")
+    if (!model) return void this.here("No model for videos is installed")
+    const tool = asKind(model, "video")
+    const lasts = tool.fields.find((field) => field.role === "duration")
+    return this.placeBeside(name, tool, "Shot", seconds && lasts ? { [lasts.field]: seconds } : {})
+  }
+
+  /** Focus goes from the Timeline `name` to `shot`'s box, which leads back to where it was. */
+  openShot(name: string, shot: string, leftAt: { clip: number; frame: number }) {
+    const [from, to] = [this.get(name), this.get(shot)]
+    if (!from || !to) return
+    this.patchUiById(from.id, { leftAt })
+    this.patchUiById(to.id, { backTo: from.id })
+    this.ports.openHere(to.localName)
+  }
+
+  /** A box of `tool` beside box `from`, called `called` or near it: its name. */
+  private placeBeside(from: string, tool: Tool, called: string, fields: Record<string, unknown> = {}): string | undefined {
+    const pose = this.poseOf(from)
+    const project = this.projectId
+    if (!pose || !project) return
     const row: Asset = {
       name: "",
       standing: "missing",
@@ -4547,12 +4574,12 @@ export class CanvasStore {
       versions: 0,
       last_number: 0,
       status: "",
-      fields: { ...startingFields(tool), ...takeIn(tool, action.field, take, action.sets), node_kind: tool.makes },
+      fields: { ...startingFields(tool), ...fields, node_kind: tool.makes },
       chosen: [],
     }
     const bounded = clampCardBox({ x: Math.round(pose.x + pose.w + GAP_BESIDE), y: Math.round(pose.y), w: widthFor({ asset: row } as NodeRecord) })
     const once = `asset-${crypto.randomUUID()}`
-    const made = this.place(
+    return this.place(
       called,
       { asset: row },
       { x: bounded.x, y: bounded.y },
@@ -4560,20 +4587,6 @@ export class CanvasStore {
         this.client.newAsset(project, once, { tool: tool.id, name: called, fields, kind: tool.makes, at: clear, moves: pushes.moves, placed: pushes.placed }, write),
       (error) => this.here(`Couldn't make a box from ${from}`, error, from),
     )
-    this.ports.openHere(made)
-  }
-
-  takeToolOff(name: string) {
-    const rec = this.get(name)
-    if (!rec?.asset || isEdit(rec.asset)) return
-    const key = rec.localName
-    this.setDrafts(rec.id, EMPTY_NODE_DRAFTS, [])
-    void this.keepDrafts(rec.id)
-    void this.save(key)
-    const before = rec.asset.tool ?? ""
-    const known = lookupTool(this.tools.get(), before, rec.asset.kind)
-    const word = known ? toolName(known) : isAutoTool(before) ? "Auto" : "the tool"
-    this.retool(rec.id, key, comingOff(rec.asset, valuesOf(rec), known), `Took ${word} off ${name}`)
   }
 
   private retool(id: NodeId, key: string, step: ToolStep, words: string): void {
@@ -4593,7 +4606,6 @@ export class CanvasStore {
         },
       },
     )
-    if (!step.row.tool) this.patchUiById(id, { hereWords: undefined })
     this.reshape(key)
   }
 
@@ -5480,7 +5492,7 @@ export class CanvasStore {
     if (typed && this.typing?.id === id && this.typing.fields === said && this.history.latest(scope)?.edit === this.typing.edit) {
       return this.typing.edit
     }
-    const edit = this.stepNode(key, `Set ${this.fieldLabels(fields)} on ${key}`)
+    const edit = this.stepNode(key, `Set ${this.fieldLabels(fields)} on ${key}`, undefined, typed)
     this.typing = typed ? { id, fields: said, edit } : null
     return edit
   }
@@ -6053,7 +6065,7 @@ export class CanvasStore {
 
   // ─── Drag Drop Targets ────────────────────────────────────────────────────
 
-  dropTargetAt(x: number, y: number, dragged: Element[]): DropTarget | null {
+  dropTargetAt(x: number, y: number, dragged: Element[], names: string[]): DropTarget | null {
     for (const el of document.elementsFromPoint(x, y)) {
       if (dragged.some((held) => held.contains(el))) continue
       const card = el.closest<HTMLElement>(".card[data-asset]")
@@ -6067,19 +6079,20 @@ export class CanvasStore {
         this.overPart = at
         return part
       }
-      return this.targetFor(name)
+      return this.targetFor(name, names)
     }
     const name = this.ports.canvasAt(x, y)
-    return name ? this.targetFor(name) : (this.setHot(null), null)
+    return name ? this.targetFor(name, names) : (this.setHot(null), null)
   }
 
-  private targetFor(name: string): DropTarget | null {
+  /** What box `name` does with `names` let go on it; null: nothing, and they're just moved there. */
+  private targetFor(name: string, names: string[]): DropTarget | null {
     const rec = this.get(name)
     if (rec?.asset?.kind === "image" && (rec.asset.tool || rec.asset.fields?.character)) {
       this.setHot(name)
       return { over: () => {}, drop: (names) => this.takeInto(name, names) }
     }
-    if (rec?.asset && holdsPictures(rec.asset) && !rec.asset.timeline && !madeHere(rec.asset.tool)) {
+    if (rec?.asset && holdsPictures(rec.asset) && !rec.asset.timeline && !madeHere(rec.asset.tool) && (rec.asset.tool || names.some((one) => this.fileFor(name, one)))) {
       this.setHot(name)
       return { over: () => {}, drop: (names) => this.mergeBoxes(name, names) }
     }
@@ -6093,7 +6106,7 @@ export class CanvasStore {
 
   offered(x: number, y: number, names: string[], dragged: Element[]): { target: DropTarget | null; why: string | null } {
     this.overPart = null
-    const target = this.dropTargetAt(x, y, dragged)
+    const target = this.dropTargetAt(x, y, dragged, names)
     const why = target?.whyNot?.(names) ?? null
     const el = why ? this.overPart : null
     const now = this.refusing.get()
@@ -6102,16 +6115,21 @@ export class CanvasStore {
     return { target, why }
   }
 
+  /** The file of box `name` that `target` takes as a take of its own. */
+  private fileFor(target: string, name: string): MainFile | undefined {
+    const rec = this.get(name)
+    const file = rec?.asset && rec.asset.kind === this.get(target)?.asset?.kind && !rec.asset.timeline && !rec.asset.fields?.character ? shownOf(rec) : undefined
+    return file && !onlyHere(file.sha256) ? file : undefined
+  }
+
   private mergeBoxes(target: string, names: string[]) {
-    const kind = this.get(target)?.asset?.kind
     const merging = names.filter((one) => one !== target)
     const edit = this.step(`Merged ${merging.join(", ")} into ${target}`, [target, ...merging], undefined, SCOPE_CANVAS, undefined, true)
     const merged: string[] = []
     const rest: string[] = []
     for (const name of merging) {
-      const rec = this.get(name)
-      const file = rec?.asset && rec.asset.kind === kind && !rec.asset.timeline && !rec.asset.fields?.character ? shownOf(rec) : undefined
-      if (file && !onlyHere(file.sha256) && this.joinVersion(target, file, file.sha256, name, edit)) merged.push(name)
+      const file = this.fileFor(target, name)
+      if (file && this.joinVersion(target, file, file.sha256, name, edit)) merged.push(name)
       else rest.push(name)
     }
     if (merged.length) this.remove(merged, { into: target, edit })
@@ -6344,6 +6362,7 @@ export class CanvasStore {
     scope: string = SCOPE_CANVAS,
     nodeId?: NodeId,
     touchesAsset: boolean = scope !== SCOPE_CANVAS,
+    onCanvas = scope !== SCOPE_CANVAS && !this.focusedName.get(),
   ): string {
     const before = this.early.get(edit) ?? []
     this.early.delete(edit)
@@ -6351,6 +6370,7 @@ export class CanvasStore {
       edit,
       scope,
       nodeId,
+      onCanvas,
       touchesAsset,
       words,
       before: [
@@ -6361,8 +6381,9 @@ export class CanvasStore {
     return edit
   }
 
-  private stepNode(name: string, words: string, edit?: string): string {
-    return this.step(words, [name], edit, this.nodeScopeFor(name), this.idOf(name), true)
+  /** A step inside box `name`. What was typed in Focus may be saved only once that's shut: it's no step of the canvas. */
+  private stepNode(name: string, words: string, edit?: string, typed?: boolean): string {
+    return this.step(words, [name], edit, this.nodeScopeFor(name), this.idOf(name), true, !typed && !this.focusedName.get())
   }
 
   newStep(words: string, names: string[] = [], edit?: string, scope: string = SCOPE_CANVAS, nodeId?: NodeId, touchesAsset: boolean = scope !== SCOPE_CANVAS): string {

@@ -92,7 +92,7 @@ export function useProjectDropHandler({
       const point = flow.screenToWorld({ x, y })
       const under = boxAt(store, x, y)
       if (load.name) {
-        const target = store.dropTargetAt(x, y, [])
+        const target = store.dropTargetAt(x, y, [], [load.name])
         if (target) target.drop([load.name], x, y)
         else if (under) store.takeInto(under, [load.name])
         store.setHot(null)

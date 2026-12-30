@@ -182,7 +182,7 @@ pub(crate) fn interface(spec: &ModelSpec, operations: &OperationRegistry) -> Val
     let verified = verify_spec_matches_operations(spec, operations)
         .unwrap_or_else(|e| panic!("fatal package descriptor divergence: {e}"));
     let mut interface = spec.to_package_manifest_json();
-    interface["release"] = api::RELEASE.into();
+    interface["release"] = api::release().into();
     if let Some(funcs) = interface.get_mut("functions").and_then(Value::as_array_mut) {
         for func in funcs {
             let Some(name) = func.get("name").and_then(Value::as_str).map(str::to_owned) else {
@@ -417,7 +417,7 @@ mod tests {
                 }
             }
             let mut manifest = builtin.spec.to_package_manifest_json();
-            manifest["release"] = api::RELEASE.into();
+            manifest["release"] = api::release().into();
             let expected_catalog = json!({
                 "aliases": builtin.aliases,
                 "application": builtin.application,

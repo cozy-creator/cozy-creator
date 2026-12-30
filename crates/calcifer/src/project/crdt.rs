@@ -461,7 +461,7 @@ impl Document {
     /// the document holds once: as two, each would put its `_2` into the same words. So its writer is named by the build, where it starts from
     /// and what it `leaves`.
     fn alike(&mut self, leaves: &str, write: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
-        let mut writer = Sha256::new_with_prefix(api::COMMIT);
+        let mut writer = Sha256::new_with_prefix(api::commit());
         let mut heads = self.doc.get_heads();
         heads.sort_unstable();
         heads.iter().for_each(|head| writer.update(head));

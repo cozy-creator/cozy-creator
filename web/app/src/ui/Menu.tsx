@@ -1,5 +1,5 @@
 import { m } from "framer-motion"
-import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react"
+import { type MouseEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { POPOVER_TRANSITION } from "./motion"
 
@@ -40,8 +40,12 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
       window.removeEventListener("keydown", key, true)
     }
   }, [close])
-  const left = Math.max(8, Math.min(x, window.innerWidth - 300))
-  const top = Math.max(8, Math.min(y, window.innerHeight - 340))
+  // At the pointer, and moved only as far as it needs to be whole.
+  const [{ left, top }, setAt] = useState({ left: x, top: y })
+  useLayoutEffect(() => {
+    const { offsetWidth, offsetHeight } = shell.current!
+    setAt({ left: Math.max(8, Math.min(x, window.innerWidth - offsetWidth - 8)), top: Math.max(8, Math.min(y, window.innerHeight - offsetHeight - 8)) })
+  }, [x, y])
   return createPortal(
     <m.div
       ref={shell}

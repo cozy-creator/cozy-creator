@@ -109,7 +109,7 @@ export function projectMediaCandidates({
     out.push({
       mention: raw,
       label: raw,
-      sha256: file && !file.absent && file.field === "image" ? file.sha256 : undefined,
+      sha256: file && !file.absent && (file.field === "image" || file.field === "video") ? file.sha256 : undefined,
     })
   }
 

@@ -57,10 +57,21 @@ export const latestSucceededVersion = (asset?: Pick<Asset, "prefixes"> | null): 
 export const isDraftMode = (node: NodeRecord | undefined): boolean =>
   Boolean(node?.ui.hereWords || node?.ui.characterDraft)
 
-/** The failed version currently being inspected in Focus, or null unless explicitly selected via `ui.viewed`. */
+/** The last failed take of a box that has nothing else to show, nor anything on its way: Focus opens on it, as it says why, with the ways out. None once the
+ *  box says a newer reason, such as a retry that no machine took, which is no take. A timeline shows itself. */
+export function onlyFailed(node: NodeRecord): (VersionPrefix & { failure: ErrorBody }) | null {
+  const { asset } = node
+  if (!asset || asset.timeline || asset.fields?.character || valueIn(node, "video_timeline") != null) return null
+  if (asset.standing === "making" || node.ui.queued || isRenderAsked(node) || shownOf(node)) return null
+  const last = asset.prefixes?.at(-1)
+  if (asset.failure && asset.failure.message !== last?.failure?.message) return null
+  return last?.failure ? (last as VersionPrefix & { failure: ErrorBody }) : null
+}
+
+/** The failed version inspected in Focus: the one chosen in its row, else the last where nothing else is there to show. */
 export function viewedFailedVersion(node: NodeRecord): (VersionPrefix & { failure: ErrorBody }) | null {
   if (isDraftMode(node) || watched(node)) return null
-  if (node.ui.viewed === undefined) return null
+  if (node.ui.viewed === undefined) return node.ui.here ? onlyFailed(node) : null
   const found = takeScope(node).versions.find((held) => held.number === node.ui.viewed)
   return found?.failure ? (found as VersionPrefix & { failure: ErrorBody }) : null
 }
@@ -178,11 +189,10 @@ export const nameZoomOf = (zoom: number) =>
   Math.min(2 ** Math.max(0, Math.ceil(-Math.log2(zoom || 1) * 4) / 4), NAME_MOST / BODY)
 
 export const UNDER = { gap: 6, line: SMALL * 1.35 + 2, machine: SMALL * 1.35 + 4, cancel: 28 }
-export const UNTOOL = { glyph: 10, hit: 28, gap: 4, middle: SMALL * 0.68 }
 
 function hangOf(node: NodeRecord): number {
   if (makes(node)) return UNDER.gap + UNDER.line + UNDER.machine + UNDER.cancel
-  if (node.asset?.tool) return UNDER.gap + Math.max(SMALL * 1.35, UNTOOL.middle + UNTOOL.hit / 2 / FAR)
+  if (node.asset?.tool) return UNDER.gap + SMALL * 1.35
   const kind = node.asset?.kind
   return kind && kind !== "text" ? UNDER.gap + SMALL * 1.35 : 0
 }
@@ -398,13 +408,17 @@ export function aspectOf(node: NodeRecord): number {
   )
 }
 
+/** The least of its width that a box of pictures is drawn with. */
+const NARROW = 2 / 3
+
 function imageViewHeight(node: NodeRecord, canonicalWidth: number): number | undefined {
   if (node.asset?.kind !== "image" || node.ui.hereWords || !shownOf(node, Boolean(node.asset?.fields?.character))) return undefined
   const versions = succeededVersionsOf(node.asset)
   const original = versions.find((version) => version.number === 1)?.main ?? versions[0]?.main
   const first = original?.width && original.height ? original.width / original.height : undefined
   const lone = !versions.length && node.asset.width && node.asset.height ? node.asset.width / node.asset.height : undefined
-  return canonicalWidth / (first ?? lone ?? node.ui.aspect ?? 16 / 9)
+  // As tall as its first, so that its takes change in place; but one far narrower keeps room for the box's name.
+  return Math.max(canonicalWidth / (first ?? lone ?? node.ui.aspect ?? 16 / 9), (canonicalWidth * NARROW) / aspectOf(node))
 }
 
 export function bodyWidth(node: NodeRecord, canonicalWidth: number): number {

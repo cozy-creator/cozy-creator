@@ -191,7 +191,7 @@ fn check_unknown_fields(cohort: &Cohort) -> Result<(), Error> {
     // An instruction this machine cannot carry out fails with 426 Upgrade Required; ignored, it
     // would succeed unapplied.
     if let Some(name) = cohort.unknown.keys().next() {
-        let version = ::api::VERSION;
+        let version = ::api::version();
         return Err(Error::validation(
             "machine_too_old",
             format!(

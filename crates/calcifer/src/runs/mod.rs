@@ -1406,7 +1406,7 @@ async fn updating(api: &Arc<Api>, run: &api::calcifer::Run, _project: bool) -> O
                 format!("Updating {machine} to {} first.", run.target)
             }
         }
-        _ => format!("Updating {machine} to cozy {} first.", ::api::RELEASE),
+        _ => format!("Updating {machine} to cozy {} first.", ::api::release()),
     };
     Some(Note { level: NoteLevel::Info, message })
 }
@@ -4024,7 +4024,7 @@ pub(crate) mod tests {
                 let held = v1::Checkpoint { tree: format!("sha256:{}", "a".repeat(64)), manifest: format!("sha256:{}", "b".repeat(64)), role: "model".into(), release: release.into(),
                     bytes: 20 << 30, held_bytes: 20 << 30, complete: Some(true), ..Default::default() };
                 api.machines.stream_test_frame("local", v1::StatusFrame {
-                    node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::RELEASE.into(), ..Default::default() },
+                    node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::release().into(), ..Default::default() },
                     gpus: vec![v1::Gpu { name: "NVIDIA GeForce RTX 5090".into(), memory_bytes: 32 << 30, ..Default::default() }],
                     serving_gpus: 1, queue: Some(vec![]), files_memory_bytes: Some(64 << 30), swap: Some(v1::Swap::Off),
                     models: vec![v1::Model { model: qwen4.into(), checkpoints: vec![held], ..Default::default() }],

@@ -1135,7 +1135,7 @@ fn builtin_to_installed(builtin: &builtins::BuiltinPackage) -> InstalledPackage 
         summary: builtin.summary.to_owned(),
         source: PackageSource::Builtin,
         runtime: Some(builtin.runtime.as_str().to_owned()),
-        version: api::RELEASE.to_owned(),
+        version: api::release().to_owned(),
         sha256: None,
         size_bytes: None,
         wit_version: None,

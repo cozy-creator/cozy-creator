@@ -483,7 +483,7 @@ pub(crate) async fn serve(loaded: &Loaded, once: bool) -> Result<Stopped, Error>
         address,
         token,
         pid: std::process::id(),
-        version: ::api::VERSION.into(),
+        version: ::api::version().into(),
         started_at_ms: crate::store::now_ms(),
     };
     let mut record = serde_json::to_vec(&holder).expect("serializes");

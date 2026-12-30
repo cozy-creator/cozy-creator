@@ -1190,9 +1190,9 @@ mod tests {
 
     /// End-to-end test spawning the REAL `cozy-runtime` binary via `DeviceExecutor::spawn_owned`.
     /// Run explicitly after building `cozy-runtime`:
-    /// `cargo build --locked -p cozy-runtime --bin cozy-runtime && cargo test --locked -p engine -- --ignored real_cozy_runtime`
+    /// `cargo build --locked -p cozy-runtime-program --bin cozy-runtime && cargo test --locked -p engine -- --ignored real_cozy_runtime`
     #[test]
-    #[ignore = "requires pre-built cozy-runtime binary; run with --ignored after `cargo build -p cozy-runtime --bin cozy-runtime`"]
+    #[ignore = "requires pre-built cozy-runtime binary; run with --ignored after `cargo build -p cozy-runtime-program --bin cozy-runtime`"]
     fn real_cozy_runtime_zero_uv_ipc_lifecycle_and_native_catalog() {
         use crate::{
             catalog::Catalog,

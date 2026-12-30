@@ -231,7 +231,7 @@ impl ArbiterClientConfig {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
-            engine_version: ::api::VERSION.to_owned(),
+            engine_version: ::api::version().to_owned(),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             base_backoff: DEFAULT_BASE_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,

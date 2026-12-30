@@ -748,11 +748,11 @@ struct Kept {
 
 impl Kept {
     fn ours(digest: Digest) -> Self {
-        Self { digest, by: api::COMMIT.to_owned() }
+        Self { digest, by: api::commit().to_owned() }
     }
 
     fn is_ours(&self) -> bool {
-        self.by == api::COMMIT
+        self.by == api::commit()
     }
 }
 

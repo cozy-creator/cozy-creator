@@ -156,7 +156,7 @@ impl Card {
         let interface_doc = builtin.interface_value();
         let interface = Interface::parse(&interface_doc)
             .expect("built-in package manifest must parse as cozy.package/1");
-        let release = crate::RELEASE.to_owned();
+        let release = crate::release().to_owned();
         let document = serde_json::json!({
             "release": { "release": release },
             "summary": builtin.summary,

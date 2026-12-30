@@ -65,7 +65,7 @@ pub struct AskInput {
     /// "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[cozy(type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub tools: Option<Value>,
-    #[cozy(advanced)]
+    #[cozy(hidden)]
     pub draft_policy: Option<String>,
 }
 
@@ -109,7 +109,7 @@ pub struct CaptionInput {
     pub max_edge: Option<i64>,
     #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub video_end: Option<f64>,
-    #[cozy(advanced)]
+    #[cozy(hidden)]
     pub draft_policy: Option<String>,
 }
 

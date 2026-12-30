@@ -3,6 +3,7 @@
 resolver = "3"
 members = [
     "crates/api",
+    "crates/build-stamp",
     "crates/calcifer",
     "crates/cli",
     "crates/cozy",
@@ -14,6 +15,7 @@ members = [
     "crates/cozy-package",
     "crates/cozy-plugin-spec",
     "crates/cozy-runtime",
+    "crates/cozy-runtime/program",
     "crates/cozy-sdk",
     "crates/cozy-wasm-host",
     "crates/workflows/character",
@@ -49,9 +51,9 @@ members = [
 ]
 
 [workspace.package]
-# The one version of the repository: every crate takes it, and so does every built-in package (`api::RELEASE`). Only
+# The one version of the repository: every crate takes it, and so does every built-in package (`api::release()`). Only
 # `strassen-kernels-codegen` keeps its own, as its files are part of the kernels' content address.
-# An RC branch carries the dev version of the minor it makes (cl-976; builds say `0.26.0-dev+g<sha8>`, crates/api/build.rs). A
+# An RC branch carries the dev version of the minor it makes (cl-976; builds say `0.26.0-dev+g<sha8>`, crates/build-stamp/build.rs). A
 # freeze sets the RC's to the next minor's `-dev`; a release cut sets its plain X.Y.Z.
 version = "0.30.0-dev"
 edition = "2024"
@@ -63,6 +65,7 @@ publish = false
 
 [workspace.dependencies]
 api = { path = "crates/api" }
+build-stamp = { path = "crates/build-stamp" }
 calcifer = { path = "crates/calcifer" }
 cli = { path = "crates/cli" }
 cozy-inputs-derive = { path = "crates/cozy-inputs-derive" }

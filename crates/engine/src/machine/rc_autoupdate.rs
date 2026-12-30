@@ -854,7 +854,7 @@ fn sync_cozy_on_boot(
         &base_url,
         &rc_minor,
         &platform,
-        ::api::VERSION,
+        ::api::version(),
         &launch.path,
         paths,
         updates,
@@ -1138,11 +1138,11 @@ pub(crate) fn sync_cozy_on_boot_entry(
     _dev: bool,
     allow_unpinned_kernels: bool,
 ) {
-    if !should_autoupdate_on_boot(rental, ::api::VERSION) {
+    if !should_autoupdate_on_boot(rental, ::api::version()) {
         return;
     }
 
-    let resolved_minor = match resolve_rc_minor(::api::VERSION, false, None) {
+    let resolved_minor = match resolve_rc_minor(::api::version(), false, None) {
         Ok(minor) => minor,
         Err(err) => {
             tracing::warn!(
@@ -1188,7 +1188,7 @@ pub(crate) fn sync_cozy_on_boot_entry(
             tracing::warn!(
                 target: crate::config::MACHINE,
                 "rc-dev cozy boot auto-update skipped, continuing with baked-in cozy {}: {err}",
-                ::api::VERSION
+                ::api::version()
             );
         }
     }
