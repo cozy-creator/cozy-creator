@@ -3445,6 +3445,10 @@ usd_micros_per_hour: number, disk_gb: number, expected_hours: number, expected_d
  */
 agreed: Agreed,
 /**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null,
+/**
  * What the Hub changed of the ask to quote it.
  */
 warnings?: Array<string>,
@@ -3621,7 +3625,11 @@ export type Rental = {
 /**
  * The product asked for, or the card when another client rented it.
  */
-sku: string, accelerator: string, gpus: number, usd_micros_per_hour: number, spend_usd_micros?: number | null,
+sku: string,
+/**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null, accelerator: string, gpus: number, usd_micros_per_hour: number, spend_usd_micros?: number | null,
 /**
  * `charged`, `unmetered` or `estimate`.
  */
@@ -3664,7 +3672,11 @@ export type RentalPriceEstimate = { hours: number, download_gb: number, gpu_usd_
 /**
  * One product (a GPU card, or the CPU machine) with the widths buyable now.
  */
-export type RentalSku = { name: string, accelerator_model: string, base_worker_profile: string,
+export type RentalSku = { name: string,
+/**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null, accelerator_model: string, base_worker_profile: string,
 /**
  * major.minor; empty for the CPU product.
  */

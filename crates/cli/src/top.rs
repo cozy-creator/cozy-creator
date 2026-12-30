@@ -1473,6 +1473,7 @@ mod tests {
             broken: None,
             rental: (kind == MachineKind::Rental).then(|| Rental {
                 sku: "rtx4090".into(),
+                display_name: None,
                 accelerator: "RTX 4090".into(),
                 gpus: 1,
                 usd_micros_per_hour: 750_000,

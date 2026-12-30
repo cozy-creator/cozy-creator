@@ -1988,6 +1988,7 @@ input.budget::placeholder {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   padding-top: 2px;
 }
 .on-new .row .field {
@@ -2000,6 +2001,7 @@ input.budget::placeholder {
   padding: 4px 14px;
   white-space: normal;
   text-align: left;
+  max-width: 100%;
 }
 .on-new .quoted {
   margin: 0;
@@ -2739,17 +2741,26 @@ button:disabled {
 }
 .sku {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 5px 8px;
   border-radius: 5px;
 }
 .sku:hover {
   background: var(--tint);
 }
+.sku-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
 .sku b {
   font: var(--w-heading) var(--heading) var(--mono);
-  white-space: nowrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .sku small {
   color: var(--mute);
@@ -2759,10 +2770,22 @@ button:disabled {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sku .field {
+.sku-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex: none;
-  width: 54px;
-  height: 24px;
+  margin-left: auto;
+}
+.sku .field,
+.sku .price,
+.sku button {
+  flex: none;
+}
+.sku .field {
+  width: auto;
+  min-width: 64px;
+  height: 28px;
 }
 .price {
   color: var(--mute);
@@ -2778,6 +2801,18 @@ button:disabled {
 }
 .order p {
   margin: 0 0 8px;
+}
+.order .row {
+  flex-wrap: wrap;
+  align-items: center;
+}
+.order .tb {
+  height: auto;
+  min-height: 28px;
+  padding: 4px 10px;
+  white-space: normal;
+  text-align: left;
+  max-width: 100%;
 }
 .stack {
   display: grid;

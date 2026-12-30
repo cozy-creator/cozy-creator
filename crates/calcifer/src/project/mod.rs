@@ -4271,8 +4271,11 @@ async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) ->
                     let said = "A render that rents a machine needs the price you agreed to.";
                     return Err(Refusal(Error::new(Kind::Usage, "quote_unagreed", said).next(format!("cozy render {names} --on {}", On::New(sku.clone())))));
                 };
-                let order = api.machines.render_order(&plan.ask.target.hub, sku, gpus, agreed).await;
-                let message = format!("Renting {} for this render: it renders there once it's up.", crate::rentals::cards(&order.sku, order.gpus));
+                let (order, display_name) = api.machines.render_order(&plan.ask.target.hub, sku, gpus, agreed).await;
+                let message = format!(
+                    "Renting {} for this render: it renders there once it's up.",
+                    crate::rentals::cards_named(display_name.as_deref(), &order.sku, order.gpus)
+                );
                 plan.lines.push(Said { level: NoteLevel::Info, message, names: vec![] });
                 plan.ask.order = Some(order);
             }

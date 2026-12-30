@@ -13,12 +13,16 @@ export const handle = (machine: Machine) => (machine.placeholder ? (machine.rent
 /** What it's called in a route that must survive a rename: its rental id, else its name. */
 export const stableName = (machine: Machine) => machine.rental_id ?? machine.name
 
-/** `gpus` cards `sku` as people read them, counted from two on: `RTX A4000`, `2× RTX 4090`. */
-export const cards = (sku: string, gpus?: number | null) => `${(gpus ?? 1) > 1 ? `${gpus}× ` : ""}${sku.replaceAll(/[-_]/g, " ").toUpperCase()}`
+/** `gpus` cards `sku` as people read them, counted from two on: `RTX A4000`, `2× RTX 4090`,
+ *  or `RTX PRO 6000 (Standard 2×)` when the Hub supplies a human-readable `displayName`. */
+export const cards = (sku: string, gpus?: number | null, displayName?: string | null) => {
+  const label = displayName?.trim() || sku.replaceAll(/[-_]/g, " ").toUpperCase()
+  return `${(gpus ?? 1) > 1 ? `${gpus}× ` : ""}${label}`
+}
 
 /** `Renting an RTX 4090…`, as Calcifer says a rental that its Hub hasn't named yet (`Machine.placeholder`). */
-export const rentingWords = (sku: string, gpus?: number | null) => {
-  const what = cards(sku, gpus)
+export const rentingWords = (sku: string, gpus?: number | null, displayName?: string | null) => {
+  const what = cards(sku, gpus, displayName)
   return `Renting ${/^\d+×/.test(what) ? "" : /^[AEFHILMNORSX8]/.test(what) ? "an " : "a "}${what}…`
 }
 
