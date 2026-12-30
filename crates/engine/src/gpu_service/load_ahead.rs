@@ -41,6 +41,8 @@ struct Item {
     predicted: Predicted,
     /// What its call reads up front, in bytes.
     need: u64,
+    /// On a computer it shares: the swap that was free as this was listed.
+    swap: Option<u64>,
     state: Mutex<ItemState>,
 }
 
@@ -61,7 +63,13 @@ struct Loading {
     halted: Option<Instant>,
 }
 
+/// Swap that may fill while an item is read ahead, as any computer writes a little.
+const SWAPPED: u64 = 64 << 20;
+
 impl Item {
+    /// The computer has swapped other programs out since this was listed: nothing more is read for it.
+    fn swaps(&self) -> bool { self.swap.is_some_and(|free| host_memory::swap().1 + SWAPPED < free) }
+
     fn selected(&self) -> Vec<(String, Vec<String>)> {
         let predicted = &self.predicted;
         let built = |slot: &&PlanSlot| {
@@ -124,6 +132,7 @@ impl Pool {
             items.push(Arc::new(Item {
                 predicted,
                 need,
+                swap: (self.config.host.mode == HostMode::Shared).then(|| host_memory::swap().1),
                 state: Mutex::default(),
             }));
         }
@@ -357,7 +366,7 @@ impl Pool {
         }
         let mut before = 0u64;
         for item in items {
-            if self.level(&item.predicted.plan.construction) == Some(Level::Gpu) {
+            if self.level(&item.predicted.plan.construction) == Some(Level::Gpu) || item.swaps() {
                 continue;
             }
             let held_back = {
@@ -390,7 +399,7 @@ impl Pool {
                         .upgrade()
                         .is_some_and(|engine| !pool.loading_call(&engine))
                 };
-                listed.strong_count() > 0 && looks.upgrade().is_some_and(calls)
+                listed.upgrade().is_some_and(|item| !item.swaps()) && looks.upgrade().is_some_and(calls)
             };
             let (caller, construction) = (
                 item.predicted.caller.clone(),
