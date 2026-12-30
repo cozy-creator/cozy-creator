@@ -609,7 +609,9 @@ fn a_part_of_an_edit_shows() {
     let temp = tempfile::tempdir().unwrap();
     let (path, part) = (temp.path().join(DB), temp.path().join("part.db"));
     let mut conn = current(&path);
-    let boxed = |n: usize| Boxed { id: format!("box-{n}"), name: format!("note_{n}"), fields: vec![("text".into(), serde_json::json!(format!("Part {n} of the harbour. ").repeat(n % 9 + 1)))], ..Default::default() };
+    fn boxed(n: usize) -> Boxed {
+        Boxed { id: format!("box-{n}"), name: format!("note_{n}"), fields: vec![("text".into(), serde_json::json!(format!("Part {n} of the harbour. ").repeat(n % 9 + 1)))], ..Default::default() }
+    }
     let save = |conn: &mut Connection, change: &dyn Fn(&mut Stored)| {
         let before = load(conn, &path).unwrap();
         let mut after = before.clone();
