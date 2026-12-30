@@ -741,3 +741,27 @@ async fn a_draft_just_opened_stays_open_as_another_computer_takes_out_its_last()
         }
     }
 }
+
+/// The open draft is a box's last, and one computer takes it out while the other writes on in it: it stays, open, with what was written. If nobody
+/// wrote, it goes, and the box says its words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_open_draft_stays_open_where_its_written_on() {
+    for (b_first, wrote) in [(false, true), (true, true), (false, false), (true, false)] {
+        let f = Fixture::new().await;
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        does(&a, "PUT", "night", picture(FOX, "1:1")).await;
+        does(&a, "PATCH", "night", json!({"active": true})).await;
+        for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        for draft in names::opened(&a.1).written.get("one").unwrap().get("drafts").unwrap()["kept"].as_object().unwrap().keys().filter(|id| *id != "night") { does(&a, "DELETE", draft, Value::Null).await; }
+        for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        does(&b, "DELETE", "night", Value::Null).await;
+        if wrote { save(&a, "one", json!({"prompt": "a red fox in the snow at dawn, soft light, seen from above"})).await } else { save(&a, "one", json!({"description": "The coast"})).await }
+        for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        let right = match wrote {
+            true => ([(true, "a red fox in the snow at dawn, soft light, seen from above".to_owned())].into(), json!([KLEIN, "a red fox in the snow at dawn, soft light, seen from above", "1:1"])),
+            false => (BTreeSet::new(), json!([KLEIN, FOX, "1:1"])),
+        };
+        assert_eq!([drafts_on(&a), drafts_on(&b)], [right.clone(), right], "B first: {b_first}, wrote: {wrote}");
+    }
+}

@@ -14,9 +14,14 @@ fn words(draft: &Value) -> &str {
     draft["fields"][PROMPT].as_str().unwrap_or_default().trim()
 }
 
+/// Whether both say the same, whichever is which.
+fn alike(one: &Value, other: &Value) -> bool {
+    one["tool"] == other["tool"] && one["fields"] == other["fields"]
+}
+
 /// `draft` as one more of `its`, by an id that follows from what it says, so that every computer gives it the same.
 fn apart(its: &mut Its, mut draft: Value) {
-    if its.values().any(|held| held["tool"] == draft["tool"] && held["fields"] == draft["fields"]) {
+    if its.values().any(|held| alike(held, &draft)) {
         return;
     }
     let last = |field: &str| its.values().filter_map(|held| held[field].as_i64()).max().unwrap_or_default() + 1;
@@ -157,17 +162,23 @@ impl Document {
                     Some(now) => {
                         let parted = self.parted(&sides[..nth], &sides[nth..=nth]);
                         let was = self.drafts_at(seen, id, &parted)?.unwrap_or_default();
-                        if now.contains_key(NONE) != mine.contains_key(NONE) { left.extend(was.get(NONE).cloned()); }
                         let open_then = self.open_at(seen.boxes, id, &parted);
+                        // The same of the open one that a side has deleted: its words are still the box's there.
+                        if now.contains_key(NONE) != mine.contains_key(NONE) { left.extend([Some(NONE), open_then.as_deref()].into_iter().flatten().filter_map(|id| was.get(id).cloned())); }
                         let opened = sides[..=nth].iter().filter_map(|side| self.open_at(seen.boxes, id, std::slice::from_ref(side))).filter(|open| Some(open) != open_then.as_ref()).collect();
                         newly = newly.max(BTreeSet::last(&opened).cloned());
+                        // Or written on where it's open.
+                        for (side, its) in [(&sides[..nth], &now), (&sides[nth..=nth], &mine)] {
+                            let open = side.iter().filter_map(|side| self.open_at(seen.boxes, id, std::slice::from_ref(side))).max();
+                            newly = newly.max(open.filter(|open| its.get(open).is_some_and(|draft| was.get(open).is_none_or(|was| !alike(was, draft)))));
+                        }
                         self.drafts_of_both(&was, mine, now, &opened)?
                     }
                 });
             }
             let Some(mut its) = its else { continue };
             let open = is.get(format::DRAFTS).and_then(|drafts| drafts.get(OPEN)?.as_str()).filter(|open| its.contains_key(*open)).map(str::to_owned);
-            // One that a side has just opened stays open, also where another took out its last one, and the merge knows of none.
+            // One that a side has just opened or written on stays open, also where another took out its last one, and the merge knows of none.
             let open = open.or_else(|| newly.filter(|open| its.contains_key(open)));
             let none = its.remove(NONE);
             // With none open it goes on saying what it does.
@@ -177,7 +188,7 @@ impl Document {
             };
             let says = open.as_ref().map(|open| its[open].clone()).or_else(|| none.clone()).unwrap_or_else(as_it_is);
             // Written while none was open, where another computer has one open now.
-            if let Some(none) = none.filter(|none| open.is_some() && !left.contains(none) && !words(none).is_empty()) {
+            if let Some(none) = none.filter(|none| open.is_some() && !left.iter().any(|left| alike(left, none)) && !words(none).is_empty()) {
                 apart(&mut its, none);
             }
             let mut fields: Map<String, Value> = is.iter().filter(|(field, _)| OF_BOX.contains(&field.as_str()) && *field != format::DRAFTS).map(|(field, value)| (field.clone(), value.clone())).collect();
