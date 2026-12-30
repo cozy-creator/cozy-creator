@@ -1,7 +1,7 @@
 name: trial-not-found
 on:
   push:
-    branches: ['claude/trial-not-found']
+    branches: ['claude/trial-not-found-new']
 permissions:
   contents: read
 jobs:
