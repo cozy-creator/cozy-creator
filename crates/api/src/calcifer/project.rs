@@ -577,9 +577,6 @@ pub struct Called {
     /// It did nothing: `did` says so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
-    /// It did nothing because what the person wrote fits more than one box: the answer asks them which one they mean.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub asks: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub made: Vec<Made>,
 }
@@ -808,6 +805,9 @@ pub struct Known {
     /// Its runs are being made, or asked and not yet sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub busy: bool,
+    /// Its folder can't be seen now: its drive is away, or may not be read. It's listed until it's back or taken off the list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub away: bool,
 }
 
 /// `GET /v1/projects/{id}/address`: project identity without evaluating its assets; accepts a containing directory.

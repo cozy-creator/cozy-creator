@@ -790,11 +790,7 @@ did?: string,
 /**
  * It did nothing: `did` says so.
  */
-failed?: boolean,
-/**
- * It did nothing because what the person wrote fits more than one box: the answer asks them which one they mean.
- */
-asks?: boolean, made?: Array<Made>, };
+failed?: boolean, made?: Array<Made>, };
 
 /**
  * `GET /v1/projects/{id}/canvas`: each element's row, by name. A name with no row isn't listed, and the page places it.
@@ -1917,7 +1913,11 @@ name: string, path: string, used_at_ms: number,
 /**
  * Its runs are being made, or asked and not yet sent.
  */
-busy?: boolean, };
+busy?: boolean,
+/**
+ * Its folder can't be seen now: its drive is away, or may not be read. It's listed until it's back or taken off the list.
+ */
+away?: boolean, };
 
 /**
  * One of them: its path in the project, what it is, and the run that made it.

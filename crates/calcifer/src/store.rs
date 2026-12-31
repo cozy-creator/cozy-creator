@@ -2452,6 +2452,10 @@ impl Store {
         if !writer.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('machine_owed') WHERE name = 'project')", [], |row| row.get(0))? {
             writer.execute_batch("ALTER TABLE machine_owed ADD COLUMN project TEXT NOT NULL DEFAULT ''")?;
         }
+        // One made before the index kept where a project was last seen.
+        if !writer.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('projects') WHERE name = 'seen')", [], |row| row.get(0))? {
+            writer.execute_batch("ALTER TABLE projects ADD COLUMN seen TEXT NOT NULL DEFAULT ''")?;
+        }
         if version == 0 { writer.execute("INSERT INTO erasures (one, made, done) VALUES (1, 0, 0)", [])?; }
         // An earlier Cozy kept where projects that are gone had been.
         if writer.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects_gone')", [], |row| row.get(0))? {

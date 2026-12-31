@@ -1,4 +1,4 @@
-//! Looks for ways to lose what somebody wrote in a draft: any steps on two computers, with syncs in any order in between.
+//! Looks for ways to lose what somebody wrote in a draft: any steps on two computers and a third that joins late, with syncs in any order in between.
 //! Every word typed has a mark of its own. One may only be gone if a computer that had it took it out.
 use super::{*, texts::told, undo::{Computer, Dice, ask}};
 use crate::project::{draft_takes, written::Boxed};
@@ -32,6 +32,12 @@ impl Now {
     fn marks(&self) -> BTreeSet<String> {
         marks(self.closed.values().chain([&self.says]))
     }
+
+    /// Each mark with each place it stands in.
+    fn places(&self) -> BTreeSet<(String, String)> {
+        let open = self.open.clone().unwrap_or_default();
+        self.closed.iter().chain([(&open, &self.says)]).flat_map(|(place, text)| marks([text]).into_iter().map(|mark| (mark, place.clone()))).collect()
+    }
 }
 
 struct Run<'a> {
@@ -44,8 +50,9 @@ struct Run<'a> {
     noted: BTreeSet<String>,
     /// The boxes that have had a draft. What becomes of a text where there's none is another test's (`three_computers_rewrite_one_text_in_any_order`).
     with_drafts: BTreeSet<usize>,
-    /// By mark, who took out one of two copies of it: gone, if two did.
-    copies: BTreeMap<String, BTreeSet<usize>>,
+    /// By mark, every place it has stood in, the box itself or a draft, and those of them that somebody cleared of it: gone, if that's all.
+    stood: BTreeMap<String, BTreeSet<String>>,
+    cleared: BTreeMap<String, BTreeSet<String>>,
     /// For each step in the history, the marks it brought and those it took out: Undo and Redo of it may take out no others.
     steps: BTreeMap<String, [BTreeSet<String>; 2]>,
     wrong: Vec<String>,
@@ -55,6 +62,10 @@ struct Run<'a> {
 impl Run<'_> {
     fn here(&self, of: &Computer, at: usize) -> Now {
         of.0.folder.reading_boxes(|written| now(written.get(&format!("s{at}")).unwrap())).unwrap()
+    }
+
+    fn stands(&mut self, is: &Now) {
+        for (mark, place) in is.places() { self.stood.entry(mark).or_default().insert(place); }
     }
 
     fn id(&self, of: &Computer, at: usize) -> String {
@@ -165,11 +176,10 @@ impl Run<'_> {
             }
         }
         self.gone[at].extend(out);
-        let count = |now: &Now| -> BTreeMap<String, usize> { now.closed.values().chain([&now.says]).flat_map(|text| marks([text])).fold(BTreeMap::new(), |mut count, mark| { *count.entry(mark).or_default() += 1; count }) };
-        let left = count(&is);
-        for (mark, had) in count(&was) {
-            if left.get(&mark).is_some_and(|left| *left < had) { self.copies.entry(mark).or_default().insert(who); }
-        }
+        let (had, has) = (was.places(), is.places());
+        for (mark, place) in had.difference(&has) { self.cleared.entry(mark.clone()).or_default().insert(place.clone()); }
+        for (mark, place) in has.difference(&had) { self.cleared.entry(mark.clone()).or_default().remove(place); }
+        for now in [&was, &is] { self.stands(now); }
         self.trails[at].push(format!("{who} {what}\n      {is:?}"));
     }
 
@@ -178,6 +188,7 @@ impl Run<'_> {
         self.noted.extend(marks(told(of)));
         for at in 0..BOXES {
             let is = self.here(of, at);
+            self.stands(&is);
             self.trails[at].push(format!("{who} syncs\n      {is:?}"));
         }
     }
@@ -191,10 +202,16 @@ async fn any_steps(seed: u64) -> Vec<String> {
         for at in 0..BOXES { written.added(&format!("s{at}"), TOOL, json!({"node_kind": "image", "prompt": format!("m0of{at} m1of{at} m2of{at} m3of{at}")}).as_object().unwrap()).unwrap(); }
     });
     f.replicas().await;
-    let mut run = Run { dice: Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), typed: 0, trails: vec![vec![]; BOXES], gone: vec![BTreeSet::new(); BOXES], noted: BTreeSet::new(), with_drafts: BTreeSet::new(), copies: BTreeMap::new(), steps: BTreeMap::new(), wrong: vec![], f: &f };
-    let computers = vec![calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await];
+    let mut run = Run { dice: Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), typed: 0, trails: vec![vec![]; BOXES], gone: vec![BTreeSet::new(); BOXES], noted: BTreeSet::new(), with_drafts: BTreeSet::new(), stood: BTreeMap::new(), cleared: BTreeMap::new(), steps: BTreeMap::new(), wrong: vec![], f: &f };
+    let mut computers = vec![calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await];
     let mut typed = vec![BTreeSet::<String>::new(); BOXES];
-    for _ in 0..ROUNDS {
+    let joins = 2 + run.dice.roll(ROUNDS - 3);
+    for round in 0..ROUNDS {
+        if round == joins {
+            let c = f.home.path().join("C");
+            f.clone_to(&c).await;
+            computers.push(calcifer(&f, "cc", &c).await);
+        }
         for at in 0..BOXES {
             for _ in 0..1 + run.dice.roll(2) {
                 let who = run.dice.roll(computers.len());
@@ -222,7 +239,7 @@ async fn any_steps(seed: u64) -> Vec<String> {
         }
         let is = run.here(&computers[0], at);
         let there: BTreeSet<String> = &is.marks() | &run.noted;
-        let lost: Vec<_> = typed[at].iter().filter(|mark| !there.contains(*mark) && !run.gone[at].contains(*mark) && run.copies.get(*mark).is_none_or(|who| who.len() < 2)).collect();
+        let lost: Vec<_> = typed[at].iter().filter(|mark| !there.contains(*mark) && !run.gone[at].contains(*mark) && !run.cleared.get(*mark).is_some_and(|cleared| cleared.is_superset(&run.stood[*mark]))).collect();
         if !lost.is_empty() && run.with_drafts.contains(&at) { says(format!("{lost:?} are nowhere, and nobody took them out")); }
         if is.says.trim().is_empty() { says("the box is blank".into()); }
         let open = &ends[0][at]["drafts"]["open"];
@@ -231,7 +248,7 @@ async fn any_steps(seed: u64) -> Vec<String> {
     wrong
 }
 
-/// Whatever is written, set, opened, made, deleted, rendered and undone on two computers that sync in any order: they end with the same project, nothing
+/// Whatever is written, set, opened, made, deleted, rendered and undone on two or three computers that sync in any order: they end with the same project, nothing
 /// that was typed is gone but what somebody who had it took out, by Undo only what that step had brought, and no box is blank. Another seed: `any_steps(<seed>)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_written_in_a_draft_is_lost_whatever_is_done() {

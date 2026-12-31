@@ -84,15 +84,16 @@ impl Document {
     /// The boxes in which one of `sides` opened another draft since they parted, or took one out, and another changed something. And those that have
     /// a draft twice, or in two maps.
     pub(super) fn opened_apart(&mut self, seen: &mut Seen<'_>, sides: &[ChangeHash]) -> Result<BTreeSet<String>, Error> {
-        let mut found = BTreeSet::new();
+        let (mut ids, mut found) = (BTreeSet::new(), BTreeSet::new());
         for nth in 1..sides.len() {
             let (before, side) = (&sides[..nth], &sides[nth..=nth]);
             let (parted, both) = self.pair(&mut seen.pairs, seen.boxes, seen.names, before, side)?.clone();
-            found.extend(both.into_iter().filter(|id| {
+            ids.extend(both);
+            found.extend(ids.iter().filter(|id| {
                 let was = self.open_at(seen.boxes, id, &parted);
                 was != self.open_at(seen.boxes, id, before) || was != self.open_at(seen.boxes, id, side) || !self.one_map(seen.boxes, id, before, side)
                     || self.out_or_twice(seen.boxes, id, &parted, [before, side])
-            }));
+            }).cloned());
         }
         Ok(found)
     }

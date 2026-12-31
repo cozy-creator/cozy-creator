@@ -110,21 +110,12 @@ pub(crate) struct Did {
     pub file: Option<Looked>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saw: Option<Saw>,
-    /// With a Timeline, its shots.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub also: Vec<Saw>,
     /// The same call said the same since a person last spoke, and its model is told so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
     /// The boxes a person said no to a render of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<String>,
-    /// The boxes its person is asked to choose from, as what they wrote fits each of them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub asks: Vec<String>,
-    /// The characters its person named that what it wrote doesn't mention, so that they aren't seen in it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub without: Vec<String>,
     /// The boxes it made, changed or rendered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub made: Vec<Made>,
@@ -147,12 +138,6 @@ pub(crate) struct Saw {
     /// The revision it was read at. None: the call wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
-    /// Only this field of it was read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub only: Option<String>,
-    /// The fields the model wasn't shown as they are.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub left: Vec<String>,
 }
 
 impl Did {
@@ -249,7 +234,7 @@ impl Turn {
         let Some(item) = run.result.as_ref().and_then(|result| result.pointer("/items/0")) else { return };
         let calls: Vec<Call> = item.get("calls").and_then(|calls| serde_json::from_value(calls.clone()).ok()).unwrap_or_default();
         self.calls = (calls.into_iter())
-            .map(|Call { id, name, arguments }| Called { own: self.functions.contains(&name), id, name, arguments, did: String::new(), failed: false, asks: false, made: vec![] })
+            .map(|Call { id, name, arguments }| Called { own: self.functions.contains(&name), id, name, arguments, did: String::new(), failed: false, made: vec![] })
             .collect();
         if !self.calls.is_empty() {
             self.thinking = item["thinking"].as_str().unwrap_or_default().to_owned();
@@ -277,7 +262,7 @@ impl Turn {
     /// Its answer's calls as a read of the project says them.
     pub(crate) fn called(&self) -> Vec<Called> {
         self.calls.iter().map(|call| match self.did.get(&call.id) {
-            Some(did) => Called { did: did.said.clone(), failed: did.failed, asks: !did.asks.is_empty(), made: did.made.clone(), ..call.clone() },
+            Some(did) => Called { did: did.said.clone(), failed: did.failed, made: did.made.clone(), ..call.clone() },
             None => call.clone(),
         }).collect()
     }
@@ -306,24 +291,6 @@ pub(crate) fn pieces(written: &str, pasted: &[(u32, u32)]) -> Vec<(bool, String)
     let theirs = |at: &usize| !pasted.iter().any(|(from, to)| (*from as usize..*to as usize).contains(at));
     let places: Vec<usize> = (0..parts.len()).collect();
     places.chunk_by(|a, b| theirs(a) == theirs(b)).map(|run| (theirs(&run[0]), run.iter().map(|&at| parts[at]).collect())).collect()
-}
-
-/// In place of what they pasted, where only a person's own words are told.
-pub(crate) const PASTED: &str = "[pasted]";
-
-/// What the person wrote themselves of `written`, on one line, with [`PASTED`] for `pasted` spans.
-pub(crate) fn own_words_of(written: &str, pasted: &[(u32, u32)]) -> String {
-    let own = |(theirs, words): (bool, String)| if theirs { words } else { format!(" {PASTED} ") };
-    let words: String = pieces(written, pasted).into_iter().map(own).collect();
-    words.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// What the person wrote themselves of the question `version` answers, on one line, with [`PASTED`] for the rest: all of it if its box doesn't
-/// say what they wrote, as what was sent has the rest in it. None: nobody asked it.
-pub(crate) fn own_words(version: &folder::Version) -> Option<String> {
-    let turn = version.turn.as_ref().filter(|turn| turn.asks())?;
-    let words = written(version).map_or_else(|| PASTED.to_owned(), |written| own_words_of(written, &turn.pasted));
-    Some(words)
 }
 
 /// The summary `version`'s question goes on from in place of its conversation's older messages, as a person reads it.

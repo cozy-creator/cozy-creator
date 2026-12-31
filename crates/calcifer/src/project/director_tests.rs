@@ -40,7 +40,7 @@ use super::{
     },
     folder,
     format::{Doc, VIDEO_TIMELINE},
-    functions, history, keyed, migrate_tests,
+    history, keyed, migrate_tests,
     plain_tests::{self, deep},
     rename_now, timeline_edit, vault, video_timeline,
 };
@@ -54,7 +54,6 @@ use crate::{
 struct ScriptedDirector {
     replies: Mutex<VecDeque<DirectorModelReply>>,
     seen_requests: Mutex<Vec<DirectorModelRequest>>,
-    raw_replies: Mutex<VecDeque<Result<Value, Error>>>,
     seen_raw_requests: Mutex<Vec<Map<String, Value>>>,
 }
 
@@ -63,19 +62,6 @@ impl ScriptedDirector {
         Self {
             replies: Mutex::new(replies.into_iter().collect()),
             seen_requests: Mutex::new(Vec::new()),
-            raw_replies: Mutex::new(VecDeque::new()),
-            seen_raw_requests: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn with_raw_replies(
-        replies: impl IntoIterator<Item = DirectorModelReply>,
-        raw_replies: impl IntoIterator<Item = Result<Value, Error>>,
-    ) -> Self {
-        Self {
-            replies: Mutex::new(replies.into_iter().collect()),
-            seen_requests: Mutex::new(Vec::new()),
-            raw_replies: Mutex::new(raw_replies.into_iter().collect()),
             seen_raw_requests: Mutex::new(Vec::new()),
         }
     }
@@ -114,17 +100,7 @@ impl DirectorModel for ScriptedDirector {
     ) -> BoxFuture<'a, Result<Value, Error>> {
         Box::pin(async move {
             self.seen_raw_requests.lock().unwrap().push(input);
-            self.raw_replies
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| {
-                    Err(Error::new(
-                        Kind::Unavailable,
-                        "no_scripted_raw_reply",
-                        "No scripted raw_ask reply left.",
-                    ))
-                })
+            Err(Error::new(Kind::Unavailable, "no_scripted_raw_reply", "No scripted raw_ask reply left."))
         })
     }
 }
@@ -137,7 +113,6 @@ fn call(id: &str, name: &str, args: Value) -> Called {
         own: true,
         did: String::new(),
         failed: false,
-        asks: false,
         made: vec![],
     }
 }
@@ -2217,202 +2192,6 @@ fn replace_plan_preserves_shot_metadata_takes_staleness_and_warns_on_dropped_ren
     });
 }
 
-/// A script by itself makes the first plan of an empty timeline, one step of Undo and nothing rendered. Once a shot is there, only the
-/// person's own words change the plan.
-#[test]
-fn a_script_alone_makes_only_the_first_plan() {
-    deep(async {
-        let root = tempfile::tempdir().unwrap();
-        let (api, project, _) = plain_tests::stage(root.path()).await;
-        for name in ["Film", "Other"] {
-            let made = json!({ "name": name, "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
-            assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
-        }
-        let shot = |id: &str, does: &str| json!({ "id": id, "duration_s": 6.0, "prompt": valid_base_prompt(does) });
-        let edit = |id: &str, ops: Value| DirectorModelReply {
-            calls: vec![call(id, "edit_video_timeline", json!({ "summary": id, "ops": ops }))],
-            ..Default::default()
-        };
-        let whole = |id: &str, shots: Value| edit(id, json!([{ "op": "replace_plan", "shots": shots }]));
-        let add = |id: &str, shot: Value, at: f64| {
-            let clip = json!({ "op": "upsert_clip", "clip": { "id": format!("clip-{}", shot["id"].as_str().unwrap()), "shot_id": shot["id"], "track": "V1", "at_s": at } });
-            let mut upsert = shot;
-            upsert["op"] = json!("upsert_shot");
-            edit(id, json!([upsert, clip]))
-        };
-        let script = "INT. QUAY - DAWN. Fog. A crane turns. A ship leaves.";
-        let alone = [(0, script.chars().count() as u32)];
-        let shots = || {
-            let written = project.folder.written().unwrap();
-            let plan = written.get("Film").unwrap().get(VIDEO_TIMELINE).filter(|plan| !plan.is_null()).map(|plan| Timeline::from_value(plan).unwrap());
-            plan.map_or(vec![], |plan| plan.shots.iter().map(|shot| shot.id.clone()).collect::<Vec<_>>())
-        };
-        let other = || project.folder.written().unwrap().get("Other").unwrap().etag();
-        let before = other();
-
-        // The first plan, in two edits.
-        let model = ScriptedDirector::new([whole("c1", json!([shot("a", "Fog on a quay.")])), add("c2", shot("b", "A crane turns."), 6.0)]);
-        let reply = director_chat::run_director_turn(&api, &project, "Film", script, &alone, &model).await.unwrap();
-        assert_eq!((reply.timeline_committed, shots()), (true, vec!["a".to_owned(), "b".to_owned()]), "{:?}", reply.turns_added);
-        assert!(model.raw_requests().is_empty() && project.folder.walk_now().unwrap().walk.asks.is_empty(), "nothing is asked of a machine for it");
-        assert_eq!(other(), before);
-
-        // The same again: now there's something of theirs, whatever the edit.
-        for (n, next) in [whole("c3", json!([shot("x", "Another film.")])), add("c4", shot("c", "A ship leaves."), 12.0)].into_iter().enumerate() {
-            let model = ScriptedDirector::new([next]);
-            let reply = director_chat::run_director_turn(&api, &project, "Film", script, &alone, &model).await.unwrap();
-            assert_eq!((reply.timeline_committed, shots()), (false, vec!["a".to_owned(), "b".to_owned()]), "{n}");
-            let requests = model.requests();
-            let said = requests[1].messages.iter().rev().find(|m| m["role"] == "tool").unwrap();
-            assert!(said["text"].as_str().unwrap().contains("Cozy stopped this"), "{said}");
-            assert!(model.raw_requests().is_empty(), "{n}: no model is asked whether they asked for it");
-        }
-
-        // One Undo takes the first plan back, and then a script alone may make one again.
-        let undo = || history::undo(State(api.clone()), Path(project.id.clone()), HeaderMap::new(), Ok(Bytes::new()));
-        assert!(!undo().await.unwrap().0.already);
-        assert!(shots().is_empty());
-        let model = ScriptedDirector::new([whole("c5", json!([shot("d", "Fog on a quay.")]))]);
-        assert!(director_chat::run_director_turn(&api, &project, "Film", script, &alone, &model).await.unwrap().timeline_committed);
-        api.down().await.unwrap();
-    });
-}
-
-/// What somebody put onto the timeline before the first shot is theirs too.
-#[test]
-fn a_script_alone_leaves_a_timeline_with_music_as_it_is() {
-    let (own, music) = (std::collections::BTreeSet::new(), |audio: Value| Timeline::from_value(&json!({ "version": 2, "fps": { "num": 24, "den": 1 }, "frames": 144, "shots": [], "clips": [], "edit_sources": [], "audio_tracks": audio })).unwrap());
-    let song = json!([{ "id": "song", "at": 0, "in_s": 0.0, "out_s": 6.0, "sha256": format!("sha256:{}", "a".repeat(64)) }]);
-    assert!(director_chat::first_plan(None, &own, false) && director_chat::first_plan(Some(&music(json!([]))), &own, false));
-    assert!(!director_chat::first_plan(Some(&music(song)), &own, false));
-}
-
-#[test]
-fn director_guards_destructive_timeline_edit_via_chat_asked() {
-    deep(async {
-        let root = tempfile::tempdir().unwrap();
-        let (api, project, _) = plain_tests::stage(root.path()).await;
-        let create_body = json!({ "name": "GuardedScene", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
-        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(create_body.to_string())))
-            .await
-            .unwrap();
-
-        // Seed a user-authored 2-shot timeline on GuardedScene.
-        let initial_tl = Timeline {
-            version: TIMELINE_V2,
-            fps: Rate { num: 24, den: 1 },
-            frames: 288,
-            shots: vec![
-                make_shot("shot-1", 144, valid_base_prompt("User-authored opener prompt.")),
-                make_shot("shot-2", 144, valid_base_prompt("User-authored finale prompt.")),
-            ],
-            clips: vec![
-                Clip { id: "clip-1".into(), shot_id: "shot-1".into(), track: VideoTrack::V1, at: 0, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
-                Clip { id: "clip-2".into(), shot_id: "shot-2".into(), track: VideoTrack::V1, at: 144, start: 0, end: 144, audio_mode: None, audio_gain_db: None },
-            ],
-            edit_sources: Vec::new(),
-            audio_tracks: Vec::new(),
-            continuity: None,
-        };
-        let tl_json = serde_json::to_value(&initial_tl).unwrap();
-        history::as_page(async {
-            let patch = Bytes::from(json!({ "fields": { "video_timeline": tl_json } }).to_string());
-            assets::patch(
-                State(api.clone()),
-                Path((project.id.clone(), "GuardedScene".to_owned())),
-                Ok(patch),
-            )
-            .await
-            .unwrap();
-        })
-        .await;
-
-        // 1. Model calls `read_box` on Slogan and then tries to delete shot-2 and overwrite shot-1;
-        //    `chat_asked` returns `asked: []` -> timeline edit is refused!
-        let destructive = json!({
-            "summary": "Delete shot-2 and overwrite shot-1",
-            "ops": [
-                { "op": "delete_shot", "id": "shot-2" },
-                { "op": "upsert_shot", "id": "shot-1", "prompt": valid_base_prompt("Completely different text.") }
-            ]
-        });
-        let m_denied = ScriptedDirector::with_raw_replies(
-            [
-                DirectorModelReply {
-                    calls: vec![call("r1", "read_box", json!({ "name": "Slogan" }))],
-                    ..Default::default()
-                },
-                DirectorModelReply {
-                    calls: vec![call("e1", "edit_video_timeline", destructive.clone())],
-                    ..Default::default()
-                },
-                DirectorModelReply {
-                    answer_text: "I left your shots intact.".to_owned(),
-                    ..Default::default()
-                },
-            ],
-            [Ok(json!({ "text": "{\"why\": \"They only asked to read Slogan.\", \"asked\": []}" }))],
-        );
-        let r_denied = director_chat::run_director_turn(
-            &api,
-            &project,
-            "GuardedScene",
-            "What does Slogan say?",
-            &[],
-            &m_denied,
-        )
-        .await
-        .unwrap();
-        assert!(!r_denied.timeline_committed);
-        let raw_reqs = m_denied.raw_requests();
-        assert_eq!(raw_reqs.len(), 1, "expected exactly one chat_asked check call");
-        let check_text = raw_reqs[0]["messages"].as_array().unwrap()[0]["text"].as_str().unwrap();
-        assert!(check_text.contains("What does Slogan say?"), "check must see typed words: {check_text}");
-        assert!(check_text.contains("delete shot-2") && check_text.contains("shot-1"), "check must describe deleted shot and overwritten prompt: {check_text}");
-        assert!(!check_text.contains("Open late"), "box contents read via read_box must NOT appear in chat_asked input: {check_text}");
-        let live_after_denied = Timeline::from_value(
-            project.folder.written().unwrap().get("GuardedScene").unwrap().get(VIDEO_TIMELINE).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(live_after_denied.shots.len(), 2);
-        assert!(live_after_denied.shot("shot-1").unwrap().prompt.contains("User-authored opener"));
-
-        // 2. When the user explicitly asks and `chat_asked` returns `asked: [1]`, the edit commits cleanly!
-        let m_allowed = ScriptedDirector::with_raw_replies(
-            [
-                DirectorModelReply {
-                    calls: vec![call("e2", "edit_video_timeline", destructive)],
-                    ..Default::default()
-                },
-                DirectorModelReply {
-                    answer_text: "Deleted shot-2 and updated shot-1.".to_owned(),
-                    ..Default::default()
-                },
-            ],
-            [Ok(json!({ "text": "{\"why\": \"They asked to delete shot-2 and rewrite shot-1.\", \"asked\": [1]}" }))],
-        );
-        let r_allowed = director_chat::run_director_turn(
-            &api,
-            &project,
-            "GuardedScene",
-            "Delete shot-2 and rewrite shot-1",
-            &[],
-            &m_allowed,
-        )
-        .await
-        .unwrap();
-        assert!(r_allowed.timeline_committed);
-        let live_after_allowed = Timeline::from_value(
-            project.folder.written().unwrap().get("GuardedScene").unwrap().get(VIDEO_TIMELINE).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(live_after_allowed.shots.len(), 1);
-        assert!(live_after_allowed.shot("shot-1").unwrap().prompt.contains("Completely different text."));
-
-        api.down().await.unwrap();
-    });
-}
-
 #[test]
 fn director_one_user_message_coalesces_multiple_edits_into_one_undo_step_preserving_rendered_take() {
     deep(async {
@@ -2470,15 +2249,13 @@ fn director_one_user_message_coalesces_multiple_edits_into_one_undo_step_preserv
             "summary": "Step 3: added shot-3",
             "ops": [{ "op": "upsert_shot", "id": "shot-3", "duration_s": 6.0, "prompt": valid_base_prompt("New shot three.") }]
         });
-        let model = ScriptedDirector::with_raw_replies(
+        let model = ScriptedDirector::new(
             [
                 DirectorModelReply { calls: vec![call("c1", "edit_video_timeline", e1)], ..Default::default() },
                 DirectorModelReply { calls: vec![call("c2", "edit_video_timeline", e2)], ..Default::default() },
                 DirectorModelReply { calls: vec![call("c3", "edit_video_timeline", e3)], ..Default::default() },
                 DirectorModelReply { answer_text: "Applied all 3 edits.".to_owned(), ..Default::default() },
             ],
-            // e1 overwrites user-authored shot-1 prompt -> chat_asked approves.
-            [Ok(json!({ "text": "{\"why\": \"User asked for all 3 edits.\", \"asked\": [1]}" }))],
         );
 
         let reply = director_chat::run_director_turn(
@@ -3091,34 +2868,6 @@ impl DirectorModel for Silent {
     }
 }
 
-/// A song, a source video or a clip that takes the place of a person's under its id is a thing taken away, and asked about. The same one set anew,
-/// moved or shown longer isn't.
-#[test]
-fn what_takes_the_place_of_a_persons_is_asked_about() {
-    let hash = |digit: &str| format!("sha256:{}", digit.repeat(64));
-    let plan: Timeline = serde_json::from_value(json!({
-        "version": 2, "fps": { "num": 24, "den": 1 }, "frames": 288,
-        "shots": [{ "id": "a", "frames": 144, "prompt": "A quay." }, { "id": "b", "frames": 144, "prompt": "Gulls." }],
-        "clips": [{ "id": "one", "shot_id": "a", "track": "V1", "at": 0, "in": 24, "out": 120 }, { "id": "two", "shot_id": "b", "track": "V1", "at": 96, "in": 0, "out": 144 }],
-        "edit_sources": [{ "id": "film", "at": 0, "in": 0, "out": 240, "sha256": hash("a"), "source_mention": "<Holiday>" }],
-        "audio_tracks": [{ "id": "song", "at": 0, "in_s": 0.0, "out_s": 8.0, "sha256": hash("b"), "source_mention": "<Waltz>" }]
-    })).unwrap();
-    let takes = |op: Value| {
-        let call = timeline_edit::parse_args(&json!({ "summary": "Set", "ops": [op] }).to_string()).unwrap_or_else(|errors| panic!("{errors:?}"));
-        functions::timeline_takes("Film", Some(&plan), &call.ops, &BTreeSet::new(), &BTreeMap::new(), &Default::default(), &BTreeSet::new()).map(|takes| takes.does)
-    };
-    let song = |source: &str, at: f64| json!({ "op": "upsert_audio_track", "audio_track": { "id": "song", "source": source, "at_s": at, "in_s": 0.0, "out_s": 8.0 } });
-    let film = |source: &str| json!({ "op": "upsert_edit_source", "edit_source": { "id": "film", "source": source, "at_s": 0.0, "in_s": 0.0, "out_s": 5.0 } });
-    let clip = |shot: &str, at: f64, from: f64, to: f64| json!({ "op": "upsert_clip", "clip": { "id": "one", "shot_id": shot, "track": "V1", "at_s": at, "in_s": from, "out_s": to } });
-    for (op, what) in [(song("<March>", 0.0), "song"), (film("<Wedding>"), "film"), (clip("b", 0.0, 1.0, 5.0), "one"), (clip("a", 0.0, 2.0, 5.0), "one"), (clip("a", 0.0, 1.0, 3.0), "one")] {
-        let does = takes(op.clone()).unwrap_or_else(|| panic!("nobody is asked about {op}"));
-        assert!(does.contains(what), "{does}");
-    }
-    for op in [song("<Waltz>", 2.0), film("<Holiday>"), clip("a", 3.0, 1.0, 5.0), clip("a", 0.0, 0.0, 6.0)] {
-        assert_eq!(takes(op.clone()), None, "{op}");
-    }
-}
-
 /// Where nobody has cut anything, a new plan is laid as it's written: a longer shot is seen whole, what comes behind it moves along, a new one stands
 /// where it's named, and one that's left out leaves no hole.
 #[test]
@@ -3254,9 +3003,8 @@ fn a_new_plan_keeps_what_was_rendered() {
         let films_before: BTreeMap<String, Vec<String>> =
             before.shots.iter().map(|s| (s.id.clone(), before_films(&s.id))).collect();
 
-        let model = ScriptedDirector::with_raw_replies(
+        let model = ScriptedDirector::new(
             [edits("c2", "Another crane", plan("A crane falls."))],
-            [Ok(json!({ "text": "{\"why\": \"They asked to change the crane.\", \"asked\": [1]}" }))],
         );
         director_chat::run_director_turn(&api, &project, "Film", "The crane falls", &[], &model).await.unwrap();
         let after = plan_of(&project).unwrap();
@@ -3303,10 +3051,9 @@ fn one_message_is_one_undo() {
     });
 }
 
-/// What the plan notes of a room's light and of people is the person's as much as the shots' words: a chat writes over it when they ask for that,
-/// and one Undo brings back what it said. What it adds, or noted for the same message, it needn't ask for.
+/// What the plan notes of a room's light and of people changes with a call, and one Undo brings back what it said.
 #[test]
-fn notes_on_the_light_and_the_people_change_only_when_asked_for() {
+fn undo_brings_back_the_notes_on_the_light_and_the_people() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project) = video(root.path()).await;
@@ -3317,17 +3064,11 @@ fn notes_on_the_light_and_the_people_change_only_when_asked_for() {
         let says = |id: &str, ops: Value| edits(id, "Noted", ops);
         let done = || DirectorModelReply { answer_text: "Done.".to_owned(), ..Default::default() };
 
-        let model = ScriptedDirector::with_raw_replies([says("c1", first), says("c2", noted("Dusk, lamps lit", "red coat")), done()], []);
+        let model = ScriptedDirector::new([says("c1", first), says("c2", noted("Dusk, lamps lit", "red coat")), done()]);
         director_chat::run_director_turn(&api, &project, "Film", "Mara on a quay at dusk", &[], &model).await.unwrap();
         assert_eq!((light().as_str(), looks()), ("Dusk, lamps lit", vec!["red coat".to_owned()]));
 
-        let model = ScriptedDirector::with_raw_replies([says("c3", noted("Bright noon", "blue coat")), done()], [Ok(json!({ "text": "{\"why\": \"They only ask how long it is.\", \"asked\": []}" }))]);
-        let reply = director_chat::run_director_turn(&api, &project, "Film", "How long is it now?", &[], &model).await.unwrap();
-        let checked = model.raw_requests()[0]["messages"][0]["text"].as_str().unwrap().to_owned();
-        assert!(checked.contains("write over the notes on Mara and the light in"), "{checked}");
-        assert!(!reply.timeline_committed && light() == "Dusk, lamps lit" && looks() == ["red coat"], "notes changed that nobody asked to change");
-
-        let model = ScriptedDirector::with_raw_replies([says("c4", noted("Bright noon", "red coat")), done()], [Ok(json!({ "text": "{\"why\": \"They ask for noon.\", \"asked\": [1]}" }))]);
+        let model = ScriptedDirector::new([says("c4", noted("Bright noon", "red coat")), done()]);
         director_chat::run_director_turn(&api, &project, "Film", "Make it noon", &[], &model).await.unwrap();
         assert_eq!(light(), "Bright noon");
         assert!(!history::undo(State(api.clone()), Path(project.id.clone()), HeaderMap::new(), Ok(Bytes::new())).await.unwrap().0.already);
@@ -3928,7 +3669,7 @@ fn replace_plan_preserves_unmentioned_media_and_guards_explicit_removals() {
                 { "id": "shot-2", "duration_s": 6.0, "prompt": p2_updated }
             ]
         }]);
-        let m_preserve = ScriptedDirector::with_raw_replies(
+        let m_preserve = ScriptedDirector::new(
             [
                 edits("c1", "Warm up shot-2 harbor light", preserve_ops),
                 DirectorModelReply {
@@ -3936,7 +3677,6 @@ fn replace_plan_preserves_unmentioned_media_and_guards_explicit_removals() {
                     ..Default::default()
                 },
             ],
-            [Ok(json!({ "text": "{\"why\": \"They asked to warm shot-2.\", \"asked\": [1]}" }))],
         );
         let reply = director_chat::run_director_turn(
             &api,
@@ -3963,8 +3703,7 @@ fn replace_plan_preserves_unmentioned_media_and_guards_explicit_removals() {
         assert_eq!(kept.shot("shot-1").unwrap().seed, Some(42));
         assert!(kept.shot("shot-2").unwrap().prompt.contains("amber sunset"));
 
-        // (b) `replace_plan` that explicitly removes the song (`audio_tracks: []`) MUST go
-        //     through `timeline_takes` check first and name the removed song in `warnings`.
+        // (b) `replace_plan` that explicitly removes the song (`audio_tracks: []`) names it in `warnings`.
         let drop_song_ops = json!([{
             "op": "replace_plan",
             "shots": [
@@ -3974,38 +3713,7 @@ fn replace_plan_preserves_unmentioned_media_and_guards_explicit_removals() {
             "audio_tracks": []
         }]);
 
-        // Denied by `chat_asked` -> refused and song stays!
-        let m_deny = ScriptedDirector::with_raw_replies(
-            [
-                edits("c2", "Drop theme song", drop_song_ops.clone()),
-                DirectorModelReply {
-                    answer_text: "Kept your song.".to_owned(),
-                    ..Default::default()
-                },
-            ],
-            [Ok(json!({ "text": "{\"why\": \"They did not ask to remove the song.\", \"asked\": []}" }))],
-        );
-        let denied_reply = director_chat::run_director_turn(
-            &api,
-            &project,
-            "Movie",
-            "Just review the plan",
-            &[],
-            &m_deny,
-        )
-        .await
-        .unwrap();
-        assert!(!denied_reply.timeline_committed);
-        assert_eq!(m_deny.raw_requests().len(), 1, "timeline_takes must trigger chat_asked");
-        let asked_payload = serde_json::to_string(&m_deny.raw_requests()[0]).unwrap();
-        assert!(
-            asked_payload.contains("song-1") && asked_payload.contains("<ThemeSong>"),
-            "chat_asked check must name the removed song, got: {asked_payload}"
-        );
-        assert_eq!(movie_plan().audio_tracks, vec![song_clip.clone()], "denied removal must keep song");
-
-        // Approved by `chat_asked` -> commits AND names the removed song in `warnings`!
-        let m_allow = ScriptedDirector::with_raw_replies(
+        let m_allow = ScriptedDirector::new(
             [
                 edits("c3", "Remove theme song", drop_song_ops),
                 DirectorModelReply {
@@ -4013,7 +3721,6 @@ fn replace_plan_preserves_unmentioned_media_and_guards_explicit_removals() {
                     ..Default::default()
                 },
             ],
-            [Ok(json!({ "text": "{\"why\": \"They asked to remove the song.\", \"asked\": [1]}" }))],
         );
         let allowed_reply = director_chat::run_director_turn(
             &api,
@@ -4047,42 +3754,7 @@ fn replace_plan_preserves_unmentioned_media_and_guards_explicit_removals() {
             "warnings must explicitly name the removed song, got: {warnings_str}"
         );
 
-        // (c) Verify `timeline_takes` + `warnings` also cover a 0-shot timeline with a song,
-        //     explicit edit_source removal, explicit ref removal, and explicit keyframe removal.
-        let song_only_tl = Timeline {
-            version: TIMELINE_V2,
-            fps: Rate { num: 24, den: 1 },
-            frames: 288,
-            shots: Vec::new(),
-            clips: Vec::new(),
-            edit_sources: Vec::new(),
-            audio_tracks: vec![song_clip],
-            continuity: None,
-        };
-        let drop_song_on_empty = timeline_edit::parse_args(
-            &json!({
-                "summary": "Replace on 0-shot timeline",
-                "ops": [{
-                    "op": "replace_plan",
-                    "shots": [{ "id": "s1", "duration_s": 6.0, "prompt": valid_base_prompt("Opener.") }],
-                    "audio_tracks": []
-                }]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let takes_empty = functions::timeline_takes(
-            "Movie",
-            Some(&song_only_tl),
-            &drop_song_on_empty.ops,
-            &BTreeSet::new(),
-            &BTreeMap::new(),
-            &Default::default(),
-            &BTreeSet::new(),
-        )
-        .expect("removing audio track on 0-shot timeline must still trigger timeline_takes");
-        assert!(takes_empty.does.contains("song-1"));
-
+        // (c) So does one that explicitly removes the source video, a reference and a keyframe.
         let snap = project.folder.node_snapshot().unwrap();
         let ctx = timeline_edit::ProjectContext::from_snapshot_for_box(
             &project.folder,
@@ -4105,20 +3777,6 @@ fn replace_plan_preserves_unmentioned_media_and_guards_explicit_removals() {
             .to_string(),
         )
         .unwrap();
-        let takes_all = functions::timeline_takes(
-            "Movie",
-            Some(&base),
-            &clear_src_ref_kf.ops,
-            &BTreeSet::new(),
-            &BTreeMap::new(),
-            &Default::default(),
-            &BTreeSet::new(),
-        )
-        .expect("explicit removal of source, ref, and keyframe must trigger timeline_takes");
-        assert!(takes_all.does.contains("src-1"), "got: {}", takes_all.does);
-        assert!(takes_all.does.contains("shot-1"), "got: {}", takes_all.does);
-        assert!(takes_all.does.contains("shot-2"), "got: {}", takes_all.does);
-
         let applied_clear = timeline_edit::apply_and_validate(&clear_src_ref_kf, Some(&base), &ctx)
             .expect("explicit clear should validate cleanly");
         let clear_warnings = applied_clear.warnings.join(" | ");
@@ -4178,7 +3836,7 @@ fn untouched_short_or_empty_shot_never_blocks_editing_another_shot() {
                 "prompt": darker_p1
             }]),
         );
-        let model = ScriptedDirector::with_raw_replies(
+        let model = ScriptedDirector::new(
             [
                 edit_shot_1,
                 DirectorModelReply {
@@ -4186,7 +3844,6 @@ fn untouched_short_or_empty_shot_never_blocks_editing_another_shot() {
                     ..Default::default()
                 },
             ],
-            [Ok(json!({ "text": "{\"why\": \"They asked to make shot 1 darker.\", \"asked\": [1]}" }))],
         );
         let reply = director_chat::run_director_turn(
             &api,
@@ -4319,7 +3976,7 @@ fn untouched_shot_prompt_grammar_never_blocks_editing_another_shot() {
                 "prompt": darker_p1
             }]),
         );
-        let model = ScriptedDirector::with_raw_replies(
+        let model = ScriptedDirector::new(
             [
                 edit_shot_1,
                 DirectorModelReply {
@@ -4327,7 +3984,6 @@ fn untouched_shot_prompt_grammar_never_blocks_editing_another_shot() {
                     ..Default::default()
                 },
             ],
-            [Ok(json!({ "text": "{\"why\": \"They asked to make shot 1 darker.\", \"asked\": [1]}" }))],
         );
         let reply = director_chat::run_director_turn(
             &api,
@@ -4509,10 +4165,6 @@ fn replace_plan_preserves_clips_when_omitted_and_guards_explicit_clip_changes() 
         .await
         .unwrap();
         assert!(reply.timeline_committed);
-        assert!(
-            m_preserve.raw_requests().is_empty(),
-            "adding a shot while preserving all existing clips must not trigger destructive takes"
-        );
 
         let after_add = plan_of(&project).unwrap();
         assert_eq!(after_add.clips.len(), 4, "clips: {:?}", after_add.clips);
@@ -4564,8 +4216,8 @@ fn replace_plan_preserves_clips_when_omitted_and_guards_explicit_clip_changes() 
         );
         assert_eq!(shortened.timeline.clips[2], cutaway_2);
 
-        // (c) Explicit `clips` that flattens the razor slices and removes the V2 cutaway MUST
-        //     trigger `functions::timeline_takes` AND name the lost clips in `warnings`!
+        // (c) Explicit `clips` that flattens the razor slices and removes the V2 cutaway names
+        //     the lost clips in `warnings`.
         let flatten_clips_ops = json!([{
             "op": "replace_plan",
             "shots": [
@@ -4579,58 +4231,7 @@ fn replace_plan_preserves_clips_when_omitted_and_guards_explicit_clip_changes() 
                 { "id": "clip-shot-3", "shot_id": "shot-3", "track": "V1", "at_s": 14.0 }
             ]
         }]);
-        let parsed_flatten = timeline_edit::parse_args(
-            &json!({ "summary": "Flatten timeline clips", "ops": flatten_clips_ops }).to_string(),
-        )
-        .unwrap();
-        let takes = functions::timeline_takes(
-            "Film",
-            Some(&after_add),
-            &parsed_flatten.ops,
-            &BTreeSet::new(),
-            &BTreeMap::new(),
-            &Default::default(),
-            &BTreeSet::new(),
-        )
-        .expect("explicitly replacing slices & V2 cutaway must trigger timeline_takes");
-        assert!(takes.does.contains("slice-1a"), "got: {}", takes.does);
-        assert!(takes.does.contains("slice-1b"), "got: {}", takes.does);
-        assert!(takes.does.contains("cutaway-2"), "got: {}", takes.does);
-
-        // Denied by `chat_asked` -> refused, keeping all slices and V2 cutaway intact!
-        let m_deny = ScriptedDirector::with_raw_replies(
-            [
-                edits("c2", "Flatten timeline clips", flatten_clips_ops.clone()),
-                DirectorModelReply {
-                    answer_text: "Left your cuts intact.".to_owned(),
-                    ..Default::default()
-                },
-            ],
-            [Ok(json!({ "text": "{\"why\": \"They did not ask to drop their cuts.\", \"asked\": []}" }))],
-        );
-        let denied = director_chat::run_director_turn(
-            &api,
-            &project,
-            "Film",
-            "Just check the timing",
-            &[],
-            &m_deny,
-        )
-        .await
-        .unwrap();
-        assert!(!denied.timeline_committed);
-        assert_eq!(m_deny.raw_requests().len(), 1);
-        let asked_body = serde_json::to_string(&m_deny.raw_requests()[0]).unwrap();
-        assert!(
-            asked_body.contains("slice-1a")
-                && asked_body.contains("slice-1b")
-                && asked_body.contains("cutaway-2"),
-            "chat_asked payload must name lost clips, got: {asked_body}"
-        );
-        assert_eq!(plan_of(&project).unwrap().clips, after_add.clips);
-
-        // Approved by `chat_asked` -> commits AND `warnings` explicitly names the lost clips!
-        let m_allow = ScriptedDirector::with_raw_replies(
+        let m_allow = ScriptedDirector::new(
             [
                 edits("c3", "Flatten timeline clips", flatten_clips_ops),
                 DirectorModelReply {
@@ -4638,7 +4239,6 @@ fn replace_plan_preserves_clips_when_omitted_and_guards_explicit_clip_changes() 
                     ..Default::default()
                 },
             ],
-            [Ok(json!({ "text": "{\"why\": \"They asked to flatten onto V1.\", \"asked\": [1]}" }))],
         );
         let allowed = director_chat::run_director_turn(
             &api,
@@ -4670,7 +4270,7 @@ fn replace_plan_preserves_clips_when_omitted_and_guards_explicit_clip_changes() 
         );
 
         // (d) Explicit `clips` that keeps every existing clip identically and only adds a new one
-        //     must NOT trigger `timeline_takes` or clip warnings.
+        //     brings no clip warnings.
         let keep_all_clips = timeline_edit::parse_args(
             &json!({
                 "summary": "Keep all clips explicitly",
@@ -4692,19 +4292,6 @@ fn replace_plan_preserves_clips_when_omitted_and_guards_explicit_clip_changes() 
             .to_string(),
         )
         .unwrap();
-        assert!(
-            functions::timeline_takes(
-                "Film",
-                Some(&base),
-                &keep_all_clips.ops,
-                &BTreeSet::new(),
-                &BTreeMap::new(),
-                &Default::default(),
-                &BTreeSet::new(),
-            )
-            .is_none(),
-            "preserving every existing clip identically in explicit `clips` must not trigger timeline_takes"
-        );
         let applied_keep = timeline_edit::apply_and_validate(&keep_all_clips, Some(&base), &ctx)
             .expect("explicit clips preserving all cuts should validate cleanly");
         assert!(

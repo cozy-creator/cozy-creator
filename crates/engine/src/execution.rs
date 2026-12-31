@@ -1460,8 +1460,7 @@ impl Engine {
             backend: &self.backend,
         }
     }
-    /// A project whose folder is gone (deleted, moved, its drive away: they look the same): every record of it here goes, as a lock's
-    /// does (cl-1031). Refused while a folder holds it: one it ran in, or the one it's open in. A run of it that's going goes on, and
+    /// A project whose folder is gone, or that a person took off the list: every record of it here goes, as a lock's does (cl-1031). Refused while a folder holds it: one it ran in, or the one it's open in. A run of it that's going goes on, and
     /// they go as the last of those ends, if no folder holds it by then (`over`). Answers whether they went now.
     pub(crate) fn forget_project(&self, project_id: &str) -> io::Result<bool> {
         if one_holds(&self.read_journal(|j| ran_in(j, project_id))?, project_id, None) || crate::private_io::look(project_id).held {
@@ -1589,11 +1588,10 @@ impl Engine {
             _ => crate::private_io::opens_anew(self, &project),
         }
     }
-    /// At start: every project journaled here none of whose folders holds it any more is forgotten (cl-1031), as Calcifer
-    /// asks when it finds a folder gone and this machine wasn't running to hear it. The journal doesn't say where an encrypted one
-    /// is (`private_io::unplaced`), or one without a run here: those are only looked at with `gone`, which tells. A folder may never
-    /// answer, so each project is looked at in its own thread.
-    pub(crate) fn forget_gone_projects(self: &Arc<Self>, gone: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>) {
+    /// At start: every project journaled here that's `gone`, and that none of the folders it ran in holds, is forgotten (cl-1031), as
+    /// Calcifer asks when it finds a folder gone and this machine wasn't running to hear it. Only Calcifer can say so: a folder that
+    /// isn't found here may be on a drive that's away. A folder may never answer, so each project is looked at in its own thread.
+    pub(crate) fn forget_gone_projects(self: &Arc<Self>, gone: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
         if self.backend.sealed_vault.is_some() {
             return;
         }
@@ -1602,10 +1600,9 @@ impl Engine {
             Err(error) => return tracing::warn!("the projects journaled here could not be read: {error}"),
         };
         for (project, roots) in projects {
-            if (roots.is_empty() || roots.iter().any(|root| root.is_relative())) != gone.is_some() { continue; }
             let (engine, gone) = (Arc::clone(self), gone.clone());
             self.threads.add(Some(project.clone()), move || {
-                if roots.iter().any(|root| root.is_absolute() && holds_project(root, &project)) || gone.is_some_and(|gone| !gone(&project)) { return; }
+                if roots.iter().any(|root| root.is_absolute() && holds_project(root, &project)) || !gone(&project) { return; }
                 if let Err(error) = engine.forget_project(&project) { tracing::warn!("a project whose folder is gone keeps its records here: {}", crate::private_io::kind(&error)); }
             });
         }
@@ -6595,8 +6592,8 @@ pub(crate) mod tests {
         assert!(says(&full).contains("os error 28") && says(&short).contains("too little memory"));
     }
 
-    /// A machine stopped as a project rendered, and the project's folder is deleted before the next start: that ends the run's process,
-    /// then erases the records which named it.
+    /// A machine stopped as a project rendered, and the project's folder is deleted before the next start: that ends the run's process.
+    /// The records which named it go only once Calcifer says that the project is gone.
     #[cfg(unix)]
     #[test]
     fn a_start_ends_a_deleted_projects_process_before_its_records_go() {
@@ -6620,6 +6617,8 @@ pub(crate) mod tests {
         fs::remove_dir_all(&view).unwrap();
 
         let service = crate::service::Service::open(&base.join("machine"), &base.join("generations"), 1, store()).unwrap();
+        assert!(!service.engine.read_journal(|journal| journal.project_roots()).unwrap().is_empty());
+        service.engine.forget_gone_projects(Arc::new(|_| true));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !service.engine.read_journal(|journal| journal.project_roots()).unwrap().is_empty() {
             assert!(std::time::Instant::now() < until, "its records stay");
@@ -7433,12 +7432,12 @@ pub(crate) mod tests {
             let storage = open_as(&project, &was, false);
             let run = goes_in(&engine, "run", &storage);
             let engine = starts_again(&dir, engine, &storage);
-            let looks = |gone: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>| {
+            let looks = |gone: Arc<dyn Fn(&str) -> bool + Send + Sync>| {
                 engine.forget_gone_projects(gone);
                 while !engine.threads.done() { std::thread::sleep(std::time::Duration::from_millis(1)); }
                 rows_of(&engine, &project)
             };
-            assert_eq!((looks(None), looks(Some(Arc::new(|_| false)))), (1, 1));
+            assert_eq!(looks(Arc::new(|_| false)), 1);
             if opens {
                 admitted(&engine, &storage);
                 engine.reconcile_project(&project).unwrap();
@@ -7448,7 +7447,7 @@ pub(crate) mod tests {
             } else {
                 fs::remove_dir_all(&was).unwrap();
                 let its = project.clone();
-                assert_eq!((looks(None), looks(Some(Arc::new(move |project| project == its)))), (1, 0));
+                assert_eq!((looks(Arc::new(|_| false)), looks(Arc::new(move |project| project == its))), (1, 0));
             }
             assert_eq!(rows_of(&engine, &project), 0, "opens: {opens}");
         }

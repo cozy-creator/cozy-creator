@@ -356,7 +356,7 @@ async fn words_typed_in_a_field_taken_out_meanwhile_stay_whole() {
     }
 }
 
-/// Three computers change and rewrite one text, and sync in any order: at the end it's the same on all, no text has words of two that were written
+/// Three computers change and rewrite one text, and now and then another box, and sync in any order: at the end it's the same on all, no text has words of two that were written
 /// anew, and each that didn't stand is told of or in the history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_computers_rewrite_one_text_in_any_order() {
@@ -371,6 +371,7 @@ async fn three_computers_rewrite_one_text_in_any_order() {
         edit(&f.a, |_, written| {
             written.stamp_vocab();
             written.boxes[0].set("description", json!(first));
+            written.added("two", KLEIN, json!({"node_kind": "image", "prompt": "two"}).as_object().unwrap()).unwrap();
         });
         f.replicas().await;
         let c = f.home.path().join("C");
@@ -382,7 +383,7 @@ async fn three_computers_rewrite_one_text_in_any_order() {
             let at = dice.roll(3);
             let of = &computers[at];
             let is = field(of, "one", "description").as_str().unwrap().to_owned();
-            match dice.roll(5) {
+            match dice.roll(6) {
                 0 => {
                     saved.push(anew());
                     save(of, "one", json!({"description": saved.last()})).await;
@@ -393,6 +394,7 @@ async fn three_computers_rewrite_one_text_in_any_order() {
                     words.insert(dice.roll(words.len() + 1), format!("{text}w{}", 100 + step));
                     save(of, "one", json!({"description": words.join(" ")})).await;
                 }
+                2 => save(of, "two", json!({"prompt": format!("Gulls, {step}")})).await,
                 _ => drop(f.sync_open(&of.1, &of.0).await.unwrap()),
             }
             let now = field(of, "one", "description").as_str().unwrap().to_owned();
@@ -790,5 +792,40 @@ async fn the_open_draft_stays_open_where_its_written_on() {
             false => (BTreeSet::new(), json!([KLEIN, FOX, "1:1"])),
         };
         assert_eq!([drafts_on(&a), drafts_on(&b)], [right.clone(), right], "B first: {b_first}, wrote: {wrote}");
+    }
+}
+
+/// Two computers wrote one text apart, and each has only seen its own; a third has both, and has written on since. The one that still has the first text
+/// takes the last, in whatever order the merge takes the three: with none, and with a draft opened by the third.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_written_last_stands_over_what_two_sides_settled_before() {
+    for (round, opens) in (0..8).map(|round| (round, round % 2 == 1)) {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.boxes[0].set("prompt", json!(FOX));
+            written.added("two", KLEIN, json!({"node_kind": "image", "prompt": "two"}).as_object().unwrap()).unwrap();
+        });
+        f.replicas().await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        let (a, b, c) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await, calcifer(&f, "cc", &c).await);
+        save(&a, "one", json!({"prompt": LIGHTHOUSE})).await;
+        save(&b, "one", json!({"prompt": STORM})).await;
+        for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        // B goes on in another box, which A gets beside its own next words.
+        save(&b, "two", json!({"prompt": format!("Gulls, {round}")})).await;
+        let last = "two brass lamps on a long workbench";
+        if opens {
+            does(&a, "PUT", "night", picture(last, "1:1")).await;
+            does(&a, "PATCH", "night", json!({"active": true})).await;
+        } else {
+            save(&a, "one", json!({"prompt": last})).await;
+        }
+        save(&c, "two", json!({"aspect_ratio": "3:2"})).await;
+        for of in [&b, &a, &c, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        for of in [&a, &b, &c] {
+            let (drafts, says) = drafts_on(of);
+            assert_eq!((says[1].as_str(), drafts.iter().any(|(open, _)| *open)), (Some(last), opens), "round {round}: {drafts:?}");
+        }
     }
 }

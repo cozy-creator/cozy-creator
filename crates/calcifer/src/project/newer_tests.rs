@@ -14,7 +14,7 @@ use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
 use super::{
-    chat, chat_asked, chat_fit, chat_line, chat_work, db,
+    chat, chat_fit, chat_line, chat_work, db,
     folder::{Along, Asset, Ask, Bound, Coming, FILMS, Failed, File, Lock, MadeFor, OfShot, Owed, Pending, RunFile, Take, Target, Tried, UpscaleOf, Version, WalkFile, Without},
     format::EnhancedPrompt,
     functions, history,
@@ -65,14 +65,13 @@ fn at() -> LookedAt {
 fn turn() -> chat::Turn {
     let did = chat::Did {
         output: "Read it.".into(), said: "Read pier".into(), failed: true, file: Some(chat::Looked { name: "pier".into(), kind: "image".into(), sha256: sha('2') }),
-        saw: Some(chat::Saw { name: "pier".into(), id: "box-2".into(), etag: "\"e\"".into(), rev: Some("4".into()), only: Some("text".into()), left: vec!["prompt".into()] }),
-        also: vec![chat::Saw { name: "quay".into(), id: "box-3".into(), etag: "\"q\"".into(), rev: Some("4".into()), only: Some("prompt".into()), left: vec!["seed".into()] }],
-        again: true, refused: vec!["pier".into()], asks: vec!["quay".into()], without: vec!["Mara".into()], made: vec![Made { box_id: "box-2".into(), name: "pier".into(), takes: vec!["take-1".into()] }],
+        saw: Some(chat::Saw { name: "pier".into(), id: "box-2".into(), etag: "\"e\"".into(), rev: Some("4".into()) }),
+        again: true, refused: vec!["pier".into()], made: vec![Made { box_id: "box-2".into(), name: "pier".into(), takes: vec!["take-1".into()] }],
     };
     chat::Turn {
         after: Some("take-0".into()), prompt: json!({"text": "A lamp in the fog", "references": [{"key": "pier", "file": sha('2')}]}), field: "words".into(), pasted: vec![(0, 2)],
         told: "The project has two boxes.".into(), returned: vec![Returned { call: "call-0".into(), output: "done".into() }], at: Some(at()),
-        calls: vec![Called { id: "call-1".into(), name: "read_box".into(), arguments: "{}".into(), own: true, did: "Read pier".into(), failed: true, asks: false, made: vec![] }],
+        calls: vec![Called { id: "call-1".into(), name: "read_box".into(), arguments: "{}".into(), own: true, did: "Read pier".into(), failed: true, made: vec![] }],
         thinking: "Look first.".into(), functions: BTreeSet::from(["read_box".into()]), did: BTreeMap::from([("call-1".into(), did)]), again: true, ended: "It stopped.".into(),
         room: Some(compaction::Room { tokens: 10, fits: 100, target: 50, short_of_ram: true }), summed: Some(summed()), ahead: Some(summed()),
         unsummed: Some(chat_fit::Unsummed { why: "Too short.".into(), tokens: 10, stopped: true }),
@@ -145,7 +144,7 @@ fn walk() -> WalkFile {
         chat: Some(next.clone()), character_look: Some("look-1".into()), with: Some(api::calcifer::project::With { tool: "painter/upscale".into(), fields: Map::from_iter([("image".into(), json!("<self.1>"))]), of: Some("take-1".into()) }), draft: Some(super::draft_takes::Drafted { id: "draft-1".into(), said: "0123".into() }), video_shot: Some("shot-1".into()), video_span: Some("span-1".into()), seed: Some(4), rewriter: Some("off".into()), no_enhance: true, roomless: 1,
     };
     let landed = RunFile { id: "row-2".into(), run_id: Some(run_id()), run: 4, function: "painter/image".into(), output: "image".into(), sha256: sha('1') };
-    let work = |waits| chat_work::Work { name: BOX.into(), target: target(), waits: Some(chat_work::Waits { call: "call-1".into(), what: waits }), asked: BTreeMap::from([("call-1".into(), chat_asked::Asked::Yes)]) };
+    let work = |waits| chat_work::Work { name: BOX.into(), target: target(), waits: Some(chat_work::Waits { call: "call-1".into(), what: waits }) };
     let wants = functions::Wants { what: "render pier".into(), takes: BTreeMap::from([("pier-1".into(), 2)]), of: BTreeMap::from([("box-2".into(), "pier".into())]) };
     let started = functions::Started { ask: "render-1".into(), jobs: vec![("take-9".into(), "pier".into())], said: vec!["One picture.".into()] };
     let message = chat_line::Message { key: "take-8".into(), of: "box-1".into(), text: "And gulls?".into(), pasted: vec![(0, 1)], after: Some("take-1".into()), returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], target: target(), at: Some(at()), goes: chat_line::Goes::Held, failure: Some(refusal()) };

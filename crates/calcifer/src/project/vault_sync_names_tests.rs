@@ -459,7 +459,7 @@ async fn a_queued_take_goes_on_with_its_own_box() {
     let (api, project, b) = open(&f, &f.b);
     let key = id_of('c', 1);
     queue(&project, &key);
-    let work = Work { name: "hero".into(), target: Target::default(), waits: None, asked: BTreeMap::new() };
+    let work = Work { name: "hero".into(), target: Target::default(), waits: None };
     project.folder.update_walk(|walk| {
         walk.walk.works.insert(key.clone(), work);
         // What couldn't be read of it is kept as the merge saves it.
@@ -560,17 +560,12 @@ fn a_chat_never_changes_the_other_box() {
                 doing.done(&api, &project, functions::Goes::default(), functions::Kept { wanted: &|| Ok(()), came: &came, asked: None }).await?;
                 Ok::<_, api::error::Error>(did.into_inner().unwrap().unwrap())
             };
-            let reads = async |known: &mut Known, name: &str| known.learns(&done(calls(known, "read_box", json!({"name": name})).await.unwrap()).await.unwrap());
-            let mut known = Known::default();
-            reads(&mut known, "hero").await;
+            let known = Known::default();
             let before = calls(&known, function, args("hero")).await.unwrap();
             f.sync(&f.a).await;
             f.sync_open(&b, &project).await.unwrap();
             assert!(done(before).await.is_err(), "{function}");
-            let refused = calls(&known, function, args("hero")).await.err().unwrap();
-            assert!(refused.message.starts_with("Read hero first"), "{function}: {}", refused.message);
             assert_eq!(boxed(&b, &hero(A)), ("hero".into(), "a hero".into()));
-            reads(&mut known, "hero_2").await;
             done(calls(&known, function, args("hero_2")).await.unwrap()).await.unwrap();
             let changed: Vec<_> = opened(&b).written.boxes.iter().map(|held| (held.id.clone(), held.get("description").is_some())).filter(|(id, _)| [hero(A), hero(B)].contains(id)).collect();
             assert_eq!(changed, if function == "write_box" { vec![(hero(A), false), (hero(B), true)] } else { vec![(hero(A), false)] });
