@@ -17,6 +17,8 @@ const MOST: usize = 64;
 const A_SECOND: f64 = 4.0;
 /// As many as the language model takes in one question.
 const SHOWN: usize = 16;
+/// How many it's shown of few people, some moments of each.
+const MOMENTS: usize = 8;
 /// The side of a head and shoulders, in pixels. A picture that is larger than this gives H3 no more.
 const SIDE: u32 = 768;
 const LARGE: f64 = 512.0;
@@ -194,6 +196,16 @@ fn worth(one: &[Hit], all: &[Hit], pictures: &[Pixels]) -> Vec<f64> {
     }).collect()
 }
 
+/// The first `count` of `ranked` that aren't a moment from one before them: two pictures a quarter of a second apart show the same.
+fn apart(ranked: &[(f64, Hit)], count: usize) -> Vec<(f64, Hit)> {
+    let mut taken: Vec<(f64, Hit)> = vec![];
+    for one in ranked {
+        if taken.len() == count { break }
+        if taken.iter().all(|held| held.1.frame.abs_diff(one.1.frame) > 2) { taken.push(*one) }
+    }
+    taken
+}
+
 /// `MOST` moments at most, `A_SECOND` if that's enough, spread over the seconds in which something of `look` is to be found.
 fn moments(look: &[Look], ends: f64) -> Vec<f64> {
     let mut spans: Vec<(f64, f64)> = look.iter().map(|one| (one.from_s.max(0.0), one.until_s.unwrap_or(ends).min(ends))).filter(|(from, until)| until > from).collect();
@@ -320,15 +332,19 @@ impl Seen {
         })
     }
 
-    /// The best picture of each one that fits, the best first.
+    /// The best picture of each one that fits, the best first. Where the language model chooses, it's shown some more of few: a measure
+    /// doesn't see that somebody looks down or blinks.
     fn each(&self, look: &Look) -> Vec<(f64, Hit)> {
         let hits = self.of(look);
-        let mut best: Vec<(f64, Hit)> = appearances(&hits).iter().filter_map(|one| {
-            let worth = worth(one, &hits, &self.pictures);
+        let all = appearances(&hits);
+        let of_each = if look.looks.is_some() { (MOMENTS / all.len().max(1)).clamp(1, 4) } else { 1 };
+        let mut best: Vec<(f64, Hit)> = all.iter().flat_map(|one| {
             // Somebody is known by their face.
             let faced = |hit: &Hit| if look.give() == Give::Head && self.face(hit).is_none() { 0.3 } else { 1.0 };
-            worth.into_iter().zip(one).map(|(worth, hit)| (worth * faced(hit), *hit)).max_by(|a, b| a.0.total_cmp(&b.0))
-        }).filter(|(worth, _)| *worth > 0.0).collect();
+            let mut ranked: Vec<(f64, Hit)> = worth(one, &hits, &self.pictures).into_iter().zip(one).map(|(worth, hit)| (worth * faced(hit), *hit)).filter(|(worth, _)| *worth > 0.0).collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            apart(&ranked, of_each)
+        }).collect();
         best.sort_by(|a, b| b.0.total_cmp(&a.0));
         best
     }
@@ -604,6 +620,8 @@ mod tests {
         let right = |frame: usize| hit(frame, [800.0, 100.0, 1000.0, 600.0]);
         let all = appearances(&[left(0), right(0), left(1), right(1), left(2), hit(3, [500.0, 0.0, 700.0, 300.0])]);
         assert_eq!(all.iter().map(Vec::len).collect::<Vec<_>>(), [3, 2, 1]);
+        let ranked: Vec<(f64, Hit)> = [(0.9, 4), (0.8, 5), (0.7, 2), (0.6, 8), (0.5, 0)].map(|(worth, frame)| (worth, left(frame))).into();
+        assert_eq!(apart(&ranked, 3).iter().map(|one| one.1.frame).collect::<Vec<_>>(), [4, 8, 0]);
     }
 
     /// Stripes, and the same stripes washed out.
