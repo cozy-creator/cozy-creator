@@ -100,7 +100,7 @@ export function Monitor({ preview, layout, empty, framing = "fill", aspect }: { 
         <Thumb sha256={clip.sha256} cardWidth={1024} className={moving ? "tl-stand-in" : undefined} pulse onSize={pictureReady} />
       )}
       <canvas ref={still} className={drawn ? "" : "off"} data-framing={lies(keptOf)} />
-      {/* One for the box, there only while it holds its slot: what plays is whatever it holds now. */}
+      {/* What it holds is there only while the box has its slot: the clip that plays, and the next one hidden behind it. */}
       <div ref={holder} className={`tl-video ${videoReady ? "" : "off"}`} />
       {empty && <p className="tl-empty tl-nothing">Drag a video or picture onto the timeline, or click one</p>}
       {unmade && clip && <ShotSheet clip={clip} />}
