@@ -5740,9 +5740,15 @@ export class CanvasStore {
           return this.client.patchAsset(this.projectId!, served, asked, write)
         },
         edit,
-        done: (answer) => {
+        done: (answer, at) => {
           this.typedAnswered(id, answer, asked!.fields, true)
           this.went(id, saying.fields)
+          if (sentFieldsOf(this.getById(id))) {
+            // They're shown until a row that has this save too.
+            const has = this.since(id, at)
+            this.changeWords(id, ({ seq, acked }) => ({ seq: Math.max(seq, has), acked: Math.max(acked ?? -1, has) }))
+            this.readAfter([id])
+          }
           done(answer)
         },
         refused: (error) => {

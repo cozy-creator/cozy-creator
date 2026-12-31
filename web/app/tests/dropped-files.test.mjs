@@ -1190,6 +1190,22 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.match(sent.at(-1), /<one>.*<two>/)
   })
 
+  it("shows a cut with a new shot until a row that has it", async () => {
+    read(assets)
+    const before = revision
+    const shot = placer.addTool(tool, { x: 600, y: 0 }, {})
+    const cut = { timeline: { tracks: [{ clips: [{ clip: `<${shot}>` }] }] } }
+    await store.patchInTurn("shot", cut)
+    await settled()
+    assert.equal(sent.at(-1), `shot: ${JSON.stringify(cut.timeline)}`)
+    // Sent before Calcifer had the cut, and here after its answer.
+    const news = (list, seqOf) => store.applyState({ id, assets: list, entities: [], seq: before, seqOf, heads: ["other"] })
+    news(assets.map((asset) => ({ ...asset, etag: "measured" })), { ref: ++revision })
+    assert.deepEqual(sentFieldsOf(store.get("shot"))?.timeline, cut.timeline)
+    news(assets.map((asset) => (asset.name === "shot" ? { ...asset, etag: "new", fields: { ...asset.fields, ...cut } } : asset)), { shot: ++revision })
+    assert.equal(sentFieldsOf(store.get("shot")), undefined)
+  })
+
   it("shows what was sent of a card until a row that has it", async () => {
     read(assets)
     const before = revision
