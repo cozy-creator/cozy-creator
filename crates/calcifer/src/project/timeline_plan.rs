@@ -59,6 +59,7 @@ struct ShotAsked {
     seconds: Option<f64>,
     follows: Option<Follows>,
     after: Option<String>,
+    picture: Option<String>,
 }
 
 /// How a shot comes after another one. It stands in the shot's words, as what they mention: nothing else keeps it.
@@ -67,6 +68,7 @@ struct ShotAsked {
 enum Follows {
     GoesOn,
     LastPicture,
+    Meets,
     SamePlace,
     NewPlace,
 }
@@ -111,8 +113,9 @@ pub(super) fn parameters() -> Value {
                         "about": {"type": "string", "description": "What happens in it, in one short sentence, for the person to see at a glance"},
                         "prompt": {"type": "string", "description": "All that its model is told, in full, as the guide says. For a new shot"},
                         "seconds": {"type": "number", "description": "How long it is"},
-                        "follows": {"type": "string", "enum": ["goes_on", "last_picture", "same_place", "new_place"], "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. last_picture: a cut that begins on its last picture. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"},
+                        "follows": {"type": "string", "enum": ["goes_on", "last_picture", "meets", "same_place", "new_place"], "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. last_picture: begins on its last picture. meets: that one ends on a picture and this one begins on it, whichever is made anew; needs `picture`. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"},
                         "after": {"type": "string", "description": "That other shot. Left out: the one before"},
+                        "picture": {"type": "string", "description": "For meets: the image box of the moment where they meet, made before with write_box"},
                     },
                 },
             },
@@ -247,22 +250,30 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
 
 /// `now`, a shot's words, as they say that it follows `source` (its words and its name). Only by what holds however often that's made anew: its end. `takes`: which slots its model has.
 fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str)>, takes: impl Fn(&str) -> bool, is_box: &dyn Fn(&str) -> bool) -> Result<String, String> {
-    let mut words = now.to_owned();
-    for inner in graph::mentions(now) {
-        if graph::mention(inner).and_then(|read| read.slot_key()).is_some_and(|slot| FOLLOWING.contains(&slot.as_str())) {
-            words = words.replace(&format!("<{inner}>"), "");
-        }
-    }
-    let words = words.trim();
+    let words = without(now, &FOLLOWING);
+    let words = words.as_str();
     let Some((theirs, of)) = source.filter(|_| follows != Follows::NewPlace) else { return Ok(words.to_owned()) };
     Ok(match follows {
         Follows::GoesOn if !takes("pickup") => return Err(format!("its model can't go on from {of}.")),
         Follows::LastPicture if !takes("first_frame") => return Err(format!("its model can't begin on a picture of {of}.")),
+        // `draft` writes both of them.
+        Follows::Meets => words.to_owned(),
         Follows::GoesOn => format!("<pickup:{of}>\n{words}"),
         Follows::LastPicture => format!("<first-frame:{of}:last>\n{words}"),
         _ if shown_in(words, is_box).iter().any(|name| name_key(name) == name_key(of) || shown_in(theirs, is_box).iter().any(|other| name_key(other) == name_key(name))) => words.to_owned(),
         _ => return Err(format!("it names no box that {of} names too, so nothing keeps the place and the people the same. Name their boxes in both.")),
     })
+}
+
+/// `words` without what they name for `slots`.
+fn without(words: &str, slots: &[&str]) -> String {
+    let named = graph::mentions(words).into_iter().filter(|inner| graph::mention(inner).and_then(|read| read.slot_key()).is_some_and(|slot| slots.contains(&slot.as_str())));
+    named.fold(words.to_owned(), |words, inner| words.replace(&format!("<{inner}>"), "")).trim().to_owned()
+}
+
+/// What `field` says in the one block of `node`, as a call writes it.
+fn words_of<'a>(node: &'a Value, field: &str) -> Option<&'a str> {
+    node.as_object()?.values().find_map(|block| block.get(field)?.as_str())
 }
 
 /// The boxes a shot's words show, not what it goes on from or begins on: of all it writes in angle brackets, what `is_box`.
@@ -279,6 +290,7 @@ fn shown_in<'a>(words: &'a str, is_box: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
 /// What hangs together in a film, a line for each shot, by what its words mention: from `shots`, each with its words, as they play.
 fn chain<'a>(shots: impl Iterator<Item = (&'a str, &'a str)>, is_box: &dyn Fn(&str) -> bool) -> Vec<String> {
     let (mut lines, mut seen): (Vec<String>, Vec<(&str, Vec<&str>)>) = (vec![], vec![]);
+    let mut ended: Vec<&str> = vec![];
     for (name, words) in shots {
         if seen.iter().any(|(shot, _)| name_key(shot) == name_key(name)) {
             continue;
@@ -289,10 +301,12 @@ fn chain<'a>(shots: impl Iterator<Item = (&'a str, &'a str)>, is_box: &dyn Fn(&s
         let by = if known.is_empty() { "nothing from the shots before".to_owned() } else { format!("{} as before", known.join(", ")) };
         lines.push(match (slot("pickup"), slot("first_frame")) {
             (Some(from), _) => format!("{name}: goes on from {}", from.name),
+            (_, Some(from)) if from.span.is_none() => format!("{name}: begins on <{}>{}", from.name, if ended.iter().any(|on| name_key(on) == name_key(from.name)) { ", where a shot before ends" } else { "" }),
             (_, Some(from)) => format!("{name}: begins on the last picture of {}, {by}", from.name),
             _ if seen.is_empty() => format!("{name}: the first, shows {}", if shows.is_empty() { "no box".into() } else { shows.iter().map(|one| format!("<{one}>")).collect::<Vec<_>>().join(", ") }),
             _ => format!("{name}: a cut, {by}"),
         });
+        ended.extend(slot("last_frame").map(|on| on.name));
         seen.push((name, shows));
     }
     lines
@@ -419,7 +433,7 @@ fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<
             (Some(at), ..) => shots[at].seconds = Some(seconds),
             // A picture stands as long as it's told to.
             (None, _, Some((true, _))) => continue,
-            (None, Some(held), made) if version.is_none() && !no_shot(held) && made.is_none_or(|(_, most)| from + seconds > most + 0.05) => shots.push(ShotAsked { shot: held.name.clone(), about: None, prompt: None, seconds: Some(seconds), follows: None, after: None }),
+            (None, Some(held), made) if version.is_none() && !no_shot(held) && made.is_none_or(|(_, most)| from + seconds > most + 0.05) => shots.push(ShotAsked { shot: held.name.clone(), about: None, prompt: None, seconds: Some(seconds), follows: None, after: None, picture: None }),
             (None, Some(held), Some((false, most))) => {
                 if from + seconds > most + 0.05 {
                     notes.push(format!("{} ends after {most:.1} s, as long as it is.", held.name));
@@ -477,6 +491,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                 None => drop(block.insert(words.field.clone(), prompt.into())),
             }
         }
+        let mut before_name = None;
         if let Some(follows) = shot.follows {
             let before_it = || {
                 let order: Vec<&str> = match &film {
@@ -492,6 +507,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                 let there = written.get(&of).is_some() || shots.iter().any(|shot| name_key(&as_name(&shot.shot)) == name_key(&of));
                 (there && name_key(&of) != name_key(&name)).then_some(of)
             });
+            before_name = known.clone();
             let now = block.get(&words.field).and_then(Value::as_str).or(said).unwrap_or_default().to_owned();
             match known {
                 None if follows != Follows::NewPlace => wrongs.push(wrong(at("after"), match &inner {
@@ -508,6 +524,29 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                     }
                 }
             }
+        }
+        if shot.follows == Some(Follows::Meets) && wrongs.is_empty() {
+            let picture = shot.picture.as_deref().map(bare).and_then(|name| written.get(name)).filter(|held| kind_of(held, lock, folder) == "image");
+            let (Some(picture), Some(before)) = (picture, before_name.as_ref()) else {
+                wrongs.push(wrong(at("picture"), format!("{name} meets the other shot at a picture. Make that with write_box first, kind image, and name it here.")));
+                continue;
+            };
+            // The one before ends on it, whether this call makes it or it's there already.
+            let held = written.get(before);
+            let now = nodes.get(before).and_then(|node| words_of(node, &words.field)).or_else(|| held?.get(&words.field)?.as_str()).unwrap_or_default();
+            let ends = format!("<last-frame:{}>\n{}", picture.name, without(now, &["last_frame"]));
+            let of = held.and_then(|held| held.get("tool")?.as_str()).unwrap_or(&tool.id).trim().to_owned();
+            let node = nodes.entry(before.clone()).or_insert_with(|| json!({ "rev": rev }));
+            if let Some(node) = node.as_object_mut() {
+                let block = node.entry(of).or_insert_with(|| json!({}));
+                block[&words.field] = ends.into();
+            }
+            if held.is_some() && !changed.contains(before) {
+                changed.push(before.clone());
+            }
+            let now = block.get(&words.field).and_then(Value::as_str).or(said).unwrap_or_default();
+            let begins = format!("<first-frame:{}>\n{}", picture.name, without(now, &FOLLOWING));
+            block.insert(words.field.clone(), begins.into());
         }
         // What goes on carries some of the shot before in, and has that much less room of its own.
         let carried = if shot.follows == Some(Follows::GoesOn) { CARRIED_S } else { 0.0 };
@@ -654,7 +693,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         node.insert("rev".into(), rev.into());
     }
     let chain = chain(played.iter().map(|name| {
-        let new = nodes.get(name).and_then(Value::as_object).and_then(|node| node.values().find_map(|block| block.get("prompt")?.as_str()));
+        let new = nodes.get(name).and_then(|node| words_of(node, "prompt"));
         (name.as_str(), new.or_else(|| written.get(name)?.get("prompt")?.as_str()).unwrap_or_default())
     }), &is_box);
     nodes.insert(timeline.clone(), Value::Object(node));

@@ -25,11 +25,12 @@ A shot is named by what happens in it, in two or three words, such as `Losing_co
 Each shot after the first says how it follows, with `follows` and `after`:
 
 - **goes_on:** the same take runs on, with its motion. For a scene that isn't cut. Its words begin with what was going on as the shot before ended.
-- **last_picture:** a cut that begins on the last picture of an earlier shot.
+- **last_picture:** it begins on the last picture of an earlier shot.
+- **meets:** two shots meet at a picture that you make first, with write_box from the people and the place in it, such as `Mara_at_the_door` from `<Mara>` and `<Hallway>`. The shot before ends on it and this one begins on it. It holds however often either is made anew, and both can be made at the same time. The way to take where a scene is planned in several shots. The movement begins afresh there, so let it come to rest in that moment.
 - **same_place:** a cut to another angle. Its words name the same `<Place>` and people.
 - **new_place:** the story goes somewhere else.
 
-One scene that runs on for two minutes is mostly goes_on, with a same_place now and then. In a story with several places, a new place opens wide, and coming back to one uses its `<Place>` again.
+One scene that runs on for two minutes is mostly goes_on, with a meets where it can come to rest, and a same_place now and then. In a story with several places, a new place opens wide, and coming back to one uses its `<Place>` again.
 
 ## 4. The words of a shot
 
