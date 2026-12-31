@@ -154,7 +154,7 @@ pub struct ResolvedRcSums {
     pub signer: String,
 }
 
-/// Shared rolling-RC index resolver for sync transports (`runtime::machine::rc_autoupdate`):
+/// Shared rolling-RC index resolver for sync transports (`cozy_runtime::machine::rc_autoupdate`):
 /// fetches `SHA256SUMS` (falling back to `.old`), fetches `SHA256SUMS.sigstore.jsonl` (falling
 /// back to `.old`), and verifies the bundle via `verify` (CL-9).
 pub fn resolve_rc_sums_with<E, Fetch, Verify>(

@@ -4,7 +4,7 @@ info:
   version: '1'
   description: |
     One machine's API on its pinned-TLS port (design/machine-http-api.md), served by Engine
-    (`crates/runtime/src/api/http.rs`) with the types of `api::machine`. Every request carries
+    (`crates/cozy-runtime/src/api/http.rs`) with the types of `api::machine`. Every request carries
     `authorization: Cozy-Cap <token>`, and a client names its computer in `cozy-client` (its host name, what Status says sent
     each run). Refusals are the error envelope. Unknown fields are ignored and a missing field reads as its empty value.
 

@@ -1,6 +1,6 @@
 //! The `ComputeMachine` abstraction behind [`crate::link::Link`]:
 //! - [`RemoteMachine`]: pinned-TLS HTTP/2 control + HTTP/1.1 bulk lanes via `machine_client`.
-//! - [`InProcessMachine`]: direct in-process adapter over `runtime::in_process::InProcessMachine`
+//! - [`InProcessMachine`]: direct in-process adapter over `cozy_runtime::in_process::InProcessMachine`
 //!   (no TLS, HTTP, or Cozy-Cap framing), ready for Slice 2 to run `local` in-process.
 use std::{
     future::Future,
@@ -629,19 +629,19 @@ async fn put(
     }
 }
 
-/// In-process local machine backed directly by [`runtime::in_process::InProcessMachine`].
+/// In-process local machine backed directly by [`cozy_runtime::in_process::InProcessMachine`].
 #[derive(Clone)]
 pub(crate) struct InProcessMachine {
-    inner: runtime::in_process::InProcessMachine,
+    inner: cozy_runtime::in_process::InProcessMachine,
 }
 
 impl InProcessMachine {
-    pub(crate) fn new(inner: runtime::in_process::InProcessMachine) -> Self {
+    pub(crate) fn new(inner: cozy_runtime::in_process::InProcessMachine) -> Self {
         Self { inner }
     }
 }
 
-fn map_in_process_error(error: runtime::in_process::InProcessError) -> MachineError {
+fn map_in_process_error(error: cozy_runtime::in_process::InProcessError) -> MachineError {
     MachineError::Refused {
         status: error.status,
         error: Box::new(error.error),
@@ -649,7 +649,7 @@ fn map_in_process_error(error: runtime::in_process::InProcessError) -> MachineEr
 }
 
 fn map_in_process_stream<T: 'static>(
-    stream: runtime::in_process::InProcessStream<T>,
+    stream: cozy_runtime::in_process::InProcessStream<T>,
 ) -> MachineStream<T> {
     Box::pin(stream.map_err(map_in_process_error))
 }
@@ -914,8 +914,8 @@ impl ComputeMachine for InProcessMachine {
     }
 }
 
-fn in_process_target(target: &OutputAt) -> runtime::in_process::OutputTarget {
-    runtime::in_process::OutputTarget {
+fn in_process_target(target: &OutputAt) -> cozy_runtime::in_process::OutputTarget {
+    cozy_runtime::in_process::OutputTarget {
         run: target.run.as_str().to_owned(),
         output: target.output.clone(),
         index: target.index,
@@ -923,7 +923,7 @@ fn in_process_target(target: &OutputAt) -> runtime::in_process::OutputTarget {
     }
 }
 
-fn into_output(output: runtime::in_process::InProcessOutput) -> Output {
+fn into_output(output: cozy_runtime::in_process::InProcessOutput) -> Output {
     Output {
         rev: output.rev,
         length: output.length,
@@ -1337,12 +1337,12 @@ pub(crate) mod tests {
 
     #[test]
     fn in_process_error_maps_to_machine_and_link_errors() {
-        let no_run = runtime::in_process::InProcessError::new(
+        let no_run = cozy_runtime::in_process::InProcessError::new(
             api::error::Error::not_found("run_not_found", "missing"),
         );
         assert!(matches!(LinkError::from(map_in_process_error(no_run)), LinkError::NoRun));
 
-        let moved = runtime::in_process::InProcessError::with_status(
+        let moved = cozy_runtime::in_process::InProcessError::with_status(
             412,
             api::error::Error::conflict("output_revision_moved", "moved"),
         );
@@ -1351,7 +1351,7 @@ pub(crate) mod tests {
             MachineError::Refused { status: 412, .. }
         ));
 
-        let internal = runtime::in_process::InProcessError::new(
+        let internal = cozy_runtime::in_process::InProcessError::new(
             api::error::Error::internal("boom", "broken"),
         );
         assert!(matches!(

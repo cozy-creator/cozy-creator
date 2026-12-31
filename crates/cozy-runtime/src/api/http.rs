@@ -4933,7 +4933,7 @@ mod tests {
     }
 
     /// Regression for `cl-1430`:
-    /// 1. `runtime::slowed::ran` called from an unscoped background thread (like NVML's
+    /// 1. `cozy_runtime::slowed::ran` called from an unscoped background thread (like NVML's
     ///    `Peak::watch` thread) on a sealed-vault worker must resolve the already-unlocked scope
     ///    owning `child_id` and record `gpu_throttled` on the run's root execution.
     /// 2. `origin::watched` must propagate `sealed_vault::current_scope()` into its 250 ms

@@ -31,7 +31,7 @@ cli.workspace = true
 gpu-worker = { path = "../gpu-worker" }
 mimalloc.workspace = true
 platform = { workspace = true, features = ["seams"] }
-runtime.workspace = true
+cozy-runtime.workspace = true
 strassen-kernels.workspace = true
 
 # Pure-Rust dynamic GPU loading (`dlopen` / `LoadLibrary` via `libloading`): zero compile-time

@@ -342,7 +342,9 @@ pub(super) fn shoot(api: &crate::api::Api, held: &mut super::written::Boxed) -> 
 
 /// `fields` of a box as `shoot` has them rendered.
 pub(super) fn shoot_fields(plan: Option<&Value>, callable: &::api::interface::Callable, fields: &mut serde_json::Map<String, Value>) {
-    if let (Some((words, seconds)), Some(goes)) = (plan.and_then(plain_shot), &callable.goes_on) {
+    if let (Some((words, seconds)), Some(goes)) = (plan.and_then(plain_shot), &callable.goes_on)
+        && fields.get(&goes.pickup).is_none_or(Value::is_null)
+    {
         fields.insert("prompt".into(), json!(words));
         fields.insert(goes.length.clone(), json!(seconds));
     }

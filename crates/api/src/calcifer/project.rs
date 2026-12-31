@@ -1297,7 +1297,7 @@ pub struct MainFile {
     pub metadata: Map<String, Value>,
 }
 
-/// Pick up from here: a take, by mention, and the frame its new part starts at. Never written to its box; the take it makes records it.
+/// Pick up from here: a take, by mention, and the frame its new part starts at: one render's own, or a draft's, as its `pickup`. The take it makes records it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Pickup {

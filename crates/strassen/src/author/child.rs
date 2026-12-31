@@ -1,5 +1,5 @@
 //! Asynchronous, eager, nonblocking child-operation dispatch (`cr-434` §8, `cl-1449`).
-//! Strictly `#![forbid(unsafe_code)]`, zero `tokio` / `gpu-worker` / `runtime` dependency.
+//! Strictly `#![forbid(unsafe_code)]`, zero `tokio` / `gpu-worker` / `cozy-runtime` dependency.
 
 #![forbid(unsafe_code)]
 
