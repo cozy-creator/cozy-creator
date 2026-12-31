@@ -2261,4 +2261,19 @@ mod tests {
             assert_eq!((keys.len(), plans[0].provenance.warnings.len()), (candidates.len(), 1));
         }
     }
+
+    /// What has no tool on the canvas is never offered, such as SAM 3.1, which only finds things in pictures, whatever the words ask for.
+    #[test]
+    fn a_package_without_a_tool_is_never_offered() {
+        assert!(api::builtins::find("sam3").is_some_and(|sam| sam.tools().is_empty()));
+        let tools = builtin_tools_with_cozy();
+        for kind in ["image", "video", "audio"] {
+            let catalog = crate::toolbox::build_tool_catalog(&tools, &sample_entries(), Some(kind));
+            for words in ["a boat", "find every bottle in <edit:shelf> and cut it out", "segment the man in a striped apron with sam3"] {
+                let offered = filter_candidate_tools(&catalog, kind, words, &[]);
+                assert!(!offered.iter().any(|tool| tool.package.contains("sam3")), "{kind}, {words}");
+                assert!(offered.iter().all(|offered| api::builtins::tool_of(&offered.id).is_some()), "{kind}, {words}");
+            }
+        }
+    }
 }
