@@ -35,7 +35,7 @@ pub use audio_vae::{
     EarVaeDecodeChunk, Magi2AudioDecoderKind, STABLE_AUDIO_OPEN_DEFAULT_CHUNK_LATENTS,
     STABLE_AUDIO_OPEN_DEFAULT_HALO_LATENTS, STABLE_AUDIO_OPEN_HOP_SAMPLES,
     STABLE_AUDIO_OPEN_PREVIEW_LATENT_FPS, STABLE_AUDIO_OPEN_SAMPLE_RATE, StableAudioOpenConfig,
-    decode_ear_vae_latents, decode_stable_audio_open_latents, ear_vae_rotary_cos_sin,
+    decode_ear_vae_latents, decode_stable_audio_open_latents, ear_vae_positions,
     fuse_weight_norm_dim0, load_audio_latent_stats, load_ear_vae_weights,
     load_stable_audio_open_decoder_weights, plan_ear_vae_decode_chunks,
     plan_stable_audio_decode_chunks, record_ear_vae_oobleck_decoder_ops,

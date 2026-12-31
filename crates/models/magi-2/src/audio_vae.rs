@@ -9,7 +9,7 @@
 //!    PyTorch `weight_norm` (`weight_g` + `weight_v`) fusion, and verbatim `441 / 512` Kaiser-sinc
 //!    resampling for Preview's `25.0` fps audio latents (`25 * 2048 = 51200 -> 44100` Hz).
 //!
-//! Reuses Strassen's existing `ops.snake_beta`, `ops.conv1d`, `ops.conv_transpose1d`, `ops.rope`,
+//! Reuses Strassen's existing `ops.snake_beta`, `ops.conv1d`, `ops.conv_transpose1d`, `ops.rope_pos`,
 //! and `ops.attention` primitives — zero Python!
 //!
 //! Verified verbatim against:
@@ -250,41 +250,18 @@ pub fn plan_ear_vae_decode_chunks(
     Ok(chunks)
 }
 
-/// Compute 1D rotary `(cos, sin)` tables `[seq_len, rotary_dim / 2]` matching
-/// `ear_vae.py::RotaryEmbedding` (`inv_freq = 1 / 10000^(2i / dim)`).
-pub fn ear_vae_rotary_cos_sin(seq_len: usize, rotary_dim: usize) -> Result<(HostTensor, HostTensor)> {
-    if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
-        return Err(Magi2Error::Shape(format!(
-            "EAR_VAE rotary_dim ({rotary_dim}) must be positive and even"
-        )));
-    }
-    let half = rotary_dim / 2;
-    let inv_freq: Vec<f32> = (0..half)
-        .map(|i| 1.0_f32 / 10_000.0_f32.powf((2 * i) as f32 / (rotary_dim as f32)))
-        .collect();
-    let mut cos = Vec::with_capacity(seq_len * half);
-    let mut sin = Vec::with_capacity(seq_len * half);
-    for t in 0..seq_len {
-        for &f in &inv_freq {
-            let ang = (t as f32) * f;
-            cos.push(ang.cos());
-            sin.push(ang.sin());
-        }
-    }
-    Ok((
-        HostTensor::from_f32(&cos, [seq_len, half])?,
-        HostTensor::from_f32(&sin, [seq_len, half])?,
-    ))
+/// The latents' positions `0..seq_len`; `ops.rope_pos` makes the angles of `ear_vae.py::RotaryEmbedding` from them.
+pub fn ear_vae_positions(seq_len: usize) -> Result<HostTensor> {
+    Ok(HostTensor::from_i32(&(0..seq_len as i32).collect::<Vec<_>>(), [seq_len])?)
 }
 
 /// Record the 2-layer 64-dim RoPE `ContinuousTransformer` preceding `OobleckDecoder` inside
-/// Strassen [`Ops<'g>`] (`z: [1, A, latent_dim]` F32, `cos/sin: [A, rotary_dim/2]` F32).
+/// Strassen [`Ops<'g>`] (`z: [1, A, latent_dim]` F32, `pos: [A]` I32).
 pub fn record_ear_vae_transformer_ops<'g>(
     ops: &Ops<'g>,
     cfg: &EarVaeConfig,
     z: Value<'g>,
-    cos: Value<'g>,
-    sin: Value<'g>,
+    pos: Value<'g>,
 ) -> strassen::prelude::Result<Value<'g>> {
     let shape = ops.shape(z)?;
     let (batch, seq_len, dim) = (shape[0], shape[1], shape[2]);
@@ -303,9 +280,9 @@ pub fn record_ear_vae_transformer_ops<'g>(
             let q = b.reshape(b.slice(qkv, 2, 0, dim)?, [batch, seq_len, heads, dh])?;
             let k = b.reshape(b.slice(qkv, 2, dim, dim)?, [batch, seq_len, heads, dh])?;
             let v = b.reshape(b.slice(qkv, 2, 2 * dim, dim)?, [batch, seq_len, heads, dh])?;
-            let q = b.rope(q, cos, sin, false, 10_000.0)?;
-            let k = b.rope(k, cos, sin, false, 10_000.0)?;
-            // In half precision, as the original does: no card kernel takes more here.
+            // Rotated in 32 bits, attended in half precision, as the original does.
+            let q = b.rope_pos(q, pos, cfg.rotary_dim, false, 10_000.0)?;
+            let k = b.rope_pos(k, pos, cfg.rotary_dim, false, 10_000.0)?;
             let [q, k, v] = [b.cast(q, DType::Fp16)?, b.cast(k, DType::Fp16)?, b.cast(v, DType::Fp16)?];
             let a = b.attention(q, &[(k, v)], &Attn::new(heads, heads, dh))?;
             let a = b.cast(a, DType::F32)?;
@@ -1105,7 +1082,7 @@ pub fn decode_ear_vae_latents(
         Some(st) => st.denormalize(latents_ac)?,
         None => latents_ac.to_vec(),
     };
-    let (cos_ht, sin_ht) = ear_vae_rotary_cos_sin(num_latents, cfg.rotary_dim)?;
+    let pos = ear_vae_positions(num_latents)?;
     let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
     let mut host = open_audio_session(engine, store, vram_cap_bytes)?;
 
@@ -1118,12 +1095,11 @@ pub fn decode_ear_vae_latents(
                 let z = req
                     .import(HostTensor::from_f32(&denorm, [1, num_latents, c])?)
                     .await?;
-                let c_t = req.import(cos_ht).await?;
-                let s_t = req.import(sin_ht).await?;
-                let inputs = vec![z, c_t, s_t];
+                let pos = req.import(pos).await?;
+                let inputs = vec![z, pos];
                 let h = req
                     .compute(&inputs, |ops, xs| {
-                        record_ear_vae_transformer_ops(ops, &cfg_tr, xs[0], xs[1], xs[2])
+                        record_ear_vae_transformer_ops(ops, &cfg_tr, xs[0], xs[1])
                     })
                     .await?;
                 let ht = req.readback(&h).await?;
@@ -1308,7 +1284,7 @@ mod tests {
         add_c1("decoder.layers.4", 2, 4, 7, false);
 
         let num_latents = 6;
-        let (cos_ht, sin_ht) = ear_vae_rotary_cos_sin(num_latents, cfg.rotary_dim).unwrap();
+        let pos = ear_vae_positions(num_latents).unwrap();
         let mut harness = LocalRunHarness::new();
         let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), store).unwrap();
         let (shape, samples) = {
@@ -1318,12 +1294,11 @@ mod tests {
                     let z = req
                         .import(HostTensor::from_f32(&vec![0.1; num_latents * 8], [1, num_latents, 8])?)
                         .await?;
-                    let c_t = req.import(cos_ht).await?;
-                    let s_t = req.import(sin_ht).await?;
-                    let inputs = vec![z, c_t, s_t];
+                    let pos = req.import(pos).await?;
+                    let inputs = vec![z, pos];
                     let y = req
                         .compute(&inputs, |ops, xs| {
-                            let h = record_ear_vae_transformer_ops(ops, &cfg, xs[0], xs[1], xs[2])?;
+                            let h = record_ear_vae_transformer_ops(ops, &cfg, xs[0], xs[1])?;
                             let h_t = ops.permute(h, &[0, 2, 1])?;
                             record_ear_vae_oobleck_decoder_ops(ops, &cfg, h_t)
                         })
