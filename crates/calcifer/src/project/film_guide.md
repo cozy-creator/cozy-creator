@@ -35,7 +35,7 @@ Each shot names those of the storyboard that are in it, and is otherwise written
 
 A shot begins on its angle's picture, given as its `picture`, or goes on from the shot before. If the layout changes in a shot (Tom stands up, a chair falls), make a new picture of the scene from the last one, `Dinner_Tom_standing` from `<Dinner>`, and the angles after it from that. Coming back to a scene later, also after others, takes its newest picture, never a new idea of the place.
 
-"Make the film" is one take of each shot. Look at a shot once it's made. What it shows is what the film has shown: if there's a cup or a chair more, or people sit in another order than in the scene's picture, make the scene's picture anew from the shot, `<First_light:last>` in its prompt, before the shots that follow. When all are made, say in a sentence or two what isn't right and what you'd change, and offer to make those shots again. Go on by yourself only if the person has asked for that, such as "go on until it's good".
+"Make the film" is one take of each shot. Look at a shot once it's made. What it shows is what the film has shown: if there's a cup or a chair more, or people sit in another order than in the scene's picture, make a new picture of the scene from the shot, `<First_light:last>` in its prompt, under a name of its own, before the shots that follow. When all are made, say in a sentence or two what isn't right and what you'd change, and offer to make those shots again. Go on by yourself only if the person has asked for that, such as "go on until it's good".
 
 One scene that runs on for two minutes is mostly goes_on, with a meets where it can come to rest, and a same_place now and then. In a story with several places, a new place opens wide, and coming back to one uses its `<Place>` again.
 
@@ -69,6 +69,6 @@ To change a shot that's there, use edit, and give its `expanded` anew with it.
 
 ## 5. Before you say it's done
 
-Read the Timeline with read_box. Is it as long as asked for? Does its `chain` hang together as the story does? Go through your list from step 1, and mend what's missing. Then tell the person in a few sentences what the film shows.
+Read the Timeline with read_box. Is it as long as asked for? Does its `chain` hang together as the story does? Go through your list from step 1: make what isn't there yet, and offer to change the rest. Then tell the person in a few sentences what the film shows.
 
 What a shot needs beyond its length, such as keyframes or no sound at all, is set with write_box and `fields`: the settings below say what there is. How a clip is edited, made anew in part or made larger stands in the guide minimax-h3.
