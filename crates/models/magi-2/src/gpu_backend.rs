@@ -1848,7 +1848,7 @@ mod cuda_impl {
             let slabs: Vec<_> = store.all_slab_layouts().into_iter().filter(|slab| head_range.contains(&slab.head)).collect();
             let bytes: Vec<_> = slabs.iter().map(|slab| slab.read_bytes).collect();
             let moe_layers = slabs.iter().map(|slab| slab.layer).collect::<BTreeSet<_>>().len();
-            let ram_left = per_rank_pinned_budget.saturating_sub(pinned_used);
+            let ram_left = per_rank_pinned_budget.saturating_sub(pinned_used).min(ThreeTierWeightBank::ram_left() / world_size as u64);
             let placed = place(&bytes, moe_layers, vram_weight_budget.saturating_sub(vram_used), ram_left);
 
             let mut found = BTreeMap::new();

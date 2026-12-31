@@ -719,6 +719,12 @@ impl ThreeTierWeightBank {
         })
     }
 
+    /// What the budget for page-locked RAM still has.
+    pub fn ram_left() -> u64 {
+        let budget = varena::global_pinned_host_budget();
+        budget.limit_bytes().saturating_sub(budget.used_bytes()) as u64
+    }
+
     /// Loads slabs onto the card. Returns those it had no room for.
     pub fn load_vram(&mut self, slabs: Vec<Slab>) -> Result<Vec<Slab>> {
         self.engine.bind_current_thread_context()?;
