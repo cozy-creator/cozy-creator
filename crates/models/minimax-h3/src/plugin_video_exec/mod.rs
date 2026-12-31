@@ -3424,6 +3424,7 @@ pub async fn execute_orbit_on_request(
                 ("backdrop".into(), json!(plan.backdrop.as_str())),
                 ("seam_psnr_db".into(), json!(seam_psnr_db)),
                 ("caption".into(), json!(plan.caption)),
+                ("prompt".into(), json!(h3_out.effective_prompt)),
             ])),
             ..Default::default()
         },

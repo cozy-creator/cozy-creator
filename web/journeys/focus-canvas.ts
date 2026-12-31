@@ -1067,7 +1067,7 @@ test("one more of an older take is asked for with its own words, a double click 
         if (!value || typeof value !== "object") return value
         const held = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, marked(inner)])) as Record<string, unknown>
         if (Array.isArray(held.versions)) held.versions = [1, 2, 3].map((number) => ({ ...(held.versions as { number: number }[]).find((take) => take.number === number), number, fields: { seed: 7, prompt: says(number) } }))
-        if (Array.isArray(held.takes)) held.takes = held.takes.map((take: { number: number }) => ("origin" in take ? { ...take, origin: "rendered", tool: "flux.3-klein/image", fields: { seed: 7, prompt: says(take.number) }, ...(take.number === 2 ? { request: { prompt: { text: "A green boat on flat water." }, aspect_ratio: "9:16", seed: 7 } } : {}) } : take))
+        if (Array.isArray(held.takes)) held.takes = held.takes.map((take: { number: number }) => ("origin" in take ? { ...take, origin: "rendered", tool: "flux.3-klein/image", fields: { seed: 7, prompt: says(take.number) }, ...(take.number === 2 ? { request: { prompt: { text: "A green boat on flat water." }, aspect_ratio: "9:16", seed: 7 }, prompt_read: "summary: A green boat, as its model wrote it." } : {}) } : take))
         if (held.name === "boat" && Array.isArray(held.prefixes) && !held.prefixes.some((take: { number: number }) => take.number === 3))
           held.prefixes = [...held.prefixes, { number: 3, id: "project-0123456789abcdef0123456789abcdef", prefix: "", run: 7, failure: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory." } }]
         return held
@@ -1154,7 +1154,7 @@ test("one more of an older take is asked for with its own words, a double click 
     await shots.snap(page, "take_in_full")
     // One that kept what its model was asked with shows that, to the word, and what nobody had set.
     await tile(2).click()
-    await expect(other.getByRole("group", { name: "The prompt in full" })).toHaveText("A green boat on flat water.")
+    await expect(other.getByRole("group", { name: "The prompt in full" })).toContainText("A green boat, as its model wrote it.")
     await expect(other.locator('[data-param="aspect_ratio"][data-by="expander"]')).toContainText("9:16")
     await expect(other.locator(".tw-prompt > p")).toHaveText("A green boat.")
     await shots.snap(page, "take_as_it_was_asked")
