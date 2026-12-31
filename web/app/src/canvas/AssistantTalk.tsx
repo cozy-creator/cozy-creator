@@ -18,7 +18,7 @@ import { lookedAt } from "./lookedAt"
 import { isGone, MadeCard } from "./MadeCard"
 import { MentionText } from "./MentionText"
 import { type NodeRecord, QUIET_RENDER } from "./state"
-import { Asked, CUT, Failed, type Talk, useAtEnd, useTalk, Waits } from "./Talk"
+import { Asked, CUT, Failed, OpenAsks, type Talk, useAtEnd, useTalk, Waits } from "./Talk"
 import { NOT_RESPONDING, useTakeNow } from "./TakeProgress"
 import { usePastedRanges } from "./usePastedRanges"
 import "./AssistantTalk.css"
@@ -136,6 +136,7 @@ function Said({ turns, talk, name, busy, onGoOn }: { turns: Turn[]; talk: Talk; 
               {words && <Markdown text={words} />}
               {turn.calls?.flatMap((call) => shown.get(call) ?? []).map((card) => <MadeCard key={`${card.box} ${card.take}`} {...card} ended={ended} />)}
               {asks && <Asks key={`${turn.id} ${asks.call}`} name={name} answer={turn.id} asks={asks} saying={saying === turn.id} changed={view.ui.asksAgain === asks.call} />}
+              <OpenAsks name={name} view={view} turn={turn} saying={saying} />
               {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
               {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.{again(turn)}</p>}
               {turn.failure && <Failed name={name} failure={turn.failure}>{again(turn)}</Failed>}

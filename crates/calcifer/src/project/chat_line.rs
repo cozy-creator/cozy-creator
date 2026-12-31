@@ -1,7 +1,7 @@
 //! What a person writes while their chat still answers (cl-1743): messages in line, each asked by itself once the answer before it is
-//! done. They're in the walk's record (`Owed::messages`), so no page need be open, and a restart goes on with them. Only a message's words
-//! are kept: what they mention is read as it's asked, as of one sent then. The write that asks it takes it out of the line, so it's asked
-//! once, and never lost between the two.
+//! done, or waits for a yes (cl-1946, `chat_work::asking_yes`). They're in the walk's record (`Owed::messages`), so no page need be open,
+//! and a restart goes on with them. Only a message's words are kept: what they mention is read as it's asked, as of one sent then. The write
+//! that asks it takes it out of the line, so it's asked once, and never lost between the two.
 //!
 //! Nothing is asked by itself past an answer that was stopped or failed, nor once the project was locked: then a person says so.
 use std::{
@@ -31,7 +31,7 @@ use super::{
     PLAN_CHANGED, Project, Terms, Walk,
     apply::RACED,
     begin, chat,
-    chat_work::{Working, runs},
+    chat_work::{self, Working, runs},
     folder::{Ask, Lock, Target, WalkFile},
     graph, jobs::Told, keep_job, keyed, new_key, planned, takes_held, unseen, vault, written,
 };
@@ -71,7 +71,7 @@ pub(crate) struct Message {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Goes {
-    /// Once the turn before it is answered, and all that answer called for is done.
+    /// Once the turn before it is answered, and all that answer called for is done or waits for a yes.
     #[default]
     Next,
     /// Once its person says so.
@@ -180,7 +180,7 @@ pub(super) fn going(lock: &Lock, id: &str) -> bool {
 /// None: it opens a conversation.
 fn before(lock: &Lock, name: &str, message: &Message) -> Option<Before> {
     let at = come_to(lock, name, message.after.as_deref()?, message.goes == Goes::Now);
-    if going(lock, &at) {
+    if going(lock, &at) && !chat_work::asking_yes(lock, &at) {
         return Some(Before::Going);
     }
     let Some(version) = lock.asset(name).and_then(|held| held.by_id(&at)) else { return Some(Before::Over(None)) };

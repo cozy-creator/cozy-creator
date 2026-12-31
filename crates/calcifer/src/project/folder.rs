@@ -1047,6 +1047,9 @@ pub(crate) struct Owed {
     /// The chats' answers whose calls of Cozy's own functions are being done (cl-1486), by the answer's id, until their model is asked on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub works: BTreeMap<String, super::chat_work::Work>,
+    /// What chats have asked their person and gone on without: each question, with its answer's id, until it's answered or needless (cl-1946).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<super::chat_work::Open>,
     /// The chats' answers whose conversations are being summed up ahead of the next question (cl-1543), by the answer's id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sums: BTreeMap<String, super::chat_fit::Sum>,
@@ -1157,6 +1160,7 @@ impl WalkFile {
         apart::<BTreeMap<u64, Option<Coming>>, Option<Coming>>(&mut saved, "/walk/runs", &mut unread);
         apart::<Vec<RunFile>, RunFile>(&mut saved, "/walk/landing", &mut unread);
         apart::<BTreeMap<String, super::chat_work::Work>, super::chat_work::Work>(&mut saved, "/walk/works", &mut unread);
+        apart::<Vec<super::chat_work::Open>, super::chat_work::Open>(&mut saved, "/walk/open", &mut unread);
         apart::<BTreeMap<String, super::chat_fit::Sum>, super::chat_fit::Sum>(&mut saved, "/walk/sums", &mut unread);
         apart::<Vec<super::chat_line::Message>, super::chat_line::Message>(&mut saved, "/walk/messages", &mut unread);
         let mut walk = Self::deserialize(&saved).ok()?;
@@ -1318,7 +1322,7 @@ fn is_zero_f(n: &f64) -> bool {
 
 impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
-        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty() && self.sums.is_empty() && self.messages.is_empty()
+        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty() && self.open.is_empty() && self.sums.is_empty() && self.messages.is_empty()
     }
 }
 
