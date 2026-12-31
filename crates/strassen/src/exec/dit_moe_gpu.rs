@@ -699,6 +699,25 @@ impl ThreeTierWeightBank {
         Ok(SlabWeightHandle::pinned_ram(slab_id, bytes.len()))
     }
 
+    /// Read a slab from the bank's disk straight into its page-locked place in host RAM.
+    pub fn read_pinned_ram_slab(
+        &mut self,
+        slab_id: u32,
+        disk_offset: u64,
+        byte_len: usize,
+    ) -> Result<SlabWeightHandle> {
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        let reader = self
+            .disk_reader
+            .as_ref()
+            .ok_or_else(|| Error::Weights("a slab for host RAM needs the bank's DirectSlabReader".into()))?;
+        let mut pinned = PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), byte_len.max(256))?;
+        reader.read_exact_at(disk_offset, &mut pinned.as_mut_slice()[..byte_len])?;
+        self.pinned_ram_slabs.insert(slab_id, pinned);
+        Ok(SlabWeightHandle::pinned_ram(slab_id, byte_len))
+    }
+
     /// Register a Tier-2 direct NVMe slab at `(disk_offset, byte_len)`.
     pub fn register_disk_slab(
         &mut self,

@@ -1008,33 +1008,33 @@ mod cuda_impl {
         }
     }
 
+    fn has_nvfp4(layout: &ExpertSlabLayout) -> bool {
+        [&layout.w_gate_up, &layout.w_down]
+            .iter()
+            .any(|m| m.encoding.as_ref().is_some_and(|e| e.scheme == "nvfp4"))
+    }
+
+    /// The slab's experts where the file has them.
+    fn stored_experts(layout: &ExpertSlabLayout) -> Result<Vec<MoeExpertSlabLayout>> {
+        (0..layout.expert_count)
+            .map(|local_e| {
+                Ok(MoeExpertSlabLayout {
+                    expert_index: layout.expert_start + local_e,
+                    gate_up: disk_matrix_layout_for_expert(&layout.w_gate_up, local_e)?,
+                    down: disk_matrix_layout_for_expert(&layout.w_down, local_e)?,
+                })
+            })
+            .collect()
+    }
+
     /// Repack an in-memory paired routed slab whose matrices use `nvfp4` so all scales are
     /// pre-tiled into cuBLASLt `cublas_128x4` order (`scale_is_row_major = false`) for Tier-0/1.
     fn maybe_retile_nvfp4_slab_for_resident(
         layout: &ExpertSlabLayout,
         raw_slab: Vec<u8>,
     ) -> Result<(Vec<u8>, Vec<MoeExpertSlabLayout>)> {
-        let gu_is_nvfp4 = layout
-            .w_gate_up
-            .encoding
-            .as_ref()
-            .is_some_and(|e| e.scheme == "nvfp4");
-        let dn_is_nvfp4 = layout
-            .w_down
-            .encoding
-            .as_ref()
-            .is_some_and(|e| e.scheme == "nvfp4");
-
-        if !gu_is_nvfp4 && !dn_is_nvfp4 {
-            let mut experts = Vec::with_capacity(layout.expert_count);
-            for local_e in 0..layout.expert_count {
-                experts.push(MoeExpertSlabLayout {
-                    expert_index: layout.expert_start + local_e,
-                    gate_up: disk_matrix_layout_for_expert(&layout.w_gate_up, local_e)?,
-                    down: disk_matrix_layout_for_expert(&layout.w_down, local_e)?,
-                });
-            }
-            return Ok((raw_slab, experts));
+        if !has_nvfp4(layout) {
+            return Ok((raw_slab, stored_experts(layout)?));
         }
 
         let mut packer = SlabPacker::new();
@@ -2004,6 +2004,19 @@ mod cuda_impl {
                             }
                         }
                     }
+                    ExpertSlabLocation::PinnedHostRam if !has_nvfp4(slab_layout) => {
+                        match routed_bank.read_pinned_ram_slab(
+                            slab_id,
+                            slab_layout.file_offset,
+                            slab_disk_bytes as usize,
+                        ) {
+                            Ok(slab) => {
+                                pinned_used = pinned_used.saturating_add(slab_disk_bytes);
+                                MoeExpertSlabBatch { slab, experts: stored_experts(slab_layout)? }
+                            }
+                            Err(_) => Self::make_disk_batch(&mut routed_bank, slab_id, slab_layout)?,
+                        }
+                    }
                     ExpertSlabLocation::PinnedHostRam => {
                         let raw = store.read_slab_bytes(slab_layout)?;
                         let (packed, experts) =
@@ -2090,18 +2103,7 @@ mod cuda_impl {
                 layout.file_offset,
                 layout.read_bytes as usize,
             );
-            let mut experts = Vec::with_capacity(layout.expert_count);
-            for local_e in 0..layout.expert_count {
-                experts.push(MoeExpertSlabLayout {
-                    expert_index: layout.expert_start + local_e,
-                    gate_up: disk_matrix_layout_for_expert(&layout.w_gate_up, local_e)?,
-                    down: disk_matrix_layout_for_expert(&layout.w_down, local_e)?,
-                });
-            }
-            Ok(MoeExpertSlabBatch {
-                slab: handle,
-                experts,
-            })
+            Ok(MoeExpertSlabBatch { slab: handle, experts: stored_experts(layout)? })
         }
 
         // --------------------------------------------------------------------
