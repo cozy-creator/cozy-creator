@@ -146,22 +146,6 @@ pub(super) fn looking(folder: &Folder, at: &LookedAt) -> Result<String, Error> {
     Ok(format!("[The person {}.]", said.join(" and ")))
 }
 
-/// The most boxes it's told of as a conversation begins.
-const NAMED: usize = 40;
-
-/// The names and kinds of the project's boxes, those used last first: once, as a conversation begins, as Qwen's own coding agent is told of a folder's
-/// files (https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/core/environmentContext.ts). Without that it made up people who had a box.
-pub(super) fn names(folder: &Folder) -> Result<String, Error> {
-    let read = folder.node_snapshot()?;
-    let boxes = functions::boxes_of(&read);
-    if boxes.is_empty() {
-        return Ok(String::new());
-    }
-    let named: Vec<String> = boxes.iter().take(NAMED).map(|held| format!("{} ({})", held.name, super::nodes::view(held, &read.lock, folder).kind)).collect();
-    let more = if boxes.len() > NAMED { format!(" and {} more", boxes.len() - NAMED) } else { String::new() };
-    Ok(format!("[The project's boxes: {}{more}]", named.join(", ")))
-}
-
 /// Whether chat `name` may do the render that `wants` describes, for the message that answer `answer` belongs to, without asking: it's the assistant's, a
 /// machine is ready, and with those it has started for it they aren't too many, or its person has said yes to takes of all these boxes already.
 pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &str, wants: &Wants) -> Result<bool, Error> {

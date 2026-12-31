@@ -2051,7 +2051,7 @@ fn the_assistant_writes_and_renders_without_asking_back() {
         assert_eq!(now().await["name"], "assistant");
         let (first, turn) = sent().remove(0);
         assert_eq!(turn.at.and_then(|at| at.box_id), Some(ids[0].clone()));
-        assert_eq!(turn.told, "[The project's boxes: shot_2 (image), shot_1 (image), chat (text)]\n[The person looks at <shot_1> and has chosen <shot_2>.]", "and nothing else that it didn't ask for");
+        assert_eq!(turn.told, "[The person looks at <shot_1> and has chosen <shot_2>.]", "and nothing else that it didn't ask for");
         // A second one waits for the first, and goes on from it.
         say("And add stars").await;
         let line = chat.project.folder.walk_now().unwrap().walk.messages;

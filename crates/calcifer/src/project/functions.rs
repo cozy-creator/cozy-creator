@@ -755,7 +755,7 @@ fn one(of: &str, field: &str, fields: &Map<String, Value>) -> Result<Value, Erro
 }
 
 /// The boxes of the canvas, those used last first.
-pub(super) fn boxes_of(read: &NodeSnapshot) -> Vec<&Boxed> {
+fn boxes_of(read: &NodeSnapshot) -> Vec<&Boxed> {
     let mut boxes: Vec<(usize, &Boxed)> = read.written.boxes.iter().filter(|held| held.id != assistant::ID).enumerate().collect();
     let used = |held: &Boxed| read.lock.asset(&held.name).and_then(|asset| asset.versions.iter().filter_map(|version| version.created_at_ms).max());
     // One without a take is new: it comes first.
