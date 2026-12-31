@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use super::{
     Project,
     chat::{self, Did},
-    chat_asked,
     chat_line::{self, Goes, Message},
     folder::{self, Folder, Lock},
     format::{self, NODE_KIND, TEXT},
@@ -42,8 +41,8 @@ const GONE: &str = " is gone";
 
 /// What it's told first, in place of a chat box's `functions::HERE` and `ABLE`. The same from one message to the next, so that what's saved of the
 /// conversation still fits.
-pub(super) const HERE: &str = "You are the assistant of a project in Cozy Creator, a program that makes pictures, videos, sound and words with AI models. The project is a canvas of boxes, each with a name. A box holds a picture, a video, a sound or words. One that makes something also has a tool, its settings, such as a prompt, and its takes: what it made so far. In a prompt, <name> stands for what the box of that name holds.";
-pub(super) const ABLE: &str = "You do what the person wants with your functions. A line before a message says what they look at as they write it: that's what \"this\" most likely means. They name a box as <Ferry> or in words of their own, such as \"the ferry\": find it in the list of boxes, or with list_boxes and look_at. Answer a question without changing anything.\n\nWrite a prompt as the person would, in one to four short, plain sentences: Cozy writes it out for the model by itself. It has to say everything, as the model sees nothing of this conversation: never \"as before\". Render a box as soon as it says what they want. When they say \"just make it\" or \"let me see first\", that holds from then on.\n\nYou can't rent machines or reach other projects, other files or Cozy's settings. Say only what your functions returned: never that something is done that they didn't tell you. Answer briefly, in their language.";
+pub(super) const HERE: &str = "You are the assistant of a project in Cozy Creator, a program that makes pictures, videos, sound and words with AI models. The project is a canvas of boxes, each with a name. One that makes something has a tool, a prompt, and takes: what it made so far. In a prompt, <name> stands for what the box of that name shows.";
+pub(super) const ABLE: &str = "Do what the person wants with your functions. They name a box in words of their own: find it in the list, read it, then change it. Answer a question without changing anything. Write a prompt in one to four plain sentences that say everything, as the model that draws sees nothing of this talk. Render a box once it says what they want, unless they want to see it first. Answer briefly, in their language.";
 
 fn found(written: &Written) -> Option<&Boxed> {
     written.boxes.iter().find(|held| held.id == ID)
@@ -194,8 +193,8 @@ pub(super) fn looking(folder: &Folder, at: &LookedAt) -> Result<String, Error> {
     Ok(format!("[As they write this, the person {}. \"This\" and \"it\" most likely mean that.]", said.join(" and ")))
 }
 
-/// Whether chat `name` may start `more` takes for the message that answer `answer` belongs to without asking: it's the assistant's, its person wrote
-/// that message, a machine is ready, and with those it has started for it they aren't too many.
+/// Whether chat `name` may start `more` takes for the message that answer `answer` belongs to without asking: it's the assistant's, a machine is
+/// ready, and with those it has started for it they aren't too many.
 pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &str, more: usize) -> Result<bool, Error> {
     if !is(&project.folder, name)? {
         return Ok(false);
@@ -204,7 +203,7 @@ pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &st
         let Some(line) = lock.asset(name).and_then(|held| Some(chat::line(held, held.by_id(answer)?).0)) else { return false };
         let Some(asked) = line.iter().position(|(_, turn)| turn.asks()) else { return false };
         let started: usize = line[..=asked].iter().flat_map(|(_, turn)| turn.did.values()).flat_map(|did: &Did| &did.made).map(|made| made.takes.len()).sum();
-        started + more <= UNASKED && chat::own_words(line[asked].0).is_some_and(|own| chat_asked::has_typed_words(&own))
+        started + more <= UNASKED
     })?;
     Ok(few && super::director_loop::ready_machine(api, project, &[])?.name.is_some())
 }

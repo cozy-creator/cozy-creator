@@ -42,7 +42,6 @@ use api::{
     ids::RunId,
     machine::Priority,
 };
-use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
@@ -54,7 +53,6 @@ use tokio::sync::{oneshot, watch};
 use super::{
     Doc, Project,
     chat::{Did, Turn},
-    chat_asked::{self, Asked},
     cutouts,
     db::DirectorTurnRow,
     director_chat::{
@@ -2936,95 +2934,29 @@ fn check_loop_timeline_diff(
 }
 
 enum LoopEditTxOutcome {
-    Applied(timeline_edit::AppliedTimelineEdit, Option<Timeline>),
+    Applied(timeline_edit::AppliedTimelineEdit),
     ValidationErrors(Vec<timeline_edit::TimelineValidationError>),
     ScopeRejected(String),
 }
 
-/// Apply validated `EditVideoTimelineArgs` inside a loop under the loop's single `message_undo_tag`,
-/// strictly honoring user-authored and locked continuity notes via `functions::timeline_takes` +
-/// `chat_asked::check_takes`.
-#[allow(clippy::too_many_arguments)]
+/// Apply validated `EditVideoTimelineArgs` inside a loop under the loop's single `message_undo_tag`.
 async fn apply_loop_timeline_edit(
     project: &Arc<Project>,
     box_id: &str,
     box_name: &str,
     state: &DirectorLoopState,
     parsed_args: &timeline_edit::EditVideoTimelineArgs,
-    own_notes: &mut timeline_edit::Notes,
     message_undo_tag: &str,
-    model: &dyn DirectorModel,
-    base_input: &Map<String, Value>,
-    cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Did, Error> {
-    let (live_name, note_takes, scope_err) = {
+    let live_name = {
         let _access = vault::admit_root(&project.root).await?;
         project.require_view()?;
         let (live_name, _, current_tl) = director_chat::current_box_by_id(project, box_id, box_name)?;
         if let Err(why) = check_loop_edit_scope(state, current_tl.as_ref(), &parsed_args.ops) {
-            (live_name, None, Some(why))
-        } else {
-            // Check continuity-note protection via `functions::timeline_takes` (treating approved
-            // shots' prompts as authorized by the loop grant while protecting user-authored notes!).
-            let own_shots: BTreeSet<String> = state.allowed_shots.iter().map(|s| name_key(s)).collect();
-            let own_prompts: BTreeMap<String, String> = current_tl
-                .as_ref()
-                .map(|tl| {
-                    tl.shots
-                        .iter()
-                        .filter(|s| own_shots.contains(&name_key(&s.id)))
-                        .map(|s| (name_key(&s.id), s.prompt.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let rendered = project
-                .folder
-                .reading_lock(|lock| director_chat::rendered_shots_of(lock, &live_name))?;
-            let takes = functions::timeline_takes(
-                &live_name,
-                current_tl.as_ref(),
-                &parsed_args.ops,
-                &own_shots,
-                &own_prompts,
-                own_notes,
-                &rendered,
-            );
-            (live_name, takes, None)
+            return Ok(Did::failed(why.clone(), why));
         }
+        live_name
     };
-
-    if let Some(why) = scope_err {
-        return Ok(Did::failed(why.clone(), why));
-    }
-
-    if let Some(takes) = note_takes {
-        // User-authored continuity note (or deleting a rendered shot) requires explicit user ask!
-        let run_check = |input: Map<String, Value>| {
-            async move {
-                let normalized = director_chat::normalize_input_for_ask(input);
-                model
-                    .raw_ask(normalized)
-                    .await
-                    .map(director_chat::normalize_ask_result)
-            }
-            .boxed()
-        };
-        let takes_slice = [&takes];
-        let verdict = tokio::select! {
-            biased;
-            () = wait_flag(cancel_rx) => Asked::No,
-            checked = chat_asked::check_takes(
-                base_input,
-                &[],
-                "",
-                &takes_slice,
-                &run_check,
-            ) => checked.ok().and_then(|v| v.into_iter().next()).unwrap_or(Asked::No),
-        };
-        if verdict != Asked::Yes {
-            return Ok(verdict.not_done(&takes, &[]));
-        }
-    }
 
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
@@ -3070,7 +3002,7 @@ async fn apply_loop_timeline_edit(
                             })?;
                             history::set_director_words(&applied.summary);
                             written.boxes[idx].set(VIDEO_TIMELINE, tl_value);
-                            Ok(LoopEditTxOutcome::Applied(applied, current_tl_now))
+                            Ok(LoopEditTxOutcome::Applied(applied))
                         }
                         Err(errs) => Ok(LoopEditTxOutcome::ValidationErrors(errs)),
                     }
@@ -3080,13 +3012,7 @@ async fn apply_loop_timeline_edit(
         .await;
 
     match outcome? {
-        LoopEditTxOutcome::Applied(applied, prior_tl) => {
-            let before = timeline_edit::notes(prior_tl.as_ref().and_then(|tl| tl.continuity.as_ref()));
-            own_notes.extend(
-                timeline_edit::notes(applied.timeline.continuity.as_ref())
-                    .into_iter()
-                    .filter(|(on, says)| before.get(on) != Some(says)),
-            );
+        LoopEditTxOutcome::Applied(applied) => {
             crate::events::project_changed(&project.folder.dir);
             Ok(Did {
                 output: applied.confirmation_json().to_string(),
@@ -3243,7 +3169,6 @@ async fn run_approved_loop(
         (msgs, ord, after)
     };
 
-    let mut own_notes = timeline_edit::Notes::new();
     let mut watch_entries: Vec<WatchHistoryEntry> = Vec::new();
     // Films that need no look before their shot is made again.
     let mut known_films: BTreeMap<String, Known> = {
@@ -3260,11 +3185,6 @@ async fn run_approved_loop(
     };
 
     let tools_payload = json!({ "functions": tools, "choice": "auto" });
-    let base_input = director_chat::build_qwen4_ask_input(DirectorModelRequest {
-        system: system_prompt.clone(),
-        tools: tools_payload.clone(),
-        messages: Vec::new(),
-    });
 
     for round in 0..max_rounds {
         let is_last_round = round + 1 == max_rounds;
@@ -3421,11 +3341,7 @@ async fn run_approved_loop(
                             &box_name,
                             state,
                             &parsed_args,
-                            &mut own_notes,
                             &message_undo_tag,
-                            model,
-                            &base_input,
-                            &mut cancel_rx,
                         )
                         .await?;
                         if !res.failed {
@@ -3938,11 +3854,7 @@ async fn run_approved_loop(
                                         &live_name,
                                         state,
                                         &edit_args,
-                                        &mut own_notes,
                                         &message_undo_tag,
-                                        model,
-                                        &base_input,
-                                        &mut cancel_rx,
                                     )
                                     .await?;
                                     if edit_did.failed {

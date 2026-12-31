@@ -1529,35 +1529,6 @@ fn laid_in_order(shots: &[WorkingShot], prior: &[Clip]) -> Vec<Clip> {
     clips
 }
 
-/// What the notes on a plan's continuity say, each by what it's on, and that in words: "the light", "Mara". Two may be of one name.
-pub(super) fn notes(ledger: Option<&ContinuityLedger>) -> Notes {
-    let Some(ledger) = ledger else { return BTreeMap::new() };
-    let room = &ledger.setting;
-    let of_room = [("place", &room.location), ("room", &room.room_geometry), ("light", &room.lighting), ("colors", &room.palette), ("sound around it", &room.audio_ambience)];
-    let props = room.props.iter().map(|prop| (("prop", prop.id.clone()), (prop.name.clone(), [prop.position.as_str(), &prop.state].join("; "))));
-    let people = ledger.entities.iter().map(|one| {
-        let side = one.blocking.screen_side.map(|side| format!("{side:?}")).unwrap_or_default();
-        (("entity", one.id.clone()), (one.name.clone(), [one.appearance.as_str(), &one.blocking.position, &side, &one.blocking.facing].join("; ")))
-    });
-    of_room.iter().map(|(on, says)| (("room", (*on).to_owned()), (format!("the {on}"), (*says).clone()))).chain(props).chain(people)
-        .filter(|(_, (_, says))| says.contains(char::is_alphanumeric)).collect()
-}
-
-/// What the notes that a chat wrote for one message say (`notes`).
-pub(super) type Notes = BTreeMap<(&'static str, String), (String, String)>;
-
-/// What of the notes on `current` `ops` write over or take away, but for what's in `own` as it stands: what each is on, in words.
-pub(super) fn notes_taken(current: &Timeline, ops: &[TimelineOp], own: &Notes) -> Vec<String> {
-    let mut ledger = current.continuity.clone();
-    for op in ops {
-        if let TimelineOp::UpdateContinuityLedger { patch } | TimelineOp::ReplacePlan { continuity_ledger: Some(patch), .. } = op {
-            ledger = Some(apply_continuity_patch(ledger, patch, &mut vec![]));
-        }
-    }
-    let after = notes(ledger.as_ref());
-    notes(current.continuity.as_ref()).into_iter().filter(|(on, says)| after.get(on) != Some(says) && own.get(on) != Some(says)).map(|(_, (name, _))| name).collect()
-}
-
 /// Core atomic applier + comprehensive multi-error validator.
 pub(super) fn apply_and_validate(
     args: &EditVideoTimelineArgs,
