@@ -62,6 +62,8 @@ pub(super) struct Model {
     /// The longest it's best to let a chat get, if that's less than it reads.
     target: Mutex<Option<u64>>,
     sums: Mutex<Sums>,
+    /// What each summary says beside that.
+    adds: Mutex<&'static str>,
     /// It takes its time over a question that says HOLD.
     pub(super) holds: Mutex<bool>,
     heard: Mutex<Vec<Heard>>,
@@ -88,7 +90,7 @@ fn facts<'a>(said: impl Iterator<Item = &'a str>) -> String {
 
 impl Model {
     fn new(limit: u64) -> Arc<Self> {
-        Arc::new(Self { limits: Mutex::new([(SMALL, limit), (LARGE, limit)].into()), card: Mutex::default(), target: Mutex::default(), sums: Mutex::default(), holds: Mutex::new(true), heard: Mutex::default() })
+        Arc::new(Self { limits: Mutex::new([(SMALL, limit), (LARGE, limit)].into()), card: Mutex::default(), target: Mutex::default(), sums: Mutex::default(), adds: Mutex::default(), holds: Mutex::new(true), heard: Mutex::default() })
     }
 
     fn reads(&self, function: &'static str, limit: u64) {
@@ -128,7 +130,7 @@ impl Model {
             (true, Sums::Cut) => ("The person said".into(), "length"),
             (true, Sums::NoMemory) => ("The person".into(), "capacity"),
             _ if asked.contains("HEAVY") => ("noted".into(), "capacity"),
-            (true, _) => (format!("The person told me these: {}.", facts(said())), "stop"),
+            (true, _) => (format!("The person told me these: {}.{}", facts(said()), self.adds.lock().unwrap()), "stop"),
             _ if asked.contains("RECALL") => (facts(said()), "stop"),
             _ => ("noted ".repeat(300).trim_end().to_owned(), "stop"),
         };
@@ -973,6 +975,8 @@ fn a_chat_with_a_deleted_picture_is_still_summed_up() {
         super::purge::purge(folder, super::now_ms() + super::purge::window_ms() + 1).unwrap();
         let (before, summaries) = (chat.model.heard().len(), chat.model.summaries());
         *chat.model.card.lock().unwrap() = Some(4_096);
+        // Its next summaries name the picture still, which would take it along.
+        *chat.model.adds.lock().unwrap() = " [file 1] shows the sky.";
         for _ in 0..2 {
             chat.asks("RECALL").await;
             let (_, _, answer, _, failure) = chat.shown("chat").await.pop().unwrap();

@@ -408,13 +408,17 @@ fn a_picture_deleted_for_good_leaves_the_chats() {
         assert_eq!((there(), both(&read()), deleted().await), ([true; 4], [true; 2], vec![]));
         assert!(timelines().contains(&lamp));
 
-        // An open page hears of it as the time ends, though no box changes then.
+        // An open page hears of the purge, though it read the project after the time was over: nothing else changes then.
         let hears = async || match super::model::told(&page.api, page.project.id.clone(), &folder.dir, false).await {
             api::calcifer::StreamEvent::ProjectChanged { state, .. } => state.map(|state| state.deleted_files),
             other => panic!("{other:?}"),
         };
+        folder.update_lock(|lock| {
+            let gone = lock.assets.iter_mut().filter(|(key, _)| key.contains(TOMBSTONE));
+            gone.for_each(|(_, held)| held.deleted_ms = Some(now_ms() - purge::window_ms() - 1));
+        }).unwrap();
         hears().await;
-        purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap();
+        purge::purge(folder, now_ms()).unwrap();
         copies::clear(&page.api, folder).unwrap();
         assert!(there() == [false, false, true, true] && !staged.exists(), "{:?}", there());
         assert_eq!(hears().await.unwrap().len(), 2);
