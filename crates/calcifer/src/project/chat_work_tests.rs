@@ -2325,9 +2325,9 @@ fn a_chat_plans_a_film() {
             ("plan_timeline", json!({"name": "Storm", "length_s": 60, "aspect_ratio": "9:16", "shots": two})),
             ("plan_timeline", json!({"name": "Storm", "length_s": 60, "aspect_ratio": "9:16", "shots": three})),
         ]).await;
-        // 57 seconds are nearly 60: each shot is made longer by the same part.
-        assert!(!did[0].failed && did[0].output.contains("The shots didn't add up to 60 seconds, so each was made longer") && did[0].output.contains("\"length_s\":60.0"), "{did:?}");
-        assert_eq!((did[1].failed, &*did[1].said, did[1].output.contains("add up")), (false, "Changed Storm: made Ship, changed Quay and Crane_at_dawn", false), "{did:?}");
+        // A shot that's longer than its model makes in one go already isn't made longer still: what's missing is asked for.
+        assert!(!did[0].failed && did[0].output.contains("The film lasts 57.0 seconds and not 60") && did[0].output.contains("add shots that last 3 seconds together"), "{did:?}");
+        assert_eq!((did[1].failed, &*did[1].said, did[1].output.contains("add up")), (false, "Changed Storm: made Ship", false), "{did:?}");
         let film = json!([{"video": "<Quay>", "out": 408}, {"video": "<Crane_at_dawn>", "out": 960}, {"video": "<Ship>", "out": 72}]);
         assert_eq!(chat.field("Storm", "tracks")[0]["clips"], film);
         assert_eq!(chat.field("Crane_at_dawn", "prompt"), "A crane falls, seen from <Quay:last>.");
@@ -2566,9 +2566,9 @@ fn a_shot_says_how_it_follows() {
         assert!(!even[0].failed && even[0].output.contains("so each was made longer") && !even[0].output.contains("The film lasts"), "{even:?}");
         assert!(chat.field("One", "duration_s").as_f64() == Some(15.0) && chat.field("Three", "duration_s").as_f64().unwrap() <= 14.0, "{even:?}");
         // Where that isn't enough, it's said how much more has to be shown, and asked for twice it comes to the same.
-        let three = json!([made("Low", "A quay.", json!({"seconds": 14})), made("Long", "A crane.", json!({"seconds": 16})), made("High", "A roof.", json!({"seconds": 10}))]);
-        let film = json!([{"clip": "Low", "seconds": 14}, {"clip": "Long", "seconds": 16}, {"clip": "High", "seconds": 10}]);
-        let lasts = |chat: &Chat| ["Low", "Long", "High"].map(|name| chat.field(name, "duration_s").as_f64().unwrap());
+        let three = json!([made("Low", "A quay.", json!({"seconds": 14})), made("Mid", "A crane.", json!({"seconds": 16})), made("High", "A roof.", json!({"seconds": 10}))]);
+        let film = json!([{"clip": "Low", "seconds": 14}, {"clip": "Mid", "seconds": 16}, {"clip": "High", "seconds": 10}]);
+        let lasts = |chat: &Chat| ["Low", "Mid", "High"].map(|name| chat.field(name, "duration_s").as_f64().unwrap());
         for call in [json!({"name": "Fifty", "length_s": 50, "shots": three}), json!({"name": "Fifty", "length_s": 50, "film": film})] {
             let fifty = chat.does("Fifty seconds", &[("plan_timeline", call)]).await;
             assert!(!fifty[0].failed && fifty[0].output.contains("The film lasts 46.0 seconds and not 50") && fifty[0].output.contains("add shots that last 4 seconds together"), "{fifty:?}");

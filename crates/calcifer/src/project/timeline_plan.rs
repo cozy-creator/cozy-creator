@@ -921,7 +921,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
             notes.push(format!("{name}'s `expanded` doesn't name {}, as its `prompt` does. Give it again with them.", gone.join(", ")));
         }
     }
-    if fit != 1.0 {
+    if fit != 1.0 && asked.length_s.zip(length).is_some_and(|(want, length)| (length - want).abs() <= near(want)) {
         notes.push(format!("The shots didn't add up to {} seconds, so each was made {}, by the same part or as far as its model goes.", asked.length_s.unwrap_or_default(), if fit > 1.0 { "longer" } else { "shorter" }));
     }
     Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
