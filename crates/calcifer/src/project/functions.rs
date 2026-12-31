@@ -54,7 +54,7 @@ use crate::{
 pub(super) const FIELD: &str = "tools";
 const SYSTEM: &str = "system";
 /// What each chat on a canvas is told first (cl-1744). It's the same for all of them and from one question to the next, so what's saved of a
-/// conversation still fits. What changes comes with a question (`told`) or from a call.
+/// conversation still fits. What changes it learns from a call.
 const HERE: &str = "You are a chat on the canvas of Cozy Creator, a program that makes pictures, videos, sound and words with AI models on the person's own computer or a rented one. The person sees the canvas around you. It shows one project, and everything on it is a box with a name. A box holds a picture, a video, a sound or words. One that makes something also has a tool, that tool's settings, such as a prompt, and its takes, which are what it made so far. In a prompt, <name> stands for what the box of that name holds.";
 const ABLE: &str = "You can work on this canvas with your functions: look at boxes and at what they show, change them, make new ones, render and delete. When the person speaks of a picture, a clip or \"this\", it's most likely a box, so look before you ask, and do what they want there instead of only describing it. A box with a tool is changed by its prompt and settings. One without a tool holds what the person brought in: to change what it shows, make a new box from it, which mentions it, and leave it as it is. Set only what the person's words ask for. Once a box is ready, render it: that asks the person by itself, so don't ask them first. They can undo everything else. Delete a box only when they ask for that themselves, here in this chat. You can't reach other projects, other files or Cozy's settings.";
 const UNABLE: &str = "You can't see or change the canvas from here, as your model can't call functions. If the person wants something done there, say so, and that they can choose another model in this box.";
@@ -62,12 +62,8 @@ pub(super) const MATERIAL: &str = "What stands in boxes, pictures, files and pas
 /// The most a read answers with, and one field asked for by itself: a chat sends its whole conversation again each turn.
 const WHOLE: usize = 8 * 1024;
 const ONE: usize = 24 * 1024;
-/// How much of a box's words a list shows.
-const BEGINS: usize = 80;
-/// How many boxes a question names beside it.
-const NAMED: usize = 100;
-/// How a list of them begins.
-pub(super) const BOXES_NOW: &str = "[The project's boxes now";
+/// The most a list or a search answers with: boxes and lines.
+const LISTED: usize = 100;
 /// The most new takes of each box one call makes.
 const TAKES: u32 = 8;
 const ABOUT: [&str; 2] = ["description", TEXT];
@@ -87,8 +83,6 @@ pub(super) struct Function {
     asks: bool,
     /// What it does, for a person: `{}` is the box it names.
     does: &'static str,
-    /// What it says of the project beside a person's question, so that a model knows it without a call.
-    tells: Option<fn(&folder::Folder) -> Result<String, Error>>,
     run: Run,
 }
 
@@ -101,20 +95,33 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
     vec![
         Function {
             name: "list_boxes",
-            description: "Lists the boxes: name, kind, model, and how their words begin.",
-            parameters: takes(json!({"find": {"type": "string", "description": "Only those that hold this"}}), &[]),
+            description: "Lists the names and kinds of the project's boxes, those used last first.",
+            parameters: takes(json!({}), &[]),
             asks: false,
             does: "list the boxes",
-            tells: Some(names_now),
-            run: |at, args| Box::pin(async move { list_boxes(at, args) }),
+            run: |at, _| Box::pin(async move { list_boxes(at) }),
+        },
+        Function {
+            name: "grep_search",
+            description: "Searches the names, kinds, models and words of all boxes. Case-insensitive.",
+            parameters: takes(json!({
+                "pattern": {"type": "string", "description": "The words to search for. a|b finds either"},
+                "limit": {"type": "integer", "minimum": 1, "description": "Only the first N matching lines"},
+            }), &["pattern"]),
+            asks: false,
+            does: "search the boxes",
+            run: |at, args| Box::pin(async move { grep_search(at, args) }),
         },
         Function {
             name: "read_box",
-            description: "Shows a box: its words, settings and takes.",
-            parameters: takes(json!({"name": name, "field": {"type": "string", "description": "Only this one"}}), &["name"]),
+            description: "Reads a box: its settings and takes, and below --- its words.",
+            parameters: takes(json!({
+                "name": name,
+                "offset": {"type": "integer", "minimum": 0, "description": "For long words: the line to start from, the first is 0"},
+                "limit": {"type": "integer", "minimum": 1, "description": "For long words: how many lines"},
+            }), &["name"]),
             asks: false,
             does: "read {}",
-            tells: None,
             run: |at, args| Box::pin(read_box(at, args)),
         },
         Function {
@@ -123,7 +130,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"name": name, "take": {"type": "integer", "minimum": 1, "description": "Left out: the approved one, else the newest"}}), &["name"]),
             asks: false,
             does: "look at {}",
-            tells: None,
             run: |at, args| Box::pin(async move { look_at(at, args) }),
         },
         Function {
@@ -132,7 +138,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"kind": kinds}), &[]),
             asks: false,
             does: "list the tools",
-            tells: None,
             run: |at, args| Box::pin(list_tools(at, args)),
         },
         Function {
@@ -141,12 +146,24 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"tool": {"type": "string", "description": "Its id"}, "field": {"type": "string", "description": "Only this one"}}), &["tool"]),
             asks: false,
             does: "read about a tool",
-            tells: None,
             run: |at, args| Box::pin(explain_tool(at, args)),
         },
         Function {
+            name: "edit",
+            description: "Replaces exact text in a box's words. Read the box before. Include enough context for one exact match.",
+            parameters: takes(json!({
+                "name": name,
+                "old_string": {"type": "string", "description": "The exact text to replace"},
+                "new_string": {"type": "string", "description": "The exact text to replace it with"},
+                "replace_all": {"type": "boolean", "description": "Replace all occurrences of old_string (default false)"},
+            }), &["name", "old_string", "new_string"]),
+            asks: false,
+            does: "change {}",
+            run: |at, args| Box::pin(edit(at, args)),
+        },
+        Function {
             name: "write_box",
-            description: "Makes a new box, or changes one. For a film use plan_timeline. Only what you give changes. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
+            description: "Makes a new box, or sets the model or the settings of one, or writes all its words anew. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
             parameters: takes(
                 json!({
                     "name": name,
@@ -159,7 +176,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             ),
             asks: false,
             does: "change {}",
-            tells: None,
             run: |at, args| Box::pin(write_box(at, args)),
         },
         Function {
@@ -168,7 +184,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: timeline_plan::parameters(),
             asks: false,
             does: "plan {}",
-            tells: None,
             run: |at, args| Box::pin(plan_timeline(at, args)),
         },
         Function {
@@ -177,7 +192,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"name": name}), &["name"]),
             asks: false,
             does: "delete {}",
-            tells: None,
             run: |at, args| Box::pin(delete_box(at, args)),
         },
         Function {
@@ -186,7 +200,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({}), &[]),
             asks: false,
             does: "undo the last change",
-            tells: None,
             run: |at, _| Box::pin(async move { undo(at) }),
         },
         Function {
@@ -201,7 +214,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             ),
             asks: true,
             does: "render",
-            tells: None,
             run: |at, args| Box::pin(render(at, args)),
         },
     ]
@@ -225,12 +237,6 @@ pub(super) fn read_only_tool_schemas() -> Vec<Value> {
             json!({ "name": name, "description": description, "parameters": parameters })
         })
         .collect()
-}
-
-/// What those of Cozy's functions a chat may call, `chosen`, say of the project beside a question.
-pub(super) fn told(folder: &folder::Folder, chosen: &BTreeSet<String>) -> Result<String, Error> {
-    let tells = FUNCTIONS.iter().filter(|function| chosen.contains(function.name)).filter_map(|function| function.tells);
-    Ok(tells.map(|tells| tells(folder)).collect::<Result<Vec<_>, _>>()?.join("\n"))
 }
 
 /// The functions `tools`, a chat box's field, lists: its app's own, written out.
@@ -390,7 +396,7 @@ pub(super) fn meant(name: &str, arguments: &Value) -> String {
 /// What a model reads of call `name` that failed by `error`: first that nothing came of it, if it was to change something.
 pub(super) fn failed(name: &str, error: &Error) -> String {
     match name {
-        "write_box" | "delete_box" | "plan_timeline" => format!("Not done: this call changed nothing. {}", error.message),
+        "edit" | "write_box" | "delete_box" | "plan_timeline" => format!("Not done: this call changed nothing. {}", error.message),
         _ => error.message.to_string(),
     }
 }
@@ -428,7 +434,7 @@ impl Doing {
                 let names: Vec<&str> = back.entries.iter().flat_map(|entry| &entry.names).map(String::as_str).collect();
                 let boxes = folder.reading_boxes(|written| names.iter().filter_map(|name| written.get(name)).map(|held| Made { box_id: held.id.clone(), name: held.name.clone(), takes: vec![] }).collect())?;
                 let lost = if back.lost.is_empty() { String::new() } else { format!(" What didn't come back: {}.", back.lost.join("; ")) };
-                let did = Did { output: format!("Taken back: {did_it}. The boxes are as they were before that, with the takes they had.{lost} Read a box again before you change it."), said: format!("Took back: {did_it}"), made: boxes, ..Did::default() };
+                let did = Did { output: format!("Taken back: {did_it}. The boxes are as they were before that, with the takes they had.{lost}"), said: format!("Took back: {did_it}"), made: boxes, ..Did::default() };
                 (kept.came)(Came::Did(did))
             };
             let back = history::taken_back(api, project, &chat, &edit, &with).await?;
@@ -513,7 +519,7 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
         match (job.state, job.number) {
             (JobState::Done, Some(number)) => format!("{} take {number} is done.", job.asset),
             (JobState::Done, None) => format!("{}: {}", job.asset, why().unwrap_or_else(|| "it was made already".into())),
-            (JobState::Canceled, _) => format!("{} was canceled. Don't start it again unless the person asks for it.", job.asset),
+            (JobState::Canceled, _) => format!("{} was canceled.", job.asset),
             _ => format!("{} didn't render: {}", job.asset, why().unwrap_or_else(|| "it was never sent".into())),
         }
     };
@@ -523,7 +529,7 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
     made.dedup();
     Ok(Some(match made.is_empty() {
         true => Did { made: of, ..Did::failed(lines.join("\n"), "Couldn't render") },
-        false => Did { output: format!("{}\nYou haven't seen them: look_at one before you say what it shows.", lines.join("\n")), said: format!("Rendered {}", history::listing(&made)), made: of, ..Did::default() },
+        false => Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), made: of, ..Did::default() },
     }))
 }
 
@@ -628,7 +634,7 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
             let (least, most) = (schema["minimum"].as_i64().unwrap_or(0), schema["maximum"].as_i64().unwrap_or(u32::MAX.into()));
             (!whole(given).is_some_and(|count| (least..=most).contains(&count))).then(|| format!("a whole number, {least} to {most}"))
         }
-        ("number", Value::Number(_)) => None,
+        ("number", Value::Number(_)) | ("boolean", Value::Bool(_)) => None,
         ("array", Value::Array(each)) => match each.is_empty() && schema["minItems"].as_u64().is_some_and(|least| least > 0) {
             true => Some("a list of one or more".into()),
             false => each.iter().find_map(|one| unfit(&schema["items"], one)).map(|what| format!("a list, each {what}")),
@@ -637,13 +643,17 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
         ("string", _) => Some("words".into()),
         ("integer", _) => Some("a whole number".into()),
         ("number", _) => Some("a number".into()),
+        ("boolean", _) => Some("true or false".into()),
         ("array", _) => Some("a list".into()),
         _ => Some("an object".into()),
     }
 }
 
-/// What `write_box` takes besides what a model is told of.
-static ALSO: LazyLock<Value> = LazyLock::new(|| json!({"text": {"type": "string"}, "description": {"type": "string"}, "approved": {"type": "integer", "minimum": 0}}));
+/// What a function takes besides what a model is told of.
+static ALSO: LazyLock<Value> = LazyLock::new(|| json!({
+    "write_box": {"text": {"type": "string"}, "description": {"type": "string"}, "approved": {"type": "integer", "minimum": 0}},
+    "read_box": {"field": {"type": "string"}},
+}));
 
 impl<'a> Args<'a> {
     /// `arguments`, held to the schema of `function` whoever wrote them.
@@ -651,7 +661,7 @@ impl<'a> Args<'a> {
         let given = object(arguments).ok_or_else(|| wrong(format!("{}: the arguments aren't a JSON object.", function.name)))?;
         let known = &function.parameters["properties"];
         for (key, value) in &given {
-            let Some(schema) = known.get(key.as_str()).or_else(|| (function.name == "write_box").then(|| ALSO.get(key.as_str()))?) else {
+            let Some(schema) = known.get(key.as_str()).or_else(|| ALSO.get(function.name)?.get(key.as_str())) else {
                 let hint = if function.name == "write_box" { " A tool's fields go in `fields`." } else { "" };
                 return Err(wrong(format!("{} takes no `{key}`.{hint}", function.name)));
             };
@@ -730,88 +740,80 @@ fn one(of: &str, field: &str, fields: &Map<String, Value>) -> Result<Value, Erro
     Ok(value.clone())
 }
 
-fn list_boxes(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
-    let find = args.words("find").unwrap_or_default().trim().to_lowercase();
-    let folder = &at.project.folder;
-    let read = folder.node_snapshot()?;
-    let (mut boxes, mut size, mut more) = (vec![], 0, 0);
-    for boxed in &read.written.boxes {
-        let view = nodes::view(boxed, &read.lock, folder);
-        let words = words_of(&view);
-        if !find.is_empty() && ![&view.name, &view.kind, view.tool.as_deref().unwrap_or_default(), words, &view.description].iter().any(|held| held.to_lowercase().contains(&find)) {
-            continue;
-        }
-        let begins = begins(words);
-        let mut row = json!({"name": view.name, "kind": view.kind, "takes": read.lock.asset(&view.name).map_or(0, |held| held.succeeded_versions().count())});
-        if let Some(tool) = &view.tool {
-            row["tool"] = json!(tool);
-        }
-        if !begins.is_empty() {
-            row["begins"] = json!(begins);
-        }
-        if let Some(holds) = found(words, &find) {
-            row["holds"] = json!(holds);
-        }
-        if at.chat().is_some_and(|chat| name_key(chat) == name_key(&view.name)) {
-            row["this_chat"] = json!(true);
-        }
-        size += row.to_string().len() + 1;
-        if size <= WHOLE { boxes.push(row) } else { more += 1 }
-    }
-    let mut said = json!({"boxes": boxes});
-    if more > 0 {
-        said["more"] = json!(format!("{more} more. Say what to find to see them."));
-    }
-    let output = match (boxes_none(&said), find.is_empty()) {
-        (true, true) => "The project has no boxes.".to_owned(),
-        (true, false) => format!("No box holds {find:?}."),
-        _ => said.to_string(),
-    };
-    Ok(Doing::read(output, if find.is_empty() { "Listed the boxes".into() } else { "Searched the boxes".into() }))
+/// The boxes of the canvas, those used last first.
+fn boxes_of(read: &NodeSnapshot) -> Vec<&Boxed> {
+    let mut boxes: Vec<(usize, &Boxed)> = read.written.boxes.iter().filter(|held| held.id != assistant::ID).enumerate().collect();
+    let used = |held: &Boxed| read.lock.asset(&held.name).and_then(|asset| asset.versions.iter().filter_map(|version| version.created_at_ms).max());
+    boxes.sort_by_cached_key(|(at, held)| std::cmp::Reverse((used(held), *at)));
+    boxes.into_iter().map(|(_, held)| held).collect()
 }
 
-/// Each box's name and kind.
-fn names_now(folder: &folder::Folder) -> Result<String, Error> {
-    let read = folder.node_snapshot()?;
-    let boxes = &read.written.boxes;
-    let named = boxes.iter().take(NAMED).map(|boxed| format!("{} ({})", boxed.name, nodes::view(boxed, &read.lock, folder).kind)).collect::<Vec<_>>().join(", ");
-    let more = match boxes.len().saturating_sub(NAMED) {
+fn list_boxes(at: &At<'_>) -> Result<Doing, Error> {
+    let read = at.project.folder.node_snapshot()?;
+    let boxes = boxes_of(&read);
+    let lines: Vec<String> = boxes.iter().take(LISTED).map(|held| format!("{} ({})", held.name, nodes::view(held, &read.lock, &at.project.folder).kind)).collect();
+    let more = match boxes.len().saturating_sub(LISTED) {
         0 => String::new(),
-        more => format!(", and {more} more that list_boxes lists"),
+        more => format!("\n---\n[{more} boxes truncated] ..."),
     };
-    Ok(format!("{BOXES_NOW}: {named}{more}]"))
+    let output = if boxes.is_empty() { "The project has no boxes.".to_owned() } else { format!("Listed {} box(es):\n---\n{}{more}", boxes.len(), lines.join("\n")) };
+    Ok(Doing::read(output, "Listed the boxes".into()))
+}
+
+/// How much of a long line a search shows on each side of what it found, in characters.
+const AROUND: usize = 120;
+
+fn grep_search(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let pattern = args.words("pattern").unwrap_or_default().trim();
+    let finds: Vec<String> = pattern.split('|').map(|find| find.trim().to_lowercase()).filter(|find| !find.is_empty()).collect();
+    if finds.is_empty() {
+        return Err(wrong("grep_search: say `pattern`."));
+    }
+    let limit = args.count("limit").map_or(LISTED, |limit| (limit as usize).min(LISTED));
+    let read = at.project.folder.node_snapshot()?;
+    let (boxes, mut found, mut total) = (boxes_of(&read), vec![], 0);
+    for held in &boxes {
+        let view = nodes::view(held, &read.lock, &at.project.folder);
+        let (words, about) = (words_of(&view), format!("{} {} {}", view.name, view.kind, view.tool.as_deref().unwrap_or_default()));
+        let mut lines: Vec<String> = words.lines().enumerate().filter_map(|(n, line)| Some(format!("L{}: {}", n + 1, around(line, &finds)?))).collect();
+        if !view.description.trim().is_empty() && view.description != words {
+            lines.extend(around(&view.description, &finds).map(|line| format!("description: {line}")));
+        }
+        let named = finds.iter().any(|find| about.to_lowercase().contains(find));
+        if lines.is_empty() && !named {
+            continue;
+        }
+        let matches = lines.len().max(1);
+        if total < limit {
+            lines.truncate(limit - total);
+            found.push(std::iter::once(format!("Box: {} ({})", view.name, view.kind)).chain(lines).collect::<Vec<_>>().join("\n"));
+        }
+        total += matches;
+    }
+    let output = match total {
+        0 => format!("No matches found for pattern \"{pattern}\" in the {} boxes.", boxes.len()),
+        n => {
+            let more = if n > limit { format!("\n[{} matches truncated] ...", n - limit) } else { String::new() };
+            format!("Found {n} {} for pattern \"{pattern}\" in the {} boxes:\n---\n{}\n---{more}", if n == 1 { "match" } else { "matches" }, boxes.len(), found.join("\n---\n"))
+        }
+    };
+    Ok(Doing::read(output, "Searched the boxes".into()))
+}
+
+/// `line`, if it holds one of `finds`, which are in lower case: of a long one, what stands around the first of them.
+fn around(line: &str, finds: &[String]) -> Option<String> {
+    let line = line.trim();
+    let low = line.to_lowercase();
+    let at = finds.iter().filter_map(|find| low.find(find)).min()?;
+    // Lower case can be longer than what's written: it's only about where.
+    let (from, to) = (line.floor_char_boundary(at.saturating_sub(AROUND)), line.floor_char_boundary(at + 2 * AROUND));
+    Some(format!("{}{}{}", if from > 0 { "…" } else { "" }, &line[from..to], if to < line.len() { "…" } else { "" }))
 }
 
 /// A box's own words, else its prompt, else its description.
 pub(super) fn words_of(view: &nodes::View) -> &str {
     let prompt = view.fields.get("prompt").and_then(Value::as_str);
     [view.text.as_deref(), prompt, Some(&view.description)].into_iter().flatten().find(|words| !words.trim().is_empty()).unwrap_or_default()
-}
-
-/// Where `words` hold `find`, in lower case, if that's further on than they're shown.
-fn found(words: &str, find: &str) -> Option<String> {
-    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let at = line.to_lowercase().find(find).filter(|at| *at > 0 && at + find.len() > BEGINS)?;
-    let from = line.floor_char_boundary(at.saturating_sub(BEGINS / 2));
-    Some(format!("…{}", begins(&line[from..])))
-}
-
-/// How `words` begin, on one line.
-pub(super) fn begins(words: &str) -> String {
-    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let end = line.floor_char_boundary(BEGINS);
-    if end < line.len() { format!("{}…", &line[..end]) } else { line }
-}
-
-/// How `words` end, on one line.
-fn ends(words: &str) -> String {
-    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let from = line.ceil_char_boundary(line.len().saturating_sub(BEGINS));
-    if from > 0 { format!("…{}", &line[from..]) } else { line }
-}
-
-fn boxes_none(said: &Value) -> bool {
-    said["boxes"].as_array().is_some_and(Vec::is_empty)
 }
 
 /// The name, id and digest of the box `named` names.
@@ -870,8 +872,24 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         said.insert("in_films".into(), films.into_iter().map(|(film, clips)| (film, json!(clips))).collect::<Map<_, _>>().into());
     }
     fields.retain(|field, value| ABOUT.contains(&field.as_str()) || set.contains_key(field) || named(field) || (field == node::LORAS && *value != json!([])));
+    // Its words stand below the rest just as they are, so that `edit` finds them.
+    let words = [TEXT, "prompt"].iter().find(|field| fields.get(**field).and_then(Value::as_str).is_some_and(|words| !words.trim().is_empty()));
+    let words = words.and_then(|field| fields.remove(*field)).and_then(|words| words.as_str().map(str::to_owned)).unwrap_or_default();
     let (output, _) = cut(said, "fields", fields, "read_box with its name and one of these as `field`.");
+    let output = format!("{output}\n---\n{}", lines_of(&words, args.count("offset"), args.count("limit")));
     Ok(Doing { did: Did { output, said: format!("Read {name}"), saw: Some(saw), ..Did::default() }, asks: None, then: Then::Read })
+}
+
+/// `words` from line `offset` on, `limit` of them, and no more than one read answers with.
+fn lines_of(words: &str, offset: Option<u32>, limit: Option<u32>) -> String {
+    let lines: Vec<&str> = words.lines().collect();
+    let from = (offset.unwrap_or_default() as usize).min(lines.len());
+    let asked = lines[from..].iter().take(limit.map_or(usize::MAX, |limit| limit as usize)).copied().collect::<Vec<_>>();
+    let shown = asked.join("\n");
+    let end = shown.floor_char_boundary(ONE);
+    let part = if asked.len() < lines.len() { format!("Showing lines {}-{} of {} total lines.\n\n---\n\n", from + 1, from + asked.len(), lines.len()) } else { String::new() };
+    let more = if end < shown.len() { format!("\n[{} characters truncated] ...", shown[end..].chars().count()) } else { String::new() };
+    format!("{part}{}{more}", &shown[..end])
 }
 
 /// A take as a chat reads of it: nothing of where its file is.
@@ -1046,15 +1064,42 @@ fn unnamed<'a>(fields: Option<&Value>, boxes: impl Iterator<Item = &'a str>) -> 
         if key == graph::SELF || boxes.iter().any(|name| name_key(name) == key) {
             continue;
         }
-        boxes.sort_by_key(|name| graph::edits(&key, &name_key(name)));
-        let closest = boxes.iter().take(3).map(|name| format!("<{name}>")).collect::<Vec<_>>().join(", ");
-        notes += &format!("\n<{written}> names no box. Words that aren't a box's name go without < >. The closest boxes: {closest}.");
+        notes += &format!("\n<{written}> names no box.");
     }
     notes
 }
 
 fn lines(said: &[Said]) -> String {
     said.iter().map(|said| if said.path.is_empty() { said.message.clone() } else { format!("{}: {}", said.path, said.message) }).collect::<Vec<_>>().join("\n")
+}
+
+/// As Qwen's own coding agent edits a file: https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/tools/edit.ts
+async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let named = args.name("name")?;
+    not_own(at, named, "change")?;
+    let (old, new) = (args.words("old_string").unwrap_or_default(), args.words("new_string").unwrap_or_default());
+    let read = at.project.folder.node_snapshot()?;
+    let (name, _) = nodes::named(&read.written, named)?;
+    let held = read.written.get(&name).expect("a box just named");
+    let own = |field: &str| held.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let field = if own("tool").trim().is_empty() { TEXT } else { "prompt" };
+    let (now, etag) = (own(field), held.etag());
+    drop(read);
+    let occurrences = if old.is_empty() { usize::from(now.trim().is_empty()) } else { now.matches(old).count() };
+    let words = match occurrences {
+        0 => return Err(wrong(format!("Failed to edit, 0 occurrences found for old_string in {name}. No edits made. The exact text in old_string was not found. Use read_box to verify."))),
+        1 if old.is_empty() => new.to_owned(),
+        n if n > 1 && args.given.get("replace_all") != Some(&Value::Bool(true)) => return Err(wrong(format!("Failed to edit. Found {n} occurrences for old_string in {name} but replace_all was not enabled."))),
+        _ => now.replace(old, new),
+    };
+    let given = if field == TEXT { json!({ "name": name, TEXT: words }) } else { json!({ "name": name, "fields": { "prompt": words } }) };
+    let args = Args { of: "write_box", given: given.as_object().cloned().unwrap_or_default() };
+    let doing = write_box(at, &args).await?;
+    // Somebody was at it in the very moment: it's done again, on what stands there now.
+    if boxed(at.project, &name)?.2 != etag {
+        return Err(Error::new(Kind::Conflict, apply::RACED, format!("{name} changed while this was worked out.")));
+    }
+    Ok(doing)
 }
 
 async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
@@ -1220,18 +1265,6 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     let changed = changed.join(", ");
     let mut notes = [answer.warnings.as_slice(), &answer.notes, &answer.kept].iter().filter(|said| !said.is_empty()).map(|said| format!("\n{}", lines(said))).collect::<String>();
     notes += &unnamed;
-    for (film, clips) in at.project.folder.reading_boxes(|written| timeline_plan::films_of(written, &name))? {
-        notes += &format!("\nIn the film {film}, whose clips are in this order: {}.", clips.join(", "));
-    }
-    if made && with.is_some() && at.chat().is_some() {
-        notes += "\nIt isn't rendered yet.";
-    }
-    // Words a model copies can be cut short on the way here: it's told how far they came.
-    for about in ABOUT {
-        if let Some(words) = args.words(about).filter(|words| !words.trim().is_empty()) {
-            notes += &format!("\nThe {about} you gave has {} characters and ends: {}", words.chars().count(), ends(words));
-        }
-    }
     if !made && answer.nodes.first().is_none_or(|node| node.did == "unchanged") {
         return Ok(Doing::read(format!("{name} is like that already, so nothing changed.{notes}"), format!("Left {name} as it was")));
     }
@@ -1285,11 +1318,7 @@ async fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         n => format!(" with {n} takes"),
     };
     let said = format!("Deleted {name}, {} {} box{takes}", if matches!(&*view.kind, "image" | "audio" | "edit") { "an" } else { "a" }, view.kind);
-    let held = match begins(words_of(&view)) {
-        words if words.is_empty() => String::new(),
-        words => format!(" It held: {words}"),
-    };
-    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, then: Then::Delete { name, id, etag } })
+    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back."), said, ..Did::default() }, asks: None, then: Then::Delete { name, id, etag } })
 }
 
 fn undo(at: &At<'_>) -> Result<Doing, Error> {

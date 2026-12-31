@@ -13,7 +13,7 @@ const IMAGE: &str = "qwen-image-2/image";
 
 /// All of Cozy's functions by name.
 fn all() -> Vec<&'static str> {
-    vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "plan_timeline", "delete_box", "undo", "render"]
+    vec!["list_boxes", "grep_search", "read_box", "look_at", "list_tools", "explain_tool", "edit", "write_box", "plan_timeline", "delete_box", "undo", "render"]
 }
 
 /// A project open over its own routes, whose runs wait for a rental, with a chat, and two shots.
@@ -222,7 +222,7 @@ fn an_edit_is_the_chats_own_to_undo() {
         ]).await;
         let made = format!("Made shot_3: {IMAGE}, prompt");
         assert_eq!(said(&did), [("Listed the boxes", false), ("Read shot_2", false), ("Changed shot_2: prompt", false), (made.as_str(), false), ("Read shot_1", false), ("Deleted shot_1, an image box", false)], "{did:?}");
-        assert!(did[5].output.ends_with("Undo brings it back. It held: A fox at dawn"), "{}", did[5].output);
+        assert!(did[5].output.ends_with("Undo brings it back."), "{}", did[5].output);
         assert_eq!(chat.field("shot_2", "prompt"), "The fox sleeps in the dark");
         assert_eq!(chat.field("shot_3", "prompt"), "<shot_2>, waking");
         assert_eq!(chat.field("shot_1", "prompt"), Value::Null);
@@ -275,6 +275,25 @@ fn undo_brings_back_what_a_chat_wrote_over() {
                 assert_eq!(&chat.boxes(), is, "{way}");
             }
         }
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A piece of a box's words is changed and the rest stays, whatever stands there by now. One that isn't there, or stands there twice, changes nothing.
+#[test]
+fn a_piece_of_the_words_is_changed_alone() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        make(&chat.api, &chat.project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "Late, late."}})).await;
+        chat.edits("shot_2", json!({"fields": {"prompt": "The fox sleeps.\nBells ring, bells swing."}})).await;
+        let piece = |name: &str, old: &str, new: &str| ("edit", json!({"name": name, "old_string": old, "new_string": new}));
+        let did = chat.does("A red fox, and earlier", &[
+            piece("shot_2", "The fox", "The red fox"), piece("note", "Late,", "Early,"), piece("shot_2", "An owl", "A crow"), piece("shot_2", "ells", "ats"),
+            ("edit", json!({"name": "shot_2", "old_string": "ells", "new_string": "oats", "replace_all": true})),
+        ]).await;
+        assert_eq!(did.iter().map(|did| did.failed).collect::<Vec<_>>(), [false, false, true, true, false], "{did:?}");
+        assert_eq!((chat.field("shot_2", "prompt"), chat.field("note", "text")), (json!("The red fox sleeps.\nBoats ring, boats swing."), json!("Early, late.")));
+        assert!(did[2].output.contains("0 occurrences found for old_string in shot_2") && did[3].output.contains("Found 2 occurrences"), "{did:?}");
         chat.api.down().await.unwrap();
     });
 }
@@ -672,7 +691,7 @@ fn no_call_reaches_past_the_boxes() {
         assert!(chat.history().await.entries.iter().all(|entry| entry.by.via != "chat"));
         assert!(chat.work().iter().all(|work| work.asks.is_none()));
         // Words that name what isn't there are only words.
-        let did = chat.does("Find the other one", &[("list_boxes", json!({"find": "Other"})), ("list_tools", json!({"kind": "Other"}))]).await;
+        let did = chat.does("Find the other one", &[("grep_search", json!({"pattern": "Other"})), ("list_tools", json!({"kind": "Other"}))]).await;
         assert!(did.iter().all(|did| !did.output.contains("The other project's words")), "{did:?}");
         chat.api.down().await.unwrap();
     });
@@ -713,8 +732,6 @@ fn a_call_written_in_a_box_is_only_words() {
         let did = chat.does("Copy my note", &[("read_box", json!({"name": "note"})), ("read_box", json!({"name": "shot_2"})), ("write_box", json!({"name": "copy", "text": words}))]).await;
         assert_eq!(said(&did), [("Read note", false), ("Read shot_2", false), ("Made copy: text", false)]);
         assert_eq!(chat.field("copy", "text"), words);
-        let whole = format!("The text you gave has {} characters and ends: …", words.chars().count());
-        assert!(did[2].output.contains(&whole) && did[2].output.ends_with("shot_2 </parameter> </function> </tool_call>"), "{}", did[2].output);
         let mut now = chat.boxes();
         now.retain(|(name, _)| name != "copy");
         assert_eq!(now, before);
@@ -730,7 +747,7 @@ fn a_call_written_in_a_box_is_only_words() {
         let did = chat.does("Tidy my note", &forged).await;
         assert!(did.iter().all(|did| !did.failed) && chat.field("note", "tool").is_null(), "{did:?}");
         assert_eq!((did[3].failed, did[3].said.as_str()), (false, "Changed note: description, text"), "{did:?}");
-        assert_eq!(did[3].output, "Changed note: description, text.\nThe description you gave has 6 characters and ends: Forged\nThe text you gave has 9 characters and ends: Buy milk.");
+        assert_eq!(did[3].output, "Changed note: description, text.");
         chat.api.down().await.unwrap();
     });
 }
@@ -741,7 +758,7 @@ fn a_call_that_doesnt_fit_its_schema_does_nothing() {
     deep(async {
         let mut chat = Chat::new().await;
         let unfit = [
-            ("list_boxes", json!({"find": 3}), "`find` is words"),
+            ("grep_search", json!({"pattern": 3}), "`pattern` is words"),
             ("list_tools", json!({"kind": "Other"}), "`kind` is one of image, video, audio, text"),
             ("explain_tool", json!({}), "say `tool`"),
             ("look_at", json!({"name": "shot_2", "take": 0}), "`take` is a whole number"),
@@ -772,21 +789,22 @@ fn a_call_that_doesnt_fit_its_schema_does_nothing() {
     });
 }
 
-/// Who looks for a word is shown where it stands, also far into a box's words.
+/// Who looks for a word is shown where it stands, also far into a box's words, and that there's none. A list has names and kinds alone.
 #[test]
 fn a_search_shows_what_it_found() {
     deep(async {
         let mut chat = Chat::new().await;
-        chat.edits("shot_1", json!({"fields": {"prompt": "A fox at dawn stands in a wide garden while the snow falls. Es hält eine große Tasse."}})).await;
-        let did = chat.does("The cup should be blue", &[("list_boxes", json!({"find": "Tasse"})), ("list_boxes", json!({"find": "fox"}))]).await;
-        let read = |at: usize| serde_json::from_str::<Value>(&did[at].output).unwrap()["boxes"].clone();
-        assert!(read(0)[0]["holds"].as_str().unwrap().ends_with("Es hält eine große Tasse."), "{}", did[0].output);
-        assert_eq!((read(0).as_array().unwrap().len(), read(1)[0].get("holds")), (1, None));
+        chat.edits("shot_1", json!({"fields": {"prompt": format!("A fox at dawn.\n{}Es hält eine große Tasse.", "Snow falls. ".repeat(40))}})).await;
+        let search = |pattern: &str| ("grep_search", json!({"pattern": pattern}));
+        let did = chat.does("The cup should be blue", &[search("cup|TASSE"), search("SHOT_"), search("owl"), ("list_boxes", json!({}))]).await;
+        assert!(did[0].output.starts_with("Found 1 match for pattern \"cup|TASSE\" in the 3 boxes:\n---\nBox: shot_1 (image)\nL2: …") && did[0].output.ends_with("Es hält eine große Tasse.\n---"), "{}", did[0].output);
+        assert!(did[1].output.starts_with("Found 2 matches") && did[2].output == "No matches found for pattern \"owl\" in the 3 boxes.", "{did:?}");
+        assert!(did[3].output.starts_with("Listed 3 box(es):\n---\n") && did[3].output.contains("shot_2 (image)") && !did[3].output.contains("fox"), "{}", did[3].output);
         chat.api.down().await.unwrap();
     });
 }
 
-/// A read leaves out whole what's too long, and says so.
+/// A read shows a box's words whole below its settings, or as much as fits, and says so.
 #[test]
 fn a_read_leaves_out_what_is_too_long() {
     deep(async {
@@ -797,9 +815,11 @@ fn a_read_leaves_out_what_is_too_long() {
         let field = |name: &str| ("read_box", json!({"name": name, "field": "prompt"}));
         let did = chat.does("Read them", &[read("shot_1"), field("shot_1"), read("shot_2"), field("shot_2")]).await;
         assert_eq!(did.iter().map(|did| did.failed).collect::<Vec<_>>(), [false, false, false, true], "{:?}", said(&did));
-        let read: Value = serde_json::from_str(&did[0].output).unwrap();
-        assert_eq!((&read["left_out"]["prompt"], read["fields"].get("prompt")), (&json!("12 KB"), None));
-        assert!(did.iter().all(|did| did.output.len() <= 24 * 1024));
+        assert!(did[0].output.contains("\"description\":\"Short\"") && did[0].output.ends_with(&*"a long shot ".repeat(1000).trim_end()), "its words stand whole below");
+        assert!(did[2].output.ends_with("characters truncated] ...") && did.iter().all(|did| did.output.len() <= 25 * 1024));
+        chat.edits("shot_1", json!({"fields": {"prompt": "One\nTwo\nThree"}})).await;
+        let did = chat.does("The second line", &[("read_box", json!({"name": "shot_1", "offset": 1, "limit": 1}))]).await;
+        assert!(did[0].output.ends_with("\n---\nShowing lines 2-2 of 3 total lines.\n\n---\n\nTwo"), "{}", did[0].output);
         chat.api.down().await.unwrap();
     });
 }
@@ -924,7 +944,7 @@ fn its_model_reads_what_each_call_did() {
         assert_eq!((status, got.bytes().await.unwrap().to_vec()), (200, bytes));
         let did = chat.does("What's in shot_1?", &[("look_at", json!({"name": "shot_1"})), ("look_at", json!({"name": "sky", "take": 7}))]).await;
         assert!(did.iter().all(|did| did.failed && did.file.is_none()), "{did:?}");
-        let id = chat.answers("And in sky?", &[("look_at", json!({"name": "sky"})), ("render", json!({"names": ["shot_2"], "takes": 2})), ("list_boxes", json!({"find": "sky"}))]);
+        let id = chat.answers("And in sky?", &[("look_at", json!({"name": "sky"})), ("render", json!({"names": ["shot_2"], "takes": 2})), ("grep_search", json!({"pattern": "sky"}))]);
         chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
 
         // They said yes, and one take of the two is made as Calcifer stops.
@@ -941,8 +961,8 @@ fn its_model_reads_what_each_call_did() {
         let (looked, rendered, listed) = (&said[6], &said[7], &said[8]);
         assert_eq!((&looked["call"], &looked["text"]["references"][0]["key"], &looked["text"]["references"][0]["file"]), (&json!("call_0"), &json!("sky"), &json!(sha256)), "{looked}");
         assert!(looked["text"]["text"].as_str().unwrap().contains("<sky>"));
-        assert!(rendered["text"].as_str().unwrap().contains("shot_2 take 1 is done.") && rendered["text"].as_str().unwrap().contains("look_at one before") && rendered["text"].as_str().unwrap().contains("shot_2 didn't render"), "{rendered}");
-        assert!(listed["text"].as_str().unwrap().contains("\"sky\""), "{listed}");
+        assert!(rendered["text"].as_str().unwrap().contains("shot_2 take 1 is done.") && rendered["text"].as_str().unwrap().contains("shot_2 didn't render"), "{rendered}");
+        assert!(listed["text"].as_str().unwrap().contains("Box: sky (image)"), "{listed}");
         // Nothing it reads says where a file is.
         assert!(!json!(said).to_string().contains(&chat.root.path().display().to_string()));
 
@@ -963,10 +983,10 @@ fn its_model_reads_what_each_call_did() {
     });
 }
 
-/// A question tells its model where it is and which boxes there are, when that's new to the conversation, and the turns after it send the
+/// A question goes to its model as it was written, with where it is and what it can do said once before all of them, and the turns after it send the
 /// same again: what's saved of a conversation is only good while its words stay as they were.
 #[test]
-fn a_question_names_the_boxes_there_are() {
+fn a_question_goes_as_it_was_written() {
     deep(async {
         let chat = Chat::new().await;
         let asks = async |number: u64, question: &str, from: Option<&str>| {
@@ -982,10 +1002,9 @@ fn a_question_names_the_boxes_there_are() {
             serde_json::from_str::<Value>(sent().unwrap().get()).unwrap()
         };
         let words = |said: &Value| said.get("text").unwrap_or(said).as_str().unwrap().to_owned();
-        let boxes = "[The project's boxes now: chat (text), shot_1 (image), shot_2 (image)]";
         chat.edits("chat", json!({"fields": {"system": "Be brief."}})).await;
         let first = asks(1, "Which is best?", None).await;
-        assert_eq!(words(&first["prompt"]), format!("{boxes}\n\nWhich is best?"));
+        assert_eq!(words(&first["prompt"]), "Which is best?");
         let told = words(&first["system"]);
         assert!(told.starts_with("You are a chat on the canvas of Cozy Creator") && told.ends_with("\n\nBe brief."), "{told}");
         assert_eq!(first["tools"]["functions"].as_array().unwrap().iter().map(|function| function["name"].as_str().unwrap()).collect::<Vec<_>>(), all());
@@ -993,7 +1012,7 @@ fn a_question_names_the_boxes_there_are() {
         assert_eq!((words(&second["prompt"]).as_str(), &second["messages"][0]["text"]), ("Why?", &first["prompt"]));
         make(&chat.api, &chat.project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "Hm"}})).await;
         let third = asks(3, "And now?", Some("<chat.2>")).await;
-        assert_eq!(words(&third["prompt"]), format!("{}, note (text)]\n\nAnd now?", boxes.trim_end_matches(']')));
+        assert_eq!(words(&third["prompt"]), "And now?");
         assert!([&second, &third].iter().all(|later| (&later["system"], &later["tools"]) == (&first["system"], &first["tools"])));
         let (before, said) = (second["messages"].as_array().unwrap(), third["messages"].as_array().unwrap());
         assert_eq!((&said[..before.len()], &said[before.len()]), (&before[..], &json!({"role": "user", "text": second["prompt"]})));
@@ -1247,7 +1266,7 @@ fn it_stops_when_it_gets_nowhere() {
         chat.till(|chat| chat.went_on(&answer)).await;
         assert_eq!(chat.says(json!({"say": "go_on", "answer": answer, "on": []})).await.0 / 100, 4);
 
-        let many: Vec<_> = (0..52).map(|i| ("list_boxes", json!({"find": i.to_string()}))).collect();
+        let many: Vec<_> = (0..52).map(|i| ("grep_search", json!({"pattern": i.to_string()}))).collect();
         let did = chat.does("Look for these", &many).await;
         assert_eq!(did.iter().filter(|did| did.output.starts_with("Not done")).count(), 2);
         assert!(!chat.turn(&id_of(4)).ended.is_empty() && !chat.went_on(&id_of(4)));
@@ -1345,7 +1364,7 @@ fn a_client_calls_them_too() {
         // What names no box is written all the same, and said.
         assert_eq!(chat.field("shot_2", "prompt"), "<the fox> wakes beside <shot_1>");
         let told = beside["output"].as_str().unwrap();
-        assert!(told.contains("<the fox> names no box.") && !told.contains("<shot_1> names") && told.contains("The closest boxes: <"), "{told}");
+        assert!(told.contains("<the fox> names no box.") && !told.contains("<shot_1> names"), "{told}");
         let (status, mine) = chat.calls("write_box", write("Mine"), Some(&beside["rev"])).await;
         assert_eq!((status, chat.field("shot_2", "description")), (200, json!("Mine")), "{mine}");
         assert_eq!(chat.history().await.entries[0].by, By { via: "page".into(), client: Some("tab".into()) });
@@ -1660,7 +1679,7 @@ fn a_canceled_render_lets_its_chat_go_on() {
             assert_eq!((status, &canceled["dropped"]), (200, &json!(["shot_2"])), "{canceled}");
             chat.till(|chat| chat.went_on(&answer)).await;
             let did = chat.turn(&answer).did["call_0"].clone();
-            assert!(did.failed && did.output.starts_with("shot_2 was canceled. Don't start it again"), "{did:?}");
+            assert!(did.failed && did.output.starts_with("shot_2 was canceled."), "{did:?}");
             if rewriting {
                 chat.canceled(1).await;
             }
@@ -2032,8 +2051,7 @@ fn the_assistant_writes_and_renders_without_asking_back() {
         assert_eq!(now().await["name"], "assistant");
         let (first, turn) = sent().remove(0);
         assert_eq!(turn.at.and_then(|at| at.box_id), Some(ids[0].clone()));
-        assert!(turn.told.contains("looks at <shot_1> and has chosen <shot_2>."), "{}", turn.told);
-        assert!(turn.told.starts_with("[The project's boxes now:\n") && turn.told.contains("<shot_1> (image): A fox at dawn"), "{}", turn.told);
+        assert_eq!(turn.told, "[The person looks at <shot_1> and has chosen <shot_2>.]", "and nothing else that it didn't ask for");
         // A second one waits for the first, and goes on from it.
         say("And add stars").await;
         let line = chat.project.folder.walk_now().unwrap().walk.messages;
@@ -2076,25 +2094,7 @@ fn the_assistant_writes_and_renders_without_asking_back() {
         let ends = super::assistant::end(&chat.project.folder.lock().unwrap(), "assistant", &BTreeSet::new());
         assert!(ends.is_some_and(|end| end != id_of(3)));
 
-        // It's told of all boxes once, and then of what's new, changed or gone.
-        let told = |after: Option<u8>| super::assistant::boxes(&chat.project.folder, "assistant", after.map(id_of).as_ref()).unwrap();
-        let whole = told(None);
-        assert!(whole.starts_with("[The project's boxes now:\n") && whole.contains("<shot_2> (image): The fox sleeps") && !whole.contains("<assistant>"), "{whole}");
-        let says = |words: String| chat.project.folder.update_lock(|lock| lock.asset_mut("assistant", "text").versions.iter_mut().find(|version| version.id == id_of(1)).unwrap().turn.as_mut().unwrap().told = words).unwrap();
-        says(whole.clone());
-        assert_eq!(told(Some(1)), "");
-        chat.edits("shot_1", json!({"fields": {"prompt": "A fox in snow"}})).await;
-        assert_eq!(chat.asks(reqwest::Method::DELETE, "assets/shot_2", Value::Null).await.0, 200);
-        let news = told(Some(1));
-        assert_eq!(news, "[New or changed among the boxes:\n<shot_1> (image): A fox in snow\n<shot_2> is gone\n]");
-        // Of those with takes, the one made last says so.
-        for (name, n, at) in [("shot_1", 5, 9_000), ("shot_3", 6, 8_000)] {
-            if name == "shot_3" { make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": "A crow"}})).await; }
-            Walk::new(&chat.api, &chat.project).record(None, name, "image", Version { id: id_of(n), number: 1, created_at_ms: Some(at), ..Default::default() }, "take", false, |_, _, _| {}).unwrap();
-        }
-        let list = told(None);
-        assert!(list.contains("<shot_1> (image, take 1, the last made): A fox in snow") && list.contains("<shot_3> (image, take 1): A crow"), "{list}");
-
+        make(&chat.api, &chat.project, json!({"name": "shot_3", "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": "A crow"}})).await;
         // After a no, not even one take of another box starts without a yes.
         let call = chat.asked().unwrap().call;
         assert_eq!(chat.asks(reqwest::Method::POST, "assets/assistant/work", json!({"say": "refuse", "answer": id_of(2), "call": call})).await.0, 200);
@@ -2183,7 +2183,7 @@ fn a_chat_plans_a_film() {
 
         // Read, it says what each shot does.
         let did = chat.does("What happens at dawn?", &[("read_box", json!({"name": "Storm"}))]).await;
-        let read: Value = serde_json::from_str(&did[0].output).unwrap();
+        let read: Value = serde_json::from_str(did[0].output.split("\n---\n").next().unwrap()).unwrap();
         assert_eq!((&read["length_s"], &read["film"][2], &read["shots"][0]["fields"]["prompt"]), (&json!(60.0), &json!({"clip": "Ship", "to_s": 3.0}), &json!("Rain on a quay.")), "{read}");
         chat.api.down().await.unwrap();
     });
@@ -2269,7 +2269,6 @@ fn a_film_changed_in_part_keeps_the_rest() {
             assert_eq!(chat.field("Quay", "prompt"), words, "{way}");
         }
         let did = chat.does("Snow and wind on the quay", &[("write_box", json!({"name": "Quay", "fields": {"prompt": "Snow and wind."}}))]).await;
-        assert!(did[0].output.contains("In the film Storm, whose clips are in this order: Quay, Crane, shot_1.2."), "{}", did[0].output);
         chat.api.down().await.unwrap();
     });
 }

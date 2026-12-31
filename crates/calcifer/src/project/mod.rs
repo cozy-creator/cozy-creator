@@ -9148,12 +9148,11 @@ impl Walk {
                     turn.pasted = pasted.to_vec();
                     turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks(), doc.assets[i].id == assistant::ID);
                     if turn.asks() {
-                        let is_assistant = doc.assets[i].id == assistant::ID && !turn.functions.is_empty();
-                        let told = if is_assistant { String::new() } else { functions::told(self.folder(), &turn.functions)? };
-                        let boxes = if is_assistant { assistant::boxes(self.folder(), &name, turn.after.as_ref())? } else { String::new() };
                         let looks = turn.at.as_ref().map(|at| assistant::looking(self.folder(), at)).transpose()?.unwrap_or_default();
-                        let looks = [boxes, looks].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
-                        chat::tells(&now, &name, prompt, &mut input, &mut turn, told, looks);
+                        if !looks.is_empty() {
+                            turn.told = looks;
+                            input.insert(prompt.to_owned(), turn.question());
+                        }
                     }
                     // A range cut for this question is a file of the project's from here, as later turns send it again.
                     for file in turn.files().filter(|file| !now.files.contains_key(*file)) {

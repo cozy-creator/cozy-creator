@@ -200,7 +200,7 @@ impl Chat {
         rental(&api, root.path());
         project.folder.set_machines(&["rental".into()]).unwrap();
         // An app's own of their names stand in for Cozy's here, which weigh more than most of what's said.
-        let functions: Vec<Value> = ["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "plan_timeline", "delete_box", "undo", "render"].map(|name| json!({"name": name})).into();
+        let functions: Vec<Value> = ["list_boxes", "grep_search", "read_box", "look_at", "list_tools", "explain_tool", "edit", "write_box", "plan_timeline", "delete_box", "undo", "render"].map(|name| json!({"name": name})).into();
         make(&api, &project, json!({"name": "chat", "exact": true, "kind": "text", "tool": tool, "fields": {"system": "Be brief.", "tools": {"functions": functions}}})).await;
         Self::open(root, api, project, Model::new(limit)).await
     }

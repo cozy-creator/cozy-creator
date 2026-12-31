@@ -43,7 +43,7 @@ pub(crate) struct Turn {
     /// What of its words was pasted (`Runs::pasted`). `prompt` has it marked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pasted: Vec<(u32, u32)>,
-    /// What its model was told of the project before that (`functions::told`), when that was new to the conversation. Sent again as it
+    /// What its model was told of what its person was looking at (`assistant::looking`). Sent again as it
     /// was, as all of a conversation is, or what's saved of it would be read again.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub told: String,
@@ -147,11 +147,10 @@ impl Did {
 
     /// Its words as the model reads them, with its file as a question's mention gives one.
     pub(crate) fn text(&self) -> Value {
-        let again = if self.again { "\n\nYou called this already and it said the same. Do something else, or answer the person." } else { "" };
         match &self.file {
-            None => json!(format!("{}{again}", self.output)),
+            None => json!(self.output),
             Some(file) => json!({
-                "text": format!("{}{again}\n<{}>", self.output, file.name),
+                "text": format!("{}\n<{}>", self.output, file.name),
                 "references": [{"key": file.name, "type": file.kind, "file": file.sha256, "description": "", "role": "reference"}],
             }),
         }
@@ -534,20 +533,6 @@ pub(crate) fn view(folder: &Folder, lock: &Lock, name: &str, after: &str, return
     view.of.extend(came.iter().map(|_| String::new()));
     view.messages.extend(came);
     Ok(view)
-}
-
-/// `turn` of box `name`, told before its question what boxes there are (`told`), unless the conversation says that already, and `now`, which is of
-/// this question alone.
-pub(crate) fn tells(lock: &Lock, name: &str, prompt: &str, payload: &mut Map<String, Value>, turn: &mut Turn, told: String, now: String) {
-    let held = lock.asset(name);
-    let before = held.zip(turn.after.as_ref()).and_then(|(held, after)| Some(line(held, held.by_id(after)?).0)).unwrap_or_default();
-    let last = before.iter().find(|(_, turn)| turn.told.starts_with(super::functions::BOXES_NOW));
-    let told = if last.is_some_and(|(_, turn)| turn.told.starts_with(&told)) { String::new() } else { told };
-    let told = [told, now].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
-    if !told.is_empty() {
-        turn.told = told;
-        payload.insert(prompt.to_owned(), turn.question());
-    }
 }
 
 /// Why `run`'s answer ends before its model was done: someone stopped it, it reached its longest answer or longest conversation, or the
