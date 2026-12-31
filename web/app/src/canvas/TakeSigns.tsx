@@ -4,6 +4,7 @@ import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import { UpscaleSign } from "./card/UpscaleSign"
+import { lookupTool } from "./autoRoute"
 import { useCompare } from "./CompareTakes"
 import { useCanvasStore } from "./context"
 import { actionsOn, upscales } from "./finished"
@@ -28,12 +29,19 @@ export function TakeSigns({ name, view, crop }: { name: string; view: NodeRecord
   const compare = useCompare(view, number)
   if (!shown || !view.asset || !layer?.overlay) return null
   const upscale = take?.id ? actionsOn(view, tools).find((action) => upscales(action.tool)) : undefined
+  const video = view.asset.kind === "video"
   const saves = downloadable(shown) && store.projectId
   return createPortal(
     <div className="take-signs canvas-control" role="toolbar" aria-label={number === undefined ? `What to do with ${name}` : `What to do with take ${number}`}>
       {view.asset.tool && (
-        <button type="button" title="Write what changes, from this take on" onClick={() => store.beginImageEdit(name)}>
+        <button type="button" title={video ? "Write what changes in this clip" : "Write what changes, from this take on"} onClick={() => store.beginImageEdit(name)}>
           <Icon name="edit" />
+          {video ? "Change" : "Go on"}
+        </button>
+      )}
+      {video && number !== undefined && lookupTool(tools, view.asset.tool, "video")?.pickup && (
+        <button type="button" title="Write what happens after this clip" onClick={() => void store.goOn(name, number)}>
+          <Icon name="goOn" />
           Go on
         </button>
       )}

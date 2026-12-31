@@ -13,16 +13,18 @@ import { fileOf, type Preview } from "./Preview"
 import { ShotSheet } from "./ShotSheet"
 
 const PICTURE_HEIGHT = 66
+/** How high the picture is in a clip `height` high (timeline.css): its sound has the rest. */
+export const pictureIn = (height: number) => Math.round(height * 0.66)
 /** More than this in one clip, zoomed far in, only the first are drawn. */
 const MOST_TILES = 400
 
 /** Its frames side by side, each in its own shape and as many as there's room for, where they fall in the source: a trim only moves the
  *  window on them. Zoomed in past a frame for each, one stands more than once. */
-export function Strip({ place, scale }: { place: Placed; scale: number }) {
+export function Strip({ place, scale, height = PICTURE_HEIGHT }: { place: Placed; scale: number; height?: number }) {
   const { clip } = place
   const sha256 = clip.sha256
   if (!sha256) return null
-  const tile = PICTURE_HEIGHT * (displayAspect(clip) ?? 16 / 9)
+  const tile = height * (displayAspect(clip) ?? 16 / 9)
   // A video has its one picture until its frames are there.
   const tiles = (
     <div className="tl-tiles">
@@ -98,7 +100,7 @@ export function Monitor({ preview, layout, empty, framing = "fill", aspect }: { 
         <Thumb sha256={clip.sha256} cardWidth={1024} className={moving ? "tl-stand-in" : undefined} pulse onSize={pictureReady} />
       )}
       <canvas ref={still} className={drawn ? "" : "off"} data-framing={lies(keptOf)} />
-      {/* One for the box, there only while it holds its slot: what plays is whatever it holds now. */}
+      {/* What it holds is there only while the box has its slot: the clip that plays, and the next one hidden behind it. */}
       <div ref={holder} className={`tl-video ${videoReady ? "" : "off"}`} />
       {empty && <p className="tl-empty tl-nothing">Drag a video or picture onto the timeline, or click one</p>}
       {unmade && clip && <ShotSheet clip={clip} />}

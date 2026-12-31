@@ -5,6 +5,7 @@ import { Menu } from "../ui/Menu"
 import { useSignal } from "../ui/signal"
 import { useBoard } from "./board/context"
 import { useCanvasStore, useElement } from "./context"
+import { lookupTool } from "./autoRoute"
 import { isFramed } from "./cardViewModel"
 import { actionsOn, upscales } from "./finished"
 import { downloadable } from "./Media"
@@ -57,6 +58,7 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
   const board = useBoard()
   const view = useElement(name)
   const [selected] = useState(() => board.getNodes().filter((node) => node.selected).map((node) => node.data.name))
+  const tools = useSignal(store.tools)
   const close = useCallback(() => store.menu.set(null), [store])
   const asset = view?.asset
   // The box saves as its name, `hei.png`; a take as its version's, `hei.2.png`.
@@ -86,6 +88,18 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
               store.beginImageEdit(name, number)
             }}
           >
+            {asset.kind === "video" ? "Change this take" : "Go on from this take"}
+          </button>
+        )}
+        {framed && asset?.kind === "video" && file && lookupTool(tools, asset.tool, "video")?.pickup && (
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              close()
+              void store.goOn(name, number)
+            }}
+          >
             Go on from this take
           </button>
         )}
@@ -103,7 +117,7 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
                 close()
               }}
             >
-              {asset.tool || asset.prefixes.filter((take) => !take.failure).length > 1 ? "Delete this take" : "Delete this picture and its box"}
+              {asset.tool || asset.prefixes.filter((take) => !take.failure).length > 1 ? "Delete this take" : `Delete this ${asset.kind === "video" ? "video" : "picture"} and its box`}
             </button>
           </>
         )}

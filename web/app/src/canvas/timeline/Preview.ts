@@ -1,5 +1,5 @@
-// The Edit played in the page, clip after clip, with no render: one `<video>` for the box, its clip's file asked of Calcifer in pieces
-// (cl-1220), there only while it's played or scrubbed. A frame shown stays when it lets go, drawn to a canvas, so a paused box holds no decoder and a hover opens nothing.
+// The Edit played in the page, clip after clip, with no render: one `<video>` for the clip that's up and, while it plays, one that has the next
+// ready, their files asked of Calcifer in pieces (cl-1220), there only while it's played or scrubbed. A frame shown stays when it lets go, drawn to a canvas, so a paused box holds no decoder and a hover opens nothing.
 import type { Client } from "../../api/client"
 import type { Playback } from "../../api/transport"
 import { signal } from "../../ui/signal"
@@ -14,6 +14,14 @@ const timeOf = (place: Placed, frame: number, fps: number) => (place.in + (frame
 
 /** What a frame kept of `clip` goes by. */
 export const fileOf = (clip: Placed["clip"]) => clip.path ?? clip.sha256 ?? ""
+
+/** A `<video>` that isn't up, with the file it holds and the second it stands at. */
+interface Ahead {
+  video: HTMLVideoElement
+  playback: Playback | null
+  path: string | null
+  at: number
+}
 
 export class Preview {
   readonly frame = signal(0)
@@ -43,7 +51,9 @@ export class Preview {
   private letting: ReturnType<typeof setTimeout> | undefined
   /** Whatever's waiting for a file's metadata stops waiting. */
   private gaveUp: (() => void) | null = null
-  private audioOff: (() => void) | null = null
+  /** The clip that plays after this one, at its first frame: at the seam it only has to start (cl-1948). */
+  private ahead: Ahead | null = null
+  private audioOff = new Map<HTMLVideoElement, () => void>()
 
   constructor(client: Client, projectId: string | null) {
     this.client = client
@@ -56,16 +66,18 @@ export class Preview {
     if (!holder) this.stop()
   }
 
-  private open(holder: HTMLElement): HTMLVideoElement {
-    if (this.video) return this.video
+  private element(holder: HTMLElement): HTMLVideoElement {
     const video = document.createElement("video")
     video.preload = "auto"
     video.playsInline = true
-    this.audioOff?.()
-    this.audioOff = bindPlayerAudio(video)
+    this.audioOff.set(video, bindPlayerAudio(video))
     video.onseeked = () => this.seeked(video)
     video.onloadeddata = () => this.seeked(video)
-    video.onplaying = () => this.seeked(video)
+    video.onplaying = () => {
+      this.seeked(video)
+      const place = this.place()
+      if (video === this.video && this.playing.get() && place) void this.prepare(this.following(place))
+    }
     video.onended = () => {
       if (video !== this.video) return
       const place = this.place()
@@ -77,8 +89,59 @@ export class Preview {
       if (video.getAttribute("src") && video.error?.code !== MediaError.MEDIA_ERR_NETWORK) this.failed.set("This browser can't play it")
     }
     holder.append(video)
-    this.video = video
     return video
+  }
+
+  private discard(video: HTMLVideoElement, playback: Playback | null) {
+    playback?.stop()
+    this.audioOff.get(video)?.()
+    this.audioOff.delete(video)
+    video.remove()
+  }
+
+  private following(place: Placed): Placed | undefined {
+    return this.layout.placed.slice(place.index + 1).find((held) => held.frames > 0)
+  }
+
+  /** Has `next` ready in the other `<video>`. One that doesn't come is opened when it's its turn, which says why. */
+  private async prepare(next: Placed | undefined) {
+    const path = next?.clip.path
+    if (!next || !path || isStill(next.clip) || !this.holder || !this.projectId) return
+    const at = timeOf(next, next.at, this.fps)
+    const ahead = (this.ahead ??= { video: this.element(this.holder), playback: null, path: null, at: Number.NaN })
+    if (ahead.path === path && ahead.at === at) return
+    ahead.video.style.visibility = "hidden"
+    ahead.at = at
+    if (ahead.path !== path) {
+      ahead.playback?.stop()
+      ahead.playback = null
+      ahead.path = path
+      const opened = await this.client.transport.play(this.addressOf(path, this.projectId), ahead.video).catch(() => null)
+      if (this.ahead !== ahead || ahead.path !== path) return opened?.stop()
+      ahead.playback = opened
+    }
+    // Before its header is in, that's where it starts.
+    ahead.video.currentTime = ahead.at
+  }
+
+  /** Puts the `<video>` that was made ready up, if it holds `path` at `at`; the one that was up is the next to be made ready. */
+  private swap(path: string, at: number) {
+    const { ahead, video, playback, loaded } = this
+    if (!ahead?.playback || ahead.path !== path || ahead.at !== at || ahead.video.error || ahead.video.readyState < HTMLMediaElement.HAVE_METADATA) return
+    if (video) {
+      video.pause()
+      video.style.visibility = "hidden"
+    }
+    this.ahead = video && { video, playback, path: loaded, at: Number.NaN }
+    this.video = ahead.video
+    this.playback = ahead.playback
+    this.loaded = path
+    ahead.video.style.visibility = ""
+    this.seeked(ahead.video)
+  }
+
+  private addressOf(path: string, projectId: string): string {
+    return path.startsWith("blob:") ? path : this.client.file(projectId, path)
   }
 
   /** Which picture belongs at the playhead: a file, and its second. */
@@ -162,6 +225,7 @@ export class Preview {
     this.video?.pause()
     this.showing.set(null)
     this.frame.set(from)
+    void this.prepare(next)
     cancelAnimationFrame(this.raf)
     const began = performance.now()
     const count = () => {
@@ -198,13 +262,15 @@ export class Preview {
       this.wanted = null
       this.began = performance.now() - ((frame - place.at) / this.fps) * 1000
       this.raf = requestAnimationFrame(this.tick)
+      void this.prepare(this.following(place))
       return
     }
     this.wanted = timeOf(place, frame, this.fps)
+    this.swap(place.clip.path, this.wanted)
     void this.load(place.clip.path).then((ready) => {
       const video = this.video
       if (!ready || !video || turn !== this.turn) return
-      if (this.wanted !== null) video.currentTime = this.wanted
+      if (this.wanted !== null && Math.abs(video.currentTime - this.wanted) > 1e-3) video.currentTime = this.wanted
       video.play().catch(() => {})
       this.raf = requestAnimationFrame(this.tick)
     })
@@ -222,7 +288,7 @@ export class Preview {
   }
 
   private after(place: Placed) {
-    const next = this.layout.placed.slice(place.index + 1).find((held) => held.frames > 0)
+    const next = this.following(place)
     if (next) return next.gap ? this.black(next, next.at - next.gap) : this.enter(next, next.at)
     this.frame.set(Math.max(0, this.layout.frames - 1))
     this.pause()
@@ -232,12 +298,12 @@ export class Preview {
   private async load(path: string): Promise<boolean> {
     if (!this.holder || !this.projectId) return false
     this.live.set(true)
-    const video = this.open(this.holder)
+    const video = (this.video ??= this.element(this.holder))
     if (this.loaded !== path) {
       this.playback?.stop()
       this.playback = null
       this.loaded = path
-      const opened = await this.client.transport.play(path.startsWith("blob:") ? path : this.client.file(this.projectId, path), video).catch(() => null)
+      const opened = await this.client.transport.play(this.addressOf(path, this.projectId), video).catch(() => null)
       if (!opened) return false
       if (this.loaded !== path || this.video !== video) {
         opened.stop()
@@ -380,7 +446,7 @@ export class Preview {
 
   private letGoSoon() {
     clearTimeout(this.letting)
-    if (this.video) this.letting = setTimeout(this.stop, LET_GO_MS)
+    if (this.video || this.ahead) this.letting = setTimeout(this.stop, LET_GO_MS)
   }
 
   /** Lets go of its `<video>` and the file's bytes: idle a while, or the box leaving the screen. */
@@ -393,12 +459,9 @@ export class Preview {
     this.turn += 1
     cancelAnimationFrame(this.raf)
     this.gaveUp?.()
-    this.playback?.stop()
-    this.playback = null
-    this.audioOff?.()
-    this.audioOff = null
-    this.video?.remove()
-    this.video = null
+    if (this.video) this.discard(this.video, this.playback)
+    if (this.ahead) this.discard(this.ahead.video, this.ahead.playback)
+    this.video = this.playback = this.ahead = null
     this.loaded = null
     this.wanted = null
     this.live.set(false)

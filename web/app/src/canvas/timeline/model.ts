@@ -153,8 +153,12 @@ function inRow(puts: Put[], fps: number): ClipNow[] {
   })
 }
 
-/** `clips` without the one at `index`. The others stay where they are. */
-export const without = (clips: ClipNow[], fps: number, index: number) => inRow(standing(clips, fps).filter((_, n) => n !== index), fps)
+/** `clips` without the one at `index`. What's behind it moves up by its length, with the gaps it has. */
+export function without(clips: ClipNow[], fps: number, index: number): ClipNow[] {
+  const puts = standing(clips, fps)
+  const long = lasts(puts.splice(index, 1)[0].clip, fps)
+  return inRow(puts.map(({ clip, start }, n) => ({ clip, start: n < index ? start : start - long })), fps)
+}
 
 /** `clips` with the gap before the one at `index` closed. */
 export function closed(clips: ClipNow[], fps: number, index: number): ClipNow[] {
@@ -162,33 +166,59 @@ export function closed(clips: ClipNow[], fps: number, index: number): ClipNow[] 
   return inRow(standing(clips, fps).map(({ clip, start }, n) => ({ clip, start: n < index ? start : start - gap })), fps)
 }
 
-/** `clips` with the one at `index` as `change`, an end of it pulled. The others stay where they are, unless it needs their room; pulled at
- *  its start, it's the end that stays, unless there's no gap left before it. */
-export function resized(clips: ClipNow[], fps: number, index: number, side: "in" | "out", change: ClipNow): ClipNow[] {
+/** `clips` with the one at `index` as `change`, an end of it pulled. What touches it there goes along, with all that's behind that and its gaps.
+ *  Across a gap the others stay, unless it needs their room; pulled at its start, it's the end that stays then, and also while a hand has hold of
+ *  it (`held`), so its start stays under that. */
+export function resized(clips: ClipNow[], fps: number, index: number, side: "in" | "out", change: ClipNow, held = false): ClipNow[] {
+  const { placed } = lay(clips, fps, 1)
   const puts = standing(clips, fps)
   const { clip, start } = puts[index]
-  puts[index] = { clip: change, start: side === "in" ? start + lasts(clip, fps) - lasts(change, fps) : start }
+  const more = lasts(change, fps) - lasts(clip, fps)
+  const apart = side === "in" && (placed[index].gap > 0 || (held && more < 0))
+  puts[index] = { clip: change, start: apart ? start - more : start }
+  if (!apart && placed[index + 1]?.gap === 0) puts.slice(index + 1).forEach((put) => { put.start += more })
   return inRow(puts, fps)
 }
 
-/** `clips` with the one at `index` let go so that it begins at frame `to`, and where it is among them then. On another one it goes before or
- *  behind it, whichever is nearer, and that one makes room. The others stay where they are. */
-export function letGo(clips: ClipNow[], fps: number, index: number, to: number): { clips: ClipNow[]; index: number } {
+/** `clips` with the one at `index` let go so that it begins at frame `to`, the hand at frame `hand`, and where it is among them then: before the
+ *  first whose middle is past the hand.
+ *  In the open it stays there, and leaves the room it had. Put to another clip elsewhere in the row, or on one, which then makes room before or
+ *  behind it, whichever is nearer, it has only changed places: the room it had closes. A gap of no more than `near` frames at its other side
+ *  closes as well. */
+export function letGo(clips: ClipNow[], fps: number, index: number, to: number, hand = to, near = 0): { clips: ClipNow[]; index: number } {
   const puts = standing(clips, fps)
   const [{ clip }] = puts.splice(index, 1)
-  const before = puts.findIndex((held) => to < held.start + lasts(held.clip, fps) / 2)
+  const long = lasts(clip, fps)
+  const before = puts.findIndex((held) => hand < held.start + lasts(held.clip, fps) / 2)
   const among = before < 0 ? puts.length : before
-  puts.splice(among, 0, { clip, start: Math.max(0, Math.min(to, puts[among]?.start ?? to)) })
+  const next = puts.at(among)
+  const free = () => (among ? puts[among - 1].start + lasts(puts[among - 1].clip, fps) : 0)
+  const up = (from: number, by: number) => puts.slice(from).forEach((held) => { held.start -= by })
+  let start = Math.max(free(), Math.min(to, next?.start ?? to))
+  const follows = start === free()
+  const meets = next !== undefined && start + long >= next.start
+  if (among !== index && ((follows && among > 0) || meets)) {
+    up(index, long)
+    start = follows ? free() : Math.max(free(), next!.start - long)
+  }
+  const [ahead, behind] = [start - free(), next ? next.start - start - long : 0]
+  if (follows && behind > 0 && behind <= near) up(among, behind)
+  if (meets && ahead > 0 && ahead <= near) {
+    start -= ahead
+    up(among, ahead)
+  }
+  puts.splice(among, 0, { clip, start })
   return { clips: inRow(puts, fps), index: among }
 }
 
-/** Frame `to` for the clip at `index`, or where one of its ends meets another clip's, the film's start or the playhead, if that's within `near` frames. */
-export function snapped(clips: ClipNow[], fps: number, index: number, to: number, playhead: number, near: number): number {
+/** Frame `to` for the clip at `index`, or, within `near` frames of that, where one of its ends meets another clip's, the film's start or the
+ *  playhead: at `line`. */
+export function snapped(clips: ClipNow[], fps: number, index: number, to: number, playhead: number, near: number): { at: number; line?: number } {
   const placed = lay(clips, fps, 1).placed
   const long = placed[index].frames
   const ends = [0, playhead, ...placed.filter((held) => held.index !== index).flatMap(({ at, frames }) => [at, at + frames])]
-  const best = ends.flatMap((end) => [end, end - long]).filter((at) => at >= 0).sort((a, b) => Math.abs(a - to) - Math.abs(b - to))[0]
-  return best !== undefined && Math.abs(best - to) <= near ? best : Math.max(0, to)
+  const best = ends.flatMap((line) => [{ at: line, line }, { at: line - long, line }]).filter(({ at }) => at >= 0).sort((a, b) => Math.abs(a.at - to) - Math.abs(b.at - to))[0]
+  return best && Math.abs(best.at - to) <= near ? best : { at: Math.max(0, to) }
 }
 
 export const xOf = (layout: Layout, frame: number): number => frame * layout.scale

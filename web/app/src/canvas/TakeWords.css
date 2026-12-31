@@ -85,3 +85,66 @@
   white-space: pre-wrap;
   user-select: text;
 }
+/* A player's bar is the panel's first line, its segments in its track. */
+.fs-part > .tl-transport {
+  height: 32px;
+  margin: 0;
+  padding: 0;
+  gap: 12px;
+  background: none;
+}
+.fs-part > .tl-transport .tb {
+  width: 34px;
+  height: 32px;
+  min-height: 0;
+  padding: 0;
+}
+.fs-panel .tl-time {
+  text-shadow: none;
+}
+.tl-line {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 60px;
+  height: 28px;
+}
+.tl-line > i {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--line2);
+}
+.tl-line > i > b {
+  display: block;
+  height: 100%;
+  background: var(--ember);
+}
+.tl-line .tl-scrub {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  appearance: none;
+  background: none;
+}
+.tl-line .tl-scrub::-webkit-slider-runnable-track {
+  background: none;
+}
+.tl-line .tl-scrub::-webkit-slider-thumb {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 8px;
+  background: var(--ember);
+}
+.tl-line .tl-scrub::-moz-range-track {
+  background: none;
+}
+.tl-line .tl-scrub::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border: 0;
+  background: var(--ember);
+}

@@ -3,7 +3,7 @@ import { createPortal } from "react-dom"
 import { isControl, isTextInput } from "../ui/press"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
-import { useChatBeside, useGoesThere } from "./FocusColumn"
+import { useChatBeside, useGoesThere, useHasRoom } from "./FocusColumn"
 import { clampSizeToRoom, type FocusResizeStage } from "./focusResizeMath"
 import { canFull, enterFull, fullElement, fullNow, FullScreenContext, justLeft, leaveFull } from "./FullScreen"
 
@@ -29,6 +29,9 @@ export interface FocusLayer {
   cropBar: HTMLElement | null
   /** The end of the panel below the frame: null where there's none. */
   belowEnd: HTMLElement | null
+  /** Its first line, the video's time: its player's bar, or which part of it is changed. */
+  part: HTMLElement | null
+  setPart(line: HTMLElement | null): void
   scale(): number
   setCropStage(stage: CropStageTransform | null): void
 }
@@ -64,17 +67,20 @@ const MOST = 8
  *  `zooms` false: a player that's its own control (an Edit's cut, cl-957) is only fitted. `wheelZoom` `"modifier"` requires Ctrl/Meta
  *  (pinch or Ctrl/Cmd+wheel) to zoom so plain wheel scrolling passes through to an enclosing scroll container. `full`: it plays, and goes
  *  full screen (cl-1080), letterboxed on black at its own aspect, what's `under` it over its bottom.
- *  `underIn`: where that is instead while it isn't full screen, a Timeline's bar.
+ *  `underIn`: where that is instead while it isn't full screen, a Timeline's bar. With a panel `below`, that's its first line.
  *  `below`: a panel under the frame and as wide as it (cl-1927). The frame then hangs from the top, has the height the panel leaves, and what's
- *  zoomed in it is seen through it alone. */
-export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms = true, wheelZoom = "always", full: plays = !zooms, cropping = false, under: given, underIn, below, children }: { aspect: number; active?: boolean; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; wheelZoom?: "always" | "modifier"; full?: boolean; cropping?: boolean; under?: ReactNode; underIn?: HTMLElement | null; below?: ReactNode; children: ReactNode }) {
+ *  zoomed in it is seen through it alone.
+ *  `side`: what stands beside it but the chat and the takes, a Timeline's assets, as it opens and folds. */
+export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms = true, wheelZoom = "always", full: plays = !zooms, cropping = false, under: given, underIn, below, side, children }: { aspect: number; active?: boolean; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; wheelZoom?: "always" | "modifier"; full?: boolean; cropping?: boolean; under?: ReactNode; underIn?: HTMLElement | null; below?: ReactNode; side?: unknown; children: ReactNode }) {
   const zoomable = fitted && zooms && !cropping
   const store = useCanvasStore()
   const element = useRef<HTMLDivElement>(null)
   const stack = useRef<HTMLDivElement>(null)
-  // The assistant's chat takes its place beside it at once, and this gives way.
-  const beside = useChatBeside()
-  useGoesThere(stack, beside)
+  // What opens beside it takes its place at once, and this gives way; what's folded leaves its room to this.
+  const chat = useChatBeside()
+  const takes = useHasRoom(!useSignal(store.takesShut))
+  const sides = `${chat} ${takes} ${side}`
+  useGoesThere(stack, sides)
   const [room, setRoom] = useState({ width: 0, height: 0 })
   const [camera, setCamera] = useState<Camera>({ scale: 1, x: 0, y: 0 })
   const [resizing, setResizing] = useState(false)
@@ -93,6 +99,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
   const belowEl = useRef<HTMLDivElement>(null)
   const [belowHeight, setBelowHeight] = useState(0)
   const [belowEnd, setBelowEnd] = useState<HTMLDivElement | null>(null)
+  const [part, setPart] = useState<HTMLElement | null>(null)
   const [overlay, setOverlay] = useState<HTMLDivElement | null>(null)
   const [cropBar, setCropBar] = useState<HTMLDivElement | null>(null)
   const [cropBarHeight, setCropBarHeight] = useState(0)
@@ -100,7 +107,10 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
   const player = plays && canFull()
   const showing = useSignal(fullElement)
   const full = showing !== null && showing === element.current
-  const under = full || underIn === undefined ? given : undefined
+  const hangs = below != null
+  // In the panel below, where there's one: over the picture only full screen.
+  const into = underIn === undefined && hangs ? part : underIn
+  const under = full || into === undefined ? given : undefined
   const [offered, setOffered] = useState(false)
   const offers = useRef(0)
   const offer = useCallback(() => {
@@ -123,7 +133,6 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     cropBarHeight > 0 ? cropBarHeight + 28 : 0,
   )
   const roomWidth = cropping ? Math.max(0, room.width - CROP_SIDE_PAD) : room.width
-  const hangs = below != null
   const belowRoom = belowHeight && !full ? belowHeight + GAP : 0
   const roomHeight = Math.max(0, room.height - belowRoom - (under && !full ? UNDER : 0) - (cropping && !full ? cropVerticalPad : 0))
   const fitWidth = fitted && roomWidth && roomHeight ? Math.min(roomWidth, roomHeight * aspect) : roomWidth
@@ -156,7 +165,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     })
   }, [bound])
   const reset = useCallback(() => setCamera({ scale: 1, x: 0, y: 0 }), [])
-  const layer = useMemo<FocusLayer>(() => ({ overlay, cropBar, belowEnd, scale: () => cameraNow.current.scale, setCropStage }), [overlay, cropBar, belowEnd])
+  const layer = useMemo<FocusLayer>(() => ({ overlay, cropBar, belowEnd, part, setPart, scale: () => cameraNow.current.scale, setCropStage }), [overlay, cropBar, belowEnd, part])
   const startResize = useCallback((): FocusResizeStage | null => {
     if (unmountedRef.current) return null
     const viewerEl = element.current
@@ -270,7 +279,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     const observer = new ResizeObserver(measure)
     observer.observe(held)
     return () => observer.disconnect()
-  }, [beside])
+  }, [sides])
   useLayoutEffect(() => {
     const held = belowEl.current
     if (!hangs || !held) return setBelowHeight(0)
@@ -445,7 +454,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
           <button type="button" className="tb" aria-label="Zoom in image" disabled={camera.scale >= most} onClick={() => zoom(1.25, true)}>+</button>
         </div>}
       </div>
-      {given && !full && underIn && createPortal(given, underIn)}
+      {given && !full && into && createPortal(given, into)}
       {under && <div ref={underEl} className="focus-under canvas-control" style={full ? undefined : { width: width || "100%" }}>{under}</div>}
       {below != null && !full && (
         <div ref={belowEl} className="focus-below canvas-control" style={{ width: belowWidth(width, room.width) || "100%", maxHeight: room.height * BELOW_MOST || undefined }}>

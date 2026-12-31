@@ -582,6 +582,8 @@
   align-self: center;
   justify-self: start;
   z-index: 6;
+}
+.focus-viewport .focus-card > .takes-toggle:not(.tb) {
   padding: 0;
   width: 20px;
   height: 44px;
@@ -597,7 +599,7 @@
   .focus-card > .takes-toggle[aria-expanded=true] { margin-inline-start: -6px; }
 }
 .focus-card > .takes-toggle:hover { color: var(--ink); }
-.focus-viewport .card.focus-card:has(> .takes-toggle[aria-expanded=false]) {
+.focus-viewport .card.focus-card:has(> .takes-toggle:not([data-room])) {
   --takes-rail-w: 22px;
 }
 .focus-card > .takes-toggle[aria-expanded=false] + .here-side { display: none; }

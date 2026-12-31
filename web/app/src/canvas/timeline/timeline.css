@@ -23,7 +23,7 @@
   --assets-most: max(240px, calc(100vw - 624px));
   grid-template-columns: minmax(240px, var(--chat-w)) minmax(min(520px, calc(100vw - 304px - min(var(--assets-w, 48px), var(--assets-most)))), 1fr) auto;
 }
-.focus-card.edits.has-chat > .tl-assets:not(.folded) {
+.focus-card.edits.has-chat > .tl-assets {
   max-width: var(--assets-most);
 }
 .focus-card.edits > .focus-column {
@@ -37,6 +37,37 @@
 }
 .focus-card.edits.has-chat > .image-controls {
   grid-column: 1 / -1;
+}
+/* The border between the film and the timeline, pulled as the chat's is. */
+.tl-pull {
+  position: relative;
+  z-index: 4;
+  grid-column: 1;
+  grid-row: 1;
+  align-self: end;
+  height: 16px;
+  margin-bottom: -16px;
+  cursor: row-resize;
+  touch-action: none;
+}
+.focus-card.edits.has-chat > .tl-pull {
+  grid-column: 2;
+}
+.tl-pull::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  left: calc(50% - 22px);
+  width: 44px;
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--line2) 56%, transparent);
+}
+.tl-pull:is(:hover, :active, :focus-visible) {
+  outline: none;
+}
+.tl-pull:is(:hover, :active, :focus-visible)::after {
+  background: var(--ember);
 }
 .tl-assets {
   position: relative;
@@ -53,6 +84,7 @@
   font-size: var(--body);
 }
 .tl-assets.folded {
+  align-items: flex-end;
   padding: 0;
   border: 0;
   background: none;
@@ -696,7 +728,8 @@
 }
 .tl-planned-words {
   margin: 28px 18px 0;
-  max-height: 63px;
+  /* Whole lines, as many as the clip has room for. */
+  max-height: max(21px, round(down, var(--tl-clips, 100px) - 37px, 21px));
   overflow: hidden;
   font: 15px / 1.4 var(--sans);
   text-align: left;
@@ -793,7 +826,7 @@
 }
 .tl-clips {
   position: relative;
-  height: 100px;
+  height: var(--tl-clips, 100px);
   margin-top: 8px;
   touch-action: none;
 }
@@ -802,7 +835,7 @@
   position: absolute;
   left: 0;
   top: 0;
-  height: 100px;
+  height: var(--tl-clips, 100px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -824,7 +857,7 @@
   position: absolute;
   left: 0;
   top: 0;
-  height: 100px;
+  height: var(--tl-clips, 100px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -879,7 +912,7 @@
 .tl-picture {
   position: relative;
   flex: none;
-  height: 66px;
+  height: calc(var(--tl-clips, 100px) * 0.66);
   overflow: hidden;
   background: var(--card2);
 }
@@ -944,7 +977,7 @@
 .tl-clip.offline {
   width: 26px;
   margin-left: -13px;
-  height: 66px;
+  height: calc(var(--tl-clips, 100px) * 0.66);
   align-items: center;
   justify-content: center;
   background: var(--bad);
@@ -993,7 +1026,7 @@
 }
 .tl-begins + .tl-planned-words {
   margin: 8px 18px 0 10px;
-  max-height: 84px;
+  max-height: round(down, var(--tl-clips, 100px) - 16px, 21px);
 }
 .tl-clip.planned::after {
   box-shadow: none;
@@ -1060,12 +1093,35 @@
 .tl-clip.short .tl-handle.out {
   right: -14px;
 }
+.tl-lands {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 1;
+  height: var(--tl-clips, 100px);
+  box-sizing: border-box;
+  border: 2px dashed var(--select);
+  border-radius: 6px;
+  pointer-events: none;
+}
+/* Where an end meets another clip's, the film's start or the playhead. */
+.tl-snap {
+  position: absolute;
+  left: 0;
+  top: -4px;
+  bottom: -4px;
+  z-index: 7;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--select);
+  pointer-events: none;
+}
 /* Between two clips that stand apart: black in the film. */
 .tl-gap {
   position: absolute;
   left: 0;
   top: 0;
-  height: 100px;
+  height: var(--tl-clips, 100px);
   padding: 0;
   border: 0;
   border-radius: 6px;

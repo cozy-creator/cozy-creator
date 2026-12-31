@@ -11,7 +11,7 @@ import { fieldsOf, mainText } from "./controls"
 import { CopyPromptButton } from "./CopyPromptButton"
 import { SaidWords } from "./SaidWords"
 import { toolName, valuesOf, watched } from "./shown"
-import type { NodeRecord } from "./state"
+import { glimpseOf, type NodeRecord } from "./state"
 import { canHaveTakeDetails, extractTakeDetails } from "./takeDetailsData"
 import { useNodeTake } from "./TakeDetails"
 import { takeFacts } from "./takeFacts"
@@ -46,13 +46,14 @@ function useMadeWith(name: string, view: NodeRecord, number: number | undefined)
 
 /** Below a take, where its draft had its settings, and as high (cl-1927): its words as they were typed, in a line that opens, and what it
  *  was set to. Of one on its way, whose sheet still says the words, what it was asked with. */
-export function TakeWords({ name, view, number }: { name: string; view: NodeRecord; number: number | undefined }) {
+export function TakeWords({ name, view, number, line }: { name: string; view: NodeRecord; number: number | undefined; /** Where a video's player has its bar. */ line?: ReactNode }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const [open, setOpen] = useState<"words" | "plan">()
   const { coming, read, failed, made } = useMadeWith(name, view, number)
   useEffect(() => setOpen(undefined), [name, number, coming?.id])
-  if (!view.asset || !read || made?.origin === "imported") return null
+  if (!view.asset) return null
+  if (!read || made?.origin === "imported") return line ? <section className="fs-panel take-asked" aria-label="Player">{line}</section> : null
   const details = made ? extractTakeDetails(made, tools) : null
   const values = (made?.fields ?? {}) as Record<string, unknown>
   const tool = made && lookupTool(tools, made.routed?.tool ?? made.tool, view.asset.kind)
@@ -64,7 +65,8 @@ export function TakeWords({ name, view, number }: { name: string; view: NodeReco
   const opens = (part: "words" | "plan") => () => setOpen(open === part ? undefined : part)
   return (
     <section className="fs-panel take-asked" aria-label={coming ? "What it's asked with" : `Take ${number}`}>
-      {coming ? (
+      {line}
+      {coming && !(line && (glimpseOf(view) || view.run?.progress?.preview)) ? (
         <b>Settings</b>
       ) : (
         <div className="tw-prompt" data-open={open === "words" || undefined}>
@@ -109,12 +111,14 @@ export function TakeWords({ name, view, number }: { name: string; view: NodeReco
               {lora.strength !== undefined && <span className="muted"> · {lora.strength}</span>}
             </Fact>
           ))}
-          {details?.seed != null && <Fact label="Seed">{details.seed}</Fact>}
+          {details?.seed != null && (open === "words" || !line) && <Fact label="Seed">{details.seed}</Fact>}
           {details && details.omittedReferences.length > 0 && <Fact label="References not used">{details.omittedReferences.join(", ")}</Fact>}
           {details?.negativePrompt && (
-            <Fact label="Without" title={details.negativePrompt}>
-              {details.negativePrompt} <CopyPromptButton text={details.negativePrompt} label="negative prompt" />
-            </Fact>
+            <div className="fs-row" data-fact="Without">
+              <span>Without</span>
+              <span title={details.negativePrompt}>{details.negativePrompt}</span>
+              <CopyPromptButton text={details.negativePrompt} label="negative prompt" />
+            </div>
           )}
         </div>
       )}

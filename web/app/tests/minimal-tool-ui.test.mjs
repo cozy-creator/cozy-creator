@@ -77,7 +77,7 @@ const {
   collectHiddenInferableOverrides,
   formatInferredParamChips,
   isHiddenInferableField,
-  lengthNotChosen,
+  lengthAsked, lengthNotChosen,
   madeAsWritten,
 } = await import("../src/canvas/inferredParams.ts")
 const { selectActiveEnhancedEntry } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
@@ -760,5 +760,17 @@ describe("cl-1844: a prompt sent as it's written, and the time before a length i
     assert.equal(lengthNotChosen(H3_EDIT.fields, {}, undefined), undefined)
     assert.equal(lengthNotChosen(LTX_GENERATE.fields, {}, undefined), undefined)
     assert.equal(lengthNotChosen(H3_GENERATE.fields, { video_timeline: { version: 1 } }, undefined), undefined)
+  })
+  it("says how long a video is asked to be: as it was set, else as its words were read, else as its tool has it where nobody reads them", () => {
+    const asked = (values, chosen, asWritten = false, fields = H3_GENERATE.fields) => {
+      const { seconds, by } = lengthAsked(fields, values, chosen, asWritten) ?? {}
+      return [seconds, by]
+    }
+    assert.deepEqual(asked({}, undefined), [undefined, undefined])
+    assert.deepEqual(asked({}, { duration_s: 12 }), [12, "words"])
+    assert.deepEqual(asked({ duration_s: 8 }, { duration_s: 12 }), [8, "set"])
+    assert.deepEqual(asked({}, { duration_s: 12 }, true), [5, "tool"])
+    assert.deepEqual(asked({}, undefined, false, H3_EDIT.fields), [undefined, undefined])
+    assert.equal(lengthAsked(H3_EDIT.fields, {}, undefined, true), undefined)
   })
 })

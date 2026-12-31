@@ -7,16 +7,19 @@ import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
 import { lookupTool } from "./autoRoute"
 import { FocusStatus } from "./card/FocusFooter"
-import { autoWords, type CardViewModel, shapeFallback } from "./cardViewModel"
+import { autoWords, type CardViewModel, partsMade, shapeFallback } from "./cardViewModel"
 import { useCanvasStore } from "./context"
 import { fieldsOf } from "./controls"
+import { useFocusLayer } from "./FocusFrame"
+import { ComingLine, DraftLine } from "./FocusLine"
 import { ratioBoundsOf } from "./focusResizeMath"
 import { MegapixelsBarControl } from "./MegapixelsControl"
 import { activeModelRows, ModelConfig } from "./ModelConfig"
 import { ModelPicker, visibleSlotsOf } from "./ModelPicker"
 import { ratioWords } from "./ratios"
 import { RunsLine } from "./RunsLine"
-import { ratioOf } from "./shown"
+import { beingMade } from "./Segments"
+import { makingRun, ratioOf } from "./shown"
 import type { NodeRecord } from "./state"
 import { TakeWords } from "./TakeWords"
 import { ToolName } from "./ToolLine"
@@ -107,17 +110,20 @@ function ShapeRow({ name, view }: { name: string; view: NodeRecord }) {
 /** Below the picture and as wide as it (cl-1927): what the next one is set to, or how the one in view was made; under both, what's to be done
  *  about its render. */
 export function FocusSettings({ name, view, vm, onToggleCrop }: { name: string; view: NodeRecord; vm: CardViewModel; onToggleCrop(): void }) {
+  const store = useCanvasStore()
+  const layer = useFocusLayer()
   const status = <FocusStatus name={name} view={view} vm={vm} />
   if (!vm.showToolLine)
     return (
       <>
-        <TakeWords name={name} view={view} number={vm.inspectedVersion} />
+        <TakeWords name={name} view={view} number={vm.inspectedVersion} line={view.asset?.kind === "video" && (vm.isWatching || beingMade(view)) && !partsMade(view) ? <ComingLine view={view} run={makingRun(view)} /> : vm.plays && <div ref={layer?.setPart} className="fs-part" />} />
         {status}
       </>
     )
   return (
     <>
       <section className="fs-panel" aria-label="Settings">
+        {view.asset?.kind === "video" && (store.editTargetOf(name) ? <div ref={layer?.setPart} className="fs-part" /> : <DraftLine name={name} view={view} />)}
         <b>Settings</b>
         <div className="fs-rows">
           <ModelRow name={name} view={view} />
