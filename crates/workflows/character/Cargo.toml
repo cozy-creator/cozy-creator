@@ -13,11 +13,16 @@ cozy-model-catalog.workspace = true
 cozy-plugin-spec.workspace = true
 qwen-image-2 = { path = "../../models/qwen-image-2" }
 qwen-lm = { path = "../../models/qwen-lm" }
+sam3 = { path = "../../models/sam3" }
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
 strassen-media.workspace = true
 strassen-model.workspace = true
+
+[dev-dependencies]
+api.workspace = true
+needs.workspace = true
 
 [lints]
 workspace = true

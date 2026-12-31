@@ -251,7 +251,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "character",
         "function": "find_in_video",
         "title": "Character",
-        "summary": "Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it.",
+        "summary": "Find things, people and places in a video by a short name or a description, and get the best picture of each: a crop, cut out on white, head and shoulders, the whole picture, or a part of the place with nobody in it.",
         "runtime": "strassen",
         "output": "multi",
         "internal": False,
@@ -840,14 +840,17 @@ class CharacterCropRequest(TypedDict, total=False):
 
 
 class CharacterFindInVideoLookForItem(TypedDict, total=False):
+    what: Sequence[str]
     looks: str
+    give: Literal["head", "cut_out", "crop", "whole", "empty"]
     place: bool
     from_s: float
     until_s: float
+    most: int
 
 
 class CharacterFindInVideoRequest(TypedDict, total=False):
-    """Request payload for `character/find_in_video`: Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it."""
+    """Request payload for `character/find_in_video`: Find things, people and places in a video by a short name or a description, and get the best picture of each: a crop, cut out on white, head and shoulders, the whole picture, or a part of the place with nobody in it."""
 
     video: MediaInput
     look_for: Sequence[CharacterFindInVideoLookForItem]

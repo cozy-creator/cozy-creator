@@ -47,13 +47,20 @@ pub struct CropInput {
     pub side: Option<u32>,
 }
 
-/// Whom to look for, or which place, as somebody would describe them, and from which second of the video until which.
-const LOOK_FOR: &str = r#"{"list":{"fields":[{"name":"looks","type":"str"},{"default":false,"name":"place","type":"bool","wire":"optional"},{"name":"from_s","type":"float"},{"name":"until_s","type":"float"}]}}"#;
+/// What to look for, from which second of the video until which, and what of it to give.
+///
+/// - `what`: a short name with one or two features, such as "robot" or "man in a striped apron". Several: a picture that shows them together.
+///   Left out: what the language model calls the one that `looks` describes.
+/// - `looks`: all that's known of them, to choose by if several fit the name.
+/// - `give`: `head` and shoulders on white; `cut_out` whole, on white; `crop`; the `whole` picture; or `empty`, the widest part of it with
+///   nobody in it. Left out: `head` without a name, `crop` of one thing, `whole` for several.
+/// - `most`: so many finds, the best picture of each.
+const LOOK_FOR: &str = r#"{"list":{"fields":[{"default":[],"name":"what","type":{"list":"str"},"wire":"optional"},{"name":"looks","type":"str","wire":"optional"},{"name":"give","type":{"literal":["head","cut_out","crop","whole","empty"]},"wire":"optional"},{"default":false,"name":"place","type":"bool","wire":"optional"},{"default":0.0,"name":"from_s","type":"float","wire":"optional"},{"name":"until_s","type":"float","wire":"optional"},{"default":1,"name":"most","type":"int","wire":"optional"}]}}"#;
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
     entrypoint = "find_in_video",
-    summary = "Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it."
+    summary = "Find things, people and places in a video by a short name or a description, and get the best picture of each: a crop, cut out on white, head and shoulders, the whole picture, or a part of the place with nobody in it."
 )]
 pub struct FindInVideoInput {
     #[cozy(staged_media(video))]
@@ -87,7 +94,11 @@ const IMAGE: CallSpec = call("qwen-image-2", "image", true);
 const CROP: CallSpec = call("character", "crop", false);
 const FRAMES: CallSpec = call("character", "frames", false);
 const CUT_OUT: CallSpec = call("birefnet", "remove_background", true);
-const FOUND: &str = r#"{"fields":[{"name":"pictures","type":{"list":{"asset":"image"}}},{"name":"of","type":{"list":"int"}}]}"#;
+const SEGMENT: CallSpec = call("sam3", "segment", true);
+/// Asked only about a description, and heads alone are cut out by hand.
+const CHOOSE: CallSpec = CallSpec { needs: Some("request.look_for.exists(one, has(one.looks) && one.looks != null && one.looks != \"\" && !(has(one.give) && one.give != null ? one.give == \"empty\" : one.place))"), ..ASK };
+const CUT_HEAD: CallSpec = CallSpec { needs: Some("request.look_for.exists(one, has(one.give) && one.give != null ? one.give == \"head\" : !one.place && size(one.what) == 0)"), ..CUT_OUT };
+const FOUND: &str = r#"{"fields":[{"name":"pictures","type":{"list":{"asset":"image"}}},{"name":"of","type":{"list":"int"}},{"name":"at_s","type":{"list":"float"}},{"name":"scores","type":{"list":"float"}},{"name":"boxes","type":{"list":{"list":"float"}}}]}"#;
 const PICTURES: &str = r#"{"fields":[{"name":"frames","type":{"list":{"asset":"image"}}}]}"#;
 const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"description","type":"str"}]}"#;
 const PICTURE: &str = r#"{"fields":[{"name":"image","type":{"asset":"image"}}]}"#;
@@ -100,7 +111,7 @@ const ENTRIES: &[EntrypointSpec] = &[
     entrypoint_spec::<FindInVideoInput>(OutputKind::Multi)
         .with_module("character")
         .with_accelerator(false)
-        .with_calls(&[ASK, FRAMES, CROP, CUT_OUT])
+        .with_calls(&[CHOOSE, FRAMES, CROP, CUT_HEAD, SEGMENT])
         .with_result_json(FOUND),
     entrypoint_spec::<FramesInput>(OutputKind::Multi)
         .with_module("character")

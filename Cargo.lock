@@ -569,11 +569,14 @@ dependencies = [
 name = "character-workflow"
 version = "0.30.0-dev"
 dependencies = [
+ "api",
  "birefnet",
  "cozy-model-catalog",
  "cozy-plugin-spec",
+ "needs",
  "qwen-image-2",
  "qwen-lm",
+ "sam3",
  "serde",
  "serde_json",
  "strassen",
