@@ -59,6 +59,9 @@ test("UI-19: a chat says that a picture it was shown was deleted for good, and s
         return new Response(body ? marked(body) : null, answer)
       }
     })
+    // The first event about the chat can come before the pictures' hashes are known, so they're learned first.
+    await page.goto(proj.url)
+    await page.waitForFunction(() => sessionStorage.getItem("lamp") && sessionStorage.getItem("pier"))
     await page.goto(`${proj.url}/nodes/chat`)
     await expect(asked(page).locator(".chat-files img")).toHaveCount(2)
     await shots.snap(page, "both")
