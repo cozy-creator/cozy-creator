@@ -2184,7 +2184,8 @@ fn a_chat_plans_a_film() {
         // Read, it says what each shot does.
         let did = chat.does("What happens at dawn?", &[("read_box", json!({"name": "Storm"}))]).await;
         let read: Value = serde_json::from_str(did[0].output.split("\n---\n").next().unwrap()).unwrap();
-        assert_eq!((&read["length_s"], &read["film"][2], &read["shots"][0]["fields"]["prompt"]), (&json!(60.0), &json!({"clip": "Ship", "to_s": 3.0}), &json!("Rain on a quay.")), "{read}");
+        assert_eq!((&read["length_s"], &read["film"][2], read["shots"][0]["fields"].get("prompt")), (&json!(60.0), &json!({"clip": "Ship", "to_s": 3.0}), None), "{read}");
+        assert!(did[0].output.contains("\n---\nQuay:\nRain on a quay.\n\nCrane_at_dawn:\nA crane falls"), "{}", did[0].output);
         chat.api.down().await.unwrap();
     });
 }
@@ -2262,8 +2263,11 @@ fn a_film_changed_in_part_keeps_the_rest() {
         assert_eq!(clips(&chat), json!([quay, crane, {"image": "<shot_1.2>", "frames": 240, "framing": "fit"}]));
 
         chat.edits("Quay", json!({"fields": {"prompt": "Snow."}})).await;
-        let did = chat.does("Sun on the quay", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Sun.", 6.0)]}))]).await;
-        assert_eq!((did[0].failed, chat.field("Quay", "prompt")), (false, json!("Sun.")), "{did:?}");
+        // A plan leaves the words of a shot that's there. `edit` finds the shot by them, also by the film's name.
+        let edit = |old: &str| ("edit", json!({"name": "Storm", "old_string": old, "new_string": "Sun"}));
+        let did = chat.does("Sun on the quay", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Sun.", 6.0)]})), edit("Fog"), edit("."), edit("Snow")]).await;
+        assert!(did[0].output.contains("Quay's words stay as they are. edit changes them.") && did[1].failed && did[2].output.contains("several shots of Storm: Quay, Crane"), "{did:?}");
+        assert_eq!((did[3].failed, chat.field("Quay", "prompt")), (false, json!("Sun.")), "{did:?}");
         for (way, words) in [("undo", "Snow."), ("redo", "Sun.")] {
             assert_eq!(chat.asks(reqwest::Method::POST, &format!("history/{way}"), json!({})).await.0, 200);
             assert_eq!(chat.field("Quay", "prompt"), words, "{way}");

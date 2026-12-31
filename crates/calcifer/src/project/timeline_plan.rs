@@ -91,7 +91,7 @@ pub(super) fn parameters() -> Value {
                     "additionalProperties": false,
                     "properties": {
                         "shot": {"type": "string", "description": "Its name, a new one for a new shot"},
-                        "prompt": {"type": "string", "description": "All its words"},
+                        "prompt": {"type": "string", "description": "All its words, for a new shot"},
                         "seconds": {"type": "number", "description": "How long it is"},
                     },
                 },
@@ -200,8 +200,8 @@ pub(super) fn films_of(written: &Written, name: &str) -> Vec<(String, Vec<String
     films.filter(|(_, clips)| clips.iter().any(|clip| name_key(graph::mention(clip).map_or(clip, |read| read.name)) == name_key(name))).collect()
 }
 
-/// The film on Timeline `name` as a chat reads it, with what each of its shots says. None: the box is no Timeline.
-pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<Map<String, Value>>, Error> {
+/// The film on Timeline `name` as a chat reads it, and below that the words of each of its shots. None: the box is no Timeline.
+pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, Value>, String)>, Error> {
     let NodeSnapshot { written, lock, .. } = folder.node_snapshot()?;
     let Some(held) = written.get(name).filter(|held| is_timeline(held)) else { return Ok(None) };
     let (fps, clips) = (fps_of(held), clips_of(held));
@@ -212,14 +212,29 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<Map<String, Va
         said.extend(points.into_iter().filter_map(|(key, frames)| Some((key.to_owned(), json!(at(frames?))))));
         Value::Object(said)
     }).collect();
-    let mut told = BTreeSet::new();
+    let (mut told, mut words) = (BTreeSet::new(), vec![]);
     let shots: Vec<Value> = clips.iter().filter_map(|clip| written.get(shows(clip))).filter(|held| told.insert(held.name.clone())).map(|held| {
-        let fields: Map<String, Value> = held.map().into_iter().filter(|(field, value)| !PLATFORM.contains(&field.as_str()) && !value.is_null()).collect();
+        let mut fields: Map<String, Value> = held.map().into_iter().filter(|(field, value)| !PLATFORM.contains(&field.as_str()) && !value.is_null()).collect();
+        if let Some(Value::String(said)) = fields.remove("prompt") {
+            words.push(format!("{}:\n{said}", held.name));
+        }
         let takes = lock.asset(&held.name).map_or(0, |asset| asset.versions.len());
         json!({ "shot": held.name, "kind": kind_of(held, &lock, folder), "takes": takes, "fields": fields })
     }).collect();
     let lasts: Option<u64> = clips.iter().map(|clip| frames_of(clip, fps, &written, &lock, |_| None)).sum();
-    Ok(Some(Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into()), ("shots".to_owned(), shots.into())])))
+    Ok(Some((Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into()), ("shots".to_owned(), shots.into())]), words.join("\n\n"))))
+}
+
+/// The shots of Timeline `name` in whose words `text` stands. None: it's no Timeline, or it stands in none.
+pub(super) fn shots_with(written: &Written, name: &str, text: &str) -> Vec<String> {
+    let film = written.get(name).filter(|held| is_timeline(held) && !text.is_empty());
+    let mut found: Vec<String> = vec![];
+    for held in film.into_iter().flat_map(clips_of).filter_map(|clip| written.get(shows(&clip))) {
+        if !found.contains(&held.name) && held.get("prompt").and_then(Value::as_str).is_some_and(|words| words.contains(text)) {
+            found.push(held.name.clone());
+        }
+    }
+    found
 }
 
 fn field_of(tool: &Tool, role: FieldRole) -> Option<&ToolField> {
@@ -348,8 +363,13 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         };
         let id = there.and_then(|held| held.get("tool")?.as_str()).map_or_else(|| tool.id.clone(), |has| has.trim().to_owned());
         let mut block = Map::new();
-        if let Some(prompt) = shot.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty()) {
-            block.insert(words.field.clone(), prompt.into());
+        // What a shot that's there says, `edit` changes, so that nothing goes that somebody typed there.
+        let said = there.and_then(|held| held.get(&words.field)?.as_str()).filter(|said| !said.trim().is_empty());
+        if let Some(prompt) = shot.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty() && said.is_none_or(|said| said.trim() != *prompt)) {
+            match said {
+                Some(_) => notes.push(format!("{name}'s words stay as they are. edit changes them.")),
+                None => drop(block.insert(words.field.clone(), prompt.into())),
+            }
         }
         let most = length.longest.or(length.max).unwrap_or(f64::MAX);
         let seconds = shot.seconds.filter(|seconds| *seconds > 0.0).or(there.is_none().then_some(USUAL_S));

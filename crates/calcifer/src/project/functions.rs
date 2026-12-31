@@ -163,11 +163,11 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "write_box",
-            description: "Makes a new box, or sets the model or the settings of one, or writes all its words anew. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
+            description: "Makes a new box, or sets the model or the settings of one. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
             parameters: takes(
                 json!({
                     "name": name,
-                    "prompt": {"type": "string", "description": "What it shows, or a text's own words"},
+                    "prompt": {"type": "string", "description": "What a new box shows, or a text's own words"},
                     "kind": kinds,
                     "tool": {"type": "string", "description": "The model, only if the person names one"},
                     "fields": {"type": "object", "description": "Other settings by name, such as aspect_ratio"},
@@ -863,9 +863,11 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let set = at.project.folder.reading_boxes(|written| written.get(&name).map(|held| held.map()))?.unwrap_or_default();
     let named = |field: &String| set.get("models").is_some_and(|models| models.get(field).is_some());
     // A film is read with the words of its shots, and not as the list it's kept as.
-    if let Some(film) = timeline_plan::state(&at.project.folder, &name)? {
+    let mut shots = String::new();
+    if let Some((film, words)) = timeline_plan::state(&at.project.folder, &name)? {
         fields.remove("timeline");
         said.extend(film);
+        shots = words;
     }
     let films = at.project.folder.reading_boxes(|written| timeline_plan::films_of(written, &name))?;
     if !films.is_empty() {
@@ -874,7 +876,7 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     fields.retain(|field, value| ABOUT.contains(&field.as_str()) || set.contains_key(field) || named(field) || (field == node::LORAS && *value != json!([])));
     // Its words stand below the rest just as they are, so that `edit` finds them.
     let words = [TEXT, "prompt"].iter().find(|field| fields.get(**field).and_then(Value::as_str).is_some_and(|words| !words.trim().is_empty()));
-    let words = words.and_then(|field| fields.remove(*field)).and_then(|words| words.as_str().map(str::to_owned)).unwrap_or_default();
+    let words = words.and_then(|field| fields.remove(*field)).and_then(|words| words.as_str().map(str::to_owned)).unwrap_or(shots);
     let (output, _) = cut(said, "fields", fields, "read_box with its name and one of these as `field`.");
     let output = format!("{output}\n---\n{}", lines_of(&words, args.count("offset"), args.count("limit")));
     Ok(Doing { did: Did { output, said: format!("Read {name}"), saw: Some(saw), ..Did::default() }, asks: None, then: Then::Read })
@@ -1079,7 +1081,14 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     not_own(at, named, "change")?;
     let (old, new) = (args.words("old_string").unwrap_or_default(), args.words("new_string").unwrap_or_default());
     let read = at.project.folder.node_snapshot()?;
-    let (name, _) = nodes::named(&read.written, named)?;
+    let (mut name, _) = nodes::named(&read.written, named)?;
+    // A film is read with its shots' words: it's in the one where the text stands that they change.
+    let shots = timeline_plan::shots_with(&read.written, &name, old);
+    match &shots[..] {
+        [] => {}
+        [shot] => name.clone_from(shot),
+        shots => return Err(wrong(format!("Failed to edit. old_string stands in several shots of {name}: {}. Name one of them.", shots.join(", ")))),
+    }
     let held = read.written.get(&name).expect("a box just named");
     let own = |field: &str| held.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
     let field = if own("tool").trim().is_empty() { TEXT } else { "prompt" };
