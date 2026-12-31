@@ -149,6 +149,14 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             run: |at, args| Box::pin(explain_tool(at, args)),
         },
         Function {
+            name: "read_guide",
+            description: "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. Or a model's id, such as minimax-h3: how a prompt for it is written. When one is relevant, read it as your first action, before you reply.",
+            parameters: takes(json!({"name": {"type": "string", "description": "film, or a model's id"}}), &["name"]),
+            asks: false,
+            does: "read the guide {}",
+            run: |_, args| Box::pin(async move { read_guide(args) }),
+        },
+        Function {
             name: "edit",
             description: "Replaces exact text in a box's words. Read the box before. Include enough context for one exact match.",
             parameters: takes(json!({
@@ -759,6 +767,18 @@ fn list_boxes(at: &At<'_>) -> Result<Doing, Error> {
     };
     let output = if boxes.is_empty() { "The project has no boxes.".to_owned() } else { format!("Listed {} box(es):\n---\n{}{more}", boxes.len(), lines.join("\n")) };
     Ok(Doing::read(output, "Listed the boxes".into()))
+}
+
+/// The guide that a rewrite before a render follows too, or how a film is made with the model whose guide stands below it.
+fn read_guide(args: &Args<'_>) -> Result<Doing, Error> {
+    let name = args.name("name")?;
+    let of = |model: &str| ::api::guides::for_writing(model).map(|guide| guide.prompting.rules).filter(|rules| !rules.trim().is_empty());
+    let guide = match name.trim().eq_ignore_ascii_case("film") {
+        true => of("minimax-h3").map(|rules| format!("{}\n---\n\n{rules}", include_str!("film_guide.md"))),
+        false => of(name),
+    };
+    let guide = guide.ok_or_else(|| wrong(format!("There's no guide for {name}. Write to it in plain sentences that say all that's seen.")))?;
+    Ok(Doing::read(guide, format!("Read the guide for {name}")))
 }
 
 /// How much of a long line a search shows on each side of what it found, in characters.

@@ -2456,7 +2456,7 @@ fn canonical(
     media.iter_mut().enumerate().for_each(|(at, one)| one.slot = at + 1);
     // What binding made of a field counts, also when nothing is left of it.
     let bound = |at: &str| payload.get(at).or_else(|| fields.get(at));
-    if is_blank_single_image_outpaint(bound("edit_frame"), prompt, &media) {
+    if is_blank_single_image_outpaint(bound("edit_frame"), prompt, &media) || ::api::guides::written_in_form(package, prompt) {
         return None;
     }
     Some(CanonicalPrompt {

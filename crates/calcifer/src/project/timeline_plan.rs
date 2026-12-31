@@ -34,6 +34,8 @@ pub(super) const ABOUT: &str = include_str!("timeline_plan.md");
 const NEAR_S: f64 = 0.5;
 /// How long a new shot is that says nothing of it, in seconds.
 const USUAL_S: f64 = 5.0;
+/// What a shot that goes on from another carries in of it, of the longest that its model makes.
+const CARRIED_S: f64 = 1.0;
 
 /// What's wrong with a call, for the model to mend.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,8 +52,21 @@ fn wrong(path: impl Into<String>, message: impl Into<String>) -> Wrong {
 #[serde(deny_unknown_fields)]
 struct ShotAsked {
     shot: String,
+    about: Option<String>,
     prompt: Option<String>,
     seconds: Option<f64>,
+    follows: Option<Follows>,
+    after: Option<String>,
+}
+
+/// How a shot comes after another one. It stands in the shot's words, as what they mention: nothing else keeps it.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Follows {
+    GoesOn,
+    FromFrame,
+    SamePlace,
+    NewPlace,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -91,8 +106,11 @@ pub(super) fn parameters() -> Value {
                     "additionalProperties": false,
                     "properties": {
                         "shot": {"type": "string", "description": "Its name, a new one for a new shot"},
-                        "prompt": {"type": "string", "description": "All its words, for a new shot"},
+                        "about": {"type": "string", "description": "What happens in it, in one short sentence, for the person to see at a glance"},
+                        "prompt": {"type": "string", "description": "All that its model is told, in full, as the guide says. For a new shot"},
                         "seconds": {"type": "number", "description": "How long it is"},
+                        "follows": {"type": "string", "enum": ["goes_on", "from_frame", "same_place", "new_place"], "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. from_frame: a cut that begins on a picture of it. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"},
+                        "after": {"type": "string", "description": "That other shot. Left out: the one before. For from_frame with its second, such as Quay:2.5s. Left out: its last picture"},
                     },
                 },
             },
@@ -221,7 +239,63 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
         json!({ "shot": held.name, "kind": kind_of(held, &lock, folder), "state": stands(held, &lock), "fields": fields })
     }).collect();
     let lasts: Option<u64> = clips.iter().map(|clip| frames_of(clip, fps, &written, &lock, |_| None)).sum();
-    Ok(Some((Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into()), ("shots".to_owned(), shots.into())]), words.join("\n\n"))))
+    let chain = chain(clips.iter().map(|clip| (shows(clip), written.get(shows(clip)).and_then(|held| held.get("prompt")?.as_str()).unwrap_or_default())));
+    Ok(Some((Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into()), ("chain".to_owned(), chain.into()), ("shots".to_owned(), shots.into())]), words.join("\n\n"))))
+}
+
+/// `now`, a shot's words, as they say that it follows `source` (its words, its name, and the moment in it). `takes`: which slots its model has.
+fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str, Option<graph::Span>)>, takes: impl Fn(&str) -> bool) -> Result<String, String> {
+    let slots = ["pickup", "first_frame"];
+    let mut words = now.to_owned();
+    for inner in graph::mentions(now) {
+        if graph::mention(inner).and_then(|read| read.slot_key()).is_some_and(|slot| slots.contains(&slot.as_str())) {
+            words = words.replace(&format!("<{inner}>"), "");
+        }
+    }
+    let words = words.trim();
+    let Some((theirs, of, span)) = source.filter(|_| follows != Follows::NewPlace) else { return Ok(words.to_owned()) };
+    let frame = graph::Mention { role: graph::MentionRole::Reference, name: of, version: None, part: None, span: span.filter(|span| span.is_single_frame()).or(Some(graph::Span::LastFrame)) }.spelled(of);
+    Ok(match follows {
+        Follows::GoesOn if !takes("pickup") => return Err(format!("its model can't go on from {of}.")),
+        Follows::FromFrame if !takes("first_frame") => return Err(format!("its model can't begin on a picture of {of}.")),
+        Follows::GoesOn => format!("<pickup:{of}>\n{words}"),
+        Follows::FromFrame => format!("<first-frame:{frame}>\n{words}"),
+        _ if shown_in(words).iter().any(|name| name_key(name) == name_key(of) || shown_in(theirs).iter().any(|other| name_key(other) == name_key(name))) => words.to_owned(),
+        _ => return Err(format!("it names no box that {of} names too, so nothing keeps the place and the people the same. Name one in both, or <{frame}>.")),
+    })
+}
+
+/// The boxes a shot's words show, not what it goes on from or begins on.
+fn shown_in(words: &str) -> Vec<&str> {
+    let mut names: Vec<&str> = vec![];
+    for read in graph::mentions(words).into_iter().filter_map(graph::mention).filter(|read| read.slot_key().is_none()) {
+        if !names.iter().any(|name| name_key(name) == name_key(read.name)) {
+            names.push(read.name);
+        }
+    }
+    names
+}
+
+/// What hangs together in a film, a line for each shot, by what its words mention: from `shots`, each with its words, as they play.
+fn chain<'a>(shots: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+    let (mut lines, mut seen): (Vec<String>, Vec<(&str, Vec<&str>)>) = (vec![], vec![]);
+    for (name, words) in shots {
+        if seen.iter().any(|(shot, _)| name_key(shot) == name_key(name)) {
+            continue;
+        }
+        let slot = |key: &str| graph::mentions(words).into_iter().filter_map(graph::mention).find(|read| read.slot_key().as_deref() == Some(key));
+        let shows = shown_in(words);
+        let known: Vec<String> = shows.iter().filter(|one| seen.iter().any(|(shot, shown)| name_key(shot) == name_key(one) || shown.iter().any(|other| name_key(other) == name_key(one)))).map(|one| format!("<{one}>")).collect();
+        let by = if known.is_empty() { "nothing from the shots before".to_owned() } else { format!("{} as before", known.join(", ")) };
+        lines.push(match (slot("pickup"), slot("first_frame")) {
+            (Some(from), _) => format!("{name}: goes on from {}", from.name),
+            (_, Some(from)) => format!("{name}: begins on a picture of {}, {by}", from.name),
+            _ if seen.is_empty() => format!("{name}: the first, shows {}", if shows.is_empty() { "no box".into() } else { shows.iter().map(|one| format!("<{one}>")).collect::<Vec<_>>().join(", ") }),
+            _ => format!("{name}: a cut, {by}"),
+        });
+        seen.push((name, shows));
+    }
+    lines
 }
 
 /// The shots of Timeline `name` in whose words `text` stands. None: it's no Timeline, or it stands in none.
@@ -303,6 +377,8 @@ struct Draft {
     changed: Vec<String>,
     /// What there is to know of it.
     notes: Vec<String>,
+    /// What hangs together in the film (`chain`).
+    chain: Vec<String>,
     /// Of the film. None: not all of it can be known yet.
     length_s: Option<f64>,
 }
@@ -340,7 +416,7 @@ fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<
             (Some(at), ..) => shots[at].seconds = Some(seconds),
             // A picture stands as long as it's told to.
             (None, _, Some((true, _))) => continue,
-            (None, Some(held), made) if version.is_none() && !no_shot(held) && made.is_none_or(|(_, most)| from + seconds > most + 0.05) => shots.push(ShotAsked { shot: held.name.clone(), prompt: None, seconds: Some(seconds) }),
+            (None, Some(held), made) if version.is_none() && !no_shot(held) && made.is_none_or(|(_, most)| from + seconds > most + 0.05) => shots.push(ShotAsked { shot: held.name.clone(), about: None, prompt: None, seconds: Some(seconds), follows: None, after: None }),
             (None, Some(held), Some((false, most))) => {
                 if from + seconds > most + 0.05 {
                     notes.push(format!("{} ends after {most:.1} s, as long as it is.", held.name));
@@ -396,7 +472,42 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                 None => drop(block.insert(words.field.clone(), prompt.into())),
             }
         }
-        let most = length.longest.or(length.max).unwrap_or(f64::MAX);
+        if let Some(follows) = shot.follows {
+            let before_it = || {
+                let order: Vec<&str> = match &film {
+                    Some(film) => film.iter().map(|clip| bare(&clip.clip)).collect(),
+                    None => before.iter().map(shows).chain(shots.iter().map(|shot| bare(&shot.shot))).collect(),
+                };
+                let at = order.iter().position(|one| name_key(&as_name(one)) == name_key(&name))?;
+                order[..at].last().map(|one| (*one).to_owned())
+            };
+            let inner = shot.after.as_deref().map(bare).filter(|after| !after.is_empty()).map(str::to_owned).or_else(before_it);
+            let source = inner.as_deref().map(|inner| graph::mention(inner).map_or((inner, None), |read| (read.name, read.span)));
+            let known = source.and_then(|(of, span)| {
+                let of = written.get(of).map_or_else(|| as_name(of), |held| held.name.clone());
+                let there = written.get(&of).is_some() || shots.iter().any(|shot| name_key(&as_name(&shot.shot)) == name_key(&of));
+                (there && name_key(&of) != name_key(&name)).then_some((of, span))
+            });
+            let now = block.get(&words.field).and_then(Value::as_str).or(said).unwrap_or_default().to_owned();
+            match known {
+                None if follows != Follows::NewPlace => wrongs.push(wrong(at("after"), match &inner {
+                    Some(inner) => format!("There's no other shot called {inner}."),
+                    None => format!("{name} is the first shot, so it comes after none."),
+                })),
+                known => {
+                    let source = known.map(|(of, span)| (written.get(&of).and_then(|held| held.get(&words.field)?.as_str()).map(str::to_owned).or_else(|| shots.iter().find(|shot| name_key(&as_name(&shot.shot)) == name_key(&of))?.prompt.clone()).unwrap_or_default(), of, span));
+                    let takes = |slot: &str| tool.pickup.is_some() && slot == "pickup" || tool.fields.iter().any(|field| graph::slot_field_key(&field.field) == slot);
+                    match said_to_follow(&now, follows, source.as_ref().map(|(words, of, span)| (words.as_str(), of.as_str(), *span)), takes) {
+                        Ok(words_now) if words_now != now => drop(block.insert(words.field.clone(), words_now.into())),
+                        Ok(_) => {}
+                        Err(why) => notes.push(format!("{name}: {why}")),
+                    }
+                }
+            }
+        }
+        // What goes on carries some of the shot before in, and has that much less room of its own.
+        let carried = if shot.follows == Some(Follows::GoesOn) { CARRIED_S } else { 0.0 };
+        let most = length.longest.filter(|_| carried == 0.0).or(length.max).unwrap_or(f64::MAX) - carried;
         let seconds = shot.seconds.filter(|seconds| *seconds > 0.0).or(there.is_none().then_some(USUAL_S));
         if seconds.is_some_and(|seconds| seconds > most) {
             notes.push(format!("{name} is {most} s, the longest its model makes."));
@@ -420,6 +531,9 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             did.push(name.clone());
         }
         let mut node = Map::from_iter([(id, Value::Object(block))]);
+        if let Some(about) = shot.about.as_deref().map(str::trim).filter(|about| !about.is_empty()) {
+            node.insert("description".into(), about.into());
+        }
         if there.is_some() {
             node.insert("rev".into(), rev.clone().into());
         }
@@ -525,6 +639,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
     if !wrongs.is_empty() {
         return Err(wrongs);
     }
+    let played: Vec<String> = after.iter().map(|clip| shows(clip).to_owned()).collect();
     let mut block = Map::from_iter([("timeline".to_owned(), json!(Timeline { tracks: vec![Track { clips: after }] }))]);
     if let Some(shape) = &asked.aspect_ratio {
         block.insert("aspect_ratio".into(), json!(shape));
@@ -534,8 +649,12 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
     if held.is_some() {
         node.insert("rev".into(), rev.into());
     }
+    let chain = chain(played.iter().map(|name| {
+        let new = nodes.get(name).and_then(Value::as_object).and_then(|node| node.values().find_map(|block| block.get("prompt")?.as_str()));
+        (name.as_str(), new.or_else(|| written.get(name)?.get("prompt")?.as_str()).unwrap_or_default())
+    }));
     nodes.insert(timeline.clone(), Value::Object(node));
-    Ok(Draft { name: timeline, nodes, made, changed, notes, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
+    Ok(Draft { name: timeline, nodes, made, changed, notes, chain, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
 }
 
 /// What a call comes to, nothing of it written yet.
@@ -550,7 +669,7 @@ pub(super) struct Work {
 pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<String, Value>) -> Result<Work, Error> {
     let read = project.folder.node_snapshot()?;
     let asked = parse(given).map_err(|wrongs| told(&wrongs))?;
-    let Draft { name, nodes, made, changed, notes: told_too, length_s, .. } = draft(api, &project.folder, &read, &asked).map_err(|wrongs| told(&wrongs))?;
+    let Draft { name, nodes, made, changed, notes: told_too, chain, length_s } = draft(api, &project.folder, &read, &asked).map_err(|wrongs| told(&wrongs))?;
     let new = read.written.get(&name).is_none();
     drop(read);
     let worked = apply::worked(api, project, &Apply { nodes, ..Apply::default() }).await?;
@@ -570,7 +689,7 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     let did = [("made", &made), ("changed", &changed)].into_iter().filter(|(_, names)| !names.is_empty()).map(|(did, names)| format!("{did} {}", list(names)));
     let did = did.collect::<Vec<_>>().join(", ");
     let said = format!("{} {name}{}{did}", if new { "Made" } else { "Changed" }, if did.is_empty() { "" } else { ": " });
-    let output = json!({ "timeline": name, "length_s": length_s, "made": made, "changed": changed, "notes": notes }).to_string();
+    let output = json!({ "timeline": name, "length_s": length_s, "made": made, "changed": changed, "chain": chain, "notes": notes }).to_string();
     Ok(Work { worked, name, output, said })
 }
 

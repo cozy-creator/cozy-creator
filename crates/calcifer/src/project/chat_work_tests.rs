@@ -13,7 +13,7 @@ const IMAGE: &str = "qwen-image-2/image";
 
 /// All of Cozy's functions by name.
 fn all() -> Vec<&'static str> {
-    vec!["list_boxes", "grep_search", "read_box", "look_at", "list_tools", "explain_tool", "edit", "write_box", "plan_timeline", "delete_box", "undo", "render"]
+    vec!["list_boxes", "grep_search", "read_box", "look_at", "list_tools", "explain_tool", "read_guide", "edit", "write_box", "plan_timeline", "delete_box", "undo", "render"]
 }
 
 /// A project open over its own routes, whose runs wait for a rental, with a chat, and two shots.
@@ -2321,3 +2321,39 @@ fn a_film_changed_in_part_keeps_the_rest() {
     });
 }
 
+
+/// Each shot says how it follows another. That stands in its words, and the answer says what hangs together in the film.
+#[test]
+fn a_shot_says_how_it_follows() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let made = |name: &str, prompt: &str, more: Value| {
+            let mut shot = shot(name, prompt, 6.0);
+            shot.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            shot
+        };
+        let shots = json!([
+            made("Quay", "<shot_1> stands on a quay.", json!({"about": "She waits"})),
+            made("Walk", "summary:\nShe walks on.", json!({"follows": "goes_on", "seconds": 15})),
+            made("Face", "Her face.", json!({"follows": "from_frame", "after": "Quay:2s"})),
+            made("Back", "<shot_1> from behind.", json!({"follows": "same_place", "after": "Quay"})),
+            made("Lost", "A quay.", json!({"follows": "same_place", "after": "Quay"})),
+            made("Roof", "A roof.", json!({"follows": "new_place"})),
+        ]);
+        let again = json!([{"shot": "Walk", "follows": "from_frame"}, {"shot": "Roof", "follows": "goes_on", "after": "Nobody"}]);
+        let turned = json!([{"shot": "Walk", "follows": "from_frame"}]);
+        let plan = |shots: &Value| ("plan_timeline", json!({"name": "Storm", "shots": shots}));
+        let did = chat.does("A film", &[plan(&shots), plan(&again), plan(&turned), ("read_box", json!({"name": "Storm"})), ("read_guide", json!({"name": "film"})), ("read_guide", json!({"name": "nobody"}))]).await;
+        let read: Value = serde_json::from_str(&did[0].output).unwrap();
+        assert_eq!(read["chain"], json!([
+            "Quay: the first, shows <shot_1>", "Walk: goes on from Quay", "Face: begins on a picture of Quay, nothing from the shots before", "Back: a cut, <shot_1> as before",
+            "Lost: a cut, nothing from the shots before", "Roof: a cut, nothing from the shots before",
+        ]), "{read}");
+        assert!(read["notes"].to_string().contains("Lost: it names no box that Quay names too") && read["notes"].to_string().contains("Walk is 14 s"), "{read}");
+        assert_eq!((chat.field("Face", "prompt"), chat.field("Quay", "description")), (json!("<first-frame:Quay:2s>\nHer face."), json!("She waits")));
+        assert!(did[1].failed && did[1].output.contains("no other shot called Nobody"), "{did:?}");
+        assert_eq!(chat.field("Walk", "prompt"), "<first-frame:Quay:last>\nsummary:\nShe walks on.");
+        assert!(did[3].output.contains("Walk: begins on a picture of Quay") && did[4].output.contains("subject_definitions") && did[5].failed, "{did:?}");
+        chat.api.down().await.unwrap();
+    });
+}

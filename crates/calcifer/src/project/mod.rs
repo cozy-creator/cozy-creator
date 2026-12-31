@@ -8851,6 +8851,14 @@ impl Walk {
             let lock = measured.as_ref().unwrap_or(lock);
             let unknown = || Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {}.", package.name, maker.function));
             let callable = package.callable(&maker.function).ok_or_else(unknown)?;
+            // Its words may say what it goes on from: the end of that box's take.
+            let pickup = pickup.or_else(|| {
+                let (j, version) = doc.picks_up(i, &callable)?;
+                let number = version.or_else(|| stand[j].version()).or_else(|| Some(lock.asset(&doc.assets[j].name)?.latest_succeeded()?.number))?;
+                let files = doc.version_files(j, number, lock)?;
+                let file = lock.files.get(folder::main_of(&files)?)?;
+                Some(api::calcifer::project::Pickup { take: format!("<{}.{number}>", doc.assets[j].name), out_frame: u32::try_from(file.frames).ok()? })
+            });
             let fields = match &auto_plan {
                 Some(plan) => build_auto_effective_fields(
                     &base_fields,

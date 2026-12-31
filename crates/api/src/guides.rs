@@ -405,6 +405,13 @@ pub fn for_plain_text(package: &str, guide: String) -> String {
     }
 }
 
+/// Whether `text` is written in the form that `package`'s model reads, as `for_plain_text` asks for it: its first line that says anything begins
+/// one of its sections. Nothing is left to rewrite then.
+pub fn written_in_form(package: &str, text: &str) -> bool {
+    let sections = builtins::find(package).and_then(|builtin| builtin.spec.prompting.form) == Some(PromptForm::H3Sections);
+    sections && text.lines().find(|line| !line.trim().is_empty()).is_some_and(|line| cozy_plugin_spec::h3_sections::parse_section_line(line).is_some())
+}
+
 /// What to write a prompt by for `asked`: a lineage, a built-in model or one of its tools. Its rules are the ones the rewriter on
 /// this computer follows (`resolve_prompt_guide`). A checkpoint's dialect (`sdxl:pony-v6`) keeps its own.
 pub fn for_writing(asked: &str) -> Option<LineageGuide> {

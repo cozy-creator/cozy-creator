@@ -899,7 +899,7 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
         }
         if let MentionRole::Slot(raw_prefix) = mention.role {
             let slot_key = graph::slot_field_key(raw_prefix);
-            if binder.declared_slot(&slot_key).is_some() {
+            if binder.declared_slot(&slot_key).is_some() || binder.picks_up(&slot_key) {
                 return PromptAction::Strip;
             }
         }
@@ -1059,6 +1059,11 @@ impl<'a> Binder<'a> {
             },
             _ => None,
         }
+    }
+
+    /// Whether `slot_key` names the field that a box's `<pickup:Quay>` fills.
+    fn picks_up(&self, slot_key: &str) -> bool {
+        self.call.own.is_some() && pickup_field(self.call.callable).is_some_and(|field| graph::slot_field_key(&field.name) == slot_key)
     }
 
     fn declared_slot_names(&self) -> Vec<String> {
@@ -1655,6 +1660,14 @@ impl<'a> Binder<'a> {
         }
         if let MentionRole::Slot(raw_prefix) = mention.role {
             let slot_key = graph::slot_field_key(raw_prefix);
+            // `<pickup:Quay>`: what's rendered goes on from there (`Doc::picks_up`), and the model is told nothing of it in words.
+            if self.picks_up(&slot_key) {
+                if self.kind_of(&mention).is_none() {
+                    self.missing(at, inner);
+                    state.missing_keys.insert(mention.spelled(&name_key(mention.name)).to_ascii_lowercase());
+                }
+                return PromptAction::Strip;
+            }
             let Some(slot) = self.declared_slot(&slot_key) else {
                 if !self.unknown_slots.iter().any(|(raw, _)| raw == inner) {
                     self.unknown_slots.push((inner.to_owned(), slot_key.clone()));
@@ -2798,6 +2811,12 @@ impl<'a> Binder<'a> {
         if u64::from(landed) < frames && let Some(latents) = took.get_mut("latents") {
             *latents = Value::Null;
         }
+        // A box whose words go on from another box's take holds its own part alone. Any other pickup holds what it went on from too.
+        let from = graph::mentions(take.as_str().unwrap_or_default()).first().and_then(|inner| self.call.doc.mentioned(self.call.own?, inner));
+        let alone = from.is_some() && self.call.own.and_then(|i| self.call.doc.picks_up(i, self.call.callable)).map(|(j, _)| j) == from.map(|(j, _)| j);
+        if let Some(own) = took.get_mut("own") {
+            *own = json!(!alone);
+        }
         let mut out = Map::new();
         for member in &members.fields {
             match member.name.as_str() {
@@ -2925,6 +2944,11 @@ fn takes(ty: &Type, kind: &str) -> bool {
 }
 
 /// A value as people read it: a word without its quotes.
+/// The field of `callable` that a pickup fills.
+pub(super) fn pickup_field(callable: &Callable) -> Option<&Field> {
+    callable.request.fields.iter().find(|field| matches!(field.ty.plain(), Type::Pickup(_)))
+}
+
 fn shown(value: &Value) -> String {
     value.as_str().map_or_else(|| value.to_string(), str::to_owned)
 }

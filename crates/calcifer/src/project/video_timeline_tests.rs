@@ -2294,3 +2294,33 @@ fn edit_plate_matches_shot_ids_canonically_for_film_invalidation() {
         api.down().await.unwrap();
     });
 }
+
+/// A box whose words say `<pickup:Quay>` goes on from the end of Quay's take, and its own take holds the new part alone. Words in H3's own form are
+/// sent as they stand.
+#[test]
+fn a_box_goes_on_from_the_one_its_words_name() {
+    if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
+        eprintln!("Skipped, as it needs ffmpeg and ffprobe.");
+        return;
+    }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let clip = root.path().join("quay.mp4");
+        filmed(&clip, "testsrc2=", 5);
+        let sha = project.folder.keep(&clip).unwrap();
+        project.folder.measure(&mut project.folder.lock().unwrap()).unwrap();
+        for (name, prompt) in [("Quay", "A quay."), ("Walk", "<pickup:Quay>\nsummary:\n[video continuation] She walks on.\n\ndetailed_description:\n[Shot 1] The same take goes on without a cut.")] {
+            let held = json!({"name": name, "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": prompt, "duration_s": 5}});
+            assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(held.to_string()))).await.unwrap();
+        }
+        project.folder.update_lock(|lock| lock.asset_mut("Quay", "video").versions.push(Version { number: 1, files: [("video".to_owned(), sha.clone())].into(), ..Default::default() })).unwrap();
+        super::render(&api, &project.id, serde_json::from_value(json!({"names": ["Walk"], "on": ["rental"]})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let (target, payload) = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project)).await.unwrap();
+        assert!(target.contains("minimax-h3/generate"), "its words are in H3's form, so nothing rewrites them: {target}");
+        assert_eq!((&payload["pickup"]["take"]["file"], &payload["pickup"]["take"]["own"], &payload["pickup"]["out_frame"]), (&json!(sha), &json!(false), &json!(120)), "{payload}");
+        let said = payload["prompt"]["text"].as_str().or(payload["prompt"].as_str()).unwrap();
+        assert!(said.trim().starts_with("summary:") && !said.contains("Quay"), "{said}");
+        api.down().await.unwrap();
+    });
+}

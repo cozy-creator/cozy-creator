@@ -1323,6 +1323,14 @@ impl Doc {
         self.warnings.push(Warning::of(name, message));
     }
 
+    /// The box asset `i` goes on from, with its take if one is named: its words say `<pickup:Quay>`.
+    pub(super) fn picks_up(&self, i: usize, callable: &api::interface::Callable) -> Option<(usize, Option<u32>)> {
+        let key = graph::slot_field_key(&super::binder::pickup_field(callable)?.name);
+        let said = graph::mentions_in(&Value::Object(self.assets[i].inputs.clone()));
+        let slot = |inner: &&String| graph::mention(inner).and_then(|read| read.slot_key()).as_deref() == Some(&key);
+        said.iter().filter(slot).find_map(|inner| self.mentioned(i, inner)).filter(|(j, _)| *j != i)
+    }
+
     /// Asset `i`'s inputs as its function is given them: a text's last newline is no one's words.
     pub(crate) fn inputs_of(&self, i: usize) -> Map<String, Value> {
         let mut inputs = self.assets[i].inputs.clone();

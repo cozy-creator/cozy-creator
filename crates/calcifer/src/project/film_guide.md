@@ -1,0 +1,49 @@
+# A film
+
+Go through these steps in order.
+
+## 1. What's asked for
+
+List it for yourself: people, places, things, the look, what happens in which order, what's said, what's heard, how long, and what must not happen. In the end each of these stands in a box, in a shot, or in the order of the shots.
+
+## 2. People, places and things first
+
+Whoever or whatever is in more than one shot gets a box of its own with write_box, kind image, unless there is one. A shot is made from its own words alone: only `<Name>` keeps a face or a room the same.
+
+- **A person:** alone, whole figure, plain background. Age, face, hair, build, every piece of clothing with its colour.
+- **A place:** nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day.
+- **A thing** that matters: alone, seen close.
+
+What the film looks like (photographed or drawn, colours, light) stands in the same words in all of them.
+
+## 3. The shots
+
+A shot is one camera without a cut, 5 to 15 seconds, 14 at most if it goes on from another. One thing done takes about 3 seconds, and speech one second for two words, with a second of quiet at its end. So two minutes are 9 to 15 shots, and together they last as long as was asked for.
+
+Each shot after the first says how it follows, with `follows` and `after`:
+
+- **goes_on:** the same take runs on, with its motion. For a scene that isn't cut. Its words begin with what was going on as the shot before ended.
+- **from_frame:** a cut that begins on a picture of an earlier shot.
+- **same_place:** a cut to another angle. Its words name the same `<Place>` and people.
+- **new_place:** the story goes somewhere else.
+
+One scene that runs on for two minutes is mostly goes_on, with a same_place now and then. In a story with several places, a new place opens wide, and coming back to one uses its `<Place>` again.
+
+## 4. The words of a shot
+
+Don't copy what the person wrote to you: that's what they want, not what's seen and heard. Work each shot out into a scene and write it in full, in MiniMax H3's own form, by the guide below. It's sent to H3 as you write it. `about` is a short sentence beside it, for the person.
+
+With people or places that have a box, or a shot it goes on from, that's all six sections, long and in detail:
+
+- `subject_definitions` and `retention_analysis`: in every shot a line for each person, place and thing in it, by `<Name>`, and what stays the same. This keeps them the same from shot to shot.
+- `summary`: the tasks in brackets, then one line. For goes_on, `[video continuation + reference generation]`.
+- `detailed_description`: first the look of the film, in the same words in every shot. Then `[Shot 1]`: how the camera sees it and moves, the place and its light, who is where and holds what, what happens in its order, what's said and by whom. A shot that goes on begins with "The same take goes on without a cut." and with what was going on.
+- `overall_soundscape`, and `non_diegetic_music`, which is `N/A` unless music was asked for.
+
+Each shot is read alone, so nothing in it says "as before". Its own H3 numbering begins anew: always `[Shot 1]`, `<Subject 1>`, `(S1)`.
+
+## 5. Before you say it's done
+
+Read the Timeline with read_box. Is it as long as asked for? Does its `chain` hang together as the story does? Go through your list from step 1, and mend what's missing. Then tell the person in a few sentences what the film shows.
+
+When it's rendered: people and places first, look at them, then the Timeline.
