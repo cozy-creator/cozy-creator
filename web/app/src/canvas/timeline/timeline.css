@@ -318,6 +318,10 @@
   visibility: hidden;
 }
 /* A video clip's poster, until its own frame is decoded: never stretched past its own size (cl-1080). */
+/* Nothing to show yet, not even its poster: it says so on a pale ground. */
+.tl-monitor:has(> .thumb-wait) {
+  background: var(--card2);
+}
 .tl-monitor img.tl-stand-in {
   object-fit: scale-down;
 }

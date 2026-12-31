@@ -4,6 +4,7 @@ import { useAskedImage } from "../../app/media"
 import { useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 import { Thumb } from "../Media"
+import { ROW_FRAMES, ROW_WIDTH } from "../media/Thumb"
 import { onlyHere } from "../pageFiles"
 import { displayAspect } from "../shown"
 import type { ClipNow, Framing } from "../../api/calcifer"
@@ -12,9 +13,6 @@ import { fileOf, type Preview } from "./Preview"
 import { ShotSheet } from "./ShotSheet"
 
 const PICTURE_HEIGHT = 66
-/** One row of frames for a video, whatever its length and the zoom: another would have to be made first, and the clip be empty meanwhile. */
-const ROW_FRAMES = 16
-const ROW_WIDTH = 256
 /** More than this in one clip, zoomed far in, only the first are drawn. */
 const MOST_TILES = 400
 
@@ -30,7 +28,7 @@ export function Strip({ place, scale }: { place: Placed; scale: number }) {
     <div className="tl-tiles">
       {Array.from({ length: Math.min(32, Math.max(1, Math.ceil(place.w / tile))) }, (_, n) => (
         <div key={n} className="tl-tile" style={{ width: tile }}>
-          <Thumb sha256={sha256} cardWidth={128} />
+          <Thumb sha256={sha256} cardWidth={128} pulse />
         </div>
       ))}
     </div>
@@ -96,7 +94,7 @@ export function Monitor({ preview, layout, empty, framing = "fill", aspect }: { 
   return (
     <div className="tl-monitor" data-framing={lies(clip)} data-clip={clip ? (clip.name ?? named(clip)) : undefined} data-live={live ? "" : undefined} onClick={() => !empty && preview.toggle()}>
       {clip?.sha256 && !clip.missing && (isStill(clip) || !(videoReady || drawn)) && store.projectId && (
-        <Thumb sha256={clip.sha256} cardWidth={1024} className={moving ? "tl-stand-in" : undefined} onSize={pictureReady} />
+        <Thumb sha256={clip.sha256} cardWidth={1024} className={moving ? "tl-stand-in" : undefined} pulse onSize={pictureReady} />
       )}
       <canvas ref={still} className={drawn ? "" : "off"} data-framing={lies(keptOf)} />
       {/* One for the box, there only while it holds its slot: what plays is whatever it holds now. */}

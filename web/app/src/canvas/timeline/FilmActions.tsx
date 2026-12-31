@@ -126,7 +126,7 @@ export function FilmActions({ name, asset, clips, film: looked, settled, setting
         onClick={(event) => event.detail < 2 && ready.forEach((shot) => store.run(shot))}
       >
         <Icon name="play" />
-        Render
+        Render all
       </button>
     </span>,
     slot,

@@ -1262,8 +1262,9 @@ code {
   flex: none;
   font-variant-numeric: tabular-nums;
 }
+/* As wide as its frames (`ROW_FRAMES`). */
 .media img.strip {
-  width: 800%;
+  width: 1600%;
   max-width: none;
   object-fit: fill;
 }
