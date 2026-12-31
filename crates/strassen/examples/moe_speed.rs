@@ -65,7 +65,7 @@ fn store(head: &Head, encoding: WeightEncoding) -> Arc<CheckpointWeightStore> {
     store
 }
 
-fn graph(store: &CheckpointWeightStore, head: &Head, tokens: usize, layers: usize) -> OpGraph {
+fn graph(store: &CheckpointWeightStore, head: &Head, tokens: usize, layers: usize, act: FfnAct) -> OpGraph {
     let keys = MoeKeys {
         router: "gate".into(),
         expert_prefix: "experts".into(),
@@ -77,7 +77,7 @@ fn graph(store: &CheckpointWeightStore, head: &Head, tokens: usize, layers: usiz
         pick_bias: Some("expert_bias".into()),
     };
     let router = Router { score: RouterScore::Sigmoid, scale: CanonicalF32::new(5.16), ..Router::default() };
-    let moe = Moe { experts: head.experts, top_k: head.picks, shared: 0, hidden: head.wide, act: FfnAct::SwiGlu, router, keys };
+    let moe = Moe { experts: head.experts, top_k: head.picks, shared: 0, hidden: head.wide, act, router, keys };
     let x = TensorDesc::contiguous(vec![1, tokens, head.dim], DType::Bf16);
     Net::record(&[("x", x)], store, |net, xs| {
         // Each layer reads the same rows, so that all pick as evenly; a few rows of the sum are read back.
@@ -96,8 +96,8 @@ fn main() {
         vec![(Head { name: "tiny", experts: 16, dim: 256, wide: 256, picks: 2 }, vec![12])]
     } else {
         vec![
-            (Head { name: "Flagship", experts: 256, dim: 512, wide: 2048, picks: 8 }, vec![27_520, 59_840, 114_656]),
-            (Head { name: "Preview", experts: 256, dim: 256, wide: 1280, picks: 6 }, vec![36_693, 117_333]),
+            (Head { name: "Flagship", experts: 256, dim: 512, wide: 2048, picks: 8 }, vec![28_664, 57_328, 114_656]),
+            (Head { name: "Preview", experts: 256, dim: 256, wide: 1280, picks: 6 }, vec![29_333, 58_666, 117_333]),
         ]
     };
     let engine = if cpu { Engine::cpu(SmArch::Sm89) } else { Engine::cuda(EngineConfig::default()).expect("a card with its kernels") };
@@ -106,13 +106,14 @@ fn main() {
     for (head, counts) in &heads {
         for encoding in [WeightEncoding::GgmlQ8_0, WeightEncoding::GgmlQ4K] {
             let store = store(head, encoding);
-            for &tokens in counts {
+            // SwiGLU is part of ggml's product. MAGI-2's own activation isn't, so gate and up are two products and it comes after them, as GEGLU does here.
+            for (&tokens, act) in counts.iter().flat_map(|n| [(n, FfnAct::GeGlu), (n, FfnAct::SwiGlu)]) {
                 let mut seed = 77;
                 let x: Vec<u8> = (0..tokens * head.dim)
                     .flat_map(|_| (((((noise(&mut seed) % 2001) as f32 / 1000.0 - 1.0).to_bits()) >> 16) as u16).to_le_bytes())
                     .collect();
                 let run = |layers: usize| -> Result<(f64, f64, f64), String> {
-                    let g = graph(&store, head, tokens, layers);
+                    let g = graph(&store, head, tokens, layers, act);
                     let mut be = LiveExecBackend::new(Arc::clone(&engine));
                     be.bind_weight_source(store.clone());
                     let ladder = compile_plan_for(&g, &be, &budget).map_err(|e| e.to_string())?;
@@ -133,11 +134,11 @@ fn main() {
                         let ms = (all.0 - one.0) / (LAYERS - 1) as f64;
                         let tera = 2.0 * (tokens * head.picks * 3 * head.dim * head.wide) as f64 / 1e12;
                         println!(
-                            "SPEED {} {encoding:?}, {tokens} tokens, {} rows an expert: {ms:.2} ms a layer, {:.0} TFLOP/s (one layer {:.2} ms, {LAYERS} layers {:.2}, fastest {:.2} and {:.2}; peak {:.1} and {:.1} GiB)",
+                            "SPEED {} {encoding:?} {act:?}, {tokens} tokens, {} rows an expert: {ms:.2} ms a layer, {:.0} TFLOP/s (one layer {:.2} ms, {LAYERS} layers {:.2}, fastest {:.2} and {:.2}; peak {:.1} and {:.1} GiB)",
                             head.name, tokens * head.picks / head.experts, tera / ms * 1e3, one.0, all.0, one.1, all.1, one.2, all.2
                         );
                     }
-                    (one, all) => println!("SPEED {} {encoding:?}, {tokens} tokens: no: {:?} {:?}", head.name, one.err(), all.err()),
+                    (one, all) => println!("SPEED {} {encoding:?} {act:?}, {tokens} tokens: no: {:?} {:?}", head.name, one.err(), all.err()),
                 }
             }
         }
