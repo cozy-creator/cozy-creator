@@ -22,7 +22,7 @@ import { type NodeState, viewState } from "../StateDot"
 import { aspectOf, COLLAPSED_BODY_HEIGHT, HEAD, makes, orbitOf, sentPictures, shownOf, valueIn, valuesOf, whyFailed } from "../shown"
 import { streamedWords } from "../streamed"
 import { clock, lineAt, mentionsIn } from "../text"
-import { filmMs } from "../timeline/model"
+import { allClips, filmMs, rowsOf } from "../timeline/model"
 import { pickedUpscale, versionIn } from "../versions"
 
 export interface RunContext {
@@ -132,7 +132,7 @@ function pictureOf(view: NodeRecord): ScenePicture | undefined {
   if (glimpse?.media === "image" && view.ui.viewed === undefined && (!shown || (shown.absent && shown.run !== undefined && glimpse.number === shown.run))) {
     return { kind: "image", glimpse }
   }
-  const first = view.asset?.timeline?.tracks[0]?.clips.find((clip) => clip.sha256 && !clip.missing)
+  const first = allClips(rowsOf(view.asset?.timeline)).find((clip) => clip.sha256 && !clip.missing)
   if (!shown && first?.sha256) return { sha256: first.sha256, kind: "video" }
   return undefined
 }

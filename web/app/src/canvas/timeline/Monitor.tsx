@@ -65,9 +65,10 @@ function Frames({ sha256, left, whole, tile }: { sha256: string; left: number; w
   )
 }
 
-/** What's at the playhead, lying in the frame as in the film (`framing`: cropped at the middle, or whole with black beside it), exact once it's been sought. A click plays or pauses it. Until a
+/** `covers`: it lies over the film's own row, and is there only where it has something to show.
+ *  What's at the playhead, lying in the frame as in the film (`framing`: cropped at the middle, or whole with black beside it), exact once it's been sought. A click plays or pauses it. Until a
  *  video clip's own frame is decoded, its poster stands in at no more than its own size (cl-1080). */
-export function Monitor({ preview, layout, empty, framing = "fill", aspect }: { preview: Preview; layout: Layout; empty: boolean; framing?: Framing; aspect?: number }) {
+export function Monitor({ preview, layout, empty = false, covers = false, framing = "fill", aspect }: { preview: Preview; layout: Layout; empty?: boolean; covers?: boolean; framing?: Framing; aspect?: number }) {
   const store = useCanvasStore()
   const holder = useRef<HTMLDivElement>(null)
   const still = useRef<HTMLCanvasElement>(null)
@@ -95,7 +96,7 @@ export function Monitor({ preview, layout, empty, framing = "fill", aspect }: { 
     if (place && clip?.sha256 && image) preview.picture(place.index, clip.sha256, image)
   }
   return (
-    <div className="tl-monitor" data-framing={lies(clip)} data-clip={clip ? (clip.name ?? named(clip)) : undefined} data-live={live ? "" : undefined} onClick={() => !empty && preview.toggle()}>
+    <div className={`tl-monitor ${covers ? "covers" : ""} ${covers && !clip ? "off" : ""}`} data-framing={lies(clip)} data-clip={clip ? (clip.name ?? named(clip)) : undefined} data-live={live ? "" : undefined} onClick={() => !empty && !covers && preview.toggle()}>
       {clip?.sha256 && !clip.missing && (isStill(clip) || !(videoReady || drawn)) && store.projectId && (
         <Thumb sha256={clip.sha256} cardWidth={1024} className={moving ? "tl-stand-in" : undefined} pulse onSize={pictureReady} />
       )}
