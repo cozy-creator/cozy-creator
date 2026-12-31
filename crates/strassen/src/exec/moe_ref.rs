@@ -208,6 +208,9 @@ mod tests {
             assert_eq!((choice.kernel_id.as_str(), choice.capture_safe), ("cuda_backend::int8_moe", true));
             bound.unwrap();
             assert!(plan(FfnAct::SwiGlu).1.is_err(), "{encoding}");
+            let graph = mixture(encoding, FfnAct::SwiGlu7).1.unwrap();
+            let here = compile_plan_ladder_prepared(&graph, ExecTarget::CpuRef, &crate::exec::expert_slots::tests::budget(), |_, _| Ok(0)).unwrap();
+            assert!(here.primary().unwrap().arena.kernel_choices[0].kernel_id.starts_with("cpu_ref_"));
         }
     }
 }
