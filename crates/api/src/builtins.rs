@@ -839,6 +839,8 @@ mod tests {
                         builtin.package
                     );
                 }
+            } else if builtin.package == "_/sam3" {
+                assert!(tools.is_empty(), "it's for other functions and the assistant to find things with, and no box is made by it");
             } else {
                 assert!(!tools.is_empty(), "{} must expose at least one canvas tool", builtin.package);
             }
