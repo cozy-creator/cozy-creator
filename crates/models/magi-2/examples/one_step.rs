@@ -1,7 +1,7 @@
 //! One denoising step on given inputs, for comparison with the original implementation.
 //!
 //! `one_step <config.json> <weights: folder of the original | file.cozytensors> <inputs.safetensors>
-//! <out.safetensors> --quant <bf16|nvfp4|…> --sidecar <kernels.so> [--work <file.cozytensors>]
+//! <out.safetensors> --quant <bf16|nvfp4|…> [--rest <format of all but the experts>] --sidecar <kernels.so> [--work <file.cozytensors>]
 //! [--vram-gib N] [--host-gib N] [--fps 12.5] [--delete-source] [--states DIR]`
 //!
 //! `--states` writes the state after each layer there, and the chosen experts.
@@ -31,6 +31,7 @@ fn main() -> Any<()> {
     let mut pos = Vec::new();
     let (mut quant, mut sidecar, mut work, mut vram, mut host, mut fps) =
         ("bf16".to_owned(), None, None, None, None, 12.5);
+    let mut rest = None;
     let mut delete_source = false;
     let mut states = None;
     let mut args = std::env::args().skip(1);
@@ -38,6 +39,7 @@ fn main() -> Any<()> {
         let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
         match a.as_str() {
             "--quant" => quant = value()?,
+            "--rest" => rest = Some(value()?),
             "--sidecar" => sidecar = Some(PathBuf::from(value()?)),
             "--work" => work = Some(PathBuf::from(value()?)),
             "--vram-gib" => vram = Some((value()?.parse::<f64>()? * (1u64 << 30) as f64) as u64),
@@ -58,6 +60,9 @@ fn main() -> Any<()> {
         if !to.exists() {
             let mut o =
                 Magi2ConvertOptions::new(cfg.clone(), quant_format_to_target(Magi2QuantFormat::parse(&quant)?));
+            if let Some(rest) = &rest {
+                o.rest_target = quant_format_to_target(Magi2QuantFormat::parse(rest)?);
+            }
             o.attestation = attestation.clone();
             o.delete_source_shards = delete_source;
             let report = convert_magi2_checkpoint(weights, &to, o)?;

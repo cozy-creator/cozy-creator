@@ -68,6 +68,7 @@ impl Magi2CheckpointConverter for RealMagi2Converter {
         };
         let target = quant_format_to_target(req.quant);
         let mut opts = Magi2ConvertOptions::new(cfg, target);
+        opts.rest_target = quant_format_to_target(req.rest);
         opts.attestation = req.attestation.clone();
         opts.delete_source_shards = req.delete_source_shards;
 

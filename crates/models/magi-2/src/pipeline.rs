@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use strassen::adapter::SafetensorsArchive;
 use strassen::dist::UlyssesPlan;
 use strassen::{DitStepMetrics, Engine};
 use strassen_model::{DitMoeTierPlan, TextEncoderService};
@@ -25,8 +26,9 @@ use crate::media::{
     MAGI2_AUDIO_SAMPLE_RATE, Magi2Mp4MuxConfig, mux_rgb8_frames_to_mp4, write_contact_sheet_png,
     write_wav_pcm16_stereo,
 };
-use crate::prompt::{PromptEncodeOptions, encode_prompt_or_load_file};
+use crate::prompt::{Magi2PromptEmbeds, PromptEncodeOptions, encode_prompt_or_load_file};
 use crate::sampler::{
+    StreamSolver,
     DualStreamSchedule, MagCacheConfig, MagCacheController, MagCacheDecision,
     apply_refiner_noise_f32, cfg_merge_velocity_f32, flagship_noise, latent_lengths,
     preview_latent_lengths, preview_noise, tail_frames, zero_snr_ddpm_sigma,
@@ -89,7 +91,10 @@ pub struct Magi2ConvertRequest {
     pub variant: Magi2Variant,
     pub input_dir: PathBuf,
     pub output_path: PathBuf,
+    /// Format of the experts.
     pub quant: Magi2QuantFormat,
+    /// Format of every other matrix.
+    pub rest: Magi2QuantFormat,
     pub delete_source_shards: bool,
     pub attestation: Option<NonCommercialAttestation>,
 }
@@ -391,16 +396,61 @@ fn capture_steps(steps: usize) -> [usize; 5] {
     [1, (steps / 4).max(1), (steps / 2).max(1), (3 * steps / 4).max(1), steps]
 }
 
-/// The latents and time a later step was given: as cheap as writing them, where both branches cost two more passes.
-fn capture_state(dir: &Path, input: &Magi2StepInput<'_>) -> Result<()> {
-    write_capture(
-        &dir.join(format!("step_{:03}.safetensors", input.step_idx + 1)),
-        &[
-            ("time", &[2], &[input.video_t, input.audio_t]),
-            ("video_latent", &input.video_shape, input.video_latent),
-            ("audio_latent", &input.audio_shape, input.audio_latent),
-        ],
-    )
+/// The latents and time a step was given, and what it made of them if there's one branch only.
+fn capture_state(dir: &Path, input: &Magi2StepInput<'_>, out: Option<&Magi2StepOutput>) -> Result<()> {
+    let time = [input.video_t, input.audio_t];
+    let mut t: Vec<(&str, &[usize], &[f32])> = vec![
+        ("time", &[2], &time),
+        ("video_latent", &input.video_shape, input.video_latent),
+        ("audio_latent", &input.audio_shape, input.audio_latent),
+    ];
+    if let Some(o) = out {
+        t.push(("cond_video", &input.video_shape, &o.video_velocity));
+        t.push(("cond_audio", &input.audio_shape, &o.audio_velocity));
+    }
+    write_capture(&dir.join(format!("step_{:03}.safetensors", input.step_idx + 1)), &t)
+}
+
+/// What makes a film this film: its request, start noise and text. A file of another one is refused.
+fn resume_key(req: &Magi2GenerateRequest, video: &[f32], audio: &[f32], text: &Magi2PromptEmbeds) -> Result<String> {
+    let mut hash = cozytensors::sha256::Sha256::new();
+    let what = format!("{:?} {} {} {} {} {:?}", req.variant, req.width, req.height, req.seconds, req.fps, req.steps);
+    hash.update(what.as_bytes());
+    hash.update(req.checkpoint.to_string_lossy().as_bytes());
+    for part in [video, audio, &text.prompt_embeds] {
+        for v in part {
+            hash.update(&v.to_le_bytes());
+        }
+    }
+    Ok(cozytensors::sha256::hex(&hash.finish()))
+}
+
+fn write_resume(
+    path: &Path,
+    key: &str,
+    done: usize,
+    video: (&[usize], &[f32]),
+    audio: (&[usize], &[f32]),
+) -> Result<()> {
+    let part = path.with_extension("part");
+    let meta = [("film".to_owned(), key.to_owned()), ("done".to_owned(), done.to_string())];
+    let tensors = [("video_latent", video.0, video.1), ("audio_latent", audio.0, audio.1)];
+    let bytes = strassen_model::adapters::encode_f32_safetensors(&meta.into_iter().collect(), &tensors, usize::MAX)
+        .map_err(|e| Magi2Error::Io(e.to_string()))?;
+    std::fs::write(&part, bytes)?;
+    Ok(std::fs::rename(part, path)?)
+}
+
+fn read_resume(path: &Path, key: &str, video: &[usize], audio: &[usize]) -> Result<(usize, Vec<f32>, Vec<f32>)> {
+    let file = SafetensorsArchive::from_file(path)
+        .map_err(|e| Magi2Error::Io(format!("read {}: {e}", path.display())))?;
+    if file.metadata_str("film") != Some(key) {
+        return Err(Magi2Error::Config(format!("{} belongs to another film", path.display())));
+    }
+    let done = file.metadata_str("done").and_then(|d| d.parse().ok()).ok_or_else(|| {
+        Magi2Error::Config(format!("{} doesn't say how many steps are done", path.display()))
+    })?;
+    Ok((done, read_noise(path, "video_latent", video)?, read_noise(path, "audio_latent", audio)?))
 }
 
 /// Each branch's velocity before guidance, with the latents and time it was given.
@@ -548,6 +598,9 @@ pub struct Magi2GenerateRequest {
     /// Folder that gets the start noise, both text features, the velocity of each branch at the first
     /// step, the latents at a few more and the last ones.
     pub capture_dir: Option<PathBuf>,
+    /// File that gets the latents after every step. If it's there at the start and belongs to this
+    /// film, the film goes on from it.
+    pub resume_path: Option<PathBuf>,
     pub magcache: bool,
     pub attestation: Option<NonCommercialAttestation>,
 }
@@ -744,10 +797,23 @@ pub fn run_magi2_generate(
         )?;
     }
 
+    let resume_key = resume_key(req, &video_latent, &audio_latent, &prompt_embeds)?;
+    let mut first_step = 0;
+    if let Some(path) = &req.resume_path {
+        if !matches!(video_solver, StreamSolver::Euler(_)) {
+            return Err(Magi2Error::Config("only a film without a multistep solver can go on from a file".into()));
+        }
+        if path.exists() {
+            (first_step, video_latent, audio_latent) =
+                read_resume(path, &resume_key, &video_shape, &audio_shape)?;
+            eprintln!("[magi2 base] goes on after step {first_step}/{}", schedule.steps);
+        }
+    }
+
     let t_base = Instant::now();
     let mut peak_vram_mib = backend.peak_vram_mib();
     let mut agg_dit_metrics: Option<DitStepMetrics> = None;
-    for step_idx in 0..schedule.steps {
+    for step_idx in first_step..schedule.steps {
         let vt = schedule.video_sigmas[step_idx];
         let vt_next = schedule.video_sigmas[step_idx + 1];
 
@@ -775,12 +841,15 @@ pub fn run_magi2_generate(
             topology: &topology,
             vram_cap_bytes,
         };
-        if let Some(dir) = &req.capture_dir
-            && capture_steps(schedule.steps).contains(&(step_idx + 1))
-        {
-            if step_idx == 0 { capture_branches(dir, &step_in, backend)? } else { capture_state(dir, &step_in)? }
+        let capture = req.capture_dir.as_ref().filter(|_| capture_steps(schedule.steps).contains(&(step_idx + 1)));
+        // With guidance each branch alone costs a pass of its own, so only once.
+        if let Some(dir) = capture.filter(|_| schedule.use_cfg) {
+            if step_idx == 0 { capture_branches(dir, &step_in, backend)? } else { capture_state(dir, &step_in, None)? }
         }
         let out = backend.denoise_step(&step_in)?;
+        if let Some(dir) = capture.filter(|_| !schedule.use_cfg) {
+            capture_state(dir, &step_in, Some(&out))?;
+        }
         peak_vram_mib = peak_vram_mib.max(out.peak_vram_mib);
         if let Some(ref m) = out.dit_metrics {
             accumulate_dit_metrics(&mut agg_dit_metrics, m);
@@ -791,7 +860,7 @@ pub fn run_magi2_generate(
                 (xs.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / xs.len() as f64)
                     .sqrt()
             };
-            if step_idx < 3 || step_idx + 1 == schedule.steps || (step_idx + 1) % 10 == 0 {
+            if schedule.steps <= 30 || step_idx < 3 || step_idx + 1 == schedule.steps || (step_idx + 1) % 10 == 0 {
                 eprintln!(
                     "[magi2 base {}/{}] t={:.4}->{:.4} step={:.1}ms v_vel_rms={:.3} a_vel_rms={:.3} z_v_rms={:.3} z_a_rms={:.3} h2d={:.2}GiB disk={:.2}GiB peak_vram={:.2}GiB skip={}",
                     step_idx + 1,
@@ -826,6 +895,9 @@ pub fn run_magi2_generate(
 
         video_solver.step(step_idx, &mut video_latent, &out.video_velocity)?;
         audio_solver.step(step_idx, &mut audio_latent, &out.audio_velocity)?;
+        if let Some(path) = &req.resume_path {
+            write_resume(path, &resume_key, step_idx + 1, (&video_shape, &video_latent), (&audio_shape, &audio_latent))?;
+        }
     }
     let base_denoise_ms = t_base.elapsed().as_secs_f64() * 1000.0;
     let base_per_step_ms = base_denoise_ms / (schedule.steps as f64);
@@ -1200,6 +1272,7 @@ mod tests {
             input_dir: PathBuf::from("/tmp"),
             output_path: PathBuf::from("/tmp/out.cozytensors"),
             quant: Magi2QuantFormat::Nvfp4,
+            rest: Magi2QuantFormat::Nvfp4,
             delete_source_shards: false,
             attestation: None,
         };
@@ -1208,5 +1281,17 @@ mod tests {
             Err(Magi2Error::LicenseGate(_))
         ));
 
+    }
+
+    #[test]
+    fn a_film_goes_on_only_from_its_own_file() {
+        let path = std::env::temp_dir().join(format!("magi2-resume-{}.safetensors", std::process::id()));
+        let (video, audio) = (vec![1.5_f32, -2.0, 0.25, 8.0], vec![0.5_f32, 3.0]);
+        write_resume(&path, "this film", 7, (&[4, 1, 1, 1], &video), (&[2, 1], &audio)).unwrap();
+        let (done, v, a) = read_resume(&path, "this film", &[4, 1, 1, 1], &[2, 1]).unwrap();
+        assert_eq!((done, v, a), (7, video, audio));
+        assert!(read_resume(&path, "another film", &[4, 1, 1, 1], &[2, 1]).is_err());
+        assert!(read_resume(&path, "this film", &[2, 2, 1, 1], &[2, 1]).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 }

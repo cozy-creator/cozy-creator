@@ -250,8 +250,10 @@ impl Magi2QuantizationSummary {
 pub struct Magi2ConvertOptions {
     /// Validated MAGI-2 architecture configuration.
     pub config: Magi2Config,
-    /// Target quantization format for linear and routed MoE weights.
+    /// Target quantization format for the experts, and for the other matrices unless `rest_target` says otherwise.
     pub quant_target: Magi2QuantTarget,
+    /// Target of the matrices that aren't experts: under a tenth of the bytes, so they can stay in BF16.
+    pub rest_target: Magi2QuantTarget,
     /// Required BYO non-commercial attestation when `config.variant == Magi2Variant::Flagship482B`.
     pub attestation: Option<NonCommercialAttestation>,
     /// Delete each source `.safetensors` shard as soon as every tensor/slab referencing it has
@@ -275,6 +277,7 @@ impl Magi2ConvertOptions {
         Self {
             config,
             quant_target,
+            rest_target: quant_target,
             attestation: None,
             delete_source_shards: false,
             max_slab_bytes: DEFAULT_MAX_SLAB_BYTES,
@@ -1373,6 +1376,7 @@ pub fn convert_magi2_checkpoint(
             &options.config,
             source_format,
             options.quant_target,
+            options.rest_target,
             options.max_slab_bytes,
             options.experts_per_slab,
             &specs,
@@ -1391,6 +1395,7 @@ pub fn convert_magi2_checkpoint(
     let placeholder_header = build_v2_header(
         &options.config,
         options.quant_target,
+        options.rest_target,
         source_format,
         experts_per_slab,
         placeholder_chunks,
@@ -1468,7 +1473,7 @@ pub fn convert_magi2_checkpoint(
                         let (part_bytes, maybe_stats) = produce_non_routed_tensor(
                             &mut reader,
                             tensor,
-                            options.quant_target,
+                            options.rest_target,
                         )?;
                         if let Some(st) = maybe_stats {
                             total_stats.merge(&st);
@@ -1601,6 +1606,7 @@ pub fn convert_magi2_checkpoint(
         let final_header = build_v2_header(
             &options.config,
             options.quant_target,
+            options.rest_target,
             source_format,
             experts_per_slab,
             finalized_chunks.clone(),
@@ -2640,6 +2646,7 @@ fn plan_conversion(
     config: &Magi2Config,
     source_format: Magi2SourceFormat,
     quant_target: Magi2QuantTarget,
+    rest_target: Magi2QuantTarget,
     max_slab_bytes: u64,
     experts_per_slab_override: Option<usize>,
     specs: &BTreeMap<String, SourceTensorSpec>,
@@ -2750,8 +2757,8 @@ fn plan_conversion(
         };
         let logical_shape = vec![weight_spec.shape[0], weight_spec.shape[1] * packed_factor];
         let cols = logical_shape[1] as usize;
-        let encoding = effective_encoding_for_cols(cols, quant_target);
-        if quant_target != Magi2QuantTarget::Bf16 && encoding.is_none() {
+        let encoding = effective_encoding_for_cols(cols, rest_target);
+        if rest_target != Magi2QuantTarget::Bf16 && encoding.is_none() {
             bf16_fallback_keys.push(weight_key.clone());
         }
         let planned_part_specs =
@@ -2813,9 +2820,9 @@ fn plan_conversion(
         };
 
         let quantizable = is_quantizable_non_routed_key(key, &spec.dtype, &spec.shape);
-        let (logical_dtype, encoding, source) = if quantizable && quant_target != Magi2QuantTarget::Bf16 {
+        let (logical_dtype, encoding, source) = if quantizable && rest_target != Magi2QuantTarget::Bf16 {
             let cols = spec.shape[1] as usize;
-            if let Some(enc) = effective_encoding_for_cols(cols, quant_target) {
+            if let Some(enc) = effective_encoding_for_cols(cols, rest_target) {
                 (
                     Dtype::BF16,
                     Some(enc),
@@ -3179,6 +3186,7 @@ fn routed_source_keys_for_layer(
 fn build_v2_header(
     config: &Magi2Config,
     quant_target: Magi2QuantTarget,
+    rest_target: Magi2QuantTarget,
     source_format: Magi2SourceFormat,
     experts_per_slab: usize,
     chunks: Vec<ObjectRef>,
@@ -3273,6 +3281,7 @@ fn build_v2_header(
         "quant_target".into(),
         Value::Str(quant_target.as_str().to_owned()),
     );
+    conv_meta.insert("rest_target".into(), Value::Str(rest_target.as_str().to_owned()));
     conv_meta.insert(
         "source_format".into(),
         Value::Str(format!("{source_format:?}")),

@@ -176,6 +176,10 @@ struct ConvertArgs {
     #[arg(long, value_enum)]
     quant: CliQuant,
 
+    /// Format of every matrix that isn't an expert (default: as `--quant`).
+    #[arg(long, value_enum)]
+    rest: Option<CliQuant>,
+
     /// Delete each source safetensors shard immediately after its slabs are flushed (saves disk).
     #[arg(long)]
     delete_source_shards: bool,
@@ -340,6 +344,10 @@ struct GenerateArgs {
     #[arg(long, value_name = "DIR")]
     capture: Option<PathBuf>,
 
+    /// File that gets the latents after every step; if it's there, the film goes on from it.
+    #[arg(long, value_name = "FILE")]
+    resume: Option<PathBuf>,
+
     /// Deterministic PRNG seed (default `42`).
     #[arg(long, default_value_t = 42)]
     seed: u64,
@@ -459,6 +467,7 @@ fn cmd_convert(args: &ConvertArgs) -> Result<(), String> {
         input_dir: args.input.clone(),
         output_path: args.output.clone(),
         quant: args.quant.into(),
+        rest: args.rest.unwrap_or(args.quant).into(),
         delete_source_shards: args.delete_source_shards,
         attestation,
     };
@@ -638,6 +647,7 @@ fn cmd_generate(args: &GenerateArgs) -> Result<(), String> {
         seed: args.seed,
         noise_path: args.noise.clone(),
         capture_dir: args.capture.clone(),
+        resume_path: args.resume.clone(),
         magcache: args.magcache,
         attestation: attestation.clone(),
     };
