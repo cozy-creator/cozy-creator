@@ -669,13 +669,13 @@ mod tests {
             for own in ["human_prompt", "available_assets", "`references`", "\"references\"", "`params`", "\"params\"", "ONLY** one valid JSON", "role: \"edit\"", "edit_asset", "`<id>`", "`<group>`", ".front>", "emantic asset", "`prompt` as", "into `prompt`"] {
                 assert!(!whole.contains(own), "{}: {own}\n{whole}", builtin.package);
             }
-            assert!(whole.contains("## Whole examples\n\n"), "{}", builtin.package);
+            for has in ["## How its prompts are written\n\nThe full prompt is ", "## Whole examples\n\n"] {
+                assert!(whole.contains(has), "{}: {has}", builtin.package);
+            }
             for edits in ["the short prompt says `<edit:Kitchen>`", "| `<edit:Name>` |"] {
                 assert_eq!(whole.contains(edits), builtin.spec.prompting.edit_first, "{}: {edits}", builtin.package);
             }
         }
-        assert!(whole("qwen-image-2", None).unwrap().contains("The full prompt is one continuous declarative paragraph"));
-        assert!(whole("flux.3-klein", None).unwrap().contains("The full prompt is plain text. Never include explanations"));
         assert!(whole("ideogram-4-6", None).unwrap().contains("```\n{\n  \"high_level_description\""));
     }
 
