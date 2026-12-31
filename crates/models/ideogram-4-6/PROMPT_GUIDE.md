@@ -12,13 +12,17 @@ Output **ONLY** one valid JSON object in exact key order: `{"references": [...],
 
 ## Text-to-Image (`references` is empty) — `text_to_image_v1`
 Emit `prompt` with exact keys `high_level_description` and `compositional_deconstruction`:
-- **`high_level_description`**: concise literal overview (<= 50 words) of subject, medium, and overall composition. Default to natural, realistic photographic lighting and color fidelity unless the draft asks for illustration, stylization, or vivid saturation.
-- **`compositional_deconstruction.background`**: scene shell, walls, sky, weather, ambient lighting, and ALL ground/floor/pavement/puddle/reflection surfaces (never list ground, floor, sky, or puddles as `obj` elements; use a full-bleed ground for posters/graphics).
-- **`compositional_deconstruction.elements`**: list ONLY subjects, figures, or objects requested or directly implied by the draft (`{"type":"obj","desc":"..."}`). Keep each `obj.desc` concise (30–60 words) with concrete identity, color, material, and placement in words.
+- **`high_level_description`**: concise literal overview (<= 50 words) of subject, medium, and overall composition. It begins with the subject and names the medium once. A photograph unless the draft asks for a drawing, a render or a design, with plain daylight and neutral white balance; `warm` as a grade gives an amber picture, so name the source and its pool of light instead (`an amber pool from the candle`).
+- **`compositional_deconstruction.background`**: scene shell, walls, sky, weather, ambient lighting, and ALL ground/floor/pavement/puddle/reflection surfaces (never list ground, floor, sky, or puddles as `obj` elements; use a full-bleed ground for posters/graphics). Whoever reads it sees the empty place: no furniture, people or things. The light stands here once and not at each element. It may be long.
+- **`compositional_deconstruction.elements`**: list ONLY subjects, figures, or objects requested or directly implied by the draft (`{"type":"obj","desc":"..."}`). One subject is one element with all its parts, two people are two. Each `obj.desc` stands by itself in 30–60 words: what it is, then color, material, shape and placement; of people skin tone, hair, each garment with its color, gaze, pose and what they hold. No shadows, focus or lens there, and no impressions (`luminous`, `vibrant`, `stunning`).
+- **One value for everything:** never `or`, `such as`, `various`, `perhaps`. All that the draft names is there, and each item of a list is an element of its own.
 - **`"type":"text"` entries**: include ONLY for exact text requested or quoted by the user, preserving spelling, capitalization, and punctuation verbatim in `"text"` (use `\n` for multi-line stylized text) and describing typography/placement in `"desc"`. Never invent unsolicited signage, slogans, dates, or taglines.
 
 ## Image Editing & Multi-Reference (`references` is non-empty) — `image_to_image_v1`
 Emit `prompt` as `{"instruction_caption": {"high_level_instruction": "...", "content_change_instructions": [{"type": "...", "desc": "..."}], "content_that_stay_the_same": [{"type": "...", "desc": "..."}], "style_change_instructions": [{"type": "...", "desc": "..."}], "style_that_stay_the_same": [{"type": "...", "desc": "..."}]}}`.
+- **Whoever comes from a picture is `character_reference:...`,** named in the same phrase at the first mention (`the woman from <ashlyn>, wearing ...`): without it the model invents somebody. That holds in a new place and in new clothes too (`character_reference:character_modify`). `character_add` and `object_add` are only for who and what is in no picture; say their color, material or kind, and their size beside something there, and nothing of their shadow or of matching the rest.
+- **A change of color, material or light goes in twice:** in `content_change_instructions` as what becomes of the thing, and in `style_change_instructions` with both ends (`from brushed steel to pale oak`).
+- **Every `desc` is one to five sentences in the active voice** (`add a dog`, `replace the background`), with the place as the viewer sees it (`bottom-left`). Each requested change is an entry of its own, and none is there that wasn't asked for.
 - **Reference anchoring:** When an asset has `role: "edit"`, anchor `<edit_asset>` explicitly across `high_level_instruction`, `content_change_instructions`, and `content_that_stay_the_same`, preserving untouched composition, pose, scene, and background. Cite multi-sheet characters by their `<group>` tag (e.g., `<ashlyn>`) or specific sheet (`<ashlyn.body>`, `<ashlyn.face>`) and discard any plain studio sheet backdrop.
 - **`high_level_instruction`**: concise direct one-sentence summary of the requested edit or integrated scene. Avoid collage phrasing (`composite`, `paste`, `keep identical to`).
 - **`CaptionVerifier` `type` vocabulary** (every entry in all four arrays MUST be an object `{"type": "...", "desc": "..."}`; use `[]` when empty; never use `_remove` types with multiple references):
@@ -60,32 +64,37 @@ Emit `prompt` as `{"instruction_caption": {"high_level_instruction": "...", "con
   "params": {},
   "prompt": {
     "instruction_caption": {
-      "high_level_instruction": "Place three botanists modeled after <elena> tending ferns along the misted stone walkway of a sunlit glass conservatory in distinct studio workwear.",
+      "high_level_instruction": "Show the woman from <elena> repotting a fern at a workbench in a glass conservatory beside an older gardener.",
       "content_change_instructions": [
         {
-          "type": "character_add",
-          "desc": "Left botanist (<elena>): wears a terracotta linen smock over rolled white shirt sleeves and a wide-brimmed woven straw sun hat, pruning a potted Boston fern with copper shears."
+          "type": "character_reference:character_modify",
+          "desc": "Place the woman from <elena> at center-left behind the bench, facing the viewer. She wears a terracotta linen smock over a white shirt with rolled sleeves, looks down, and presses soil around a fern in a clay pot with both hands."
         },
         {
           "type": "character_add",
-          "desc": "Center botanist (<elena>): wears a slate-blue cotton chore jacket with brass buttons and charcoal trousers, pouring water from a speckled stoneware pitcher onto mossy soil."
+          "desc": "Add a man in his sixties at center-right, a head taller than the woman, with dark skin, a short grey beard and an olive corduroy jacket. He holds a dented zinc watering can in his right hand and looks at the fern."
         },
         {
-          "type": "character_add",
-          "desc": "Right botanist (<elena>): wears an olive corduroy overshirt over a striped knit tee with dark hair clipped back, examining the underside of a maidenhair fern frond."
+          "type": "object_add",
+          "desc": "Add a weathered oak workbench across the bottom of the picture, at the height of their hips, with three empty clay pots stacked at bottom-right and a steel trowel in front of the woman."
         },
         {
           "type": "background_variation",
-          "desc": "Set all three figures inside a Victorian iron-and-glass botanical conservatory filled with layered green ferns, terracotta pots, and soft diffused morning daylight, discarding the plain studio sheet backdrop."
+          "desc": "Replace the plain studio backdrop with a conservatory of white iron ribs and glass panes, rows of green ferns on iron shelves, and a pale overcast sky above the roof."
         }
       ],
       "content_that_stay_the_same": [
         {
           "type": "character_reference:character_same",
-          "desc": "Preserve the facial likeness, skin tone, and physical build of <elena> across all three botanists."
+          "desc": "Keep the face, skin tone, hair and build of the woman from <elena>."
         }
       ],
-      "style_change_instructions": [],
+      "style_change_instructions": [
+        {
+          "type": "color_palette",
+          "desc": "Change the light from even studio light to diffused overcast daylight from the glass roof."
+        }
+      ],
       "style_that_stay_the_same": []
     }
   }
