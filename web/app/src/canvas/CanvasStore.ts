@@ -1586,13 +1586,15 @@ export class CanvasStore {
     if (back && this.inPlace?.name === rec.localName && !watched(rec) && rec.ui.viewed === undefined && !rec.ui.hereWords && asksSame(back, this.liveSeedFor(rec))) this.openDraft(rec.localName)
   }
 
-  /** A draft as it's here, whole, to Calcifer: one that's new, or that a rename changed. By its id alone: it's deleted. */
+  /** A draft as it's here, whole, to Calcifer: one that's new, or that a rename changed. By its id alone: it's deleted. `active`: it's what the box
+   *  says, so what's typed there is saved first. Else the box would say it's open with the words from before, and those would show and be typed on. */
   private putDraft(id: NodeId, draft: DraftTake | string, active = false): Promise<boolean> {
     const to = typeof draft === "string" ? draft : draft.id
     const held = this.heldDrafts(id)
+    const name = () => this.getById(id)?.localName ?? ""
+    if (active) void this.save(name())
     this.owe(id, to)
     if (typeof draft === "string") held.deleted.add(to)
-    const name = () => this.getById(id)?.localName ?? ""
     const sent = new Promise<boolean>((ended) => {
       this.act<Drafts>(id, {
         send: (served, { once }) => this.client.putDraft(this.projectId!, served, to, typeof draft === "string" ? null : this.sayableDraft(id, asKept(draft, active)), { once }),
@@ -1778,7 +1780,7 @@ export class CanvasStore {
     const ensured = ensureActiveDraft(cur, this.liveSeedFor(rec), undefined, undefined, this.highestTakeNumberOf(rec))
     if (ensured.state === cur) return ensured.draft
     if (!ensured.created) this.openThere(id, ensured.draft.id)
-    // Active as it's put: the box says these words already.
+    // Active as it's put: the box says these words already, or will by then.
     else if (this.hasTakes(rec)) void this.putDraft(id, ensured.draft, true)
     this.draftTakes.set(id, ensured.state)
     this.updateRecord(id, (cur) => ({ ...cur }))

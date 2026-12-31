@@ -130,6 +130,13 @@ export function carried(from: string, to: string, at: number): number {
   return Array.from(to).slice(0, place).join("").length
 }
 
+/** Where what's selected in `from` falls in `to`. All of it selected, it's all of `to`: what's typed takes the place of all there is. */
+export function selectedIn(from: string, to: string, { anchor, focus }: { anchor: number; focus: number }): { anchor: number; focus: number } {
+  const whole = anchor !== focus && Math.min(anchor, focus) === 0 && Math.max(anchor, focus) >= from.trimEnd().length
+  const at = (place: number) => (whole ? (place ? to.length : 0) : carried(from, to, place))
+  return { anchor: at(anchor), focus: at(focus) }
+}
+
 /** `ours` and `theirs`, each made from `base`, as one: what either took out is gone and what each put in is there, as Automerge merges text.
  *  A word that ended where the next one began, on each side that has them, gets a space, as Calcifer puts it (crdt.rs `joined`); a sign only
  *  if there was one before it. */
