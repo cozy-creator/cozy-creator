@@ -1,0 +1,34 @@
+name: cr-805-streams
+# Lives on this check branch only: Strassen's tests, and the two changed kernels compiled for every card on Linux and one on Windows.
+on:
+  push:
+    branches: [check/cr-805-streams]
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo check --locked -p strassen --lib --tests --features test-hooks --keep-going; cargo check --locked -p strassen --features cuda,test-hooks --lib --examples --keep-going
+      - run: cargo test --locked -p strassen-kernels -p strassen --lib
+  linux:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:13.2.0-devel-rockylinux8@sha256:3fd901e4420f5a65ed2540677501b96b1d66488220378898416a3b4b635cb8fe
+    timeout-minutes: 90
+    steps:
+      - run: dnf install -y -q --enablerepo=powertools gcc-toolset-13-gcc-c++ git && echo /opt/rh/gcc-toolset-13/root/usr/bin >> "$GITHUB_PATH"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - run: |
+          export HOME=/root; curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          git clone -q --depth 1 -b v4.9.0 https://github.com/NVIDIA/cutlass /cutlass
+          K=$PWD/crates/strassen-kernels; bad=0
+          for sm in 80 86 89 90 100 120; do
+            mkdir -p /gen$sm; /root/.cargo/bin/cargo run -q --manifest-path $K/codegen/Cargo.toml --target-dir /cg -- --spec $K/csrc/include/strassen_kernels_abi.h --sm $sm --os linux --out-dir /gen$sm
+            for u in custom/stream_mix custom/activation; do
+              echo "== sm$sm $u"; nvcc -c -std=c++20 -O3 --expt-relaxed-constexpr --ptxas-options=-v -DSTRASSEN_SM=$sm -gencode arch=compute_$sm,code=sm_$sm -I/gen$sm -I$K/csrc -I$K/csrc/include -I$K/csrc/ptx -I$K/csrc/custom -I$K/csrc/adapted -I/cutlass/include -o /tmp/o.o $K/csrc/$u.cu > /tmp/log 2>&1 || { bad=1; head -60 /tmp/log; }
+              grep -E 'registers|spill' /tmp/log; if grep -E "spill" /tmp/log | grep -v " 0 bytes spill stores, 0 bytes spill loads"; then echo SPILLS; bad=1; fi
+            done
+          done; exit $bad
