@@ -96,8 +96,8 @@ const FRAMES: CallSpec = call("character", "frames", false);
 const CUT_OUT: CallSpec = call("birefnet", "remove_background", true);
 const SEGMENT: CallSpec = call("sam3", "segment", true);
 /// Asked only which of several is meant, and heads alone are cut out by hand.
-const CHOOSE: CallSpec = CallSpec { needs: Some("request.look_for.exists(one, one.looks != null && one.looks != \"\")"), ..ASK };
-const CUT_HEAD: CallSpec = CallSpec { needs: Some("request.look_for.exists(one, one.give == \"head\" || (one.give == null && !one.place && size(one.what) == 0))"), ..CUT_OUT };
+const CHOOSE: CallSpec = CallSpec { needs: Some("request.look_for.exists(one, has(one.looks) && one.looks != null && one.looks != \"\" && !(has(one.give) && one.give != null ? one.give == \"empty\" : one.place))"), ..ASK };
+const CUT_HEAD: CallSpec = CallSpec { needs: Some("request.look_for.exists(one, has(one.give) && one.give != null ? one.give == \"head\" : !one.place && size(one.what) == 0)"), ..CUT_OUT };
 const FOUND: &str = r#"{"fields":[{"name":"pictures","type":{"list":{"asset":"image"}}},{"name":"of","type":{"list":"int"}},{"name":"at_s","type":{"list":"float"}},{"name":"scores","type":{"list":"float"}},{"name":"boxes","type":{"list":{"list":"float"}}}]}"#;
 const PICTURES: &str = r#"{"fields":[{"name":"frames","type":{"list":{"asset":"image"}}}]}"#;
 const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"description","type":"str"}]}"#;

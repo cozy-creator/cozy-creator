@@ -504,6 +504,24 @@ mod tests {
         assert_eq!(give(json!({"what": ["robot"]})), Give::Crop);
     }
 
+    /// A search by a name alone doesn't bring 36 GB of Qwen4, and only heads bring BiRefNet.
+    #[test]
+    fn a_search_needs_no_more_than_its_kind() {
+        let interface = api::builtins::find("_/character").unwrap().interface_value();
+        let entry = api::interface::entrypoint(&interface, "find_in_video").unwrap();
+        let needs = |asked: Value| {
+            let answers = needs::answers(entry, &json!({"video": "sha256:0", "look_for": [asked]}));
+            assert!(answers.unanswered.is_empty(), "{:?}", answers.unanswered);
+            ["ask", "remove_background"].map(|call| answers.needed.contains(call))
+        };
+        assert_eq!(needs(json!({"what": ["robot"]})), [false, false]);
+        assert_eq!(needs(json!({"what": ["robot"], "give": "cut_out", "looks": null})), [false, false]);
+        assert_eq!(needs(json!({"give": "empty"})), [false, false]);
+        assert_eq!(needs(json!({"what": ["woman"], "looks": "grey hair"})), [true, false]);
+        assert_eq!(needs(json!({"looks": "Mara: grey hair", "place": false, "until_s": 5.0})), [true, true]);
+        assert_eq!(needs(json!({"looks": "a workshop", "place": true, "until_s": 5.0})), [false, false]);
+    }
+
     fn hit(frame: usize, bounds: [f64; 4]) -> Hit {
         Hit { frame, name: 0, bounds, score: 0.9 }
     }
