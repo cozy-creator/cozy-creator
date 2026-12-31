@@ -895,6 +895,7 @@ pub fn words(field: &ToolField) -> String {
     let said = match field.ty {
         FieldType::Words => "text".to_owned(),
         FieldType::Prompt => match &field.takes {
+            Some(kinds) if kinds.is_empty() => "text alone; it names no node's file".to_owned(),
             Some(kinds) => format!("text; <name> mentions a node ({} only)", or_list(kinds)),
             None => "text; <name> mentions a node".to_owned(),
         },
@@ -956,6 +957,8 @@ pub fn settings(package: &str, only: Option<&str>) -> Option<String> {
     }
     for field in tools.iter().flat_map(|tool| &tool.fields) {
         match field.ty {
+            // One that takes no file by name, as LTX 2.5's.
+            FieldType::Prompt if field.takes.as_ref().is_some_and(Vec::is_empty) => {}
             FieldType::Prompt => wrote("`<Name>`".into(), format!("The box's {} is in it", field.takes.as_ref().map_or_else(|| "picture, video, sound or text".to_owned(), |kinds| or_list(kinds)))),
             FieldType::Slot => wrote(format!("`<{}:Name>`", field.field.replace('_', "-")), format!("The box's {} is its {}", field.accept.as_deref().unwrap_or("file"), field.label.to_lowercase())),
             _ => {}

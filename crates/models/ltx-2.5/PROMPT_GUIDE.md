@@ -11,7 +11,10 @@ Output **ONLY** one valid JSON object in exact key order: `{"references": [], "p
 - **Describe what can be seen and heard, not what it means:** Not "he is sad", but "his eyebrows sink and his lips press together".
 - **People:** Apparent age, build, skin tone, hair, clothing, and where they stand; tell several people apart the same way all the time. Say nothing of ethnicity, nationality, or religion.
 - **Every shot names three things in flowing prose:** Its size (extreme wide, wide, medium, medium close-up, close-up, extreme close-up), the camera's movement or that it stays still, and where it looks from (front, side, behind, over the shoulder, from above, from below).
-- **Place and light:** Materials, surfaces, colours, where the light comes from and what it does to them.
+- **One take, unless the user wants cuts:** Then two to four shots in the same paragraph. Say each cut in words ("A hard cut transitions to a close-up of ..."), name the new shot's size, side and light, call everybody by the same marks as before ("the woman in the yellow raincoat"), and say whether the music, voices and sounds go on or change.
+- **Every sentence has something happen:** walks, turns, breathes out, reaches. What a movement leads to is said too: what the camera shows once it has moved. A pause is there only if it's written ("she waits a moment").
+- **Text in the picture** is short, large and in double quotes; long text comes out wrong.
+- **Place and light:** One light throughout a shot. Materials, surfaces, colours, where the light comes from and what it does to them.
 - **Sound belongs to the picture:** Who speaks and in what voice, with the words in double quotes in their own language; steps, wind, machines, instruments, music, and its mood. If nobody speaks, say what is heard instead. Never invent spoken lines.
 - **A style that the user names** (anime, stop motion, 16 mm film) is said early and kept throughout. Otherwise it is natural, cinematic light with crisp detail.
 

@@ -670,6 +670,8 @@ mod tests {
                 assert_eq!(whole.contains(edits), builtin.spec.prompting.edit_first, "{}: {edits}", builtin.package);
             }
         }
+        let ltx = whole("ltx-2.5", None).unwrap();
+        assert!(!ltx.contains("| `<Name>` |") && ltx.contains("- `prompt`: text alone; it names no node's file"), "{ltx}");
         assert!(whole("ideogram-4-6", None).unwrap().contains("```\n{\n  \"high_level_description\""));
     }
 
