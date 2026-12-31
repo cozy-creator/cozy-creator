@@ -508,7 +508,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     uses.push(opens()?);
     let closes_after_silence = match vanishes(true) {
         true => {
-            let took = within(Duration::from_secs(300), "the projects closed after a silence", || Ok(closed()? == all));
+            let took = within(Duration::from_secs(120), "the projects closed after a silence", || Ok(closed()? == all));
             vanishes(false);
             Some(took?)
         }
