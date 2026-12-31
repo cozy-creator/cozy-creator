@@ -1,3 +1,4 @@
+import type { Step } from "../app/trail"
 import { onTimeline } from "./timeline/opens"
 import type { Board, CanvasNode } from "./board/Board"
 import type { CropRect } from "./cropMath"
@@ -205,6 +206,7 @@ import {
   type NodeOverlay,
   type NodeRecord,
   type NodeUiState,
+  type TimelinePlace,
   type OptimisticTake,
   type OverlayEffect,
   type OverlayEvent,
@@ -449,6 +451,9 @@ interface HeldDrafts {
 }
 
 const asKept = ({ id, number, createdAt, tool, fields }: DraftTake, active: boolean): Draft => ({ id, number, at_ms: createdAt, active, tool, fields: fields as Draft["fields"] })
+
+/** The number of a box's newest take. */
+const newestOf = (rec: NodeRecord) => Math.max(0, ...(rec.asset?.prefixes ?? []).map(({ number }) => number))
 
 /**
  * Single `NodeId`-keyed project card store backed by pure `NodeOverlay`, `PoseOverlay`, and `RenderOverlay` FSMs.
@@ -4568,13 +4573,45 @@ export class CanvasStore {
     return this.placeBeside(name, tool, "Shot", seconds && lasts ? { [lasts.field]: seconds } : {})
   }
 
-  /** Focus goes from the Timeline `name` to `shot`'s box, which leads back to where it was. */
-  openShot(name: string, shot: string, leftAt: { clip: number; frame: number }) {
-    const [from, to] = [this.get(name), this.get(shot)]
-    if (!from || !to) return
-    this.patchUiById(from.id, { leftAt })
-    this.patchUiById(to.id, { backTo: from.id })
-    this.ports.openHere(to.localName)
+  /** What the box of a step back is called now; none if it's gone. */
+  nameAt({ path, box }: Step): string | undefined {
+    const known = box && this.getById(box as NodeId)?.localName
+    if (known && this.idOf(known) === box) return known
+    const called = decodeURIComponent(path.split("/nodes/")[1] ?? "")
+    return called && this.get(called) ? called : undefined
+  }
+
+  /** Where the Timeline that's open is now. */
+  timelineAt: (() => TimelinePlace) | undefined
+  /** How each box was as Focus left it: gone back to, it's so again. */
+  private leftIn = new Map<NodeId, { ui: Partial<NodeUiState>; viewed?: number; newer?: boolean; draft?: string; newest: number }>()
+
+  /** Focus leaves box `name`: how it is, for whoever comes back. */
+  leaves(name: string) {
+    const rec = this.get(name)
+    if (!rec) return
+    const { viewed, newer, hereWords, focusTab, characterLook, characterDraft, characterPreview, characterSheet } = rec.ui
+    const writing = Boolean(hereWords) && !watched(rec)
+    this.leftIn.set(rec.id, { ui: { focusTab, characterLook, characterDraft, characterPreview, characterSheet }, viewed, newer, newest: newestOf(rec), draft: writing ? (this.draftTakes.get(rec.id)?.activeDraftId ?? "") : undefined })
+    if (isEdit(rec.asset) && this.timelineAt) this.patchUiById(rec.id, { leftAt: this.timelineAt() })
+  }
+
+  /** Box `name`, just opened, is as it was left: the take that was looked at, or the draft that was written. A take made since is the newer thing to see. */
+  asLeft(name: string) {
+    const rec = this.get(name)
+    const left = rec && this.leftIn.get(rec.id)
+    if (!rec || !left) return
+    const since = newestOf(rec) > left.newest
+    const { focusTab, characterLook } = left.ui
+    this.patchUiById(rec.id, since ? { focusTab, characterLook } : left.ui)
+    if (since) return
+    if (left.draft !== undefined) {
+      if (left.draft && this.draftTakes.get(rec.id)?.drafts.some(({ id }) => id === left.draft)) this.selectDraftTake(rec.localName, left.draft)
+      else this.openDraft(rec.localName)
+    } else if (left.viewed !== undefined && rec.asset?.prefixes?.some(({ number }) => number === left.viewed)) {
+      this.view(rec.localName, left.viewed)
+      if (left.newer) this.patchUiById(rec.id, { newer: true })
+    }
   }
 
   /** A box of `tool` beside box `from`, called `called` or near it: its name. */

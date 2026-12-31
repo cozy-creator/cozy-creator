@@ -1,6 +1,7 @@
 import { lazy, type ReactNode, Suspense } from "react"
 import { createBrowserRouter, Navigate, type RouteObject } from "react-router-dom"
 import { guardRedirects } from "./redirect"
+import { followTrail } from "./trail"
 import { Shell } from "./Shell"
 import { ProjectRoute } from "./project"
 
@@ -59,7 +60,7 @@ const drawers: RouteObject[] = [
 let router: ReturnType<typeof createBrowserRouter> | null = null
 
 export const theRouter = () =>
-  (router ??= guardRedirects(createBrowserRouter([
+  (router ??= followTrail(guardRedirects(createBrowserRouter([
     {
       path: "/",
       element: <ProjectRoute><Shell /></ProjectRoute>,
@@ -84,4 +85,4 @@ export const theRouter = () =>
         { path: "*", element: <Navigate replace to="/" /> },
       ],
     },
-  ])))
+  ]))))

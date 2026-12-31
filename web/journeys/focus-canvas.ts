@@ -42,7 +42,7 @@ async function opened(page: Page, name: string) {
     await expect.poll(() => page.evaluate(() => document.activeElement?.matches("input, textarea, [contenteditable]") ?? false)).toBe(false)
   }
   const back = async () => {
-    await focus.getByRole("button", { name: "Back to canvas" }).click()
+    await focus.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(focus).toBeHidden()
     await waitForCanvasReady(page)
   }
@@ -418,7 +418,7 @@ test("a Timeline opens its shots' boxes and leads back, and a shot that isn't ma
     await placed("Pier").dblclick()
     await expect(focus("Pier").locator('[contenteditable][data-field="prompt"]')).toHaveText("A pier in the fog.")
     await shots.snap(page, "shot")
-    await focus("Pier").getByRole("button", { name: "film", exact: true }).click()
+    await focus("Pier").getByRole("button", { name: "Back to film" }).click()
     await expect(placed("Pier")).toHaveClass(/\bon\b/)
 
     // A new shot goes behind the selected one, and Enter opens it on its words.
@@ -428,15 +428,14 @@ test("a Timeline opens its shots' boxes and leads back, and a shot that isn't ma
     await shots.snap(page, "added")
     await film.locator(".tl").press("Enter")
     await expect(focus("Shot").locator('[contenteditable][data-field="prompt"]')).toBeFocused()
-    await expect(focus("Shot").getByRole("button", { name: "film", exact: true })).toBeVisible()
+    await expect(focus("Shot").getByRole("button", { name: "Back to film" })).toBeVisible()
     await expect(focus("Shot").getByRole("button", { name: "Put on a timeline" })).toHaveCount(0)
     await shots.snap(page, "shot-of-film")
     await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toMatch(/<Harbor>[^]*<Shot>[^]*<Pier>/)
 
-    // Opened from the canvas, a box leads to no timeline.
+    // Opened by its address, a box leads to no timeline.
     await page.goto(`${scratch.url}/nodes/Pier`)
-    await expect(focus("Pier").getByRole("button", { name: "Back to canvas" })).toBeVisible()
-    await expect(focus("Pier").getByRole("button", { name: "film", exact: true })).toHaveCount(0)
+    await expect(focus("Pier").getByRole("button", { name: "Back to the canvas" })).toBeVisible()
     health.assertClean("at the end")
   } finally {
     await page.close()
@@ -644,7 +643,7 @@ test("a shot comes into the film and among the assets once it has its take, and 
     await page.keyboard.press("Enter")
     await expect(focus("Quay")).toBeVisible()
     again("Quay", filed(scratch, "Quay", "video", "color=c=maroon:size=640x360:rate=24"))
-    await focus("Quay").getByRole("button", { name: "film", exact: true }).click()
+    await focus("Quay").getByRole("button", { name: "Back to film" }).click()
     await expect.poll(lasts, { timeout: 60_000 }).toBe(15)
     const made = takes().length
 
@@ -658,11 +657,13 @@ test("a shot comes into the film and among the assets once it has its take, and 
     await film.getByRole("button", { name: "New shot" }).click()
     await expect(placed("Shot")).toHaveClass(/planned/)
     await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toContain("<Shot>")
-    await film.getByRole("button", { name: "Back to canvas" }).click()
+    await film.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(film).toHaveCount(0)
     await waitForCanvasReady(page)
     await page.keyboard.press("ControlOrMeta+z")
     await expect.poll(async () => (await names(page)).includes("Shot")).toBe(false)
+    // The page shows it at once and sends it after what's still on its way. Left before that, the browser asks a person first; goto doesn't.
+    await expect.poll(() => (JSON.parse(runCozy(["get", "--json"], scratch.projectDir)).nodes as { name: string }[]).some(({ name }) => name === "Shot")).toBe(false)
     await page.goto(`${scratch.url}/nodes/film`)
     await expect(placed("Shot")).toHaveAttribute("data-missing", "no longer in the project")
     await placed("Shot").click()

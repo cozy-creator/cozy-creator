@@ -234,7 +234,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   const clips = useMemo(() => withPlans(store, draft ?? written, fps, pulledTo), [store, draft, written, fps, plans, pulledTo])
   const [leftAt] = useState(view?.ui.leftAt)
   const [selected, setSelected] = useState<number | null>(leftAt?.clip ?? null)
-  const [zoom, setZoom] = useState(1)
+  const [zoom, setZoom] = useState(leftAt?.zoom ?? 1)
   const [room, setRoom] = useState(0)
   const [seen, setSeen] = useState({ from: 0, to: 0 })
   const [caret, setCaret] = useState<number | null>(null)
@@ -432,6 +432,25 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     return held && held.width ? ((clientX - held.left) / held.width) * track.current!.offsetWidth : 0
   }, [])
 
+  // How it is as Focus leaves it, and there again.
+  const picks = useRef(selected)
+  picks.current = selected
+  const zoomed = useRef(zoom)
+  zoomed.current = zoom
+  useEffect(() => {
+    const at = () => ({ clip: picks.current, frame: preview.frame.get(), zoom: zoomed.current, left: scroller.current?.scrollLeft ?? 0 })
+    store.timelineAt = at
+    return () => {
+      if (store.timelineAt === at) store.timelineAt = undefined
+    }
+  }, [preview, store])
+  const scrolled = useRef(!leftAt)
+  useLayoutEffect(() => {
+    if (scrolled.current || !room || !layout.frames || !scroller.current) return
+    scrolled.current = true
+    scroller.current.scrollLeft = leftAt?.left ?? 0
+  }, [layout, room, leftAt])
+
   /** Zoomed to `next` times how it opens, around `anchor` (a client x), else the playhead. */
   const zoomTo = useCallback(
     (next: number, anchor?: number) => {
@@ -483,8 +502,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     if (to.x < held.scrollLeft) held.scrollLeft = to.x
     else if (end > held.scrollLeft + held.clientWidth) held.scrollLeft = Math.min(to.x, end - held.clientWidth)
   }, [])
-  // One that's just been put there, or was left for its box, once it's laid out.
-  const bringing = useRef(leftAt?.clip ?? null)
+  // One that's just been put there, once it's laid out.
+  const bringing = useRef<number | null>(null)
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new layout is what it waits for
   useLayoutEffect(() => {
     if (bringing.current === null || !room) return
@@ -724,9 +743,9 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     (index: number) => {
       const targetName = resolveName()
       const clip = current.current[index]
-      if (targetName && clip && store.get(boxOf(clip))) store.openShot(targetName, boxOf(clip), { clip: index, frame: preview.frame.get() })
+      if (targetName && clip && store.get(boxOf(clip))) store.ports.openHere(boxOf(clip))
     },
-    [preview, resolveName, store],
+    [resolveName, store],
   )
 
   /** `clip` behind the selected one, else at the end. */
@@ -826,7 +845,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     if (event.key === " ") {
       held()
       preview.toggle()
-    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    } else if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && !event.altKey && !event.metaKey) {
       held()
       const by = event.key === "ArrowLeft" ? -1 : 1
       // The end just pulled, a frame at a time. Otherwise the playhead.

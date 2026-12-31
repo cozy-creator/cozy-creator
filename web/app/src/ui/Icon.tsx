@@ -11,6 +11,9 @@ const STROKES = {
   plus: "M10 4.5v11M4.5 10h11",
   minus: "M4.5 10h11",
   back: "M12 4.5L6.5 10l5.5 5.5",
+  left: "M16 10H4.5M9.200 5l-5 5 5 5",
+  /** The canvas: boxes lying about on it. */
+  canvas: "M3 4h6v5H3zM12 6.500h5V11h-5zM5.500 12h6v4.500h-6z",
   forward: "M8 4.5l5.5 5.5L8 15.5",
   edit: "M12.8 4.2l3 3L7.2 15.8l-3.7.7.7-3.7z",
   picture: "M3.5 4.5h13v11h-13zM3.5 13l3.8-3.6 2.8 2.6 2.3-1.9 4.1 3.6",
