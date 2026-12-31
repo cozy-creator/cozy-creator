@@ -140,6 +140,25 @@ fn a_chat_is_asked_about_words_in_angle_brackets() {
     });
 }
 
+/// A name written as it's said is no word of the prompt: it's refused with the box it means, or as one that nobody has.
+#[test]
+fn a_name_with_a_space_is_never_left_out_without_a_word() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (page, _) = Page::open(root.path()).await;
+        boxes(&page).await;
+        written(&page, "Post_office", "flux.3-klein/image", json!({"prompt": "A post office", "node_kind": "image"}));
+        written(&page, "Morning", "flux.3-klein/image", json!({"prompt": "<Post office> in the morning", "node_kind": "image"}));
+        assert_eq!(says(&page, "Morning").await.as_deref(), Some("There's no box called Post office. Did you mean <Post_office>?"));
+        assert!(render(&page, &["Morning"]).await.is_err() && nothing_is_queued(&page.project));
+        written(&page, "Morning", "flux.3-klein/image", json!({"prompt": "<Old Tom> in the morning"}));
+        assert_eq!(says(&page, "Morning").await.as_deref(), Some("There's no box called Old Tom. Take it out of the prompt."));
+        written(&page, "Morning", "flux.3-klein/image", json!({"prompt": "The man in <Picture 1>, in the morning"}));
+        assert_eq!(says(&page, "Morning").await, None);
+        page.api.down().await.unwrap();
+    });
+}
+
 /// A shot is bound as it's made: what's said names it.
 #[test]
 fn a_shot_that_names_nothing_says_which_shot() {

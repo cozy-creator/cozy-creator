@@ -2375,12 +2375,17 @@ fn a_shot_says_how_it_follows() {
         assert!(!early[0].failed && early[0].output.contains("no image box called Gate_wide") && early[0].output.contains("leaves out Later"), "{early:?}");
         assert_eq!(chat.field("Gate", "prompt"), "A gate.");
         // A name written as it's said is the box's, in a shot and in a picture made from one.
-        chat.does("Both of them", &[
+        let both = chat.does("Both of them", &[
             ("plan_timeline", json!({"name": "Early", "shots": [made("Hall", "The hall of <shot 2>, at night.", json!({"expanded": "summary:\nThe hall in <shot 2>."}))]})),
             ("write_box", json!({"name": "Hall_wide", "kind": "image", "prompt": "The room as in <shot 2>, seen wide."})),
+            ("read_box", json!({"name": "Hall wide"})),
         ]).await;
         assert_eq!(["Hall", "Hall_wide"].map(|name| chat.field(name, "prompt")), [json!("The hall of <shot_2>, at night."), json!("The room as in <shot_2>, seen wide.")]);
         assert_eq!(full(&chat, "Hall").as_deref(), Some("summary:\nThe hall in <shot_2>."));
+        assert!(!both[2].failed && both[2].output.contains("seen wide"), "{both:?}");
+        // One that no box has is said, and what only counts or is spoken isn't one.
+        let gone = chat.does("Somebody else", &[("plan_timeline", json!({"name": "Early", "shots": [made("Stairs", "<Old Tom> says <d>[English] Hello.</d>", json!({"expanded": "subject_definitions:\n<Subject 1> is <Old Tom>."}))]}))]).await;
+        assert!(!gone[0].failed && gone[0].output.contains("Stairs names what no box is called: <Old Tom>."), "{gone:?}");
         // Its picture given again leaves no hole where the words name it, and whom only the short words name is said.
         let gate = |more: Value| ("plan_timeline", json!({"name": "Early", "shots": [made("Arch", "She walks through <shot_2>, slowly.", more)]}));
         let twice = chat.does("Through the arch", &[gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_1", "expanded": "summary:\n[video continuation] She walks."}))]).await;

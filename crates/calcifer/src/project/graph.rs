@@ -369,6 +369,21 @@ pub(crate) fn mentions(text: &str) -> Vec<&str> {
     bracketed(text).into_iter().filter(|text| mention(text).is_some()).collect()
 }
 
+/// `Post office` or `Hanne's_kitchen` as a box could be called: people and models write a name as it's said. None: it's no name, or one as it stands.
+pub(crate) fn as_said(inner: &str) -> Option<String> {
+    let word = |c: char| in_a_name(c) || matches!(c, ' ' | ':' | '.' | '\'' | '’');
+    if mention(inner).is_some() || !inner.chars().all(word) || !inner.trim().starts_with(char::is_alphanumeric) {
+        return None;
+    }
+    let name: String = inner.trim().chars().map(|c| if in_a_name(c) || matches!(c, ':' | '.') { c } else { '_' }).collect();
+    mention(&name).is_some().then_some(name)
+}
+
+/// Whether `inner` counts something, as `Subject 1` and `Picture 2` do, which models are told of by that.
+pub(crate) fn counts(inner: &str) -> bool {
+    inner.trim().rsplit_once(' ').is_some_and(|(_, number)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Every mention in any text under `value`.
 pub(crate) fn mentions_in(value: &Value) -> Vec<String> {
     match value {

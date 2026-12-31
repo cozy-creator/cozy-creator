@@ -1599,6 +1599,12 @@ impl<'a> Binder<'a> {
             {
                 self.character_error.get_or_insert_with(|| format!("<{raw}> is not a valid Character Look."));
             }
+            // `<Post office>` is meant as a name: the box called so, or none, and then nobody would see that it's missing.
+            if let Some(name) = graph::as_said(raw).filter(|_| !graph::counts(raw) && !asks_for_words(self.call.callable) && !self.tag(raw)) {
+                let named = graph::mention(&name).and_then(|read| self.call.doc.find(read.name));
+                let help = named.map_or_else(|| format!("{}.", self.out("prompt")), |_| format!("Did you mean <{name}>?"));
+                self.broke(raw, format!("There's no box called {}. {help}", graph::strip_role(raw).1), None);
+            }
             match graph::malformed_role(raw) {
                 Some(MentionRole::Edit) => {
                     if !self.malformed_edits.iter().any(|held| held == raw) {

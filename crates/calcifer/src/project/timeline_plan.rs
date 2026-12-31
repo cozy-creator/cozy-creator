@@ -420,6 +420,11 @@ struct Draft {
     length_s: Option<f64>,
 }
 
+/// The box that `name` means, as it's called or as it's said.
+fn held_as<'a>(written: &'a Written, name: &str) -> Option<&'a Boxed> {
+    written.get(bare(name)).or_else(|| written.get(&as_name(name)))
+}
+
 /// Which box of `written` a clip or a shot names, without a take.
 fn boxed<'a>(written: &'a Written, name: &str) -> Option<&'a Boxed> {
     let inner = bare(name);
@@ -440,7 +445,7 @@ fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<
     // One whose tool isn't here may be a shot.
     let no_shot = |held: &Boxed| tool(held).is_none_or(|tool| toolbox::installed_tool(api, &tool).is_some_and(|tool| !makes_shots(&tool)));
     shots.retain(|shot| {
-        let Some(held) = written.get(bare(&shot.shot)).filter(|held| no_shot(held)) else { return true };
+        let Some(held) = held_as(written, &shot.shot).filter(|held| no_shot(held)) else { return true };
         notes.push(format!("{} is no shot, so it stays as it is, and `film` can show it.", held.name));
         false
     });
@@ -469,7 +474,7 @@ fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<
 
 fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Result<Draft, Vec<Wrong>> {
     let NodeSnapshot { written, heads, lock, .. } = read;
-    let held = written.get(bare(&asked.name));
+    let held = held_as(written, &asked.name);
     let timeline = held.map_or_else(|| as_name(&asked.name), |held| held.name.clone());
     if held.is_some_and(|held| !is_timeline(held)) {
         return Err(vec![wrong("name", format!("{timeline} is no Timeline. Name one, or give a name that no box has for a new one."))]);
@@ -491,7 +496,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
 
     for (n, shot) in shots.iter().enumerate() {
         let at = |key: &str| format!("shots[{n}].{key}");
-        let there = written.get(bare(&shot.shot));
+        let there = held_as(written, &shot.shot);
         let name = there.map_or_else(|| as_name(&shot.shot), |held| held.name.clone());
         if there.is_none() && !graph::is_name(&name) {
             wrongs.push(wrong(at("shot"), format!("{:?} can't be a name: only letters, digits, _ and -.", shot.shot)));
@@ -554,7 +559,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         }
         let meets = shot.follows == Some(Follows::Meets);
         if meets || shot.picture.is_some() {
-            let picture = shot.picture.as_deref().map(bare).and_then(|name| written.get(name)).filter(|held| kind_of(held, lock, folder) == "image");
+            let picture = shot.picture.as_deref().and_then(|name| held_as(written, name)).filter(|held| kind_of(held, lock, folder) == "image");
             // Pictures and shots may be written in any order: the rest of the shot stands.
             if let Some(picture) = picture {
                 ends.extend(before_name.clone().filter(|_| meets).map(|before| (before, picture.name.clone(), tool.id.clone(), words.field.clone())));
@@ -736,6 +741,12 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         let short = nodes.get(&name).and_then(|node| words_of(node, "prompt")).or_else(|| written.get(&name)?.get("prompt")?.as_str()).unwrap_or_default().to_owned();
         (name, short, full)
     }).collect();
+    for shot in shots.iter() {
+        let gone = [&shot.prompt, &shot.expanded].into_iter().flatten().flat_map(|words| functions::unfound(words, &is_box)).map(|name| format!("<{name}>")).collect::<BTreeSet<_>>();
+        if !gone.is_empty() {
+            notes.push(format!("{} names what no box is called: {}. Nobody sees it so: make it, or name a box that's there.", shot.shot, gone.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+    }
     // Once some are written in full, it's said which aren't yet.
     if !expanded.is_empty() {
         let full = |name: &str| expanded.iter().any(|(held, ..)| name_key(held) == name_key(name)) || written.get(name).and_then(|held| held.get(format::ENHANCED)?.as_object()).is_some_and(|held| !held.is_empty());

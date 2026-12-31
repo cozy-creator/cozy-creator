@@ -382,6 +382,10 @@ pub(super) fn named(written: &Written, asked: &str) -> Result<(String, Option<u3
     if let Some((name, number)) = asked.rsplit_once('.').and_then(|(name, number)| Some((found(name)?, number.parse::<u32>().ok()?))) {
         return Ok((name, Some(number)));
     }
+    // `Post office`, as it's said.
+    if let Some(name) = found(&asked.trim().chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>()) {
+        return Ok((name, None));
+    }
     let base = asked.rsplit_once('.').filter(|(_, number)| number.parse::<u32>().is_ok()).map_or(asked, |(name, _)| name);
     let near = node::near(base, written.boxes.iter().map(|held| held.name.as_str()));
     let said = match near {

@@ -708,6 +708,11 @@ impl<'a> Args<'a> {
     }
 }
 
+/// `Post office` as a box can be called.
+fn plain(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect()
+}
+
 /// `<shot_2>` as `shot_2`: a model often names a box as a prompt mentions it.
 fn plainly(name: &str) -> &str {
     let name = name.trim();
@@ -1085,10 +1090,23 @@ fn models_named(tool: &Tool, fields: &Map<String, Value>, held: Option<&Map<Stri
 /// `words` with `<Post office>` written `<Post_office>`, where that's what a box is called: models write a name as it's said, and one that names no box
 /// shows nobody.
 pub(super) fn spelled(words: &str, is_box: &dyn Fn(&str) -> bool) -> String {
-    graph::bracketed(words).into_iter().filter(|inner| graph::mention(inner).is_none()).fold(words.to_owned(), |words, inner| {
-        let name: String = inner.trim().chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.') { c } else { '_' }).collect();
-        if graph::mention(&name).is_some_and(|read| is_box(read.name)) { words.replace(&format!("<{inner}>"), &format!("<{name}>")) } else { words }
-    })
+    let said = graph::bracketed(words).into_iter().filter_map(|inner| Some((inner, graph::as_said(inner)?)));
+    let boxes = said.filter(|(_, name)| graph::mention(name).is_some_and(|read| is_box(read.name)));
+    boxes.fold(words.to_owned(), |words, (inner, name)| words.replace(&format!("<{inner}>"), &format!("<{name}>")))
+}
+
+/// The names in `words` that no box has, each once: nobody is left out without a word.
+pub(super) fn unfound<'a>(words: &'a str, is_box: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
+    let mut found: Vec<&str> = vec![];
+    for inner in graph::bracketed(words) {
+        let said = graph::as_said(inner);
+        let name = graph::mention(said.as_deref().unwrap_or(inner)).map(|read| read.name.to_owned());
+        // `<d>` is a line that's spoken.
+        if inner != "d" && !graph::counts(inner) && !found.contains(&inner) && name.is_some_and(|name| name_key(&name) != graph::SELF && !is_box(&name)) {
+            found.push(inner);
+        }
+    }
+    found
 }
 
 /// What's said of each `<…>` in `fields` that names none of `boxes`: it may be meant as it stands.
@@ -1212,8 +1230,8 @@ async fn usually<'a>(at: &At<'_>, args: &Args<'a>) -> Result<(Args<'a>, String),
     let read = at.project.folder.node_snapshot()?;
     let named = args.name("name")?;
     // Of `<Ines.2>` it's her box that changes.
-    let held = read.written.get(named).or_else(|| read.written.get(graph::mention(named)?.name));
-    let name = held.map_or_else(|| named.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect(), |held| held.name.clone());
+    let held = read.written.get(named).or_else(|| read.written.get(graph::mention(named)?.name)).or_else(|| read.written.get(&plain(named)));
+    let name = held.map_or_else(|| plain(named), |held| held.name.clone());
     given.insert("name".into(), name.into());
     let text = given.remove(TEXT);
     let its_text = text.is_some();
