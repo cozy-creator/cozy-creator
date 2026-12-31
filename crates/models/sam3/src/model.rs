@@ -106,8 +106,9 @@ pub fn picture<'g>(ops: &Ops<'g>, c: &Sam3Config, rgb: Value<'g>, whole: Turns<'
             let y = half(&a, "proj", read(&a, [turned(0)?, turned(1)?, part(2)?], heads, Causal::None)?, WIDE)?;
             let y = if all { y } else { b.window_unpartition_unshift(y, 1, GRID, GRID, GRID, GRID, WINDOW, WINDOW, 0, 0)? };
             let x = b.add(x, y)?;
+            // On a card the makers' fused step (`_addmm_activation`) computes GELU by tanh, here alone.
             let m = b.sub("mlp");
-            b.add(x, half(&m, "fc2", m.gelu_erf(m.linear_bias_auto_cast("fc1", norm(b, "norm2", x)?, 4736)?)?, WIDE)?)
+            b.add(x, half(&m, "fc2", m.gelu(m.linear_bias_auto_cast("fc1", norm(b, "norm2", x)?, 4736)?)?, WIDE)?)
         })?;
     }
     Ok(x)
