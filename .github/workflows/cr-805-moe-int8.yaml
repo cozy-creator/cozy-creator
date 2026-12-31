@@ -1,0 +1,127 @@
+name: cr-805-moe-int8
+# Lives on this check branch only: Strassen's tests, and the two changed kernels compiled for every card on Linux and one on Windows.
+on:
+  push:
+    branches: [check/cr-805-moe-int8]
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo check --locked -p strassen --lib --tests --features test-hooks --keep-going; cargo check --locked -p strassen --features cuda,test-hooks --lib --examples --keep-going
+      - run: cargo test --locked -p strassen-kernels -p strassen --lib
+  linux:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:13.2.0-devel-rockylinux8@sha256:3fd901e4420f5a65ed2540677501b96b1d66488220378898416a3b4b635cb8fe
+    timeout-minutes: 90
+    steps:
+      - run: dnf install -y -q --enablerepo=powertools gcc-toolset-13-gcc-c++ git && echo /opt/rh/gcc-toolset-13/root/usr/bin >> "$GITHUB_PATH"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - run: |
+          export HOME=/root; curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          git clone -q --depth 1 -b v4.9.0 https://github.com/NVIDIA/cutlass /cutlass
+          K=$PWD/crates/strassen-kernels; bad=0
+          for sm in 80 86 89 90 100 120; do
+            mkdir -p /gen$sm; /root/.cargo/bin/cargo run -q --manifest-path $K/codegen/Cargo.toml --target-dir /cg -- --spec $K/csrc/include/strassen_kernels_abi.h --sm $sm --os linux --out-dir /gen$sm
+            for u in adapted/moe_gemm_int8_mma custom/w4a8_unpack; do
+              echo "== sm$sm $u"; nvcc -c -std=c++20 -O3 --expt-relaxed-constexpr --ptxas-options=-v -DSTRASSEN_SM=$sm -gencode arch=compute_$sm,code=sm_$sm -I/gen$sm -I$K/csrc -I$K/csrc/include -I$K/csrc/ptx -I$K/csrc/custom -I$K/csrc/adapted -I/cutlass/include -o /tmp/o.o $K/csrc/$u.cu > /tmp/log 2>&1 || { bad=1; head -60 /tmp/log; }
+              grep -E 'registers|spill' /tmp/log; if c++filt < /tmp/log | awk '/Compiling/{k=$0} /spill/ && !/ 0 bytes spill stores, 0 bytes spill loads/ && k !~ /DeviceRadixSortDownsweepKernel/{print k; bad=1} END{exit !bad}'; then echo SPILLS; bad=1; fi
+            done
+          done; exit $bad
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install CUDA redistrib toolchain (from TOOLCHAIN-PINS.toml)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Get-TomlKey($Path, $Section, $Key) {
+            $inSec = $false
+            foreach ($line in Get-Content -LiteralPath $Path) {
+              if ($line -match '^\s*\[([^\]]+)\]') { $inSec = ($Matches[1].Trim() -eq $Section); continue }
+              if ($inSec -and $line -match "^\s*$([regex]::Escape($Key))\s*=\s*""([^""]+)""") { return $Matches[1] }
+            }
+            throw "Missing [$Section].$Key in $Path"
+          }
+          $Pins = "crates\strassen-kernels\TOOLCHAIN-PINS.toml"
+          $CudaRoot = Join-Path $env:RUNNER_TEMP "cuda-toolkit"
+          New-Item -ItemType Directory -Force -Path $CudaRoot | Out-Null
+          $Base = Get-TomlKey $Pins "windows" "cuda_redist_base"
+          # Note (`cr-412`): `cuda_nvrtc` (~100 MiB) is intentionally omitted. `cudnn-frontend`
+          # v1.35.1 includes `<nvrtc.h>` for its unused experimental OSS engine; `CMakeLists.txt`
+          # falls back to `csrc/shims/nvrtc_stub/nvrtc.h` when the toolkit lacks `nvrtc.h`, and
+          # hidden stubs in `cudnn_dlopen_trampoline.cpp` satisfy link symbols with zero nvrtc linkage.
+          $Archives = @(
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_nvcc_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_nvcc_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_cudart_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_cudart_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_crt_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_crt_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_cccl_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_cccl_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "libnvvm_path"); Sha256 = (Get-TomlKey $Pins "windows" "libnvvm_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "libnvfatbin_path"); Sha256 = (Get-TomlKey $Pins "windows" "libnvfatbin_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_cuobjdump_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_cuobjdump_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_nvdisasm_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_nvdisasm_sha256") }
+          )
+          foreach ($Item in $Archives) {
+            $ZipPath = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($Item.Path))
+            $StageDir = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileNameWithoutExtension($Item.Path))
+            curl.exe -fsSL --retry 5 --retry-all-errors -o $ZipPath "$Base/$($Item.Path)"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $($Item.Path)" }
+            $Actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($Actual -ne $Item.Sha256) { throw "SHA-256 mismatch for $($Item.Path): got $Actual expected $($Item.Sha256)" }
+            if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+            Expand-Archive -Path $ZipPath -DestinationPath $StageDir -Force
+            $Inner = Get-ChildItem -Path $StageDir -Directory | Select-Object -First 1
+            if (-not $Inner) { throw "Unexpected archive layout in $($Item.Path)" }
+            Copy-Item -Path (Join-Path $Inner.FullName "*") -Destination $CudaRoot -Recurse -Force
+            Remove-Item -Recurse -Force $StageDir, $ZipPath -ErrorAction SilentlyContinue
+          }
+          $CudaBin = Join-Path $CudaRoot "bin"
+          $NvvmBin = Join-Path $CudaRoot "nvvm\bin"
+          if (-not (Test-Path (Join-Path $CudaBin "nvcc.exe"))) { throw "nvcc.exe not found at $CudaBin" }
+          if (-not (Test-Path (Join-Path $CudaRoot "include\crt\host_config.h"))) { throw "include\crt\host_config.h not found" }
+          "CUDA_PATH=$CudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $CudaBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $NvvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: The two kernels
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Get-TomlKey($Path, $Section, $Key) {
+            $inSec = $false
+            foreach ($line in Get-Content -LiteralPath $Path) {
+              if ($line -match '^\s*\[([^\]]+)\]') { $inSec = ($Matches[1].Trim() -eq $Section); continue }
+              if ($inSec -and $line -match "^\s*$([regex]::Escape($Key))\s*=\s*""([^""]+)""") { return $Matches[1] }
+            }
+            throw "Missing [$Section].$Key in $Path"
+          }
+          $MsvcToolset = Get-TomlKey "crates\strassen-kernels\TOOLCHAIN-PINS.toml" "windows" "msvc_toolset"
+          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $VsPath = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $VsPath) { throw "Visual Studio x64 C++ tools not found" }
+          $VsDevCmd = Join-Path $VsPath "Common7\Tools\VsDevCmd.bat"
+          $EnvDump = cmd /c "`"$VsDevCmd`" -arch=amd64 -host_arch=amd64 -vcvars_ver=$MsvcToolset >nul && set"
+          foreach ($Line in $EnvDump) {
+            if ($Line -match '^([^=]+)=(.*)$') {
+              [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process")
+            }
+          }
+
+          git clone -q --depth 1 -b v4.9.0 https://github.com/NVIDIA/cutlass cutlass
+          $K = Join-Path $PWD "crates\strassen-kernels"
+          foreach ($Sm in 89, 120) {
+            cargo run -q --manifest-path $K\codegen\Cargo.toml --target-dir cg -- --spec $K\csrc\include\strassen_kernels_abi.h --sm $Sm --os windows --out-dir gen$Sm
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            foreach ($U in "adapted\moe_gemm_int8_mma", "custom\w4a8_unpack") {
+              Write-Host "== windows sm$Sm $U"
+              nvcc -c -std=c++20 -O3 --expt-relaxed-constexpr -Xcompiler=/Zc:preprocessor -Xcompiler=/EHsc -Xcompiler=/Zc:__cplusplus "-DSTRASSEN_SM=$Sm" -gencode "arch=compute_$Sm,code=sm_$Sm" "-Igen$Sm" "-I$K\csrc" "-I$K\csrc\include" "-I$K\csrc\ptx" "-I$K\csrc\custom" "-I$K\csrc\adapted" -Icutlass\include -o o.obj "$K\csrc\$U.cu"
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+              Write-Host "compiled"
+            }
+          }
