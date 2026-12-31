@@ -4834,6 +4834,20 @@ impl Magi2CheckpointStore {
         &self.non_routed_keys
     }
 
+    /// Bytes of the largest layer without its routed experts: what one staging slot must hold when that layer is streamed.
+    pub fn max_layer_slab_bytes(&self) -> u64 {
+        let mut layers = std::collections::BTreeMap::<&str, u64>::new();
+        for key in &self.non_routed_keys {
+            let Some(layer) = key.strip_prefix("block.layers.").and_then(|k| k.split('.').next()) else { continue };
+            let Some(tensor) = self.header.tensor(MAGI2_COMPONENT_NAME, key) else { continue };
+            *layers.entry(layer).or_default() += match &tensor.body {
+                Body::Data(at) => at.length,
+                Body::Encoded { parts, .. } => parts.iter().map(|p| p.at().length).sum(),
+            };
+        }
+        layers.into_values().max().unwrap_or(0)
+    }
+
     /// Uniform `experts_per_slab` count across routed expert slabs (`None` for dense Refiner 7B).
     pub fn experts_per_slab(&self) -> Option<usize> {
         self.slab_layouts.values().next().map(|s| s.expert_count)

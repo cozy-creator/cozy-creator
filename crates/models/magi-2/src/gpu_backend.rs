@@ -1353,6 +1353,7 @@ mod cuda_impl {
         world_size: usize,
         owned_h: usize,
         batch_factor: usize,
+        max_layer_slab: u64,
         max_routed_slab: u64,
         f32_chunk: usize,
         ffn_chunk: usize,
@@ -1425,11 +1426,7 @@ mod cuda_impl {
         } else {
             attn_bytes + moe_bytes
         };
-        let non_routed_staging = if cfg.moe.is_some() {
-            2 * 384 * 1024 * 1024_u64
-        } else {
-            2 * 448 * 1024 * 1024_u64
-        };
+        let layer_staging = 2 * max_layer_slab;
         let routed_staging = 2 * (max_routed_slab.saturating_mul(3) / 2);
         let quant_act_scratch = s_max * (c as u64) * 2 + 256 * 1024 * 1024_u64;
         let slack = if effective_vram_cap <= 8 * 1024 * 1024 * 1024 {
@@ -1444,7 +1441,7 @@ mod cuda_impl {
             .saturating_add(ffn_chunks)
             .saturating_add(mhc_small)
             .saturating_add(working)
-            .saturating_add(non_routed_staging)
+            .saturating_add(layer_staging)
             .saturating_add(routed_staging)
             .saturating_add(quant_act_scratch)
             .saturating_add(slack)
@@ -1480,6 +1477,7 @@ mod cuda_impl {
                 exec.warm_connect_nccl().map_err(map_strassen)?;
             }
 
+            let max_layer_slab = store.max_layer_slab_bytes();
             let max_routed_slab_u64 = store
                 .all_slab_layouts()
                 .iter()
@@ -1512,6 +1510,7 @@ mod cuda_impl {
                 world_size,
                 owned_h_hint,
                 batch_factor,
+                max_layer_slab,
                 max_routed_slab_u64,
                 f32_chunk_tokens,
                 ffn_chunk_tokens,
@@ -1531,6 +1530,7 @@ mod cuda_impl {
                     world_size,
                     owned_h_hint,
                     batch_factor,
+                    max_layer_slab,
                     max_routed_slab_u64,
                     f32_chunk_tokens,
                     ffn_chunk_tokens,
@@ -1548,6 +1548,7 @@ mod cuda_impl {
                     world_size,
                     owned_h_hint,
                     batch_factor,
+                    max_layer_slab,
                     max_routed_slab_u64,
                     f32_chunk_tokens,
                     ffn_chunk_tokens,
