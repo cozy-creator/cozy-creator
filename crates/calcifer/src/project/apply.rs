@@ -1364,7 +1364,7 @@ impl Planning<'_> {
                 }
                 _ => {}
             }
-            if graph::mention(raw).is_some() {
+            if raw != "d" && graph::mention(raw).is_some() {
                 self.mention(path, raw, tags, prompt);
             }
         }

@@ -2342,7 +2342,8 @@ pub(super) fn invalid(code: &str, message: String) -> Error {
 
 /// Whether `name` is one of a package's `tags`, in any case.
 fn is_tag(tags: &[String], name: &str) -> bool {
-    tags.iter().any(|tag| name_key(tag) == name_key(name))
+    // `<d>[German] Guten Tag.</d>`, a line that's spoken, as H3's own form has it.
+    name == "d" || tags.iter().any(|tag| name_key(tag) == name_key(name))
 }
 
 #[cfg(test)]

@@ -463,7 +463,7 @@ fn named_in(inner: &str) -> String {
 
 /// The shots and the film of `asked` as they're meant, with what there is to know of that: a shot called as the film is gets a name of its own, a box
 /// that's no shot is shown as it is, and how long a clip plays is said of its shot.
-fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<ShotAsked>, Option<Vec<ClipAsked>>, Vec<String>) {
+fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<ShotAsked>, Option<Vec<ClipAsked>>, Vec<String>) {
     let NodeSnapshot { written, lock, .. } = read;
     let (mut shots, mut film, mut notes) = (asked.shots.clone(), asked.film.clone(), vec![]);
     let same = |a: &str, b: &str| name_key(&as_name(a)) == name_key(&as_name(b));
@@ -493,6 +493,27 @@ fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<
     let tool = |held: &Boxed| held.get("tool").and_then(Value::as_str).map(str::trim).filter(|tool| !tool.is_empty()).map(str::to_owned);
     // One whose tool isn't here may be a shot.
     let no_shot = |held: &Boxed| tool(held).is_none_or(|tool| toolbox::installed_tool(api, &tool).is_some_and(|tool| !makes_shots(&tool)));
+    // Called as a picture is, with words of its own, it's the shot that begins on that picture: a film isn't made of stills by mistake.
+    let mut begun: Vec<(String, String)> = vec![];
+    for shot in &mut shots {
+        let Some(held) = held_as(written, &shot.shot).filter(|held| kind_of(held, lock, folder) == "image") else { continue };
+        let name = format!("{}_shot", held.name);
+        let there = written.get(&name);
+        if there.is_some_and(&no_shot) || there.is_none() && shot.prompt.is_none() { continue }
+        if there.is_none() {
+            notes.push(format!("{} is a picture, so its shot is called {name} and begins on it.", held.name));
+            if shot.picture.is_none() && !matches!(shot.follows, Some(Follows::GoesOn | Follows::LastPicture)) {
+                shot.picture = Some(held.name.clone());
+            }
+        }
+        shot.shot.clone_from(&name);
+        begun.push((held.name.clone(), name));
+    }
+    for clip in film.iter_mut().flatten() {
+        if let Some((_, name)) = begun.iter().find(|(picture, _)| same(picture, &clip.clip)) {
+            clip.clip.clone_from(name);
+        }
+    }
     shots.retain(|shot| {
         let Some(held) = held_as(written, &shot.shot).filter(|held| no_shot(held)) else { return true };
         notes.push(format!("{} is no shot, so it stays as it is, and `film` can show it.", held.name));
@@ -538,7 +559,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     let lies_in = |clips: &[Clip], name: &str| clips.iter().any(|clip| name_key(shows(clip)) == name_key(name));
     let elsewhere = |name: &str| lies_in(&others, name) && !lies_in(&before, name);
     let shape = asked.aspect_ratio.clone().map(Value::from).or_else(|| held?.get("aspect_ratio").filter(|shape| !shape.is_null()).cloned());
-    let (shots, film, mut notes) = meant(api, read, asked, &timeline);
+    let (shots, film, mut notes) = meant(api, folder, read, asked, &timeline);
     let (mut nodes, mut wrongs) = (Map::new(), vec![]);
     let (mut made, mut changed): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let (mut expanded, mut ends): (Vec<(String, String)>, Vec<(String, String, String, String)>) = (vec![], vec![]);
@@ -779,9 +800,15 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         // Models can't add up: nearly right, the shots of this call are made to fit, each by the same part.
         let ours: f64 = after.iter().filter_map(|clip| of_call(shows(clip))?.1).sum::<u64>() as f64 / fps;
         if fit == 1.0 && wrongs.is_empty() && ours > 0.0 && (length - want).abs() <= want * FITS {
-            let fitted = draft(api, folder, read, asked, (ours + want - length) / ours)?;
-            if fitted.length_s.is_some_and(|length| (length - want).abs() <= NEAR_S) {
-                return Ok(fitted);
+            // One that's as long as its model makes stays so, and the others take its part.
+            let mut fit = (ours + want - length) / ours;
+            for _ in 0..6 {
+                let fitted = draft(api, folder, read, asked, fit)?;
+                let Some(length) = fitted.length_s else { break };
+                if (length - want).abs() <= NEAR_S {
+                    return Ok(fitted);
+                }
+                fit += (want - length) / ours;
             }
         }
         // The gaps as well, or it would shorten a shot for one.
@@ -836,13 +863,13 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
             notes.push(format!("{} names what no box is called: {}. Nobody sees it so: make it, or name a box that's there.", shot.shot, gone.into_iter().collect::<Vec<_>>().join(", ")));
         }
     }
-    // Once some are written in full, it's said which aren't yet.
-    if !expanded.is_empty() {
+    // Which shots have still to be written in full.
+    if !set.is_empty() {
         let full = |name: &str| expanded.iter().any(|(held, ..)| name_key(held) == name_key(name)) || written.get(name).and_then(|held| held.get(format::ENHANCED)?.as_object()).is_some_and(|held| !held.is_empty());
         let shot = |name: &str| nodes.contains_key(name) || written.get(name).is_some_and(|held| held.get("tool").is_some() && kind_of(held, lock, folder) == "video");
         let left: Vec<&str> = played.iter().map(String::as_str).filter(|name| shot(name) && !full(name)).collect();
         if !left.is_empty() {
-            notes.push(format!("Still without `expanded`: {}.", left.join(", ")));
+            notes.push(format!("Still without `expanded`: {}. Give each its full text, one call for each.", left.join(", ")));
         }
     }
     // The full text is what its model gets: whom it doesn't name comes out as somebody else.

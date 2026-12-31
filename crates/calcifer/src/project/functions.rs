@@ -537,7 +537,8 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
             _ => format!("{} didn't render: {}", job.asset, why().unwrap_or_else(|| "it was never sent".into())),
         }
     };
-    let lines: Vec<String> = jobs.iter().map(said).chain(started.said.iter().cloned()).collect();
+    let stopped = jobs.iter().any(|job| job.state == JobState::Canceled).then(|| super::chat_work::STOP.to_owned());
+    let lines: Vec<String> = jobs.iter().map(said).chain(started.said.iter().cloned()).chain(stopped).collect();
     let of = makes(folder, started)?;
     let mut made: Vec<&str> = jobs.iter().filter(|job| job.state == JobState::Done).map(|job| job.asset.as_str()).collect();
     made.dedup();
@@ -1097,11 +1098,23 @@ pub(super) fn spelled(words: &str, is_box: &dyn Fn(&str) -> bool) -> String {
 
 /// What's said of each of `pictures`, boxes' names, that stands in `words` as a plain word only: Qwen4 writes "Marta sits at the table", and a stranger does.
 pub(super) fn plainly_named<'a>(words: &str, pictures: impl Iterator<Item = &'a str>) -> Option<String> {
-    let bare = graph::bracketed(words).into_iter().fold(words.to_owned(), |bare, inner| bare.replace(&format!("<{inner}>"), "<>"));
+    let mut bare = graph::bracketed(words).into_iter().filter(|inner| !matches!(*inner, "d" | "/d")).fold(words.to_owned(), |bare, inner| bare.replace(&format!("<{inner}>"), "<>"));
+    // What's said aloud may name anybody.
+    for (from, to) in [("<d>", "</d>"), ("\"", "\""), ("“", "”"), ("„", "“")] {
+        while let Some(at) = bare.find(from)
+            && let Some(long) = bare[at + from.len()..].find(to)
+        {
+            bare.replace_range(at..at + from.len() + long + to.len(), " … ");
+        }
+    }
+    let flat = |text: &str| format!(" {} ", text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" "));
+    let said = flat(&bare);
     let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
     let stands = |name: &str| bare.match_indices(name).any(|(at, _)| edge(bare[..at].chars().next_back()) && edge(bare[at + name.len()..].chars().next()));
     let bracketed: Vec<String> = graph::bracketed(words).into_iter().filter_map(graph::mention).map(|read| name_key(read.name)).collect();
-    let left: Vec<&str> = pictures.filter(|name| !bracketed.contains(&name_key(name)) && stands(name)).collect();
+    // `the post office` is Post_office, unless `<Morning_post_office>` is there, which is made from it.
+    let spoken = |name: &str| flat(name).trim().contains(' ') && said.contains(&flat(name)) && !bracketed.iter().any(|held| flat(held).contains(&flat(name)));
+    let left: Vec<&str> = pictures.filter(|name| !bracketed.contains(&name_key(name)) && (stands(name) || spoken(name))).collect();
     (!left.is_empty()).then(|| format!("{} named without < >, so the model doesn't get to see them and draws others. Whoever or whatever is in it, write as {}.", if left.len() == 1 { format!("{} is", left[0]) } else { format!("{} are", left.join(", ")) }, left.iter().map(|name| format!("<{name}>")).collect::<Vec<_>>().join(", ")))
 }
 
@@ -1128,7 +1141,7 @@ fn unnamed<'a>(fields: Option<&Value>, boxes: impl Iterator<Item = &'a str>) -> 
     let mut notes = String::new();
     for written in told {
         let key = name_key(graph::mention(written).map_or(written, |read| read.name));
-        if key == graph::SELF || boxes.iter().any(|name| name_key(name) == key) {
+        if key == graph::SELF || matches!(written, "d" | "/d") || boxes.iter().any(|name| name_key(name) == key) {
             continue;
         }
         notes += &format!("\n<{written}> names no box.");
@@ -1147,6 +1160,17 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let (old, new) = (args.words("old_string").unwrap_or_default(), args.words("new_string").unwrap_or_default());
     let read = at.project.folder.node_snapshot()?;
     let (mut name, _) = nodes::named(&read.written, named)?;
+    // A film's words are read below the name of each shot, which isn't part of them.
+    let below = |words: &str| words.split_once(":\n").and_then(|(shot, rest)| Some((read.written.get(shot.trim())?.name.clone(), rest.to_owned())));
+    let (old, new) = match below(old) {
+        Some((shot, rest)) if !timeline_plan::shots_with(&read.written, &name, &rest).is_empty() => {
+            let new = below(new).map_or_else(|| new.to_owned(), |(_, rest)| rest);
+            name = shot;
+            (rest, new)
+        }
+        _ => (old.to_owned(), new.to_owned()),
+    };
+    let (old, new) = (old.as_str(), new.as_str());
     // A film is read with its shots' words: it's in the one where the text stands that they change.
     let shots = timeline_plan::shots_with(&read.written, &name, old);
     match &shots[..] {

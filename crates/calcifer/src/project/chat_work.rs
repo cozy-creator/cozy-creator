@@ -47,7 +47,7 @@ use crate::{
 /// The most calls in a row that render nothing before a person says to go on.
 const MOST: usize = 50;
 /// What a model reads after its person's no, as coding agents are told it.
-const STOP: &str = "Stop here and call nothing more: tell them in a sentence what's there now and what you'd have done, and wait for what they say.";
+pub(super) const STOP: &str = "Stop here and call nothing more: tell them in a sentence what's there now and what you'd have done, and wait for what they say.";
 /// An answer whose calls are being done.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Work {

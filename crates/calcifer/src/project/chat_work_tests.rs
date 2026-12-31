@@ -2340,7 +2340,7 @@ fn a_plan_is_taken_as_it_is_meant() {
             ("plan_timeline", json!({"name": "Walk", "length_s": 10, "shots": [{"shot": "Walk", "prompt": "A walk."}, {"shot": "Gate", "prompt": "A gate."}],
                 "film": [{"clip": "Walk", "seconds": 6}, {"clip": "Gate", "seconds": 4}]})),
             ("plan_timeline", json!({"name": "Walk", "film": [{"clip": "Walk_2", "seconds": 12}]})),
-            ("plan_timeline", json!({"name": "Walk", "shots": [{"shot": "Door", "prompt": "A door."}, shot("shot_1", "A fox.", 3.0)], "film": [{"clip": "shot_1", "seconds": 3}, {"clip": "Walk_2"}]})),
+            ("plan_timeline", json!({"name": "Walk", "shots": [{"shot": "Door", "prompt": "A door."}, {"shot": "shot_1", "seconds": 3.0}], "film": [{"clip": "shot_1", "seconds": 3}, {"clip": "Walk_2"}]})),
         ]).await;
         assert!(did.iter().all(|did| !did.failed), "{did:?}");
         assert_eq!(did[0].said, "Made Walk: made Walk_2 and Gate");
@@ -2427,7 +2427,7 @@ fn a_shot_says_how_it_follows() {
             "Lost: a cut, nothing from the shots before", "Roof: a cut, nothing from the shots before",
         ]), "{read}");
         assert!(read["notes"].to_string().contains("Lost: it names no box that Quay names too") && read["notes"].to_string().contains("Walk is 14 s"), "{read}");
-        assert!(read["notes"].to_string().contains("Still without `expanded`: Walk, Face, Back, Lost, Roof."), "{read}");
+        assert!(read["notes"].to_string().contains("Still without `expanded`: Walk, Face, Back, Lost, Roof. Give each"), "{read}");
         assert_eq!(chat.field("Face", "prompt"), "<first-frame:Quay:last> Her face.");
         // What was written in full beside it is what a render sends, until the short words or those of a box in it change.
         let full = |chat: &Chat, name: &str| {
@@ -2476,6 +2476,13 @@ fn a_shot_says_how_it_follows() {
         assert!(!asked[0].failed, "{asked:?}");
         let plainly = chat.does("In the rain", &[("write_box", json!({"name": "Rain", "kind": "image", "prompt": "shot_2 in the rain, beside <shot_1>."}))]).await;
         assert!(!plainly[0].failed && plainly[0].output.contains("shot_2 is named without < >") && !plainly[0].output.contains("shot_1 is"), "{plainly:?}");
+        // What's said aloud names nobody. A shot called as a picture is the one that begins on it, also when its full text comes later.
+        let wet = chat.does("A shot of the rain", &[
+            ("plan_timeline", json!({"name": "Early", "shots": [made("Rain", "<shot_1> says \"shot_2, come in!\"", json!({}))]})),
+            ("plan_timeline", json!({"name": "Early", "shots": [{"shot": "Rain", "expanded": "summary:\nRain on <shot_1>."}]})),
+        ]).await;
+        assert!(wet.iter().all(|did| !did.failed) && !wet[0].output.contains("without < >"), "{wet:?}");
+        assert_eq!((chat.field("Rain_shot", "prompt"), full(&chat, "Rain_shot").as_deref()), (json!("<first-frame:Rain> <shot_1> says \"shot_2, come in!\""), Some("summary:\nRain on <shot_1>.")));
         // One that no box has is said, and what only counts or is spoken isn't one.
         let gone = chat.does("Somebody else", &[("plan_timeline", json!({"name": "Early", "shots": [made("Stairs", "<Old Tom> says <d>[English] Hello.</d>", json!({"expanded": "subject_definitions:\n<Subject 1> is <Old Tom>."}))]}))]).await;
         assert!(!gone[0].failed && gone[0].output.contains("Stairs names what no box is called: <Old Tom>."), "{gone:?}");
