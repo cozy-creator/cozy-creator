@@ -2,6 +2,7 @@
 // can be written, since a clip has no place of its own: where it sits is the sum of what's before it. Time runs left to right at one scale.
 import type { Asset, Clip, ClipNow, Framing, MainFile, TimelineNow, VersionPrefix } from "../../api/calcifer"
 import type { CanvasStore } from "../CanvasStore"
+import { lookupTool } from "../autoRoute"
 import { nameKey } from "../names"
 import { baseOf, frameParts, frameRate, framesIn } from "../ranges"
 import { ratioWords } from "../ratios"
@@ -299,13 +300,31 @@ export function filmOwed(asset: Asset | undefined): string {
   return files(made) === now ? "" : now
 }
 
-/** `clips` as they're read, each that isn't made yet with the length its box asks for. */
-export const withPlans = (store: CanvasStore, clips: ClipNow[], fps: number): ClipNow[] =>
+/** What says how long a shot is to be made, where its model can be told, in seconds. */
+export function lengthOf(store: CanvasStore, shot: string): { field: string; min: number; max: number; step: number } | undefined {
+  const asset = store.get(shot)?.asset
+  const field = lookupTool(store.tools.get(), asset?.tool, asset?.kind)?.fields.find(({ role }) => role === "duration")
+  return field && { field: field.field, min: field.min ?? 1, max: field.longest ?? field.max ?? Number.POSITIVE_INFINITY, step: field.step || 1 }
+}
+
+/** A length in frames as its model takes it, in seconds. */
+export const inSteps = (frames: number, fps: number, { min, max, step }: { min: number; max: number; step: number }) =>
+  Math.max(min, Math.min(max, Math.round(frames / fps / step) * step))
+
+/** A shot whose end is being pulled: how long it is under the pointer, in frames. */
+export interface Pulled {
+  shot: string
+  frames: number
+}
+
+/** `clips` as they're read, each that isn't made yet with the length its box asks for, or that it's `pulled` to. */
+export const withPlans = (store: CanvasStore, clips: ClipNow[], fps: number, pulled?: Pulled | null): ClipNow[] =>
   clips.map((clip) => {
     if (clip.missing !== UNMADE) return clip
     const box = store.get(boxOf(clip))
     if (!box) return { ...clip, missing: GONE }
     if (box.asset?.kind !== "video") return clip
+    if (pulled?.shot === boxOf(clip)) return { ...clip, planned: pulled.frames } as Planned
     const seconds = Number(valueIn(box, "duration_s") ?? valueIn(box, "duration")) || PLANNED_S
     return { ...clip, planned: Math.max(1, Math.round(seconds * fps)) } as Planned
   })
