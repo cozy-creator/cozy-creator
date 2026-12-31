@@ -11,10 +11,19 @@ const onWide = (listener: () => void) => {
   return () => query.removeEventListener("change", listener)
 }
 
+/** Whether a side of Focus has its room beside the picture. Folded, it gives it up, and the picture grows into it: not while a film plays or a
+ *  clip is dragged, but once that's over. Opened, it has it at once. */
+export function useHasRoom(open: boolean): boolean {
+  const still = useSignal(useCanvasStore().still) > 0
+  const had = useRef(open)
+  if (open || !still) had.current = open
+  return had.current
+}
+
 /** Whether the assistant's chat has a place of its own in Focus: it's open, and the window has room for that. */
 export function useChatBeside(): boolean {
   const open = useSignal(useCanvasStore().assistantOpen)
-  return useSyncExternalStore(onWide, () => wide().matches) && open
+  return useHasRoom(useSyncExternalStore(onWide, () => wide().matches) && open)
 }
 
 /** As the chat itself opens and shuts (AssistantCard.css). */
