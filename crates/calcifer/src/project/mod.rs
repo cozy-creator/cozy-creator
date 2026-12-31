@@ -137,6 +137,7 @@ mod timeline_plan;
 mod owed;
 mod remote;
 mod render_plan;
+pub(crate) mod seen;
 mod thumbs;
 pub(crate) mod binder;
 pub(crate) use binder::Inline;
@@ -206,6 +207,7 @@ use format::{ALL, Doc, Standing, State as Stand, Tool};
 use graph::name_key;
 pub(crate) use host::Package;
 use owed::Left;
+use seen::{Look, Seen};
 use host::{Host, Renderer};
 use jobs::{Going, Jobs, Told};
 use walker::{End, Frozen, Graph, Kind as JobKind, Named, Node, Turn};
@@ -524,6 +526,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         // A project's folder renamed or trashed (cl-1097): outside the layers, as nothing of it may stay open, and a locked one moves too.
         .route("/v1/projects/{id}/name", put(name))
         .route("/v1/projects/{id}", delete(delete_project))
+        .route("/v1/projects/{id}/listing", delete(unlist))
         .route("/v1/projects/{id}/key", get(key::read).put(key::change))
 }
 
@@ -1002,6 +1005,7 @@ pub(crate) fn named(api: &Api, text: &str) -> Result<PathBuf, Error> {
             return Err(Error::new(Kind::Usage, "project_path", said).remedy("Use the project's name, id or code, or the absolute path of its folder."));
         }
         let path = &vault::of_a_project(path)?;
+        in_reach(api, path)?;
         vault::recover_opening(path)?;
         let root = match path.ancestors().find(|root| vault::encrypted(root)) {
             Some(root) => { let root = vault::real(root); vault::end_moved(api, &root).err().unwrap_or(root) }
@@ -1019,28 +1023,44 @@ pub(crate) fn readable(api: &Api, id: &str) -> bool {
     api.calcifer.store().known_project(id).ok().flatten().is_some_and(|known| vault::require_path(&known.path).is_ok())
 }
 
-/// The index, last used first: each project opened here whose folder still holds it. One whose folder is gone (deleted, moved, on a
-/// drive that isn't there) leaves the index as it's found so, and its name is free. Its `project.db` keeps its id and name: opened
-/// again by its path it is back as it was, or as `<name>_2` if another took the name meanwhile.
-/// Where project `id` was, if its folder is gone: it leaves the index as `indexed` lets it go. None while it's there, or can't be told.
+/// Where project `id` was, if its folder can't be found: gone for good, it leaves the index as `indexed` lets it go. None while it's there.
 pub(crate) fn gone(api: &Api, id: &str) -> Option<PathBuf> {
-    match api.calcifer.store().known_project(id) {
-        Ok(Some(entry)) if !vault::keeps_index(&entry.path) => {
+    let entry = api.calcifer.store().known_project(id).ok().flatten()?;
+    match entry.seen.look(&entry.path) {
+        Look::There => None,
+        Look::Away => Some(entry.path),
+        Look::Gone => {
             let gone = (entry.id, entry.path);
             let_go(api, std::slice::from_ref(&gone)).is_ok_and(|left| left).then_some(gone.1)
         }
-        _ => None,
     }
+}
+
+/// What is said of a project whose folder can't be seen: never that it's no project, or none of this computer's.
+fn out_of_reach(path: &FsPath) -> Error {
+    Error::new(Kind::Conflict, "project_out_of_reach", format!("The project in {} isn't reachable now.", path.display()))
+        .remedy("Connect its drive, or put its folder back. If it's gone for good, remove it from the list under Projects.")
+}
+
+/// Refused if the index has a project in `path` that can't be seen now.
+fn in_reach(api: &Api, path: &FsPath) -> Result<(), Error> {
+    let entry = api.calcifer.store().project_in(path).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
+    match entry { Some(entry) if entry.seen.look(&entry.path) == Look::Away => Err(out_of_reach(&entry.path)), _ => Ok(()) }
 }
 
 /// Whether no folder this computer knows of holds encrypted project `id` any more: a locked one's index row has its folder and not its id,
 /// which its keybag says. One that can't be read may hold it.
 pub(crate) fn nowhere(store: &crate::store::Store, id: &str) -> bool {
-    let another = |path: &FsPath| !vault::keeps_index(path) || !vault::encrypted(path) || vault::project_id(path).is_some_and(|its| its != id);
-    store.project_roots().is_ok_and(|known| known.iter().all(|(its, path)| its != id && another(path)))
+    let another = |entry: &crate::state::KnownProject| match entry.seen.look(&entry.path) {
+        Look::Gone => true,
+        _ if entry.id == id => false,
+        Look::Away => !entry.id.starts_with(LOCKED),
+        Look::There => !vault::encrypted(&entry.path) || vault::project_id(&entry.path).is_some_and(|its| its != id),
+    };
+    store.project_rows().is_ok_and(|known| known.iter().all(another))
 }
 
-/// Projects whose folders are gone (deleted, moved, on a drive that isn't there) leave this computer (cl-1031): Calcifer keeps
+/// Projects whose folders are gone (deleted or moved), or that a person took off the list, leave this computer (cl-1031): Calcifer keeps
 /// nothing of them, their runs' routes go, and the local machine retires every record of it: now, as its last run there ends, or, when it isn't running, as it
 /// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db. Each of `gone` is a
 /// project's id and the folder that isn't there; one opened somewhere else meanwhile stays. Whether all of them left.
@@ -1066,6 +1086,9 @@ fn went(api: &Api, ids: &[String]) {
     }
 }
 
+/// The index, last used first. A project whose folder was deleted or moved leaves it as it's found so, and its name is free. Its
+/// `project.db` keeps its id and name: opened again by its path it is back as it was, or as `<name>_2` if another took the name
+/// meanwhile. One that only can't be seen, as its drive is away, stays, and is `away`.
 fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
     let store = api.calcifer.store();
     let failed = |e: crate::store::StoreError| Error::internal("calcifer_store", e.to_string());
@@ -1078,7 +1101,16 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
             true
         }
     }).map(|entry| entry.id.clone()).collect();
-    let (mut here, gone): (Vec<_>, Vec<_>) = known.into_iter().partition(|entry| stuck.contains(&entry.id) || vault::keeps_index(&entry.path));
+    let (mut here, mut gone) = (vec![], vec![]);
+    for mut entry in known {
+        match entry.seen.look(&entry.path) {
+            Look::Gone if !stuck.contains(&entry.id) => gone.push(entry),
+            look => {
+                entry.away = look == Look::Away;
+                here.push(entry);
+            }
+        }
+    }
     // One that was moved and opened there since this began is looked for again, where it is now.
     if !gone.is_empty() && !let_go(api, &gone.into_iter().map(|entry| (entry.id, entry.path)).collect::<Vec<_>>())? {
         return indexed(api);
@@ -1087,7 +1119,7 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
     here.retain(|entry| !own_folder(&entry.path));
     // Every project has a code, its only address (cl-1171): a plain one with none in the index gets one now; an encrypted one's is its
     // keybag's (`as_named`). One whose decryption finished only now has its own.
-    for entry in &mut here {
+    for entry in here.iter_mut().filter(|entry| !entry.away) {
         if entry.id.starts_with(LOCKED) {
             if let Some(plain) = plain_again(store, entry) { *entry = plain; }
         } else if entry.code.is_empty() && !vault::encrypted(&entry.path) {
@@ -1150,9 +1182,15 @@ const LOCKED: &str = "locked-";
 
 /// The project the index knows by `text`, its id, public code or its name (in any case). A locked one by its keybag's (`as_named`).
 fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
+    let entry = listed_as(api, text)?;
+    if entry.away { Err(out_of_reach(&entry.path)) } else { Ok(entry) }
+}
+
+/// [`known`], also one that isn't reachable now.
+fn listed_as(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
     let mut indexed: Vec<_> = indexed(api)?.into_iter().map(as_named).collect();
     // Copies of an encrypted project share its id and code, also with one that was decrypted: they name the one that can be read.
-    indexed.sort_by_key(|entry| vault::locked_now(&entry.path));
+    indexed.sort_by_key(|entry| (entry.away, vault::locked_now(&entry.path)));
     if let Some(at) = indexed.iter().position(|entry| entry.id == text) {
         return Ok(indexed.swap_remove(at));
     }
@@ -2645,6 +2683,7 @@ async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum
         let _making = api.projects.making.lock().expect("making lock");
         refuse_own_folder(&path).map_err(Refusal)?;
         refuse_encrypted_parent(&path).map_err(Refusal)?;
+        in_reach(&api, &path).map_err(Refusal)?;
         for name in [db::DB, project_vault::KEYBAG_FILE] {
             // One that can't be looked at may be there.
             match path.join(name).try_exists() {
@@ -2895,7 +2934,13 @@ struct Page {
 /// The index, last used first: each project's name, where it is and its last use, and whether it is rendering. A locked one by its
 /// keybag's id and code (`as_named`).
 async fn list(State(api): State<Arc<Api>>, Query(page): Query<Page>) -> Result<Json<Listed>, Refusal> {
-    let mut known: Vec<_> = indexed(&api).map_err(Refusal)?.into_iter().map(as_named).collect();
+    let known = indexed(&api).map_err(Refusal)?;
+    let seen: Vec<_> = known.iter().filter(|entry| !entry.away).filter_map(|entry| {
+        let now = Seen::of(&entry.path);
+        (now != entry.seen && now != Seen::default()).then(|| (entry.path.clone(), now))
+    }).collect();
+    if !seen.is_empty() && let Err(why) = api.calcifer.store().projects_seen(&seen) { warn!("where the projects lie isn't kept: {why}"); }
+    let mut known: Vec<_> = known.into_iter().map(as_named).collect();
     if let Some(before) = &page.before {
         let at = known.iter().position(|entry| &entry.id == before).map_or(known.len(), |at| at + 1);
         known.drain(..at);
@@ -2910,6 +2955,7 @@ async fn list(State(api): State<Arc<Api>>, Query(page): Query<Page>) -> Result<J
             busy: open.get(&entry.id).is_some_and(|project| *project.walking.lock().expect("walking lock")),
             path: entry.path,
             used_at_ms: entry.used_at_ms,
+            away: entry.away,
             id: entry.id,
             code: entry.code,
         })
@@ -4015,6 +4061,18 @@ async fn delete_project(State(api): State<Arc<Api>>, Path(named): Path<String>) 
     crate::events::project_deleted(&id, &root);
     crate::events::projects_changed();
     Ok(Json(ProjectMoved { id, name: folder_name(&root), path: root, trashed, kept }))
+}
+
+/// `DELETE /v1/projects/{id}/listing`: a project that isn't reachable is taken off the list. Its folder isn't touched: opened again from
+/// it, the project is back. One that is reachable stays listed.
+async fn unlist(State(api): State<Arc<Api>>, Path(named): Path<String>) -> Result<Json<ProjectMoved>, Refusal> {
+    let entry = listed_as(&api, named.trim()).map_err(Refusal)?;
+    let back = || Refusal(Error::new(Kind::Conflict, "project_reachable", format!("{} is reachable again, so it stays on the list.", entry.name)));
+    if !entry.away { return Err(back()); }
+    if !let_go(&api, &[(entry.id.clone(), entry.path.clone())]).map_err(Refusal)? { return Err(back()); }
+    crate::events::project_deleted(&entry.id, &entry.path);
+    crate::events::projects_changed();
+    Ok(Json(ProjectMoved { id: entry.id, name: entry.name, path: entry.path, trashed: None, kept: vec![] }))
 }
 
 /// Asset `from` called `to`, as `POST rename` has it, in one transaction.

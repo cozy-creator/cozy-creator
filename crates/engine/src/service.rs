@@ -222,9 +222,6 @@ impl Service {
             Err(error) if error.is_unsupported() => (),
             Err(error) => return Err(io::Error::other(error)),
         }
-        // A project whose folder went while this machine wasn't running leaves nothing here (cl-1031). Its records said which processes
-        // to end.
-        engine.forget_gone_projects(None);
         let service = Arc::new(Self {
             catalog: Catalog::new(generations)?.with_private(engine.memory_root().map(|root| root.join("generations"))),
             engine,

@@ -1099,6 +1099,11 @@ pub(super) fn keeps_index(root: &FsPath) -> bool {
     converting.contains(&guarded) || receipt_path(root).is_file() || super::Folder::is_project(root) || encrypted(root)
 }
 
+/// Whether nothing of a project is at `root`, and that is sure: what can't be looked at may be there.
+pub(super) fn holds_none(root: &FsPath) -> bool {
+    [root.join(super::db::DB), root.join(KEYBAG_FILE), receipt_path(root)].iter().all(|path| path.try_exists().is_ok_and(|there| !there))
+}
+
 /// A key-holding work lease can drain already-authorized work while the viewing session is locking.
 fn work_view(root: &FsPath) -> Result<PathBuf, Error> {
     let Some(session) = held(root).filter(|_| !view_goes(root)) else { return Err(locked(root)); };
@@ -3367,9 +3372,16 @@ fn end_if_gone(api: &Api, root: &FsPath) -> bool {
         api.projects.open.lock().expect("projects lock").remove(&project.id);
         crate::events::project_closed(&project.id);
     }
-    // Its index row and local's records of it go at once, as for any project whose folder is gone (cl-1031).
-    if let Err(e) = super::let_go(api, &[(id.clone(), root.to_owned())]) {
-        tracing::warn!("a project whose folder is gone stays in the index until the next start: {e}");
+    // What is known of it as an open one goes at once. Its folder stays in the index, unless it's gone for good (`seen`).
+    let store = api.calcifer.store();
+    match store.known_project(&id) {
+        Ok(Some(entry)) if entry.path == root && entry.seen.look(root) != super::seen::Look::Gone => {
+            if let Err(e) = store.project_locked(&id, root) { tracing::warn!("a locked project may still be listed as open: {e}"); }
+            super::went(api, std::slice::from_ref(&id));
+        }
+        _ => if let Err(e) = super::let_go(api, &[(id.clone(), root.to_owned())]) {
+            tracing::warn!("a project whose folder is gone stays in the index until the next start: {e}");
+        }
     }
     LOCK_NEXT.lock().expect("lock next").remove(root);
     forget_said(root);

@@ -1300,10 +1300,9 @@ impl InProcessMachine {
         Ok(())
     }
 
-    /// As it starts: forgets the encrypted projects of which `gone` says that no folder holds them any more. This machine's journal
-    /// doesn't say where they were.
+    /// As it starts: forgets the projects of which `gone` says that no folder holds them any more.
     pub fn forget_gone(&self, gone: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
-        if let Ok(live) = self.live() { live.runs.service.engine.forget_gone_projects(Some(gone)); }
+        if let Ok(live) = self.live() { live.runs.service.engine.forget_gone_projects(gone); }
     }
 
     /// `waited_for` says what the renders waiting for this machine read, whenever an old model may go for another (`reclaim::share`).

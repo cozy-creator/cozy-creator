@@ -2389,6 +2389,16 @@ input.budget::placeholder {
   display: block;
   font: var(--w-heading) var(--heading) var(--mono);
 }
+.list .away {
+  padding: 7px 8px;
+}
+.list .away > b {
+  color: var(--faint);
+}
+.list .away > small {
+  display: block;
+  margin-bottom: 6px;
+}
 .list small {
   color: var(--faint);
   font-size: var(--small);
