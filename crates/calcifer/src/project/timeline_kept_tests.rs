@@ -743,7 +743,7 @@ impl Film {
                 let bytes = std::fs::read(picture).unwrap();
                 self.told.made.lock().unwrap().insert((run.sent_id().as_str().to_owned(), "pictures".to_owned()), bytes.clone().into());
                 let still = json!({"output": "pictures", "index": 1, "rev": 1, "length": bytes.len(), "digest": super::folder::hash(picture).unwrap(), "media_type": "image/png"});
-                json!({"status": "succeeded", "result": {"of": [0], "at_s": [1.0], "why": ["It's there."]}, "outputs": [still]})
+                json!({"status": "succeeded", "result": {"of": [0], "at_s": [1.0], "why": [SEEN]}, "outputs": [still]})
             }
         };
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
@@ -754,6 +754,9 @@ impl Film {
 
     fn warnings(&self) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().versions.last().unwrap().warnings.clone() }
 }
+
+/// What a search says of the frame it found.
+pub(super) const SEEN: &str = "A heron stands on the third bollard.";
 
 const MARA: &str = "a woman of about 30, short black hair, red wool coat";
 

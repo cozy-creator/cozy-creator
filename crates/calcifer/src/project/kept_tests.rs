@@ -1,7 +1,7 @@
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use super::{copies::Copies, folder, migrate_tests::build_test_api, plain_tests::deep, purge, timeline_kept_tests::{Film, served, still_at, without_ffmpeg}, vault::locking_tests::silent_machine, video_timeline_tests::filmed};
+use super::{copies::Copies, folder, migrate_tests::build_test_api, plain_tests::deep, purge, timeline_kept_tests::{Film, SEEN, served, still_at, without_ffmpeg}, vault::locking_tests::silent_machine, video_timeline_tests::filmed};
 
 const LOOKS: &str = "a copper robot with one lamp for an eye, seen best";
 
@@ -287,7 +287,7 @@ fn what_was_kept_goes_though_its_film_stays() {
     });
 }
 
-/// Of an encrypted project, neither the picture nor the words it's found by are outside of it.
+/// Of an encrypted project, neither the picture nor the words it's found by nor what's said of it are outside of it.
 #[test]
 fn what_is_kept_stays_in_an_encrypted_project() {
     use super::vault::locking_tests::{VAULT_TEST_SERIAL, clocks_off, make_api, open_test_vault};
@@ -305,17 +305,17 @@ fn what_is_kept_stays_in_an_encrypted_project() {
         let picture = std::fs::read(&still).unwrap();
         quay(&film).await;
         finds(&film, json!({"name": "Quay", "query": LOOKS, "keep": "robot"}), 2, &still).await;
-        let (mut dirs, mut outside, mut inside) = (vec![root.clone()], vec![], [false; 2]);
+        let (mut dirs, mut outside, mut inside) = (vec![root.clone()], vec![], [false; 3]);
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
                 if entry.is_dir() { dirs.push(entry); continue }
                 let held = std::fs::read(&entry).unwrap_or_default();
-                let has = [&picture[..], LOOKS.as_bytes()].map(|what| held.windows(what.len()).any(|part| part == what));
+                let has = [&picture[..], LOOKS.as_bytes(), SEEN.as_bytes()].map(|what| held.windows(what.len()).any(|part| part == what));
                 if !has.contains(&true) { continue }
-                if entry.starts_with(&film.project.folder.dir) { inside = [inside[0] || has[0], inside[1] || has[1]] } else { outside.push(entry) }
+                if entry.starts_with(&film.project.folder.dir) { (0..3).for_each(|n| inside[n] |= has[n]) } else { outside.push(entry) }
             }
         }
-        assert_eq!((outside, inside), (vec![], [true, true]));
+        assert_eq!((outside, inside), (vec![], [true; 3]));
         film.api.down().await.unwrap();
     });
 }
