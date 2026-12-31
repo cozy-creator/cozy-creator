@@ -1437,11 +1437,10 @@ fn an_expansion_holds_settings_and_a_take_keeps_its_request() {
         let read = serde_json::to_value(nodes::read(State(api.clone()), Path(project.id.clone()), whole).await.unwrap().0).unwrap();
         assert!(read.to_string().contains(&format!("\"request\":{}", json!(sent_with))), "{read}");
         assert_eq!(kept.inferred_params, BTreeMap::from([("turbo".to_owned(), json!(false))]));
+        // The words are the same, so the rewriter isn't asked again.
         writes(&|held| held.set("turbo", json!(true)));
         let third = asks(3).await;
-        until("asked for anew", || rewrites().len() == 2).await;
-        rewrite_ends(&api, &store, rewrites().iter().max_by_key(|run| run.number).unwrap(), Ok(json!({"prompt": "Slow push in on <Performer> under the station roof.", "references": ["Performer"], "params": {}})));
-        assert_eq!(payload(&third).await["turbo"], json!(true));
+        assert_eq!((&payload(&third).await["turbo"], rewrites().len()), (&json!(true), 1));
         api.down().await.unwrap();
     });
 }
