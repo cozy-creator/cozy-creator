@@ -134,6 +134,8 @@ pub fn map_abi_type(ty: &str, structs: &[StructSpec]) -> Result<MappedType, Stri
         "*mut i8" => Some(("*mut i8", "int8_t*", 8, 8)),
         "*const u8" => Some(("*const u8", "const uint8_t*", 8, 8)),
         "*mut u8" => Some(("*mut u8", "uint8_t*", 8, 8)),
+        "*const u16" => Some(("*const u16", "const uint16_t*", 8, 8)),
+        "*mut u16" => Some(("*mut u16", "uint16_t*", 8, 8)),
         "*const i32" => Some(("*const i32", "const int32_t*", 8, 8)),
         "*mut i32" => Some(("*mut i32", "int32_t*", 8, 8)),
         "*const c_int" => Some(("*const c_int", "const int*", 8, 8)),
@@ -3167,7 +3169,7 @@ STRASSEN_BUNDLE_END()
             .expect("crates/strassen-kernels/csrc/include/strassen_kernels_abi.h must parse cleanly");
         assert_eq!(real_spec.abi_version, 4);
         assert_eq!(real_spec.structs.len(), 12);
-        assert_eq!(real_spec.kernels.len(), 221);
+        assert_eq!(real_spec.kernels.len(), 224);
         assert_eq!(real_spec.bundles.len(), 8);
         let real_hash = compute_schema_hash(&real_spec);
         assert_ne!(real_hash, 0);
@@ -3181,8 +3183,8 @@ STRASSEN_BUNDLE_END()
             .filter(|l| l.starts_with("static_assert(std::is_same_v<decltype(&::"))
             .count();
         assert_eq!(
-            sig_assert_count, 221,
-            "kernel_table.hpp must emit one C++20 signature static_assert per kernel slot (221)"
+            sig_assert_count, 224,
+            "kernel_table.hpp must emit one C++20 signature static_assert per kernel slot (224)"
         );
         let real_cu_sm89 =
             generate_cpp_source(&real_spec, "sm89", "linux").expect("generate sm89 kernel_table.cu");

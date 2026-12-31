@@ -1,17 +1,17 @@
-//! A mixture of experts whose weights are in 8 bits, or in 4 and unpacked to 8 first. The router and the sorting of its picks are ggml's; one
-//! product then multiplies the rows of all experts, so nothing here waits for the host.
+//! A mixture of experts whose weights are in 8 bits, or in 4 and unpacked to 8 first. The router is ggml's. Its picks are sorted by expert, and
+//! two products then multiply the rows of all experts, so nothing here waits for the host.
 //!
 //! The rows go through in parts, as each token's picks take several times its room.
 
 use super::*;
-use crate::cuda_ffi::{MoeGemmInt8, StreamHandle};
+use crate::cuda_ffi::{MoeDownInt8, MoeGateUpInt8, MoeRows, StreamHandle};
 
 /// Rows an expert gets in a part on average: enough to fill its tiles.
 const ROWS_AN_EXPERT: usize = 896;
-/// For ggml's plan of tiles, which the product doesn't read.
-const TILE: usize = 128;
-/// `moe_gemm_int8_mma`'s own.
-const WORKSPACE_AN_EXPERT: usize = 64;
+/// The products' own.
+const WORKSPACE_AN_EXPERT: usize = 16;
+/// Columns of the middle that share a scale in each row.
+const GROUP: usize = 256;
 
 pub(super) struct Shape {
     pub tokens: usize,
@@ -36,22 +36,30 @@ struct Rooms {
     pick_weights: u64,
     picks: u64,
     row_token: u64,
-    row_place: u64,
-    tiles: u64,
+    row_pick: u64,
+    row_expert: u64,
+    sort: u64,
+    sort_bytes: u64,
     x_int8: u64,
     x_scales: u64,
-    /// The first product's INT8 rows, then the second's.
     rows_int8: u64,
-    mid_scales: u64,
-    /// The first product's output, then the second's.
+    middle: u64,
+    middle_scales: u64,
+    /// Each pick's result.
     out: u64,
     groups: u64,
     bytes: u64,
 }
 
 impl Rooms {
-    fn of(s: &Shape, down_is_packed: bool) -> Option<Self> {
-        let tokens = s.tokens.min((s.experts * ROWS_AN_EXPERT).div_ceil(s.top_k));
+    /// The most tokens that go through at once.
+    fn tokens(s: &Shape) -> usize {
+        s.tokens.min((s.experts * ROWS_AN_EXPERT).div_ceil(s.top_k))
+    }
+
+    /// `sort_bytes`: what sorting so many tokens' picks needs.
+    fn of(s: &Shape, down_is_packed: bool, sort_bytes: usize) -> Option<Self> {
+        let tokens = Self::tokens(s);
         let rows = tokens.checked_mul(s.top_k)?;
         let mut r = Self { tokens, ..Self::default() };
         let mut next = |parts: &[usize]| {
@@ -70,23 +78,31 @@ impl Rooms {
         let pick_weights = next(&[rows, 4])?;
         let picks = next(&[tokens, s.experts, 4])?;
         let row_token = next(&[rows, 4])?;
-        let row_place = next(&[rows + TILE, 4])?;
-        let tiles = next(&[rows.div_ceil(TILE) + s.experts, GGML_MMID_TILE_SPEC_BYTES])?;
+        let row_pick = next(&[rows, 4])?;
+        let row_expert = next(&[rows, 2])?;
         let x_int8 = next(&[tokens, s.dim])?;
         let x_scales = next(&[tokens, 4])?;
-        let rows_int8 = next(&[rows, s.dim.max(s.hidden)])?;
-        let mid_scales = next(&[rows, 4])?;
-        let out = next(&[rows, (s.dim * 4).max(s.hidden * 2)])?;
+        // Sorting is done before the first product writes.
+        let middle = next(&[(rows * s.hidden).max(sort_bytes)])?;
+        let rows_int8 = next(&[rows, s.dim])?;
+        let middle_scales = next(&[rows, s.hidden / GROUP, 4])?;
+        let out = next(&[rows, s.dim, 4])?;
         let groups = next(&[s.experts, WORKSPACE_AN_EXPERT])?;
         Some(Self {
-            router, gate_up, down, router_bias, pick_bias, x, logits, pick_weights, picks, row_token, row_place, tiles, x_int8, x_scales, rows_int8, mid_scales, out, groups,
+            router, gate_up, down, router_bias, pick_bias, x, logits, pick_weights, picks, row_token, row_pick, row_expert, sort: middle,
+            sort_bytes: sort_bytes as u64, x_int8, x_scales, rows_int8, middle, middle_scales, out, groups,
             ..r
         })
     }
 }
 
-pub(super) fn workspace_bytes(shape: &Shape, experts: &MoeExpertWeights) -> Option<u64> {
-    Rooms::of(shape, experts.down_proj.encoding == WeightEncoding::W4a8).map(|r| r.bytes)
+fn rooms(cuda: &CudaEngineInner, s: &Shape, experts: &MoeExpertWeights) -> Result<Rooms, Error> {
+    let sort_bytes = cuda.ops().moe_sort_picks_workspace_bytes(int(Rooms::tokens(s) * s.top_k)?, int(s.experts)?)?;
+    Rooms::of(s, experts.down_proj.encoding == WeightEncoding::W4a8, sort_bytes).ok_or_else(|| Error::Config("the moe's workspace overflows".into()))
+}
+
+pub(super) fn workspace_bytes(cuda: &CudaEngineInner, shape: &Shape, experts: &MoeExpertWeights) -> Result<u64, Error> {
+    Ok(rooms(cuda, shape, experts)?.bytes)
 }
 
 pub(super) struct Inputs<'a> {
@@ -129,7 +145,7 @@ pub(super) fn launch(
     let failed = |e| map_strassen_err(name, 0, e);
     let w = inputs.experts;
     let gate = w.gate_proj.as_ref().ok_or_else(|| backend("the activation needs a gate"))?;
-    let rooms = Rooms::of(s, w.down_proj.encoding == WeightEncoding::W4a8).ok_or_else(|| backend("the workspace overflows"))?;
+    let rooms = rooms(cuda, s, w).map_err(failed)?;
     let (base, given) = inputs.workspace;
     if given < rooms.bytes {
         return Err(backend(&format!("a workspace of {given} B, {} B needed", rooms.bytes)));
@@ -228,45 +244,32 @@ fn multiply(
             scale_val: router.scale.to_f32(),
         };
         ops.ggml_topk_moe(&picks, stream)?;
-        let (ids, row_token, row_place) = (at(rooms.picks), at(rooms.row_token), at(rooms.row_place));
-        ops.ggml_mmid_plan(ids, row_token, row_place, at(rooms.tiles), experts, tokens, top_k, 1, TILE as i32, experts, 1, false, None, 0, 0, 0, stream)?;
+        let sorted = MoeRows { expert: at(rooms.row_expert), pick: at(rooms.row_pick), token: at(rooms.row_token) };
+        ops.moe_sort_picks(at(rooms.picks), experts, top_k, rows, experts, &sorted, (at(rooms.sort), rooms.sort_bytes as usize), stream)?;
 
         ops.int8_rotate_quantize(x, at(rooms.x_int8), at(rooms.x_scales), tokens, dim, None, stream)?;
         // Whole rows, so their numbers go two at a time.
-        ops.gather_rows_bf16(at(rooms.x_int8), row_token, at(rooms.rows_int8), i64::from(rows), dim / 2, stream)?;
-        let gate_up = MoeGemmInt8 {
+        ops.gather_rows_bf16(at(rooms.x_int8), sorted.token, at(rooms.rows_int8), i64::from(rows), dim / 2, stream)?;
+        let workspace = (at(rooms.groups), s.experts * WORKSPACE_AN_EXPERT);
+        let (middle, middle_scales) = (at(rooms.middle), at(rooms.middle_scales));
+        let gate_up = MoeGateUpInt8 {
+            sorted,
             x: at(rooms.rows_int8),
             x_scales: at(rooms.x_scales),
-            row_token: Some(row_token),
-            weight: w.gate_up,
-            scales: w.gate_scales,
-            up_scales: Some(w.up_scales),
-            ids,
-            row_place,
-            out: at(rooms.out),
+            gate_up: w.gate_up,
+            gate_scales: w.gate_scales,
+            up_scales: w.up_scales,
+            middle,
+            middle_scales,
             rows,
             experts,
-            top_k,
-            ids_stride: experts,
-            n: hidden,
-            k: dim,
-            workspace: at(rooms.groups),
-            workspace_bytes: s.experts * WORKSPACE_AN_EXPERT,
+            dim,
+            hidden,
+            workspace,
         };
-        ops.moe_gemm_int8(&gate_up, sms, stream)?;
-        ops.int8_rotate_quantize(at(rooms.out), at(rooms.rows_int8), at(rooms.mid_scales), rows, hidden, None, stream)?;
-        let down = MoeGemmInt8 {
-            x: at(rooms.rows_int8),
-            x_scales: at(rooms.mid_scales),
-            row_token: None,
-            weight: w.down,
-            scales: w.down_scales,
-            up_scales: None,
-            n: dim,
-            k: hidden,
-            ..gate_up
-        };
-        ops.moe_gemm_int8(&down, sms, stream)?;
+        ops.moe_gate_up_int8(&gate_up, sms, stream)?;
+        let down = MoeDownInt8 { sorted, middle, middle_scales, down: w.down, scales: w.down_scales, out: at(rooms.out), rows, experts, dim, hidden, workspace };
+        ops.moe_down_int8(&down, sms, stream)?;
         ops.moe_weighted_sum_f32(at(rooms.out), at(rooms.pick_weights), at(rooms.x), tokens, top_k, dim, false, stream)?;
         ops.cast_dtype(at(rooms.x), out + offset, (count * s.dim) as i64, f32, bf16, stream)?;
     }

@@ -5972,16 +5972,49 @@ impl StrassenKernelOps {
         self.sidecar.has_moe_gemm_int8() && self.has_w4a8_unpack() && self.has_ggml()
     }
 
-    /// Multiplies the rows of all experts of a mixture, each expert's with its own weight.
-    pub fn moe_gemm_int8(&self, p: &MoeGemmInt8, sms: i32, stream: StreamHandle) -> Result<()> {
-        let func = self.sidecar.quant().moe_gemm_int8_mma.ok_or_else(|| Error::Kernel("loaded sidecar does not export moe_gemm_int8_mma".into()))?;
-        let maybe = |p: Option<CuDevicePtr>| p.unwrap_or(0);
-        // SAFETY: Caller supplies device pointers of the sizes `MoeGemmInt8` names, on `stream`.
-        check_cu("moe_gemm_int8_mma", unsafe {
+    /// The room [`Self::moe_sort_picks`] needs.
+    pub fn moe_sort_picks_workspace_bytes(&self, rows: i32, experts: i32) -> Result<usize> {
+        let func = self.sidecar.quant().moe_sort_picks_workspace_bytes.ok_or_else(|| Error::Kernel("loaded sidecar does not export moe_sort_picks_workspace_bytes".into()))?;
+        let mut bytes = 0;
+        // SAFETY: a question to the host that writes only `bytes`.
+        check_cu("moe_sort_picks_workspace_bytes", unsafe { func(rows, experts, &mut bytes) })?;
+        Ok(bytes)
+    }
+
+    /// Sorts the picks of `ids` (each token's experts, `ids_stride` apart) by expert.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_sort_picks(&self, ids: CuDevicePtr, ids_stride: i32, top_k: i32, rows: i32, experts: i32, to: &MoeRows, workspace: (CuDevicePtr, usize), stream: StreamHandle) -> Result<()> {
+        let func = self.sidecar.quant().moe_sort_picks.ok_or_else(|| Error::Kernel("loaded sidecar does not export moe_sort_picks".into()))?;
+        // SAFETY: Caller supplies device pointers of the sizes named, on `stream`.
+        check_cu("moe_sort_picks", unsafe {
             func(
-                p.x as *const i8, p.x_scales as *const f32, maybe(p.row_token) as *const i32, p.weight as *const i8, p.scales as *const f32, maybe(p.up_scales) as *const f32,
-                p.ids as *const i32, p.row_place as *const i32, p.out as *mut c_void, p.up_scales.is_some(), p.rows, p.experts, p.top_k, p.ids_stride, p.n, p.k, sms,
-                p.workspace as *mut c_void, p.workspace_bytes, stream.raw(),
+                ids as *const i32, ids_stride, top_k, rows, experts, to.expert as *mut u16, to.pick as *mut i32, to.token as *mut i32,
+                workspace.0 as *mut c_void, workspace.1, stream.raw(),
+            )
+        })
+    }
+
+    /// The first product of all experts of a mixture, each expert's rows with its own gate and up, and the activation.
+    pub fn moe_gate_up_int8(&self, p: &MoeGateUpInt8, sms: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.sidecar.quant().moe_gate_up_int8_mma.ok_or_else(|| Error::Kernel("loaded sidecar does not export moe_gate_up_int8_mma".into()))?;
+        // SAFETY: Caller supplies device pointers of the sizes `MoeGateUpInt8` names, on `stream`.
+        check_cu("moe_gate_up_int8_mma", unsafe {
+            func(
+                p.x as *const i8, p.x_scales as *const f32, p.sorted.expert as *const u16, p.sorted.token as *const i32, p.gate_up as *const i8, p.gate_scales as *const f32,
+                p.up_scales as *const f32, p.middle as *mut i8, p.middle_scales as *mut f32, p.rows, p.experts, p.hidden, p.dim, sms, p.workspace.0 as *mut c_void,
+                p.workspace.1, stream.raw(),
+            )
+        })
+    }
+
+    /// The second product, from the middle to each pick's result.
+    pub fn moe_down_int8(&self, p: &MoeDownInt8, sms: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.sidecar.quant().moe_down_int8_mma.ok_or_else(|| Error::Kernel("loaded sidecar does not export moe_down_int8_mma".into()))?;
+        // SAFETY: Caller supplies device pointers of the sizes `MoeDownInt8` names, on `stream`.
+        check_cu("moe_down_int8_mma", unsafe {
+            func(
+                p.middle as *const i8, p.middle_scales as *const f32, p.sorted.expert as *const u16, p.sorted.pick as *const i32, p.down as *const i8, p.scales as *const f32,
+                p.out as *mut f32, p.rows, p.experts, p.dim, p.hidden, sms, p.workspace.0 as *mut c_void, p.workspace.1, stream.raw(),
             )
         })
     }
@@ -14455,34 +14488,54 @@ pub struct GgmlTopkMoeLaunch {
     pub scale_val: f32,
 }
 
-/// What `StrassenKernelOps::moe_gemm_int8` multiplies. Its rows are sorted by expert.
+/// A mixture's rows, sorted by expert.
 #[derive(Debug, Clone, Copy)]
-pub struct MoeGemmInt8 {
-    /// `[rows, k]` INT8.
+pub struct MoeRows {
+    /// U16.
+    pub expert: CuDevicePtr,
+    /// I32: the row's place among the tokens' picks.
+    pub pick: CuDevicePtr,
+    /// I32.
+    pub token: CuDevicePtr,
+}
+
+/// What `StrassenKernelOps::moe_gate_up_int8` takes.
+#[derive(Debug, Clone, Copy)]
+pub struct MoeGateUpInt8 {
+    pub sorted: MoeRows,
+    /// `[rows, dim]` INT8, sorted, and an F32 scale for each token.
     pub x: CuDevicePtr,
-    /// One F32 for each token if there is `row_token`, else for each row.
     pub x_scales: CuDevicePtr,
-    pub row_token: Option<CuDevicePtr>,
-    /// `[experts, n, k]` INT8. With `up_scales` `[experts, 2n, k]`, gate and up in turns.
-    pub weight: CuDevicePtr,
-    /// `[experts, n]` F32.
+    /// `[experts, 2 * hidden, dim]` INT8, gate and up in turns, and their scales `[experts, hidden]`.
+    pub gate_up: CuDevicePtr,
+    pub gate_scales: CuDevicePtr,
+    pub up_scales: CuDevicePtr,
+    /// Gets the activation, rotated: `[rows, hidden]` INT8 with a scale for each 256 columns.
+    pub middle: CuDevicePtr,
+    pub middle_scales: CuDevicePtr,
+    pub rows: i32,
+    pub experts: i32,
+    pub dim: i32,
+    pub hidden: i32,
+    pub workspace: (CuDevicePtr, usize),
+}
+
+/// What `StrassenKernelOps::moe_down_int8` takes.
+#[derive(Debug, Clone, Copy)]
+pub struct MoeDownInt8 {
+    pub sorted: MoeRows,
+    pub middle: CuDevicePtr,
+    pub middle_scales: CuDevicePtr,
+    /// `[experts, dim, hidden]` INT8 and its scales `[experts, dim]`.
+    pub down: CuDevicePtr,
     pub scales: CuDevicePtr,
-    /// With them, `out` is SwiGLU7 of gate and up.
-    pub up_scales: Option<CuDevicePtr>,
-    /// Each token's experts, `ids_stride` apart.
-    pub ids: CuDevicePtr,
-    /// Each row's place among the tokens' `top_k` picks.
-    pub row_place: CuDevicePtr,
-    /// With `up_scales` `[rows, n]` BF16, in the order of `x`; else F32 at the rows' places.
+    /// `[rows, dim]` F32, each row at its pick's place.
     pub out: CuDevicePtr,
     pub rows: i32,
     pub experts: i32,
-    pub top_k: i32,
-    pub ids_stride: i32,
-    pub n: i32,
-    pub k: i32,
-    pub workspace: CuDevicePtr,
-    pub workspace_bytes: usize,
+    pub dim: i32,
+    pub hidden: i32,
+    pub workspace: (CuDevicePtr, usize),
 }
 
 /// Safe device-address launch parameters for `StrassenKernelOps::ggml_rope`.

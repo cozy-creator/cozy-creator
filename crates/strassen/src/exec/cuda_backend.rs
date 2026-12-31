@@ -12504,7 +12504,7 @@ impl LiveExecBackend {
                 let tokens = numel / (*in_features).max(1);
                 if let Some(pe) = packed_experts.as_ref().filter(|pe| pe.is_int8()) {
                     let shape = moe_int8::Shape { tokens, experts: *experts, top_k: *top_k, dim: *in_features, hidden: *hidden };
-                    moe_int8::workspace_bytes(&shape, pe).ok_or_else(|| Error::Config("the moe's workspace overflows".into()))
+                    moe_int8::workspace_bytes(cuda, &shape, pe)
                 } else if let Some(pe) = packed_experts
                     && pe.up_proj.encoding.is_ggml()
                 {
