@@ -13,13 +13,19 @@ pub struct SegmentInput {
     /// How sure it has to be.
     #[cozy(default = 0.5, range(0.0..=1.0))]
     pub threshold: f64,
+    /// The most things of each name in each picture, the surest first.
+    #[cozy(default = 20, range(1..=200))]
+    pub most: u32,
+    /// Without them it only says where things are, and is faster.
+    #[cozy(default = true)]
+    pub outlines: bool,
 }
 
 const SLOTS: &[SlotSpec] = &[SlotSpec {
     name: "model",
     kind: SlotKind::Checkpoint,
     required: true,
-    default_ref: Some("facebook/sam-3.1@0.1.0"),
+    default_ref: Some("hf://Comfy-Org/sam3.1@7bb8374780a725b4353ed31f3a9395c9742b5621/checkpoints/sam3.1_multiplex_fp16.safetensors"),
     class: Some("SAM3.1"),
     components: &["model"],
     component_use: &[("segment", &["model"])],

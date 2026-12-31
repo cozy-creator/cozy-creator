@@ -19,7 +19,7 @@ const AT_ONCE: usize = 8;
 /// What was found, one entry of each list for each thing, the surest first within a picture and a name.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, WireSchema)]
 pub struct Found {
-    /// White where the thing is, as large as its picture.
+    /// White where the thing is, as large as its picture. None of them if the outlines weren't asked for.
     pub masks: Vec<Image>,
     /// The number of its picture, from 0, and of its name.
     pub image: Vec<i64>,
@@ -52,7 +52,7 @@ struct Thing {
     score: f32,
     corners: [f32; 4],
     /// [`OUTLINE`] numbers a side, above 0 where it is.
-    outline: Vec<f32>,
+    outline: Option<Vec<f32>>,
 }
 
 #[entrypoint(package = "_/sam3")]
@@ -67,10 +67,12 @@ async fn segment(req: &mut Request<'_>, input: SegmentInput) -> AuthorResult<Fou
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         let sizes = see(req, &kept, &picture.to_rgb8()?, (width, height)).await?;
         for (what, name) in kept.names.iter().enumerate() {
-            for thing in look(req, &kept, &sizes, name, input.threshold as f32).await? {
-                let mask = resize_bilinear_planes_f32(&thing.outline, 1, OUTLINE, OUTLINE, height, width).map_err(wrong)?;
-                let mask = HostImage::from_rgb8(width as u32, height as u32, mask.iter().flat_map(|&at| [if at > 0.0 { 255 } else { 0 }; 3]).collect())?;
-                found.masks.push(req.image_from_host(mask, &ImageEncode::png()).await?);
+            for thing in look(req, &kept, &sizes, name, &input).await? {
+                if let Some(outline) = &thing.outline {
+                    let mask = resize_bilinear_planes_f32(outline, 1, OUTLINE, OUTLINE, height, width).map_err(wrong)?;
+                    let mask = HostImage::from_rgb8(width as u32, height as u32, mask.iter().flat_map(|&at| [if at > 0.0 { 255 } else { 0 }; 3]).collect())?;
+                    found.masks.push(req.image_from_host(mask, &ImageEncode::png()).await?);
+                }
                 found.image.push(n as i64);
                 found.what.push(what as i64);
                 found.scores.push(f64::from(thing.score));
@@ -126,7 +128,7 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 /// Everything in a picture that a name fits, the surest first.
-async fn look<'r>(req: &mut Request<'r>, kept: &Kept<'r>, [large, middle, tokens]: &Sizes<'r>, name: &Tensor<'r>, threshold: f32) -> Result<Vec<Thing>> {
+async fn look<'r>(req: &mut Request<'r>, kept: &Kept<'r>, [large, middle, tokens]: &Sizes<'r>, name: &Tensor<'r>, input: &SegmentInput) -> Result<Vec<Thing>> {
     let config = kept.config;
     let read = req.compute_many(&(tokens, &kept.places, name), |ops, (tokens, places, name)| {
         let seen = Seen { tokens, places };
@@ -153,8 +155,13 @@ async fn look<'r>(req: &mut Request<'r>, kept: &Kept<'r>, [large, middle, tokens
     let ends = req.compute_many(&(&x, &asked), |ops, (x, asked)| Ok(model::found(ops, x, asked)?.to_vec())).await?;
     let [there, fits, hands] = &req.readback_many(&ends.iter().collect::<Vec<_>>()).await?[..] else { return Err(wrong("the decoder has no end")) };
     let (there, fits, hands) = (sigmoid(there.to_f32()?[0]), fits.to_f32()?, hands.to_f32()?);
-    let mut sure: Vec<(usize, f32)> = fits.iter().map(|&fit| there * sigmoid(fit)).enumerate().filter(|(_, score)| *score > threshold).collect();
+    let mut sure: Vec<(usize, f32)> = fits.iter().map(|&fit| there * sigmoid(fit)).enumerate().filter(|(_, score)| *score > input.threshold as f32).collect();
     sure.sort_by(|a, b| b.1.total_cmp(&a.1));
+    sure.truncate(input.most as usize);
+    let thing = |(n, score): &(usize, f32), outline| Thing { score: *score, corners: boxes.corners(*n), outline };
+    if !input.outlines {
+        return Ok(sure.iter().map(|one| thing(one, None)).collect());
+    }
     let mut things = vec![];
     for some in sure.chunks(AT_ONCE) {
         // Always as many, so that the card's work is planned once.
@@ -163,7 +170,7 @@ async fn look<'r>(req: &mut Request<'r>, kept: &Kept<'r>, [large, middle, tokens
         let rows = req.import(HostTensor::from_f32(&rows, [1, AT_ONCE, WIDTH])?).await?;
         let drawn = req.compute(&(&minded, &asked, large, middle, &rows), |ops, (minded, asked, large, middle, rows)| model::outlines(ops, minded, asked, [large, middle], rows)).await?;
         let drawn = req.readback(&drawn).await?.to_f32()?;
-        things.extend(some.iter().zip(drawn.chunks_exact(OUTLINE * OUTLINE)).map(|((n, score), outline)| Thing { score: *score, corners: boxes.corners(*n), outline: outline.to_vec() }));
+        things.extend(some.iter().zip(drawn.chunks_exact(OUTLINE * OUTLINE)).map(|(one, outline)| thing(one, Some(outline.to_vec()))));
     }
     Ok(things)
 }
