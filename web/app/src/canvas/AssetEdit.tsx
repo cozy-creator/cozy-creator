@@ -11,6 +11,7 @@ import { isFramed } from "./cardViewModel"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { EnhancedPromptDrawer } from "./EnhancedPromptDrawer"
+import { useFocusLayer } from "./FocusFrame"
 import { collectHiddenInferableOverrides, isLength } from "./inferredParams"
 import { mediaRefKey } from "./mediaPicker"
 import { sortChoiceOptions } from "./fieldOptions"
@@ -118,6 +119,9 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       view.asset.kind !== "text" &&
       !tool?.no_enhance,
   )
+  const layer = useFocusLayer()
+  // In the frame, what's made of the words stands below it (`DraftCall`).
+  const below = Boolean(layer?.hangs)
   const submit = bound.submit ?? (field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined)
   const text = (
     <>
@@ -135,10 +139,10 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
         thumbs={!inFrame}
         onDraft={bound.draft}
         onSave={bound.save}
-        onBlur={showEnhancedDrawer ? () => setBlurTick((n) => n + 1) : undefined}
+        onBlur={showEnhancedDrawer ? (below ? layer!.leave : () => setBlurTick((n) => n + 1)) : undefined}
         onSubmit={submit}
       />
-      {showEnhancedDrawer && <EnhancedPromptDrawer key={name} name={name} view={view} prompt={value} blurTick={blurTick} />}
+      {showEnhancedDrawer && !below && <EnhancedPromptDrawer key={name} name={name} view={view} prompt={value} blurTick={blurTick} />}
     </>
   )
   if (named)
@@ -807,7 +811,7 @@ export function resetHiddenOverrides(
 
 /** What a box asks and holds in Focus, under its frame (what it's written in is in the frame, InFrame), the same for a picture and a video
  *  (cl-938): every field at once, nothing under More or Advanced (cl-934). What's only a thing to set is grouped, named. */
-export function AssetEdit({ name, view, editing, asked, children }: { name: string; view: NodeRecord; editing: boolean; /** The field written elsewhere: a chat's composer. */ asked?: ToolField; children?: ReactNode }) {
+export function AssetEdit({ name, view, editing, asked, only, children }: { name: string; view: NodeRecord; editing: boolean; /** In the frame: its small settings, or what it's given beside its words. */ only?: "settings" | "inputs"; /** The field written elsewhere: a chat's composer. */ asked?: ToolField; children?: ReactNode }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   if (!view.asset) return null
@@ -829,10 +833,14 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
     return field.type === "group" && field.list ? <section key={field.field} className="focus-parameter-group"><h3>{field.label}</h3>{control}</section> : control
   }
   const cell = (field: ToolField) => <ControlRow key={field.field} name={name} field={field} view={view} focus={false} named />
+  const small = parameters.filter((field) => !lined || !isLength(field.field)).map(cell)
+  const others = beyond.filter(([field]) => !["aspect_ratio", "pickup"].includes(field) || !isFramed(view.asset)).map(([field, value]) => <HeldLine key={field} field={field} value={value} />)
+  if (only === "settings") return small.length ? <div className="edit-face focused"><div className="edit-parameters">{small}</div></div> : null
+  if (only === "inputs") return shown.length || others.length ? <div className="edit-face focused">{shown.length > 0 && <div className="edit-shown">{shown.map(row)}</div>}{others}</div> : null
   return (
     <div className="edit-face focused">
       {editing && shown.length > 0 && <div className="edit-shown">{shown.map(row)}</div>}
-      {parameters.length > 0 && <div className="edit-parameters">{parameters.filter((field) => !lined || !isLength(field.field)).map(cell)}</div>}
+      {parameters.length > 0 && <div className="edit-parameters">{small}</div>}
       {hiddenOverrides.length > 0 && (
         <div className="manual-overrides-pill canvas-control" role="status" data-manual-overrides="true">
           <span className="manual-overrides-label">
@@ -847,7 +855,7 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
           </button>
         </div>
       )}
-      {beyond.filter(([field]) => !["aspect_ratio", "pickup"].includes(field) || !isFramed(view.asset)).map(([field, value]) => <HeldLine key={field} field={field} value={value} />)}
+      {others}
       {children}
     </div>
   )

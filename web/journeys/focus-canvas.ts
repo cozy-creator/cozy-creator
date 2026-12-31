@@ -303,7 +303,7 @@ test("two windows on one box: each word stands in the draft its person saw, also
     await expect(there.prompt).toHaveText("One, written in the other window.")
 
     // Undo here takes back what was typed here.
-    await here.focus.locator(".fs-panel > b").click()
+    await here.focus.locator(".fc-head").click()
     await page.keyboard.press("ControlOrMeta+z")
     await expect(here.prompt).not.toHaveText(/And more/)
     await expect(there.prompt).toHaveText("One, written in the other window.")
@@ -959,7 +959,7 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
     await page.keyboard.press("Enter")
     await expect(words).toBeVisible()
     expect(((await words.textContent()) ?? "").match(/Edit|Self|shore/g)).toEqual(["Edit"])
-    await expect(focus.locator(".focus-below .enhanced-drawer")).toBeVisible()
+    await expect(focus.locator(".focus-below .full-call")).toBeVisible()
     // What the words mention is in the list, what's edited first and with its sign.
     await expect(focus.locator(".focus-ref-name")).toHaveText(["shore.1", "Dusk"])
     await expect(focus.locator(".focus-ref-row").first().locator(".focus-ref-sign")).toBeVisible()
@@ -975,21 +975,49 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
       await shots.snap(page, `draft_chat_${size.width}`)
     }
     await page.getByRole("button", { name: "Hide the assistant" }).click()
+    const wide = async () => Math.round((await focus.locator(".focus-frame").boundingBox())!.width)
+    const shutWide: number[] = []
     for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
       await apart(size)
+      shutWide.push(await wide())
       await shots.snap(page, `draft_${size.width}`)
     }
-    const opener = focus.locator(".enhanced-drawer-toggle")
+    // Opened, all that the model gets has the room below the words, which stay whole.
+    const opener = focus.locator(".fc-toggle")
+    const shut = (await focus.locator(".focus-below").boundingBox())!
     await opener.click()
+    for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
+      await apart(size)
+      const [sheet, written, pills] = (await Promise.all([focus.locator(".focus-frame"), words, focus.locator(".set-pills")].map((one) => one.boundingBox()))) as { y: number; height: number }[]
+      expect(written!.y + written!.height, "the pills stand below the words").toBeLessThanOrEqual(pills!.y + 1)
+      expect(pills!.y + pills!.height).toBeLessThan(sheet!.y + sheet!.height)
+      expect(await wide(), "as wide as shut, in a window that was made narrower too").toBe(shutWide[size.width === 1440 ? 0 : 1])
+      await shots.snap(page, `in_full_${size.width}`)
+    }
+    // In its room beside the assistant's chat as well, and as one comes to the draft from the canvas with it open.
+    await page.getByRole("button", { name: "Show the assistant" }).click()
     await apart({ width: 1280, height: 720 })
-    expect((await opener.boundingBox())!.y, "what opens it stays beside Settings").toBe((await focus.locator(".fs-panel > b").boundingBox())!.y)
+    await page.getByRole("button", { name: "Hide the assistant" }).click()
+    await page.getByRole("button", { name: "Up to the canvas" }).click()
+    await waitForCanvasReady(page)
+    await opened(page, "shore")
+    // The box opens on its chosen take, a file that nobody knows the making of: there's no call to it. The draft waits beside it.
+    await expect(opener).toHaveCount(0)
+    await focus.locator("[data-take-draft]").first().click()
+    await expect(opener).toHaveAttribute("aria-expanded", "true")
+    await apart({ width: 1280, height: 720 })
+    expect(await wide(), "come to with it open").toBe(shutWide[1])
+    expect((await focus.locator(".focus-below").boundingBox())!.height).toBeGreaterThan(shut.height * 1.5)
     await focus.getByRole("button", { name: /^Model:/ }).click()
     await expect(focus.locator(".tool-switcher-menu")).toBeInViewport({ ratio: 1 })
     await focus.getByRole("button", { name: /Checkpoint and LoRAs/ }).click()
     await expect(focus.locator(".model-picker")).toBeInViewport({ ratio: 1 })
     await page.keyboard.press("Escape")
-    await focus.locator(".enhanced-drawer-toggle").click()
-    await focus.getByLabel("Shape").selectOption("9:16")
+    await opener.click()
+    await focus.getByRole("button", { name: "Set", exact: true }).click()
+    await focus.getByLabel("Shape", { exact: true }).selectOption("9:16")
+    await page.keyboard.press("Escape")
+    await expect(focus.locator('[data-set="aspect_ratio"]')).toContainText("9:16")
     await apart({ width: 1280, height: 720 })
     await shots.snap(page, "tall")
     // The model with the most sizes, in the narrowest panel.
@@ -1001,7 +1029,7 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
 
     // A take let go on the settings goes into the words, as on the picture.
     await page.setViewportSize({ width: 1440, height: 900 })
-    const onto = await still(focus.locator(".fs-panel > b"))
+    const onto = await still(focus.locator(".fc-head"))
     const from = await still(focus.locator('.take[data-take="2"]'))
     await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2)
     await page.mouse.down()
@@ -1109,8 +1137,27 @@ test("one more of an older take is asked for with its own words, a double click 
     await tile(1).click()
     const own = focus.getByRole("region", { name: "Take 1" })
     await expect(own.locator(".tw-prompt > p")).toHaveText("A red boat.")
-    await expect(own.locator('[data-fact="Seed"]')).toContainText("7")
+    await expect(own.locator('[data-param="seed"]')).toContainText("7")
     await shots.snap(page, "take_with_its_words")
+    // All that its model got: the picture gets smaller as a whole for it, and has its size again.
+    const frame = async () => {
+      await page.waitForTimeout(400)
+      return (await focus.locator(".focus-frame").boundingBox())!
+    }
+    const large = await frame()
+    await own.locator(".fc-toggle").click()
+    await expect(own.getByRole("group", { name: "The prompt in full" })).toHaveText("A red boat.")
+    await expect(own.locator('[data-param="model"]')).toContainText("FLUX.3 Klein")
+    await expect(own.locator(".fc-body button:not(.fc-refs button)")).toHaveCount(0)
+    const small = await frame()
+    expect(small.height).toBeLessThan(large.height)
+    expect(small.width / small.height).toBeCloseTo(large.width / large.height, 1)
+    const under = (await focus.locator(".focus-below").boundingBox())!
+    expect(small.y + small.height).toBeLessThanOrEqual(under.y)
+    expect(under.y + under.height).toBeLessThanOrEqual(720)
+    await shots.snap(page, "take_in_full")
+    await own.locator(".fc-toggle").click()
+    expect(await frame()).toEqual(large)
     const size = async () => {
       await page.waitForTimeout(400)
       const { y, height } = (await focus.locator(".focus-frame").boundingBox())!
@@ -1118,7 +1165,7 @@ test("one more of an older take is asked for with its own words, a double click 
     }
     const asTake = await size()
     await focus.getByRole("button", { name: "New Take" }).click()
-    await expect(focus.getByRole("region", { name: "Settings" })).toBeVisible()
+    await expect(focus.getByRole("region", { name: "What it's made with" })).toBeVisible()
     expect(await size()).toEqual(asTake)
     // What the box said and no take has is a draft of its own beside it.
     await noDrafts()
@@ -1129,7 +1176,7 @@ test("one more of an older take is asked for with its own words, a double click 
     await expect(focus.locator(".making-words")).toHaveText("A red boat.")
     // What it's asked with stands below it, where its draft had its settings.
     const said = focus.getByRole("region", { name: "What it's asked with" })
-    await expect(said.locator('[data-fact="Model"]')).toContainText("FLUX.3 Klein")
+    await expect(said.locator(".fc-toggle")).toContainText("for FLUX.3 Klein")
     await expect.poll(() => runs.size).toBe(1)
     await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/A red boat\./)
     expect(runCozy(["get", "boat"], scratch.projectDir)).not.toMatch(/seed: 7/)
@@ -1140,7 +1187,7 @@ test("one more of an older take is asked for with its own words, a double click 
     await focus.locator('[data-tool-option]:not([aria-selected="true"]):not([data-auto-option])').first().click()
     await expect(focus.getByRole("button", { name: "Model: FLUX.3 Klein" })).toHaveCount(0)
     await focus.locator(".take.making").click()
-    await expect(said.locator('[data-fact="Model"]')).toContainText("FLUX.3 Klein")
+    await expect(said.locator(".fc-toggle")).toContainText("for FLUX.3 Klein")
     await stop.dblclick()
     await expect(stop).toHaveCount(0)
     await page.waitForTimeout(1500)
