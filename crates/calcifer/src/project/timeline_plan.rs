@@ -115,7 +115,7 @@ pub(super) fn parameters() -> Value {
                         "seconds": {"type": "number", "description": "How long it is"},
                         "follows": {"type": "string", "enum": ["goes_on", "last_picture", "meets", "same_place", "new_place"], "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. last_picture: begins on its last picture. meets: that one ends on this one's `picture`, so they meet there whichever is made anew. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"},
                         "after": {"type": "string", "description": "That other shot. Left out: the one before"},
-                        "picture": {"type": "string", "description": "Its picture of the storyboard, an image box made before with write_box: it begins on it. With goes_on or last_picture it ends on it"},
+                        "picture": {"type": "string", "description": "Only where that very moment has to be right: an image box, made before with write_box, that it begins on. With goes_on or last_picture it ends on it"},
                     },
                 },
             },
@@ -529,7 +529,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         if (meets || shot.picture.is_some()) && wrongs.is_empty() {
             let picture = shot.picture.as_deref().map(bare).and_then(|name| written.get(name)).filter(|held| kind_of(held, lock, folder) == "image");
             let Some(picture) = picture else {
-                wrongs.push(wrong(at("picture"), format!("There's no such image box for {name}. Make its picture of the storyboard with write_box first, and name it here.")));
+                wrongs.push(wrong(at("picture"), format!("There's no such image box for {name}. Make it with write_box first, and name it here.")));
                 continue;
             };
             // The one before ends on it, whether this call makes it or it's there already.

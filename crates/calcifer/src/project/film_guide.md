@@ -8,16 +8,13 @@ List it for yourself: people, places, things, the look, what happens in which or
 
 ## 2. The storyboard
 
-A shot is made from its own words alone: only `<Name>` keeps a face, a room or where people sit the same. So make a storyboard first, with write_box, kind image, each picture from the ones before it by naming them in its prompt. Leave out what's there already.
+It holds what's locked in for the whole film, and only that. A shot is made from its own words alone, so only what the storyboard has stays the same. Make each as a picture with write_box, kind image, and name in its prompt the ones it's made from. Leave out what's there already. As many as there are such things: a film in one kitchen needs three or four.
 
-1. **Each person, place and thing** that's in more than one shot.
-   - A person: alone, whole figure, plain background. Age, face, hair, build, every piece of clothing with its colour, what they carry.
-   - A place: nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day.
-   - A thing that matters, or that changes in the story and is seen again: alone, seen close.
-2. **Each scene as a whole,** such as `Kitchen_dinner` from `<Kitchen>`, `<Mara>` and `<Tom>`: everybody where they sit and stand, who's left and who's right, what's on the table, the light. Seen wide.
-3. **One picture for each shot:** what it begins on, made from the scene's picture: "The same scene as in <Kitchen_dinner>, seen closer from the left: ...". So everything keeps its place. A shot that goes on from another needs none.
-
-What the film looks like (photographed or drawn, colours, light) stands in the same words in all of them.
+- **Each person:** alone, whole figure, plain background. Age, face, hair, build, every piece of clothing with its colour, what they carry.
+- **Each place:** nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day.
+- **Who sits and stands where** in a scene with several people, such as `Kitchen_dinner` from `<Kitchen>`, `<Mara>` and `<Tom>`: who's left and who's right, what's on the table. Seen wide.
+- **A thing** that comes back or changes in the story: alone, seen close.
+- **The look,** a sentence and no picture: photographed or drawn, colours, light, weather. It stands word for word in every prompt, of the pictures and of the shots.
 
 Render the storyboard before the shots, look at it, show it to the person and wait for their word, unless they've said to just do it all.
 
@@ -27,13 +24,15 @@ A shot is one camera without a cut, 5 to 15 seconds, 14 at most if it goes on fr
 
 A shot is named by what happens in it, in two or three words, such as `Losing_control` or `First_light`. People and places have their own names.
 
-Each shot has its `picture` of the storyboard, and each after the first says how it follows, with `follows` and `after`:
+Each shot names those of the storyboard that are in it, and is otherwise written in words. Each after the first says how it follows, with `follows` and `after`:
 
 - **goes_on:** the same take runs on, with its motion. For a scene that isn't cut. Its words begin with what was going on as the shot before ended.
 - **last_picture:** it begins on the last picture of an earlier shot.
-- **meets:** the shot before ends on this one's picture, and this one begins on it. It holds however often either is made anew, and both can be made at the same time. The way to take where a scene is planned in several shots. The movement begins afresh there, so let it come to rest in that moment.
-- **same_place:** a cut to another angle. Its picture is made from the same scene's picture, and its words name the same `<Place>` and people.
+- **meets:** the shot before ends on this one's `picture`, and this one begins on it. It holds however often either is made anew. The movement begins afresh there, so let it come to rest in that moment.
+- **same_place:** a cut to another angle. Its words name the same `<Place>` and people, or the picture of who sits where.
 - **new_place:** the story goes somewhere else.
+
+A shot can have a `picture` of its own, made from the storyboard: where that very moment has to be right, such as an exact ending or where two shots meet. Most need none.
 
 One scene that runs on for two minutes is mostly goes_on, with a meets where it can come to rest, and a same_place now and then. In a story with several places, a new place opens wide, and coming back to one uses its `<Place>` again.
 
@@ -45,7 +44,7 @@ With people or places that have a box, or a shot it goes on from, that's all six
 
 - `subject_definitions` and `retention_analysis`: in every shot a line for each person, place and thing in it, by `<Name>`, and what stays the same. This keeps them the same from shot to shot.
 - `summary`: the tasks in brackets, then one line. For goes_on, `[video continuation + reference generation]`.
-- `detailed_description`: first the look of the film, in the same words in every shot. Then `[Shot 1]`: how the camera sees it and moves, the place and its light, who is where and holds what, what happens in its order, what's said and by whom. Where someone first appears, say what's seen of them, as their box shows it. 200 to 500 words. A shot that goes on begins with "The same take goes on without a cut." and with what was going on.
+- `detailed_description`: first the look, word for word as in every shot. Then `[Shot 1]`: how the camera sees it and moves, the place and its light, who is where and holds what, what happens in its order, what's said and by whom. Where someone first appears, say what's seen of them, as their box shows it. 200 to 500 words. A shot that goes on begins with "The same take goes on without a cut." and with what was going on.
 - `overall_soundscape`, and `non_diegetic_music`, which is `N/A` unless music was asked for.
 
 Each shot is read alone, so nothing in it says "as before". Its own H3 numbering begins anew: always `[Shot 1]`, `<Subject 1>`, `(S1)`. A talk between two in one place can be one box with cuts inside it, `[Shot 2] At 00:06.000, the camera cuts to ...`: H3 keeps the place and the people by itself there.
