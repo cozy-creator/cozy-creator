@@ -293,7 +293,7 @@ pub fn record_ear_vae_transformer_ops<'g>(
             let fn_out = b.layer_norm("ff_norm", x1, 1e-5, true)?;
             let ff = b.sub("ff.ff");
             let proj = ff.linear_bias("0.proj", fn_out, inner_dim * 2)?;
-            let gated = ff.swiglu_packed(proj, false)?;
+            let gated = ff.silu_mul(ff.slice(proj, 2, inner_dim, inner_dim)?, ff.slice(proj, 2, 0, inner_dim)?)?;
             let ff_out = ff.linear_bias("2", gated, dim)?;
             b.add(x1, ff_out)
         })?;

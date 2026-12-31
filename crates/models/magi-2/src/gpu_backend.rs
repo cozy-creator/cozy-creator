@@ -1394,7 +1394,9 @@ mod cuda_impl {
             0
         };
 
-        let attn_base = s_max * (((total_qkv + 2 * q_size + 2 * kv_size) * 2 + hq * 4) as u64);
+        // The executor keeps keys and values repeated to every query head.
+        let repeated_kv = if hq == hkv { 0 } else { 2 * q_size };
+        let attn_base = s_max * (((total_qkv + 2 * q_size + 2 * kv_size + repeated_kv) * 2 + hq * 4) as u64);
         let ulysses_ws = if world_size > 1 {
             6 * (local_seq as u64) * (q_size as u64) * 2
         } else {
