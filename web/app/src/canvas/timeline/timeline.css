@@ -911,9 +911,11 @@
 .tl-tiles {
   left: 0;
   right: 0;
+}
+.tl-tiles,
+.tl-frames {
   display: flex;
 }
-.tl-frames img,
 .tl-tile img,
 .tl-wave img {
   display: block;
@@ -924,9 +926,15 @@
 .tl-tile {
   flex: none;
   height: 100%;
+  overflow: hidden;
 }
 .tl-tile img {
   object-fit: cover;
+}
+/* All its frames in one picture, moved to the one that stands here. */
+.tl-frames .tl-tile img {
+  width: auto;
+  max-width: none;
 }
 /* Offline, a clip lasts nothing: a flag where it stands, saying why. */
 .tl-clip.offline {
