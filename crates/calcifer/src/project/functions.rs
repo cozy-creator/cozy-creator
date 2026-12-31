@@ -1009,6 +1009,13 @@ async fn not_a_chat(at: &At<'_>, held: Option<&Boxed>, verb: &str) -> Result<(),
 }
 
 /// Every string in `value`.
+/// Whether `words` are one of the texts in `value`.
+pub(super) fn says(value: &Value, words: &str) -> bool {
+    let mut found = vec![];
+    strings(value, &mut found);
+    found.into_iter().any(|text| text.trim() == words)
+}
+
 fn strings<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
     match value {
         Value::String(said) => found.push(said),

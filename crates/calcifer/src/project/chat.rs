@@ -53,6 +53,9 @@ pub(crate) struct Turn {
     /// What its person was looking at as they wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<LookedAt>,
+    /// The project's revision as an assistant's message went off: what changed since is told with the next one (`assistant::changed`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rev: String,
     /// The functions its own answer calls, and what the model thought before them, which it reads again with what they return.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Called>,

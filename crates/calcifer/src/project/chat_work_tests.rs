@@ -2106,6 +2106,28 @@ fn the_assistant_writes_and_renders_without_asking_back() {
     });
 }
 
+/// What somebody else changed since the assistant's model last had it comes whole with the next message, also what stands far into a box's words. What the
+/// model wrote itself, or nobody touched, doesn't.
+#[test]
+fn what_a_person_changed_comes_whole_with_the_next_message() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let changed = |chat: &Chat, after: Option<u8>| super::assistant::changed(&chat.project.folder, "chat", after.map(id_of).as_ref()).unwrap();
+        let (said, rev) = changed(&chat, None);
+        assert_eq!(said, "");
+        let dark = "A dark fox stands in a wide garden while the snow falls on the old wall behind it.";
+        chat.does("Darker", &[("write_box", json!({"name": "shot_1", "prompt": dark}))]).await;
+        chat.project.folder.update_lock(|lock| lock.asset_mut("chat", "text").versions.iter_mut().find(|version| version.id == id_of(1)).unwrap().turn.as_mut().unwrap().rev = rev).unwrap();
+        assert_eq!(changed(&chat, Some(1)).0, "");
+        chat.edits("shot_1", json!({"fields": {"prompt": format!("{dark}\nBells ring.")}})).await;
+        assert_eq!(changed(&chat, Some(1)).0, format!("[Somebody has changed these boxes since you last had them. They say now:\nshot_1: {}\n]", json!(format!("{dark}\nBells ring."))));
+        chat.edits("shot_1", json!({"fields": {"prompt": "Snow. ".repeat(2_000)}})).await;
+        let (said, _) = changed(&chat, Some(1));
+        assert!(said.ends_with(", and more, which read_box shows\n]") && said.len() < 9_000, "{}", said.len());
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// Settings choose the model that answers from the next message on, and only one that holds a conversation.
 #[test]
 fn settings_choose_the_assistants_model() {

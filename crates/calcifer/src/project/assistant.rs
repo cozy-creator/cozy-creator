@@ -4,7 +4,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 use api::{
-    calcifer::project::{AssistantNow, AssistantSay, LookedAt, MessageNow},
+    calcifer::{node, project::{AssistantNow, AssistantSay, LookedAt, MessageNow}},
     error::{Error, Kind},
 };
 use axum::{
@@ -36,6 +36,9 @@ const UNASKED: usize = 4;
 /// How many boxes it's told of with a message, and how much of each one's words.
 const LISTED: usize = 40;
 const BEGINS: usize = 48;
+/// The most of one changed box's words that come with a message, and of all of them, in bytes: some 2,000 and 6,000 tokens.
+const WHOLE: usize = 8 << 10;
+const ALL: usize = 24 << 10;
 /// How it's told of one that isn't there any more.
 const GONE: &str = " is gone";
 
@@ -191,6 +194,38 @@ pub(super) fn looking(folder: &Folder, at: &LookedAt) -> Result<String, Error> {
         return Ok(String::new());
     }
     Ok(format!("[As they write this, the person {}. \"This\" and \"it\" most likely mean that.]", said.join(" and ")))
+}
+
+/// The whole words of each box that somebody else has changed since the model of chat `name` last had them (cl-1943), and the revision they're of. It
+/// goes on from its own last version otherwise, and writes over what was typed there without knowing. `after`: the turn the message goes on from.
+pub(super) fn changed(folder: &Folder, name: &str, after: Option<&String>) -> Result<(String, String), Error> {
+    let read = folder.node_snapshot()?;
+    let rev = node::rev_of(&read.heads);
+    let Some((held, last)) = read.lock.asset(name).and_then(|held| Some((held, held.by_id(after?)?))) else { return Ok((String::new(), rev)) };
+    let line = chat::line(held, last).0;
+    let Some(at) = line.iter().position(|(_, turn)| !turn.rev.is_empty()) else { return Ok((String::new(), rev)) };
+    let document = folder.document()?;
+    let then = document.as_ref().and_then(|document| Some(document.written_at(&document.heads_of(&line[at].1.rev)?))).transpose()?;
+    let Some(then) = then else { return Ok((String::new(), rev)) };
+    // What it wrote or read itself for the last message.
+    let own = line[..=at].iter().flat_map(|(_, turn)| turn.own().flat_map(move |call| [Some(call.arguments.as_str()), turn.did.get(&call.id).map(|did| did.output.as_str())])).flatten();
+    let own: Vec<Value> = own.filter_map(|text| serde_json::from_str(text).ok()).collect();
+    let words = |held: &Boxed| functions::words_of(&nodes::view(held, &read.lock, folder)).trim().to_owned();
+    let (mut said, mut size) = (vec![], 0);
+    for held in read.written.boxes.iter().filter(|held| held.id != ID) {
+        let now = words(held);
+        if then.boxes.iter().find(|was| was.id == held.id).is_some_and(|was| words(was) == now) || own.iter().any(|value| functions::says(value, &now)) {
+            continue;
+        }
+        let cut = now.floor_char_boundary(WHOLE.min(ALL - size));
+        size += cut;
+        let rest = if cut < now.len() { ", and more, which read_box shows" } else { "" };
+        said.push(format!("{}: {}{rest}", held.name, json!(now[..cut])));
+    }
+    if said.is_empty() {
+        return Ok((String::new(), rev));
+    }
+    Ok((format!("[Somebody has changed these boxes since you last had them. They say now:\n{}\n]", said.join("\n")), rev))
 }
 
 /// Whether chat `name` may start `more` takes for the message that answer `answer` belongs to without asking: it's the assistant's, a machine is

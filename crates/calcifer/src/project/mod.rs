@@ -9064,7 +9064,8 @@ impl Walk {
                         let told = if is_assistant { String::new() } else { functions::told(self.folder(), &turn.functions)? };
                         let boxes = if is_assistant { assistant::boxes(self.folder(), &name, turn.after.as_ref())? } else { String::new() };
                         let looks = turn.at.as_ref().map(|at| assistant::looking(self.folder(), at)).transpose()?.unwrap_or_default();
-                        let looks = [boxes, looks].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+                        let changed = if is_assistant { let (said, rev) = assistant::changed(self.folder(), &name, turn.after.as_ref())?; turn.rev = rev; said } else { String::new() };
+                        let looks = [boxes, changed, looks].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
                         chat::tells(&now, &name, prompt, &mut input, &mut turn, told, looks);
                     }
                     // A range cut for this question is a file of the project's from here, as later turns send it again.
