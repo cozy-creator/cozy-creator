@@ -434,8 +434,9 @@ async fn a_chats_picture_deleted_for_good_stays_gone_after_a_sync() {
     });
     f.replicas().await;
     let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
-    for (name, kind) in [("actor", "image"), ("chat", "text")] {
-        assert_eq!(ask("POST", &a, "assets", json!({"name": name, "exact": true, "kind": kind})).await.0, 201);
+    for made in [json!({"name": "actor", "exact": true, "kind": "image"}), json!({"name": "chat", "exact": true, "kind": "text", "fields": {"text": "Words."}})] {
+        let (status, said) = ask("POST", &a, "assets", made).await;
+        assert_eq!(status, 201, "{said}");
     }
     a.0.folder.update_lock(|lock| {
         lock.asset_mut("actor", "image").list(folder::Version { number: 1, files: [("image".to_owned(), face.clone())].into(), ..Default::default() });
