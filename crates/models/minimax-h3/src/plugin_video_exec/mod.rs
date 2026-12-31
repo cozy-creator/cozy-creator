@@ -2011,7 +2011,7 @@ fn assemble_h3_denoise_plan<'r>(
         patch_u32,
         cfg.video_patch_dim() as usize,
         a_channels,
-        eff_req.generate_audio,
+        eff_req.samples_sound(),
     )
     .map_err(|e| invalid_op("Ref2VaPackedPlan::build_with_audio", e))?;
 

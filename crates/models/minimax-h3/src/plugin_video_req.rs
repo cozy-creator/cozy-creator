@@ -1640,6 +1640,12 @@ impl MinimaxH3Request {
         self.plate.is_some_and(PlateMode::clip_is_a_reference)
     }
 
+    /// Whether H3 makes sound beside the picture, which is what it was trained to do. Motion transfer's maker lets it too, and the
+    /// film keeps the clip's own (cr-804).
+    pub fn samples_sound(&self) -> bool {
+        self.generate_audio || self.clip_is_a_reference()
+    }
+
     /// Whether an edit plate (`guide_video`) should decode & pack its own audio into the DiT.
     /// True only when `hear_source_audio` is enabled and neither an explicit `<Audio N>` nor an
     /// audio-enabled `<Video N>` reference overrides the plate's soundtrack.
@@ -2663,6 +2669,18 @@ mod tests {
         // The spoken line stays as it was written, though the clip has no sound.
         assert!(req_q1_silent.effective_prompt.contains("<Subject 1> (S1) is the person from <Picture 1>."));
         assert!(req_q1_silent.effective_prompt.contains("[Shot 1] <Subject 1> (S1) dances and says <d>[English] Check this out!</d>\n"));
+
+        // Motion transfer takes the same clip as a reference: H3 makes sound beside the picture, and the clip's rows count once.
+        let mut moves = edit_q1_silent;
+        moves.edit = H3EditMode::MotionTransfer;
+        let MinimaxH3PreparedRequest::Standard(moves) = prepare_edit_request(&moves, (None, None)).expect("prepare motion transfer") else {
+            panic!("expected Standard");
+        };
+        assert!(moves.samples_sound() && !moves.generate_audio && !req_q1_silent.samples_sound());
+        let mut without = moves.clone();
+        without.guide_video = None;
+        let rows = |r: &MinimaxH3Request| r.step_rows(InferenceProfile::Fast).unwrap();
+        assert_eq!(rows(&moves), rows(&without));
 
         // Q1 with active locked audio (audio-bearing plate OR explicit `<Audio 1>`): MUST NOT
         // overwrite `overall_soundscape` to `N/A`, because H3 treats `overall_soundscape: N/A`

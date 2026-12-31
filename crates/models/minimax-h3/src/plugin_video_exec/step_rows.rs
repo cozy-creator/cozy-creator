@@ -204,9 +204,10 @@ impl MinimaxH3Request {
         };
         let target =
             H3SequenceGeometry::build(self.width, self.height, frames, 128, Vec::new()).map_err(geometry)?;
-        let mut rows = target.total_tokens - if self.generate_audio { 0 } else { target.audio_tokens };
+        let mut rows = target.total_tokens - if self.samples_sound() { 0 } else { target.audio_tokens };
         let made = rows;
-        if let Some(plate) = plate {
+        // A clip that's a reference is counted among them.
+        if let Some(plate) = plate.filter(|_| !self.clip_is_a_reference()) {
             let (fewest, most) =
                 kept(self.width, self.height, plate.guide_frames as usize, plate.guide_video_latents as usize);
             rows += fewest + plate.guide_audio_rows;
