@@ -154,6 +154,8 @@ fn the_assistant_may_be_asked_about_a_box_that_isnt_made() {
         let doc = super::format::Doc::load(&page.project.folder).unwrap();
         let waits_for = |name: &str| doc.upstream[doc.find(name).unwrap()].iter().map(|&j| doc.assets[j].name.clone()).collect::<Vec<_>>();
         assert_eq!((waits_for("assistant"), waits_for("Talk")), (vec!["Performer".to_owned()], vec!["Mara".to_owned(), "Performer".to_owned()]));
+        let stand = doc.stand(&page.project.folder.lock().unwrap());
+        assert_eq!(["assistant", "Talk"].map(|name| stand[doc.find(name).unwrap()].inputs.is_some()), [true, false], "one can be sent, the other waits");
         assert_eq!(says(&page, "assistant").await, None);
         assert!(says(&page, "Talk").await.is_some_and(|said| said.contains("Mara has no picture yet")));
         page.api.down().await.unwrap();
