@@ -2080,6 +2080,9 @@ mod drafts;
 #[path = "vault_sync_tools_tests.rs"]
 mod tools;
 
+#[path = "vault_sync_scene_tests.rs"]
+mod scene;
+
 /// Takes in a form that this Cozy can't read, which come with a sync: their box says so, each time it's read. Deleted here and brought back,
 /// they're there on both computers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

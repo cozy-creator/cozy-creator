@@ -24,14 +24,14 @@ use serde_json::{Map, Value, json};
 
 use super::{
     folder::{self, Folder, Lock},
-    format::{self, Doc, ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
+    format::{self, Doc, ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, SCENE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
     graph::name_key,
     written::{Boxed, Written},
 };
 use crate::{api::{Api, Refusal}, store::RunJournal as _};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
-const OWN: [&str; 13] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, format::DRAFTS];
+const OWN: [&str; 14] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SCENE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, format::DRAFTS];
 
 /// A box as its node says it.
 #[derive(Clone, Debug)]
@@ -44,6 +44,7 @@ pub(super) struct View {
     /// Semantic asset category (`character`, `prop`, `environment`), when tagged.
     pub asset_type: Option<String>,
     pub video_timeline: Option<Value>,
+    pub scene: Option<Value>,
     /// Its tool as its box writes it.
     pub tool: Option<String>,
     pub description: String,
@@ -92,6 +93,7 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
         id: boxed.id.clone(),
         kind: node::kind_of(media, plain.as_deref()).to_owned(),
         video_timeline: held.get(VIDEO_TIMELINE).cloned(),
+        scene: held.get(SCENE).cloned(),
         asset_type: format::asset_type(held.get(ASSET_TYPE)).ok().flatten().map(str::to_owned),
         text: (media == TEXT && tool.is_none()).then(|| text(TEXT).unwrap_or_default()),
         tool,
@@ -275,6 +277,9 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     node.insert("kind".to_owned(), json!(view.kind));
     if let Some(plan) = &view.video_timeline {
         node.insert(VIDEO_TIMELINE.to_owned(), super::video_timeline::served(plan));
+    }
+    if let Some(scene) = &view.scene {
+        node.insert(SCENE.to_owned(), scene.clone());
     }
     if let Some(asset_type) = &view.asset_type {
         node.insert(ASSET_TYPE.to_owned(), json!(asset_type));

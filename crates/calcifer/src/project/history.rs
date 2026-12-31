@@ -1550,6 +1550,9 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
     if let [(name, only)] = fields.as_slice() && only.keys().all(|key| key == super::format::VIDEO_TIMELINE) {
         return format!("Changed the timeline of {name}");
     }
+    if let [(name, only)] = fields.as_slice() && only.keys().all(|key| key == super::format::SCENE) {
+        return format!("Changed the Scene {name}");
+    }
     if let Some((_, first)) = fields.first() {
         let said: Vec<&str> = first
             .keys()

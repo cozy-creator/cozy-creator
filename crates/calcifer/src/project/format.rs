@@ -25,7 +25,7 @@ use super::{
 /// The name that cancels every asset's work.
 pub(crate) const ALL: &str = "all";
 /// What the platform reads of an asset. Any other key is an input.
-const PLATFORM: [&str; 14] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, DRAFTS];
+const PLATFORM: [&str; 15] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SCENE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, DRAFTS];
 /// What's said of what a newer Cozy wrote.
 const UPDATE: &str = "Update Cozy to use it.";
 /// What goes on a function's first call, beside its input.
@@ -39,6 +39,8 @@ pub(super) const NODE_KIND: &str = "node_kind";
 pub(super) const ASSET_TYPE: &str = "asset_type";
 /// An editable plan on a video, independent of the model used to make a take.
 pub(super) const VIDEO_TIMELINE: &str = "video_timeline";
+/// A box's Scene (`scene_plan`), and the kind of box that holds one.
+pub(super) const SCENE: &str = super::scene_plan::FIELD;
 /// A cutout an earlier Cozy cached on a version (automatic BiRefNet, removed by xs-261): no input, sent only when a mention names it.
 pub(super) const CLEANED: &str = "cleaned";
 /// The exact current media version, independently of whether two versions contain identical bytes.
@@ -379,8 +381,8 @@ pub(super) fn node_kind(value: Option<&Value>) -> Result<Option<&str>, Error> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(kind)) if kind == "video_edit" => Ok(Some("video")),
-        Some(Value::String(kind)) if matches!(kind.as_str(), "text" | "image" | "video" | "audio") => Ok(Some(kind)),
-        _ => Err(invalid("node_kind", "node_kind must be text, image, video or audio.".into())),
+        Some(Value::String(kind)) if matches!(kind.as_str(), "text" | "image" | "video" | "audio" | SCENE) => Ok(Some(kind)),
+        _ => Err(invalid("node_kind", "node_kind must be text, image, video, audio or scene.".into())),
     }
 }
 
@@ -604,6 +606,7 @@ pub(crate) struct Asset {
     /// Semantic asset category (`character`, `prop`, `environment`), when tagged.
     pub asset_type: Option<String>,
     pub video_timeline: Option<Value>,
+    pub scene: Option<Value>,
     /// The exact version selected by navigation; `pin` retains compatibility with existing file pins.
     pub selected_version: Option<u32>,
     /// Stable take identity paired with `selected_version` so pins survive offline renumbering cleanly.
@@ -949,7 +952,7 @@ impl Doc {
             self.warn(name, format!("{name} has a rewritten prompt for {model_key} that this Cozy can't read, so it isn't used. It's kept as it is. {UPDATE}"));
         }
         let rewriter = rewriter_choice(body.get(REWRITER)).ok().flatten();
-        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, video_timeline: body.get(VIDEO_TIMELINE).cloned(), selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, said: None, runs: None, told: None, refused: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
+        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, video_timeline: body.get(VIDEO_TIMELINE).cloned(), scene: body.get(SCENE).cloned(), selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, said: None, runs: None, told: None, refused: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
 
     /// Each mention of a text asset in what a tool is given replaced by its words, and theirs in turn. Only here: what's read, what's sent and
@@ -1479,6 +1482,7 @@ impl Doc {
         flat.extend(asset.text.iter().map(|text| (TEXT.to_owned(), json!(text))));
         if let Some(kind) = &asset.node_kind { flat.insert(NODE_KIND.to_owned(), json!(kind)); }
         if let Some(timeline) = &asset.video_timeline { flat.insert(VIDEO_TIMELINE.to_owned(), super::video_timeline::served(timeline)); }
+        if let Some(scene) = &asset.scene { flat.insert(SCENE.to_owned(), scene.clone()); }
         if let Some(asset_type) = &asset.asset_type { flat.insert(ASSET_TYPE.to_owned(), json!(asset_type)); }
         if !asset.description.is_empty() {
             flat.insert("description".to_owned(), json!(asset.description));
