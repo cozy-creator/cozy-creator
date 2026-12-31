@@ -456,7 +456,7 @@ fn for_the_assistant(guide: &str) -> String {
         ("When an asset has `role: \"edit\"`", "When a picture is changed in place"),
         ("<edit_asset>", "<Kitchen>"),
         ("cite their semantic `<group>` tag (e.g., `<ashlyn>`)", "cite them by name (`<Mara>`)"),
-        ("Cite multi-sheet characters by their semantic `<group>` tag (e.g., `<ashlyn>`)", "Cite characters by name (`<Mara>`)"),
+        ("cite a character by one tag", "cite a character by name"),
         ("Cite multi-sheet characters by their `<group>` tag (e.g., `<ashlyn>`) or specific sheet (`<ashlyn.body>`, `<ashlyn.face>`)", "Cite characters by name (`<Mara>`)"),
         ("Cite each selected character by its semantic `<group>` or chosen single-view `<id>` tag (e.g., `<ashlyn>` or `<ashlyn.front>`, never pairing two separate reference images for the same person)", "Cite each character by name (`<Mara>`)"),
         ("Bind non-edit reference assets from", "Bind the other pictures from"),
