@@ -25,6 +25,8 @@ pub mod pipeline;
 pub mod prompt;
 pub mod rope;
 pub mod sampler;
+#[cfg(any(feature = "cuda", test))]
+mod step_memory;
 pub mod vae;
 
 use serde::{Deserialize, Serialize};
