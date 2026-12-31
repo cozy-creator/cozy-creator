@@ -4395,9 +4395,7 @@ mod mf3_mf5_mf6c_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).expect("plan MF3");
         let plan = ladder.primary().expect("primary tier");
@@ -4553,9 +4551,7 @@ mod mf3_mf5_mf6c_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).expect("plan");
         let plan = ladder.primary().expect("primary tier");
@@ -4653,9 +4649,7 @@ mod mf3_mf5_mf6c_tests {
         let too_small = HardwareBudget {
             usable_vram_bytes: 4 * MIB,
             vram_cap_bytes: Some(4 * MIB),
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let err_floor = plan_residency_ladder_with_policy(
             &graph,
@@ -4674,9 +4668,7 @@ mod mf3_mf5_mf6c_tests {
         let tight_feasible = HardwareBudget {
             usable_vram_bytes: 6 * MIB,
             vram_cap_bytes: Some(6 * MIB),
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let bounded = PlanSearchPolicy {
             max_candidates: 2,

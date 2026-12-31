@@ -67,7 +67,7 @@ fn tiles(tiles: &[f32], shape: &[usize], dtype: DType) -> AuthorResult<HostTenso
 /// The most that `work` held at once, beyond what was there before.
 fn most(work: impl FnOnce(&mut Request<'_>)) -> usize {
     let resolver = MemoryWeightResolver::new();
-    let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+    let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
     let mut session = AuthorSession::new(Engine::cpu(strassen::SmArch::Sm89), RequestSpec::new(1, OperationId::new("test", "decode"), budget));
     let mut host = SessionRequestHost::new(&mut session).with_resolver(&resolver);
     with_request(&mut host, |req| {

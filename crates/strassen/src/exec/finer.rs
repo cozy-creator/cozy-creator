@@ -131,7 +131,7 @@ pub fn gets_through(graph: &OpGraph, said: u64, there: u64, by_rows: bool, space
     let (mut counted, mut last) = (said, u64::MAX);
     loop {
         let compile = |graph: &OpGraph, pieces: Option<Pieces>| {
-            let budget = HardwareBudget { usable_vram_bytes: 1 << 40, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+            let budget = HardwareBudget { usable_vram_bytes: 1 << 40, vram_cap_bytes: None, steps: 8 };
             let policy = PlanSearchPolicy { tight: pieces.is_some(), over_operands: pieces.is_some_and(|pieces| pieces != Pieces::Heads), ..PlanSearchPolicy::default() };
             compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |node, _| Ok(space(graph, node)))
         };

@@ -96,7 +96,7 @@ The Rust workspace (`Cargo.toml`, Rust `1.99.1`, edition `2024`, `mimalloc` with
 ```text
 Layer 0 (Pure Metadata, Zero GPU/Net):  cozy-plugin-spec ── cozy-inputs-derive ── cozy-model-catalog ── cozy-codegen
 Layer 1 (Pure Storage & OS Seams):      cozytensors ── platform ── project-vault / project-mount ── api ── executor-api
-Layer 2 (GPU Core & Kernel ABI):        varena ── strassen-kernels (unsafe ABI) ── strassen ── strassen-media ── strassen-components
+Layer 2 (GPU Core & Kernel ABI):        varena ── strassen-kernels (unsafe ABI) ── strassen ── strassen-media ── strassen-components · scene (on strassen-media alone)
 Layer 3 (Acyclic Model Authoring):      strassen-model  ──▶  crates/models/* (100% #![forbid(unsafe_code)])
 Layer 4 (Execution Hosts & Daemons):    cozy-wasm-host ── tensorfs ── gpu-worker (PluginHost)
 Layer 5 (Control Plane & Product):      runtime (zero CUDA) ── calcifer (+ web/app dist) ── cli ── cozy (unified binary)
@@ -233,6 +233,10 @@ The Character workflow accepts original stills of one subject. It crops the head
 ### Finding things in pictures
 
 `sam3/segment` finds everything in up to 64 pictures that each of up to eight short names fits ("man in a striped apron"), and gives the box, the score and the outline of each. It doesn't know relations, actions, left or right. Each picture is read once and each name once, whatever the number of the others. The decoder's six steps each say where the 200 queries look next, and these places are worked out on the processor between the steps ([`places.rs`](../crates/models/sam3/src/places.rs)), as the numbers for them need logarithms and sines that no kernel has. The table [`sam3.json`](../crates/tensorfs-tools/converters/sam3.json) converts Meta's checkpoint with its tracker, which nothing reads yet (cr-580).
+
+### A Scene, drawn without a page
+
+A Scene is a crude 3D plan that video shots are filmed from: rooms, people, things, where each is at every second, and cameras. [`crates/scene`](../crates/scene/) takes it worked out into numbers and draws it on the processor, so it needs neither a page nor a graphics card: a picture at a second from a camera (`draw`), a plan from above with names (`plan`), a shot's clip of 17n + 5 frames (`clip`), and whose head is in a picture, how large, how far turned from us and hidden by whom (`heads`). One clock runs through all rooms: a camera's cut changes nothing, and whoever isn't in the shot's room stays as they were. Pictures and clips are bytes for the caller, and the frames go to FFmpeg and come back through pipes, so nothing of an encrypted project is written outside of it. How a Scene is written down, by a person or by the assistant, isn't this crate's business (cl-1956).
 
 ### Reusable results
 

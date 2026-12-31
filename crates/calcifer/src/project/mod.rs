@@ -4168,6 +4168,7 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
         let has_lock_row = back.assets.contains_key(&from_key)
             || lock.pending.values().any(|pending| name_key(&pending.asset) == from_key)
             || !lock.walk.works.is_empty()
+            || !lock.walk.open.is_empty()
             || !lock.walk.sums.is_empty()
             || !lock.walk.messages.is_empty();
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
@@ -4309,7 +4310,7 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
             ask.sent.insert(name_key(to));
         }
     }
-    for work in lock.walk.works.values_mut() {
+    for work in lock.walk.works.values_mut().chain(lock.walk.open.iter_mut().map(|open| &mut open.work)) {
         work.renamed(from, to);
     }
     lock.walk.sums.values_mut().filter(|sum| name_key(&sum.name) == key).for_each(|sum| to.clone_into(&mut sum.name));
@@ -4900,7 +4901,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
         how.with.map(|with| with(&ask)).transpose()?;
         // A chat asked on from an answer does no more of what that one called for.
         for next in ask.takes.iter().filter_map(|take| take.chat.as_ref()) {
-            next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, "the person wrote instead", "")).transpose()?;
+            next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, chat_work::WROTE.0, chat_work::WROTE.1)).transpose()?;
         }
         project.folder.keep_snapshot(&digest, &snapshot)?;
         let canceled: Vec<&Take> = {

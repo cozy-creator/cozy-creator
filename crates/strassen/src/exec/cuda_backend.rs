@@ -23,14 +23,14 @@
 mod pinned;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "cuda")]
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::yield_gate::StepYieldGate;
 use crate::{Error, Memory, Shortage};
-use crate::exec::cost_profile::{CostProfileStore, GpuSkuKey, H2dTransferKind, RunCostTracker};
 #[cfg(feature = "cuda")]
 use crate::exec::cuda_bind::bind_cuda_plan_with_ulysses;
 use crate::exec::dma_stage::PinnedDmaConfig;
@@ -64,7 +64,7 @@ use crate::exec::graphlets::{
 };
 use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
-    ArenaSlice, CompiledPlan, EventId, HardwareBudget, ResidencyMode, ScheduleOp, SlotRef,
+    ArenaSlice, CompiledPlan, EventId, ResidencyMode, ScheduleOp, SlotRef,
     VmmHandleRole, plan_persistent_tensor_host_ram_tier,
 };
 #[cfg(feature = "cuda")]
@@ -850,20 +850,13 @@ impl LiveBackendStats {
 
 #[cfg(feature = "cuda")]
 impl LiveBackendStats {
-    /// Counts what a load queued, and says which way it went.
-    fn record_dma_outcome(&mut self, out: DmaUploadOutcome) -> H2dTransferKind {
+    /// Counts what a load queued.
+    fn record_dma_outcome(&mut self, out: DmaUploadOutcome) {
         self.pinned_dma_bytes_total = self.pinned_dma_bytes_total.saturating_add(out.pinned_bytes);
         self.pinned_dma_fallback_bytes_total = self
             .pinned_dma_fallback_bytes_total
             .saturating_add(out.pageable_bytes);
         self.pinned_stage_peak_bytes = self.pinned_stage_peak_bytes.max(out.stage_bytes);
-        if out.pinned_bytes > 0 {
-            H2dTransferKind::Pinned
-        } else if out.pageable_bytes > 0 {
-            H2dTransferKind::Pageable
-        } else {
-            H2dTransferKind::Unknown
-        }
     }
 }
 
@@ -1614,7 +1607,6 @@ pub struct LiveExecBackend {
     nothing_to_give: Option<u64>,
     tensor_store: DeviceTensorStore,
     allocations_at_ready: u64,
-    cost_tracker: RunCostTracker,
     /// Optional one-shot mid-run OOM injection for deterministic step-down verification.
     pub inject_oom_once_at_node: Option<NodeId>,
     /// Plans that need more lack memory in the next so many tries, and nothing says how much.
@@ -1819,7 +1811,6 @@ impl LiveExecBackend {
             nothing_to_give: None,
             tensor_store: DeviceTensorStore::with_device_ordinal(device_ordinal),
             allocations_at_ready: 0,
-            cost_tracker: RunCostTracker::default(),
             inject_oom_once_at_node: None,
             #[cfg(test)]
             inject_oom_above: None,
@@ -1909,7 +1900,6 @@ impl LiveExecBackend {
         self.cpu_prepared_outputs.clear();
         self.outputs_in_ram.clear();
         self.cpu_slot_inputs.clear();
-        self.cost_tracker.clear_in_flight();
         self.inject_oom_once_at_node = None;
         self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
         self.sync_tensor_store_stats();
@@ -3048,35 +3038,6 @@ impl LiveExecBackend {
         &self.stats
     }
 
-    /// Latest EMA-smoothed sustained H2D bandwidth in GB/s (`[1.0, 128.0]`).
-    pub fn measured_h2d_gbps(&self) -> Option<f64> {
-        self.cost_tracker.measured_h2d_gbps()
-    }
-
-    /// Measured compute wall-clock duration in milliseconds for the most recently completed run.
-    pub fn last_run_compute_ms(&self) -> Option<f64> {
-        self.cost_tracker.last_run_compute_ms
-    }
-
-    /// Bind a persistent [`CostProfileStore`] + [`GpuSkuKey`] for automatic measured feedback.
-    pub fn apply_cost_profile(&mut self, sku: GpuSkuKey, store: Arc<Mutex<CostProfileStore>>) {
-        self.cost_tracker.bound = Some((sku, store));
-    }
-
-    /// Calibrate `base` with this backend's attached [`CostProfileStore`] and live measurements.
-    pub fn calibrate_budget(
-        &self,
-        fp: Option<GraphFingerprint>,
-        base: HardwareBudget,
-    ) -> HardwareBudget {
-        self.cost_tracker.calibrate(fp, base)
-    }
-
-    /// Atomically flush the attached [`CostProfileStore`] to disk (`Ok(())` when unbound/in-memory).
-    pub fn flush_cost_profile(&self) -> std::io::Result<()> {
-        self.cost_tracker.flush()
-    }
-
     /// [`WeightByteSource::give_ram`] of this backend's weights.
     pub(crate) fn give_ram(&self, bytes: u64) -> u64 {
         self.weight_source.as_ref().map_or(0, |source| source.give_ram(bytes))
@@ -3738,10 +3699,7 @@ impl LiveExecBackend {
         }
         #[cfg(feature = "cuda")]
         {
-            if !self.config.enable_cuda_graphs
-                || !self.engine.is_cuda()
-                || self.cost_tracker.is_enabled()
-            {
+            if !self.config.enable_cuda_graphs || !self.engine.is_cuda() {
                 return Ok(None);
             }
             super::cancel::check()?;
@@ -3945,7 +3903,7 @@ impl LiveExecBackend {
         // layout hashing + 300-entry pinned VA map reconstruction (supporting both LLM host I/O
         // and device-bound diffusion loops with stream-ordered DtoD I/O!).
         let mut fast_places = Places::new();
-        let mut fast_inputs_ok = capture_enabled && !self.cost_tracker.is_enabled();
+        let mut fast_inputs_ok = capture_enabled;
         if fast_inputs_ok {
             for &inp_val in &graph.inputs {
                 match inputs.get(&inp_val) {
@@ -4094,7 +4052,6 @@ impl LiveExecBackend {
             }
         }
 
-        let compute_t0 = self.cost_tracker.is_enabled().then(Instant::now);
         // If `prepare_cuda` had to evict pinned weights to fit this `FullResident` plan (e.g.
         // per-block DiT graphs streaming under a tight 6–12 GiB VRAM cap), skip futile CUDA Graph
         // capture that the very next block would immediately retire and destroy (`cr-612`).
@@ -4168,10 +4125,6 @@ impl LiveExecBackend {
                     .map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
                 cuda.launch_graph(slot_idx)
                     .map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
-                if compute_t0.is_some() {
-                    cuda.sync_compute_stream()
-                        .map_err(|e| map_strassen_err("cuda_graph_replay_sync", 0, e))?;
-                }
                 if let Some(state) = self.cuda_state.as_mut() {
                     let entry = Self::build_warm_graph_fast_entry(
                         graph,
@@ -4362,10 +4315,6 @@ impl LiveExecBackend {
             }
         }
 
-        if let Some(t0) = compute_t0 {
-            self.cost_tracker.finish_run(Some(t0.elapsed()));
-        }
-
         let (host_outputs, device_outputs, ordered_outputs) =
             export_bound_outputs(graph, plan, self, output_bindings, None, build_ordered)?;
 
@@ -4505,7 +4454,6 @@ impl LiveExecBackend {
                     used_ring_slots,
                     used_pinned_keys,
                 } => {
-                    self.cost_tracker.mark_compute_start();
                     let t_cmp = Instant::now();
                     let has_direct_inputs = self
                         .cuda_state
@@ -4540,7 +4488,6 @@ impl LiveExecBackend {
                 .cuda_inner()
                 .and_then(|c| c.sync_compute_stream())
                 .map_err(|e| map_strassen_err("cuda_graphlet_final_sync", 0, e))?;
-            self.cost_tracker.finish_run(None);
         }
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         let free_vram_mib = self
@@ -9337,9 +9284,7 @@ mod reservation_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 14 << 20,
             vram_cap_bytes: Some(14 << 20),
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
         let mut plan = ladder
@@ -9405,9 +9350,7 @@ mod reservation_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 12 << 20,
             vram_cap_bytes: Some(12 << 20),
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
         let streamed = ladder
@@ -9923,8 +9866,6 @@ impl ExecBackend for LiveExecBackend {
         self.stats.prepare_count = self.stats.prepare_count.saturating_add(1);
         self.stats.pinned_bytes_uploaded_last_run = 0;
         self.stats.streamed_bytes_h2d_last_run = 0;
-        self.cost_tracker
-            .begin_plan(plan.graph_fingerprint, graph.blocks.len());
 
         // Collect all required pinned weights (non-block pinned + resident blocks),
         // keyed by `scoped_cache_key()` so `ops.slot_with` adapter subsets remain distinct (`A11`).
@@ -10400,9 +10341,8 @@ impl ExecBackend for LiveExecBackend {
                     detail: "CUDA staging slot was not pre-allocated in prepare()".to_owned(),
                 })?;
             staged.offsets.clear();
-            let (mut cursor, mut total_bytes, mut by_itself) = (0usize, 0u64, 0u64);
+            let (mut cursor, mut total_bytes) = (0usize, 0u64);
             let mut places = Vec::with_capacity(inputs.len());
-            let h2d_t0 = Instant::now();
             let merge_work = &mut state.merge_work;
             let loaded = dma_ring.load(|dma_ring| {
                 for w in weights {
@@ -10463,10 +10403,8 @@ impl ExecBackend for LiveExecBackend {
                         return Err(ExecError::UnplannedAllocation { count: 1 });
                     }
                     let ptr = staged.buf.ptr_at(cursor).map_err(|e| map_strassen_err("weight_h2d_input", *bytes, e))?;
-                    match state.locked_copies.start(cuda, &staged.buf, cursor, &held)? {
-                        // The card does it, so it takes no time here.
-                        true => by_itself += *bytes,
-                        false => dma_ring.queue(&staged.buf, cursor, &UploadSource::Bytes(held, 0), len)?,
+                    if !state.locked_copies.start(cuda, &staged.buf, cursor, &held)? {
+                        dma_ring.queue(&staged.buf, cursor, &UploadSource::Bytes(held, 0), len)?;
                     }
                     places.push((*val, ptr, tensor));
                     cursor += len;
@@ -10474,9 +10412,8 @@ impl ExecBackend for LiveExecBackend {
                 }
                 Ok(())
             });
-            let h2d_kind = self.stats.record_dma_outcome(dma_ring.take_outcome());
+            self.stats.record_dma_outcome(dma_ring.take_outcome());
             loaded?;
-            let h2d_elapsed = h2d_t0.elapsed();
             staged.generation = slot.generation;
             for (val, ptr, tensor) in places {
                 state.direct_device_input_ptrs.insert(val, ptr, tensor.desc().clone());
@@ -10489,8 +10426,6 @@ impl ExecBackend for LiveExecBackend {
                 .stats
                 .streamed_bytes_h2d_total
                 .saturating_add(total_bytes);
-            self.cost_tracker
-                .record_h2d(total_bytes - by_itself, h2d_elapsed, h2d_kind);
             return Ok(());
         }
 
@@ -10526,7 +10461,6 @@ impl ExecBackend for LiveExecBackend {
             })?;
         staged.offsets.clear();
         let mut cursor = 0usize;
-        let h2d_t0 = Instant::now();
         for (key, data) in payloads {
             cursor = cursor.next_multiple_of(QUANT_PART_ALIGN as usize);
             let end = cursor + data.len();
@@ -10544,7 +10478,6 @@ impl ExecBackend for LiveExecBackend {
             self.cpu_slot_inputs.insert(val, (slot, cursor));
             cursor += held.len();
         }
-        let h2d_elapsed = h2d_t0.elapsed();
         staged.generation = slot.generation;
         self.stats.streamed_bytes_h2d_last_run = self
             .stats
@@ -10554,8 +10487,6 @@ impl ExecBackend for LiveExecBackend {
             .stats
             .streamed_bytes_h2d_total
             .saturating_add(total_bytes);
-        self.cost_tracker
-            .record_h2d(total_bytes, h2d_elapsed, H2dTransferKind::Unknown);
         Ok(())
     }
 
@@ -10644,7 +10575,6 @@ impl ExecBackend for LiveExecBackend {
         if matches!(node.op, OpKind::BlockEnter(_) | OpKind::WeightH2D { .. }) {
             return Ok(());
         }
-        self.cost_tracker.mark_compute_start();
 
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
@@ -10746,7 +10676,6 @@ impl ExecBackend for LiveExecBackend {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("terminal_join_sync", 0, e))?;
             state.merged_copies.clear();
-            self.cost_tracker.finish_run(None);
             return Ok(());
         }
         for &ev in drain_events {
@@ -10757,7 +10686,6 @@ impl ExecBackend for LiveExecBackend {
                 });
             }
         }
-        self.cost_tracker.finish_run(None);
         Ok(())
     }
 
@@ -10886,14 +10814,6 @@ impl ExecBackend for LiveExecBackend {
             };
         }
         short
-    }
-
-    fn calibrate_budget(
-        &self,
-        fp: Option<GraphFingerprint>,
-        base: HardwareBudget,
-    ) -> HardwareBudget {
-        LiveExecBackend::calibrate_budget(self, fp, base)
     }
 
     fn begin_run_telemetry(&mut self) {
@@ -11812,7 +11732,6 @@ impl LiveExecBackend {
         }
         self.cpu_ready_events.clear();
         self.cpu_free_events.clear();
-        self.cost_tracker.clear_in_flight();
         self.inject_oom_once_at_node = None;
         self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
         self.stats.captured_graph_count = 0;
@@ -12042,9 +11961,7 @@ mod workspace_query_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         compile_plan_for(&g, &backend, &budget).expect("CpuRef kernels need no prepared workspace");
@@ -12069,9 +11986,7 @@ mod workspace_query_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let planned = |dtype| {
             let mut r = MemoryWeightResolver::new();
@@ -12115,9 +12030,7 @@ mod workspace_query_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         // Two halves of one 64-wide output row.
         let one_row = |node: &OpNode| match node.op {
@@ -14130,7 +14043,6 @@ impl LiveExecBackend {
             // If that isn't enough, the first one without room says so.
             let _ = pool.ensure_free_vram(bytes);
         }
-        let upload_t0 = Instant::now();
         let signs = self.engine.signs();
         let mut loaded: Vec<(WeightKey, (PinnedWeightBuf, u64))> = Vec::new();
         let mut merge_work = None;
@@ -14417,8 +14329,7 @@ impl LiveExecBackend {
         }
         let mut done = copied.flatten();
         drop(merge_work);
-        let uploaded_elapsed = upload_t0.elapsed();
-        let uploaded_kind = stats.record_dma_outcome(dma_ring.take_outcome());
+        stats.record_dma_outcome(dma_ring.take_outcome());
         if done.is_ok() {
             let load = |w: &WeightRef| load_weight_for_dma_ref(host_weights, weight_source, w);
             done = rooms.into_iter().try_for_each(|(key, (slots, weights, experts))| {
@@ -14454,8 +14365,6 @@ impl LiveExecBackend {
             .stats
             .pinned_bytes_uploaded_total
             .saturating_add(uploaded_bytes);
-        self.cost_tracker
-            .record_h2d(uploaded_bytes, uploaded_elapsed, uploaded_kind);
         fence_res?;
         // What is whole stays if the memory ends halfway, so that the next attempt loads the rest alone.
         let done = match done {
@@ -30108,9 +30017,7 @@ mod cpu_operand_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm90));
@@ -30268,9 +30175,7 @@ mod compound_ops_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder =
             compile_plan_ladder(graph, ExecTarget::CpuRef, &budget).expect("compile_plan_ladder");
@@ -30393,9 +30298,7 @@ mod compound_ops_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
 
         // 1. Mixed F32 shift/scale/gate with BF16 x: `g = ±0.003` and `scale = 1e-4` survive exact.
@@ -30641,7 +30544,7 @@ mod cr444_runtime_safety_tests {
     use crate::exec::executor::{Fit, OomStepDownRunner};
     use crate::exec::graph::{GraphBuilder, PrecisionReq};
     use crate::exec::planner::{
-        PlanLadder, PlanSearchPolicy, compile_plan_ladder, compile_plan_ladder_prepared_with_policy,
+        HardwareBudget, PlanLadder, PlanSearchPolicy, compile_plan_ladder, compile_plan_ladder_prepared_with_policy,
     };
 
     struct LegacyUnverifiedSource;
@@ -30663,9 +30566,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
 
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
@@ -30727,9 +30628,7 @@ mod cr444_runtime_safety_tests {
             &HardwareBudget {
                 usable_vram_bytes: 64 << 20,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
                 steps: 1,
-                block_compute_ms_hint: 1.0,
             },
             PlanSearchPolicy { allow_activation_striped: false, ..Default::default() },
             |_, _| Ok(0),
@@ -30798,9 +30697,7 @@ mod cr444_runtime_safety_tests {
             &HardwareBudget {
                 usable_vram_bytes: 64 << 20,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
                 steps: 1,
-                block_compute_ms_hint: 5.0,
             },
         )
         .unwrap();
@@ -30965,9 +30862,7 @@ mod cr444_runtime_safety_tests {
             &HardwareBudget {
                 usable_vram_bytes: 64 << 20,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
                 steps: 1,
-                block_compute_ms_hint: 1.0,
             },
         )
         .unwrap();
@@ -31000,9 +30895,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
         let release = |be: &mut LiveExecBackend, peak, lacked| {
@@ -31037,9 +30930,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_for(&g, &be, &budget).unwrap();
         let state = be.import_tensor(desc, &vec![0; 2 * dim]).unwrap();
@@ -31225,9 +31116,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap().primary().unwrap().clone();
 
@@ -31270,9 +31159,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let plan = |g: &OpGraph| {
             let ladder = compile_plan_ladder(g, ExecTarget::CpuRef, &budget).unwrap();
@@ -31334,9 +31221,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = |g: &OpGraph| compile_plan_ladder(g, ExecTarget::CpuRef, &budget).unwrap();
         let bytes = |g: &OpGraph| ladder(g).primary().unwrap().arena.total_arena_bytes;
@@ -31414,9 +31299,7 @@ mod cr444_runtime_safety_tests {
             &HardwareBudget {
                 usable_vram_bytes: 64 << 20,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
                 steps: 1,
-                block_compute_ms_hint: 1.0,
             },
         )
         .unwrap()
@@ -31534,9 +31417,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
 
         // Padded graph with UlyssesAttnMeta carrying valid_sq / valid_sk.
@@ -31649,9 +31530,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
 
         // 1. Isolated segments: [Isolated(2), Isolated(2)] with identical Q/K and distinct V per token.
@@ -31926,9 +31805,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
             .unwrap()
@@ -32061,9 +31938,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 8 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let x_f32_desc = TensorDesc::contiguous(vec![1, 1, 6], DType::F32);
         let g_f32 = Net::record(&[("logits", x_f32_desc)], store.as_ref(), |net, xs| {
@@ -32184,9 +32059,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let run_cuda_argmax = |vals: &[f32]| -> Result<i32, ExecError> {
             let desc = TensorDesc::contiguous(vec![1, 1, vals.len()], DType::F32);
@@ -32305,9 +32178,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let res_bytes: Vec<u8> = (0..DIM)
             .flat_map(|i| f32_to_bf16_bits(((i % 13) as f32) * 0.25 - 1.5).to_le_bytes())
@@ -32457,16 +32328,12 @@ mod cr444_runtime_safety_tests {
         let large_budget = HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let small_budget = HardwareBudget {
             usable_vram_bytes: 16 * 1024 * 1024,
             vram_cap_bytes: Some(16 * 1024 * 1024),
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
 
         let x_bytes: Vec<u8> = (0..K)
@@ -32632,9 +32499,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let plan_sliced = crate::exec::planner::compile_plan_ladder_prepared(
             &g_sliced,
@@ -32889,9 +32754,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let temb_bytes: Vec<u8> = (0..D)
             .flat_map(|i| f32_to_bf16_bits(((i % 17) as f32 - 8.0) * 0.125).to_le_bytes())
@@ -33069,9 +32932,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: Some(512 * 1024 * 1024),
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
 
         for m in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 16] {
@@ -33155,9 +33016,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: Some(512 * 1024 * 1024),
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let value = |i: usize, seed: usize| (((i * 7919 + seed * 104_729) % 4001) as f32 - 2000.0) / 1000.0;
         for (dtype, encoding) in [(DType::F32, WeightEncoding::F32), (DType::Bf16, WeightEncoding::Bf16)] {
@@ -33284,9 +33143,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: Some(512 * 1024 * 1024),
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
 
         let record_block = |m: usize| {
@@ -33548,9 +33405,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let whole = PlanSearchPolicy { allow_activation_striped: false, ..Default::default() };
         let ladder = compile_plan_ladder_prepared_with_policy(&g, be.target(), &budget, whole, |_, _| Ok(0)).unwrap();
@@ -33601,9 +33456,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 4 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         for pools in [600usize, 8_191, 8_192, 8_193, 262_144] {
@@ -33777,9 +33630,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 4 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let mut seed = 1_u32;
         let mut noise = |n: usize| -> Vec<f32> {
@@ -33864,9 +33715,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 4 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         // The last is longer than a grid of 65,535.
         for (tokens, dim) in [(1, 2_048), (8, 2_048), (512, 2_048), (4_096, 2_048), (70_000, 64)] {
@@ -33936,9 +33785,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 8 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let random = |seed: u64| {
             let z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -34580,9 +34427,7 @@ mod cr444_runtime_safety_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 4 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         for seq_q in [1usize, 4usize] {
             let (kv_cap, hd, heads, kv_heads, idx_heads, idx_dim) = (4096usize, 256usize, 16usize, 2usize, 4usize, 128usize);
@@ -34949,9 +34794,7 @@ mod qwen4_primitives_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 128 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
             .unwrap()
@@ -35044,9 +34887,7 @@ mod qwen4_primitives_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 32 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let plan_ple = compile_plan_ladder(&g_ple, ExecTarget::CpuRef, &budget)
             .unwrap()
@@ -35372,9 +35213,7 @@ mod qwen4_primitives_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 32 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
             let ladder = crate::exec::planner::compile_plan_ladder_prepared(
@@ -35464,9 +35303,7 @@ mod qwen4_primitives_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 16 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let to_bytes = |vals: &[f32]| -> Vec<u8> {
             vals.iter().flat_map(|v| v.to_le_bytes()).collect()

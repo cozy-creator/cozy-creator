@@ -51,8 +51,6 @@ use crate::native_llm::{
 };
 
 pub(crate) const CPU_TEST_DEFAULT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
-pub(crate) const UNMEASURED_PCIE_H2D_GBPS: f64 = 16.0;
-pub(crate) const UNMEASURED_BLOCK_COMPUTE_MS: f64 = 1.0;
 
 /// Lock-free GPU residency counters mirrored from [`AuthorSession`] for `varena` `WarmCache`
 /// estimation and host status queries without acquiring the session mutex.
@@ -491,9 +489,7 @@ pub(crate) fn build_budget_with_grant(
     Ok(HardwareBudget {
         usable_vram_bytes,
         vram_cap_bytes,
-        pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
         steps: steps_hint.max(1),
-        block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
     })
 }
 
@@ -1139,7 +1135,7 @@ mod tests {
 
     #[test]
     fn an_idle_session_gives_as_many_merged_weights_as_the_computer_lacks_ram_for() {
-        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
         let spec = RequestSpec::new(1, OperationId::new("test", "idle"), budget);
         let session = Mutex::new(AuthorSession::new(Engine::cpu(strassen::SmArch::Sm89), spec));
         let copies = BakedWeightCache::new(64);

@@ -1431,9 +1431,7 @@ pub(crate) fn default_hw_budget(
             .or_else(|| engine.mem_info().map(|(_, total)| total))
             .unwrap_or(DEFAULT_FALLBACK_VRAM_BYTES),
         vram_cap_bytes: cap_hint,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 5.0,
     }
 }
 
