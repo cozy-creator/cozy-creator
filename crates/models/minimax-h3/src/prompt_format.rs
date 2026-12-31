@@ -545,10 +545,15 @@ pub fn segment_call(
     let mut work = fill_sections(&normalize_prompt_headers(text), &[("non_diegetic_music", "N/A")]);
     let sections = parse_sections(&work);
 
-    let (mut retained, mut copied_audio) = (BTreeSet::new(), BTreeSet::new());
+    let (mut retained, mut copied_audio, mut kept_subjects) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     if let Some(ra) = sections.get("retention_analysis") {
         for line in work[ra.body_start..ra.body_end].lines() {
             let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
+            if let Some((who, kept)) = trimmed.split_once(':')
+                && !kept.trim().is_empty()
+            {
+                kept_subjects.extend(find_mentions(who).into_iter().map(|(_, _, inner)| name_key(inner)));
+            }
             if let Some((inner, after)) = leading_mention(trimmed)
                 && !after.split_once(':').is_some_and(|(_, r)| r.trim().is_empty())
                 && let Some(idx) = index.lookup(inner)
@@ -608,6 +613,10 @@ pub fn segment_call(
             definitions.push(format!("{} is the synchronized audio track of {slot}.", slot_of(&r.name, "audio")));
         }
         if own.contains(&(r.name.clone(), r.kind.slot_kind())) {
+            if !retained.contains(&(r.name.clone(), "picture")) {
+                let unsaid = subjects.get(&r.name).into_iter().flatten().filter(|subject| !kept_subjects.contains(&name_key(subject)));
+                retention.extend(unsaid.map(|subject| format!("<{subject}>: {KEEP_LOOK_RETENTION}")));
+            }
             continue;
         }
         if r.returns {
@@ -629,7 +638,7 @@ pub fn segment_call(
                 .lookup(owner)
                 .map(|i| index.pool[i].name.as_str())
                 .unwrap_or(owner.as_str());
-            format!("the voice-timbre reference for <{}>{spk}", subjects.get(canonical_owner).map_or(canonical_owner, String::as_str))
+            format!("the voice-timbre reference for <{}>{spk}", subjects.get(canonical_owner).filter(|made| made.len() == 1).and_then(BTreeSet::first).map_or(canonical_owner, String::as_str))
         });
         let mut def = if let Some(line) = of_text {
             // By the name as the text writes it, and with whose voice it is where the text names nobody.
@@ -892,7 +901,7 @@ fn apply_author_subject_def_edits(
     sections: &BTreeMap<&'static str, SectionSpan>,
     index: &RefIndex,
     used_names: &BTreeSet<String>,
-) -> (BTreeSet<(String, &'static str)>, BTreeMap<String, String>, BTreeMap<String, String>) {
+) -> (BTreeSet<(String, &'static str)>, BTreeMap<String, String>, BTreeMap<String, BTreeSet<String>>) {
     // Clips and sounds that a line defines by their name alone, with that line: H3 knows them by their label (cr-812).
     let mut named_only: BTreeMap<String, String> = BTreeMap::new();
     let mut own: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
@@ -1037,7 +1046,7 @@ fn apply_author_subject_def_edits(
     for (s, e, rep) in edits {
         work.replace_range(s..e, &rep);
     }
-    let subjects = subjects_of.into_iter().filter(|(_, subjects)| subjects.len() == 1).filter_map(|(idx, subjects)| Some((index.pool[idx].name.clone(), subjects.into_iter().next()?)));
+    let subjects = subjects_of.into_iter().map(|(idx, subjects)| (index.pool[idx].name.clone(), subjects));
     (own.into_keys().collect(), named_only, subjects.collect())
 }
 
@@ -1629,6 +1638,11 @@ detailed_description:
         let coat = "subject_definitions:\n<Subject 1> is the woman in <Ella>.\n<Subject 2> is the coat of <Ella>, as in <Coat>.\n\nsummary:\n[reference generation] <Ella> waits.\n\nretention_analysis:\n<Subject 1>: fully_preserved - her face.\n<Subject 2>: fully_preserved - the coat.\n\ndetailed_description:\n[Shot 1] <Ella> waits in <Subject 2>.\n\nnon_diegetic_music:\nN/A";
         let call = segment_call(coat, &[PromptReference::new("Ella", PromptReferenceKind::Subject), PromptReference::new("Coat", PromptReferenceKind::Subject)], &SegmentCallOptions::default());
         assert!(call.prompt.contains("<Subject 2> is the coat of <Subject 1>, as in <") && !call.prompt.contains("<Ella>"), "{}", call.prompt);
+
+        // Whose looks the text says nothing of, H3 is told to keep them.
+        let unsaid = couple.replace("retention_analysis:\n<Couple>: fully_preserved - both of them.\n\n", "").replace("<Couple>", "<Ella>");
+        let call = segment_call(&unsaid, &refs, &SegmentCallOptions::default());
+        assert!(call.prompt.contains(&format!("retention_analysis:\n<Subject 1>: {KEEP_LOOK_RETENTION}\n<Subject 2>: {KEEP_LOOK_RETENTION}\n")), "{}", call.prompt);
 
         // A voice is said to be of the subject, too.
         let voiced = [PromptReference::new("Ella", PromptReferenceKind::Subject), PromptReference::new("Her voice", PromptReferenceKind::Audio).with_voice_owner("Ella")];
