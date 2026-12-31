@@ -14,7 +14,7 @@ pub mod types;
 
 pub use self::allocate::{
     AllocationContext, AllocationPlan, BATCH_STARVE_AGE_MS, EXPAND_HYSTERESIS_MS, GpuSlot,
-    JobRunState, MAX_CONSECUTIVE_INTERACTIVE, MAX_RESIZES_PER_JOB, MIN_RESIDENCY_MS,
+    JobRunState, MAX_CONSECUTIVE_INTERACTIVE, MAX_RESIZES_PER_JOB,
     MIN_RUN_STEPS_BEFORE_REPAUSE, MIN_YIELD_REMAINING_STEPS, PAUSE_MIN_REMAINING_MS,
     RunnableJob, YieldDecision, YieldReason, plan_allocation,
 };

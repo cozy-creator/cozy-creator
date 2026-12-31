@@ -4,8 +4,8 @@
 //! ONLY, ZERO `HashMap`, ZERO `Instant`, ZERO I/O) built around:
 //! - 3 priority tiers (`Interactive`, `Normal`, `Batch`) plus deadlock-prevention boost for parked-parent children,
 //! - unified gang resizing `G -> G'` (`|G'| ∈ {0} ∪ allowed_widths`, where pause = `0`),
-//! - strict anti-thrash (`< 2` remaining steps, `< PAUSE_MIN_REMAINING_MS`, `MIN_RUN_STEPS_BEFORE_REPAUSE`,
-//!   `MIN_RESIDENCY_MS`, `MAX_CONSECUTIVE_INTERACTIVE`, `EXPAND_HYSTERESIS_MS`),
+//! - strict anti-thrash (`< 2` remaining steps, `< PAUSE_MIN_REMAINING_MS`, `MAX_CONSECUTIVE_INTERACTIVE`,
+//!   `EXPAND_HYSTERESIS_MS`),
 //! - warm-model & rank-0 stickiness.
 
 use std::cell::RefCell;
@@ -24,8 +24,6 @@ pub const PAUSE_MIN_REMAINING_MS: u64 = 8_000;
 pub const MIN_YIELD_REMAINING_STEPS: u32 = 2;
 /// Minimum steps a previously paused/resized job must complete before being yielded again.
 pub const MIN_RUN_STEPS_BEFORE_REPAUSE: u32 = 1;
-/// Fallback minimum wall-clock residency (ms) before a previously yielded job may yield again.
-pub const MIN_RESIDENCY_MS: u64 = 4_000;
 /// Maximum consecutive `Interactive` dispatches/overtakes before `Normal` is guaranteed a turn.
 pub const MAX_CONSECUTIVE_INTERACTIVE: usize = api::estimate::MAX_INTERACTIVE_CONSECUTIVE;
 /// Net time-savings margin (ms) above attach overhead required before opportunistically expanding.
@@ -70,13 +68,11 @@ pub enum JobRunState {
     Running {
         current_gpus: Vec<PhysicalGpuId>,
         phase: StagePhase,
-        started_at: Tick,
         yielding: bool,
         yielding_expand_target: Option<Vec<PhysicalGpuId>>,
         step_ms: Option<u64>,
         remaining_ms: Option<u64>,
         completed_steps: u32,
-        steps_in_current_attempt: u32,
         /// False when canceling, parked parent, standalone/coresident, or any rank lacks `step_yield`.
         yieldable: bool,
     },
@@ -199,10 +195,13 @@ pub fn remaining_steps_and_ms(job: &RunnableJob) -> (Option<u32>, Option<u64>) {
     (rem_steps, eff_rem_ms)
 }
 
-/// Whether a running job has enough left for a pause to be worth it.
+/// Whether a running job has enough left for a pause to be worth it. Before its first step what's known is the time for all of it, its loading
+/// and decoding too, where it can't pause: then it takes twice as much.
 pub fn worth_pausing(job: &RunnableJob) -> bool {
     let (steps, ms) = remaining_steps_and_ms(job);
-    steps.is_none_or(|steps| steps >= MIN_YIELD_REMAINING_STEPS) && ms.is_none_or(|ms| ms >= PAUSE_MIN_REMAINING_MS)
+    let whole = matches!(&job.state, JobRunState::Running { step_ms: None, .. });
+    let least = if whole { 2 * PAUSE_MIN_REMAINING_MS } else { PAUSE_MIN_REMAINING_MS };
+    steps.is_none_or(|steps| steps >= MIN_YIELD_REMAINING_STEPS) && ms.is_none_or(|ms| ms >= least)
 }
 
 /// Which waiting jobs get a GPU of which running one before that ends: `(waiting, running)`. The running one is less urgent, and
@@ -244,26 +243,15 @@ pub fn pauses(gpus: &[GpuSlot], jobs: &[RunnableJob], ctx: &AllocationContext) -
     found
 }
 
-/// Whether a running job has a step to come at which it can pause.
+/// Whether a running job has a step to come at which it can pause. It looks after each step, so one asked before its first, or as it goes on
+/// again, does that one and then pauses.
 fn has_a_step_to_pause_at(job: &RunnableJob) -> bool {
-    matches!(&job.state, JobRunState::Running { phase, yielding: false, yieldable: true, .. } if phase.is_yieldable()) && !job.has_parked_gpu_ancestor
+    matches!(&job.state, JobRunState::Running { phase, yielding: false, yieldable: true, .. } if !phase.is_peak()) && !job.has_parked_gpu_ancestor
 }
 
-/// Strict anti-thrash & liveness predicate: true iff a running job may cooperatively yield now.
-pub fn can_yield_job(job: &RunnableJob, now: Tick) -> bool {
-    let JobRunState::Running { started_at, steps_in_current_attempt, .. } = &job.state else {
-        return false;
-    };
-    if !has_a_step_to_pause_at(job) || !worth_pausing(job) {
-        return false;
-    }
-    if job.yield_count > 0
-        && *steps_in_current_attempt < MIN_RUN_STEPS_BEFORE_REPAUSE
-        && now.elapsed_since(*started_at) < MIN_RESIDENCY_MS
-    {
-        return false;
-    }
-    true
+/// Whether a running job may be asked now to pause.
+pub fn can_yield_job(job: &RunnableJob) -> bool {
+    has_a_step_to_pause_at(job) && worth_pausing(job)
 }
 
 /// Pure deterministic unified allocator (`BTreeMap`/`BTreeSet` ONLY, zero I/O, zero `Instant`).
@@ -299,7 +287,7 @@ pub fn plan_allocation(
                 for g in current_gpus {
                     yielding_owner.insert(g.clone(), (job.id, job.priority));
                 }
-            } else if can_yield_job(job, now) || ctx.ram_is_gone && has_a_step_to_pause_at(job) {
+            } else if can_yield_job(job) || ctx.ram_is_gone && has_a_step_to_pause_at(job) {
                 yieldable_running.insert(job.id);
                 let widths = effective_widths(job, total_gpus);
                 let can_shrink = widths.iter().any(|&w| w > 0 && (w as usize) < current_gpus.len());
@@ -1748,13 +1736,11 @@ mod tests {
         j.state = JobRunState::Running {
             current_gpus: current,
             phase: StagePhase::Denoise,
-            started_at: Tick(10),
             yielding: false,
             yielding_expand_target: None,
             step_ms: Some(step_ms),
             remaining_ms: Some(u64::from(rem_steps) * step_ms),
             completed_steps: tot.saturating_sub(rem_steps),
-            steps_in_current_attempt: 2,
             yieldable: true,
         };
         j
@@ -1879,7 +1865,7 @@ mod tests {
     }
 
     #[test]
-    fn anti_thrash_guards_block_near_finish_and_freshly_resumed_and_starvation_cap() {
+    fn a_job_near_its_end_is_not_asked_to_pause_and_one_that_goes_on_again_is() {
         let gpus = vec![slot(0, false, &[])];
         // 1. `< 2` remaining steps never yields even with large remaining_ms.
         let near_done = running(1, Priority::Normal, vec![gpu(0)], vec![1], 1, 15_000);
@@ -1890,16 +1876,13 @@ mod tests {
         let short_rem = running(1, Priority::Normal, vec![gpu(0)], vec![1], 3, 2_000);
         assert!(plan_allocation(&gpus, &[short_rem, high.clone()], &ctx(1), Tick(100)).yields.is_empty());
 
-        // 3. Previously yielded job (`yield_count == 1`) with 0 steps in current attempt and `< MIN_RESIDENCY_MS` never yields.
+        // 3. One that just goes on again is asked at once: it does a step before it looks.
         let mut fresh_resume = running(1, Priority::Normal, vec![gpu(0)], vec![1], 15, 1_500);
         fresh_resume.yield_count = 1;
-        if let JobRunState::Running { ref mut steps_in_current_attempt, ref mut started_at, .. } = fresh_resume.state {
-            *steps_in_current_attempt = 0;
-            *started_at = Tick(100);
+        if let JobRunState::Running { ref mut phase, .. } = fresh_resume.state {
+            *phase = StagePhase::Encode;
         }
-        assert!(plan_allocation(&gpus, &[fresh_resume.clone(), high.clone()], &ctx(1), Tick(500)).yields.is_empty());
-        // Once MIN_RESIDENCY_MS elapses (or 1 step completes), yielding is allowed again.
-        assert_eq!(plan_allocation(&gpus, &[fresh_resume, high.clone()], &ctx(1), Tick(100 + MIN_RESIDENCY_MS)).yields.len(), 1);
+        assert_eq!(plan_allocation(&gpus, &[fresh_resume, high.clone()], &ctx(1), Tick(100)).yields.len(), 1);
 
         // 4. `MAX_CONSECUTIVE_INTERACTIVE` blocks Interactive from preempting Normal!
         let reg = running(1, Priority::Normal, vec![gpu(0)], vec![1], 15, 1_500);
