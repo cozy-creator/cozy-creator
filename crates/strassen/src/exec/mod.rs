@@ -32,6 +32,8 @@ pub mod kv_cache;
 pub mod metric;
 pub mod parts;
 pub mod planner;
+#[cfg(any(feature = "cuda", test))]
+pub mod read_ahead;
 pub mod schedule_opt;
 pub mod signs;
 pub mod tensor_store;
@@ -67,7 +69,9 @@ pub use delta_net::{
     sigmoid_f32, silu_f32, stable_softplus_f32,
 };
 #[cfg(feature = "cuda")]
-pub use dit_moe_gpu::{DitGpuBuf, DitMoeGpuExecutor, QuantLinearWeight, ThreeTierWeightBank};
+pub use dit_moe_gpu::{DitGpuBuf, DitMoeGpuExecutor, QuantLinearWeight, Slab, SlabPart, ThreeTierWeightBank};
+#[cfg(feature = "cuda")]
+pub use read_ahead::Piece;
 pub use dit_moe_gpu::{
     DitAttentionBackend, DitAttentionConfig, DitQuantFormat, DitStepMetrics, KernelParityEntry,
     KernelParityReport, MoeExpertSlabBatch, MoeExpertSlabLayout, MoeHeadConfig,

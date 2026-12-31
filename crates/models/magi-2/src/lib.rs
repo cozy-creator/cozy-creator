@@ -22,6 +22,8 @@ pub mod dit;
 pub mod gpu_backend;
 pub mod media;
 pub mod pipeline;
+#[cfg(any(feature = "cuda", test))]
+mod placement;
 pub mod prompt;
 pub mod rope;
 pub mod sampler;

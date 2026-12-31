@@ -10,7 +10,7 @@
 //!   [`QuantMatrixSlabLayout`], [`MoeExpertSlabLayout`], [`MoeExpertSlabBatch`],
 //!   [`DitAttentionConfig`], [`MoeHeadConfig`], and [`KernelParityReport`] (always available).
 //! - [`ThreeTierWeightBank`] (`#[cfg(feature = "cuda")]`): Tier-0 VRAM `DeviceBuf`, Tier-1
-//!   page-locked host RAM `PinnedHostBuf`, and Tier-2 `DirectSlabReader` (`io_uring` `O_DIRECT`)
+//!   page-locked host RAM `PinnedHostBuf`, and Tier-2 slabs on disk, read ahead
 //!   with 2-slot double-buffered async staging overlapping slab `k + 1` NVMe -> Pinned -> VRAM H2D
 //!   on `copy_stream` with slab `k` compute on `compute_stream`.
 //! - [`DitMoeGpuExecutor`] (`#[cfg(feature = "cuda")]`): quantized linear dispatch (`Bf16`, `F32`,
@@ -35,10 +35,10 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 #[cfg(feature = "cuda")]
-use platform::durable::{DIRECT_SLAB_ALIGN, DirectSlabReader};
-
-#[cfg(feature = "cuda")]
-use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, PinnedHostBuf, SyncEvent, TimingEvent};
+use crate::cuda_ffi::{
+    ContextHandle, CuDevicePtr, CudaDriver, DeviceBuf, InitProof, PinnedHostBuf, RamToLock, SyncEvent, TimingEvent,
+    UninitByteSlice,
+};
 #[cfg(feature = "cuda")]
 use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
@@ -53,6 +53,10 @@ use crate::exec::dit_moe_kernels::{
     mhc_sinkhorn20_4x4_with_mode_f32, moe_gather_bf16_ref,
     moe_topk_sigmoid_biased_f32, swiglu7_bf16, swiglu7_convrot256_quantize_int8_bf16,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::dma_stage::{PinnedDmaConfig, PinnedDmaRing, READERS, UploadSource};
+#[cfg(feature = "cuda")]
+use crate::exec::read_ahead::{Piece, ReadAhead, Room};
 #[cfg(feature = "cuda")]
 use crate::exec::schedule_opt::act_quant_layout;
 #[cfg(feature = "cuda")]
@@ -214,7 +218,7 @@ pub enum SlabTier {
     Vram,
     /// Tier 1: permanently resident in CUDA page-locked host RAM (`PinnedHostBuf`).
     PinnedHostRam,
-    /// Tier 2: streamed on demand from NVMe via `DirectSlabReader` (`io_uring` `O_DIRECT`).
+    /// Tier 2: streamed on demand from NVMe and read ahead.
     DirectDisk,
 }
 
@@ -519,7 +523,6 @@ impl QuantLinearWeight {
 
 #[cfg(feature = "cuda")]
 struct StagingSlot {
-    pinned_buf: Option<PinnedHostBuf>,
     device_buf: Option<DeviceBuf>,
     h2d_done: SyncEvent,
     compute_done: SyncEvent,
@@ -534,7 +537,6 @@ impl StagingSlot {
         let driver = cuda.driver_arc();
         let ctx = cuda.context_handle();
         Ok(Self {
-            pinned_buf: None,
             device_buf: None,
             h2d_done: SyncEvent::new(Arc::clone(&driver), ctx)?,
             compute_done: SyncEvent::new(driver, ctx)?,
@@ -542,6 +544,18 @@ impl StagingSlot {
             h2d_pending: false,
             compute_pending: false,
         })
+    }
+
+    /// Starts to copy `ram` here, behind what still computes with the slot.
+    fn copy_from(&mut self, ram: &PinnedHostBuf, bytes: usize, stream: crate::cuda_ffi::StreamHandle) -> Result<()> {
+        if std::mem::take(&mut self.compute_pending) {
+            self.compute_done.wait_on(stream)?;
+        }
+        let card = (self.device_buf.as_ref()).ok_or_else(|| Error::Kernel("no room on the card for a slab".into()))?;
+        card.upload_at_from_pinned_async(0, ram, 0, bytes, stream)?;
+        self.h2d_done.record(stream)?;
+        self.h2d_pending = true;
+        Ok(())
     }
 
     fn ensure_device_buf(&mut self, cuda: &CudaEngineInner, need_bytes: usize) -> Result<&DeviceBuf> {
@@ -570,34 +584,93 @@ impl StagingSlot {
             .as_ref()
             .ok_or_else(|| Error::Kernel("staging device_buf missing after allocation".into()))
     }
+}
 
-    fn ensure_pinned_buf(&mut self, cuda: &CudaEngineInner, need_bytes: usize) -> Result<&mut PinnedHostBuf> {
-        let need = need_bytes.max(DIRECT_SLAB_ALIGN).next_multiple_of(DIRECT_SLAB_ALIGN);
-        if self.pinned_buf.as_ref().is_none_or(|b| b.len() < need) {
-            if self.h2d_pending {
-                self.h2d_done.synchronize()?;
-                self.h2d_pending = false;
-            }
-            self.pinned_buf = None;
-            let pinned = PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), need)?;
-            self.pinned_buf = Some(pinned);
-        }
-        self.pinned_buf
-            .as_mut()
-            .ok_or_else(|| Error::Kernel("staging pinned_buf missing after allocation".into()))
+/// A stretch of a slab: where in the slab, and what goes there.
+#[cfg(feature = "cuda")]
+pub struct SlabPart {
+    at: usize,
+    bytes: usize,
+    from: UploadSource,
+}
+
+#[cfg(feature = "cuda")]
+impl SlabPart {
+    pub fn made(at: usize, bytes: Vec<u8>) -> Self {
+        Self { at, bytes: bytes.len(), from: UploadSource::bytes(bytes) }
+    }
+
+    pub fn in_file(at: usize, file: &Arc<std::fs::File>, offset: u64, bytes: usize) -> Self {
+        Self { at, bytes, from: UploadSource::File(Arc::clone(file), offset) }
     }
 }
 
-/// Three-tier weight slab bank managing Tier-0 VRAM `DeviceBuf`s, Tier-1 page-locked host RAM
-/// `PinnedHostBuf`s, and Tier-2 `DirectSlabReader` (`io_uring` `O_DIRECT`) slabs with 2-slot
-/// double-buffered asynchronous staging (`copy_stream` + `SyncEvent` overlapping slab `k + 1`
-/// NVMe -> Pinned -> VRAM H2D with slab `k` compute on `compute_stream`).
+/// Weights that lie together, by what they are made of: `parts` follow each other, with gaps at most.
+#[cfg(feature = "cuda")]
+pub struct Slab {
+    pub id: u32,
+    pub bytes: usize,
+    pub parts: Vec<SlabPart>,
+}
+
+#[cfg(feature = "cuda")]
+impl Slab {
+    /// Writes the slab where it stays, each byte once, zeros in the gaps.
+    fn fill(&self, mut left: UninitByteSlice<'_>) -> std::io::Result<InitProof> {
+        let (mut at, mut done) = (0, InitProof::empty());
+        for part in &self.parts {
+            let (gap, rest) = left.split_at(part.at - at);
+            let (now, rest) = rest.split_at(part.bytes);
+            done = done.combine(gap.zero()).combine(match &part.from {
+                UploadSource::File(file, offset) => now.read_exact_at(file, *offset)?,
+                UploadSource::Bytes(bytes, from) => now.copy_from(&(**bytes).as_ref()[*from..][..part.bytes]),
+                UploadSource::Made(..) => return Err(std::io::ErrorKind::Unsupported.into()),
+            });
+            (at, left) = (part.at + part.bytes, rest);
+        }
+        Ok(done.combine(left.zero()))
+    }
+
+    /// `None` if the budget for page-locked RAM or the machine has no room for it.
+    fn in_ram(&self, driver: &Arc<CudaDriver>, context: ContextHandle) -> Result<Option<PinnedHostBuf>> {
+        let Some(mut ram) = RamToLock::try_alloc(self.bytes, varena::global_pinned_host_budget()) else {
+            return Ok(None);
+        };
+        let filled = self.fill(ram.as_uninit())?;
+        let _context = driver.push_context(context)?;
+        ram.lock(Arc::clone(driver), filled).map(Some)
+    }
+}
+
+/// A room of the ring that slabs from the disk go through.
+#[cfg(feature = "cuda")]
+struct LockedRoom {
+    ram: PinnedHostBuf,
+    copied: SyncEvent,
+    copying: bool,
+    driver: Arc<CudaDriver>,
+    context: ContextHandle,
+}
+
+#[cfg(feature = "cuda")]
+impl Room for LockedRoom {
+    fn emptied(&mut self) -> std::io::Result<&mut [u8]> {
+        if std::mem::take(&mut self.copying) {
+            let _context = self.driver.push_context(self.context).map_err(std::io::Error::other)?;
+            self.copied.synchronize().map_err(std::io::Error::other)?;
+        }
+        Ok(self.ram.as_mut_slice())
+    }
+}
+
+/// Weights in slabs, each on the card, in page-locked RAM or on disk. What isn't on the card goes there through two rooms in
+/// turn, so that one is filled while the card computes with the other. What is on disk is read ahead ([`ReadAhead`]).
 #[cfg(feature = "cuda")]
 pub struct ThreeTierWeightBank {
-    vram_slabs: HashMap<u32, DeviceBuf>,
+    vram_slabs: HashMap<u32, Arc<DeviceBuf>>,
     pinned_ram_slabs: HashMap<u32, PinnedHostBuf>,
-    disk_reader: Option<Arc<DirectSlabReader>>,
-    disk_slabs: HashMap<u32, (u64, usize)>,
+    ahead: Option<ReadAhead<LockedRoom>>,
+    disk_slabs: usize,
     staging: [StagingSlot; 2],
     disk_read_bytes: u64,
     disk_read_ms: f64,
@@ -610,123 +683,109 @@ pub struct ThreeTierWeightBank {
 
 #[cfg(feature = "cuda")]
 impl ThreeTierWeightBank {
-    /// Create a new three-tier weight bank bound to `engine` and an optional `DirectSlabReader`.
-    pub fn new(engine: Arc<Engine>, disk_reader: Option<Arc<DirectSlabReader>>) -> Result<Self> {
+    /// `staged`: bytes of the largest slab that will pass through the two rooms on the card, which are made now so that no step
+    /// has to. With 0 they are made as they are needed.
+    pub fn new(engine: Arc<Engine>, staged: usize) -> Result<Self> {
         engine.bind_current_thread_context()?;
         let cuda = engine.cuda_inner()?;
-        let s0 = StagingSlot::new(cuda)?;
-        let s1 = StagingSlot::new(cuda)?;
+        let mut staging = [StagingSlot::new(cuda)?, StagingSlot::new(cuda)?];
+        if staged > 0 {
+            for slot in &mut staging {
+                slot.ensure_device_buf(cuda, staged)?;
+            }
+        }
         Ok(Self {
-            engine,
             vram_slabs: HashMap::new(),
             pinned_ram_slabs: HashMap::new(),
-            disk_reader,
-            disk_slabs: HashMap::new(),
-            staging: [s0, s1],
+            ahead: None,
+            disk_slabs: 0,
+            staging,
             disk_read_bytes: 0,
             disk_read_ms: 0.0,
             h2d_bytes: 0,
             h2d_ms: 0.0,
             disk_streamed_slabs: 0,
+            engine,
         })
     }
 
-    /// Create a weight bank with both double-buffered staging slots pre-allocated to `max_slab_bytes`
-    /// so steady-state streaming never allocates mid-step.
-    pub fn with_staging_capacity(
-        engine: Arc<Engine>,
-        disk_reader: Option<Arc<DirectSlabReader>>,
-        max_slab_bytes: usize,
-    ) -> Result<Self> {
-        let mut bank = Self::new(engine, disk_reader)?;
-        if max_slab_bytes > 0 {
-            let cuda = bank.engine.cuda_inner()?;
-            for slot in &mut bank.staging {
-                slot.ensure_device_buf(cuda, max_slab_bytes)?;
-                if bank.disk_reader.is_some() {
-                    slot.ensure_pinned_buf(cuda, max_slab_bytes)?;
-                }
+    /// Loads slabs onto the card. Returns those it had no room for.
+    pub fn load_vram(&mut self, slabs: Vec<Slab>) -> Result<Vec<Slab>> {
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        let stream = cuda.copy_stream();
+        let failed = |err: crate::exec::executor::ExecError| Error::Weights(format!("onto the card: {err}"));
+        let mut ring = PinnedDmaRing::new(cuda.driver_arc(), cuda.context_handle(), stream, PinnedDmaConfig::default());
+        let mut refused = Vec::new();
+        for slab in slabs {
+            let room = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), slab.bytes.max(256), cuda.compute_stream());
+            let Ok(room) = room.map(Arc::new) else {
+                refused.push(slab);
+                continue;
+            };
+            room.record_stream(stream)?;
+            ring.load(|ring| slab.parts.iter().try_for_each(|part| ring.queue(&room, part.at, &part.from, part.bytes)))
+                .map_err(failed)?;
+            self.vram_slabs.insert(slab.id, room);
+        }
+        drop(ring);
+        self.engine.sync_copy()?;
+        Ok(refused)
+    }
+
+    /// Reads slabs into page-locked RAM, several at once, each straight to where it stays. Returns those it had no room for.
+    pub fn load_ram(&mut self, slabs: Vec<Slab>) -> Result<Vec<Slab>> {
+        let cuda = self.engine.cuda_inner()?;
+        let (driver, context) = (cuda.driver_arc(), cuda.context_handle());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let read = || {
+            let mut done = Vec::new();
+            loop {
+                let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(slab) = slabs.get(n) else { return Ok::<_, Error>(done) };
+                done.push((n, slab.in_ram(&driver, context)?));
+            }
+        };
+        let done = std::thread::scope(|threads| {
+            let readers: Vec<_> = (0..READERS.min(slabs.len())).map(|_| threads.spawn(read)).collect();
+            let joined = readers.into_iter().map(|reader| reader.join());
+            joined.map(|done| done.unwrap_or_else(|_| Err(Error::Weights("a reader panicked".into())))).collect::<Result<Vec<_>>>()
+        })?;
+        let mut slabs: Vec<_> = slabs.into_iter().map(Some).collect();
+        for (n, ram) in done.into_iter().flatten() {
+            if let Some(ram) = ram {
+                let id = slabs[n].take().map(|slab| slab.id).expect("each is read once");
+                self.pinned_ram_slabs.insert(id, ram);
             }
         }
-        Ok(bank)
+        Ok(slabs.into_iter().flatten().collect())
     }
 
-    /// Attach or replace the Tier-2 `DirectSlabReader` (`io_uring` `O_DIRECT`).
-    pub fn attach_disk_reader(&mut self, reader: Arc<DirectSlabReader>) {
-        self.disk_reader = Some(reader);
-    }
-
-    /// Register an already-allocated Tier-0 VRAM `DeviceBuf` slab.
-    pub fn register_vram_slab(&mut self, slab_id: u32, buf: DeviceBuf) -> SlabWeightHandle {
-        let byte_len = buf.bytes();
-        self.vram_slabs.insert(slab_id, buf);
-        SlabWeightHandle::vram(slab_id, byte_len)
-    }
-
-    /// Allocate a Tier-0 VRAM slab and synchronously upload `bytes` to GPU.
-    pub fn upload_vram_slab(&mut self, slab_id: u32, bytes: &[u8]) -> Result<SlabWeightHandle> {
+    /// Leaves slabs on disk and reads them ahead in the order of `round`, which every step goes through. `rooms` of them are in
+    /// RAM at a time.
+    pub fn leave_on_disk(&mut self, file: Arc<std::fs::File>, round: Vec<Piece>, rooms: usize) -> Result<()> {
+        let Some(bytes) = round.iter().map(|piece| piece.bytes).max() else { return Ok(()) };
         self.engine.bind_current_thread_context()?;
         let cuda = self.engine.cuda_inner()?;
-        let buf = DeviceBuf::alloc_on_stream(
-            cuda.driver_arc(),
-            cuda.device(),
-            bytes.len().max(256),
-            cuda.compute_stream(),
-        )?;
-        if !bytes.is_empty() {
-            buf.upload_at_sync(0, bytes, cuda.compute_stream())?;
+        let (driver, context) = (cuda.driver_arc(), cuda.context_handle());
+        let mut made = Vec::new();
+        for _ in 0..rooms.min(round.len()) {
+            let Some(mut ram) = RamToLock::try_alloc(bytes, varena::global_pinned_host_budget()) else { break };
+            let filled = ram.as_uninit().zero();
+            made.push(LockedRoom {
+                ram: ram.lock(Arc::clone(&driver), filled)?,
+                copied: SyncEvent::new(Arc::clone(&driver), context)?,
+                copying: false,
+                driver: Arc::clone(&driver),
+                context,
+            });
         }
-        self.vram_slabs.insert(slab_id, buf);
-        Ok(SlabWeightHandle::vram(slab_id, bytes.len()))
-    }
-
-    /// Register an already-allocated Tier-1 page-locked host RAM `PinnedHostBuf` slab.
-    pub fn register_pinned_ram_slab(&mut self, slab_id: u32, buf: PinnedHostBuf) -> SlabWeightHandle {
-        let byte_len = buf.len();
-        self.pinned_ram_slabs.insert(slab_id, buf);
-        SlabWeightHandle::pinned_ram(slab_id, byte_len)
-    }
-
-    /// Allocate a Tier-1 page-locked host RAM slab and copy `bytes` into it.
-    pub fn load_pinned_ram_slab(&mut self, slab_id: u32, bytes: &[u8]) -> Result<SlabWeightHandle> {
-        self.engine.bind_current_thread_context()?;
-        let cuda = self.engine.cuda_inner()?;
-        let mut pinned = PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), bytes.len().max(256))?;
-        if !bytes.is_empty() {
-            pinned.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        if made.is_empty() {
+            return Err(Error::Weights(format!("no page-locked RAM for one piece of {bytes} B from the disk")));
         }
-        self.pinned_ram_slabs.insert(slab_id, pinned);
-        Ok(SlabWeightHandle::pinned_ram(slab_id, bytes.len()))
-    }
-
-    /// Read a slab from the bank's disk straight into its page-locked place in host RAM.
-    pub fn read_pinned_ram_slab(
-        &mut self,
-        slab_id: u32,
-        disk_offset: u64,
-        byte_len: usize,
-    ) -> Result<SlabWeightHandle> {
-        self.engine.bind_current_thread_context()?;
-        let cuda = self.engine.cuda_inner()?;
-        let reader = self
-            .disk_reader
-            .as_ref()
-            .ok_or_else(|| Error::Weights("a slab for host RAM needs the bank's DirectSlabReader".into()))?;
-        let mut pinned = PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), byte_len.max(256))?;
-        reader.read_exact_at(disk_offset, &mut pinned.as_mut_slice()[..byte_len])?;
-        self.pinned_ram_slabs.insert(slab_id, pinned);
-        Ok(SlabWeightHandle::pinned_ram(slab_id, byte_len))
-    }
-
-    /// Register a Tier-2 direct NVMe slab at `(disk_offset, byte_len)`.
-    pub fn register_disk_slab(
-        &mut self,
-        slab_id: u32,
-        disk_offset: u64,
-        byte_len: usize,
-    ) -> SlabWeightHandle {
-        self.disk_slabs.insert(slab_id, (disk_offset, byte_len));
-        SlabWeightHandle::direct_disk(slab_id, disk_offset, byte_len)
+        self.disk_slabs = round.len();
+        self.ahead = Some(ReadAhead::new(file, round, made));
+        Ok(())
     }
 
     #[inline]
@@ -741,7 +800,7 @@ impl ThreeTierWeightBank {
 
     #[inline]
     pub fn disk_slab_count(&self) -> usize {
-        self.disk_slabs.len()
+        self.disk_slabs
     }
 
     /// Asynchronously stage `handle` into double-buffer slot `slot_idx & 1` on `copy_stream`.
@@ -749,9 +808,7 @@ impl ThreeTierWeightBank {
     /// - Tier 0 (`Vram`): zero-cost no-op.
     /// - Tier 1 (`PinnedHostRam`): waits for prior `compute_done` on `copy_stream` in hardware and
     ///   enqueues `upload_at_from_pinned_async` + records `h2d_done`.
-    /// - Tier 2 (`DirectDisk`): synchronizes any in-flight H2D on the slot's pinned host buffer,
-    ///   reads via `DirectSlabReader::read_exact_at` directly into page-aligned CUDA pinned memory,
-    ///   waits for `compute_done` on `copy_stream`, and enqueues async H2D + records `h2d_done`.
+    /// - Tier 2 (`DirectDisk`): the same from the room it was read into, which then gets the next slab.
     pub fn prefetch_slab(&mut self, handle: SlabWeightHandle, slot_idx: usize) -> Result<()> {
         if handle.tier == SlabTier::Vram || handle.byte_len == 0 {
             return Ok(());
@@ -782,74 +839,29 @@ impl ThreeTierWeightBank {
                         handle.byte_len
                     )));
                 }
-                if slot.compute_pending {
-                    slot.compute_done.wait_on(copy_stream)?;
-                    slot.compute_pending = false;
-                }
-                let t0 = Instant::now();
-                let dev = slot
-                    .device_buf
-                    .as_ref()
-                    .ok_or_else(|| Error::Kernel("staging device_buf unavailable".into()))?;
-                dev.upload_at_from_pinned_async(0, pinned, 0, handle.byte_len, copy_stream)?;
-                slot.h2d_done.record(copy_stream)?;
+                let started = Instant::now();
+                slot.copy_from(pinned, handle.byte_len, copy_stream)?;
                 self.h2d_bytes = self.h2d_bytes.saturating_add(handle.byte_len as u64);
-                self.h2d_ms += t0.elapsed().as_secs_f64() * 1e3;
+                self.h2d_ms += started.elapsed().as_secs_f64() * 1e3;
                 slot.in_flight_slab = Some(handle.slab_id);
-                slot.h2d_pending = true;
             }
             SlabTier::DirectDisk => {
-                let reader = self.disk_reader.as_ref().ok_or_else(|| {
-                    Error::Weights(format!(
-                        "Tier-2 DirectDisk slab_id={} requested without DirectSlabReader attached",
-                        handle.slab_id
-                    ))
-                })?;
-                let (disk_offset, disk_len) = self
-                    .disk_slabs
-                    .get(&handle.slab_id)
-                    .copied()
-                    .unwrap_or((handle.disk_offset, handle.byte_len));
-                if disk_len < handle.byte_len {
-                    return Err(Error::Weights(format!(
-                        "Tier-2 slab_id={} registered len {} < handle.byte_len {}",
-                        handle.slab_id, disk_len, handle.byte_len
-                    )));
-                }
-
-                // Wait for any previous H2D reading `slot.pinned_buf` BEFORE overwriting it from disk.
-                if slot.h2d_pending {
-                    slot.h2d_done.synchronize()?;
-                    slot.h2d_pending = false;
-                }
-
-                let pinned = slot.ensure_pinned_buf(cuda, handle.byte_len)?;
-                let t_disk = Instant::now();
-                reader.read_exact_at(disk_offset, &mut pinned.as_mut_slice()[..handle.byte_len])?;
+                let ahead = (self.ahead.as_mut())
+                    .ok_or_else(|| Error::Weights(format!("slab {} isn't read from the disk", handle.slab_id)))?;
+                let waited = Instant::now();
+                let mut room = ahead.take(handle.slab_id)?;
                 self.disk_read_bytes = self.disk_read_bytes.saturating_add(handle.byte_len as u64);
-                self.disk_read_ms += t_disk.elapsed().as_secs_f64() * 1e3;
+                self.disk_read_ms += waited.elapsed().as_secs_f64() * 1e3;
                 self.disk_streamed_slabs = self.disk_streamed_slabs.saturating_add(1);
 
-                // Wait for consumer compute on `slot.device_buf` in hardware on `copy_stream`.
-                if slot.compute_pending {
-                    slot.compute_done.wait_on(copy_stream)?;
-                    slot.compute_pending = false;
-                }
-                let t_h2d = Instant::now();
-                let pinned_ref = slot
-                    .pinned_buf
-                    .as_ref()
-                    .ok_or_else(|| Error::Kernel("staging pinned_buf unavailable".into()))?;
-                let dev = slot
-                    .device_buf
-                    .as_ref()
-                    .ok_or_else(|| Error::Kernel("staging device_buf unavailable".into()))?;
-                dev.upload_at_from_pinned_async(0, pinned_ref, 0, handle.byte_len, copy_stream)?;
-                slot.h2d_done.record(copy_stream)?;
+                let started = Instant::now();
+                let copied = slot.copy_from(&room.ram, handle.byte_len, copy_stream).and_then(|()| room.copied.record(copy_stream));
+                room.copying = true;
+                ahead.give_back(room);
+                copied?;
                 self.h2d_bytes = self.h2d_bytes.saturating_add(handle.byte_len as u64);
-                self.h2d_ms += t_h2d.elapsed().as_secs_f64() * 1e3;
+                self.h2d_ms += started.elapsed().as_secs_f64() * 1e3;
                 slot.in_flight_slab = Some(handle.slab_id);
-                slot.h2d_pending = true;
             }
         }
 

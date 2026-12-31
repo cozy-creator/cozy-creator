@@ -5,7 +5,6 @@
 //! - [`crate::convert::convert_magi2_checkpoint`] & [`crate::convert::Magi2CheckpointStore`]
 //! - [`strassen::DitMoeGpuExecutor`] & [`strassen::ThreeTierWeightBank`]
 //! - [`strassen_model::DitMoeResidencyPlan`] & [`strassen_model::plan_head_tiling`]
-//! - [`platform::durable::DirectSlabReader`] (`io_uring` `O_DIRECT` Tier-2 streaming)
 //!
 //! Supports **all three MAGI-2 variants** (`Preview114B`, `Refiner7B`, `Flagship482B`) across
 //! **both single-GPU (`gpus == 1`, including `--vram-cap-gib 6`) and multi-GPU (`gpus == 2, 4, 8`
@@ -462,6 +461,8 @@ impl Magi2GpuBackend for RealMagi2GpuBackend {
 
 #[cfg(feature = "cuda")]
 mod cuda_impl {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::File;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Barrier, mpsc};
@@ -470,17 +471,16 @@ mod cuda_impl {
 
     use cozytensors::format::Dtype;
     use platform::contain::host_memory;
-    use platform::durable::DirectSlabReader;
     use strassen::engine::{EngineConfig, NcclProcessRankComm, NcclUniqueId, nccl_generate_unique_id};
     use strassen::exec::dit_moe_kernels::{bf16_to_f32, f32_to_bf16_rn};
     use strassen::{
         DitAttentionBackend, DitAttentionConfig, DitGpuBuf, DitMoeGpuExecutor, DitQuantFormat,
-        DitStepMetrics, Engine, MoeExpertSlabBatch, MoeExpertSlabLayout, MoeHeadConfig,
-        QuantMatrixSlabLayout, SlabWeightHandle, ThreeTierWeightBank,
+        DitStepMetrics, Engine, MoeExpertSlabBatch, MoeExpertSlabLayout, MoeHeadConfig, Piece,
+        QuantMatrixSlabLayout, Slab, SlabPart, SlabTier, SlabWeightHandle, ThreeTierWeightBank,
     };
     use strassen_model::{
         DitMoeParallelRank, DitMoeResidencyBudget, DitMoeResidencyPlan, DitMoeTierPlan,
-        ExpertSlabLocation, per_rank_host_budget,
+        per_rank_host_budget,
     };
 
     use super::{
@@ -493,7 +493,7 @@ mod cuda_impl {
     };
     use crate::context::build_step_time_features;
     use crate::convert::{
-        ExpertSlabLayout, MAGI2_COMPONENT_NAME, Magi2CheckpointStore, Magi2LoadedTensor,
+        ExpertSlabLayout, LocatedPart, MAGI2_COMPONENT_NAME, Magi2CheckpointStore,
         SlabMatrixLayout, tile_nvfp4_cublas_128x4,
     };
     use crate::dit::MAGI2_NORM_EPS;
@@ -505,6 +505,7 @@ mod cuda_impl {
         FourierRope, MagiClock, ReferenceCoordSpecs, build_grid_coords_3axis,
         build_multimodal_coords,
     };
+    use crate::placement::{Place, place};
     use crate::sampler::{MagCacheConfig, MagCacheController, MagCacheDecision};
     use crate::step_memory::StepMemory;
 
@@ -565,28 +566,41 @@ mod cuda_impl {
     // Slab Packing Helpers (Non-Routed Layer Slabs & Routed Expert Slabs)
     // ------------------------------------------------------------------------
 
-    struct SlabPacker {
-        buf: Vec<u8>,
+    /// Lays out what will lie together in a slab. What the file has as it is needed is only noted, not read.
+    struct SlabPacker<'a> {
+        store: &'a Magi2CheckpointStore,
+        file: Arc<File>,
+        parts: Vec<SlabPart>,
+        end: usize,
     }
 
-    impl SlabPacker {
-        fn new() -> Self {
-            Self { buf: Vec::new() }
+    impl<'a> SlabPacker<'a> {
+        fn new(store: &'a Magi2CheckpointStore, file: &Arc<File>) -> Self {
+            Self { store, file: Arc::clone(file), parts: Vec::new(), end: 0 }
         }
 
         fn push_aligned(&mut self, bytes: &[u8]) -> usize {
-            let off = self.buf.len().next_multiple_of(SLAB_PACK_ALIGN);
-            if off > self.buf.len() {
-                self.buf.resize(off, 0);
-            }
-            self.buf.extend_from_slice(bytes);
-            off
+            let at = self.end.next_multiple_of(SLAB_PACK_ALIGN);
+            self.parts.push(SlabPart::made(at, bytes.to_vec()));
+            self.end = at + bytes.len();
+            at
         }
 
-        fn finish(mut self) -> Vec<u8> {
-            let len = self.buf.len().max(SLAB_PACK_ALIGN).next_multiple_of(SLAB_PACK_ALIGN);
-            self.buf.resize(len, 0);
-            self.buf
+        fn push_stored(&mut self, part: &LocatedPart, range: std::ops::Range<usize>) -> Result<usize> {
+            let at = self.end.next_multiple_of(SLAB_PACK_ALIGN);
+            self.end = at;
+            for (offset, bytes) in part.stretches(range.clone()) {
+                self.parts.push(SlabPart::in_file(self.end, &self.file, offset, bytes));
+                self.end += bytes;
+            }
+            if self.end - at != range.len() {
+                return Err(Magi2Error::Convert(format!("a weight has {} of {} B", self.end - at, range.len())));
+            }
+            Ok(at)
+        }
+
+        fn finish(self, id: u32) -> Slab {
+            Slab { id, bytes: self.end.max(1).next_multiple_of(SLAB_PACK_ALIGN), parts: self.parts }
         }
     }
 
@@ -594,24 +608,18 @@ mod cuda_impl {
         store.header().tensor(MAGI2_COMPONENT_NAME, key).is_some()
     }
 
-    fn read_first_existing(store: &Magi2CheckpointStore, keys: &[String]) -> Result<Magi2LoadedTensor> {
-        for k in keys {
-            if tensor_exists(store, k) {
-                return store.read_non_routed_tensor(k);
-            }
-        }
-        Err(Magi2Error::Convert(format!(
-            "checkpoint missing all candidate keys: {keys:?}"
-        )))
+    fn first_existing<'k>(store: &Magi2CheckpointStore, keys: &'k [String]) -> Result<&'k str> {
+        (keys.iter().find(|k| tensor_exists(store, k)).map(String::as_str))
+            .ok_or_else(|| Magi2Error::Convert(format!("checkpoint missing all candidate keys: {keys:?}")))
     }
 
     fn read_f32_first_existing(store: &Magi2CheckpointStore, keys: &[String]) -> Result<Vec<f32>> {
-        read_first_existing(store, keys)?.decode_f32()
+        store.read_non_routed_f32(first_existing(store, keys)?)
     }
 
     /// Pack a `[num_slices * slice_len]` F32 norm weight into BF16 slices inside `packer`.
     fn pack_norm_bf16_slices(
-        packer: &mut SlabPacker,
+        packer: &mut SlabPacker<'_>,
         vals_f32: &[f32],
         dim: usize,
         expected_slices: usize,
@@ -638,7 +646,7 @@ mod cuda_impl {
 
     /// Pack a `[num_slices * slice_len]` F32 norm weight into F32 slices inside `packer`.
     fn pack_norm_f32_slices(
-        packer: &mut SlabPacker,
+        packer: &mut SlabPacker<'_>,
         vals_f32: &[f32],
         dim: usize,
     ) -> Result<Vec<usize>> {
@@ -656,18 +664,19 @@ mod cuda_impl {
         Ok(offs)
     }
 
-    /// Pack a 2D plain or quantized `Magi2LoadedTensor` of shape `[num_slices * out_per_slice, in_features]`
+    /// Pack a 2D plain or quantized tensor of shape `[num_slices * out_per_slice, in_features]`
     /// into `num_slices` independent [`QuantMatrixSlabLayout`] entries inside `packer`.
     ///
     /// For `nvfp4`, automatically tiles each modality slice's canonical `row_major` scales into
     /// cuBLASLt `cublas_128x4` order once at load time (`scale_is_row_major = false`).
     fn pack_quant_linear_slices(
-        packer: &mut SlabPacker,
-        tensor: &Magi2LoadedTensor,
+        packer: &mut SlabPacker<'_>,
+        key: &str,
         num_slices: usize,
         out_per_slice: usize,
         in_features: usize,
     ) -> Result<Vec<QuantMatrixSlabLayout>> {
+        let tensor = packer.store.locate_tensor(key)?;
         if tensor.shape.len() != 2 {
             return Err(Magi2Error::Shape(format!(
                 "linear tensor {:?} expected rank 2, got {:?}",
@@ -686,14 +695,12 @@ mod cuda_impl {
         let mut layouts = Vec::with_capacity(num_slices);
         match &tensor.encoding {
             None => {
-                let raw = tensor.raw_plain_bytes().ok_or_else(|| {
-                    Magi2Error::Convert(format!("plain tensor {:?} missing bytes", tensor.key))
-                })?;
+                let raw = tensor.part("")?;
                 match tensor.dtype {
                     Dtype::BF16 => {
                         let slice_bytes = out_per_slice * in_features * 2;
                         for s in 0..num_slices {
-                            let w_off = packer.push_aligned(&raw[s * slice_bytes..(s + 1) * slice_bytes]);
+                            let w_off = packer.push_stored(raw, s * slice_bytes..(s + 1) * slice_bytes)?;
                             layouts.push(QuantMatrixSlabLayout {
                                 format: DitQuantFormat::Bf16,
                                 out_features: out_per_slice,
@@ -710,7 +717,7 @@ mod cuda_impl {
                     Dtype::F32 => {
                         let slice_bytes = out_per_slice * in_features * 4;
                         for s in 0..num_slices {
-                            let w_off = packer.push_aligned(&raw[s * slice_bytes..(s + 1) * slice_bytes]);
+                            let w_off = packer.push_stored(raw, s * slice_bytes..(s + 1) * slice_bytes)?;
                             layouts.push(QuantMatrixSlabLayout {
                                 format: DitQuantFormat::F32,
                                 out_features: out_per_slice,
@@ -725,7 +732,7 @@ mod cuda_impl {
                         }
                     }
                     _ => {
-                        let f32s = tensor.decode_f32()?;
+                        let f32s = packer.store.read_non_routed_f32(key)?;
                         let slice_elems = out_per_slice * in_features;
                         for s in 0..num_slices {
                             let bf16 = f32_to_bf16_le_bytes(&f32s[s * slice_elems..(s + 1) * slice_elems]);
@@ -747,22 +754,17 @@ mod cuda_impl {
             }
             Some(enc) => match enc.scheme.as_str() {
                 "nvfp4" => {
-                    let w_part = tensor.part("weight").ok_or_else(|| {
-                        Magi2Error::Convert(format!("nvfp4 {:?} missing weight part", tensor.key))
-                    })?;
-                    let s_part = tensor.part("scale").ok_or_else(|| {
-                        Magi2Error::Convert(format!("nvfp4 {:?} missing scale part", tensor.key))
-                    })?;
-                    let s2_part = tensor.part("scale_2").ok_or_else(|| {
-                        Magi2Error::Convert(format!("nvfp4 {:?} missing scale_2 part", tensor.key))
-                    })?;
-                    let s2_off = packer.push_aligned(&s2_part.bytes);
+                    let w_part = tensor.part("weight")?;
+                    let s2_part = tensor.part("scale_2")?;
+                    let s2_off = packer.push_stored(s2_part, s2_part.whole())?;
                     let w_slice = out_per_slice * (in_features / 2);
                     let s_slice = out_per_slice * (in_features / 16);
+                    let scales = packer.store.read_non_routed_tensor(key)?;
+                    let scales = scales.part("scale").map(|p| p.bytes.as_slice()).unwrap_or_default();
                     for s in 0..num_slices {
-                        let w_off = packer.push_aligned(&w_part.bytes[s * w_slice..(s + 1) * w_slice]);
+                        let w_off = packer.push_stored(w_part, s * w_slice..(s + 1) * w_slice)?;
                         let tiled = tile_nvfp4_cublas_128x4(
-                            &s_part.bytes[s * s_slice..(s + 1) * s_slice],
+                            &scales[s * s_slice..(s + 1) * s_slice],
                             out_per_slice,
                             in_features,
                         )?;
@@ -781,26 +783,18 @@ mod cuda_impl {
                     }
                 }
                 "w4a8.convrot" => {
-                    let w_part = tensor.part("weight").ok_or_else(|| {
-                        Magi2Error::Convert(format!("w4a8 {:?} missing weight part", tensor.key))
-                    })?;
-                    let gs_part = tensor.part("group_scale").ok_or_else(|| {
-                        Magi2Error::Convert(format!("w4a8 {:?} missing group_scale part", tensor.key))
-                    })?;
-                    let sc_part = tensor.part("scale").ok_or_else(|| {
-                        Magi2Error::Convert(format!("w4a8 {:?} missing scale part", tensor.key))
-                    })?;
-                    let cb_part = tensor.part("codebook").ok_or_else(|| {
-                        Magi2Error::Convert(format!("w4a8 {:?} missing codebook part", tensor.key))
-                    })?;
-                    let cb_off = packer.push_aligned(&cb_part.bytes);
+                    let w_part = tensor.part("weight")?;
+                    let gs_part = tensor.part("group_scale")?;
+                    let sc_part = tensor.part("scale")?;
+                    let cb_part = tensor.part("codebook")?;
+                    let cb_off = packer.push_stored(cb_part, cb_part.whole())?;
                     let w_slice = out_per_slice * (in_features / 2);
                     let gs_slice = out_per_slice * (in_features / 16);
                     let sc_slice = out_per_slice * 4;
                     for s in 0..num_slices {
-                        let w_off = packer.push_aligned(&w_part.bytes[s * w_slice..(s + 1) * w_slice]);
-                        let gs_off = packer.push_aligned(&gs_part.bytes[s * gs_slice..(s + 1) * gs_slice]);
-                        let sc_off = packer.push_aligned(&sc_part.bytes[s * sc_slice..(s + 1) * sc_slice]);
+                        let w_off = packer.push_stored(w_part, s * w_slice..(s + 1) * w_slice)?;
+                        let gs_off = packer.push_stored(gs_part, s * gs_slice..(s + 1) * gs_slice)?;
+                        let sc_off = packer.push_stored(sc_part, s * sc_slice..(s + 1) * sc_slice)?;
                         layouts.push(QuantMatrixSlabLayout {
                             format: DitQuantFormat::W4a8ConvRot,
                             out_features: out_per_slice,
@@ -815,17 +809,13 @@ mod cuda_impl {
                     }
                 }
                 "int8.convrot" => {
-                    let w_part = tensor.part("weight").ok_or_else(|| {
-                        Magi2Error::Convert(format!("int8 {:?} missing weight part", tensor.key))
-                    })?;
-                    let sc_part = tensor.part("scale").ok_or_else(|| {
-                        Magi2Error::Convert(format!("int8 {:?} missing scale part", tensor.key))
-                    })?;
+                    let w_part = tensor.part("weight")?;
+                    let sc_part = tensor.part("scale")?;
                     let w_slice = out_per_slice * in_features;
                     let sc_slice = out_per_slice * 4;
                     for s in 0..num_slices {
-                        let w_off = packer.push_aligned(&w_part.bytes[s * w_slice..(s + 1) * w_slice]);
-                        let sc_off = packer.push_aligned(&sc_part.bytes[s * sc_slice..(s + 1) * sc_slice]);
+                        let w_off = packer.push_stored(w_part, s * w_slice..(s + 1) * w_slice)?;
+                        let sc_off = packer.push_stored(sc_part, s * sc_slice..(s + 1) * sc_slice)?;
                         layouts.push(QuantMatrixSlabLayout {
                             format: DitQuantFormat::Int8ConvRot,
                             out_features: out_per_slice,
@@ -840,17 +830,13 @@ mod cuda_impl {
                     }
                 }
                 "int4.convrot" => {
-                    let w_part = tensor.part("weight").ok_or_else(|| {
-                        Magi2Error::Convert(format!("int4 {:?} missing weight part", tensor.key))
-                    })?;
-                    let sc_part = tensor.part("scale").ok_or_else(|| {
-                        Magi2Error::Convert(format!("int4 {:?} missing scale part", tensor.key))
-                    })?;
+                    let w_part = tensor.part("weight")?;
+                    let sc_part = tensor.part("scale")?;
                     let w_slice = out_per_slice * (in_features / 2);
                     let sc_slice = out_per_slice * 4;
                     for s in 0..num_slices {
-                        let w_off = packer.push_aligned(&w_part.bytes[s * w_slice..(s + 1) * w_slice]);
-                        let sc_off = packer.push_aligned(&sc_part.bytes[s * sc_slice..(s + 1) * sc_slice]);
+                        let w_off = packer.push_stored(w_part, s * w_slice..(s + 1) * w_slice)?;
+                        let sc_off = packer.push_stored(sc_part, s * sc_slice..(s + 1) * sc_slice)?;
                         layouts.push(QuantMatrixSlabLayout {
                             format: DitQuantFormat::Int4ConvRot,
                             out_features: out_per_slice,
@@ -1028,19 +1014,24 @@ mod cuda_impl {
             .collect()
     }
 
-    /// Repack an in-memory paired routed slab whose matrices use `nvfp4` so all scales are
-    /// pre-tiled into cuBLASLt `cublas_128x4` order (`scale_is_row_major = false`) for Tier-0/1.
-    fn maybe_retile_nvfp4_slab_for_resident(
+    /// An expert slab for the card or RAM, and where its experts lie in it. As the file has it, except that `nvfp4` scales are tiled
+    /// into cuBLASLt's `cublas_128x4` order (`scale_is_row_major = false`), for which the slab is read here.
+    fn resident_slab(
+        store: &Magi2CheckpointStore,
+        file: &Arc<File>,
+        id: u32,
         layout: &ExpertSlabLayout,
-        raw_slab: Vec<u8>,
-    ) -> Result<(Vec<u8>, Vec<MoeExpertSlabLayout>)> {
+    ) -> Result<(Slab, Vec<MoeExpertSlabLayout>)> {
         if !has_nvfp4(layout) {
-            return Ok((raw_slab, stored_experts(layout)?));
+            let bytes = layout.read_bytes as usize;
+            let parts = vec![SlabPart::in_file(0, file, layout.file_offset, bytes)];
+            return Ok((Slab { id, bytes, parts }, stored_experts(layout)?));
         }
 
-        let mut packer = SlabPacker::new();
+        let raw_slab = store.read_slab_bytes(layout)?;
+        let mut packer = SlabPacker::new(store, file);
         let mut experts = Vec::with_capacity(layout.expert_count);
-        let pack_mat = |packer: &mut SlabPacker,
+        let pack_mat = |packer: &mut SlabPacker<'_>,
                         mat: &SlabMatrixLayout,
                         local_e: usize|
          -> Result<QuantMatrixSlabLayout> {
@@ -1082,7 +1073,7 @@ mod cuda_impl {
                 down,
             });
         }
-        Ok((packer.finish(), experts))
+        Ok((packer.finish(id), experts))
     }
 
     // ------------------------------------------------------------------------
@@ -1160,7 +1151,7 @@ mod cuda_impl {
 
     fn build_mhc_branch_layout(
         store: &Magi2CheckpointStore,
-        packer: &mut SlabPacker,
+        packer: &mut SlabPacker<'_>,
         cfg: &Magi2Config,
         layer: usize,
         branch: &str,
@@ -1351,6 +1342,20 @@ mod cuda_impl {
         states_dir: Option<std::path::PathBuf>,
     }
 
+    /// Loads experts for the card or RAM. Those it has no room for are struck from `found` and stay on disk.
+    fn load_wave(
+        bank: &mut ThreeTierWeightBank,
+        wave: Vec<Slab>,
+        on_card: bool,
+        found: &mut BTreeMap<usize, (SlabWeightHandle, Vec<MoeExpertSlabLayout>)>,
+    ) -> Result<()> {
+        let refused = if on_card { bank.load_vram(wave) } else { bank.load_ram(wave) };
+        for slab in refused.map_err(map_strassen)? {
+            found.remove(&(slab.id as usize));
+        }
+        Ok(())
+    }
+
     impl RankRuntime {
         #[allow(clippy::too_many_arguments)]
         fn init(
@@ -1471,33 +1476,24 @@ mod cuda_impl {
 
 
 
-            // 2. Open DirectSlabReader for Tier-2 NVMe streaming and create dual ThreeTierWeightBanks.
-            let disk_reader = Arc::new(DirectSlabReader::open_path(store_path).map_err(|e| {
-                Magi2Error::Io(format!("DirectSlabReader::open_path {}: {e}", store_path.display()))
-            })?);
-            let mut non_routed_bank = ThreeTierWeightBank::new(Arc::clone(&engine), None)
-                .map_err(map_strassen)?;
-            let max_routed_slab = store
-                .all_slab_layouts()
-                .iter()
-                .map(|s| s.read_bytes as usize)
-                .max()
-                .unwrap_or(0);
-            let mut routed_bank = ThreeTierWeightBank::with_staging_capacity(
-                Arc::clone(&engine),
-                Some(disk_reader),
-                max_routed_slab,
-            )
-            .map_err(map_strassen)?;
+            // 2. The two weight stores. Experts that lie at whole pages in the file pass the page cache by on their way to RAM.
+            let file = Arc::new(store.file().try_clone().map_err(|e| Magi2Error::Io(e.to_string()))?);
+            let at_pages = store.all_slab_layouts().iter().all(|slab| slab.direct_aligned);
+            let past_cache = platform::durable::open_direct(&file).ok().flatten().filter(|_| at_pages);
+            let past_cache = past_cache.map_or_else(|| Arc::clone(&file), Arc::new);
+            let mut non_routed_bank = ThreeTierWeightBank::new(Arc::clone(&engine), 0).map_err(map_strassen)?;
+            let mut routed_bank =
+                ThreeTierWeightBank::new(Arc::clone(&engine), max_routed_slab_u64 as usize).map_err(map_strassen)?;
 
             // 3. Pack and place all non-routed layers (`0..num_layers`).
             let mut vram_used: u64 = 0;
             let mut pinned_used: u64 = 0;
             let mut layers = Vec::with_capacity(cfg.num_layers);
+            let (mut for_card, mut for_ram) = (Vec::new(), Vec::new());
 
             for layer in 0..cfg.num_layers {
                 let prefix = format!("block.layers.{layer}");
-                let mut packer = SlabPacker::new();
+                let mut packer = SlabPacker::new(&store, &file);
                 let m = if cfg.is_mm_layer(layer) { NUM_MODALITY } else { 1 };
 
                 // mHC
@@ -1538,15 +1534,11 @@ mod cuda_impl {
                     c,
                     m,
                 )?;
-                let qkv_t = store.read_non_routed_tensor(&format!("{prefix}.attention.linear_qkv.weight"))?;
-                let linear_qkv =
-                    pack_quant_linear_slices(&mut packer, &qkv_t, m, q_size + 2 * kv_size, c)?;
+                let linear_qkv = pack_quant_linear_slices(&mut packer, &format!("{prefix}.attention.linear_qkv.weight"), m, q_size + 2 * kv_size, c)?;
                 let linear_g = if cfg.enable_attn_gating
                     && tensor_exists(&store, &format!("{prefix}.attention.linear_g.weight"))
                 {
-                    let g_t =
-                        store.read_non_routed_tensor(&format!("{prefix}.attention.linear_g.weight"))?;
-                    Some(pack_quant_linear_slices(&mut packer, &g_t, m, hq, c)?)
+                    Some(pack_quant_linear_slices(&mut packer, &format!("{prefix}.attention.linear_g.weight"), m, hq, c)?)
                 } else {
                     None
                 };
@@ -1576,9 +1568,7 @@ mod cuda_impl {
                 } else {
                     None
                 };
-                let proj_t =
-                    store.read_non_routed_tensor(&format!("{prefix}.attention.linear_proj.weight"))?;
-                let linear_proj = pack_quant_linear_slices(&mut packer, &proj_t, m, c, q_size)?;
+                let linear_proj = pack_quant_linear_slices(&mut packer, &format!("{prefix}.attention.linear_proj.weight"), m, c, q_size)?;
 
                 let attn = AttnLayerLayout {
                     pre_norm_bf16: attn_pre_norm,
@@ -1605,18 +1595,14 @@ mod cuda_impl {
                     let split_linear = if moe.has_split_merge_linear
                         && tensor_exists(&store, &format!("{prefix}.mlp.split_linear.weight"))
                     {
-                        let st =
-                            store.read_non_routed_tensor(&format!("{prefix}.mlp.split_linear.weight"))?;
-                        Some(pack_quant_linear_slices(&mut packer, &st, 1, mid, c)?.remove(0))
+                        Some(pack_quant_linear_slices(&mut packer, &format!("{prefix}.mlp.split_linear.weight"), 1, mid, c)?.remove(0))
                     } else {
                         None
                     };
                     let merge_linear = if moe.has_split_merge_linear
                         && tensor_exists(&store, &format!("{prefix}.mlp.merge_linear.weight"))
                     {
-                        let mt =
-                            store.read_non_routed_tensor(&format!("{prefix}.mlp.merge_linear.weight"))?;
-                        Some(pack_quant_linear_slices(&mut packer, &mt, 1, c, mid)?.remove(0))
+                        Some(pack_quant_linear_slices(&mut packer, &format!("{prefix}.mlp.merge_linear.weight"), 1, c, mid)?.remove(0))
                     } else {
                         None
                     };
@@ -1678,34 +1664,26 @@ mod cuda_impl {
                         None
                     };
 
-                    let sh_gu_t = read_first_existing(
-                        &store,
-                        &[
+                    let sh_gu_t = [
                             format!("{prefix}.mlp.shared_gate_up_proj.weight"),
                             format!("{prefix}.mlp.shared_expert_fc1.weight"),
-                        ],
-                    )?;
-                    let sh_dn_t = read_first_existing(
-                        &store,
-                        &[
+                        ];
+                    let sh_gu_t = first_existing(&store, &sh_gu_t)?;
+                    let sh_dn_t = [
                             format!("{prefix}.mlp.shared_down_proj.weight"),
                             format!("{prefix}.mlp.shared_expert_fc2.weight"),
-                        ],
-                    )?;
-                    let mod_gu_t = read_first_existing(
-                        &store,
-                        &[
+                        ];
+                    let sh_dn_t = first_existing(&store, &sh_dn_t)?;
+                    let mod_gu_t = [
                             format!("{prefix}.mlp.modality_gate_up_proj.weight"),
                             format!("{prefix}.mlp.modality_specific_shared_expert_fc1.weight"),
-                        ],
-                    )?;
-                    let mod_dn_t = read_first_existing(
-                        &store,
-                        &[
+                        ];
+                    let mod_gu_t = first_existing(&store, &mod_gu_t)?;
+                    let mod_dn_t = [
                             format!("{prefix}.mlp.modality_down_proj.weight"),
                             format!("{prefix}.mlp.modality_specific_shared_expert_fc2.weight"),
-                        ],
-                    )?;
+                        ];
+                    let mod_dn_t = first_existing(&store, &mod_dn_t)?;
 
                     MlpLayerLayout::MoE {
                         pre_norm_bf16,
@@ -1715,7 +1693,7 @@ mod cuda_impl {
                         expert_biases_f32,
                         shared_gate_up: pack_quant_linear_slices(
                             &mut packer,
-                            &sh_gu_t,
+                            sh_gu_t,
                             1,
                             2 * sh_inter,
                             c,
@@ -1723,7 +1701,7 @@ mod cuda_impl {
                         .remove(0),
                         shared_down: pack_quant_linear_slices(
                             &mut packer,
-                            &sh_dn_t,
+                            sh_dn_t,
                             1,
                             c,
                             sh_inter,
@@ -1731,14 +1709,14 @@ mod cuda_impl {
                         .remove(0),
                         modality_gate_up: pack_quant_linear_slices(
                             &mut packer,
-                            &mod_gu_t,
+                            mod_gu_t,
                             NUM_MODALITY,
                             2 * mod_inter,
                             c,
                         )?,
                         modality_down: pack_quant_linear_slices(
                             &mut packer,
-                            &mod_dn_t,
+                            mod_dn_t,
                             NUM_MODALITY,
                             c,
                             mod_inter,
@@ -1752,20 +1730,17 @@ mod cuda_impl {
                         c,
                         m,
                     )?;
-                    let gu_t = read_first_existing(
-                        &store,
-                        &[
+                    let gu_t = [
                             format!("{prefix}.mlp.gate_up_proj.weight"),
                             format!("{prefix}.mlp.up_gate_proj.weight"),
-                        ],
-                    )?;
-                    let dn_t =
-                        store.read_non_routed_tensor(&format!("{prefix}.mlp.down_proj.weight"))?;
+                        ];
+                    let gu_t = first_existing(&store, &gu_t)?;
+                    let dn_t = format!("{prefix}.mlp.down_proj.weight");
                     MlpLayerLayout::Dense {
                         pre_norm_bf16,
                         gate_up: pack_quant_linear_slices(
                             &mut packer,
-                            &gu_t,
+                            gu_t,
                             m,
                             2 * cfg.intermediate_size,
                             c,
@@ -1781,42 +1756,28 @@ mod cuda_impl {
                     }
                 };
 
-                let slab_bytes = packer.finish();
-                let slab_len = slab_bytes.len() as u64;
-                let slab_id = layer as u32;
-                let try_vram =
-                    non_routed_in_vram && vram_used.saturating_add(slab_len) <= vram_weight_budget;
-
-                let slab_handle = if try_vram {
-                    match non_routed_bank.upload_vram_slab(slab_id, &slab_bytes) {
-                        Ok(h) => {
-                            vram_used = vram_used.saturating_add(slab_len);
-                            h
-                        }
-                        Err(_) => {
-                            let h = non_routed_bank
-                                .load_pinned_ram_slab(slab_id, &slab_bytes)
-                                .map_err(map_strassen)?;
-                            pinned_used = pinned_used.saturating_add(slab_len);
-                            h
-                        }
-                    }
+                let slab = packer.finish(layer as u32);
+                let (id, bytes) = (slab.id, slab.bytes);
+                let slab_handle = if non_routed_in_vram && vram_used + bytes as u64 <= vram_weight_budget {
+                    vram_used += bytes as u64;
+                    for_card.push(slab);
+                    SlabWeightHandle::vram(id, bytes)
                 } else {
-                    let h = non_routed_bank
-                        .load_pinned_ram_slab(slab_id, &slab_bytes)
-                        .map_err(map_strassen)?;
-                    pinned_used = pinned_used.saturating_add(slab_len);
-                    h
+                    pinned_used += bytes as u64;
+                    for_ram.push(slab);
+                    SlabWeightHandle::pinned_ram(id, bytes)
                 };
-
-                layers.push(LayerNonRoutedLayout {
-                    slab_handle,
-                    mhc,
-                    attn,
-                    mlp,
-                });
+                layers.push(LayerNonRoutedLayout { slab_handle, mhc, attn, mlp });
             }
-
+            for refused in non_routed_bank.load_vram(for_card).map_err(map_strassen)? {
+                vram_used -= refused.bytes as u64;
+                pinned_used += refused.bytes as u64;
+                layers[refused.id as usize].slab_handle = SlabWeightHandle::pinned_ram(refused.id, refused.bytes);
+                for_ram.push(refused);
+            }
+            if let Some(refused) = non_routed_bank.load_ram(for_ram).map_err(map_strassen)?.first() {
+                return Err(Magi2Error::Runtime(format!("no page-locked RAM for layer {} ({} B)", refused.id, refused.bytes)));
+            }
 
             // 4. Register routed MoE slabs strictly for THIS rank's disjoint `head_range` across
             //    Tier-0 VRAM -> Tier-1 PinnedHostRam -> Tier-2 DirectDisk!
@@ -1824,83 +1785,45 @@ mod cuda_impl {
             let mut routed_slabs: Vec<Vec<Vec<MoeExpertSlabBatch>>> =
                 (0..cfg.num_layers).map(|_| vec![Vec::new(); owned_heads]).collect();
 
-            let mut next_routed_slab_id = 1u32;
-            for slab_layout in store.all_slab_layouts() {
-                if !head_range.contains(&slab_layout.head) {
-                    continue;
+            let slabs: Vec<_> = store.all_slab_layouts().into_iter().filter(|slab| head_range.contains(&slab.head)).collect();
+            let bytes: Vec<_> = slabs.iter().map(|slab| slab.read_bytes).collect();
+            let moe_layers = slabs.iter().map(|slab| slab.layer).collect::<BTreeSet<_>>().len();
+            let ram_left = per_rank_pinned_budget.saturating_sub(pinned_used);
+            let placed = place(&bytes, moe_layers, vram_weight_budget.saturating_sub(vram_used), ram_left);
+
+            let mut found = BTreeMap::new();
+            for (tier, from, on_card) in [(Place::Card, &file, true), (Place::Ram, &past_cache, false)] {
+                let handle = if on_card { SlabWeightHandle::vram } else { SlabWeightHandle::pinned_ram };
+                let mut wave = Vec::new();
+                for (n, layout) in slabs.iter().enumerate().filter(|(n, _)| placed.places[*n] == tier) {
+                    let (slab, experts) = resident_slab(&store, from, n as u32, layout)?;
+                    found.insert(n, (handle(slab.id, slab.bytes), experts));
+                    wave.push(slab);
+                    // What was made here lies in RAM twice until it is loaded, so only a few at a time.
+                    if has_nvfp4(layout) && wave.len() == 8 {
+                        load_wave(&mut routed_bank, std::mem::take(&mut wave), on_card, &mut found)?;
+                    }
                 }
-                let local_head = slab_layout.head - head_range.start;
-                let slab_id = next_routed_slab_id;
-                next_routed_slab_id = next_routed_slab_id.wrapping_add(1).max(1);
-                let slab_disk_bytes = slab_layout.read_bytes;
-
-                // Prefer Tier-0 VRAM, then Tier-1 PinnedHostRam, else Tier-2 DirectDisk.
-                let planned_tier = if vram_used.saturating_add(slab_disk_bytes) <= vram_weight_budget
-                {
-                    ExpertSlabLocation::VramPinned
-                } else if pinned_used.saturating_add(slab_disk_bytes) <= per_rank_pinned_budget {
-                    ExpertSlabLocation::PinnedHostRam
-                } else {
-                    ExpertSlabLocation::DirectDisk
-                };
-
-                let batch = match planned_tier {
-                    ExpertSlabLocation::VramPinned => {
-                        let raw = store.read_slab_bytes(slab_layout)?;
-                        let (packed, experts) =
-                            maybe_retile_nvfp4_slab_for_resident(slab_layout, raw)?;
-                        let plen = packed.len() as u64;
-                        match routed_bank.upload_vram_slab(slab_id, &packed) {
-                            Ok(handle) => {
-                                vram_used = vram_used.saturating_add(plen);
-                                MoeExpertSlabBatch { slab: handle, experts }
-                            }
-                            Err(_) => {
-                                // Graceful demotion to Tier-1 PinnedHostRam, or Tier-2 DirectDisk.
-                                if let Ok(handle) = routed_bank.load_pinned_ram_slab(slab_id, &packed)
-                                {
-                                    pinned_used = pinned_used.saturating_add(plen);
-                                    MoeExpertSlabBatch { slab: handle, experts }
-                                } else {
-                                    Self::make_disk_batch(&mut routed_bank, slab_id, slab_layout)?
-                                }
-                            }
-                        }
-                    }
-                    ExpertSlabLocation::PinnedHostRam if !has_nvfp4(slab_layout) => {
-                        match routed_bank.read_pinned_ram_slab(
-                            slab_id,
-                            slab_layout.file_offset,
-                            slab_disk_bytes as usize,
-                        ) {
-                            Ok(slab) => {
-                                pinned_used = pinned_used.saturating_add(slab_disk_bytes);
-                                MoeExpertSlabBatch { slab, experts: stored_experts(slab_layout)? }
-                            }
-                            Err(_) => Self::make_disk_batch(&mut routed_bank, slab_id, slab_layout)?,
-                        }
-                    }
-                    ExpertSlabLocation::PinnedHostRam => {
-                        let raw = store.read_slab_bytes(slab_layout)?;
-                        let (packed, experts) =
-                            maybe_retile_nvfp4_slab_for_resident(slab_layout, raw)?;
-                        let plen = packed.len() as u64;
-                        match routed_bank.load_pinned_ram_slab(slab_id, &packed) {
-                            Ok(handle) => {
-                                pinned_used = pinned_used.saturating_add(plen);
-                                MoeExpertSlabBatch { slab: handle, experts }
-                            }
-                            Err(_) => Self::make_disk_batch(&mut routed_bank, slab_id, slab_layout)?,
-                        }
-                    }
-                    ExpertSlabLocation::DirectDisk => {
-                        Self::make_disk_batch(&mut routed_bank, slab_id, slab_layout)?
-                    }
-                };
-
-                routed_slabs[slab_layout.layer][local_head].push(batch);
+                load_wave(&mut routed_bank, wave, on_card, &mut found)?;
             }
+            let held = |tier| found.values().filter(|(slab, _)| slab.tier == tier).map(|(slab, _)| slab.byte_len as u64).sum::<u64>();
+            vram_used += held(SlabTier::Vram);
+            pinned_used += held(SlabTier::PinnedHostRam);
 
+            let mut round = Vec::new();
+            for (n, layout) in slabs.iter().enumerate() {
+                let (slab, experts) = match found.remove(&n) {
+                    Some(resident) => resident,
+                    None => {
+                        let (id, bytes) = (n as u32, layout.read_bytes as usize);
+                        round.push(Piece { id, offset: layout.file_offset, bytes });
+                        (SlabWeightHandle::direct_disk(id, layout.file_offset, bytes), stored_experts(layout)?)
+                    }
+                };
+                routed_slabs[layout.layer][layout.head - head_range.start].push(MoeExpertSlabBatch { slab, experts });
+            }
+            routed_bank.leave_on_disk(past_cache, round, placed.rooms.max(2)).map_err(map_strassen)?;
+            pinned_used += placed.rooms as u64 * max_routed_slab_u64;
 
             exec.sample_vram_peak();
             let resident_vram_mib = exec
@@ -1954,19 +1877,6 @@ mod cuda_impl {
             let mut raw = vec![0u8; bytes];
             self.exec.download_from(streams, 0, &mut raw).map_err(map_strassen)?;
             Ok(std::fs::write(dir.join(name), raw)?)
-        }
-
-        fn make_disk_batch(
-            routed_bank: &mut ThreeTierWeightBank,
-            slab_id: u32,
-            layout: &ExpertSlabLayout,
-        ) -> Result<MoeExpertSlabBatch> {
-            let handle = routed_bank.register_disk_slab(
-                slab_id,
-                layout.file_offset,
-                layout.read_bytes as usize,
-            );
-            Ok(MoeExpertSlabBatch { slab: handle, experts: stored_experts(layout)? })
         }
 
         // --------------------------------------------------------------------

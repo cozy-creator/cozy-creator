@@ -159,7 +159,7 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// Runs `job` on one of the process's reader threads, which start at first use and stay.
 #[cfg(any(feature = "cuda", test))]
-fn on_reader(job: Job) {
+pub(super) fn on_reader(job: Job) {
     static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
     let jobs = JOBS.get_or_init(|| {
         let (jobs, next) = mpsc::channel::<Job>();

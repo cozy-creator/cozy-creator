@@ -95,7 +95,7 @@ pub use exec::{
     MoeExpertSlabLayout, MoeHeadConfig, OpGraph, QuantMatrixSlabLayout, SlabTier, SlabWeightHandle,
 };
 #[cfg(feature = "cuda")]
-pub use exec::{DitGpuBuf, DitMoeGpuExecutor, QuantLinearWeight, ThreeTierWeightBank};
+pub use exec::{DitGpuBuf, DitMoeGpuExecutor, Piece, QuantLinearWeight, Slab, SlabPart, ThreeTierWeightBank};
 pub use toolkit::{diffusion, noise};
 
 pub use crate::engine::{Engine, EngineConfig};

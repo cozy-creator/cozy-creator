@@ -15,7 +15,7 @@
 //!      else **Tier 2 (Direct Disk)**.
 //!   2. Assign contiguous `(layer, head, expert_batch)` slabs statically to remaining Tier 0 VRAM,
 //!      then Tier 1 `PinnedHostBudget` (`LockedCopies`), leaving the tail to double-buffered
-//!      sequential `DirectSlabReader` (`Tier 2`) in deterministic execution order.
+//!      sequential direct reads (`Tier 2`) in deterministic execution order.
 
 #![forbid(unsafe_code)]
 
@@ -47,7 +47,7 @@ pub enum ExpertSlabLocation {
     /// Tier 1: permanently resident in page-locked host RAM (`PinnedHostBudget` / `LockedCopies`)
     /// for zero-copy PCIe DMA without touching disk.
     PinnedHostRam,
-    /// Tier 2: streamed sequentially from NVMe via double-buffered `DirectSlabReader`
+    /// Tier 2: streamed sequentially from NVMe via double-buffered direct reads
     /// (`O_DIRECT` / `io_uring`) into transient pinned staging slots.
     DirectDisk,
 }
@@ -492,7 +492,7 @@ impl DitMoeTierPlan {
 ///    Host RAM when `non_routed_bytes <= pinned_ram_budget_bytes`, else Tier 2 Direct Disk.
 /// 2. Assign contiguous `(layer, head, expert_batch)` routed expert slabs statically in
 ///    execution order to remaining Tier 0 VRAM, then remaining Tier 1 Pinned Host RAM, leaving
-///    all remaining slabs to Tier 2 `DirectSlabReader` with deterministic sequential prefetch.
+///    all remaining slabs to Tier 2 direct reads with deterministic sequential prefetch.
 pub fn plan_dit_moe_residency(
     spec: &DitMoeLayoutSpec,
     vram_budget_bytes: u64,

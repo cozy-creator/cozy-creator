@@ -29,7 +29,7 @@
 //!   instant its last tensor/slab finishes.
 //! - Packs each routed expert batch `(layer, head, expert_start..expert_end)` into a single
 //!   4 KiB-aligned `<= 64 MiB` paired slab (`W_gate_up` + `W_down` + scales) with
-//!   `GroupSlabSpan::direct_aligned == true`, ready for `DirectSlabReader` (`O_DIRECT`/`io_uring`).
+//!   `GroupSlabSpan::direct_aligned == true`, ready for direct reads.
 
 #![forbid(unsafe_code)]
 
@@ -4560,7 +4560,7 @@ impl SlabMatrixLayout {
 /// Complete byte-layout descriptor of one 4 KiB-aligned paired routed-expert slab
 /// `(layer, head, expert_start..expert_start + expert_count)`.
 ///
-/// Gives the GPU executor and `DirectSlabReader` both the exact 4 KiB-aligned file span
+/// Gives the GPU executor and the reader both the exact 4 KiB-aligned file span
 /// (`file_offset`, `read_bytes`) and the exact intra-slab byte offset of every expert's
 /// `W_gate_up`, `W_down`, and quantization scales.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4574,7 +4574,7 @@ pub struct ExpertSlabLayout {
     pub chunk: usize,
     /// Exact 4 KiB-aligned absolute byte offset inside the `.cozytensors` file.
     pub file_offset: u64,
-    /// Exact 4 KiB-aligned read length (`<= 64 MiB`) for `DirectSlabReader::read_exact_at`.
+    /// Exact 4 KiB-aligned read length (`<= 64 MiB`).
     pub read_bytes: u64,
     /// Exact payload byte span before trailing 4 KiB alignment padding.
     pub payload_bytes: u64,
@@ -4607,7 +4607,7 @@ impl ExpertSlabLayout {
 /// Verifies `header.is_v2()`, canonical `arch` tag, typed [`Magi2Config`], canonical
 /// [`ExecLayout`] / decode metadata, and [`verify_variant_license_gate`] on open, then serves
 /// zero-copy positioned reads for non-routed tensors and exact 4 KiB-aligned [`GroupSlabSpan`] /
-/// [`ExpertSlabLayout`] descriptors for `DirectSlabReader` and `DitMoeStreamer`.
+/// [`ExpertSlabLayout`] descriptors for the reader and `DitMoeStreamer`.
 #[derive(Debug)]
 pub struct Magi2CheckpointStore {
     path: PathBuf,
@@ -4814,7 +4814,7 @@ impl Magi2CheckpointStore {
         &self.path
     }
 
-    /// Underlying read-only file handle (ready for `platform::durable::DirectSlabReader::open`).
+    /// Underlying read-only file handle.
     pub fn file(&self) -> &File {
         &self.file
     }
@@ -4921,7 +4921,7 @@ impl Magi2CheckpointStore {
     }
 
     /// Return the exact 4 KiB-aligned file-level [`GroupSlabSpan`] for
-    /// `(layer, head, expert_start, expert_count)` — ready for `DirectSlabReader::read_exact_at`.
+    /// `(layer, head, expert_start, expert_count)`.
     pub fn slab_span_for(
         &self,
         layer: usize,
@@ -5063,30 +5063,84 @@ impl Magi2CheckpointStore {
     }
 
     fn read_location(&self, loc: &Location) -> Result<Vec<u8>> {
-        let len = usize::try_from(loc.length).map_err(|_| {
-            Magi2Error::Convert(format!("location length {} exceeds host usize", loc.length))
-        })?;
-        let mut out = vec![0u8; len];
-        let mut cursor = 0usize;
-        for span in self.header.spans(loc) {
-            let base = self.chunk_file_offset(span.chunk).ok_or_else(|| {
-                Magi2Error::Convert(format!("invalid chunk index {}", span.chunk))
-            })?;
-            let abs = base
-                .checked_add(span.start)
-                .ok_or_else(|| Magi2Error::Convert("chunk read offset overflow".into()))?;
-            let n = usize::try_from(span.length).map_err(|_| {
-                Magi2Error::Convert(format!("span length {} exceeds host usize", span.length))
-            })?;
-            read_file_exact_at(&self.file, &mut out[cursor..cursor + n], abs).map_err(|e| {
-                Magi2Error::Io(format!(
-                    "read span at offset {abs} from {}: {e}",
-                    self.path.display()
-                ))
-            })?;
-            cursor += n;
+        let mut out = vec![0u8; loc.length as usize];
+        let mut left = out.as_mut_slice();
+        for (at, len) in self.lies_at(loc)? {
+            let (now, rest) = left.split_at_mut(len);
+            read_file_exact_at(&self.file, now, at)
+                .map_err(|e| Magi2Error::Io(format!("read {len} B at offset {at} from {}: {e}", self.path.display())))?;
+            left = rest;
         }
         Ok(out)
+    }
+
+    /// Where a location's bytes lie in the file, one stretch after the other: offset and length.
+    fn lies_at(&self, loc: &Location) -> Result<Vec<(u64, usize)>> {
+        let at = |span: cozytensors::format::Span| {
+            let base = (self.chunk_file_offset(span.chunk))
+                .ok_or_else(|| Magi2Error::Convert(format!("invalid chunk index {}", span.chunk)))?;
+            Ok((base + span.start, span.length as usize))
+        };
+        self.header.spans(loc).into_iter().map(at).collect()
+    }
+
+    /// A tensor that isn't a routed expert's, unread.
+    pub fn locate_tensor(&self, key: &str) -> Result<LocatedTensor> {
+        let tensor = (self.header.tensor(MAGI2_COMPONENT_NAME, key))
+            .ok_or_else(|| Magi2Error::Convert(format!("tensor {key:?} not found in {}", self.path.display())))?;
+        let (encoding, parts) = match &tensor.body {
+            Body::Data(at) => (None, vec![LocatedPart { role: String::new(), stretches: self.lies_at(at)? }]),
+            Body::Encoded { encoding, parts } => {
+                let part = |p: &cozytensors::format::Part| Ok(LocatedPart { role: p.role.clone(), stretches: self.lies_at(&p.at())? });
+                (Some(encoding.clone()), parts.iter().map(part).collect::<Result<_>>()?)
+            }
+        };
+        Ok(LocatedTensor { key: tensor.key.clone(), dtype: tensor.dtype.clone(), shape: tensor.shape.clone(), encoding, parts })
+    }
+}
+
+/// A stored tensor by where its parts lie in the file.
+pub struct LocatedTensor {
+    pub key: String,
+    pub dtype: Dtype,
+    pub shape: Vec<u64>,
+    pub encoding: Option<Encoding>,
+    parts: Vec<LocatedPart>,
+}
+
+pub struct LocatedPart {
+    role: String,
+    stretches: Vec<(u64, usize)>,
+}
+
+impl LocatedTensor {
+    /// A part by its role, which is empty for a plain tensor's only one.
+    pub fn part(&self, role: &str) -> Result<&LocatedPart> {
+        (self.parts.iter().find(|p| p.role == role))
+            .ok_or_else(|| Magi2Error::Convert(format!("{:?} has no part {role:?}", self.key)))
+    }
+}
+
+impl LocatedPart {
+    /// Where the bytes of `range` lie: offset and length, one stretch after the other. Past the end there are none.
+    pub fn stretches(&self, range: std::ops::Range<usize>) -> Vec<(u64, usize)> {
+        let (mut skip, mut left, mut out) = (range.start, range.len(), Vec::new());
+        for &(at, len) in &self.stretches {
+            if skip >= len {
+                skip -= len;
+                continue;
+            }
+            let n = left.min(len - skip);
+            if n > 0 {
+                out.push((at + skip as u64, n));
+            }
+            (skip, left) = (0, left - n);
+        }
+        out
+    }
+
+    pub fn whole(&self) -> std::ops::Range<usize> {
+        0..self.stretches.iter().map(|(_, len)| len).sum()
     }
 }
 
