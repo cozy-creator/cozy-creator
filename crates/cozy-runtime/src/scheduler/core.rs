@@ -30,6 +30,13 @@ const DEFAULT_YIELD_ETA_MS: u64 = 1_500;
 /// (distinct from `gpu_faulted` hardware/spawn faults).
 pub(super) const UNLEASED_GPU_REASON: &str = "unleased";
 
+/// Details reported when a held external lease cannot run any waiting job because one or more
+/// of its granted GPUs are permanently faulted or unknown.
+pub(super) struct FaultedLeaseInfo {
+    pub(super) reason: String,
+    pub(super) faulted_gpu_indices: Vec<u32>,
+}
+
 #[derive(Clone, Debug, Default, Hash, Serialize, Deserialize)]
 pub(super) struct GpuRecord {
     pub(super) ordinal: u32,
@@ -458,18 +465,20 @@ impl Core {
     /// Check whether `lease` names faulted or unknown GPUs leaving fewer healthy GPUs than any
     /// waiting job requires. GPUs whose worker spawn is underway or has a transient backoff retry
     /// planned/pending (`retrying_or_spawning`) are excluded so first-start retries complete
-    /// cleanly under the active lease. Returns `Some(reason)` when the lease cannot run any
-    /// waiting job because of permanently faulted/unusable GPUs in `lease.gpu_indices`.
+    /// cleanly under the active lease. Returns `Some(FaultedLeaseInfo)` containing both the
+    /// diagnostic reason and the exact faulted/unknown container-local GPU ordinals in
+    /// `lease.gpu_indices` when the lease cannot run any waiting job.
     fn grant_lacks_healthy_gpus_for_waiting(
         &self,
         lease: &ExternalGpuLease,
         retrying_or_spawning: &BTreeSet<PhysicalGpuId>,
-    ) -> Option<String> {
+    ) -> Option<FaultedLeaseInfo> {
         if !self.has_waiting_work() {
             return None;
         }
         let mut healthy_rooms = Vec::new();
         let mut faulted_notes = Vec::new();
+        let mut faulted_gpu_indices = BTreeSet::new();
         for &ord in &lease.gpu_indices {
             match self.gpus.iter().find(|(_, r)| r.ordinal == ord) {
                 Some((gpu_id, r)) if !r.gpu_faulted || retrying_or_spawning.contains(gpu_id) => {
@@ -481,8 +490,12 @@ impl Core {
                         _ => "faulted",
                     };
                     faulted_notes.push(format!("GPU {ord} ({why})"));
+                    faulted_gpu_indices.insert(ord);
                 }
-                None => faulted_notes.push(format!("GPU {ord} (unknown)")),
+                None => {
+                    faulted_notes.push(format!("GPU {ord} (unknown)"));
+                    faulted_gpu_indices.insert(ord);
+                }
             }
         }
         if faulted_notes.is_empty() {
@@ -500,27 +513,49 @@ impl Core {
                 .count()
                 >= least_width(spec)
         });
-        (!any_fits).then(|| {
-            format!(
+        (!any_fits).then(|| FaultedLeaseInfo {
+            reason: format!(
                 "granted GPU lease {} lacks enough healthy GPUs for waiting work ({})",
                 lease.lease_id,
                 faulted_notes.join(", ")
-            )
+            ),
+            faulted_gpu_indices: faulted_gpu_indices.into_iter().collect(),
         })
     }
     /// Whether the currently held external lease names faulted/broken GPUs leaving too few
-    /// healthy GPUs for any waiting job (so the lease must be released and the run failed
-    /// cleanly rather than waiting forever). Excludes GPUs in `retrying_or_spawning`.
+    /// healthy GPUs for any waiting job (so the lease must be released with `"gpu_faulted"` and
+    /// the affected ordinals rather than waiting forever). Excludes GPUs in `retrying_or_spawning`.
     pub(super) fn held_external_lease_faulted_for_waiting(
         &self,
         retrying_or_spawning: &BTreeSet<PhysicalGpuId>,
-    ) -> Option<String> {
+    ) -> Option<FaultedLeaseInfo> {
         let lease = self.external_lease.as_ref().filter(|_| {
             self.external_lease_yielding.is_none()
                 && self.running.is_empty()
                 && self.has_waiting_work()
         })?;
         self.grant_lacks_healthy_gpus_for_waiting(lease, retrying_or_spawning)
+    }
+    /// Sorted list of permanently faulted or unknown GPU ordinals referenced by the currently
+    /// held external lease (excluding GPUs in `retrying_or_spawning`), so voluntary idle releases
+    /// also report `"gpu_faulted"` after a mid-run or idle GPU fault.
+    pub(super) fn faulted_gpus_in_external_lease(
+        &self,
+        retrying_or_spawning: &BTreeSet<PhysicalGpuId>,
+    ) -> Vec<u32> {
+        let Some(lease) = self.external_lease.as_ref() else {
+            return Vec::new();
+        };
+        let mut faulted = BTreeSet::new();
+        for &ord in &lease.gpu_indices {
+            match self.gpus.iter().find(|(_, r)| r.ordinal == ord) {
+                Some((gpu_id, r)) if !r.gpu_faulted || retrying_or_spawning.contains(gpu_id) => {}
+                _ => {
+                    faulted.insert(ord);
+                }
+            }
+        }
+        faulted.into_iter().collect()
     }
     /// Compute the lease request parameters (`job_id`, `min_vram_bytes`, `ideal_vram_bytes`,
     /// `min_gpus`, `max_gpus`, `priority`) for the highest-priority waiting (paused or queued)
@@ -5358,10 +5393,11 @@ mod tests {
             }),
         );
         assert!(grant_bad.is_empty());
-        let why = c
+        let fault = c
             .held_external_lease_faulted_for_waiting(&BTreeSet::new())
             .expect("faulted lease must be flagged");
-        assert!(why.contains("GPU 0") && why.contains("xid 79"), "{why}");
+        assert!(fault.reason.contains("GPU 0") && fault.reason.contains("xid 79"), "{}", fault.reason);
+        assert_eq!(fault.faulted_gpu_indices, vec![0]);
         assert!(
             c.held_external_lease_faulted_for_waiting(&BTreeSet::from([gpu(0)])).is_none(),
             "GPU with planned/active spawn retry must NOT be treated as permanently broken"
@@ -5400,10 +5436,11 @@ mod tests {
             }),
         );
         assert!(regrant_bad.is_empty());
-        let why2 = c
+        let fault2 = c
             .held_external_lease_faulted_for_waiting(&BTreeSet::new())
             .expect("re-granted GPU faulted during spawn must be flagged");
-        assert!(why2.contains("GPU 1") && why2.contains("init failed"), "{why2}");
+        assert!(fault2.reason.contains("GPU 1") && fault2.reason.contains("init failed"), "{}", fault2.reason);
+        assert_eq!(fault2.faulted_gpu_indices, vec![1]);
     }
 
     #[test]
