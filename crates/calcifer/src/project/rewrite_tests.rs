@@ -1629,7 +1629,7 @@ fn a_draft_is_rewritten_ahead_and_keeps_it() {
 fn a_rewrite_made_ahead_stays_its_drafts() {
     deep(async {
         let mut wrong = vec![];
-        for case in ["goes on", "goes on, closed again", "a stop", "typed in the box", "asked for again", "written by a chat", "typed and closed", "put"] {
+        for case in ["goes on", "goes on, closed again", "a stop", "typed in the box", "asked for again", "written by a chat", "typed and closed", "written open, typed and closed", "put"] {
             let root = tempfile::tempdir().unwrap();
             let (api, project, _) = stage(root.path()).await;
             super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
@@ -1647,7 +1647,7 @@ fn a_rewrite_made_ahead_stays_its_drafts() {
             let night = "The same platform at night.";
             let of = || rewrites().into_iter().filter(|run| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"] == night).collect::<Vec<_>>();
             let over = || of().iter().all(|run| run.cancel_requested || run.status.is_some());
-            let id = write(None, night, false);
+            let id = write(None, night, case.starts_with("written open"));
             until("asked for", || !of().is_empty()).await;
             let at = || Path((project.id.clone(), "shot".to_owned(), id.clone()));
             let patch = async |body: Value| drop(draft_takes::patch(State(api.clone()), at(), Ok(Bytes::from(body.to_string()))).await.map_err(|refused| refused.0).unwrap());
@@ -1659,7 +1659,7 @@ fn a_rewrite_made_ahead_stays_its_drafts() {
                 "typed in the box" => drop(assets::patch(State(api.clone()), Path((project.id.clone(), "shot".into())), Ok(Bytes::from(json!({"fields": {"prompt": "At dawn."}}).to_string()))).await.map_err(|refused| refused.0).unwrap()),
                 "asked for again" => vlm_routes::plan_ahead(&api, &project, "shot", &id),
                 "written by a chat" => drop(write(Some(&id), "At dawn.", true)),
-                "typed and closed" => patch(json!({"active": false, "fields": {"prompt": "At dawn."}})).await,
+                "typed and closed" | "written open, typed and closed" => patch(json!({"active": false, "fields": {"prompt": "At dawn."}})).await,
                 _ => drop(draft_takes::put(State(api.clone()), at(), Ok(Bytes::from(json!({"tool": TOOL, "fields": {"prompt": "At dawn."}, "active": false}).to_string()))).await.map_err(|refused| refused.0).unwrap()),
             }
             let useless = !matches!(case, "goes on" | "goes on, closed again" | "asked for again");
