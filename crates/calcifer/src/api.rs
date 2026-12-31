@@ -1660,6 +1660,28 @@ pub(crate) mod follow_tests {
     }
 
     #[tokio::test]
+    async fn a_call_that_is_being_written_is_heard_and_never_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let id = accept_test_run(&calcifer, dir.path(), 6, "k-call");
+        let mut heard = calcifer.subscribe();
+        let line = |arguments: &str| format!("{}\n", serde_json::json!({"index": 0, "name": "write_box", "arguments": arguments}));
+        let named = r#"{"name": "Shot_3"}"#;
+        let says = [line("{}"), line(named)].map(|line| v1::Event::CallingDelta(v1::OutputTextDelta::new("text", 0, line, 0).calling()));
+        tell(&calcifer, &id, says.to_vec()).await;
+        let is = |arguments: &str| Event::CallWriting { index: 0, name: "write_box".into(), arguments: arguments.into() };
+        let writes = |event: &Event| matches!(event, Event::CallWriting { .. });
+        let live: Vec<Event> = std::iter::from_fn(|| heard.try_recv().ok()).map(|(_, event)| event).filter(writes).collect();
+        assert_eq!(live, [is("{}"), is(named)]);
+        let later = |calcifer: &Calcifer| calcifer.live(&id).into_iter().filter(writes).collect::<Vec<_>>();
+        assert_eq!(later(&calcifer), live, "one who looks in later hears it too");
+        assert!(calcifer.run_store(id.as_str()).unwrap().words(id.as_str()).unwrap().1.is_empty());
+        // Its machine says all of it anew to a stream that begins again.
+        tell(&calcifer, &id, says[..1].to_vec()).await;
+        assert_eq!(later(&calcifer), [is("{}")]);
+    }
+
+    #[tokio::test]
     async fn a_run_sent_again_starts_its_words_over_unless_they_are_the_same() {
         let read = read_over(
             &[(false, "The fox"), (false, " is")],

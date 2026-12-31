@@ -327,6 +327,8 @@ struct Live {
     kept: BTreeMap<Speaker, usize>,
     unwritten: bool,
     attempt: u32,
+    /// The calls it's writing, as its machine says them. Never kept.
+    calling: Vec<v1::Calling>,
     /// Monotonic sequence counter for committed `Event::OutputTextDelta` notifications on this run.
     text_seq: u64,
     /// Whether this unsettled run was submitted as a speculative prompt-enhancement rewrite (`cl-1855`).
@@ -419,6 +421,10 @@ impl Drop for Hold {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+fn writing(v1::Calling { index, name, arguments }: v1::Calling) -> Event {
+    Event::CallWriting { index, name, arguments }
 }
 
 /// Its thinking and its words so far, whole, from where a follower opening now begins (xs-209).
@@ -1733,7 +1739,7 @@ impl Calcifer {
             match tail.recv().await {
                 Ok((run, event)) if run == *id && !matches!(event,
                     Event::Log { .. } | Event::Progress { .. } | Event::Waiting { .. } | Event::Arriving { .. } | Event::OutputDelta { .. } | Event::Call { .. }
-                    | Event::OutputTextDelta { .. } | Event::ReasoningTextDelta { .. }) => return,
+                    | Event::OutputTextDelta { .. } | Event::ReasoningTextDelta { .. } | Event::CallWriting { .. }) => return,
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => return,
                 Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
@@ -2243,7 +2249,7 @@ impl Calcifer {
             .progress
             .clone()
             .map(|progress| Event::Progress { progress });
-        waiting.into_iter().chain(progress).chain(spoken(live)).collect()
+        waiting.into_iter().chain(progress).chain(spoken(live)).chain(live.calling.iter().cloned().map(writing)).collect()
     }
 
     /// What `id` has thought and said so far, whole.
@@ -4455,6 +4461,7 @@ impl Calcifer {
         // Each stream says anew that its words are over.
         if let Some(live) = lock(&self.live).get_mut(id) {
             live.words_ended = false;
+            live.calling.clear();
         }
         let (mut batch, mut frames) = (Batch::default(), 0u64);
         let (mut batch_frames, mut batch_started): (usize, Option<Instant>) = (0, None);
@@ -4658,6 +4665,13 @@ impl Calcifer {
                     if !self.not_waiting(id) && granted {
                         let _ = self.events.send((id.clone(), Event::Waiting { reason: String::new(), gpus: None }));
                     }
+                }
+                Frame::CallingDelta(delta) => {
+                    for calling in delta.delta.lines().filter_map(|line| serde_json::from_str::<v1::Calling>(line).ok()) {
+                        lock(&self.live).entry(id.clone()).or_default().calling.push(calling.clone());
+                        let _ = self.events.send((id.clone(), writing(calling)));
+                    }
+                    continue;
                 }
                 Frame::OutputTextDelta(delta) | Frame::ReasoningTextDelta(delta) => {
                     let thinking = delta.kind == ::api::machine::REASONING_TEXT_DELTA;
