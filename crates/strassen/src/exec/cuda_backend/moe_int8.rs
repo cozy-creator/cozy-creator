@@ -4,6 +4,7 @@
 //! The rows go through in parts, as each token's picks take several times its room.
 
 use super::*;
+use crate::cuda_ffi::{MoeGemmInt8, StreamHandle};
 use crate::exec::graph::QuantLayout;
 
 /// Rows an expert gets in a part on average: enough to fill its tiles.
