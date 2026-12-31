@@ -461,7 +461,7 @@ pub(crate) async fn told(api: &Arc<Api>, id: String, dir: &Path, settled: bool) 
     let (assets, gone) = changed(&was, &now);
     let (from, to) = (&was.model.head, &now.model.head);
     // Told with no file moved, it's what the head says that moved, even if it went there and back since the last telling and a reader saw it there.
-    let head = settled || was.busy != now.busy || was.queue != now.queue || (&from.missing, &from.orphans, &from.absent, &from.run_files, &from.cuts, &from.warnings, &from.notes, &from.next) != (&to.missing, &to.orphans, &to.absent, &to.run_files, &to.cuts, &to.warnings, &to.notes, &to.next);
+    let head = settled || was.busy != now.busy || was.queue != now.queue || (&from.missing, &from.orphans, &from.absent, &from.deleted_files, &from.run_files, &from.cuts, &from.warnings, &from.notes, &from.next) != (&to.missing, &to.orphans, &to.absent, &to.deleted_files, &to.run_files, &to.cuts, &to.warnings, &to.notes, &to.next);
     if assets.len() + gone.len() > MOST_TOLD {
         return whole(id, rev);
     }

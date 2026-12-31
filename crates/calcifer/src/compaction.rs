@@ -642,6 +642,22 @@ mod tests {
 
     use super::*;
 
+    /// A summary that names what was deleted for good since says so, and neither shows it nor lists it.
+    #[test]
+    fn a_summary_goes_on_without_what_was_deleted() {
+        let file = |n: u32, kind: &str| File { n, kind: kind.into(), sha256: format!("sha256:{n}"), name: format!("Box {n}") };
+        let asked = json!({"text": "Like <Box 1>?", "references": [{"key": "Box 1", "type": "image", "file": "sha256:1"}]});
+        let mut summary = Summary { text: "[file 1] shows her, [file 2] the street, [file 3] the walk.".into(), files: vec![file(1, "image"), file(2, "image")], unseen: vec![file(3, "video")], asked: Some(asked) };
+        let whole = summary.clone();
+        summary.without(&BTreeSet::new());
+        assert_eq!(summary, whole);
+        summary.without(&["sha256:1", "sha256:3"].map(str::to_owned).into());
+        assert_eq!(summary.text, "[file 1: The picture was deleted.] shows her, [file 2] the street, [file 3: The video was deleted.] the walk.");
+        assert_eq!((summary.kept().collect::<Vec<_>>(), summary.unseen.len()), (vec!["sha256:2"], 0));
+        assert_eq!(summary.asked, Some(json!({"text": "Like Box 1 (The picture was deleted.)?", "references": []})));
+        assert!(!summary.opening("").to_string().contains("sha256:1"));
+    }
+
     /// Tokens, about four bytes each.
     fn tokens(said: &Value) -> u64 {
         weight(said) / 4

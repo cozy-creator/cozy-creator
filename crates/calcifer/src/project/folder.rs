@@ -3474,9 +3474,9 @@ impl Folder {
         snapshot
     }
 
-    /// Those of `seen`, files that a chat was shown or looked at, that are gone for good: the document says so, and `files/` doesn't have them.
+    /// Those of `seen`, files that a chat was shown or looked at, that are gone for good: the document says so, and neither `files/` nor a machine has them.
     pub(super) fn gone<'a>(&self, lock: &Lock, seen: impl Iterator<Item = &'a String>) -> Result<BTreeSet<String>, Error> {
-        let away: BTreeSet<&String> = seen.filter(|sha256| !lock.files.get(*sha256).is_some_and(|file| file.here)).collect();
+        let away: BTreeSet<&String> = seen.filter(|sha256| lock.files.get(*sha256).is_none_or(|file| self.missing(file))).collect();
         if away.is_empty() { return Ok(BTreeSet::new()); }
         Ok(self.document()?.map(|doc| doc.purged_among(|file| away.contains(file))).transpose()?.unwrap_or_default())
     }

@@ -291,7 +291,7 @@ pub(super) fn made_with(file: &str) -> Version {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_copies_of_a_deleted_picture_go_with_it() {
     use crate::runs::files;
-    for how in ["told now", "its time ended", "by an earlier Cozy", "marked by mistake"] {
+    for how in ["told now", "its time ended", "by an earlier Cozy", "marked by mistake", "marked by mistake, on a machine"] {
         let root = tempfile::tempdir().unwrap();
         let (page, face) = Page::open(root.path()).await;
         let folder = &page.project.folder;
@@ -325,9 +325,12 @@ async fn the_copies_of_a_deleted_picture_go_with_it() {
             std::fs::write(&file, &picture).unwrap();
             assert_eq!(folder.keep(&file).unwrap(), face);
         }
+        if how == "marked by mistake, on a machine" { folder.stays(&face, "rental", 6, "picture.png").unwrap(); }
+        let marked = how.starts_with("marked by mistake");
         assert!(its.iter().chain(&own).chain(&others).all(|copy| copy.exists()), "{how}");
         copies::clear(&page.api, folder).unwrap();
-        assert_eq!(its.each_ref().map(|copy| copy.exists()), [how == "marked by mistake"; 2], "{how}");
+        assert_eq!(its.each_ref().map(|copy| copy.exists()), [marked; 2], "{how}");
+        if how == "marked by mistake, on a machine" { assert_eq!(folder.lock().unwrap().files[&face].machine, "rental", "which machine has it is still known"); }
         assert!(own.iter().all(|copy| !copy.exists()), "{how}: the one it showed");
         assert!(others.iter().all(|copy| copy.exists()), "{how}: another's stay");
         // Uploaded again while something of the first is still owed, it stays there for the box that will have it.
@@ -405,9 +408,16 @@ fn a_picture_deleted_for_good_leaves_the_chats() {
         assert_eq!((there(), both(&read()), deleted().await), ([true; 4], [true; 2], vec![]));
         assert!(timelines().contains(&lamp));
 
+        // An open page hears of it as the time ends, though no box changes then.
+        let hears = async || match super::model::told(&page.api, page.project.id.clone(), &folder.dir, false).await {
+            api::calcifer::StreamEvent::ProjectChanged { state, .. } => state.map(|state| state.deleted_files),
+            other => panic!("{other:?}"),
+        };
+        hears().await;
         purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap();
         copies::clear(&page.api, folder).unwrap();
         assert!(there() == [false, false, true, true] && !staged.exists(), "{:?}", there());
+        assert_eq!(hears().await.unwrap().len(), 2);
         let said = read();
         assert_eq!(both(&said), [false; 2], "{said}");
         assert!(said.contains("She stands by the lamp.") && said.contains(&given) && said.contains(&pier) && said.matches("The picture was deleted.").count() == 2, "{said}");
@@ -430,6 +440,30 @@ fn a_picture_deleted_for_good_leaves_the_chats() {
         let marked = folder.document().unwrap().unwrap().purged_files(&[]).unwrap();
         assert_eq!([&face, &lamp, &pier, &given].map(|sha256| marked.contains(sha256)), [true, true, false, false]);
     });
+}
+
+/// A picture that a character has among her photos and that a chat was shown: it stays while she's there, and goes with her, whatever the chat says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_characters_photo_that_a_chat_saw_goes_with_her() {
+    let root = tempfile::tempdir().unwrap();
+    let (page, face) = Page::open(root.path()).await;
+    let (folder, file) = (&page.project.folder, page.file(&face));
+    let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
+    let mara = json!({"character": {"raws": ["<Gone.1>"], "rawPins": [{"sha256": face}], "looks": looks}});
+    page.ask("POST", "assets", json!({"name": "Mara", "exact": true, "kind": "image", "fields": mara})).await;
+    page.ask("POST", "assets", json!({"name": "chat", "exact": true, "kind": "text", "tool": super::chat_tests::TOOL, "fields": {}})).await;
+    let mut answer = super::chat_tests::turn(1, 1, None, "");
+    answer.turn.as_mut().unwrap().prompt = json!({"text": "Who is <Performer>?", "references": [{"key": "Performer", "type": "image", "file": face}]});
+    folder.update_lock(|lock| lock.asset_mut("chat", "text").list(answer)).unwrap();
+    let ends = || purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap();
+    page.ask("DELETE", "assets/Performer", Value::Null).await;
+    ends();
+    assert!(file.exists(), "it's one of Mara's");
+    page.ask("DELETE", "assets/Mara", Value::Null).await;
+    ends();
+    assert!(!file.exists());
+    let lock = folder.lock().unwrap();
+    assert!(folder.gone(&lock, lock.assets.values().flat_map(super::folder::Asset::seen)).unwrap().contains(&face));
 }
 
 /// A film is deleted for good. The pieces that were cut from it for a run go with it, and what was cut from those: the clip, the one staged, and the one kept
