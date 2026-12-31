@@ -247,6 +247,31 @@ impl User<'_> {
         self.runner.run_ok("a picture on the rental", &[&["run", &function, &given, "--file", &file, "--on", self.on, "--json"], more].concat(), &self.folder).map(drop)
     }
 
+    /// A package that calls another, which this computer installed: it comes to the rental with the run, as there's no Hub to ask.
+    async fn has_one_that_calls(&self) -> Result<(), JourneyError> {
+        self.package_with(include_str!("echo.wat"), &[("answer", "input", "str")], "[functions.tool]\nlabel = \"Answer\"\nnamed = \"answer\"\n")?;
+        let called = format!("journeys/answer-{}", self.package);
+        let module = self.folder.join(format!("answer-{}/module.wasm", self.package));
+        let (at, token) = calcifer(self.runner)?;
+        let asked = http_client()?.post(format!("{at}/v1/packages/install")).bearer_auth(&token).json(&json!({"package": called, "path": module}));
+        let answer = asked.send().await.map_err(|e| failed(e.to_string()))?;
+        if !answer.status().is_success() {
+            return Err(failed(format!("installing {called}: {}", answer.text().await.unwrap_or_default())));
+        }
+        let target = format!("{called}/answer");
+        let module = include_str!("asks.wat").replace("@LENGTH@", &target.len().to_string()).replace("@TARGET@", &target);
+        self.package_with(&module, &[("asks", "input", "str")], &format!("[[calls]]\npackage = \"{called}\"\nfunction = \"answer\"\n"))
+    }
+
+    fn calls(&self, words: &str) -> Result<(), JourneyError> {
+        let said = format!("{} {words}", self.marker);
+        let run = self.cozy(&["run", &format!("./asks-{}/asks", self.package), &format!("input={said}"), "--on", self.on])?;
+        match run["run"]["result"].to_string().contains(&said) {
+            true => Ok(()),
+            false => Err(failed(format!("the package that was called didn't answer: {run}"))),
+        }
+    }
+
     /// A preview of a run on the rental comes as a page asks for it, and is this project's.
     pub(super) async fn previewed(&self) -> Result<(), JourneyError> {
         self.package(include_str!("draw.wat"), &[("draw", "input", "str")])?;
@@ -365,6 +390,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         if sent < size { return Err(failed(format!("{sent} B went to the rental for a file of {size} B: the count is wrong"))); }
         std::fs::copy(&file, to.join("given.png"))?;
         user.previewed().await?;
+        user.has_one_that_calls().await?;
+        user.calls("asked")?;
         began.push(json!({"file": size, "sent": sent, "preview": true}));
     }
 
@@ -508,6 +535,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         user.makes(&file, "rgba", &["-o", &out(user, "rgba").to_string_lossy()])?;
         let (size, sent) = (std::fs::metadata(&file)?.len(), way.sent() - before);
         if sent > size / 4 { return Err(failed(format!("{sent} B went to the rental again for a file of {size} B it had"))); }
+        // Neither package is there any more: both come from what the project kept, or with the run.
+        user.calls("asked again")?;
         again.push(json!({"file": size, "sent": sent}));
     }
     clean("after a new start")?;
