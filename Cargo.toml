@@ -38,6 +38,7 @@ members = [
     "crates/project-vault",
     "crates/project-mount",
     "crates/cozy-runtime",
+    "crates/scene",
     "crates/strassen",
     "crates/strassen-components",
     "crates/strassen-kernels",
@@ -177,6 +178,10 @@ opt-level = 3
 
 # Every pixel of a picture passes through it: unoptimized, shrinking a 12-megapixel photo took 1.2 to 2 s (cr-571).
 [profile.dev.package.strassen-media]
+opt-level = 2
+
+# So does every point of a Scene's drawings.
+[profile.dev.package.scene]
 opt-level = 2
 
 # Each checkpoint reads a project's whole log through it: unoptimized, that takes 4 to 12 times as long, and saves outrun it (cl-1657).
