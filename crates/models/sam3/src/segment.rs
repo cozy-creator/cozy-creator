@@ -76,7 +76,7 @@ async fn segment(req: &mut Request<'_>, input: SegmentInput) -> AuthorResult<Fou
                 found.image.push(n as i64);
                 found.what.push(what as i64);
                 found.scores.push(f64::from(thing.score));
-                found.boxes.push(thing.corners.iter().zip([width, height, width, height]).map(|(at, side)| f64::from(*at) * side as f64).collect());
+                found.boxes.push(thing.corners.iter().zip([width, height, width, height]).map(|(at, side)| f64::from(at.clamp(0.0, 1.0)) * side as f64).collect());
             }
         }
         req.progress(n + 1, input.images.len(), "looking");
@@ -96,8 +96,11 @@ async fn keep<'r>(req: &mut Request<'r>, what: &[String]) -> Result<Kept<'r>> {
     let places = req.import(HostTensor::from_f32(&places::grid(), [1, GRID * GRID, WIDTH])?).await?;
     let mut names = vec![];
     for name in what {
-        let options = EncodeOptions { max_length: Some(WORDS), add_bos: true, add_eos: true, truncate: true, ..EncodeOptions::raw() };
+        let options = EncodeOptions { add_bos: true, add_eos: true, ..EncodeOptions::raw() };
         let words: Vec<i32> = tokenizer.encode_with_options(name.trim(), options).input_ids.iter().map(|&id| id as i32).collect();
+        if words.len() > WORDS {
+            return Err(AuthorError::InvalidOp { op: "sam3".into(), detail: format!("\"{name}\" is too long for a name: SAM 3 takes a thing with one or two of its features, such as \"man in a striped apron\"") });
+        }
         let words = req.import(HostTensor::from_i32(&words, [1, words.len()])?).await?;
         names.push(req.compute(&words, |ops, words| model::name(ops, &config, words)).await?);
     }
