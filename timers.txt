@@ -166,8 +166,8 @@ crates/cozy-runtime/src/execution.rs | Engine::accept_runs | elapsed_cmp | 100ms
 crates/cozy-runtime/src/execution.rs | Engine::end_project | elapsed_cmp | 100ms | n | status frame coalescing cadence on project shutdown
 crates/cozy-runtime/src/execution.rs | Engine::finish | elapsed_cmp | 1s | n | periodic shutdown drain progress log cadence
 crates/cozy-runtime/src/execution.rs | Engine::wait_epoch | wait_timeout_while | wait | b | caller-specified long-poll wait on engine status epoch
-crates/cozy-runtime/src/gpu_service.rs | Pool::foreign_at_start | elapsed_cmp | STALL | e | driver stillness confirmation window for foreign GPU memory holders
 crates/cozy-runtime/src/gpu_service.rs | Pool::out_of_service | elapsed_cmp | STALL | e | driver stillness confirmation window before marking GPU out of service
+crates/cozy-runtime/src/gpu_service.rs | Pool::reconcile_foreign_gpus | elapsed_cmp | STALL | e | driver stillness confirmation window for foreign GPU memory holders
 crates/cozy-runtime/src/hub.rs | Capability::current | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
 crates/cozy-runtime/src/hub.rs | Capability::current | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
 crates/cozy-runtime/src/hub.rs | Capability::granted | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
@@ -176,7 +176,7 @@ crates/cozy-runtime/src/hub.rs | Capability::renew | wait_timeout | wait | c | s
 crates/cozy-runtime/src/journal.rs | Journal::accept_runs_kept | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
 crates/cozy-runtime/src/journal.rs | Journal::at_once | busy_timeout | ZERO | a | disable SQLite busy_timeout while a run's record is written, or asked whether it could be, without waiting
 crates/cozy-runtime/src/journal.rs | Journal::at_once#2 | busy_timeout | wait | a | restore SQLite busy_timeout afterwards
-crates/cozy-runtime/src/machine/local_sidecars.rs | SidecarHealer::ensure_ready_inner | elapsed_cmp | dyn | e | retry backoff window after failed sidecar download
+crates/cozy-runtime/src/machine/local_sidecars.rs | SidecarHealer::ensure_ready_inner | elapsed_cmp | ON_DEMAND_FAILURE_COOLDOWN | e | retry backoff window after failed sidecar download
 crates/cozy-runtime/src/machine/provider.rs | ProviderSelf::ask | tokio::timeout | CALL_BUDGET | a | single-call provider metadata API bound
 crates/cozy-runtime/src/machine/rc_autoupdate.rs | HttpTransport::client | read_timeout | read_silence | a | per-call RC binary download read silence bound (resets on every byte)
 crates/cozy-runtime/src/machine/receipt.rs | opened | recv_timeout | SAMPLE_INTERVAL | n | liveness sampling cadence while checking startup receipt

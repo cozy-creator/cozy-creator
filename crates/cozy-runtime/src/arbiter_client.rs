@@ -98,6 +98,10 @@ pub enum ServerMsg {
         protocol_version: u32,
         server_version: String,
         heartbeat_interval_ms: u64,
+        /// Optional stable per-GPU VRAM share (bytes) advertised for this engine instance.
+        /// Omitted by arbiters that do not partition cards into fixed fractional shares.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vram_share_bytes: Option<u64>,
     },
     Grant {
         request_id: String,
@@ -276,6 +280,7 @@ pub struct WelcomeInfo {
     pub protocol_version: u32,
     pub server_version: String,
     pub heartbeat_interval_ms: u64,
+    pub vram_share_bytes: Option<u64>,
 }
 
 /// Errors returned by [`ArbiterClient::acquire_lease`].
@@ -522,6 +527,7 @@ mod imp {
                 protocol_version,
                 server_version,
                 heartbeat_interval_ms,
+                vram_share_bytes,
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(io::Error::new(
@@ -535,6 +541,7 @@ mod imp {
                     protocol_version,
                     server_version,
                     heartbeat_interval_ms,
+                    vram_share_bytes: vram_share_bytes.filter(|&b| b > 0),
                 }
             }
             ServerMsg::Error { message } => {
@@ -607,6 +614,8 @@ mod imp {
         config: ArbiterClientConfig,
         welcome: WelcomeInfo,
         heartbeat_interval_ms: AtomicU64,
+        /// Latest non-zero `Welcome.vram_share_bytes` (0 = unset).
+        vram_share_bytes: AtomicU64,
         hooks: Arc<dyn ArbiterHooks>,
         /// Active write stream tagged with its `connection_gen` so stale-generation writers can
         /// never emit frames onto a reconnected socket.
@@ -884,11 +893,13 @@ mod imp {
             let write_stream = stream.try_clone()?;
             let shutdown_handle = stream.try_clone()?;
             let initial_hb_ms = welcome.heartbeat_interval_ms;
+            let initial_vram_share = welcome.vram_share_bytes.unwrap_or(0);
 
             let shared = Arc::new(ClientShared {
                 config,
                 welcome,
                 heartbeat_interval_ms: AtomicU64::new(initial_hb_ms),
+                vram_share_bytes: AtomicU64::new(initial_vram_share),
                 hooks,
                 writer: Mutex::new(Some((1, write_stream))),
                 shutdown_handle: Mutex::new(Some(shutdown_handle)),
@@ -947,6 +958,13 @@ mod imp {
 
         pub fn welcome(&self) -> &WelcomeInfo {
             &self.shared.welcome
+        }
+
+        /// Latest per-GPU VRAM share (bytes) advertised in `ServerMsg::Welcome.vram_share_bytes`,
+        /// refreshed across reconnects (`None` when omitted by the arbiter).
+        pub fn vram_share_bytes(&self) -> Option<u64> {
+            let bytes = self.shared.vram_share_bytes.load(Ordering::Acquire);
+            (bytes > 0).then_some(bytes)
         }
 
         pub fn is_parked(&self) -> bool {
@@ -1457,6 +1475,9 @@ mod imp {
                         shared
                             .heartbeat_interval_ms
                             .store(new_welcome.heartbeat_interval_ms, Ordering::Release);
+                        shared
+                            .vram_share_bytes
+                            .store(new_welcome.vram_share_bytes.unwrap_or(0), Ordering::Release);
                         *shared.writer.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some((next_gen, write_stream));
                         cur_gen = {
@@ -1860,6 +1881,10 @@ mod imp {
             &self.welcome
         }
 
+        pub fn vram_share_bytes(&self) -> Option<u64> {
+            self.welcome.vram_share_bytes.filter(|&b| b > 0)
+        }
+
         pub fn is_parked(&self) -> bool {
             false
         }
@@ -1981,6 +2006,16 @@ mod tests {
                     protocol_version: 1,
                     server_version: "arbiter/1.0".into(),
                     heartbeat_interval_ms: 2500,
+                    vram_share_bytes: None,
+                },
+            ),
+            (
+                r#"{"type":"welcome","protocol_version":1,"server_version":"arbiter/1.1","heartbeat_interval_ms":2500,"vram_share_bytes":25769803776}"#,
+                ServerMsg::Welcome {
+                    protocol_version: 1,
+                    server_version: "arbiter/1.1".into(),
+                    heartbeat_interval_ms: 2500,
+                    vram_share_bytes: Some(24 << 30),
                 },
             ),
             (
@@ -2167,6 +2202,7 @@ mod tests {
                         protocol_version: 99,
                         server_version: "future-arbiter/99".into(),
                         heartbeat_interval_ms: 1000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -2196,6 +2232,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -2324,6 +2361,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 40,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -2395,6 +2433,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 500,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -2456,6 +2495,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -2641,6 +2681,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/1".into(),
                         heartbeat_interval_ms: 5_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();
@@ -2772,6 +2813,7 @@ mod tests {
                             protocol_version: 1,
                             server_version: "mock/1".into(),
                             heartbeat_interval_ms: 30,
+                            vram_share_bytes: Some(24 << 30),
                         },
                     )
                     .unwrap();
@@ -2792,6 +2834,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/2".into(),
                         heartbeat_interval_ms: 30,
+                        vram_share_bytes: Some(48 << 30),
                     },
                 )
                 .unwrap();
@@ -2860,6 +2903,7 @@ mod tests {
             });
             let client =
                 ArbiterClient::connect(ArbiterClientConfig::new(&sock), hooks).expect("connect");
+            assert_eq!(client.vram_share_bytes(), Some(24 << 30));
 
             let disc_reason = disc_rx
                 .recv_timeout(Duration::from_secs(3))
@@ -2874,6 +2918,11 @@ mod tests {
                 .recv_timeout(Duration::from_secs(3))
                 .expect("expected automatic reconnect with bounded backoff");
             assert!(!client.is_disconnected());
+            assert_eq!(
+                client.vram_share_bytes(),
+                Some(48 << 30),
+                "reconnected Welcome.vram_share_bytes must refresh live client share"
+            );
 
             hb2_rx
                 .recv_timeout(Duration::from_secs(3))
@@ -2921,6 +2970,7 @@ mod tests {
                             protocol_version: 1,
                             server_version: "mock/gen1".into(),
                             heartbeat_interval_ms: 60_000,
+                            vram_share_bytes: None,
                         },
                     )
                     .unwrap();
@@ -2964,6 +3014,7 @@ mod tests {
                         protocol_version: 1,
                         server_version: "mock/gen2".into(),
                         heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
                     },
                 )
                 .unwrap();

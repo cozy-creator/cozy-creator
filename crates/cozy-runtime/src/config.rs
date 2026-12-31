@@ -30,6 +30,8 @@ pub struct Flags {
     #[arg(long = "allow-unpinned-kernels", hide = true)]
     pub allow_unpinned_kernels: bool,
     /// Unix domain socket path for an external GPU lease arbiter (`cozy-arbiter/1`, Unix only).
+    /// When set, the machine relies on the arbiter for idle shutdown (via `ParkNow` or
+    /// `--idle-exit-secs`) and never auto-exits on `idle.json` by itself, even if the socket drops.
     #[arg(long = "gpu-arbiter-socket", value_name = "PATH")]
     pub gpu_arbiter_socket: Option<PathBuf>,
     /// Drop resident GPU weights and voluntarily release any held arbiter lease after N idle

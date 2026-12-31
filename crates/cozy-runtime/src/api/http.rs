@@ -2148,7 +2148,7 @@ mod tests {
         let paths = crate::machine::update::Paths::new(&engine, &root);
         let publisher = crate::published::Publisher::new(origin.clone());
         let lifecycle =
-            crate::machine::lifecycle::Lifecycle::open(dir.join("idle.json"), false, true, 900_000)
+            crate::machine::lifecycle::Lifecycle::open(dir.join("idle.json"), false, true, 900_000, false)
                 .unwrap();
         let updates = crate::machine::update::Updates::open(
             paths.clone(),
@@ -2170,7 +2170,7 @@ mod tests {
             cert_pem: String::new(),
             key_pem: String::new(),
             cert_der: Vec::new(),
-            readiness: crate::machine::receipt::Readiness::open(None, false).unwrap(),
+            readiness: crate::machine::receipt::Readiness::open(None, false, false).unwrap(),
             started_at_ms: 1,
             lifecycle,
             hubs: Vec::new(),
@@ -4487,7 +4487,7 @@ mod tests {
         let paths = crate::machine::update::Paths::new(&engine, &root);
         let publisher = crate::published::Publisher::new(origin.clone());
         let lifecycle =
-            crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000)
+            crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000, false)
                 .unwrap();
         let updates = crate::machine::update::Updates::open(
             paths.clone(),
@@ -4509,7 +4509,7 @@ mod tests {
             cert_pem: String::new(),
             key_pem: String::new(),
             cert_der,
-            readiness: crate::machine::receipt::Readiness::open(None, false).unwrap(),
+            readiness: crate::machine::receipt::Readiness::open(None, false, false).unwrap(),
             started_at_ms: 1,
             lifecycle,
             hubs: Vec::new(),

@@ -685,7 +685,7 @@ mod tests {
         let store = crate::storage::open(&store_dir).unwrap();
         let engine = crate::execution::Engine::open(&engine_dir, store).unwrap();
         let lifecycle =
-            Lifecycle::open(engine_dir.join("idle.json"), true, true, IDLE_GRACE_MS).unwrap();
+            Lifecycle::open(engine_dir.join("idle.json"), true, true, IDLE_GRACE_MS, false).unwrap();
         let paths = Paths::new(&engine_dir, dir.path())
             .with_strassen_dirs(bin_dir.clone(), bin_dir.clone());
         let updates = Updates::open(paths.clone(), engine, Some(lifecycle), None).unwrap();

@@ -347,6 +347,7 @@ impl InProcessHost {
             let readiness = crate::machine::receipt::Readiness::open(
                 Some(layout.bootstrap.join("readiness.json")),
                 false,
+                false,
             )?;
             if let Some(facts) = readiness.facts() {
                 if crate::machine::receipt::boot_id(&facts).as_deref()
@@ -371,6 +372,7 @@ impl InProcessHost {
                 false,
                 fresh,
                 grant.idle_ms,
+                false,
             )?;
             let engine = layout.engine();
             let generations = engine.join("generations");
@@ -2209,6 +2211,7 @@ impl VaultPeerServer {
             false,
             true,
             900_000,
+            false,
         )?;
         let vaults_dir = layout.engine().join("vaults");
         let store = Arc::new(crate::vault_store::VaultStore::open(
@@ -2338,7 +2341,7 @@ impl SealedVaultWorkerServer {
     pub fn booting(dir: &Path, seed: [u8; 32]) -> io::Result<(String, tokio::task::AbortHandle)> {
         let layout = crate::machine::grant::Layout::new(&dir.join("root"), None);
         let lifetime = crate::machine::identity::open_as(&layout, Some(&crate::machine::own::Own::new(seed)))?;
-        let readiness = crate::machine::receipt::Readiness::open(None, true)?;
+        let readiness = crate::machine::receipt::Readiness::open(None, true, false)?;
         let leaf = crate::api::Leaf::machine(None, true, crate::api::auth::Keys::fixed(vec![]), lifetime, readiness)?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
@@ -2407,7 +2410,7 @@ impl SealedVaultWorkerServer {
         let paths = crate::machine::update::Paths::new(&engine_dir, &root);
         let publisher = crate::published::Publisher::new(origin.clone());
         let lifecycle =
-            crate::machine::lifecycle::Lifecycle::open(dir.join("idle.json"), false, true, 900_000)?;
+            crate::machine::lifecycle::Lifecycle::open(dir.join("idle.json"), false, true, 900_000, false)?;
         let updates = crate::machine::update::Updates::open(
             paths.clone(),
             service.engine.clone(),
@@ -2429,7 +2432,7 @@ impl SealedVaultWorkerServer {
             cert_pem: lifetime.cert_pem,
             key_pem: lifetime.key_pem,
             cert_der: lifetime.cert_der,
-            readiness: crate::machine::receipt::Readiness::open(None, false)?,
+            readiness: crate::machine::receipt::Readiness::open(None, false, false)?,
             started_at_ms: 1,
             lifecycle,
             hubs: Vec::new(),
@@ -2618,7 +2621,7 @@ mod tests {
 
         let paths = update::Paths::new(&engine, &root);
         let publisher = Publisher::new(origin.clone());
-        let lifecycle = Lifecycle::open(dir.join("idle.json"), false, true, 900_000).unwrap();
+        let lifecycle = Lifecycle::open(dir.join("idle.json"), false, true, 900_000, false).unwrap();
         let updates = update::Updates::open(
             paths.clone(),
             service.engine.clone(),
@@ -2641,7 +2644,7 @@ mod tests {
             cert_pem: String::new(),
             key_pem: String::new(),
             cert_der: Vec::new(),
-            readiness: Readiness::open(None, false).unwrap(),
+            readiness: Readiness::open(None, false, false).unwrap(),
             started_at_ms: 1,
             lifecycle,
             hubs: Vec::new(),

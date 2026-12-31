@@ -397,8 +397,19 @@ impl Core {
     }
     /// Compute `(job_id, min_vram_bytes, ideal_vram_bytes, gpu_count, priority)` for the
     /// highest-priority waiting (paused or queued) job when requesting a lease from an external
-    /// GPU arbiter. Both numbers have what its worker takes for itself in them, up to the whole GPU.
-    pub(super) fn external_lease_request_spec(&self) -> Option<(JobId, u64, u64, u32, Priority)> {
+    /// GPU arbiter. Both numbers include what the worker takes for itself (`LEAST_VRAM_BYTES`)
+    /// so granting `min_vram_bytes` yields enough [`GpuRecord::leased_room`] to dispatch.
+    ///
+    /// - Uses `bound_slots_vram_bytes` alongside `effective_concurrent_vram_bytes()` so bound
+    ///   `on_demand` pipeline components (text encoders, upsamplers, refiners) are accounted for
+    ///   without inflating small models past co-packing density.
+    /// - Clamps `ideal_vram_bytes` to the largest physical GPU and, when the arbiter advertised
+    ///   `Welcome.vram_share_bytes`, to that share, while always preserving
+    ///   `ideal_vram_bytes >= min_vram_bytes`.
+    pub(super) fn external_lease_request_spec(
+        &self,
+        vram_share_bytes: Option<u64>,
+    ) -> Option<(JobId, u64, u64, u32, Priority)> {
         let best = self
             .paused
             .values()
@@ -413,11 +424,25 @@ impl Core {
             })
             .map(|(s, _)| s)?;
         let min_vram = best.needs_vram_bytes.unwrap_or(best.per_rank_vram_bytes);
-        let ideal_vram = best.effective_concurrent_vram_bytes().max(min_vram);
+        let base_ideal = best
+            .effective_concurrent_vram_bytes()
+            .max(best.bound_slots_vram_bytes)
+            .max(min_vram);
         let gpu_count = self.effective_widths(best).into_iter().max().unwrap_or(1).max(1);
-        let largest = self.gpus.values().map(|r| if r.total_vram > 0 { r.total_vram } else { u64::MAX }).max().unwrap_or(u64::MAX);
+        let largest = self
+            .gpus
+            .values()
+            .map(|r| if r.total_vram > 0 { r.total_vram } else { u64::MAX })
+            .max()
+            .unwrap_or(u64::MAX);
         let with_worker = |needs: u64| needs.saturating_add(LEAST_VRAM_BYTES).min(largest.max(needs));
-        Some((best.id, with_worker(min_vram), with_worker(ideal_vram), gpu_count, best.priority))
+        let min_req = with_worker(min_vram);
+        let mut ideal_req = base_ideal.saturating_add(LEAST_VRAM_BYTES).min(largest);
+        if let Some(share) = vram_share_bytes.filter(|&s| s > 0) {
+            ideal_req = ideal_req.min(share);
+        }
+        let ideal_req = ideal_req.max(min_req);
+        Some((best.id, min_req, ideal_req, gpu_count, best.priority))
     }
 
     /// All currently parked GPU ancestors of `start`, walking `caller_id` through `running`
@@ -4637,7 +4662,7 @@ mod tests {
         let mut small = job(1, Priority::Normal, "birefnet", vec![1]);
         (small.per_rank_vram_bytes, small.needs_vram_bytes) = (1_203 * MIB, Some(1_203 * MIB));
         assert!(dispatched(&c.apply(Tick(5), Event::SubmitJob(small))).is_empty());
-        let (_, least, ..) = c.external_lease_request_spec().unwrap();
+        let (_, least, ..) = c.external_lease_request_spec(None).unwrap();
         let of = |cap| Event::ExternalLeaseGranted(ExternalGpuLease { lease_id: "lease-b".into(), gpu_indices: vec![0], vram_cap_bytes: cap, time_slice_ms: 0 });
         let mut short = c.clone();
         assert!(dispatched(&short.apply(Tick(6), of(least - MIB))).is_empty() && short.held_external_lease_insufficient_for_waiting());
@@ -4650,7 +4675,7 @@ mod tests {
         let mut large = job(2, Priority::Normal, "h3", vec![1]);
         (large.per_rank_vram_bytes, large.needs_vram_bytes) = (24_269 * MIB, Some(24_269 * MIB));
         assert!(dispatched(&c.apply(Tick(5), Event::SubmitJob(large))).is_empty());
-        let (_, least, ..) = c.external_lease_request_spec().unwrap();
+        let (_, least, ..) = c.external_lease_request_spec(None).unwrap();
         assert_eq!(least, 24 * GIB);
         assert_eq!(dispatched(&c.apply(Tick(6), of(least))), [JobId(2)]);
 
@@ -4702,7 +4727,7 @@ mod tests {
             let ended = c.apply(Tick(9), gone);
             assert!(ended.iter().any(|cmd| matches!(cmd, Command::FailJob { job_id: JobId(1), .. })), "{ended:?}");
             assert_eq!((c.running_len(), c.queued_len()), (0, 2));
-            assert!(!c.held_external_lease_insufficient_for_waiting() && c.external_lease_request_spec().is_some_and(|(.., gpus, _)| gpus == 1));
+            assert!(!c.held_external_lease_insufficient_for_waiting() && c.external_lease_request_spec(None).is_some_and(|(.., gpus, _)| gpus == 1));
             assert_eq!(dispatched(&c.apply(Tick(10), back)), [JobId(2)]);
             assert_eq!(dispatched(&c.apply(Tick(11), ends(2))), [JobId(3)]);
         }
@@ -4775,5 +4800,187 @@ mod tests {
         let mut alone = needs(12);
         alone.caller_id = None;
         assert!(c.apply(Tick(8), Event::SubmitJob(alone)).is_empty() && c.held_external_lease_insufficient_for_waiting());
+    }
+
+    #[test]
+    fn external_lease_request_respects_bound_slots_vram_share_and_card_limit() {
+        const MIB: u64 = 1 << 20;
+        const CUDA: u64 = LEAST_VRAM_BYTES;
+        let mut c = Core::new();
+        let _ = c.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![
+                    GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 96 * GIB },
+                    GpuDeviceInfo { gpu: gpu(1), ordinal: 1, total_vram_bytes: 96 * GIB },
+                ],
+                topology: PairwiseTopology::NvSwitchFull,
+                host_budget_limit_bytes: 256 * GIB,
+            },
+        );
+        for ord in 0..2 {
+            let _ = c.apply(
+                Tick(1),
+                Event::WorkerRegistered {
+                    gpu: gpu(ord),
+                    worker_incarnation: 1,
+                    step_yield: true,
+                    nccl_version: 22000,
+                },
+            );
+        }
+        let _ = c.apply(Tick(2), Event::ExternalArbiterConfigured { required: true });
+
+        // 1. Quarter-card share (24 GiB on 96 GiB GPU): a 9315 MiB model stays compact so four
+        //    co-resident tenants fit on one 96 GiB card while reserving worker CUDA overhead in
+        //    both `min_vram_bytes` and `ideal_vram_bytes` (matching `GpuRecord::leased_room`).
+        let steady = 9315 * MIB;
+        let mut spec = job(10, Priority::Normal, "klein", vec![1]);
+        spec.per_rank_vram_bytes = 4 * GIB;
+        spec.concurrent_vram_bytes = steady;
+        spec.bound_slots_vram_bytes = steady;
+        let _ = c.apply(Tick(3), Event::SubmitJob(spec.clone()));
+        let (jid, min_vram, cold_ideal, gpus, _) = c
+            .external_lease_request_spec(Some(24 * GIB))
+            .expect("cold lease spec");
+        assert_eq!((jid, min_vram, cold_ideal, gpus), (JobId(10), 4 * GIB + CUDA, steady + CUDA, 1));
+        assert!(
+            cold_ideal.saturating_mul(4) < 96 * GIB,
+            "4 quarter-card tenants must co-pack cleanly on one 96 GiB GPU (got {} MiB each)",
+            cold_ideal / MIB
+        );
+
+        // Even once GPU 0 has the model warm, the worker's CUDA context remains accounted for
+        // inside the arbiter cap so `leased_room(grant)` still matches model demand.
+        let _ = c.apply(
+            Tick(4),
+            Event::WarmModelsUpdated {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                warm_models: vec!["klein".into()],
+            },
+        );
+        let (_, warm_min, warm_ideal, _, _) = c
+            .external_lease_request_spec(Some(24 * GIB))
+            .expect("warm lease spec");
+        assert_eq!((warm_min, warm_ideal), (4 * GIB + CUDA, steady + CUDA));
+
+        // 2. Multi-GPU gang (`gpu_count = 2`): reports width 2 with worker overhead included.
+        let mut gang = job(11, Priority::Interactive, "gang-model", vec![2]);
+        gang.explicit_width = true;
+        gang.per_rank_vram_bytes = 4 * GIB;
+        gang.concurrent_vram_bytes = 12 * GIB;
+        gang.bound_slots_vram_bytes = 12 * GIB;
+        let _ = c.apply(Tick(5), Event::SubmitJob(gang));
+        let (_, gang_min, gang_ideal, gang_gpus, _) =
+            c.external_lease_request_spec(None).expect("gang lease spec");
+        assert_eq!((gang_min, gang_ideal, gang_gpus), (4 * GIB + CUDA, 12 * GIB + CUDA, 2));
+
+        // 3. Bound `on_demand` pipeline slots raise `ideal_vram_bytes`, clamped to
+        //    `vram_share_bytes` on fractional shares while uncapped up to full card capacity
+        //    when share is full-card or unset, and always preserving `ideal >= min_vram`.
+        let mut multi = job(12, Priority::Interactive, "multi-slot", vec![1]);
+        multi.per_rank_vram_bytes = 4 * GIB;
+        multi.concurrent_vram_bytes = 9 * GIB;
+        multi.bound_slots_vram_bytes = 30 * GIB;
+        let mut c2 = Core::new();
+        let _ = c2.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 96 * GIB }],
+                topology: PairwiseTopology::SingleGpu,
+                host_budget_limit_bytes: 256 * GIB,
+            },
+        );
+        let _ = c2.apply(Tick(1), Event::ExternalArbiterConfigured { required: true });
+        let _ = c2.apply(Tick(2), Event::SubmitJob(multi.clone()));
+        assert_eq!(
+            c2.external_lease_request_spec(Some(24 * GIB)).unwrap().2,
+            24 * GIB,
+            "24 GiB share clamps 30 GiB ideal to 24 GiB"
+        );
+        assert_eq!(
+            c2.external_lease_request_spec(Some(96 * GIB)).unwrap().2,
+            30 * GIB + CUDA,
+            "full-card share allows full 30 GiB + CUDA ideal"
+        );
+        assert_eq!(
+            c2.external_lease_request_spec(None).unwrap().2,
+            30 * GIB + CUDA,
+            "omitted share allows full 30 GiB + CUDA ideal"
+        );
+
+        // When `needs_vram_bytes` exceeds `vram_share_bytes`, `ideal_vram_bytes` stays >= `min_vram_bytes`.
+        let mut larger_min = multi.clone();
+        larger_min.id = JobId(14);
+        larger_min.priority = Priority::Interactive;
+        larger_min.needs_vram_bytes = Some(28 * GIB);
+        let mut c3 = Core::new();
+        let _ = c3.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 96 * GIB }],
+                topology: PairwiseTopology::SingleGpu,
+                host_budget_limit_bytes: 256 * GIB,
+            },
+        );
+        let _ = c3.apply(Tick(1), Event::ExternalArbiterConfigured { required: true });
+        let _ = c3.apply(Tick(2), Event::SubmitJob(larger_min));
+        let (_, m_min, m_ideal, _, _) = c3.external_lease_request_spec(Some(24 * GIB)).unwrap();
+        assert_eq!((m_min, m_ideal), (28 * GIB + CUDA, 28 * GIB + CUDA));
+
+        // On a smaller 24 GiB GPU, ideal is clamped to physical GPU total.
+        let mut small = Core::new();
+        let _ = small.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 24 * GIB }],
+                topology: PairwiseTopology::SingleGpu,
+                host_budget_limit_bytes: 64 * GIB,
+            },
+        );
+        let _ = small.apply(Tick(1), Event::ExternalArbiterConfigured { required: true });
+        let _ = small.apply(Tick(2), Event::SubmitJob(multi));
+        assert_eq!(small.external_lease_request_spec(None).unwrap().2, 24 * GIB);
+
+        // A model-less GPU job (0 bound model bytes) still requests baseline worker overhead
+        // (`LEAST_VRAM_BYTES`) so `min_vram_bytes` is non-zero and never rejected as invalid.
+        let mut zero = Core::new();
+        let _ = zero.apply(Tick(0), Event::ExternalArbiterConfigured { required: true });
+        let mut z = job(13, Priority::Normal, "weightless", vec![1]);
+        z.per_rank_vram_bytes = 0;
+        z.concurrent_vram_bytes = 0;
+        z.bound_slots_vram_bytes = 0;
+        let _ = zero.apply(Tick(1), Event::SubmitJob(z));
+        let (_, z_min, z_ideal, _, _) = zero.external_lease_request_spec(Some(24 * GIB)).unwrap();
+        assert_eq!((z_min, z_ideal), (CUDA, CUDA));
+    }
+
+    #[test]
+    fn model_less_gpu_job_requests_worker_overhead_and_dispatches() {
+        let mut c = leased(1, 0, 0);
+        let _ = c.apply(Tick(4), Event::ExternalLeaseReleased { lease_id: "lease-a".into() });
+        let mut z = job(1, Priority::Normal, "weightless-gpu", vec![1]);
+        z.per_rank_vram_bytes = 0;
+        z.concurrent_vram_bytes = 0;
+        z.bound_slots_vram_bytes = 0;
+        z.needs_vram_bytes = None;
+        assert!(dispatched(&c.apply(Tick(5), Event::SubmitJob(z))).is_empty());
+
+        let (jid, min_req, ideal_req, gpus, _) =
+            c.external_lease_request_spec(Some(24 * GIB)).expect("lease spec");
+        assert_eq!((jid, min_req, ideal_req, gpus), (JobId(1), LEAST_VRAM_BYTES, LEAST_VRAM_BYTES, 1));
+        assert!(min_req > 0, "model-less GPU job must request non-zero min_vram_bytes");
+
+        let cmds = c.apply(
+            Tick(6),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-zero".into(),
+                gpu_indices: vec![0],
+                vram_cap_bytes: min_req,
+                time_slice_ms: 0,
+            }),
+        );
+        assert_eq!(dispatched(&cmds), [JobId(1)]);
     }
 }
