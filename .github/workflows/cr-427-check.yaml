@@ -1,0 +1,15 @@
+name: cr-427-check
+# Lives on this check branch only: Strassen's own tests, off the dev box.
+on:
+  push:
+    branches: [check/cr-427-launch-before-copy]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked -p strassen --lib
