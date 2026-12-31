@@ -564,16 +564,20 @@ impl Core {
             .map(|(s, _)| s)
     }
 
-    /// Best usable gang width `>= 1` for `spec` on the container's currently live or healthy
-    /// unleased GPUs, respecting discrete `effective_widths`, topology islands, host RAM budget,
-    /// and the interconnect's minimum token threshold (`min_tokens_for_width`).
+    /// Best usable gang width `>= 1` for `spec` on the container's currently live, lazily
+    /// spawning, or healthy unleased GPUs, respecting discrete `effective_widths`, topology
+    /// islands, host RAM budget, and the interconnect's minimum token threshold
+    /// (`min_tokens_for_width`).
     fn desired_ideal_gpus(&self, spec: &JobSpec) -> usize {
         let need_vram = least_vram(spec);
         let live_capable: BTreeSet<PhysicalGpuId> = self
             .gpus
             .iter()
             .filter(|(_, r)| {
-                (r.is_live() || (self.external_lease_required && r.is_unleased() && !r.gpu_faulted))
+                (r.is_live()
+                    || (self.external_lease_required
+                        && !r.gpu_faulted
+                        && (r.is_unleased() || r.spawning)))
                     && (r.total_vram == 0 || r.total_vram >= need_vram)
             })
             .map(|(g, _)| g.clone())
@@ -599,6 +603,39 @@ impl Core {
             })
             .max()
             .unwrap_or(1) as usize
+    }
+
+    /// True when an active non-yielding external lease still has lazily-spawning (non-faulted)
+    /// GPU worker(s) whose registration would allow `spec` to run/expand at a strictly wider
+    /// width than `current_width`. Prevents premature narrow dispatch (e.g. width 1 on GPU 0
+    /// while sibling GPUs of a newly granted/expanded multi-GPU lease are still booting).
+    fn external_lease_awaiting_spawning_gpus(&self, spec: &JobSpec, current_width: usize) -> bool {
+        if !self.external_lease_required
+            || self.external_lease_yielding.is_some()
+            || !self.external_lease_yielding_gpus.is_empty()
+        {
+            return false;
+        }
+        let Some(lease) = self.external_lease.as_ref() else {
+            return false;
+        };
+        let mut live_leased = 0usize;
+        let mut spawning_leased = 0usize;
+        for &ord in &lease.gpu_indices {
+            if let Some(r) = self.gpus.values().find(|r| r.ordinal == ord) {
+                if r.is_live() {
+                    live_leased += 1;
+                } else if r.spawning && !r.gpu_faulted {
+                    spawning_leased += 1;
+                }
+            }
+        }
+        if spawning_leased == 0 {
+            return false;
+        }
+        let potential = live_leased + spawning_leased;
+        let desired = self.desired_ideal_gpus(spec).min(potential);
+        desired > current_width
     }
 
     /// Whether a narrow idle external lease (e.g. a 1-GPU lease acquired for a single-GPU job)
@@ -4233,6 +4270,13 @@ impl Core {
 
             // Emit cooperative step-boundary yields to rank 0 ONLY.
             for yd in plan.yields {
+                if yd.reason == YieldReason::ExpandIntoIdleGpus
+                    && self.running.get(&yd.job_id).is_some_and(|run| {
+                        self.external_lease_awaiting_spawning_gpus(&run.spec, yd.target_gpus.len())
+                    })
+                {
+                    continue;
+                }
                 if let Some(run) = self.running.get_mut(&yd.job_id) {
                     run.yielding_expand_target = (yd.reason == YieldReason::ExpandIntoIdleGpus)
                         .then_some(yd.target_gpus.clone());
@@ -4269,6 +4313,9 @@ impl Core {
                     continue;
                 }
                 let spec_for_check = self.waiting_spec(job_id).expect("checked").clone();
+                if self.external_lease_awaiting_spawning_gpus(&spec_for_check, gang.len()) {
+                    continue;
+                }
                 if !self.host_ram_fits_on_gpus(&spec_for_check, &gang, gang.len()) {
                     continue;
                 }

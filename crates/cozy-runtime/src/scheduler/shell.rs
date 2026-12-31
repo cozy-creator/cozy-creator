@@ -14335,4 +14335,521 @@ mod tests {
         }));
         sched.stop();
     }
+
+    /// Under `arbiter_managed = true` (lease-scoped GPU workers):
+    /// 1. Boot spawns zero workers; `Grant([0, 1, 2, 3])` spawns all 4 workers (incarnation 1).
+    /// 2. Partial `Yield([3])` shrinks `4 -> 2` and retires & reaps ONLY the released GPUs'
+    ///    workers (`[2, 3]`) strictly BEFORE `ClientMsg::PartialReleased`, while surviving GPUs'
+    ///    workers (`[0, 1]`) stay alive and running uninterrupted at incarnation 1.
+    /// 3. `ServerMsg::ExpandAvailable([2, 3])` lazily spawns fresh workers on `[2, 3]`
+    ///    (incarnation 2) without restarting `[0, 1]` and expands the running job back to width 4.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_lease_scoped_partial_yield_retires_only_released_workers_and_expand_spawns_lazily() {
+        use std::os::unix::net::UnixListener;
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-lease-scoped-partial-expand.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let spawner = MockSpawner::new();
+        {
+            let mut b = spawner.behaviors.lock().unwrap();
+            for ord in 0..4u32 {
+                b.insert(
+                    gpu_id(ord),
+                    MockWorkerBehavior {
+                        yield_on_widths: vec![(4, 4, 20, 2_500.0), (2, 6, 20, 2_500.0)],
+                        ..MockWorkerBehavior::default()
+                    },
+                );
+            }
+        }
+        let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let surviving_reaped_early = Arc::new(AtomicBool::new(false));
+        for ord in [0u32, 1u32] {
+            let stopping_hook = Arc::clone(&stopping);
+            let early_hook = Arc::clone(&surviving_reaped_early);
+            spawner.reap_hooks.lock().unwrap().insert(
+                (gpu_id(ord), 1),
+                Box::new(move || {
+                    if !stopping_hook.load(Ordering::Acquire) {
+                        early_hook.store(true, Ordering::Release);
+                    }
+                    true
+                }),
+            );
+        }
+        for ord in [2u32, 3u32] {
+            let trace_hook = Arc::clone(&trace);
+            spawner.reap_hooks.lock().unwrap().insert(
+                (gpu_id(ord), 1),
+                Box::new(move || {
+                    trace_hook.lock().unwrap().push(format!("reaped-gpu-{ord}"));
+                    true
+                }),
+            );
+        }
+
+        let (started4_tx, started4_rx) = mpsc::channel::<()>();
+        let (partial_done_tx, partial_done_rx) = mpsc::channel::<()>();
+        let (started2_tx, started2_rx) = mpsc::channel::<()>();
+        let (expanded4_tx, expanded4_rx) = mpsc::channel::<()>();
+        let trace_srv = Arc::clone(&trace);
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            assert!(
+                matches!(
+                    hello,
+                    ClientMsg::Hello {
+                        protocol_version: 1,
+                        lease_scoped_workers: true,
+                        supports_expand: true,
+                        supports_partial_yield: true,
+                        ..
+                    }
+                ),
+                "unexpected Hello: {hello:?}"
+            );
+            write_frame(&mut stream, &mock_welcome(60_000)).unwrap();
+
+            let req_id = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                ClientMsg::AcquireLease {
+                    request_id,
+                    gpu_count: 4,
+                    min_gpus: Some(1),
+                    ideal_gpus: Some(4),
+                    ..
+                } => request_id,
+                other => panic!("expected AcquireLease 1..=4, got {other:?}"),
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req_id,
+                    lease_id: "lease-scoped-4".into(),
+                    gpu_indices: vec![0, 1, 2, 3],
+                    vram_cap_bytes: 24 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+
+            started4_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("4-GPU job should start");
+            write_frame(
+                &mut stream,
+                &ServerMsg::Yield {
+                    lease_id: "lease-scoped-4".into(),
+                    deadline_ms: 5_000,
+                    reason: "peer_arrived".into(),
+                    gpu_indices: vec![3],
+                    gpu_uuids: vec![gpu_id(3).as_str().to_owned()],
+                },
+            )
+            .unwrap();
+
+            let partial = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    other => break other,
+                }
+            };
+            assert_eq!(
+                partial,
+                ClientMsg::PartialReleased {
+                    lease_id: "lease-scoped-4".into(),
+                    released_gpu_uuids: vec![
+                        gpu_id(2).as_str().to_owned(),
+                        gpu_id(3).as_str().to_owned(),
+                    ],
+                    released_gpu_indices: vec![2, 3],
+                    vram_bytes_remaining: 0,
+                }
+            );
+            trace_srv.lock().unwrap().push("partial-released".into());
+            let _ = partial_done_tx.send(());
+
+            started2_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("job must resume on surviving [0, 1]");
+            write_frame(
+                &mut stream,
+                &ServerMsg::ExpandAvailable {
+                    lease_id: "lease-scoped-4".into(),
+                    gpu_uuids: vec![
+                        gpu_id(2).as_str().to_owned(),
+                        gpu_id(3).as_str().to_owned(),
+                    ],
+                    gpu_indices: vec![2, 3],
+                    vram_cap_bytes: 24 * GIB,
+                },
+            )
+            .unwrap();
+            let _ = expanded4_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let sched = boot_arbiter_sched(4, spawner.clone());
+        sched.caught_up();
+        assert!(spawner.spawns.lock().unwrap().is_empty(), "0 workers at arbiter-managed boot");
+        assert!(all_unleased(&sched));
+
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach");
+        let (r_tx, r_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(971),
+                priority: Priority::Normal,
+                model_key: "minimax-h3".into(),
+                allowed_widths: vec![1, 2, 4],
+                is_gang_capable: true,
+                workload_tokens: 60_000,
+                estimated_one_gpu_ms: Some(120_000),
+                total_steps: Some(20),
+                per_rank_vram_bytes: 4 * GIB,
+                concurrent_vram_bytes: 12 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                yieldable: true,
+                ..JobSpec::default()
+            },
+            JobMeta::default(),
+            JobAction::GangInvoke {
+                payload: make_gang_payload("run-scoped-elastic", "minimax-h3"),
+                reply: r_tx,
+            },
+        );
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            spawner
+                .invokes_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, ws, _)| *ws == 4)
+                .count()
+                == 4
+        }));
+        started4_tx.send(()).unwrap();
+
+        partial_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("PartialReleased([2, 3])");
+        assert!(wait_until(Duration::from_secs(5), || {
+            spawner
+                .invokes_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, ws, _)| *ws == 2)
+                .count()
+                == 2
+                && sched
+                    .active_external_lease()
+                    .is_some_and(|l| l.gpu_indices == vec![0, 1])
+        }));
+        sched.caught_up();
+
+        // Both released GPUs' workers MUST be reaped strictly BEFORE PartialReleased, while
+        // surviving GPUs 0 and 1 stay alive at incarnation 1 and GPUs 2 and 3 stay unleased.
+        {
+            let t = trace.lock().unwrap();
+            let pos_rel = t
+                .iter()
+                .position(|e| e == "partial-released")
+                .expect("partial-released recorded");
+            let pos_2 = t
+                .iter()
+                .position(|e| e == "reaped-gpu-2")
+                .expect("reaped-gpu-2 recorded");
+            let pos_3 = t
+                .iter()
+                .position(|e| e == "reaped-gpu-3")
+                .expect("reaped-gpu-3 recorded");
+            assert!(
+                pos_2 < pos_rel && pos_3 < pos_rel,
+                "released GPU workers MUST be reaped strictly BEFORE PartialReleased: {t:?}"
+            );
+        }
+        assert!(
+            !surviving_reaped_early.load(Ordering::Acquire),
+            "surviving GPUs [0, 1] workers MUST NOT be retired during partial yield"
+        );
+        let occ = sched.gpu_occupancy();
+        for ord in [0usize, 1usize] {
+            assert!(
+                !occ[ord].out_of_service && occ[ord].worker_incarnation == 1,
+                "surviving GPU {ord} must stay live at incarnation 1: {:?}",
+                occ[ord]
+            );
+        }
+        for ord in [2usize, 3usize] {
+            assert!(
+                !occ[ord].out_of_service
+                    && occ[ord].worker_pid.is_none()
+                    && occ[ord].worker_incarnation == 0,
+                "released GPU {ord} must be cleanly unleased: {:?}",
+                occ[ord]
+            );
+        }
+        assert_eq!(spawner.spawns.lock().unwrap().len(), 4);
+
+        // Now send ExpandAvailable([2, 3]) -> GPUs [2, 3] lazily spawn fresh workers (inc 2),
+        // surviving GPUs [0, 1] stay at inc 1, and job expands back to width 4.
+        started2_tx.send(()).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                spawner
+                    .invokes_seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, _, ws, _)| *ws == 4)
+                    .count()
+                    == 8
+                    && sched
+                        .active_external_lease()
+                        .is_some_and(|l| l.gpu_indices == vec![0, 1, 2, 3])
+            }),
+            "expected lazy worker spawn on [2, 3] and 4-GPU expansion; spawns={:?}, lease={:?}",
+            *spawner.spawns.lock().unwrap(),
+            sched.active_external_lease()
+        );
+        assert!(
+            !surviving_reaped_early.load(Ordering::Acquire),
+            "surviving GPUs [0, 1] must never restart across ExpandAvailable"
+        );
+        let spawned_inc2: BTreeSet<(PhysicalGpuId, u64)> = spawner
+            .spawns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.incarnation == 2)
+            .map(|s| (s.gpu.clone(), s.incarnation))
+            .collect();
+        assert_eq!(
+            spawned_inc2,
+            BTreeSet::from([(gpu_id(2), 2), (gpu_id(3), 2)]),
+            "ExpandAvailable must lazily spawn workers ONLY for newly expanded GPUs [2, 3]"
+        );
+        let occ_after = sched.gpu_occupancy();
+        assert_eq!(occ_after[0].worker_incarnation, 1);
+        assert_eq!(occ_after[1].worker_incarnation, 1);
+        assert_eq!(occ_after[2].worker_incarnation, 2);
+        assert_eq!(occ_after[3].worker_incarnation, 2);
+
+        expanded4_tx.send(()).unwrap();
+        let _ = r_rx.try_recv();
+        stopping.store(true, Ordering::Release);
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// If a released GPU's worker has not yet proven OS exit during a partial `Yield`,
+    /// `ArbiterClient` MUST withhold `ClientMsg::PartialReleased` in `PendingLeaseRelease`
+    /// without blocking surviving GPU(s), and send `ClientMsg::PartialReleased` automatically
+    /// once the stuck worker exits.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_stuck_worker_withholds_partial_released_and_completes_on_exit() {
+        use std::os::unix::net::UnixListener;
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-stuck-partial-release.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let spawner = MockSpawner::new();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let gpu0_reaped_early = Arc::new(AtomicBool::new(false));
+        let stopping_0 = Arc::clone(&stopping);
+        let early_0 = Arc::clone(&gpu0_reaped_early);
+        spawner.reap_hooks.lock().unwrap().insert(
+            (gpu_id(0), 1),
+            Box::new(move || {
+                if !stopping_0.load(Ordering::Acquire) {
+                    early_0.store(true, Ordering::Release);
+                }
+                true
+            }),
+        );
+
+        let reap1_called = Arc::new(AtomicBool::new(false));
+        let reap1_flag = Arc::clone(&reap1_called);
+        let stuck_list: Arc<Mutex<Vec<platform::contain::Stuck>>> = Arc::new(Mutex::new(Vec::new()));
+        let stuck_for_reap = Arc::clone(&stuck_list);
+        spawner.reap_hooks.lock().unwrap().insert(
+            (gpu_id(1), 1),
+            Box::new(move || {
+                stuck_for_reap.lock().unwrap().push(platform::contain::Stuck {
+                    pid: 42_011,
+                    command: "gpu-worker".into(),
+                    wchan: "nvidia_ioctl".into(),
+                    since_unix_ms: 1,
+                    resident_bytes: 0,
+                });
+                reap1_flag.store(true, Ordering::Release);
+                false
+            }),
+        );
+        let (unblock_exit_tx, unblock_exit_rx) = mpsc::channel::<()>();
+        let blocking_exit = std::thread::spawn(move || {
+            let _ = unblock_exit_rx.recv();
+        });
+        spawner
+            .exit_threads
+            .lock()
+            .unwrap()
+            .insert((gpu_id(1), 1), blocking_exit);
+
+        let (yield_tx, yield_rx) = mpsc::channel::<()>();
+        let (heard_tx, heard_rx) = mpsc::channel::<ClientMsg>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(&mut stream, &mock_welcome(60_000)).unwrap();
+            let req_id = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                ClientMsg::AcquireLease { request_id, .. } => request_id,
+                other => panic!("expected AcquireLease, got {other:?}"),
+            };
+            write_frame(
+                &mut stream,
+                &mock_grant(req_id, "lease-partial-stuck", vec![0, 1]),
+            )
+            .unwrap();
+            yield_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::Yield {
+                    lease_id: "lease-partial-stuck".into(),
+                    deadline_ms: 5_000,
+                    reason: "partial_yield_stuck_gpu1".into(),
+                    gpu_indices: vec![1],
+                    gpu_uuids: vec![gpu_id(1).as_str().to_owned()],
+                },
+            )
+            .unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            loop {
+                if done_rx.try_recv().is_ok() {
+                    break;
+                }
+                match read_frame::<_, ClientMsg>(&mut stream) {
+                    Ok(Some(ClientMsg::Heartbeat { .. })) => continue,
+                    Ok(Some(msg)) => {
+                        let _ = heard_tx.send(msg);
+                    }
+                    Ok(None) => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let sched = boot_arbiter_sched(2, spawner.clone());
+        let stuck_for_probe = Arc::clone(&stuck_list);
+        sched.set_stuck_probe_for_test(Some(Arc::new(move || {
+            stuck_for_probe.lock().unwrap().clone()
+        })));
+        let _arb = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach");
+
+        // Run a 2-GPU job so both workers 0 and 1 are spawned and registered at incarnation 1.
+        let f1 = submit_arbiter_gang(&sched, 981, 2, "run-warm-2", "m-2", false)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(f1.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+        sched.caught_up();
+
+        // Mark GPU 1's worker PID tracked for stuck detection and trigger partial Yield([1]).
+        sched.record_stuck_gpu_pid(42_011);
+        yield_tx.send(()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            reap1_called.load(Ordering::Acquire)
+        }));
+        assert!(
+            !gpu0_reaped_early.load(Ordering::Acquire),
+            "surviving GPU 0 worker must stay alive while GPU 1 partial release is pending"
+        );
+
+        // PartialReleased MUST be withheld while GPU 1's worker remains stuck.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if let Ok(msg) = heard_rx.recv_timeout(Duration::from_millis(30)) {
+                assert!(
+                    !matches!(
+                        msg,
+                        ClientMsg::PartialReleased { .. }
+                            | ClientMsg::Released { .. }
+                            | ClientMsg::Release { .. }
+                    ),
+                    "stuck released GPU worker must withhold PartialReleased: {msg:?}"
+                );
+            }
+        }
+
+        // Surviving GPU 0 still runs a 1-GPU job cleanly while GPU 1's exit is pending!
+        let f2 = submit_arbiter_gang(&sched, 982, 1, "run-on-surviving-gpu0", "m-1", false)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("surviving GPU 0 must remain usable while GPU 1 partial release is withheld")
+            .unwrap();
+        assert_eq!(f2.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+
+        // Clear the stuck worker -> deferred PartialReleased([1]) MUST send automatically!
+        stuck_list.lock().unwrap().clear();
+        let _ = unblock_exit_tx.send(());
+        sched.notify_stuck_worker_exited();
+        let mut saw_partial_released = false;
+        let wait_end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_end {
+            if let Ok(ClientMsg::PartialReleased {
+                lease_id,
+                released_gpu_indices,
+                vram_bytes_remaining,
+                ..
+            }) = heard_rx.recv_timeout(Duration::from_millis(50))
+            {
+                assert_eq!(lease_id, "lease-partial-stuck");
+                assert_eq!(released_gpu_indices, vec![1]);
+                assert_eq!(vram_bytes_remaining, 0);
+                saw_partial_released = true;
+                break;
+            }
+        }
+        assert!(
+            saw_partial_released,
+            "deferred ClientMsg::PartialReleased must send automatically once stuck worker exits"
+        );
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched
+                .active_external_lease()
+                .is_some_and(|l| l.gpu_indices == vec![0])
+        }));
+        let occ = sched.gpu_occupancy();
+        assert_eq!(occ[0].worker_incarnation, 1);
+        assert!(!occ[1].out_of_service && occ[1].worker_incarnation == 0 && occ[1].worker_pid.is_none());
+
+        done_tx.send(()).unwrap();
+        stopping.store(true, Ordering::Release);
+        sched.stop();
+        srv.join().unwrap();
+    }
 }

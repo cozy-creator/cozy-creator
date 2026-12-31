@@ -14813,7 +14813,26 @@ mod option_b_pool_tests {
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store, Some(spawner))
             .expect("pool");
 
-        // Wait for all 4 workers to register and deliver their ResidencyReport.
+        // Heterogeneous 4-GPU lease: [63, 63, 63, 24] GiB (`vram_cap_bytes` summary = min = 24 GiB).
+        // Under `arbiter_managed = true`, workers spawn lazily once the lease is granted.
+        let mut gpu_vram_caps = BTreeMap::new();
+        gpu_vram_caps.insert(0, 63 * GIB);
+        gpu_vram_caps.insert(1, 63 * GIB);
+        gpu_vram_caps.insert(2, 63 * GIB);
+        gpu_vram_caps.insert(3, 24 * GIB);
+        pool.scheduler().set_external_lease_for_test(Some(
+            crate::scheduler::types::ExternalGpuLease {
+                lease_id: "lease-het-4gpu".into(),
+                gpu_indices: vec![0, 1, 2, 3],
+                vram_cap_bytes: 24 * GIB,
+                gpu_vram_caps,
+                time_slice_ms: 15_000,
+                requested_ideal_gpus: 4,
+            },
+        ));
+        pool.scheduler().caught_up();
+
+        // Wait for all 4 leased workers to spawn, register, and deliver their ResidencyReport.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
             let occ = pool.scheduler().gpu_occupancy();
@@ -14840,24 +14859,6 @@ mod option_b_pool_tests {
                 },
             );
         }
-        pool.scheduler().caught_up();
-
-        // Heterogeneous 4-GPU lease: [63, 63, 63, 24] GiB (`vram_cap_bytes` summary = min = 24 GiB).
-        let mut gpu_vram_caps = BTreeMap::new();
-        gpu_vram_caps.insert(0, 63 * GIB);
-        gpu_vram_caps.insert(1, 63 * GIB);
-        gpu_vram_caps.insert(2, 63 * GIB);
-        gpu_vram_caps.insert(3, 24 * GIB);
-        pool.scheduler().set_external_lease_for_test(Some(
-            crate::scheduler::types::ExternalGpuLease {
-                lease_id: "lease-het-4gpu".into(),
-                gpu_indices: vec![0, 1, 2, 3],
-                vram_cap_bytes: 24 * GIB,
-                gpu_vram_caps,
-                time_slice_ms: 15_000,
-                requested_ideal_gpus: 4,
-            },
-        ));
         pool.scheduler().caught_up();
 
         // Acquire a real 4-GPU GangGrant whose gang-wide summary `external_vram_cap_bytes` is 24 GiB.
