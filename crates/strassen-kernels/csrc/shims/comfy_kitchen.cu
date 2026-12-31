@@ -154,6 +154,18 @@ extern "C" void launch_quant_v_int8_kernel(
     int input_dtype_code,
     cudaStream_t stream);
 
+extern "C" void launch_sage_prepare_key_mask(
+    const void* mask,
+    float* packed,
+    int batch,
+    int heads,
+    int length,
+    int64_t stride_b,
+    int64_t stride_h,
+    int64_t stride_k,
+    int dtype_code,
+    cudaStream_t stream);
+
 extern "C" bool launch_sage_attn_kernel(
     const void* q,
     const void* k,
@@ -427,8 +439,14 @@ struct SageWorkspacePlan {
     size_t k_scale_off;
     size_t v_scale_off;
     size_t anchor_off;
+    /// A bias for each key and head as the kernel reads it, and one for each 128 of them where it's the same for all.
+    size_t bias_off;
+    int64_t bias_width;
     size_t total_bytes;
 };
+
+/// Up to this many keys the kernel takes the bias as it is.
+constexpr int kSageUnpackedBiasKeys = 1024;
 
 inline size_t sage_required_dynamic_smem_bytes(int head_dim, int cta_k) {
     // Matches `comfy_kitchen/.../sage_attn_launcher.cu::launch_impl` (`CTA_Q = 128`).
@@ -484,6 +502,7 @@ inline bool compute_sage_workspace_plan(
     int seq_q,
     int seq_k,
     int head_dim,
+    bool key_bias,
     SageWorkspacePlan* plan) {
     if (plan == nullptr || batch <= 0 || heads <= 0 || kv_heads <= 0 ||
         (heads % kv_heads) != 0 || seq_q <= 0 || seq_k <= 0 ||
@@ -518,6 +537,9 @@ inline bool compute_sage_workspace_plan(
     plan->k_scale_off = take(bh_kv * k_blocks * 4u * sizeof(float));
     plan->v_scale_off = take(bh_kv * static_cast<size_t>(head_dim) * sizeof(float));
     plan->anchor_off = take(bh_kv * sizeof(int32_t));
+    const int64_t bias_tiles = ceil_div_i32(seq_k, 128);
+    plan->bias_width = key_bias && seq_k > kSageUnpackedBiasKeys ? (bias_tiles * 129 + 3) / 4 * 4 : 0;
+    plan->bias_off = take(bh_q * static_cast<size_t>(plan->bias_width) * sizeof(float));
     plan->total_bytes = off;
     return true;
 }
@@ -833,6 +855,7 @@ STRASSEN_EXPORT int ck_attention_int8_workspace_bytes(
     int seq_q,
     int seq_k,
     int head_dim,
+    int key_bias,
     size_t* out_bytes) {
     if (out_bytes == nullptr || batch <= 0 || heads <= 0 || kv_heads <= 0 ||
         (heads % kv_heads) != 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
@@ -842,7 +865,7 @@ STRASSEN_EXPORT int ck_attention_int8_workspace_bytes(
         return static_cast<int>(cudaErrorNotSupported);
     }
     SageWorkspacePlan plan{};
-    if (!compute_sage_workspace_plan(batch, heads, kv_heads, seq_q, seq_k, head_dim, &plan)) {
+    if (!compute_sage_workspace_plan(batch, heads, kv_heads, seq_q, seq_k, head_dim, key_bias != 0, &plan)) {
         return static_cast<int>(cudaErrorNotSupported);
     }
     if (current_device_max_optin_smem_bytes() < plan.required_smem_bytes) {
@@ -854,6 +877,7 @@ STRASSEN_EXPORT int ck_attention_int8_workspace_bytes(
 
 // Execute `comfy-kitchen v0.2.44` SageAttention dense INT8 QK + INT8 PV (`qk_int_sv_i8_cuda.cuh` +
 // `quant_qk_int8.cu` + `quant_v_int8.cu`) over BSHD BF16 Q/K/V/O using caller workspace only.
+// `key_bias`, if there is one, is added to the scores: FP32 `[batch, heads, seq_k]` by its two strides.
 STRASSEN_EXPORT int ck_attention_int8_mma(
     const void* q,
     const void* k,
@@ -873,6 +897,9 @@ STRASSEN_EXPORT int ck_attention_int8_mma(
     int64_t v_seq_stride,
     int64_t o_seq_stride,
     float scale,
+    const float* key_bias,
+    int64_t bias_batch_stride,
+    int64_t bias_head_stride,
     cudaStream_t stream) {
     if (q == nullptr || k == nullptr || v == nullptr || out == nullptr || workspace == nullptr ||
         batch <= 0 || heads <= 0 || kv_heads <= 0 || (heads % kv_heads) != 0 ||
@@ -892,7 +919,7 @@ STRASSEN_EXPORT int ck_attention_int8_mma(
     const int eff_seq_q = seq_q - eff_q_start;
 
     SageWorkspacePlan plan{};
-    if (!compute_sage_workspace_plan(batch, heads, kv_heads, eff_seq_q, seq_k, head_dim, &plan)) {
+    if (!compute_sage_workspace_plan(batch, heads, kv_heads, eff_seq_q, seq_k, head_dim, key_bias != nullptr, &plan)) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     if (current_device_max_optin_smem_bytes() < plan.required_smem_bytes) {
@@ -964,17 +991,31 @@ STRASSEN_EXPORT int ck_attention_int8_mma(
         const int64_t v_st_h = static_cast<int64_t>(head_dim) * plan.padded_k;
         const int64_t v_st_bz = static_cast<int64_t>(kv_heads) * v_st_h;
 
+        const float* bias = key_bias;
+        const float* tile_bias = nullptr;
+        int64_t bias_b = bias_batch_stride, bias_h = bias_head_stride;
+        if (plan.bias_width > 0) {
+            auto* packed = reinterpret_cast<float*>(ws + plan.bias_off);
+            launch_sage_prepare_key_mask(
+                key_bias, packed, batch, heads, seq_k, bias_batch_stride, bias_head_stride,
+                /*stride_k=*/1, /*dtype_code=FP32*/ 0, stream);
+            bias = packed;
+            tile_bias = packed + static_cast<int64_t>(ceil_div_i32(seq_k, 128)) * 128;
+            bias_h = plan.bias_width;
+            bias_b = bias_h * heads;
+        }
+
         (void)launch_sage_attn_kernel(
             q_i8, k_i8, v_i8, out_ptr,
             q_scale, k_scale, v_scale,
-            /*mask=*/nullptr, 0, 0, 0, 0, 0, plan.cta_k,
+            bias, bias_b, bias_h, /*stride_q=*/0, /*stride_k=*/1, /*dtype_code=FP32*/ 0, plan.cta_k,
             batch, eff_seq_q, seq_k, heads, kv_heads, head_dim,
             qi_st_bz, head_dim, qi_st_h,
             ki_st_bz, head_dim, ki_st_h,
             v_st_bz, v_st_h, v_st_d,
             o_stride_b, static_cast<int>(o_seq_stride), head_dim,
             scale, /*output_dtype_code=BF16*/ 2, stream,
-            /*mask_tile_bias=*/nullptr, /*expanded_output=*/nullptr);
+            tile_bias, /*expanded_output=*/nullptr);
 
         return static_cast<int>(cudaGetLastError());
     } catch (const std::overflow_error&) {
