@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { expect, type Locator, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_MODEL, VIDEO_TOOL, waitForCanvasReady } from "./harness"
+import { createScratchProject, filed, IMAGE_MODEL, layOver, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_MODEL, VIDEO_TOOL, waitForCanvasReady } from "./harness"
 import { AS_WRITTEN } from "./video-verify"
 
 const OTHER_IMAGE_MODEL = "qwen-image-2"
@@ -1058,9 +1058,8 @@ test("one more of an older take is asked for with its own words, a double click 
   try {
     const [red, teal] = ["red", "teal"].map((color) => filed(scratch, color, "image", `color=c=${color}:size=1280x720`).split("takes:\n")[1])
     runCozy(["apply", "-f", "-"], scratch.projectDir, `boat:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: "A green boat."\n  takes:\n${red}${teal}`)
-    // Nothing is rendered here, so what its takes were made with, and that a third one failed, is put on what Calcifer answers.
-    await page.addInitScript(() => {
-      const own = window.fetch
+    // Nothing is rendered here, so what its takes were made with, and that a third one failed, is put on what Calcifer says.
+    await layOver(page, () => {
       const says = (number: number) => ["A red boat.", "A green boat.", "A gold boat."][number - 1]
       const held = sessionStorage.getItem("hold") ? new Promise<void>((done) => Object.assign(window, { letGo: done })) : undefined
       const marked = (value: unknown): unknown => {
@@ -1073,12 +1072,9 @@ test("one more of an older take is asked for with its own words, a double click 
           held.prefixes = [...held.prefixes, { number: 3, id: "project-0123456789abcdef0123456789abcdef", prefix: "", run: 7, failure: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory." } }]
         return held
       }
-      window.fetch = async (...asked) => {
-        const answer = await own(...asked)
-        if (!answer.ok || !answer.url.includes("/v1/projects/") || !answer.headers.get("Content-Type")?.includes("application/json")) return answer
-        const body = await answer.text()
-        if (held && body.includes('"versions":[')) await held
-        return new Response(body ? JSON.stringify(marked(JSON.parse(body))) : null, answer)
+      return async (said, json) => {
+        if (held && json.includes('"versions":[')) await held
+        return marked(said)
       }
     })
     // An ask that's sent twice under one key is one render.
