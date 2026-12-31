@@ -11,6 +11,8 @@ use strassen_media::{Mp4Reader, RoundingMode, letters::glyph_5x7, resize_lanczos
 /// How many frames are looked at, and their longer side.
 const LOOKED_AT: usize = 16;
 const SIDE: u32 = 672;
+/// The most seconds that are looked at in one go. In a longer video what's asked for lies between two of the frames too often.
+const PART: f64 = 16.0;
 /// How many, at the video's own size, where the first look says that it may be there.
 const CLOSER: usize = 8;
 /// The most characters and tokens of the answer to `also`. Cut off by its tokens, the whole reply would be lost.
@@ -96,6 +98,41 @@ async fn look(req: &mut Request<'_>, video: &StagedMedia, times: &[f64], shown: 
     answers.filter(|said| said.answers.len() == queries.len()).ok_or_else(|| invalid("The vision model's answer about the video can't be read. Try again."))
 }
 
+/// What `queries` find from second `from` until `until`: for each a frame, or none, and what's seen in it or missing. And the answer to `also`.
+async fn part(req: &mut Request<'_>, video: &StagedMedia, times: &[f64], (from, until): (f64, f64), queries: &[&str], also: Option<&str>) -> Result<(Vec<(Option<usize>, String)>, String)> {
+    let shown = spread(times, from, until, LOOKED_AT);
+    let said = look(req, video, times, &shown, Some(SIDE), queries, also).await?;
+    let mut found = vec![];
+    for (query, one) in queries.iter().zip(said.answers) {
+        let mut seen = (picture(&shown, one.picture), one.shows);
+        if seen.0.is_none() && one.closer > 0 {
+            req.stage("Looking closer");
+            // Between the pictures before and after it.
+            let at = one.closer.min(shown.len()) - 1;
+            let edge = |at: Option<&usize>, else_at: f64| at.map_or(else_at, |n| times[*n]);
+            let (after, before) = (edge(at.checked_sub(1).and_then(|at| shown.get(at)), from), edge(shown.get(at + 1), until));
+            let near = spread(times, after, before, CLOSER);
+            if let Some(closer) = look(req, video, times, &near, None, &[query], None).await?.answers.pop() {
+                seen = (picture(&near, closer.picture), closer.shows);
+            }
+        }
+        found.push(seen);
+    }
+    Ok((found, said.also))
+}
+
+/// The frame that has `number` among those `shown`. None: 0.
+fn picture(shown: &[usize], number: usize) -> Option<usize> {
+    number.checked_sub(1).and_then(|at| shown.get(at)).copied()
+}
+
+/// The seconds from `from` until `ends` in parts of the same length, none longer than `PART`.
+fn parts(from: f64, ends: f64) -> Vec<(f64, f64)> {
+    let count = ((ends - from) / PART).ceil().max(1.0) as usize;
+    let at = |n: usize| from + (ends - from) * n as f64 / count as f64;
+    (0..count).map(|n| (at(n), at(n + 1))).collect()
+}
+
 pub(super) async fn find(req: &mut Request<'_>, input: FindFrameInput) -> Result<Frame> {
     let queries: Vec<&str> = input.queries.iter().map(|query| query.trim()).collect();
     if queries.iter().any(|query| query.is_empty()) {
@@ -110,35 +147,38 @@ pub(super) async fn find(req: &mut Request<'_>, input: FindFrameInput) -> Result
         return Err(invalid("The video has nothing from that second on."));
     }
     req.stage("Looking through the video");
-    let shown = spread(&times, from, ends, LOOKED_AT);
-    let said = look(req, &input.video, &times, &shown, Some(SIDE), &queries, also).await?;
-    let mut found = Frame { answer: said.also, ..Default::default() };
+    let (mut seen, mut answers) = (vec![vec![]; queries.len()], vec![]);
+    for seconds in parts(from, ends) {
+        let (each, answer) = part(req, &input.video, &times, seconds, &queries, also).await?;
+        seen.iter_mut().zip(each).for_each(|(seen, one)| seen.push(one));
+        answers.push(answer);
+    }
+    let mut found = Frame { answer: answers.join("\n").trim().to_owned(), ..Default::default() };
     let mut chosen = vec![];
-    for (of, one) in said.answers.into_iter().enumerate() {
-        let picture = |shown: &[usize], number: usize| number.checked_sub(1).and_then(|at| shown.get(at)).copied();
-        let mut frame = picture(&shown, one.picture);
-        let mut why = one.shows;
-        if frame.is_none() && one.closer > 0 {
-            req.stage("Looking closer");
-            // Between the pictures before and after it.
-            let at = one.closer.min(shown.len()) - 1;
-            let edge = |at: Option<&usize>, else_at: f64| at.map_or(else_at, |n| times[*n]);
-            let (after, before) = (edge(at.checked_sub(1).and_then(|at| shown.get(at)), from), edge(shown.get(at + 1), ends));
-            let near = spread(&times, after, before, CLOSER);
-            if let Some(closer) = look(req, &input.video, &times, &near, None, &queries[of..=of], None).await?.answers.pop() {
-                frame = picture(&near, closer.picture);
-                why = closer.shows;
+    for (of, each) in seen.into_iter().enumerate() {
+        let mut why = each.first().map(|(_, why)| why.clone()).unwrap_or_default();
+        let mut there: Vec<(usize, String)> = each.into_iter().filter_map(|(frame, why)| Some((frame?, why))).collect();
+        there.dedup_by_key(|(frame, _)| *frame);
+        // Each part has its own: they're looked at beside each other, for the first, the last or the best of them.
+        while there.len() > 1 {
+            let mut left = vec![];
+            for some in there.chunks(LOOKED_AT) {
+                let shown: Vec<usize> = some.iter().map(|(frame, _)| *frame).collect();
+                let Some(one) = look(req, &input.video, &times, &shown, Some(SIDE), &queries[of..=of], None).await?.answers.pop() else { continue };
+                why = one.shows;
+                left.extend(picture(&shown, one.picture).map(|frame| (frame, why.clone())));
             }
+            there = left;
         }
-        found.why.push(why);
-        if let Some(frame) = frame {
+        if let Some((frame, shows)) = there.pop() {
+            why = shows;
             chosen.push(frame);
             found.of.push(of as i64);
             found.at_s.push(times[frame]);
         }
+        found.why.push(why);
     }
-    let pictures = pictures(&path, &chosen)?;
-    for picture in pictures {
+    for picture in pictures(&path, &chosen)? {
         found.pictures.push(req.image_from_host(picture, &ImageEncode::png()).await?);
     }
     Ok(found)
@@ -193,6 +233,13 @@ mod tests {
         let last = spread(&times, 3.2, 124.0 / 24.0, LOOKED_AT);
         assert!(last.len() == 16 && last[15] == 123 && last.iter().all(|n| times[*n] >= 3.1), "{last:?}");
         assert_eq!(spread(&times, 1.0, 1.1, CLOSER), [24, 25, 26], "each frame once");
+    }
+
+    #[test]
+    fn a_long_video_is_looked_at_in_parts() {
+        assert_eq!(parts(0.0, 15.1), [(0.0, 15.1)]);
+        assert_eq!(parts(20.0, 60.0), [(20.0, 20.0 + 40.0 / 3.0), (20.0 + 40.0 / 3.0, 20.0 + 80.0 / 3.0), (20.0 + 80.0 / 3.0, 60.0)]);
+        assert_eq!(parts(0.0, 60.4).len(), 4);
     }
 
     #[test]
