@@ -949,7 +949,7 @@ pub type MountPlanFn =
 
 /// Canonical typed `#[entrypoint]` package contract (`Owner decision 2026-12-22`, `cr-455`).
 ///
-/// `cozy-runtime` / `strassen-model` owns 100% of request JSON parsing, normalization,
+/// `gpu-worker` / `strassen-model` owns 100% of request JSON parsing, normalization,
 /// `BoundaryOverrides` extraction, single-pass `ModelInputs` decoding, and in-place `StagedInputs`
 /// resolution. Model crates provide ONLY pure typed Rust callbacks
 /// `fn(&Input, &TypedPrepareCtx<'_>) -> Result<EntrypointPrepareHints>` and declarative mount plans.

@@ -389,7 +389,7 @@ pub(crate) async fn serve(loaded: &Loaded, once: bool) -> Result<Stopped, Error>
     }
     // The unit is delegated by now, and nothing of a project is in memory yet.
     if !once {
-        engine::in_process::apart(home, &loaded.config);
+        cozy_runtime::in_process::apart(home, &loaded.config);
     }
     for warning in &loaded.warnings {
         warn!("{warning}");

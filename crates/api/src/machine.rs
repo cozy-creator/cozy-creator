@@ -41,7 +41,7 @@ pub fn dev_source_file(name: &str) -> bool {
     }
     if matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml"
         | "TOOLCHAIN-PINS.toml" | "kernel-pins.toml"
-        | "crates/cli/skills/cozy/SKILL.md" | "crates/engine/src/machine/update/dev-toolchain.sh"
+        | "crates/cli/skills/cozy/SKILL.md" | "crates/cozy-runtime/src/machine/update/dev-toolchain.sh"
         | "crates/project-mount/helper/LICENSE.securefs.md" | "crates/project-mount/helper/NOTICE.md"
         | "crates/project-mount/helper/manifest.json" | "crates/project-mount/helper/licenses/sources.json"
         | "crates/strassen-kernels/csrc/include/strassen_kernels_abi.h"
@@ -2567,7 +2567,7 @@ pub struct Environment {
     pub package: String,
     pub release: String,
     pub entrypoints: Vec<String>,
-    /// The cozy-runtime installed in it.
+    /// The gpu-worker installed in it.
     pub runtime: String,
     /// What it holds now (as [`WarmItem::holds`]), in a warm set or not.
     pub level: String,

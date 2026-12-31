@@ -1,5 +1,5 @@
 //! This computer's machine, `local`: always recorded, never enabled. Anything that uses it boots
-//! an in-process [`engine::in_process::InProcessHost`] directly inside Calcifer (zero child
+//! an in-process [`cozy_runtime::in_process::InProcessHost`] directly inside Calcifer (zero child
 //! `engine` process, zero loopback HTTP/TLS/SSE/Cozy-Cap serialization for local runs), while
 //! attaching to an already-running external `cozy machine serve` when one already holds the
 //! machine root (such as a rental pod's image machine). Its executors give their memory back
@@ -23,7 +23,7 @@ use platform::{
     paths::Home,
     watch::{Watcher, Writes},
 };
-use engine::in_process::{InProcessHost, InProcessMachine, LocalBootOptions};
+use cozy_runtime::in_process::{InProcessHost, InProcessMachine, LocalBootOptions};
 use futures_util::future::Shared;
 use tokio::sync::oneshot;
 use tracing::info;
@@ -72,7 +72,7 @@ pub(crate) struct Local {
     /// in-flight boot as an external `cozy machine serve`.
     booting: AtomicBool,
     /// What it downloads for its graphics card and how far that is, while it does (`InProcessHost::boot_local_telling`).
-    pub(crate) downloads: tokio::sync::watch::Sender<Option<engine::ForTheCard>>,
+    pub(crate) downloads: tokio::sync::watch::Sender<Option<cozy_runtime::ForTheCard>>,
     /// Live or shutting-down in-process Engine host. Remains populated until `host.shutdown()`
     /// finishes releasing `agent.lock`, so `external_running()` never misclassifies our own
     /// shutting-down host as an external `cozy machine serve`.
@@ -348,7 +348,7 @@ impl Local {
         &self,
         key: PathBuf,
         make_hooks: impl FnOnce(u64) -> (Arc<dyn Fn(i32) + Send + Sync>, Arc<dyn Fn() + Send + Sync>),
-        downloads: Arc<dyn Fn(Option<engine::ForTheCard>) + Send + Sync>,
+        downloads: Arc<dyn Fn(Option<cozy_runtime::ForTheCard>) + Send + Sync>,
     ) -> Result<StartedLocal, Error> {
         // Finish tearing down any previously idle-stopped host first so its `agent.lock` is
         // cleanly released before checking `external_running()` or booting a new host.
@@ -426,13 +426,13 @@ impl Local {
 
     /// The models in this computer's store, its machine running or not.
     pub(crate) fn models(&self) -> Vec<api::machine::Model> {
-        engine::in_process::local_store(&self.home, &self.config).map(|store| engine::in_process::held_models(&store)).unwrap_or_default()
+        cozy_runtime::in_process::local_store(&self.home, &self.config).map(|store| cozy_runtime::in_process::held_models(&store)).unwrap_or_default()
     }
 
     /// What this computer's store holds as `sha256`.
     pub(crate) fn model_object(&self, sha256: &str) -> Option<Vec<u8>> {
         let key = tensorfs::format::ObjectRef { sha256: sha256.to_owned(), length: 0 }.try_key().ok()?;
-        std::fs::read(engine::in_process::local_store(&self.home, &self.config).ok()?.join(key)).ok()
+        std::fs::read(cozy_runtime::in_process::local_store(&self.home, &self.config).ok()?.join(key)).ok()
     }
 
     /// This computer's disk while it has no room for its machine to start, by what's free on it or as a write was `refused`; with the
@@ -443,8 +443,8 @@ impl Local {
             return None;
         }
         let disk = |path: &Path| platform::durable::FileId::at(path).ok().map(|id| id.dev);
-        let store = engine::in_process::local_store(&self.home, &self.config).ok().filter(|store| disk(store) == disk(&self.root));
-        let held = store.map(|store| engine::in_process::held_models(&store)).unwrap_or_default();
+        let store = cozy_runtime::in_process::local_store(&self.home, &self.config).ok().filter(|store| disk(store) == disk(&self.root));
+        let held = store.map(|store| cozy_runtime::in_process::held_models(&store)).unwrap_or_default();
         Some(DiskFull {
             line: format!("This computer's disk is full ({} free), and its machine needs some room to start.", api::room::bytes(free)),
             // One that's only here isn't suggested: it can't be downloaded again.
@@ -464,7 +464,7 @@ impl Local {
             return Err(Error::validation("model_ref_invalid", "Specify a model repository as org/name, without a release or lane"));
         }
         let internal = |why: String| Error::internal("model_remove_failed", why);
-        let store = engine::in_process::local_store(&self.home, &self.config).map_err(|e| internal(e.to_string()))?;
+        let store = cozy_runtime::in_process::local_store(&self.home, &self.config).map_err(|e| internal(e.to_string()))?;
         let name = model.clone();
         let removed = tokio::task::spawn_blocking(move || crate::runs::files::without_machine(store, |store| store.remove_cached_model(&name)))
             .await
@@ -614,7 +614,7 @@ fn held(lock: &Path) -> bool {
     LockFile::new(lock).taken().unwrap_or(false)
 }
 
-/// The engines before this one that can't exit, as their stable parent recorded them (`engine::machine::stuck`), each still there.
+/// The engines before this one that can't exit, as their stable parent recorded them (`cozy_runtime::machine::stuck`), each still there.
 fn stuck_before(record: &Path) -> String {
     let Ok(raw) = std::fs::read(record) else { return String::new() };
     let Ok(all) = serde_json::from_slice::<Vec<serde_json::Value>>(&raw) else { return String::new() };
@@ -692,7 +692,7 @@ mod tests {
             crate::machines::remove_model(axum::extract::State(api.clone()), axum::extract::Path("local".to_owned()), Ok(body.into())).await
                 .map(|removed| (removed.0.removed, removed.0.cache_bytes_removed)).map_err(|refused| refused.0.code.to_string())
         };
-        let held = || engine::in_process::held_models(&at).into_iter().map(|model| model.model).collect::<Vec<_>>();
+        let held = || cozy_runtime::in_process::held_models(&at).into_iter().map(|model| model.model).collect::<Vec<_>>();
         assert_eq!(held(), ["test/one", "test/three", "test/two"]);
 
         // Where the machine keeps its state is a file: no start can make its folder.
@@ -751,7 +751,7 @@ mod tests {
 
         // Before it ever ran, it says what it downloads for its graphics card, as long as it does, and the queue has a row of it.
         let told = machines.for_the_card();
-        let libraries = |done| engine::ForTheCard { part: engine::CardPart::Libraries { why: "they aren't here yet" }, done, total: 858_000_000 };
+        let libraries = |done| cozy_runtime::ForTheCard { part: cozy_runtime::CardPart::Libraries { why: "they aren't here yet" }, done, total: 858_000_000 };
         told(Some(libraries(0)));
         told(Some(libraries(312_000_000)));
         let starting = machines.show("local").await.unwrap();
@@ -760,7 +760,7 @@ mod tests {
         assert_eq!((row.kind, row.display_label.as_str(), row.bytes_done, row.bytes_total), (api::calcifer::OperationKind::Download, "NVIDIA's libraries", 312_000_000, 858_000_000));
         assert_eq!(row.stage, "needed once so that this computer's graphics card can be used");
         // The next part is a row of its own.
-        told(Some(engine::ForTheCard { part: engine::CardPart::Kernels, done: 0, total: 9 }));
+        told(Some(cozy_runtime::ForTheCard { part: cozy_runtime::CardPart::Kernels, done: 0, total: 9 }));
         let next = machines.show("local").await.unwrap().operations;
         assert_eq!(next.iter().map(|row| row.display_label.as_str()).collect::<Vec<_>>(), ["Cozy's code for this graphics card"]);
         told(None);

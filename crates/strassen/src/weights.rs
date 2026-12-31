@@ -327,7 +327,7 @@ fn pack_region(
     }
 }
 
-/// Asset filename placed by Cozy's composed adapter view (`engine::adapter::compose`) on adapted
+/// Asset filename placed by Cozy's composed adapter view (`cozy_runtime::adapter::compose`) on adapted
 /// checkpoint components where base `<path>.weight`/`.bias` tensors were renamed to
 /// `<path>.base_layer.weight`/`.bias`.
 pub const COMPOSED_ADAPTER_GRAPH_ASSET: &str = "model_adapters.json";

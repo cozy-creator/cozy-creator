@@ -1425,11 +1425,11 @@ pub(crate) fn decode_image_rgba_fast(path: &Path) -> Option<(u32, u32, Vec<u8>)>
     }
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() >= 16 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" && &bytes[12..16] == b"VP8L" {
-        let (rgba, w, h) = engine::strassen_media::decode_webp_lossless_rgba(&bytes).ok()?;
+        let (rgba, w, h) = cozy_runtime::strassen_media::decode_webp_lossless_rgba(&bytes).ok()?;
         return Some((w, h, rgba));
     }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return engine::strassen_media::image::try_decode_png(&bytes, true);
+        return cozy_runtime::strassen_media::image::try_decode_png(&bytes, true);
     }
     None
 }

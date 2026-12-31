@@ -136,7 +136,7 @@ Warm median seconds (`Cozy / ComfyUI`), 100% same-pod on RTX 5090 (`tamamo`, 570
 | **1× H100 SXM** (`MiniMax H3 Turbo 15s`, 8 steps) | 323.34s (`314c76bc` §) | **292.18s** | 1.00× / 1.00× |
 | **4× H100 SXM NVLink** (`MiniMax H3 Turbo 15s`, 8 steps) | 514.68s *(1-GPU fallback⁸)* | **211.00s** (W2 195.85s) | **1.00×** (not wired⁸) / **1.38×** (W2 1.49×) |
 
-⁸ Multi-GPU distributed dispatch (`dist`) for `minimax-h3` is not yet wired in the Rust `cozy-runtime` (`server.rs` currently passes `dist = None`), so `--gpus=4` executed on GPU 0 alone (`1.00×` scaling). Wiring multi-GPU H3 dispatch is tracked for the next release.
+⁸ Multi-GPU distributed dispatch (`dist`) for `minimax-h3` is not yet wired in the Rust `gpu-worker` (`server.rs` currently passes `dist = None`), so `--gpus=4` executed on GPU 0 alone (`1.00×` scaling). Wiring multi-GPU H3 dispatch is tracked for the next release.
 
 ---
 
@@ -151,7 +151,7 @@ We report losses honestly alongside wins so every remaining gap stays visible an
 3. **`FLUX.2 Dev Turbo` W1 Reload Spike on 80–96 GB GPUs:**
    - Steady W2 is within 3–9% of ComfyUI (`4.23s` vs. `3.87s` on H100; `4.88s` vs. `4.74s` on PRO 6000), but W1 still spikes (`29.47s` H100 / `18.60s` PRO 6000) due to a text-encoder/weight reload between Cold and W1.
 4. **Multi-GPU H3 Video Dispatch:**
-   - Not yet wired in Rust `cozy-runtime` (`dist = None`), compared against ComfyUI MultiStream `p2p` (`211.0s` on `4× H100 SXM`).
+   - Not yet wired in Rust `gpu-worker` (`dist = None`), compared against ComfyUI MultiStream `p2p` (`211.0s` on `4× H100 SXM`).
 5. **Short-Pipeline Overhead (`Fibo-2 Turbo T2I`, `Ideogram 4.6`, `P-H3-Image` on 5090, `RelayVSR INT8`):**
    - On H100 `Fibo-2 T2I` (`127.3 ms/step` vs. `152.5 ms/step`) and `Ideogram 4.6` (`129.1 ms/step` vs. `157.0 ms/step`), Cozy's per-step DiT compute is **1.20×–1.22× faster**, but ~0.3–1.8 s of fixed prepare/encode/RPC overhead leaves 4–8 step pipelines behind ComfyUI on large-VRAM GPUs. On consumer `Ideogram 4.6`, Cozy's multi-model 32 GB OOM and 24 GB W1 spike (`9.85s → 6.48s`) are fixed, but its higher VRAM footprint (`20.5–25.9 GiB` vs. ComfyUI `17.9–18.2 GiB`) still adds swapping overhead.
 6. **Remaining Tight-VRAM Edge Cases:**

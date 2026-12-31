@@ -296,7 +296,7 @@ fn signed_by(result: &VerificationResult, workflow: &Workflow) -> Result<Verifie
 /// Kind of file inside a Strassen runtime hot-swap update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrassenFileKind {
-    /// Native executor binary (`cozy-runtime[.exe]`).
+    /// Native executor binary (`gpu-worker[.exe]`).
     Executable,
     /// Native shared library (`libvarena.so`/`libvarena.dylib`/`varena.dll`, or the NVIDIA
     /// CUDA/cuDNN runtime libraries of a verified `cuda-runtime` kernel pin).
@@ -381,7 +381,7 @@ pub fn classify_strassen_file(name: &str, allow_cuda_runtime_libs: bool) -> Resu
         ));
     }
     match name {
-        "cozy-runtime" | "cozy-runtime.exe" => Ok(StrassenFileKind::Executable),
+        "gpu-worker" | "gpu-worker.exe" => Ok(StrassenFileKind::Executable),
         "libvarena.so" | "libvarena.dylib" | "varena.dll" => Ok(StrassenFileKind::Library),
         _ if allow_cuda_runtime_libs && is_cuda_runtime_shared_lib(name) => Ok(StrassenFileKind::Library),
         "LICENSE-cudart.txt" | "LICENSE-cublas.txt" | "LICENSE-nvrtc.txt" | "LICENSE-cudnn.txt"
@@ -838,7 +838,7 @@ pub fn pack_strassen_dir(dir: &Path, out_path: &Path) -> io::Result<Vec<String>>
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "{} contains no allowed Strassen runtime binaries (cozy-runtime, libvarena.so, libvarena.dylib)",
+                "{} contains no allowed Strassen runtime binaries (gpu-worker, libvarena.so, libvarena.dylib)",
                 dir.display()
             ),
         ));
@@ -949,7 +949,7 @@ mod tests {
 
     #[test]
     fn strassen_allowlist_and_sidecar_protection() {
-        assert_eq!(classify_strassen_file("cozy-runtime", false).unwrap(), StrassenFileKind::Executable);
+        assert_eq!(classify_strassen_file("gpu-worker", false).unwrap(), StrassenFileKind::Executable);
         assert_eq!(classify_strassen_file("libvarena.so", false).unwrap(), StrassenFileKind::Library);
         assert_eq!(classify_strassen_file("libvarena.dylib", false).unwrap(), StrassenFileKind::Library);
         assert_eq!(classify_strassen_file("varena.dll", false).unwrap(), StrassenFileKind::Library);
@@ -992,7 +992,7 @@ mod tests {
             "/tmp/libstrassen_kernels_sm89.so",
             "LIBSTRASSEN_KERNELS_SM89.SO",
             "libstrassen_kernels_sm89.so.bak",
-            "cozy-runtime",
+            "gpu-worker",
         ] {
             assert!(!is_exact_cuda_sidecar_filename(not_exact), "expected rejection for {not_exact}");
         }
@@ -1030,12 +1030,12 @@ mod tests {
             "STRASSEN_KERNELS_APPLE.METALLIB",
             "../strassen_kernels_apple.metallib",
             "sub/strassen_kernels_apple.metallib",
-            "../cozy-runtime",
+            "../gpu-worker",
             "../libvarena.dylib",
             "../libcudnn.so.9",
             "sub/libvarena.dylib",
             "/usr/local/lib/libvarena.so",
-            "/usr/local/bin/cozy-runtime",
+            "/usr/local/bin/gpu-worker",
         ] {
             let err = classify_strassen_file(bad, true).unwrap_err();
             assert_eq!(err.code, "strassen_sidecar_protected", "expected protected refusal for {bad}");
@@ -1204,7 +1204,7 @@ mod tests {
         let dir = TempDir::new("win-cuda-zip");
         let win_zip = dir.path().join("strassen-runtime-x86_64-pc-windows-msvc.zip");
         let members = [
-            "strassen-runtime-x86_64-pc-windows-msvc/cozy-runtime.exe",
+            "strassen-runtime-x86_64-pc-windows-msvc/gpu-worker.exe",
             "strassen-runtime-x86_64-pc-windows-msvc/varena.dll",
             "strassen-runtime-x86_64-pc-windows-msvc/cublasLt64_13.dll",
             "strassen-runtime-x86_64-pc-windows-msvc/cublas64_13.dll",
@@ -1227,7 +1227,7 @@ mod tests {
         let out_ok = dir.path().join("out-ok");
         let entries = extract_strassen_archive(&win_zip, &out_ok, true).unwrap();
         assert_eq!(entries.len(), members.len());
-        assert!(out_ok.join("cozy-runtime.exe").is_file());
+        assert!(out_ok.join("gpu-worker.exe").is_file());
         assert!(out_ok.join("cublasLt64_13.dll").is_file());
         assert!(out_ok.join("cublas64_13.dll").is_file());
         assert!(out_ok.join("cudart64_13.dll").is_file());
@@ -1259,7 +1259,7 @@ mod tests {
         let dir = TempDir::new("linux-nvrtc-tar");
         let tar_path = dir.path().join("strassen-runtime-x86_64-unknown-linux-gnu.tar.gz");
         let members = [
-            "strassen-runtime-x86_64-unknown-linux-gnu/cozy-runtime",
+            "strassen-runtime-x86_64-unknown-linux-gnu/gpu-worker",
             "strassen-runtime-x86_64-unknown-linux-gnu/libcudnn.so.9",
             "strassen-runtime-x86_64-unknown-linux-gnu/libcudnn_graph.so.9",
             "strassen-runtime-x86_64-unknown-linux-gnu/libcudnn_engines_runtime_compiled.so.9",
@@ -1293,7 +1293,7 @@ mod tests {
         let dir = TempDir::new("pack");
         let src = dir.path().join("src");
         fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("cozy-runtime"), b"runtime-bytes").unwrap();
+        fs::write(src.join("gpu-worker"), b"runtime-bytes").unwrap();
         fs::write(src.join("libvarena.so"), b"varena-bytes").unwrap();
         fs::write(src.join("libstrassen_kernels_sm89.so"), b"sidecar-must-not-pack").unwrap();
         fs::write(src.join("random.txt"), b"ignore-me").unwrap();
@@ -1302,14 +1302,14 @@ mod tests {
         let tar2 = dir.path().join("bundle2.tar.gz");
         let names1 = pack_strassen_dir(&src, &tar1).unwrap();
         let names2 = pack_strassen_dir(&src, &tar2).unwrap();
-        assert_eq!(names1, vec!["cozy-runtime", "libvarena.so"]);
+        assert_eq!(names1, vec!["gpu-worker", "libvarena.so"]);
         assert_eq!(names1, names2);
         assert_eq!(fs::read(&tar1).unwrap(), fs::read(&tar2).unwrap(), "packed tar.gz must be deterministic");
 
         let out = dir.path().join("out");
         let extracted = extract_strassen_archive(&tar1, &out, false).unwrap();
         let extracted_names: Vec<_> = extracted.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(extracted_names, vec!["cozy-runtime", "libvarena.so"]);
+        assert_eq!(extracted_names, vec!["gpu-worker", "libvarena.so"]);
     }
 
     #[test]
@@ -1333,7 +1333,7 @@ mod tests {
         {
             let f = fs::File::create(&bad_zip).unwrap();
             let mut zw = zip::ZipWriter::new(f);
-            zw.start_file("../cozy-runtime", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.start_file("../gpu-worker", zip::write::SimpleFileOptions::default()).unwrap();
             io::Write::write_all(&mut zw, b"evil").unwrap();
             zw.finish().unwrap();
         }
@@ -1395,12 +1395,12 @@ mod tests {
             h1.set_entry_type(tar::EntryType::Regular);
             h1.set_size(6);
             h1.set_mode(0o755);
-            tar.append_data(&mut h1, "cozy-runtime", &b"binbin"[..]).unwrap();
+            tar.append_data(&mut h1, "gpu-worker", &b"binbin"[..]).unwrap();
             let mut h2 = tar::Header::new_gnu();
             h2.set_entry_type(tar::EntryType::Symlink);
             h2.set_size(0);
             h2.set_mode(0o755);
-            tar.append_link(&mut h2, "cozy-runtime.exe", "cozy-runtime").unwrap();
+            tar.append_link(&mut h2, "gpu-worker.exe", "gpu-worker").unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
         assert_eq!(
@@ -1497,7 +1497,7 @@ mod tests {
             let f = fs::File::create(&tar_bomb).unwrap();
             let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
             let mut tar = tar::Builder::new(enc);
-            for name in ["cozy-runtime", "libvarena.so"] {
+            for name in ["gpu-worker", "libvarena.so"] {
                 let mut h = tar::Header::new_gnu();
                 h.set_entry_type(tar::EntryType::Regular);
                 h.set_size(40);
@@ -1534,7 +1534,7 @@ mod tests {
             h.set_entry_type(tar::EntryType::Regular);
             h.set_size(4);
             h.set_mode(0o755);
-            tar.append_data(&mut h, "cozy-runtime", &b"abcd"[..]).unwrap();
+            tar.append_data(&mut h, "gpu-worker", &b"abcd"[..]).unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
         let err = extract_strassen_archive_with_limits(
@@ -1553,7 +1553,7 @@ mod tests {
         {
             let f = fs::File::create(&zip_bomb).unwrap();
             let mut zw = zip::ZipWriter::new(f);
-            for name in ["cozy-runtime", "libvarena.so"] {
+            for name in ["gpu-worker", "libvarena.so"] {
                 zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
                 io::Write::write_all(&mut zw, &[b'y'; 40]).unwrap();
             }

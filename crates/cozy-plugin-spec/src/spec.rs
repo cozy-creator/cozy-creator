@@ -19,7 +19,7 @@ pub const DEFAULT_COZY_REQ: &str = ">=0.29.0";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeKind {
-    /// Native Strassen diffusion / video DiT / vision worker (`cozy-runtime`).
+    /// Native Strassen diffusion / video DiT / vision worker (`gpu-worker`).
     Strassen,
     /// Native language / vision-language model (no runtime until cr-445; refused `llm_unavailable`).
     NativeLlm,
@@ -133,8 +133,8 @@ fn canonical_backends_slice(cuda: bool, metal: bool, cpu: bool) -> &'static [Acc
 ///
 /// Consolidates concurrency multiplexing, ephemeral output
 /// lifecycle, host-RAM weight demotion, cooperative step-boundary yield, and supported backends
-/// into one declarative contract shared across `cozy-plugin-spec`, `api`, `engine`, and
-/// `cozy-runtime`.
+/// into one declarative contract shared across `cozy-plugin-spec`, `api`, `cozy-runtime`, and
+/// `gpu-worker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EntrypointCapabilities {
     /// Whether invokes execute exclusively on a GPU lane or multiplex concurrently on one shared

@@ -562,6 +562,9 @@ pub struct ToolField {
     /// The most of a length that's made in several goes once it's over `max`, which is what one makes (`Tool::any_length`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub longest: Option<f64>,
+    /// The seconds that each of those goes after the first adds at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<f64>,
     /// What a number counts: `s`.
@@ -1061,7 +1064,7 @@ pub fn retired_option_remedy(field: &str) -> &'static str {
 }
 
 /// Documented host/runtime envelope fields accepted alongside a callable's declared request
-/// schema across Calcifer, Engine, and `cozy-runtime` (`Owner decision 2026-12-22 / cr-455`).
+/// schema across Calcifer, Engine, and `gpu-worker` (`Owner decision 2026-12-22 / cr-455`).
 pub const RUNTIME_ENVELOPE_FIELDS: &[&str] = &[
     "profile",
     "attention_backend",
@@ -1256,7 +1259,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         .filter_map(|field| field_of(field, default(field)))
         .collect();
     if let Some((on, length)) = callable.goes_on.as_ref().and_then(|on| Some((on, fields.iter_mut().find(|field| field.field == on.length)?))) {
-        length.longest = on.longest();
+        (length.longest, length.adds) = (on.longest(), on.adds());
     }
     let called = interface.call_slots(callable);
     let main_slot = choices::main_model(&callable.models, &called);

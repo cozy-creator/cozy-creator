@@ -1,7 +1,7 @@
 //! Shared streaming `CZVB1` AEAD blob codec.
 //!
 //! Used by both zero-knowledge project vault sync (`project_vault::sync`) and encrypted worker
-//! object storage (`engine::ephemeral`). Every blob is framed as:
+//! object storage (`cozy_runtime::ephemeral`). Every blob is framed as:
 //!
 //! ```text
 //! [magic: "CZVB1" (5 bytes)]

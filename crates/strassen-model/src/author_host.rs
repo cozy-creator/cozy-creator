@@ -7,7 +7,7 @@
 //! `CheckpointWeightStore` / `BakedWeightCache` / residency atomics / LoRA synchronization /
 //! idle cache reclamation.
 //!
-//! Strictly `#![forbid(unsafe_code)]`, zero `cozy-runtime` dependency.
+//! Strictly `#![forbid(unsafe_code)]`, zero `gpu-worker` dependency.
 
 #![forbid(unsafe_code)]
 

@@ -365,7 +365,7 @@ mod tests {
             ("crates/cozy/src/main.rs", "old"),
             ("vendor/retired.rs", "deleted"),
             (
-                "crates/engine/src/machine/update/dev-toolchain.sh",
+                "crates/cozy-runtime/src/machine/update/dev-toolchain.sh",
                 "#!/bin/sh\n",
             ),
             ("crates/old.rs", "deleted from index"),
@@ -421,13 +421,13 @@ mod tests {
             &[
                 "update-index",
                 "--chmod=+x",
-                "crates/engine/src/machine/update/dev-toolchain.sh",
+                "crates/cozy-runtime/src/machine/update/dev-toolchain.sh",
             ],
         )
         .unwrap();
         #[cfg(unix)]
         platform::durable::set_mode(
-            &root.join("crates/engine/src/machine/update/dev-toolchain.sh"),
+            &root.join("crates/cozy-runtime/src/machine/update/dev-toolchain.sh"),
             0o755,
         )
         .unwrap();
@@ -452,7 +452,7 @@ mod tests {
             assert_eq!(contents, expected);
         }
         assert_eq!(
-            zip.by_name("crates/engine/src/machine/update/dev-toolchain.sh")
+            zip.by_name("crates/cozy-runtime/src/machine/update/dev-toolchain.sh")
                 .unwrap()
                 .unix_mode()
                 .unwrap()

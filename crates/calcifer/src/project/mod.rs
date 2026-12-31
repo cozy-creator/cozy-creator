@@ -4585,6 +4585,14 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         return Err(Refusal(Error::new(Kind::Usage, "draft_alone", "A draft is rendered as it is, with no other tool, question, shot or Look.")));
     }
     let drafted = asked.draft.as_ref().map(|draft| draft_takes::ask(&mut written, &asked.names, draft)).transpose().map_err(Refusal)?;
+    // What each box goes on from: what this render says of its one, else what the box itself says, its draft or the fields it's asked with in place.
+    let takes_pickup = |held: &written::Boxed| held.get("tool").and_then(Value::as_str).and_then(|tool| crate::toolbox::installed_tool(&api, tool)).is_none_or(|tool| tool.pickup.is_some());
+    let ordinary = question.is_none() && target_shot.is_none() && asked.character_look.is_none();
+    let goes_on: BTreeMap<String, api::calcifer::project::Pickup> = asked.names.iter().filter_map(|name| {
+        let said = asked.pickup.clone().filter(|_| asked.names.len() == 1);
+        let own = || written.get(name).filter(|held| ordinary && takes_pickup(held)).and_then(|held| serde_json::from_value(held.get("pickup")?.clone()).ok());
+        Some((name_key(name), said.or_else(own)?))
+    }).collect();
     let (digest, snapshot, asks) = match (question, asked.character_look.as_deref()) {
         (None, None) if target_shot.is_some() => {
             video_timeline::prepare_snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, target_shot.as_deref()).map_err(Refusal)?;
@@ -4607,9 +4615,11 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             (digest, snapshot, None)
         }
         (None, None) => {
-            if asked.pickup.is_none() || asked.names.len() != 1 {
-                video_timeline::prepare_snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, None).map_err(Refusal)?;
-                for name in &asked.names {
+            // One that goes on is its box's own words and length, not its plan's.
+            let planned = Runs { names: asked.names.iter().filter(|name| !goes_on.contains_key(&name_key(name))).cloned().collect(), ..asked.clone() };
+            if !planned.names.is_empty() {
+                video_timeline::prepare_snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &planned, None).map_err(Refusal)?;
+                for name in &planned.names {
                     if let Ok(held) = written.get_mut(name) { video_timeline::shoot(&api, held).map_err(Refusal)?; }
                 }
             }
@@ -4747,7 +4757,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
                 "{name} has a fixed seed ({fixed_seed}), so -n {n} cannot produce distinct takes. Set `seed: null` on {name} or pass `--seed A,B,C`."
             ));
         }
-        let pickup = asked.pickup.clone().filter(|_| one);
+        let pickup = goes_on.get(&name_key(&name)).cloned();
         // A chat by its question, its tool as this computer knows it, or the answers it has.
         let field = asks.clone().or_else(|| Some(chat::field_of(&crate::toolbox::installed_tool(&api, &doc.target(i))?.fields)?.to_owned()))
             .or_else(|| lock.asset(&name)?.versions.iter().any(folder::Version::answers).then(|| "prompt".to_owned()));
@@ -4778,7 +4788,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance
                 || asked.character_look.is_some()
-                || asked.pickup.is_none() && video_timeline::uses_timeline_executor(asset.video_timeline.as_ref(), asked.target_video_shot()),
+                || pickup.is_none() && video_timeline::uses_timeline_executor(asset.video_timeline.as_ref(), asked.target_video_shot()),
             ..Take::default()
         };
         takes.extend((0..n).map(take));

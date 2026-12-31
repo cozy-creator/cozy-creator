@@ -4304,7 +4304,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
         waiting: None,
         progress: None,
         text: vec![],
-        video_progress: None,
+        video_progress: if row.state == State::Settled { None } else { goes_in(conn, row.id.as_str()).ok().flatten().and_then(|prompt| Some(prompt.goes?.progress())) },
         arriving: None,
         report: None,
         warnings: row.warnings.iter().filter(|warning| crate::slow::told(warning)).cloned().collect(),

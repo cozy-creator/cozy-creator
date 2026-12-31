@@ -135,7 +135,7 @@ mod tests {
             vec!["cozy", "machine", "update", "pod", "--engine", "./target/release/cozy"],
             vec!["cozy", "machine", "update", "pod", "--engine", "."],
             vec!["cozy", "machine", "update", "pod", "--strassen", "./target/release"],
-            vec!["cozy", "machine", "update", "pod", "--strassen", "/tmp/cozy-runtime"],
+            vec!["cozy", "machine", "update", "pod", "--strassen", "/tmp/gpu-worker"],
         ] {
             let local_path = hide(crate::Cli::command())
                 .try_get_matches_from(argv.clone())

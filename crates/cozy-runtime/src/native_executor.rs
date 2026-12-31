@@ -1,0 +1,1733 @@
+//! Native Rust executor discovery and dispatch policy (`xs-235`, `cl-1359`).
+//!
+//! Engine always launches the Strassen runtime embedded inside `cozy` (`cozy __gpu_worker`),
+//! eliminating standalone `gpu-worker` binary skew. LLM packages are refused with
+//! `llm_unavailable` until the native LLM path lands.
+
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use serde::{Deserialize, Serialize};
+
+/// Hidden multi-call subcommand intercepted by the unified `cozy` binary (`#4429`).
+pub(crate) const RUNTIME_SUBCOMMAND: &str = "__gpu_worker";
+/// Hidden multi-call subcommand for process-isolated custom-GPU-kernel `.wasm` workers (`#4591`).
+pub(crate) const WASM_GPU_WORKER_SUBCOMMAND: &str = "__cozy_wasm_gpu_worker";
+/// Hidden CLI flag enabling isolated custom-GPU-kernel mode on standalone test binaries (`#4591`).
+pub(crate) const ISOLATED_CUSTOM_GPU_WORKER_FLAG: &str = "--isolated-custom-gpu-worker";
+
+static MULTI_CALL_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Opt this process into the unified multi-call `cozy __gpu_worker` dispatch (`#4429`).
+///
+/// Called exclusively by the `cozy` binary entrypoint (`crates/cozy/src/main.rs`) after handling
+/// hidden subcommands, so `cargo test -p cozy-runtime` or other non-`cozy` binaries never accidentally
+/// spawn themselves with `__gpu_worker`.
+pub fn enable_multi_call_runtime() {
+    MULTI_CALL_RUNTIME_ENABLED.store(true, Ordering::Release);
+}
+
+/// Whether this process is running inside the unified multi-call `cozy` binary (`#4429`).
+pub(crate) fn is_multi_call_runtime_enabled() -> bool {
+    MULTI_CALL_RUNTIME_ENABLED.load(Ordering::Acquire)
+}
+
+/// Which native Rust executor family can serve a package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeFamily {
+    /// Diffusion / video DiT model family served by embedded `cozy __gpu_worker` (Strassen).
+    Strassen,
+    /// Text / chat LLM family: refused with `llm_unavailable` until the native LLM path lands.
+    Llm,
+}
+
+impl NativeFamily {
+    const fn runtime(self) -> api::builtins::BuiltinRuntime {
+        match self {
+            Self::Strassen => api::builtins::BuiltinRuntime::Strassen,
+            Self::Llm => api::builtins::BuiltinRuntime::Llm,
+        }
+    }
+}
+
+/// Resolved runtime launch target: the unified `cozy` binary invoked via its hidden
+/// `cozy __gpu_worker` multi-call subcommand (`cl-1359`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedRuntime {
+    pub binary: PathBuf,
+    pub multi_call: bool,
+}
+
+impl ResolvedRuntime {
+    pub(crate) fn multi_call(binary: PathBuf) -> Self {
+        Self {
+            binary,
+            multi_call: true,
+        }
+    }
+
+    pub(crate) fn into_strassen_executor(self) -> NativeExecutor {
+        if self.multi_call {
+            NativeExecutor::StrassenMultiCall(self.binary)
+        } else {
+            NativeExecutor::Strassen(self.binary)
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Concrete native Rust executor binary selected for a generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "binary", rename_all = "snake_case")]
+pub(crate) enum NativeExecutor {
+    /// Standalone native Strassen worker (`gpu-worker`).
+    Strassen(PathBuf),
+    /// Unified multi-call `cozy` binary invoked as `cozy __gpu_worker` (`#4429`).
+    StrassenMultiCall(PathBuf),
+    /// Sandboxed `.wasm` package executed inside `gpu-worker`'s `wasmtime` host.
+    ///
+    /// - When `uses_custom_gpu_kernels` is `false` (pure-Strassen `.wasm`), runs in-process over
+    ///   Strassen's shared CUDA/Metal context via the multi-lane `gpu-worker` node daemon
+    ///   (0 extra VRAM overhead).
+    /// - When `uses_custom_gpu_kernels` is `true` (`.wasm` bundling custom `.fatbin`/`.ptx`/
+    ///   `.metallib` GPU kernels), spawns an isolated child OS process (`cozy __cozy_wasm_gpu_worker`)
+    ///   with its own dedicated CUDA/Metal context and hard `SIGKILL` execution watchdog (`#4591`).
+    StrassenWasm {
+        binary: PathBuf,
+        multi_call: bool,
+        wasm_module: PathBuf,
+        wasm_sha256: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        uses_custom_gpu_kernels: bool,
+    },
+    /// Weightless `cozy:package@0.3.0` `.wasm` package executed directly in-process inside Engine
+    /// with zero GPU lease and no external worker binary (`cl-1497`).
+    InProcessWasm {
+        wasm_module: PathBuf,
+        wasm_sha256: String,
+    },
+}
+
+impl NativeExecutor {
+    /// Path to the native executor binary (empty path for `InProcessWasm`).
+    pub(crate) fn binary(&self) -> &Path {
+        match self {
+            Self::Strassen(path)
+            | Self::StrassenMultiCall(path)
+            | Self::StrassenWasm { binary: path, .. } => path.as_path(),
+            Self::InProcessWasm { .. } => Path::new(""),
+        }
+    }
+
+    /// Whether this executor runs directly inside Engine with no external worker binary.
+    pub(crate) fn is_in_process_wasm(&self) -> bool {
+        matches!(self, Self::InProcessWasm { .. })
+    }
+
+    pub(crate) fn wasm_module_mut(&mut self) -> Option<&mut PathBuf> {
+        match self {
+            Self::StrassenWasm { wasm_module, .. } | Self::InProcessWasm { wasm_module, .. } => Some(wasm_module),
+            Self::Strassen(_) | Self::StrassenMultiCall(_) => None,
+        }
+    }
+
+    /// When this executor hosts a sandboxed `.wasm` module, returns `(wasm_module_path, sha256)`.
+    pub(crate) fn wasm_module(&self) -> Option<(&Path, &str)> {
+        match self {
+            Self::StrassenWasm {
+                wasm_module,
+                wasm_sha256,
+                ..
+            }
+            | Self::InProcessWasm {
+                wasm_module,
+                wasm_sha256,
+            } => Some((wasm_module.as_path(), wasm_sha256.as_str())),
+            Self::Strassen(_) | Self::StrassenMultiCall(_) => None,
+        }
+    }
+
+    /// Whether this executor hosts a sandboxed `.wasm` package.
+    pub(crate) fn is_wasm(&self) -> bool {
+        matches!(self, Self::StrassenWasm { .. } | Self::InProcessWasm { .. })
+    }
+
+    /// Whether this executor hosts a `.wasm` package declaring custom GPU kernels that MUST run in
+    /// its own isolated child OS process (`cozy __cozy_wasm_gpu_worker`) with a dedicated
+    /// CUDA/Metal context (`#4591`).
+    pub(crate) fn uses_custom_gpu_kernels(&self) -> bool {
+        matches!(
+            self,
+            Self::StrassenWasm {
+                uses_custom_gpu_kernels: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether this executor invokes the unified `cozy` binary via `cozy __gpu_worker` or
+    /// `cozy __cozy_wasm_gpu_worker`.
+    pub(crate) fn is_multi_call(&self) -> bool {
+        matches!(
+            self,
+            Self::StrassenMultiCall(_)
+                | Self::StrassenWasm {
+                    multi_call: true,
+                    ..
+                }
+        )
+    }
+
+    /// Stable machine-readable identifier for this executor kind.
+    ///
+    /// Frozen persisted schema strings (`"cozy-runtime"`, `"cozy-runtime-wasm"`,
+    /// `"cozy-wasm-gpu-worker"`, `"engine-wasm-in-process"`): hashed into on-disk generation
+    /// identities, journaled `native-v1:` installation aliases, and `generation.json`
+    /// `dependencies[].name` (read by `runs/read.rs`), so they stay unchanged across crate
+    /// renames (`xs-301`) to avoid invalidating installed generations on upgrade.
+    pub(crate) fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Strassen(_) | Self::StrassenMultiCall(_) => "cozy-runtime",
+            Self::StrassenWasm {
+                uses_custom_gpu_kernels: true,
+                ..
+            } => "cozy-wasm-gpu-worker",
+            Self::StrassenWasm {
+                uses_custom_gpu_kernels: false,
+                ..
+            } => "cozy-runtime-wasm",
+            Self::InProcessWasm { .. } => "engine-wasm-in-process",
+        }
+    }
+
+    /// CLI arguments to dial Engine's listening `executor-api` IPC endpoint.
+    ///
+    /// - Standalone `gpu-worker` dials with `--connect <endpoint>`.
+    /// - Unified multi-call `cozy` dials with `__gpu_worker --connect <endpoint>`.
+    /// - Isolated custom-GPU-kernel `.wasm` worker dials with
+    ///   `__cozy_wasm_gpu_worker --connect <endpoint>` (multi-call) or
+    ///   `--isolated-custom-gpu-worker --connect <endpoint>` (standalone).
+    pub(crate) fn spawn_args(&self, socket: &Path) -> Vec<OsString> {
+        match self {
+            Self::InProcessWasm { .. } => Vec::new(),
+            Self::Strassen(_) => {
+                vec![OsString::from("--connect"), socket.as_os_str().to_os_string()]
+            }
+            Self::StrassenMultiCall(_) => vec![
+                OsString::from(RUNTIME_SUBCOMMAND),
+                OsString::from("--connect"),
+                socket.as_os_str().to_os_string(),
+            ],
+            Self::StrassenWasm {
+                multi_call,
+                uses_custom_gpu_kernels: true,
+                ..
+            } => {
+                if *multi_call {
+                    vec![
+                        OsString::from(WASM_GPU_WORKER_SUBCOMMAND),
+                        OsString::from("--connect"),
+                        socket.as_os_str().to_os_string(),
+                    ]
+                } else {
+                    vec![
+                        OsString::from(ISOLATED_CUSTOM_GPU_WORKER_FLAG),
+                        OsString::from("--connect"),
+                        socket.as_os_str().to_os_string(),
+                    ]
+                }
+            }
+            Self::StrassenWasm {
+                multi_call,
+                uses_custom_gpu_kernels: false,
+                ..
+            } => {
+                let mut args = Vec::with_capacity(if *multi_call { 3 } else { 2 });
+                if *multi_call {
+                    args.push(OsString::from(RUNTIME_SUBCOMMAND));
+                }
+                args.push(OsString::from("--connect"));
+                args.push(socket.as_os_str().to_os_string());
+                args
+            }
+        }
+    }
+}
+
+/// Structured refusal when native execution is unavailable or misconfigured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NativeRefusal {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+impl std::fmt::Display for NativeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.detail)
+    }
+}
+
+impl std::error::Error for NativeRefusal {}
+
+/// Snapshot of native executor policy and discovered binaries.
+#[derive(Clone, Debug)]
+pub(crate) struct NativeDiscovery {
+    pub runtime_bin: Result<Option<ResolvedRuntime>, NativeRefusal>,
+}
+
+impl NativeDiscovery {
+    /// Discover the embedded runtime without reading any environment variable overrides
+    /// (`cl-1379`, `cl-1380`): Strassen diffusion/video workloads always launch the embedded
+    /// `cozy __gpu_worker` subcommand (`cl-1359`).
+    pub(crate) fn from_env() -> Self {
+        let current_exe = is_multi_call_runtime_enabled()
+            .then(current_executable)
+            .flatten();
+        Self {
+            runtime_bin: locate_embedded_runtime(current_exe.as_deref()),
+        }
+    }
+
+    /// Select the embedded `cozy __gpu_worker` binary for hosting a sandboxed `.wasm` plugin package.
+    pub(crate) fn select_runtime_for_wasm(&self, package: &str) -> Result<ResolvedRuntime, NativeRefusal> {
+        match self.runtime_bin.clone()? {
+            Some(resolved) => Ok(resolved),
+            None => Err(missing_embedded_runtime_refusal(
+                package,
+                "Wasm plugin execution",
+            )),
+        }
+    }
+
+    /// Select the native Rust executor binary for `package` based on its `cozy.package/1`
+    /// manifest (`family` field, or exact embedded built-in fallback for older Hub cards).
+    ///
+    /// Refuses with `package_not_runnable` a package that declares neither a built-in `family`
+    /// nor a `.wasm` `module`, before any weights download starts.
+    pub(crate) fn select_for_manifest(
+        &self,
+        package: &str,
+        interface: &serde_json::Value,
+    ) -> Result<NativeExecutor, NativeRefusal> {
+        self.select_for_manifest_entrypoint(package, interface, "")
+    }
+
+    /// Like [`Self::select_for_manifest`], while allowing host-owned `quantize` recipes
+    /// (`api::interface::RECIPES`) to run through `gpu_worker::quantize::execute` for any
+    /// catalog model even when its inference plugin is not yet migrated onto `#[entrypoint]`.
+    pub(crate) fn select_for_manifest_entrypoint(
+        &self,
+        package: &str,
+        interface: &serde_json::Value,
+        entrypoint: &str,
+    ) -> Result<NativeExecutor, NativeRefusal> {
+        let family = classify_from_manifest(package, interface)?;
+        let check_servable = entrypoint != api::interface::RECIPES;
+        self.select_family_with_policy(package, family, check_servable)
+    }
+
+    /// Select the native Rust executor binary for a resolved [`NativeFamily`] (`#4734`).
+    ///
+    /// Servable built-in packages (migrated `#[entrypoint]` Strassen models plus native LLM
+    /// packages `_/qwen3.5` and `_/qwen3`) dispatch through the unified embedded Strassen runtime
+    /// (`cozy __gpu_worker`), while unmigrated Strassen models (`model_unmigrated`) and
+    /// unimplemented LLM packages (`llm_unavailable`) refuse early before any download or GPU work.
+    fn select_family_with_policy(
+        &self,
+        package: &str,
+        family: NativeFamily,
+        check_servable: bool,
+    ) -> Result<NativeExecutor, NativeRefusal> {
+        if check_servable {
+            let servable = match family {
+                NativeFamily::Strassen | NativeFamily::Llm => api::builtins::servable(package),
+            };
+            servable.map_err(|why| NativeRefusal {
+                code: why.code(),
+                detail: why.to_string(),
+            })?;
+        }
+        match self.runtime_bin.clone()? {
+            Some(resolved) => Ok(resolved.into_strassen_executor()),
+            None => Err(missing_embedded_runtime_refusal(
+                package,
+                "Strassen native execution",
+            )),
+        }
+    }
+}
+
+/// Advertised `StatusFrame::executor_backend` value (always `"strassen"` after full cutover).
+pub(crate) fn status_executor_backend() -> &'static str {
+    "strassen"
+}
+
+/// Resolve the built-in executor family from a `cozy.package/1` manifest (`family` field),
+/// falling back ONLY to exact built-in registry lookup for older first-party Hub cards.
+///
+/// A package with neither `family` nor `.wasm` `module` is refused with `package_not_runnable`.
+pub(crate) fn classify_from_manifest(
+    package: &str,
+    interface: &serde_json::Value,
+) -> Result<NativeFamily, NativeRefusal> {
+    if let Some(declared) = api::interface::family(interface) {
+        if declared == "llm" {
+            return Ok(NativeFamily::Llm);
+        }
+        if api::builtins::all()
+            .iter()
+            .any(|b| b.model_family == Some(declared))
+        {
+            return Ok(NativeFamily::Strassen);
+        }
+        return Err(NativeRefusal {
+            code: "package_family_unknown",
+            detail: format!(
+                "package `{package}` declares built-in family `{declared}`, which this cozy build does not support; upgrade cozy or install a `.wasm` package"
+            ),
+        });
+    }
+    if let Some(builtin) = api::builtins::find(package) {
+        return Ok(if builtin.runtime == api::builtins::BuiltinRuntime::Llm {
+            NativeFamily::Llm
+        } else {
+            NativeFamily::Strassen
+        });
+    }
+    Err(NativeRefusal {
+        code: "package_not_runnable",
+        detail: format!(
+            "package `{package}` declares neither a built-in runtime family nor a `.wasm` module, so it cannot run"
+        ),
+    })
+}
+
+fn missing_embedded_runtime_refusal(package: &str, reason: &str) -> NativeRefusal {
+    NativeRefusal {
+        code: "native_executor_missing",
+        detail: format!(
+            "{reason} requires the embedded `{RUNTIME_SUBCOMMAND}` runtime in `cozy` for `{package}`, \
+             but the running `cozy` executable is unavailable"
+        ),
+    }
+}
+
+/// Resolve the embedded `cozy __gpu_worker` launch target (`cl-1359`).
+///
+/// The runtime ships exclusively inside `cozy`: standalone `gpu-worker` binaries, sibling
+/// fallbacks, manual `--strassen` overrides, and `COZY_NATIVE_RUNTIME_BIN` are retired so
+/// Engine, its runtime, and release gates always execute the exact same `cozy` binary.
+pub(crate) fn locate_embedded_runtime(
+    multi_call_exe: Option<&Path>,
+) -> Result<Option<ResolvedRuntime>, NativeRefusal> {
+    if let Some(exe) = multi_call_exe {
+        if is_executable_file(exe) {
+            if let Ok(canonical) = fs::canonicalize(exe) {
+                return Ok(Some(ResolvedRuntime::multi_call(canonical)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn current_executable() -> Option<PathBuf> {
+    platform::exe::launch()
+        .map(|launch| launch.path.clone())
+        .filter(|path| is_executable_file(path))
+        .or_else(|| env::current_exe().ok().filter(|path| is_executable_file(path)))
+}
+
+/// True when `path` exists, is a regular file, and carries execute permission on Unix.
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn make_fake_exec(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn spawn_args_matches_strassen_cli_contracts() {
+        let socket = Path::new("/tmp/cozy-test/executor.sock");
+
+        let strassen = NativeExecutor::Strassen(PathBuf::from("/usr/local/bin/gpu-worker"));
+        assert!(!strassen.is_multi_call());
+        assert_eq!(
+            strassen.spawn_args(socket),
+            vec![
+                OsString::from("--connect"),
+                OsString::from("/tmp/cozy-test/executor.sock"),
+            ]
+        );
+
+        let unified = NativeExecutor::StrassenMultiCall(PathBuf::from("/usr/local/bin/cozy"));
+        assert!(unified.is_multi_call());
+        assert_eq!(unified.kind_str(), "cozy-runtime");
+        assert_eq!(
+            unified.spawn_args(socket),
+            vec![
+                OsString::from(RUNTIME_SUBCOMMAND),
+                OsString::from("--connect"),
+                OsString::from("/tmp/cozy-test/executor.sock"),
+            ]
+        );
+
+        let wasm_standalone = NativeExecutor::StrassenWasm {
+            binary: PathBuf::from("/usr/local/bin/gpu-worker"),
+            multi_call: false,
+            wasm_module: PathBuf::from("/tmp/module.wasm"),
+            wasm_sha256: "a".repeat(64),
+            uses_custom_gpu_kernels: false,
+        };
+        assert!(!wasm_standalone.is_multi_call());
+        assert!(!wasm_standalone.uses_custom_gpu_kernels());
+        assert_eq!(wasm_standalone.kind_str(), "cozy-runtime-wasm");
+        assert_eq!(
+            wasm_standalone.spawn_args(socket),
+            vec![
+                OsString::from("--connect"),
+                OsString::from("/tmp/cozy-test/executor.sock"),
+            ]
+        );
+
+        let wasm_unified = NativeExecutor::StrassenWasm {
+            binary: PathBuf::from("/usr/local/bin/cozy"),
+            multi_call: true,
+            wasm_module: PathBuf::from("/tmp/module.wasm"),
+            wasm_sha256: "a".repeat(64),
+            uses_custom_gpu_kernels: false,
+        };
+        assert!(wasm_unified.is_multi_call());
+        assert!(!wasm_unified.uses_custom_gpu_kernels());
+        assert_eq!(
+            wasm_unified.spawn_args(socket),
+            vec![
+                OsString::from(RUNTIME_SUBCOMMAND),
+                OsString::from("--connect"),
+                OsString::from("/tmp/cozy-test/executor.sock"),
+            ]
+        );
+
+        let wasm_custom_unified = NativeExecutor::StrassenWasm {
+            binary: PathBuf::from("/usr/local/bin/cozy"),
+            multi_call: true,
+            wasm_module: PathBuf::from("/tmp/custom.wasm"),
+            wasm_sha256: "b".repeat(64),
+            uses_custom_gpu_kernels: true,
+        };
+        assert!(wasm_custom_unified.uses_custom_gpu_kernels());
+        assert_eq!(wasm_custom_unified.kind_str(), "cozy-wasm-gpu-worker");
+        assert_eq!(
+            wasm_custom_unified.spawn_args(socket),
+            vec![
+                OsString::from(WASM_GPU_WORKER_SUBCOMMAND),
+                OsString::from("--connect"),
+                OsString::from("/tmp/cozy-test/executor.sock"),
+            ]
+        );
+
+        let wasm_custom_standalone = NativeExecutor::StrassenWasm {
+            binary: PathBuf::from("/usr/local/bin/gpu-worker"),
+            multi_call: false,
+            wasm_module: PathBuf::from("/tmp/custom.wasm"),
+            wasm_sha256: "b".repeat(64),
+            uses_custom_gpu_kernels: true,
+        };
+        assert!(wasm_custom_standalone.uses_custom_gpu_kernels());
+        assert_eq!(
+            wasm_custom_standalone.spawn_args(socket),
+            vec![
+                OsString::from(ISOLATED_CUSTOM_GPU_WORKER_FLAG),
+                OsString::from("--connect"),
+                OsString::from("/tmp/cozy-test/executor.sock"),
+            ]
+        );
+    }
+
+    #[test]
+    fn classify_from_manifest_routes_all_builtins_and_refuses_legacy_python() {
+        for builtin in api::builtins::all() {
+            let iface = builtin.interface_value();
+            let expected = if builtin.runtime == api::builtins::BuiltinRuntime::Llm {
+                NativeFamily::Llm
+            } else {
+                NativeFamily::Strassen
+            };
+            assert_eq!(
+                classify_from_manifest(builtin.package, &iface).unwrap(),
+                expected,
+                "unexpected family for builtin {}",
+                builtin.package
+            );
+        }
+
+        // Explicitly confirm `qwen-image-2` routes to Strassen and NOT Llm.
+        let qi2 = api::builtins::find("_/qwen-image-2").unwrap().interface_value();
+        assert_eq!(
+            classify_from_manifest("_/qwen-image-2", &qi2).unwrap(),
+            NativeFamily::Strassen
+        );
+
+        // Unknown built-in family refuses loudly.
+        let unknown_family = serde_json::json!({
+            "format": "cozy.package/1",
+            "family": "future-dit-99"
+        });
+        assert_eq!(
+            classify_from_manifest("_/future", &unknown_family)
+                .unwrap_err()
+                .code,
+            "package_family_unknown"
+        );
+
+        // Legacy Python-only packages with no `family` and no `.wasm` refuse in one line.
+        let legacy_python = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "application": "pan2:app",
+            "entrypoints": []
+        });
+        for pkg in [
+            "cozy-creator/minimax-h3-tools",
+            "acme/pan2",
+            "acme/llm-eval",
+            "acme/custom-python",
+            "",
+        ] {
+            assert_eq!(
+                classify_from_manifest(pkg, &legacy_python).unwrap_err().code,
+                "package_not_runnable",
+                "expected package_not_runnable for legacy package {pkg}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_executor_backend_always_reports_strassen() {
+        assert_eq!(status_executor_backend(), "strassen");
+    }
+
+    #[test]
+    fn locate_embedded_runtime_always_uses_unified_cozy_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("exe");
+        let fake_cozy = exe_dir.join("cozy");
+        let socket = Path::new("/tmp/cozy-test/executor.sock");
+
+        // 1. Without multi-call executable -> Ok(None).
+        assert_eq!(locate_embedded_runtime(None).unwrap(), None);
+        assert_eq!(locate_embedded_runtime(Some(&fake_cozy)).unwrap(), None);
+
+        // 2. Unified `cozy` executable resolves directly to `(current_exe, ["__gpu_worker"])`.
+        make_fake_exec(&fake_cozy);
+        let cozy_canon = fs::canonicalize(&fake_cozy).unwrap();
+        let resolved = locate_embedded_runtime(Some(&fake_cozy))
+            .unwrap()
+            .expect("must resolve to unified multi-call cozy binary");
+        assert_eq!(resolved, ResolvedRuntime::multi_call(cozy_canon.clone()));
+        let exec = resolved.into_strassen_executor();
+        assert_eq!(exec, NativeExecutor::StrassenMultiCall(cozy_canon.clone()));
+        assert_eq!(exec.binary(), cozy_canon.as_path());
+        assert_eq!(
+            exec.spawn_args(socket),
+            vec![
+                OsString::from(RUNTIME_SUBCOMMAND),
+                OsString::from("--connect"),
+                OsString::from("/tmp/cozy-test/executor.sock"),
+            ]
+        );
+
+        // 3. Serde round-trip requires explicit `multi_call` on `StrassenWasm`.
+        let unified_json = serde_json::to_string(&exec).unwrap();
+        let decoded_unified: NativeExecutor = serde_json::from_str(&unified_json).unwrap();
+        assert_eq!(decoded_unified, exec);
+
+        let legacy_wasm_json = r#"{"kind":"strassen_wasm","binary":{"binary":"/opt/gpu-worker","wasm_module":"/tmp/m.wasm","wasm_sha256":"abcd"}}"#;
+        assert!(
+            serde_json::from_str::<NativeExecutor>(legacy_wasm_json).is_err(),
+            "StrassenWasm JSON missing multi_call must be rejected"
+        );
+        let wasm_exec = NativeExecutor::StrassenWasm {
+            binary: PathBuf::from("/opt/gpu-worker"),
+            multi_call: false,
+            wasm_module: PathBuf::from("/tmp/m.wasm"),
+            wasm_sha256: "abcd".into(),
+            uses_custom_gpu_kernels: false,
+        };
+        let reencoded = serde_json::to_string(&wasm_exec).unwrap();
+        assert!(
+            reencoded.contains("\"multi_call\":false"),
+            "StrassenWasm must serialize multi_call explicitly"
+        );
+        assert_eq!(
+            serde_json::from_str::<NativeExecutor>(&reencoded).unwrap(),
+            wasm_exec
+        );
+        assert!(
+            !reencoded.contains("uses_custom_gpu_kernels"),
+            "pure-Strassen StrassenWasm should omit false uses_custom_gpu_kernels for schema stability"
+        );
+    }
+
+    #[test]
+    fn discovery_always_selects_native_or_refuses_loudly() {
+        let cozy = PathBuf::from("/opt/cozy/bin/cozy");
+
+        let klein_manifest = api::builtins::find("_/flux.3-klein").unwrap().interface_value();
+        let qwen_img_manifest = api::builtins::find("_/qwen-image-2").unwrap().interface_value();
+        let h3_manifest = api::builtins::find("_/minimax-h3").unwrap().interface_value();
+        let birefnet_manifest = api::builtins::find("_/birefnet").unwrap().interface_value();
+        let qwen3_manifest = api::builtins::find("_/qwen3").unwrap().interface_value();
+        let qwen35_manifest = api::builtins::find("_/qwen3.5").unwrap().interface_value();
+        let qwen4_manifest = api::builtins::find("_/qwen4").unwrap().interface_value();
+        let unknown_family_manifest = serde_json::json!({
+            "format": "cozy.package/1",
+            "family": "removed-legacy-family",
+            "functions": []
+        });
+        let legacy_manifest = serde_json::json!({"format": "cozy.package.interface/1", "entrypoints": []});
+        let future_cozy = serde_json::json!({
+            "format": "cozy.package/1",
+            "family": "flux3-klein",
+            "cozy": ">=99.0.0"
+        });
+
+        // 1. Unified multi-call `cozy` routes all active Strassen models and servable native LLMs
+        //    to Strassen, while unsupported built-in families refuse loudly with `package_family_unknown`.
+        let unified = NativeDiscovery {
+            runtime_bin: Ok(Some(ResolvedRuntime::multi_call(cozy.clone()))),
+        };
+        assert_eq!(
+            unified.select_for_manifest("_/birefnet", &birefnet_manifest).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
+        assert_eq!(
+            unified.select_for_manifest("_/flux.3-klein", &klein_manifest).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
+        assert_eq!(
+            unified.select_for_manifest("_/qwen-image-2", &qwen_img_manifest).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
+        assert_eq!(
+            unified.select_for_manifest("_/minimax-h3", &h3_manifest).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
+        assert_eq!(
+            unified.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
+        assert_eq!(
+            unified.select_for_manifest("_/qwen3.5", &qwen35_manifest).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
+        assert_eq!(
+            unified.select_for_manifest("_/qwen4", &qwen4_manifest).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
+        assert_eq!(
+            unified
+                .select_for_manifest("_/removed-legacy", &unknown_family_manifest)
+                .unwrap_err()
+                .code,
+            "package_family_unknown"
+        );
+        assert_eq!(
+            unified.select_for_manifest("acme/legacy-python", &legacy_manifest).unwrap_err().code,
+            "package_not_runnable"
+        );
+        assert_eq!(
+            unified.select_for_manifest("_/flux.3-klein", &future_cozy).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone()),
+            "one that's here runs, whatever cozy it says it needs"
+        );
+        assert_eq!(
+            unified.select_runtime_for_wasm("acme/plugin").unwrap(),
+            ResolvedRuntime::multi_call(cozy)
+        );
+
+        // 2. Missing native binaries refuse loudly (never fall back to Python/uv).
+        let missing = NativeDiscovery { runtime_bin: Ok(None) };
+        assert_eq!(
+            missing.select_for_manifest("_/flux.3-klein", &klein_manifest).unwrap_err().code,
+            "native_executor_missing"
+        );
+        assert_eq!(
+            missing.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap_err().code,
+            "native_executor_missing"
+        );
+        assert_eq!(
+            missing.select_for_manifest("_/birefnet", &birefnet_manifest).unwrap_err().code,
+            "native_executor_missing"
+        );
+        assert_eq!(
+            missing.select_for_manifest("_/qwen4", &qwen4_manifest).unwrap_err().code,
+            "native_executor_missing"
+        );
+    }
+
+    #[test]
+    fn native_catalog_and_ipc_protocol_lifecycle_without_uv() {
+        use crate::{catalog::Catalog, published::publish_native_generation};
+        use executor_api::{
+            Binding, Command, Frame, Hello, Invoke, Json, Load, LoadFacts, Metrics, Outcome,
+            PrepareRequest, Release, SEALED_ENV_NAMES, Start, read_frame, write_frame,
+        };
+        use platform::ipc::{LocalListener, LocalStream};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Zero-uv native generation publish + Catalog::resolve (no `env/` dir created).
+        let generations_root = dir.path().join("generations");
+        fs::create_dir_all(&generations_root).unwrap();
+        let fake_runtime = dir.path().join("cozy");
+        make_fake_exec(&fake_runtime);
+        let identity = "0123456789abcdef0123456789abcdef";
+        let interface = json!({
+            "application": "flux_2.app:app",
+            "entrypoints": [{
+                "name": "generate",
+                "models": []
+            }]
+        });
+        let native = NativeExecutor::Strassen(fs::canonicalize(&fake_runtime).unwrap());
+        publish_native_generation(
+            &generations_root,
+            identity,
+            "cozy-creator/flux-2",
+            "0.1.0",
+            &interface,
+            "sha256:native-test",
+            &native,
+        )
+        .expect("publish native generation with zero uv");
+
+        assert!(
+            !generations_root.join(identity).join("env").exists(),
+            "native generation must not create a Python venv directory"
+        );
+        let catalog = Catalog::new(&generations_root).unwrap();
+        let held = catalog
+            .resolve(identity)
+            .expect("Catalog::resolve must accept native generation without python");
+        assert_eq!(held.record.native_executor.as_ref(), Some(&native));
+
+        // Catalog::resolve must reject a native generation whose binary is missing or non-executable.
+        let missing_identity = "fedcba9876543210fedcba9876543210";
+        let missing_native = NativeExecutor::Strassen(dir.path().join("absent-gpu-worker"));
+        publish_native_generation(
+            &generations_root,
+            missing_identity,
+            "cozy-creator/flux-2",
+            "0.1.0",
+            &interface,
+            "sha256:native-missing",
+            &missing_native,
+        )
+        .unwrap();
+        assert!(catalog.resolve(missing_identity).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = dir.path().join("non-exec-runtime");
+            fs::write(&non_exec, b"plain text").unwrap();
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+            let non_exec_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            publish_native_generation(
+                &generations_root,
+                non_exec_id,
+                "cozy-creator/flux-2",
+                "0.1.0",
+                &interface,
+                "sha256:native-nonexec",
+                &NativeExecutor::Strassen(non_exec),
+            )
+            .unwrap();
+            assert!(
+                catalog.resolve(non_exec_id).is_err(),
+                "Catalog::resolve must reject non-executable native binary"
+            );
+        }
+
+        // 2. Deterministic in-process `platform::ipc` executor-api round-trip
+        //    (Hello -> Start -> Load -> PrepareRequest -> Invoke -> warm Load reuse -> Release -> EOF).
+        let sock_dir = dir.path().join("ipc");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = crate::device_executor::socket_path(&sock_dir, "executor").unwrap();
+        let listener = LocalListener::bind(&sock_path).unwrap();
+
+        let worker_sock = sock_path.clone();
+        let worker = std::thread::spawn(move || {
+            let mut stream = LocalStream::connect(&worker_sock).unwrap();
+            let mut loaded = std::collections::BTreeSet::new();
+            while let Some(raw) = read_frame(&mut stream).unwrap() {
+                let cmd = Command::decode(&raw).unwrap();
+                let reply = match cmd {
+                    Command::Hello => {
+                        let sealed: BTreeMap<String, String> = SEALED_ENV_NAMES
+                            .iter()
+                            .map(|&name| (name.to_owned(), String::new()))
+                            .collect();
+                        Some(Frame {
+                            reply: "hello".into(),
+                            ok: true,
+                            hello: Hello {
+                                pid: std::process::id(),
+                                ppid: std::process::id(),
+                                pgid: std::process::id(),
+                                runtime_version: format!("gpu-worker/{}", env!("CARGO_PKG_VERSION")),
+                                tensorfs_version: tensorfs::VERSION.to_owned(),
+                                sealed,
+                                previews: 1,
+                                releases: 1,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        })
+                    }
+                    Command::Start(_) => Some(Frame {
+                        reply: "start".into(),
+                        ok: true,
+                        quiescent: true,
+                        ..Default::default()
+                    }),
+                    Command::Load(load) => {
+                        let reused = !loaded.insert(load.construction);
+                        Some(Frame {
+                            reply: "load".into(),
+                            ok: true,
+                            reused,
+                            quiescent: true,
+                            facts: Some(LoadFacts::default()),
+                            ..Default::default()
+                        })
+                    }
+                    Command::PrepareRequest(prep) => Some(Frame {
+                        reply: "prepare_request".into(),
+                        ok: true,
+                        request_id: prep.request_id,
+                        ..Default::default()
+                    }),
+                    Command::Invoke(invoke) => Some(Frame {
+                        reply: "invoke".into(),
+                        ok: true,
+                        request_id: invoke.request_id,
+                        quiescent: true,
+                        outcome: Some(Outcome {
+                            terminal: "succeeded".into(),
+                            origin: "runtime".into(),
+                            code: String::new(),
+                            message: String::new(),
+                            traceback: String::new(),
+                            paused_checkpoint: None,
+                        }),
+                        metrics: Some(Metrics::default()),
+                        ..Default::default()
+                    }),
+                    Command::Release(release) => {
+                        for c in release.constructions {
+                            loaded.remove(&c);
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(frame) = reply {
+                    write_frame(&mut stream, &frame).unwrap();
+                }
+            }
+        });
+
+        let own = platform::process::Birth::own()
+            .and_then(|birth| platform::process::Exact::open(&birth))
+            .unwrap()
+            .unwrap();
+        let mut host = listener.accept_unless(&own).unwrap().expect("worker connected");
+
+        let mut exchange = |cmd: &Command| -> Frame {
+            write_frame(&mut host, cmd).unwrap();
+            let raw = read_frame(&mut host).unwrap().expect("reply frame");
+            serde_json::from_slice(&raw).unwrap()
+        };
+
+        let hello = exchange(&Command::Hello);
+        assert!(hello.ok);
+        assert_eq!(
+            hello.hello.runtime_version,
+            format!("gpu-worker/{}", env!("CARGO_PKG_VERSION"))
+        );
+
+        let start = exchange(&Command::Start(Start {
+            devices: String::new(),
+            application: held.record.application.clone(),
+            package_interface: PathBuf::new(),
+            call_interfaces: vec![],
+            constructions: vec![],
+            memo: None,
+            gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+            shared: false,
+            display_limit: vec![],
+            wasm_module: None,
+            wasm_sha256: None,
+        }));
+        assert!(start.ok && start.quiescent);
+
+        let load_cmd = Command::Load(Box::new(Load {
+            construction: "c-1".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: String::new(),
+            models: vec![Binding {
+                snapshot: "synthetic".into(),
+                ..Default::default()
+            }],
+            attention_pin: String::new(),
+            store_leases: Vec::new(),
+        }));
+        let load1 = exchange(&load_cmd);
+        assert!(load1.ok && !load1.reused);
+
+        let prep = exchange(&Command::PrepareRequest(PrepareRequest {
+            request_id: "req-1".into(),
+            construction: "c-1".into(),
+            entrypoint: "generate".into(),
+            payload: Json(json!({ "width": 512, "height": 512, "steps": 4 })),
+            attention_kernel: String::new(),
+            bits: 8,
+            input_metadata: BTreeMap::new(),
+            project_scope: None,
+        }));
+        assert!(prep.ok && prep.request_id == "req-1");
+
+        let invoke = exchange(&Command::Invoke(Box::new(Invoke {
+            tensorfs: None,
+            max_output_bytes: 16 << 20,
+            request_id: "req-1".into(),
+            construction: "c-1".into(),
+            entrypoint: "generate".into(),
+            spool: dir.path().to_path_buf(),
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 8,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
+            unbound: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: String::new(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: vec![],
+            scratch: None,
+            store: None,
+            target_devices: Vec::new(),
+            project_scope: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: None,
+            nccl_bootstrap: None,
+            store_leases: Vec::new(),
+            resume_checkpoint: false,
+        })));
+        assert!(invoke.ok && invoke.quiescent);
+
+        let load2 = exchange(&load_cmd);
+        assert!(load2.ok && load2.reused);
+
+        write_frame(
+            &mut host,
+            &Command::Release(Release {
+                constructions: vec!["c-1".into()],
+            }),
+        )
+        .unwrap();
+        let _ = host.shutdown(std::net::Shutdown::Both);
+        drop(host);
+        worker.join().unwrap();
+    }
+
+    fn align_chunk(offset: u64) -> u64 {
+        let align = tensorfs::format::ALIGN;
+        (offset + align - 1) & !(align - 1)
+    }
+
+    /// Minimal structurally valid 1-double + 1-single `Flux2Transformer2DModel` `.cozytensors`
+    /// header (29 tensors, CPU-only, zero GPU weights needed on disk).
+    fn synthetic_flux2_cozytensors() -> Vec<u8> {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor,
+        };
+
+        let d: u64 = 256;
+        let h: u64 = 128;
+        let ff: u64 = d * 3;
+        let in_ch: u64 = 128;
+        let joint: u64 = 256;
+        let t_dim: u64 = 256;
+
+        let specs: Vec<(&str, Vec<u64>)> = vec![
+            ("context_embedder.weight", vec![d, joint]),
+            ("double_stream_modulation_img.linear.weight", vec![6 * d, d]),
+            ("double_stream_modulation_txt.linear.weight", vec![6 * d, d]),
+            ("single_stream_modulation.linear.weight", vec![3 * d, d]),
+            ("time_guidance_embed.timestep_embedder.linear_1.weight", vec![d, t_dim]),
+            ("time_guidance_embed.timestep_embedder.linear_2.weight", vec![d, d]),
+            ("x_embedder.weight", vec![d, in_ch]),
+            ("norm_out.linear.weight", vec![2 * d, d]),
+            ("proj_out.weight", vec![in_ch, d]),
+            // Double block 0
+            ("transformer_blocks.0.attn.add_k_proj.weight", vec![d, d]),
+            ("transformer_blocks.0.attn.add_q_proj.weight", vec![d, d]),
+            ("transformer_blocks.0.attn.add_v_proj.weight", vec![d, d]),
+            ("transformer_blocks.0.attn.norm_added_k.weight", vec![h]),
+            ("transformer_blocks.0.attn.norm_added_q.weight", vec![h]),
+            ("transformer_blocks.0.attn.norm_k.weight", vec![h]),
+            ("transformer_blocks.0.attn.norm_q.weight", vec![h]),
+            ("transformer_blocks.0.attn.to_add_out.weight", vec![d, d]),
+            ("transformer_blocks.0.attn.to_k.weight", vec![d, d]),
+            ("transformer_blocks.0.attn.to_out.0.weight", vec![d, d]),
+            ("transformer_blocks.0.attn.to_q.weight", vec![d, d]),
+            ("transformer_blocks.0.attn.to_v.weight", vec![d, d]),
+            ("transformer_blocks.0.ff.linear_in.weight", vec![2 * ff, d]),
+            ("transformer_blocks.0.ff.linear_out.weight", vec![d, ff]),
+            ("transformer_blocks.0.ff_context.linear_in.weight", vec![2 * ff, d]),
+            ("transformer_blocks.0.ff_context.linear_out.weight", vec![d, ff]),
+            // Single block 0
+            ("single_transformer_blocks.0.attn.norm_k.weight", vec![h]),
+            ("single_transformer_blocks.0.attn.norm_q.weight", vec![h]),
+            ("single_transformer_blocks.0.attn.to_out.weight", vec![d, d + ff]),
+            ("single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight", vec![3 * d + 2 * ff, d]),
+        ];
+
+        let mut cursor = 0u64;
+        let mut tensors = Vec::with_capacity(specs.len());
+        for (key, shape) in specs {
+            cursor = align_chunk(cursor);
+            let dtype = Dtype::BF16;
+            let len = dtype.byte_len(&shape).unwrap();
+            tensors.push(Tensor {
+                key: key.to_owned(),
+                dtype,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: cursor,
+                    length: len,
+                }),
+            });
+            cursor += len;
+        }
+        cursor = align_chunk(cursor);
+        let chunk = ObjectRef {
+            sha256: "0".repeat(64),
+            length: cursor,
+        };
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "Flux2Transformer2DModel"),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+        header.to_cbor().unwrap()
+    }
+
+    /// Locate a pre-built `cozy` binary in the sibling Cargo target profile directory
+    /// (never shells out to `cargo build` inside a unit test).
+    fn find_prebuilt_gpu_worker() -> PathBuf {
+        let bin_name = if cfg!(windows) { "cozy.exe" } else { "cozy" };
+        let current = env::current_exe().expect("current_exe");
+        if let Some(profile_dir) = current.parent().and_then(Path::parent) {
+            let candidate = profile_dir.join(bin_name);
+            if is_executable_file(&candidate) {
+                return fs::canonicalize(&candidate).expect("canonicalize sibling cozy");
+            }
+        }
+        panic!(
+            "pre-built `{bin_name}` binary not found; build it first (`cargo build -p cozy --bin cozy`) \
+             before running this `--ignored` integration test"
+        );
+    }
+
+    /// End-to-end test spawning the REAL `gpu-worker` binary via `DeviceExecutor::spawn_owned`.
+    /// Run explicitly after building `gpu-worker`:
+    /// `cargo build --locked -p gpu-worker-program --bin gpu-worker && cargo test --locked -p cozy-runtime -- --ignored real_gpu_worker`
+    #[test]
+    #[ignore = "requires pre-built gpu-worker binary; run with --ignored after `cargo build -p gpu-worker-program --bin gpu-worker`"]
+    fn real_gpu_worker_zero_uv_ipc_lifecycle_and_native_catalog() {
+        use crate::{
+            catalog::Catalog,
+            child_launcher::ChildLauncher,
+            device_executor::{
+                Baseline, Binding, Command, DeviceExecutor, ExecutorConfig, Invoke, Load,
+                PrepareRequest, Start,
+            },
+            launch_identity::Seal,
+            published::publish_native_generation,
+        };
+        use executor_api::{Json, Release};
+        use serde_json::json;
+
+        let runtime_bin = find_prebuilt_gpu_worker();
+        let dir = tempfile::tempdir().unwrap();
+
+        let generations_root = dir.path().join("generations");
+        fs::create_dir_all(&generations_root).unwrap();
+        let identity = "0123456789abcdef0123456789abcdef";
+        let interface = json!({
+            "application": "flux_2.app:app",
+            "entrypoints": [{
+                "name": "generate",
+                "models": []
+            }]
+        });
+        let native = NativeExecutor::Strassen(runtime_bin);
+        publish_native_generation(
+            &generations_root,
+            identity,
+            "cozy-creator/flux-2",
+            "0.1.0",
+            &interface,
+            "sha256:native-test",
+            &native,
+        )
+        .expect("publish native generation with zero uv");
+
+        let catalog = Catalog::new(&generations_root).unwrap();
+        let held = catalog
+            .resolve(identity)
+            .expect("Catalog::resolve must accept native generation without python");
+
+        let seal_root = dir.path().join("seal");
+        let exec_root = dir.path().join("exec");
+        let socket = crate::device_executor::socket_path(&exec_root, "executor").unwrap();
+        let spool = dir.path().join("spool");
+        fs::create_dir_all(&spool).unwrap();
+
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, synthetic_flux2_cozytensors()).unwrap();
+
+        let seal = Seal::prepare(&seal_root, "testinc01", identity, "").unwrap();
+        let config = ExecutorConfig {
+            native,
+            root: exec_root,
+            socket,
+            environment: BTreeMap::new(),
+            seal,
+            generation_hold: Some(held.retention()),
+            cgroup_namespace: None,
+            ephemeral_logs: false,
+            sidecar_dir: None,
+            cuda_runtime: None,
+        };
+        let launcher = ChildLauncher::new().unwrap();
+        let mut saw_birth = false;
+        let mut executor = DeviceExecutor::spawn_owned(config, &launcher, |birth, _| {
+            assert!(birth.pid > 0);
+            saw_birth = true;
+            Ok(())
+        })
+        .expect("spawn real gpu-worker and complete Hello + SEALED_ENV_NAMES verification");
+        assert!(saw_birth);
+        assert!(executor.hello.runtime_version.starts_with("gpu-worker/"));
+        assert_eq!(executor.hello.releases, 1);
+        // cr-356: hello advertises previews only when frames are actually emitted.
+        assert_eq!(executor.hello.previews, 0);
+
+        // Start
+        let start = executor
+            .command(
+                &Command::Start(Start {
+                    devices: String::new(),
+                    application: held.record.application.clone(),
+                    package_interface: PathBuf::new(),
+                    call_interfaces: vec![],
+                    constructions: vec![],
+                    memo: None,
+                    gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+                    shared: false,
+                    display_limit: vec![],
+                    wasm_module: None,
+                    wasm_sha256: None,
+                }),
+                &mut Baseline,
+            )
+            .expect("Start command");
+        assert!(start.ok && start.quiescent);
+
+        // Load
+        let load_cmd = Command::Load(Box::new(Load {
+            construction: "c-native-1".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: String::new(),
+            models: vec![Binding {
+                snapshot: header_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            }],
+            attention_pin: String::new(),
+            store_leases: Vec::new(),
+        }));
+        let load = executor.command(&load_cmd, &mut Baseline).expect("Load command");
+        assert!(load.ok && !load.reused && load.quiescent && load.facts.is_some());
+
+        // PrepareRequest
+        let prep = executor
+            .command(
+                &Command::PrepareRequest(PrepareRequest {
+                    request_id: "req-native-1".into(),
+                    construction: "c-native-1".into(),
+                    entrypoint: "generate".into(),
+                    payload: Json(json!({ "width": 512, "height": 512, "steps": 4 })),
+                    attention_kernel: String::new(),
+                    bits: 8,
+                    input_metadata: BTreeMap::new(),
+                    project_scope: None,
+                }),
+                &mut Baseline,
+            )
+            .expect("PrepareRequest command");
+        assert!(prep.ok && prep.request_id == "req-native-1");
+
+        // Invoke
+        let invoke = executor
+            .command(
+                &Command::Invoke(Box::new(Invoke {
+                    tensorfs: None,
+                    max_output_bytes: 16 << 20,
+                    request_id: "req-native-1".into(),
+                    construction: "c-native-1".into(),
+                    entrypoint: "generate".into(),
+                    spool,
+                    deadline_s: None,
+                    attention_kernel: String::new(),
+                    attention_capture: String::new(),
+                    bits: 8,
+                    inputs: BTreeMap::new(),
+                    trees: BTreeMap::new(),
+                    sources: BTreeMap::new(),
+                    strengths: BTreeMap::new(),
+                    unbound: BTreeMap::new(),
+                    weights: BTreeMap::new(),
+                    destination: String::new(),
+                    actor: String::new(),
+                    operation: String::new(),
+                    family: String::new(),
+                    display_limit: vec![],
+                    scratch: None,
+                    store: None,
+                    target_devices: Vec::new(),
+                    project_scope: None,
+                    attempt_id: None,
+                    scope_id: None,
+                    worker_incarnation: 0,
+                    gpus: Vec::new(),
+                    group_generation: 0,
+                    vram_budget: None,
+                    host_ram_credit_bytes: None,
+                    nccl_bootstrap: None,
+                    store_leases: Vec::new(),
+                    resume_checkpoint: false,
+                })),
+                &mut Baseline,
+            )
+            .expect("Invoke command");
+        assert!(invoke.ok && invoke.quiescent && invoke.request_id == "req-native-1");
+        let outcome = invoke.outcome.expect("Invoke must return typed Outcome");
+        assert_eq!(outcome.terminal, "refused");
+        assert_eq!(outcome.code, "cuda_kernels_unavailable");
+        assert!(invoke.metrics.is_some());
+
+        // Persistent warm reuse across Load calls
+        let warm_load = executor
+            .command(&load_cmd, &mut Baseline)
+            .expect("warm Load command");
+        assert!(warm_load.ok && warm_load.reused);
+
+        // Release + clean Shutdown
+        assert!(executor.line().send(&Command::Release(Release {
+            constructions: vec!["c-native-1".into()],
+        })));
+        let _ended = executor.terminate().expect("clean native executor shutdown");
+    }
+
+    #[test]
+    fn promote_native_parent_entrypoint_models_binds_gpu_child_slots_for_moss_and_minimax_h3() {
+        use crate::published::{promote_native_parent_entrypoint_models, publish_native_generation};
+
+        // 1. Real `_/moss-image/generate@0.14.0` shape: CPU parent calling `text_to_image` + `edit` + `depth`.
+        let moss_interface = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "application": "moss_image:app",
+            "entrypoints": [
+                {
+                    "name": "generate",
+                    "accelerator": false,
+                    "models": [],
+                    "calls": [
+                        {
+                            "package": "_/moss-image",
+                            "function": "edit",
+                            "models": [{ "path": "edit.models.model", "class": "MossEdit", "default": "chinoll/moss-image-edit@0.1.0" }]
+                        },
+                        {
+                            "package": "_/moss-image",
+                            "function": "text_to_image",
+                            "models": [
+                                { "path": "text_to_image.models.model", "class": "MossImage", "default": "openmoss-team/moss-image@0.1.0" },
+                                { "path": "text_to_image.models.text_encoder", "class": "MossTE", "default": "pottokao/moss-image-text-encoder-heretic@0.1.0" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "name": "text_to_image",
+                    "internal": true,
+                    "models": [
+                        {
+                            "path": "text_to_image.models.model",
+                            "class": "MossImage",
+                            "default": "openmoss-team/moss-image@0.1.0",
+                            "components": ["transformer", "vae"],
+                            "encoded_leaves": "accept"
+                        },
+                        {
+                            "path": "text_to_image.models.text_encoder",
+                            "class": "MossTE",
+                            "default": "pottokao/moss-image-text-encoder-heretic@0.1.0",
+                            "components": ["text_encoder"]
+                        }
+                    ]
+                },
+                {
+                    "name": "edit",
+                    "internal": true,
+                    "models": [
+                        {
+                            "path": "edit.models.model",
+                            "class": "MossEdit",
+                            "default": "chinoll/moss-image-edit@0.1.0",
+                            "components": ["transformer", "vae"]
+                        }
+                    ]
+                }
+            ]
+        });
+        let promoted_moss = promote_native_parent_entrypoint_models("_/moss-image", &moss_interface);
+        let gen = api::interface::entrypoint(&promoted_moss, "generate").unwrap();
+        assert!(!api::interface::cpu(gen), "promoted native parent must run on GPU");
+        let gen_models = api::interface::models(gen);
+        assert_eq!(gen_models.len(), 3);
+        // Primary `text_to_image` slots come first and stay eager (not on_demand).
+        assert_eq!(gen_models[0]["path"], "generate.models.model");
+        assert_eq!(gen_models[0]["source_path"], "text_to_image.models.model");
+        assert_eq!(gen_models[0]["default"], "openmoss-team/moss-image@0.1.0");
+        assert_ne!(gen_models[0]["on_demand"], true);
+        assert_eq!(gen_models[1]["path"], "generate.models.text_encoder");
+        assert_ne!(gen_models[1]["on_demand"], true);
+        // Secondary `edit` slot is disambiguated and marked `on_demand: true` so plain T2I doesn't download it.
+        assert_eq!(gen_models[2]["path"], "generate.models.edit_model");
+        assert_eq!(gen_models[2]["default"], "chinoll/moss-image-edit@0.1.0");
+        assert_eq!(gen_models[2]["on_demand"], true);
+
+        // 2. Real `_/minimax-h3/upscale@0.17.0` + `generate` shape: CPU parents calling
+        //    `regenerate_shot` (same package) + `acme/upscaler/upscale` (not built in: ignored!).
+        let h3_interface = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "application": "h3:app",
+            "entrypoints": [
+                {
+                    "name": "upscale",
+                    "accelerator": false,
+                    "models": [],
+                    "calls": [
+                        {
+                            "package": "acme/upscaler",
+                            "function": "upscale",
+                            "models": [{ "path": "upscale.models.model", "class": "SeedVR2", "default": "numz/seedvr2@0.1.0" }]
+                        },
+                        {
+                            "package": "_/minimax-h3",
+                            "function": "regenerate_shot",
+                            "models": []
+                        }
+                    ]
+                },
+                {
+                    "name": "generate",
+                    "accelerator": false,
+                    "models": [],
+                    "calls": [
+                        { "package": "_/minimax-h3", "function": "ref2va_segment", "models": [] },
+                        { "package": "_/minimax-h3", "function": "fl2va_segment", "models": [] },
+                        { "package": "_/minimax-h3", "function": "regenerate_shot", "models": [] }
+                    ]
+                },
+                {
+                    "name": "fl2va_segment",
+                    "internal": true,
+                    "models": [
+                        { "path": "fl2va_segment.models.base_model", "class": "H3TurboBase", "default": "minimaxai/minimax-h3@0.1.0", "components": ["transformer", "text_encoder", "vae", "audio_vae"] }
+                    ]
+                },
+                {
+                    "name": "ref2va_segment",
+                    "internal": true,
+                    "models": [
+                        { "path": "ref2va_segment.models.base_model", "class": "H3TurboBase", "default": "minimaxai/minimax-h3@0.1.0", "components": ["transformer_ref", "text_encoder", "vae", "audio_vae"] }
+                    ]
+                },
+                {
+                    "name": "regenerate_shot",
+                    "internal": true,
+                    "models": [
+                        { "path": "regenerate_shot.models.base_model", "class": "H3TurboBase", "default": "minimaxai/minimax-h3@0.1.0", "components": ["transformer", "text_encoder", "vae", "audio_vae"] },
+                        { "path": "regenerate_shot.models.regenerate_lora", "class": "H3RegenerateLoRA", "default": "efficient-large-model/open-h3-regenerate-2k@0.1.0", "components": ["fl2va_regenerate"] },
+                        { "path": "regenerate_shot.models.latent_upscaler", "class": "H3LatentUpscaler", "default": "lbh-123-ai/h3-latent-upscaler@0.1.0", "components": ["upscaler"] }
+                    ]
+                }
+            ]
+        });
+
+        // Verify `publish_native_generation` applies promotion automatically for Strassen.
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("gpu-worker");
+        make_fake_exec(&fake_bin);
+        let gen_id = "0123456789abcdef0123456789abcdef";
+        publish_native_generation(
+            dir.path(),
+            gen_id,
+            "_/minimax-h3",
+            "0.17.0",
+            &h3_interface,
+            "sha256:test",
+            &NativeExecutor::Strassen(fake_bin),
+        )
+        .unwrap();
+        let catalog = crate::catalog::Catalog::new(dir.path()).unwrap();
+        let held = catalog.resolve(gen_id).unwrap();
+        let up = api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
+        assert!(!api::interface::cpu(up));
+        let up_models = api::interface::models(up);
+        assert_eq!(up_models.len(), 3, "upscale must promote all 3 regenerate_shot slots and ignore a package that isn't built in");
+        assert_eq!(up_models[0]["path"], "upscale.models.base_model");
+        assert_eq!(up_models[1]["path"], "upscale.models.regenerate_lora");
+        assert_eq!(up_models[2]["path"], "upscale.models.latent_upscaler");
+        assert!(up_models.iter().all(|m| m["on_demand"] != true));
+
+        let gen_h3 = api::interface::entrypoint(&held.record.interface, "generate").unwrap();
+        assert!(!api::interface::cpu(gen_h3));
+        let gen_h3_models = api::interface::models(gen_h3);
+        assert_eq!(gen_h3_models.len(), 3, "base_model deduplicated; regenerate_lora & latent_upscaler added on_demand");
+        assert_eq!(gen_h3_models[0]["path"], "generate.models.base_model");
+        assert_ne!(gen_h3_models[0]["on_demand"], true);
+        assert_eq!(gen_h3_models[1]["path"], "generate.models.regenerate_lora");
+        assert_eq!(gen_h3_models[1]["on_demand"], true);
+        assert_eq!(gen_h3_models[2]["path"], "generate.models.latent_upscaler");
+        assert_eq!(gen_h3_models[2]["on_demand"], true);
+    }
+
+    #[test]
+    fn promote_native_parent_merges_gpu_children_when_parent_declares_optional_slots_and_cycles() {
+        use crate::published::promote_native_parent_entrypoint_models;
+
+        // 1. Real embedded `_/minimax-h3` builtin: `edit` is `accelerator: false` with 5 parent
+        //    LoRA `weights: true` slots and `calls: [fl2va_segment(needs="false"), ref2va_segment(needs="true")]`.
+        let h3_builtin =
+            api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
+        let promoted_h3 =
+            promote_native_parent_entrypoint_models("_/minimax-h3", &h3_builtin.interface_value());
+        let h3_edit = api::interface::entrypoint(&promoted_h3, "edit").unwrap();
+        assert!(!api::interface::cpu(h3_edit), "minimax-h3/edit must be promoted to GPU");
+        let edit_models = api::interface::models(h3_edit);
+        for parent_slot in [
+            "character_swap",
+            "head_swap",
+            "style_transfer",
+            "vfx_edit",
+            "motion_transfer",
+        ] {
+            assert!(
+                edit_models
+                    .iter()
+                    .any(|m| m["path"] == format!("edit.models.{parent_slot}") && m["weights"] == true),
+                "minimax-h3/edit must preserve parent slot {parent_slot}"
+            );
+        }
+        // `ref2va_segment` (needs="true") must be promoted ahead of `fl2va_segment` (needs="false").
+        let edit_base = edit_models
+            .iter()
+            .find(|m| m["path"] == "edit.models.base_model")
+            .expect("edit must promote base_model");
+        assert_eq!(edit_base["source_path"], "ref2va_segment.models.base_model");
+        assert_ne!(edit_base["on_demand"], true);
+        assert!(api::interface::cpu(
+            api::interface::entrypoint(&promoted_h3, "quantize").unwrap()
+        ));
+
+        // 2. Transitive cycle protection + parent slot name collision (no clobber!).
+        let cyclic = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "application": "cyclic:app",
+            "entrypoints": [
+                {
+                    "name": "parent",
+                    "accelerator": false,
+                    "models": [
+                        { "path": "parent.models.model", "class": "Model", "default": "org/parent-lora@0.1.0", "weights": true }
+                    ],
+                    "calls": [
+                        { "package": "cyclic", "function": "mid_cpu" }
+                    ]
+                },
+                {
+                    "name": "mid_cpu",
+                    "accelerator": false,
+                    "internal": true,
+                    "models": [],
+                    "calls": [
+                        { "package": "cyclic", "function": "parent" },
+                        { "package": "cyclic", "function": "leaf_gpu" }
+                    ]
+                },
+                {
+                    "name": "leaf_gpu",
+                    "internal": true,
+                    "models": [
+                        { "path": "leaf_gpu.models.model", "class": "LeafDit", "default": "org/leaf-dit@0.1.0" },
+                        { "path": "leaf_gpu.models.text_encoder", "class": "LeafTe", "default": "org/leaf-te@0.1.0" }
+                    ]
+                }
+            ]
+        });
+        let promoted_cyclic = promote_native_parent_entrypoint_models("_/cyclic", &cyclic);
+        let parent = api::interface::entrypoint(&promoted_cyclic, "parent").unwrap();
+        assert!(!api::interface::cpu(parent));
+        let p_models = api::interface::models(parent);
+        assert_eq!(p_models.len(), 3);
+        // Existing parent `model` slot MUST remain intact (not clobbered).
+        assert_eq!(p_models[0]["path"], "parent.models.model");
+        assert_eq!(p_models[0]["default"], "org/parent-lora@0.1.0");
+        assert_eq!(p_models[0]["weights"], true);
+        // Child `model` slot disambiguated to `leaf_gpu_model`, `text_encoder` promoted directly.
+        assert_eq!(p_models[1]["path"], "parent.models.leaf_gpu_model");
+        assert_eq!(p_models[1]["default"], "org/leaf-dit@0.1.0");
+        assert_eq!(p_models[2]["path"], "parent.models.text_encoder");
+    }
+
+    #[test]
+    fn native_strassen_caps_multi_gpu_group_degree_to_one_on_multi_gpu_host() {
+        use crate::published::publish_native_generation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(tensorfs::store::Store::shared(dir.path().join("store")).unwrap());
+        let gpu_cfg: crate::gpu_service::GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "0,1" })).unwrap();
+        let pool = crate::gpu_service::Pool::new(&dir.path().join("pool"), gpu_cfg, store)
+            .expect("2-GPU pool init");
+
+        let fake_runtime = dir.path().join("gpu-worker");
+        make_fake_exec(&fake_runtime);
+
+        // Publish real `_/minimax-h3` under `NativeExecutor::Strassen`.
+        // Static JSON `sequence_parallel.degrees` claims are removed and ignored; Engine keeps
+        // constructed models single-GPU (`degree = 1`, `widths = [1]`) until `Hello::parallel_capabilities`
+        // advertises real multi-rank execution.
+        let h3_builtin =
+            api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
+        let gens_dir = dir.path().join("gens");
+        let h3_gen_id = "11111111111111111111111111111111";
+        publish_native_generation(
+            &gens_dir,
+            h3_gen_id,
+            "_/minimax-h3",
+            "0.17.0",
+            &h3_builtin.interface_value(),
+            "sha256:h3",
+            &NativeExecutor::Strassen(fake_runtime.clone()),
+        )
+        .unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let h3_held = catalog.resolve(h3_gen_id).unwrap();
+        let upscale_entry =
+            api::interface::entrypoint(&h3_held.record.interface, "upscale").unwrap();
+
+        // On a 2-GPU host, constructed models schedule strictly single-GPU (`[1]`):
+        assert_eq!(h3_held.record.groups(2), vec![1]);
+        assert_eq!(pool.degree_for(upscale_entry, Some(&h3_held.record), 0), 1);
+        assert_eq!(pool.degree_for(upscale_entry, Some(&h3_held.record), 2), 1);
+        assert_eq!(pool.widths(upscale_entry, &h3_held.record, 0), vec![1]);
+
+        // Also verify `_/qwen-image-2/generate` schedules strictly single-GPU (`[1]`).
+        let qwen_builtin =
+            api::builtins::find_by_application("qwen_image_2:app").expect("qwen-image-2 builtin present");
+        let qwen_gen_id = "22222222222222222222222222222222";
+        publish_native_generation(
+            &gens_dir,
+            qwen_gen_id,
+            "_/qwen-image-2",
+            "0.17.0",
+            &qwen_builtin.interface_value(),
+            "sha256:qwen",
+            &NativeExecutor::Strassen(fake_runtime),
+        )
+        .unwrap();
+        let qwen_held = catalog.resolve(qwen_gen_id).unwrap();
+        let qwen_gen_entry =
+            api::interface::entrypoint(&qwen_held.record.interface, "generate").unwrap();
+        assert_eq!(qwen_held.record.groups(2), vec![1]);
+        assert_eq!(pool.degree_for(qwen_gen_entry, Some(&qwen_held.record), 0), 1);
+        assert_eq!(pool.widths(qwen_gen_entry, &qwen_held.record, 0), vec![1]);
+
+        // Even non-Strassen records stay single-GPU without runtime-advertised capabilities.
+        let mut multi_gpu_record = (*h3_held.record).clone();
+        multi_gpu_record.native_executor = None;
+        assert_eq!(pool.degree_for(upscale_entry, Some(&multi_gpu_record), 0), 1);
+        assert_eq!(pool.widths(upscale_entry, &multi_gpu_record, 0), vec![1]);
+    }
+}

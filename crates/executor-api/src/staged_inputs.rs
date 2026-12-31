@@ -1,6 +1,6 @@
 //! Allowlist of staged run inputs built strictly from `Invoke.inputs`.
 //!
-//! Shared across native `cozy-runtime` apps, the WASM plugin host, and the `llm` VLM app
+//! Shared across native `gpu-worker` apps, the WASM plugin host, and the `llm` VLM app
 //! (`cr-359`): maps a declared field key or `sha256:<64-hex>` digest to the read-only file
 //! Engine materialized for this run, with no raw filesystem fallback, no TensorFS store lookup,
 //! and no environment variable read.

@@ -1244,7 +1244,7 @@ machine?: string | null, };
  */
 export type Environment = { installation: string, package: string, release: string, hub: string,
 /**
- * The cozy-runtime installed in it: the machine's, or a newer one its package needs.
+ * The gpu-worker installed in it: the machine's, or a newer one its package needs.
  */
 runtime: string,
 /**
@@ -3153,7 +3153,7 @@ export type PackageSource = "builtin" | "wasm";
 export type PeerTier = "compute" | "vault_peer" | "unknown";
 
 /**
- * Pick up from here: a take, by mention, and the frame its new part starts at. Never written to its box; the take it makes records it.
+ * Pick up from here: a take, by mention, and the frame its new part starts at: one render's own, or a draft's, as its `pickup`. The take it makes records it.
  */
 export type Pickup = {
 /**
@@ -4851,7 +4851,11 @@ min?: number | null, max?: number | null,
 /**
  * The most of a length that's made in several goes once it's over `max`, which is what one makes (`Tool::any_length`).
  */
-longest?: number | null, step?: number | null,
+longest?: number | null,
+/**
+ * The seconds that each of those goes after the first adds at most.
+ */
+adds?: number | null, step?: number | null,
 /**
  * What a number counts: `s`.
  */
