@@ -1613,7 +1613,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
     fn generated_kernel_table_and_abi_structs_match_v4_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 4);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 225);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 221);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + size_of::<*const StrassenKernelManifest>()

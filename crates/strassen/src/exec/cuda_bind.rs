@@ -1548,7 +1548,7 @@ fn check_operands(
             let ggml = packed_experts.as_ref().is_some_and(|pe| pe.up_proj.encoding.is_ggml());
             let int8 = packed_experts.as_ref().filter(|pe| pe.is_int8());
             ensure(pick_bias.is_none() || ggml || int8.is_some(), || "a bias for the choice of experts needs them in 8 bits or fewer".to_owned())?;
-            ensure(int8.is_some() == (*act == FfnAct::SwiGlu7), || format!("{act:?} and these experts have no kernel together"))?;
+            ensure(int8.is_some() == (*act == crate::exec::graph::FfnAct::SwiGlu7), || format!("{act:?} and these experts have no kernel together"))?;
             if let Some(pe) = int8 {
                 let parts = [(pe.gate_proj.as_ref(), *hidden, dim), (Some(&pe.up_proj), *hidden, dim), (Some(&pe.down_proj), dim, *hidden)];
                 for (weight, rows, cols) in parts {

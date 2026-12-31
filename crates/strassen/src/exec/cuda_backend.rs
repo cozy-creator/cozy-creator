@@ -49,13 +49,13 @@ use crate::exec::executor::{
     export_bound_outputs, outputs_leave, refuse_away_from_its_place, release_exported_device_outputs,
 };
 use crate::exec::graph::{
-    AttentionMask, AttnBiasKind, AttnSegKind, CausalPadding, DType, ElementwiseOp, FfnAct,
-    FramesBefore, GGML_WEIGHT_TAIL_BYTES, GateMode, GraphFingerprint, Layout, MoeExpertWeights,
+    AttentionMask, AttnBiasKind, AttnSegKind, CausalPadding, DType, ElementwiseOp,
+    FramesBefore, GGML_WEIGHT_TAIL_BYTES, GateMode, GraphFingerprint, Layout,
     NodeId, NormKind, Nvfp4ScaleOrder, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, SlotId, TensorDesc,
     ValId, WeightEncoding, WeightRef, causal_conv3d_shapes, nvfp4_scale_bytes, staged_bytes,
 };
 #[cfg(feature = "cuda")]
-use crate::exec::graph::{Router, RouterScore};
+use crate::exec::graph::{FfnAct, MoeExpertWeights, Router, RouterScore};
 #[cfg(feature = "cuda")]
 use crate::exec::graphlets::{
     CapturedGraphlet, GraphletCache, GraphletKey, ScheduleSegment, digest_pinned_vas,
