@@ -306,6 +306,26 @@ fn without(words: &str, slots: &[&str]) -> String {
     }).trim().to_owned()
 }
 
+/// Whether box `held` has a full text.
+fn in_full(held: Option<&Boxed>) -> bool {
+    held.and_then(|held| held.get(format::ENHANCED)?.as_object()).is_some_and(|full| !full.is_empty())
+}
+
+/// `words` with what `was` says of where the shot begins, goes on from or ends, unless they say so themselves.
+fn with_slots(words: &str, was: &str) -> String {
+    let slot = |inner: &str| match graph::mention(inner)?.slot_key()?.as_str() {
+        "pickup" | "first_frame" => Some("start"),
+        "last_frame" => Some("end"),
+        _ => None,
+    };
+    let says: Vec<&str> = graph::mentions(words).into_iter().filter_map(slot).collect();
+    let kept = graph::mentions(was).into_iter().filter(|inner| slot(inner).is_some_and(|slot| !says.contains(&slot)));
+    kept.fold(words.to_owned(), |words, inner| match graph::mention(inner) {
+        Some(read) => slotted(&words, read.name, &format!("<{inner}>")),
+        None => words,
+    })
+}
+
 /// `words` with box `name` named once, for what `slot` says of it: where they name it plainly already, else before them. Named twice, it would be sent
 /// twice, as what the shot begins on and as somebody in it.
 fn slotted(words: &str, name: &str, slot: &str) -> String {
@@ -589,9 +609,13 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         // Given again as they were first written, they lack only what this function has put into them since.
         let plain = |words: &str| without(words, &["pickup", "first_frame", "last_frame"]);
         if let Some(prompt) = shot.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty() && said.is_none_or(|said| plain(said) != plain(prompt))) {
+            let own = || history::last_by(folder, &name, Some(&words.field)).is_some_and(|by| by.via == history::CHAT);
             match said {
+                // Its own words, which no full text stands for or a new one comes with: what they follow and begin on is kept.
+                Some(said) if own() && (shot.expanded.is_some() || !in_full(there)) => drop(block.insert(words.field.clone(), with_slots(prompt, said).into())),
+                Some(_) if own() => notes.push(format!("{name}'s words stay as they are, as its full text is written for them. edit changes them.")),
                 Some(_) => {
-                    notes.push(format!("{name}'s words stay as they are, in full too. edit changes them."));
+                    notes.push(format!("{name}'s words stay as they are: the person changed them. Read them with read_box, and give its `expanded` for them, without a `prompt`."));
                     stays = true;
                 }
                 None => drop(block.insert(words.field.clone(), prompt.into())),
@@ -654,8 +678,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         let carried = if shot.follows == Some(Follows::GoesOn) { CARRIED_S } else { 0.0 };
         let most = length.longest.filter(|_| carried == 0.0).or(length.max).unwrap_or(f64::MAX) - carried;
         let seconds = shot.seconds.filter(|seconds| *seconds > 0.0).or(there.is_none().then_some(USUAL_S)).map(|seconds| {
-            // What its model makes in one go isn't made longer than that.
-            let most = length.max.map(|max| max - carried).filter(|most| fit > 1.0 && seconds <= *most).unwrap_or(f64::MAX);
+            // Made longer only as far as its model makes it in one go.
+            let most = length.max.filter(|_| fit > 1.0).map_or(f64::MAX, |max| seconds.max(max - carried));
             if fit == 1.0 || elsewhere(&name) { seconds } else { ((seconds * fit * 10.0).round() / 10.0).min(most) }
         });
         if seconds.is_some_and(|seconds| seconds > most) {
@@ -831,7 +855,11 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
             each.push(format!("{} {:.1}", shows(clip), frames as f64 / fps));
             end += gap + frames;
         }
-        let mend = if length < want { "Add shots, or make some longer" } else { "Leave shots out, or make some shorter" };
+        let mend = match length < want {
+            true if fit > 1.0 => format!("None of them gets longer in one go: add shots that last {:.0} seconds together", want - length),
+            true => "Add shots, or make some longer".to_owned(),
+            false => "Leave shots out, or make some shorter".to_owned(),
+        };
         notes.push(format!("The film lasts {length:.1} seconds and not {want}: {}. {mend}.", each.join(", ")));
     }
     let others: Vec<Clip> = others.iter().map(|clip| if elsewhere(shows(clip)) { stays(clip) } else { clip.clone() }).collect();
@@ -873,7 +901,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     }
     // Which shots have still to be written in full.
     if !set.is_empty() {
-        let full = |name: &str| expanded.iter().any(|(held, ..)| name_key(held) == name_key(name)) || written.get(name).and_then(|held| held.get(format::ENHANCED)?.as_object()).is_some_and(|held| !held.is_empty());
+        let full = |name: &str| expanded.iter().any(|(held, ..)| name_key(held) == name_key(name)) || in_full(written.get(name));
         let shot = |name: &str| nodes.contains_key(name) || written.get(name).is_some_and(|held| held.get("tool").is_some() && kind_of(held, lock, folder) == "video");
         let left: Vec<&str> = played.iter().map(String::as_str).filter(|name| shot(name) && !full(name)).collect();
         if !left.is_empty() {

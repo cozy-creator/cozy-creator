@@ -45,7 +45,7 @@ use crate::api::{Api, Refusal, parse};
 /// The metadata key that turns a video.
 const ORBIT: &str = "orbit";
 /// `By::via` of a chat's edits.
-const CHAT: &str = "chat";
+pub(super) const CHAT: &str = "chat";
 /// History scope for canvas-level operations (create, delete, move, resize, rename, multi-node).
 pub(super) const SCOPE_CANVAS: &str = "canvas";
 /// How many entries a project keeps per scope.

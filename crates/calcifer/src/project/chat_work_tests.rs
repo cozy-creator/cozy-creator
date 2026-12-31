@@ -2389,7 +2389,7 @@ fn a_film_changed_in_part_keeps_the_rest() {
         // A plan leaves the words of a shot that's there. `edit` finds the shot by them, also by the film's name.
         let edit = |old: &str| ("edit", json!({"name": "Storm", "old_string": old, "new_string": "Sun"}));
         let did = chat.does("Sun on the quay", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Sun.", 6.0)]})), edit("Fog"), edit("."), edit("Snow")]).await;
-        assert!(did[0].output.contains("Quay's words stay as they are, in full too. edit changes them.") && did[1].failed && did[2].output.contains("several shots of Storm: Quay, Crane"), "{did:?}");
+        assert!(did[0].output.contains("Quay's words stay as they are: the person changed them.") && did[1].failed && did[2].output.contains("several shots of Storm: Quay, Crane"), "{did:?}");
         assert_eq!((did[3].failed, chat.field("Quay", "prompt")), (false, json!("Sun.")), "{did:?}");
         for (way, words) in [("undo", "Snow."), ("redo", "Sun.")] {
             assert_eq!(chat.asks(reqwest::Method::POST, &format!("history/{way}"), json!({})).await.0, 200);
@@ -2464,6 +2464,32 @@ fn a_shot_says_how_it_follows() {
         let even = chat.does("Half a minute", &[("plan_timeline", json!({"name": "Even", "length_s": 43.5, "shots": [made("One", "A lamp.", json!({"seconds": 14})), made("Two", "A door.", json!({"seconds": 10})), made("Three", "She leaves.", json!({"seconds": 9, "follows": "goes_on"}))]}))]).await;
         assert!(!even[0].failed && even[0].output.contains("so each was made longer") && !even[0].output.contains("The film lasts"), "{even:?}");
         assert!(chat.field("One", "duration_s").as_f64() == Some(15.0) && chat.field("Three", "duration_s").as_f64().unwrap() <= 14.0, "{even:?}");
+        // Where that isn't enough, it's said how much more has to be shown, and asked for twice it comes to the same.
+        let three = json!([made("Low", "A quay.", json!({"seconds": 14})), made("Long", "A crane.", json!({"seconds": 16})), made("High", "A roof.", json!({"seconds": 10}))]);
+        let film = json!([{"clip": "Low", "seconds": 14}, {"clip": "Long", "seconds": 16}, {"clip": "High", "seconds": 10}]);
+        let lasts = |chat: &Chat| ["Low", "Long", "High"].map(|name| chat.field(name, "duration_s").as_f64().unwrap());
+        for call in [json!({"name": "Fifty", "length_s": 50, "shots": three}), json!({"name": "Fifty", "length_s": 50, "film": film})] {
+            let fifty = chat.does("Fifty seconds", &[("plan_timeline", call)]).await;
+            assert!(!fifty[0].failed && fifty[0].output.contains("The film lasts 46.0 seconds and not 50") && fifty[0].output.contains("add shots that last 4 seconds together"), "{fifty:?}");
+            assert_eq!(lasts(&chat), [15.0, 16.0, 15.0]);
+        }
+        let more = chat.does("One more", &[("plan_timeline", json!({"name": "Fifty", "length_s": 50, "shots": [made("Sea", "The sea.", json!({"seconds": 4}))]}))]).await;
+        assert!(!more[0].failed && more[0].output.contains("\"length_s\":50.0") && lasts(&chat) == [15.0, 16.0, 15.0], "{more:?}");
+        // Given in other words with its full text, a shot has both, and still begins where it did. Without one, its words stay by the text that's there.
+        let gate = |words: &str, more: Value| ("plan_timeline", json!({"name": "Fifty", "shots": [made("Low", words, more)]}));
+        let said = chat.does("In full", &[
+            gate("A quay.", json!({"picture": "shot_2"})),
+            gate("A quay, <shot_1> on it.", json!({"expanded": "summary:\nShe stands on the quay, <shot_1>."})),
+            gate("Something else.", json!({})),
+            ("read_box", json!({"name": "Low"})),
+        ]).await;
+        assert_eq!((chat.field("Low", "prompt"), full(&chat, "Low").as_deref()), (json!("<first-frame:shot_2> A quay, <shot_1> on it."), Some("summary:\nShe stands on the quay, <shot_1>.")), "{said:?}");
+        assert!(said[2].output.contains("as its full text is written for them"), "{said:?}");
+        // What a person wrote there stays, and no text for other words is sent in its place.
+        chat.edits("Low", json!({"fields": {"prompt": "A quay in the snow."}})).await;
+        let theirs = chat.does("Again", &[gate("A quay in the sun.", json!({"expanded": "summary:\nSun."})), ("read_box", json!({"name": "Low"}))]).await;
+        assert!(theirs[0].output.contains("the person changed them. Read them with read_box"), "{theirs:?}");
+        assert_eq!((chat.field("Low", "prompt"), full(&chat, "Low")), (json!("A quay in the snow."), None));
         // A shot may be written before its picture is made, and the film before a shot of it.
         let early = chat.does("Another end", &[("plan_timeline", json!({"name": "Early", "shots": [made("Gate", "A gate.", json!({"picture": "Gate_wide"}))], "film": [{"clip": "Gate"}, {"clip": "Later"}]}))]).await;
         assert!(!early[0].failed && early[0].output.contains("no image box called Gate_wide") && early[0].output.contains("leaves out Later"), "{early:?}");
