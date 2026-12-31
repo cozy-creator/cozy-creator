@@ -104,6 +104,11 @@ impl Look {
         if self.give() == Give::Empty { UNSURE } else { SURE }
     }
 
+    /// Its seconds in a film of `ends`: less than 0 is before the film's end.
+    fn of_film(&mut self, ends: f64) {
+        if self.from_s < 0.0 { self.from_s = (ends + self.from_s).max(0.0) }
+    }
+
     fn covers(&self, at: f64) -> bool {
         at >= self.from_s && self.until_s.is_none_or(|until| at < until)
     }
@@ -386,11 +391,12 @@ async fn called(req: &mut Request<'_>, looks: &str) -> Result<String> {
     Ok(answer.name.trim().to_lowercase())
 }
 
-async fn see(req: &mut Request<'_>, input: &FindInVideoInput, look: &[Look]) -> Result<Seen> {
+async fn see(req: &mut Request<'_>, input: &FindInVideoInput, look: &mut [Look]) -> Result<Seen> {
     let staged = strassen_model::staged_media_digest(&input.video);
     let path = input.video.resolved().and_then(|video| video.path()).ok_or_else(|| invalid("The video isn't here."))?;
     let times = strassen_media::Mp4Reader::video_frame_times(path).map_err(invalid)?;
     let ends = times.last().map_or(0.0, |last| last + 1e-3);
+    look.iter_mut().for_each(|one| one.of_film(ends));
     let at_s = moments(look, ends);
     if at_s.is_empty() {
         return Err(invalid("The video has nothing in the seconds asked for."));
@@ -463,7 +469,7 @@ pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Resu
         let looks = one.looks.as_deref().ok_or_else(|| invalid("Say what to look for, by a name or a description."))?;
         (one.give, one.what, one.told) = (Some(one.give()), vec![called(req, looks).await?], true);
     }
-    let seen = see(req, &input, &look).await?;
+    let seen = see(req, &input, &mut look).await?;
     let mut chosen = vec![];
     // All questions first: what cuts out may need the memory that the language model is in.
     for (of, one) in look.iter().enumerate() {
@@ -619,6 +625,9 @@ mod tests {
     #[test]
     fn it_looks_where_they_were_and_nowhere_else() {
         assert_eq!(moments(&[look(0.0, 0.5)], 60.0), [0.125, 0.375]);
+        let mut last = look(-2.0, 60.0);
+        last.of_film(5.0);
+        assert!(moments(&[last], 5.0).iter().all(|at| (3.0..5.0).contains(at)), "the last two seconds");
         assert!(moments(&[look(5.0, 5.0)], 60.0).is_empty() && moments(&[look(9.0, 12.0)], 8.0).is_empty());
         let two = moments(&[look(24.0, 36.0), look(0.0, 12.0), look(6.0, 12.0)], 60.0);
         assert_eq!((two.len(), moments(&[look(0.0, 5.0)], 60.0).len(), moments(&[look(0.0, 60.0)], 60.0).len()), (48, LEAST, MOST));
