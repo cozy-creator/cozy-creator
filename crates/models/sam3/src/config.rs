@@ -5,18 +5,18 @@ use strassen::prelude::DType;
 use tensorfs::format::Component;
 
 /// The side of the picture that the network reads, and of the square that one token stands for.
-pub const SIDE: usize = 1008;
-pub const PATCH: usize = 14;
+pub(crate) const SIDE: usize = 1008;
+pub(crate) const PATCH: usize = 14;
 /// Tokens along a side, and along a window's.
-pub const GRID: usize = SIDE / PATCH;
-pub const WINDOW: usize = 24;
+pub(crate) const GRID: usize = SIDE / PATCH;
+pub(crate) const WINDOW: usize = 24;
 /// Width and heads of everything behind the picture's own network.
-pub const WIDTH: usize = 256;
-pub const HEADS: usize = 8;
+pub(crate) const WIDTH: usize = 256;
+pub(crate) const HEADS: usize = 8;
 /// How many things it can find at once.
-pub const QUERIES: usize = 200;
+pub(crate) const QUERIES: usize = 200;
 /// The most tokens of a name, with one at its beginning and one at its end.
-pub const WORDS: usize = 32;
+pub(crate) const WORDS: usize = 32;
 
 /// How many layers each part has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
