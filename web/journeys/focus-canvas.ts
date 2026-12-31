@@ -793,10 +793,11 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
     // A new project has the assistant's chat open, at the top of the references' column.
     for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
       await apart(size)
-      const [chat, refs, frame] = (await Promise.all([page.locator(".assistant"), focus.locator(".focus-references"), focus.locator(".focus-frame")].map((one) => one.boundingBox()))) as { x: number; y: number; width: number; height: number }[]
+      const [chat, refs, card] = (await Promise.all([page.locator(".assistant"), focus.locator(".focus-references"), focus.locator(".focus-card")].map((one) => one.boundingBox()))) as { x: number; y: number; width: number; height: number }[]
       expect([refs!.x, refs!.width]).toEqual([chat!.x, chat!.width])
       expect(refs!.y - (chat!.y + chat!.height)).toBeCloseTo(16, 1)
-      expect(Math.abs(chat!.y + chat!.height - (frame!.y + frame!.height)), "it ends level with the picture").toBeLessThan(2)
+      expect(Math.abs(refs!.y + refs!.height - (card!.y + card!.height)), "the two fill the column").toBeLessThan(2)
+      expect(chat!.height, "most of it is the chat's").toBeGreaterThan(card!.height * 0.55)
       await shots.snap(page, `draft_chat_${size.width}`)
     }
     await page.getByRole("button", { name: "Hide the assistant" }).click()
@@ -883,6 +884,8 @@ test("one more of an older take is asked for with its own words, a double click 
     page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/runs")) runs.add(request.headers()["idempotency-key"] ?? request.postData()) })
     await page.goto(`${scratch.url}/nodes/boat`)
     const focus = page.locator('section.focus-viewport[data-focused-asset="boat"]')
+    // Beside the open chat the width would be the limit, where a draft of the model's own shape is as wide as its take and not as high.
+    await page.getByRole("button", { name: "Hide the assistant" }).click()
     const tile = (number: number) => focus.locator(`.take[data-take="${number}"]`)
     const render = focus.getByRole("button", { name: "Render", exact: true })
     const stop = focus.getByRole("button", { name: "Stop", exact: true })

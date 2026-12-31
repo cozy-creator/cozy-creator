@@ -889,6 +889,12 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   const [playAt, setPlayAt] = useState<HTMLElement | null>(null)
   const picked = selected === null ? undefined : clips[selected]
   const pickedSaid = picked && (picked.name ?? named(picked))
+  const pickedBox = picked ? boxOf(picked) : null
+  // The assistant is told of it with what's written to it.
+  useEffect(() => {
+    store.clipPicked.set(pickedBox)
+    return () => store.clipPicked.set(null)
+  }, [store, pickedBox])
   const lost = picked?.missing && !plannedOf(picked) ? (picked.missing === GONE ? `${pickedSaid} isn't in the project any more` : `${pickedSaid} is missing (${picked.missing})`) : ""
   const liftedTo = lift ? (lift.to > lift.from ? lift.to - 1 : lift.to) : null
   const pulled = trim ? layout.placed[trim.index] : undefined

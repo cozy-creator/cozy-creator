@@ -1,5 +1,3 @@
-import type { Question } from "../api/calcifer"
-
 /** The parts of a message its person didn't write, each `[from, to)` in the text's own units, in order. A model is told that those aren't their
  *  words (cl-1745). */
 export type Pasted = readonly (readonly [number, number])[]
@@ -71,7 +69,7 @@ export function counted(pasted: Pasted, text: string): [number, number][] {
 }
 
 /** What of a question's text was pasted, as `counted` said it. */
-export function pastedOf({ text, pasted }: Pick<Question, "text" | "pasted">): Pasted {
+export function pastedOf({ text, pasted }: { readonly text: string; readonly pasted?: Pasted }): Pasted {
   if (!pasted?.length) return []
   const places = placesOf(text)
   return pasted.map(([from, to]) => [places[from] ?? text.length, places[to] ?? text.length] as const).filter(there)

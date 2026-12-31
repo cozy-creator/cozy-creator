@@ -112,8 +112,14 @@ export function AssetsPanel({ name, clips, cuts, open, toggle, panel, onKeyDown,
     setView({ ...view, ...next })
     saveAssetsView(store.projectId, { ...view, ...next })
   }
+  // What stands beside it makes room by its width (timeline.css).
+  useLayoutEffect(() => {
+    const card = open ? panel.current?.parentElement : null
+    card?.style.setProperty("--assets-w", `${view.width}px`)
+    return () => void card?.style.removeProperty("--assets-w")
+  }, [open, panel, view.width])
   const widen = (event: PointerEvent<HTMLElement>) => {
-    const [from, was] = [event.clientX, view.width]
+    const [from, was] = [event.clientX, panel.current?.offsetWidth ?? view.width]
     const handle = event.currentTarget
     handle.setPointerCapture(event.pointerId)
     let width = was
