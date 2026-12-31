@@ -648,7 +648,7 @@ pub fn field_schema(field: &ToolField) -> Value {
             "type": "object",
             "properties": {"tracks": {"type": "array", "maxItems": 1, "items": {"type": "object", "properties": {"clips": {"type": "array", "items": {
                 "type": "object",
-                "properties": {"clip": {"type": "string", "pattern": MENTION}, "in": {"type": "integer", "minimum": 0}, "out": {"type": "integer", "minimum": 1}, "frames": {"type": "integer", "minimum": 1}, "framing": {"enum": ["fill", "fit"]}},
+                "properties": {"clip": {"type": "string", "pattern": MENTION}, "in": {"type": "integer", "minimum": 0}, "out": {"type": "integer", "minimum": 1}, "frames": {"type": "integer", "minimum": 1}, "framing": {"enum": ["fill", "fit"]}, "at": {"type": "integer", "minimum": 0}},
                 "required": ["clip"],
                 "additionalProperties": false,
             }}}, "additionalProperties": false}}},

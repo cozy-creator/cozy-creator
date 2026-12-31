@@ -302,6 +302,19 @@ fn a_write_is_taken_as_it_is_meant() {
     });
 }
 
+/// A name with a dot is a box of its own: it never writes over the one it begins with (cl-1966). Only a take's number is that box's.
+#[test]
+fn a_dot_in_a_name_writes_over_no_other_box() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let night = |prompt: &str| ("write_box", json!({"name": "shot_1.Night", "kind": "image", "tool": IMAGE, "prompt": prompt}));
+        let did = chat.does("A night version", &[night("A fox at night"), night("A fox at midnight"), ("write_box", json!({"name": "shot_2.3", "prompt": "The fox wakes"}))]).await;
+        assert!(did[0].said.starts_with("Made shot_1_Night") && did[1].said.starts_with("Changed shot_1_Night"), "{did:?}");
+        assert_eq!(["shot_1", "shot_1_Night", "shot_2"].map(|name| chat.field(name, "prompt")), [json!("A fox at dawn"), json!("A fox at midnight"), json!("The fox wakes")]);
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// Undo goes back to what a person wrote between two of a chat's edits for one message, and past that only after them.
 #[test]
 fn undo_goes_back_to_what_a_person_wrote_in_between() {
@@ -2206,6 +2219,26 @@ fn a_wrong_plan_does_nothing_and_every_fault_is_named() {
         }
         assert!(did[1].output.contains("shot_1 is no Timeline"), "{}", did[1].output);
         assert_eq!(chat.boxes(), before);
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A person's gap in a film counts in its length, and a plan whose length is off is told where it is.
+#[test]
+fn a_plan_that_is_too_long_hears_of_the_gaps() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let film = json!([{"clip": "Quay"}, {"clip": "Crane"}]);
+        chat.does("Rain and wind", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0), shot("Crane", "Wind.", 6.0)], "film": film}))]).await;
+        chat.project.folder.edit(|written| {
+            let held = written.boxes.iter_mut().find(|held| held.name == "Storm").unwrap();
+            let mut tracks = held.get("tracks").unwrap().clone();
+            tracks[0]["clips"][1]["at"] = json!(240);
+            held.set("tracks", tracks);
+            Ok(())
+        }).unwrap();
+        let did = chat.does("Twelve seconds", &[("plan_timeline", json!({"name": "Storm", "length_s": 12, "film": film}))]).await;
+        assert!(did[0].failed && did[0].output.contains("would last 16.0 seconds and not 12: Quay 6.0, a gap of 4.0, Crane 6.0."), "{}", did[0].output);
         chat.api.down().await.unwrap();
     });
 }

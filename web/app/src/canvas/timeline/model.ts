@@ -20,6 +20,8 @@ export const GONE = "no longer in the project"
 /** `planned`: a video that isn't made yet stands there for as long as its box asks for. The film goes on without it. */
 type Planned = ClipNow & { planned?: number }
 export const plannedOf = (clip: ClipNow): number => (clip.missing ? ((clip as Planned).planned ?? 0) : 0)
+/** `clip`, a shot that isn't made yet, `frames` long. */
+export const asPlanned = (clip: ClipNow, frames: number): ClipNow => ({ ...clip, planned: frames }) as Planned
 
 export const mention = (name: string) => `<${name}>`
 export const named = (clip: Clip) => clip.clip.replace(/^<|>$/g, "")
@@ -32,6 +34,8 @@ export interface Placed {
   index: number
   at: number
   frames: number
+  /** The black before it. */
+  gap: number
   /** Its source's frames, counting from 0, `out` exclusive, as OTIO and an EDL count. A still's is 0 to its duration. */
   in: number
   out: number
@@ -106,22 +110,115 @@ export function span(clip: ClipNow, fps: number): { in: number; out: number } {
   return { in: first, out: Math.max(first + 1, Math.min(clip.out ?? whole, holds)) }
 }
 
+/** Each clip behind the one before it, or later where it's put `at` a frame of its own. */
 export function lay(clips: ClipNow[], fps: number, scale: number): Layout {
-  let at = 0
+  let end = 0
   const placed = clips.map((clip, index): Placed => {
     const held = span(clip, fps)
     const frames = held.out - held.in
-    const place = { clip, index, at, frames, ...held, x: at * scale, w: frames * scale }
-    at += frames
+    const at = Math.max(end, clip.at ?? 0)
+    const place = { clip, index, at, frames, gap: at - end, ...held, x: at * scale, w: frames * scale }
+    end = at + frames
     return place
   })
-  return { placed, frames: at, scale, width: at * scale }
+  return { placed, frames: end, scale, width: end * scale }
 }
 
-/** The clip showing frame `frame`, the last for one past the end. */
+/** The clip showing frame `frame`, the last for one past the end. None: it's in a gap. */
 export function clipAt(layout: Layout, frame: number): Placed | undefined {
   const showing = layout.placed.filter((place) => place.frames > 0)
-  return showing.find((place) => frame < place.at + place.frames) ?? showing.at(-1)
+  const place = showing.filter((held) => held.at <= frame).at(-1)
+  return place && (frame < place.at + place.frames || place === showing.at(-1)) ? place : undefined
+}
+
+/** A clip, and the frame it's to begin at. */
+interface Put {
+  clip: ClipNow
+  start: number
+}
+const lasts = (clip: ClipNow, fps: number) => {
+  const held = span(clip, fps)
+  return held.out - held.in
+}
+const standing = (clips: ClipNow[], fps: number): Put[] => lay(clips, fps, 1).placed.map(({ clip, at }) => ({ clip, start: at }))
+
+/** Each where it's to begin, or behind the one before it while that isn't over. Only what stands apart says where. */
+function inRow(puts: Put[], fps: number): ClipNow[] {
+  let end = 0
+  return puts.map(({ clip: { at: _, ...clip }, start }) => {
+    const at = Math.max(start, end)
+    const apart = at > end
+    end = at + lasts(clip, fps)
+    return apart ? { ...clip, at } : clip
+  })
+}
+
+/** `clips` without the one at `index`. What's behind it moves up by its length, with the gaps it has. */
+export function without(clips: ClipNow[], fps: number, index: number): ClipNow[] {
+  const puts = standing(clips, fps)
+  const long = lasts(puts.splice(index, 1)[0].clip, fps)
+  return inRow(puts.map(({ clip, start }, n) => ({ clip, start: n < index ? start : start - long })), fps)
+}
+
+/** `clips` with the gap before the one at `index` closed. */
+export function closed(clips: ClipNow[], fps: number, index: number): ClipNow[] {
+  const gap = lay(clips, fps, 1).placed[index]?.gap ?? 0
+  return inRow(standing(clips, fps).map(({ clip, start }, n) => ({ clip, start: n < index ? start : start - gap })), fps)
+}
+
+/** `clips` with the one at `index` as `change`, an end of it pulled. What touches it there goes along, with all that's behind that and its gaps.
+ *  Across a gap the others stay, unless it needs their room; pulled at its start, it's the end that stays then, and also while a hand has hold of
+ *  it (`held`), so its start stays under that. */
+export function resized(clips: ClipNow[], fps: number, index: number, side: "in" | "out", change: ClipNow, held = false): ClipNow[] {
+  const { placed } = lay(clips, fps, 1)
+  const puts = standing(clips, fps)
+  const { clip, start } = puts[index]
+  const more = lasts(change, fps) - lasts(clip, fps)
+  const apart = side === "in" && (placed[index].gap > 0 || (held && more < 0))
+  puts[index] = { clip: change, start: apart ? start - more : start }
+  if (!apart && placed[index + 1]?.gap === 0) puts.slice(index + 1).forEach((put) => { put.start += more })
+  return inRow(puts, fps)
+}
+
+/** `clips` with the one at `index` let go so that it begins at frame `to`, the hand at frame `hand`, and where it is among them then: before the
+ *  first whose middle is past the hand.
+ *  In the open it stays there, and leaves the room it had. Put to another clip elsewhere in the row, or on one, which then makes room before or
+ *  behind it, whichever is nearer, it has only changed places: the room it had closes. A gap of no more than `near` frames at its other side
+ *  closes as well. */
+export function letGo(clips: ClipNow[], fps: number, index: number, to: number, hand = to, near = 0): { clips: ClipNow[]; index: number } {
+  const puts = standing(clips, fps)
+  const [{ clip }] = puts.splice(index, 1)
+  const long = lasts(clip, fps)
+  const before = puts.findIndex((held) => hand < held.start + lasts(held.clip, fps) / 2)
+  const among = before < 0 ? puts.length : before
+  const next = puts.at(among)
+  const free = () => (among ? puts[among - 1].start + lasts(puts[among - 1].clip, fps) : 0)
+  const up = (from: number, by: number) => puts.slice(from).forEach((held) => { held.start -= by })
+  let start = Math.max(free(), Math.min(to, next?.start ?? to))
+  const follows = start === free()
+  const meets = next !== undefined && start + long >= next.start
+  if (among !== index && ((follows && among > 0) || meets)) {
+    up(index, long)
+    start = follows ? free() : Math.max(free(), next!.start - long)
+  }
+  const [ahead, behind] = [start - free(), next ? next.start - start - long : 0]
+  if (follows && behind > 0 && behind <= near) up(among, behind)
+  if (meets && ahead > 0 && ahead <= near) {
+    start -= ahead
+    up(among, ahead)
+  }
+  puts.splice(among, 0, { clip, start })
+  return { clips: inRow(puts, fps), index: among }
+}
+
+/** Frame `to` for the clip at `index`, or, within `near` frames of that, where one of its ends meets another clip's, the film's start or the
+ *  playhead: at `line`. */
+export function snapped(clips: ClipNow[], fps: number, index: number, to: number, playhead: number, near: number): { at: number; line?: number } {
+  const placed = lay(clips, fps, 1).placed
+  const long = placed[index].frames
+  const ends = [0, playhead, ...placed.filter((held) => held.index !== index).flatMap(({ at, frames }) => [at, at + frames])]
+  const best = ends.flatMap((line) => [{ at: line, line }, { at: line - long, line }]).filter(({ at }) => at >= 0).sort((a, b) => Math.abs(a.at - to) - Math.abs(b.at - to))[0]
+  return best && Math.abs(best.at - to) <= near ? best : { at: Math.max(0, to) }
 }
 
 export const xOf = (layout: Layout, frame: number): number => frame * layout.scale
@@ -135,13 +232,6 @@ export function frameAt(layout: Layout, x: number): number {
 export function indexAt(layout: Layout, x: number): number {
   const after = layout.placed.find((place) => x < place.x + place.w / 2)
   return after ? after.index : layout.placed.length
-}
-
-export function moved<T>(items: T[], from: number, to: number): T[] {
-  const held = [...items]
-  const [item] = held.splice(from, 1)
-  held.splice(to > from ? to - 1 : to, 0, item)
-  return held
 }
 
 /** The in point moved by `by`, the out point staying. A still has no in point to pull, so its duration gives. */
@@ -165,9 +255,11 @@ export function split(clips: ClipNow[], fps: number, frame: number): { clips: Cl
   if (!place) return null
   const k = frame - place.at
   const { clip } = place
+  // The second follows the first wherever that stands.
+  const behind = { ...clip, at: undefined }
   const pieces: ClipNow[] = isStill(clip)
-    ? [{ ...clip, frames: k }, { ...clip, frames: place.frames - k }]
-    : [{ ...clip, in: place.in, out: place.in + k }, { ...clip, in: place.in + k, out: clip.out == null ? undefined : place.out }]
+    ? [{ ...clip, frames: k }, { ...behind, frames: place.frames - k }]
+    : [{ ...clip, in: place.in, out: place.in + k }, { ...behind, in: place.in + k, out: clip.out == null ? undefined : place.out }]
   return { clips: [...clips.slice(0, place.index), ...pieces, ...clips.slice(place.index + 1)], index: place.index + 1 }
 }
 
@@ -176,9 +268,9 @@ export const wire = (clips: ClipNow[]) => ({
   tracks: [
     {
       clips: clips.map((clip): Clip => {
-        const framing = clip.framing ? { framing: clip.framing } : {}
-        if (isStill(clip)) return { clip: clip.clip, ...(clip.frames == null ? {} : { frames: clip.frames }), ...framing }
-        return { clip: clip.clip, ...(clip.in ? { in: clip.in } : {}), ...(clip.out == null ? {} : { out: clip.out }), ...framing }
+        const more = { ...(clip.framing ? { framing: clip.framing } : {}), ...(clip.at ? { at: clip.at } : {}) }
+        if (isStill(clip)) return { clip: clip.clip, ...(clip.frames == null ? {} : { frames: clip.frames }), ...more }
+        return { clip: clip.clip, ...(clip.in ? { in: clip.in } : {}), ...(clip.out == null ? {} : { out: clip.out }), ...more }
       }),
     },
   ],
@@ -242,7 +334,7 @@ export function clipOf(store: CanvasStore, name: string, fps: number): ClipNow |
 export const lookOf = (cut: TimelineNow | null | undefined) =>
   JSON.stringify([
     cut?.fps, cut?.aspect_ratio ?? null, cut?.resolution ?? null, cut?.framing ?? "fill",
-    (cut?.tracks[0]?.clips ?? []).flatMap((clip) => (clip.missing ? [] : [[clip.sha256, clip.in || 0, clip.out ?? null, clip.frames ?? null, clip.framing ?? null]])),
+    (cut?.tracks[0]?.clips ?? []).flatMap((clip) => (clip.missing ? [] : [[clip.sha256, clip.in || 0, clip.out ?? null, clip.frames ?? null, clip.framing ?? null, clip.at || 0]])),
   ])
 
 /** Whether a film of `cut` is one of the Timeline as `asset` has it now. */

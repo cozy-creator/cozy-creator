@@ -1,3 +1,4 @@
+import { isFramed, partsMade } from "./cardViewModel"
 import { playsOf } from "./versions"
 import type { MainFile, Tool } from "../api/calcifer"
 import type { IconName } from "../ui/Icon"
@@ -229,22 +230,25 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
   const slid = view.ui.slid !== undefined && view.ui.slid === shown?.number
   const imageBuffer = field === "image" ? imageBufferFor(asset, nearImage, drawnImage) : undefined
 
+  // In its frame in Focus the preview has the place of the words, and plays by itself until there's a part to watch.
+  const sheet = isFocused && asset?.kind === "video" && isFramed(asset)
+  const previewed = sheet && Boolean(activeGlimpse)
   // An image or video being made at rest says what it's made from (cl-940, cl-947);
   // open on a take of it being made too (cl-945).
   const makingMedia =
-    isVisual && !hasTimeline && onItsWay && asset?.rendering == null && canMake && (!isFocused || (watchingPending && !isEditingWords))
+    isVisual && !hasTimeline && onItsWay && !previewed && (asset?.rendering == null || sheet) && canMake && (!isFocused || (watchingPending && !isEditingWords))
   const madeFrom =
     blank && busy && canMake && !hasTimeline && !isEditingWords && unviewed && !glimpse && !makingMedia && !isWriting
   const makingBackdrop: MakingBackdropKind = makingMedia ? "making_media" : madeFrom ? "made_from" : "none"
 
-  const showFullShimmer = (busy || arriving !== undefined) && unviewed && !glimpse && !writingInFocus && !isWriting
+  const showFullShimmer = !sheet && (busy || arriving !== undefined) && unviewed && !glimpse && !writingInFocus && !isWriting
   const showLatentPreview =
     (busy || (!isFocused && making && (!asset?.pinned || makingMedia))) &&
     run !== undefined &&
     unviewed &&
     !glimpse &&
     field !== "text"
-  const renderProgress = busy && asset?.rendering != null ? asset.rendering : undefined
+  const renderProgress = !sheet && busy && asset?.rendering != null ? asset.rendering : undefined
   const showOrbitBadge = Boolean(orbit && here && !open && !busy)
   const hasImageReference = Boolean(isImage && shown && !isEditingWords)
 
@@ -279,7 +283,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
       kind: "glimpse",
       glimpse: activeGlimpse,
       failed: Boolean(asset?.failure) && !making && arriving === undefined,
-      open: isFocused,
+      open: isFocused && !(previewed && making && !partsMade(view)),
       ...(player ? { player } : {}),
       ...(imageBuffer ? { imageBuffer } : {}),
     }
@@ -321,7 +325,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
     activeGlimpse && "glimpsed",
     isImage && "image-asset",
     pendingImage && "pending-image",
-    isImage && isEditingWords && "image-editing",
+    (isImage || (view.ui.here && isFramed(asset))) && isEditingWords && "image-editing",
     writingInFocus && "writing",
     shown?.alpha && "alpha",
     slid && "slid",

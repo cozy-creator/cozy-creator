@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mux::{
     Mp4Probe, Mp4Reader, TempDirGuard, comparable_path_key, ffmpeg_file_arg, ffmpeg_input_args,
-    ffmpeg_passthrough_args, reject_if_symlink, run_ffmpeg_checked,
+    ffmpeg_passthrough_args, key_frame_args, reject_if_symlink, run_ffmpeg_checked,
 };
 use crate::{MediaError, Result, signs};
 
@@ -97,6 +97,7 @@ pub fn splice_video(source: &Path, part: &Path, output: &Path, at: SpliceAt) -> 
     let clock = format!("{}:{}", src.time_base.0, src.time_base.1);
     args.extend(["-enc_time_base", &clock, "-c:v", "libx264"].map(Into::into));
     args.extend(["-preset", WRITTEN[0].0, "-crf", &WRITTEN[0].1.to_string()].map(Into::into));
+    args.extend(key_frame_args(src.fps()).map(Into::into));
     if src.has_audio || new.has_audio {
         args.extend(["-map", "[a]", "-c:a", "aac", "-b:a", "192k"].map(Into::into));
     }
@@ -171,6 +172,7 @@ fn behind(
         let mut args = ffmpeg_input_args(part, false, true)?;
         args.extend(["-an", "-vf", &fitted].iter().chain(clock).chain(most).map(Into::into));
         args.extend(["-c:v", "libx264", "-preset", preset, "-crf", &crf.to_string(), "-pix_fmt", "yuv420p"].map(Into::into));
+        args.extend(key_frame_args(fps).map(Into::into));
         args.extend(["-video_track_timescale", &src.time_base.1.to_string()].map(Into::into));
         args.push(ffmpeg_file_arg(&picture)?);
         ffmpeg(args)

@@ -1093,7 +1093,8 @@ pub enum Framing {
     Fit,
 }
 
-/// A clip: an asset, and the part of it. Its place in the list is its place on the track, with no gaps. Points are frames at the Edit's rate.
+/// A clip: an asset, and the part of it. Its place in the list is its place on the track, right behind the one before it, or later where it's
+/// put `at` a frame of its own. Points are frames at the Edit's rate.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Clip {
@@ -1111,6 +1112,9 @@ pub struct Clip {
     /// None: as its Edit's `framing`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framing: Option<Framing>,
+    /// The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
     /// On a version's clip: the file it cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,

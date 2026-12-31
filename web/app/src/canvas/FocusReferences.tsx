@@ -16,7 +16,7 @@ const KIND_ICON: Record<ReferenceMediaKind, IconName> = {
 function signOf(item: FocusReferenceItem): IconName | null {
   if (item.role === "edit") return "edit"
   if (!item.roleLabel || item.roleLabel === "Ref") return null
-  if (item.role === "slot") return /style/i.test(item.roleLabel) ? "brush" : "touch"
+  if (item.role === "slot") return /style/i.test(item.roleLabel) ? "brush" : /first/i.test(item.roleLabel) ? "first" : /last/i.test(item.roleLabel) ? "last" : "touch"
   return item.roleLabel === "Clip" ? "split" : "orbit"
 }
 

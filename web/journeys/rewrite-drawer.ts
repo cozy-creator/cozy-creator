@@ -324,10 +324,11 @@ test("H3 has only Quality and Turbo to set, and what the rewriter chose is read"
     await shots.snap(page, "as-written")
     await patch({ duration_s: 12 })
     await expect(badge).toHaveText("Off · 12 s long, with sound")
-    await expect(focus.locator("[data-manual-overrides]")).toContainText("Manual overrides: 12 s")
+    const line = focus.locator(".fl-line")
+    await expect(line).toHaveAttribute("data-seconds", "12")
     await shots.snap(page, "own-value")
-    await focus.getByRole("button", { name: "Reset to Auto" }).click()
-    await expect(focus.locator("[data-manual-overrides]")).toHaveCount(0)
+    await line.getByRole("button", { name: "Its usual length, 5 s" }).click()
+    await expect(line).toHaveAttribute("data-seconds", "5")
     await expect(badge).toHaveText("Off · 5 s long, with sound")
 
     // Its edit of a video, too.

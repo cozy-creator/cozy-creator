@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_TOOL, waitForCanvasReady } from "./harness"
+import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_MODEL, VIDEO_TOOL, waitForCanvasReady } from "./harness"
 import { AS_WRITTEN } from "./video-verify"
 
 const OTHER_IMAGE_MODEL = "qwen-image-2"
@@ -679,6 +679,94 @@ test("a shot comes into the film and among the assets once it has its take, and 
   }
 })
 
+test("a side that's folded leaves its room to the picture, and the timeline stays where it is", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("folded-sides", info)
+  const scratch = createScratchProject("folded_sides")
+  try {
+    const clip = (name: string, color: string) => filed(scratch, name, "video", `color=c=${color}:size=640x360:rate=24`)
+    const picture = filed(scratch, "Plum", "image", "color=c=0x703060:size=640x360:rate=24")
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip("Brick", "0xb03020")}${clip("Lagoon", "0x208080")}${picture}film:\n  kind: edit\n  cozy/edit:\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<Brick>"\n            - clip: "<Lagoon>"\n              at: 168\n`)
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const film = page.locator('section.focus-viewport[data-focused-asset="film"]')
+    const rect = async (of: string) => (await page.locator(of).first().boundingBox())!
+    const width = async (of = ".focus-frame") => Math.round((await rect(of)).width)
+    // At rest: its new size, and no movement any more.
+    const rests = async () => {
+      let was = ""
+      await expect.poll(async () => { const is = JSON.stringify(await rect(".focus-frame")); const same = is === was; was = is; return same }, { intervals: [150] }).toBe(true)
+      return width()
+    }
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(film.locator(".tl-clip")).toHaveCount(2)
+    await expect(page.locator(".assistant[data-open]")).toBeVisible()
+    const [both, line] = [await rests(), await rect(".tl")]
+    await shots.snap(page, "both_open")
+
+    // While it plays, the picture stays as it is; then it grows. In a narrow window too, where the chat has given way to the film.
+    const foldedWhilePlaying = async () => {
+      const was = await rests()
+      await film.getByRole("button", { name: "Play" }).click()
+      await film.getByRole("button", { name: "Hide assets" }).click()
+      await expect(film.getByRole("region", { name: "Assets" })).toBeHidden()
+      await page.waitForTimeout(500)
+      expect(await width()).toBe(was)
+      await film.getByRole("button", { name: "Pause" }).click()
+      await expect.poll(rests).toBeGreaterThan(was + 60)
+    }
+    await page.setViewportSize({ width: 1000, height: 900 })
+    await foldedWhilePlaying()
+    await film.getByRole("button", { name: "Assets", exact: true }).click()
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await expect.poll(rests).toBe(both)
+    await foldedWhilePlaying()
+    const folded = await width()
+    await shots.snap(page, "assets_folded")
+    await page.getByRole("button", { name: "Hide the assistant" }).click()
+    await expect.poll(rests).toBeGreaterThanOrEqual(folded)
+    expect(await rect(".tl")).toEqual(line)
+    await shots.snap(page, "both_folded")
+    await page.getByRole("button", { name: /^Show the assistant/ }).click()
+    await film.getByRole("button", { name: "Assets", exact: true }).click()
+    await expect.poll(rests).toBe(both)
+    expect(await rect(".tl")).toEqual(line)
+
+    // The border over the timeline is pulled: the film takes what the clips give, as somebody left it, until a double-click.
+    await film.getByRole("button", { name: "Hide assets" }).click()
+    const large = await rests()
+    const border = page.getByRole("separator", { name: "Height of the clips" })
+    const { x, y, width: across } = (await border.boundingBox())!
+    await page.mouse.move(x + across / 2, y + 8)
+    await page.mouse.down()
+    await page.mouse.move(x + across / 2, y + 48, { steps: 8 })
+    await page.mouse.up()
+    const lower = { ...line, y: line.y + 40, height: line.height - 40 }
+    await expect.poll(() => rect(".tl")).toEqual(lower)
+    // A gap is as high as the clips beside it.
+    const [one, gap] = [await rect(".tl-clip"), await rect(".tl-gap")]
+    expect([gap.y, gap.height, one.height]).toEqual([one.y, one.height, 60])
+    await shots.snap(page, "pulled_down")
+    await page.reload()
+    await expect.poll(() => rect(".tl")).toEqual(lower)
+    await border.dblclick()
+    await expect.poll(rests).toBe(large)
+    expect(await rect(".tl")).toEqual(line)
+
+    // A picture's takes fold the same way, for every box, and stay folded.
+    await page.goto(`${scratch.url}/nodes/Plum`)
+    await expect(page.locator(".focus-frame")).toBeVisible()
+    const open = await rests()
+    await page.getByRole("button", { name: "Collapse takes" }).click()
+    await expect.poll(rests).toBeGreaterThan(open + 60)
+    await shots.snap(page, "takes_folded")
+    await page.reload()
+    await expect(page.getByRole("button", { name: "Expand takes" })).toBeVisible()
+    health.assertClean("at the end")
+  } finally {
+    scratch.cleanup()
+  }
+})
+
 test("a Timeline in an empty project takes a file from the computer", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("timeline-first-file", info)
@@ -996,3 +1084,111 @@ test("one more of an older take is asked for with its own words, a double click 
   }
 })
 
+
+test("a video's Focus: its line sets how long it gets, what it begins and ends with, which part is changed and from where it goes on", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("video-frame", info)
+  const scratch = createScratchProject("video_frame")
+  try {
+    const film = filed(scratch, "film", "video", "testsrc2=size=640x360:rate=24").split("takes:\n")[1]
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Dusk", "image", "color=c=orange:size=640x360")}ferry:\n  kind: video\n  ${VIDEO_MODEL}:\n    prompt: The ferry comes in.\n${AS_WRITTEN}  takes:\n${film}`)
+    await page.goto(`${scratch.url}/nodes/ferry`)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="ferry"]')
+    const words = focus.locator(".in-frame .mention-text")
+    const line = focus.locator(".fl-line")
+    const held = () => runCozy(["get", "ferry", "--json"], scratch.projectDir)
+    const size = async () => { const { width, height } = (await focus.locator(".focus-frame").boundingBox())!; return [width, height].map(Math.round) }
+    const pull = async (handle: ReturnType<Page["locator"]>, by: number) => {
+      const { x, y, width, height } = (await handle.boundingBox())!
+      await page.mouse.move(x + width / 2, y + height / 2)
+      await page.mouse.down()
+      await page.mouse.move(x + width / 2 + by, y + height / 2, { steps: 8 })
+      await page.mouse.up()
+    }
+    const act = async (name: string) => {
+      await focus.locator('.take[data-take="1"]').click()
+      await focus.locator(".focus-frame").hover()
+      await focus.getByRole("button", { name, exact: true }).click()
+      await expect(words).toBeVisible()
+    }
+    await focus.locator('.take[data-take="1"]').click()
+    await expect(focus.locator(".focus-below .tl-transport")).toBeVisible()
+    await expect(focus.locator(".focus-below .tl-time")).toHaveText("0:00 / 0:05")
+    const one = await size()
+    await shots.snap(page, "take")
+
+    // Its length: pulled, kept, and longer than its model makes in one go it has parts.
+    await focus.getByRole("button", { name: "New Take" }).click()
+    const end = focus.getByRole("slider", { name: "Length" })
+    await expect(line).toHaveAttribute("data-seconds", "5")
+    expect(await size(), "as large as the take").toEqual(one)
+    await pull(end, 120)
+    await expect(line).toHaveAttribute("data-seconds", "20")
+    await expect(line.locator(".fl-part")).toHaveCount(2)
+    await expect.poll(held).toMatch(/"duration_s": ?20\b/)
+    await end.press("ArrowLeft")
+    await expect.poll(held).toMatch(/"duration_s": ?19\b/)
+
+    // The last frame, picked at the line's end, is said in the words, and taken off again.
+    const last = line.locator('[data-place="last_frame"]')
+    await last.getByRole("button", { name: /^Last frame/ }).click()
+    await page.locator('[data-slot-option="Dusk"]').click()
+    await expect.poll(held).toContain("<LastFrame:Dusk> The ferry comes in.")
+    await expect(last.locator("img")).toBeVisible()
+    await shots.snap(page, "draft")
+    await last.hover()
+    await last.getByRole("button", { name: "Take the last frame off" }).click()
+    await expect.poll(held).not.toContain("LastFrame:Dusk")
+
+    // Going on from it, the take stays up to where its end is pulled to.
+    await act("Go on")
+    await expect(line.locator(".fl-kept")).toContainText("v1, stays")
+    await page.keyboard.type("It casts off again.")
+    await expect(words).toHaveText("It casts off again.")
+    await pull(focus.getByRole("slider", { name: "Where it goes on" }), -120)
+    const from = () => Number(held().match(/"out_frame": ?(\d+)/)?.[1])
+    await expect.poll(from).toBeLessThan(110)
+    const at = from()
+    expect(at).toBeGreaterThan(22)
+    expect(held()).toMatch(/"take": ?"<ferry\.1>"/)
+    await expect(focus.locator(`[data-goes-on="${at}"] video`)).toBeVisible()
+    expect(await size()).toEqual(one)
+    await shots.snap(page, "go_on")
+    await page.reload()
+    await focus.locator(".take-draft").first().click()
+    await expect(focus.locator(`[data-goes-on="${at}"]`)).toBeVisible()
+
+    // Changed, only a part of it is.
+    await act("Change")
+    await expect(focus.locator(".fs-part .clip-range")).toBeVisible()
+    await pull(focus.locator(".fs-part .clip-handle").first(), 150)
+    await expect(words.locator("[data-mention], .mention").first()).toContainText(/Edit/)
+    await expect.poll(held).toMatch(/<edit:self\.1:\d+->/i)
+    expect(held(), "it's changed, not gone on from").not.toContain("out_frame")
+    expect(await size()).toEqual(one)
+    await shots.snap(page, "change")
+
+    // From its tile's menu too. Is the take gone, that's said where it stood, and taken off there.
+    const menu = async (does: string) => {
+      await focus.locator('.take[data-take="1"]').click({ button: "right" })
+      await page.getByRole("menuitem", { name: does, exact: true }).click()
+    }
+    await menu("Go on from this take")
+    await expect(line.locator(".fl-kept")).toContainText("v1, stays")
+    await line.locator(".fl-kept").hover()
+    await line.getByRole("button", { name: "Don't go on from v1" }).click()
+    await expect(line.locator(".fl-kept")).toHaveCount(0)
+    await expect(last).toBeVisible()
+    await undo(page).click()
+    await expect(line.locator(".fl-kept")).toBeVisible()
+    await menu("Delete this take")
+    await expect(line.locator(".fl-gone")).toContainText("v1 is gone")
+    await shots.snap(page, "gone")
+    await line.getByRole("button", { name: "Don't go on from v1" }).click()
+    await expect(line.locator(".fl-gone")).toHaveCount(0)
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})

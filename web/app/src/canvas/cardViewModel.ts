@@ -166,7 +166,10 @@ export interface CardViewModel {
 }
 
 /** The boxes that have the new frame of Focus (cl-1927): every picture but a character's. */
-export const isFramed = (asset: Asset | null | undefined): boolean => asset?.kind === "image" && !asset.fields?.character
+export const isFramed = (asset: Asset | null | undefined): boolean => (asset?.kind === "image" && !asset.fields?.character) || (asset?.kind === "video" && !asset.timeline && asset.fields?.video_timeline == null)
+
+/** Whether a part of a longer video on its way is finished, and can be watched. */
+export const partsMade = (view: Pick<NodeRecord, "run">): boolean => Boolean(view.run?.video_progress?.completed_frames)
 
 /** Data attribute `data-kind` classifying a focused card's role. */
 export function kindOf(view: NodeRecord): string {
@@ -305,7 +308,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     !(asset?.kind === "video" && !asset.timeline && !editing)
 
   // Any other video plays on the same transport and track, its segments on it (cl-965).
-  const plays = Boolean(asset?.kind === "video" && !asset.timeline && !editing && !failedTake && !isWatching)
+  const plays = Boolean(asset?.kind === "video" && !asset.timeline && !editing && !failedTake && (!isWatching || (isFramed(asset) && partsMade(view))))
 
   // Its fields show under it, Render first (cl-938).
   const fielded =
@@ -406,14 +409,12 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     surface = { kind: "media_card", editing, isWatching }
   }
 
-  const framed = here && isFramed(asset)
+  const framed = here && isFramed(asset) && !isTimeline
   const footerRoom =
     cut || isCropping || isTimeline || framed
       ? 0
       : fielded
-        ? asset?.kind === "video" && !asset.timeline
-          ? 320
-          : 220
+        ? 220
         : view.ui.slowOpen
           ? 160
           : 0

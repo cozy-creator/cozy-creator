@@ -1,5 +1,6 @@
 import { UpscaleSign } from "./UpscaleSign"
-import { type CSSProperties, type MouseEvent, useEffect, useRef, useState } from "react"
+import { type CSSProperties, type MouseEvent, useEffect, useRef } from "react"
+import { saveTakesShut } from "../../app/view"
 import type { MainFile, Tool } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
@@ -10,6 +11,7 @@ import { useCanvasStore, useDraftTakes } from "../context"
 import { fieldsOf, mainText } from "../controls"
 import { useDragScroll } from "../dragScroll"
 import type { DraftTake } from "../draftTakes"
+import { useHasRoom } from "../FocusColumn"
 import { onlyHere } from "../pageFiles"
 import { shortFailureSummary } from "../FailedTakePanel"
 import { downloadable, Preview, Thumb, usePreview } from "../Media"
@@ -104,12 +106,14 @@ function draftPromptSummary(
   return truncatePromptPreview(words, 54)
 }
 
-/** Collapse the rail without unmounting its queue, changing the selected take or moving a viewer. */
-function RailToggle() {
-  const [open, setOpen] = useState(true)
+/** Folds the takes away, of every box, without unmounting their queue or changing the selected take. */
+function RailToggle({ framed }: { framed: boolean }) {
+  const store = useCanvasStore()
+  const open = !useSignal(store.takesShut)
+  const room = useHasRoom(open)
   const label = open ? "Collapse takes" : "Expand takes"
-  return <button type="button" className="takes-toggle canvas-control" title={label} aria-label={label}
-    aria-expanded={open} onClick={() => setOpen(value => !value)}>
+  return <button type="button" className={`${framed ? "tb " : ""}takes-toggle canvas-control`} title={label} aria-label={label}
+    aria-expanded={open} data-room={room || undefined} onClick={() => { saveTakesShut(open); store.takesShut.set(open) }}>
     <Icon name={open ? "forward" : "back"} />
   </button>
 }
@@ -190,7 +194,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
   const rowEntryClass = `${hasMediaRail ? "media-version-entry" : ""} ${isImage ? "image-version-entry" : ""}`.trim()
   return (
     <>
-    <RailToggle />
+    <RailToggle framed={framed} />
     {/* What's right-clicked here is a tile, never the take in view: one without a menu has none. */}
     <div aria-label="Takes" ref={list} onContextMenu={framed ? (event) => { event.preventDefault(); event.stopPropagation() } : undefined} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
       <div ref={rail} className="takes canvas-control">

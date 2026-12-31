@@ -194,6 +194,11 @@ fn frames_of(clip: &Clip, fps: f64, written: &Written, lock: &Lock, lasts: impl 
     Some(((seconds * fps).round() as u64).saturating_sub(first))
 }
 
+/// How many frames `clips` last together, black before those that are put later. None: nobody can say of one of them.
+fn film_frames(clips: &[Clip], frames: impl Fn(&Clip) -> Option<u64>) -> Option<u64> {
+    clips.iter().try_fold(0, |end: u64, clip| Some(clip.at.unwrap_or_default().max(end) + frames(clip)?))
+}
+
 /// The films that show box `name`, each with its clips in order: which is the first shot, only that says.
 pub(super) fn films_of(written: &Written, name: &str) -> Vec<(String, Vec<String>)> {
     let films = written.boxes.iter().filter(|held| is_timeline(held)).map(|held| (held.name.clone(), clips_of(held).iter().map(|clip| bare(&clip.clip).to_owned()).collect::<Vec<_>>()));
@@ -208,7 +213,7 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<Map<String, Va
     let at = |frames: u64| (frames as f64 / fps * 100.0).round() / 100.0;
     let film: Vec<Value> = clips.iter().map(|clip| {
         let mut said = Map::from_iter([("clip".to_owned(), json!(bare(&clip.clip)))]);
-        let points = [("from_s", clip.first), ("to_s", clip.out), ("seconds", clip.frames)];
+        let points = [("from_s", clip.first), ("to_s", clip.out), ("seconds", clip.frames), ("begins_at_s", clip.at)];
         said.extend(points.into_iter().filter_map(|(key, frames)| Some((key.to_owned(), json!(at(frames?))))));
         Value::Object(said)
     }).collect();
@@ -218,7 +223,7 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<Map<String, Va
         let takes = lock.asset(&held.name).map_or(0, |asset| asset.versions.len());
         json!({ "shot": held.name, "kind": kind_of(held, &lock, folder), "takes": takes, "fields": fields })
     }).collect();
-    let lasts: Option<u64> = clips.iter().map(|clip| frames_of(clip, fps, &written, &lock, |_| None)).sum();
+    let lasts = film_frames(&clips, |clip| frames_of(clip, fps, &written, &lock, |_| None));
     Ok(Some(Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into()), ("shots".to_owned(), shots.into())])))
 }
 
@@ -465,14 +470,34 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         let field = length_of(&tool)?;
         held.get(&field.field).or(field.default.as_ref())?.as_f64()
     };
-    let known: Option<u64> = after.iter().map(|clip| frames_of(clip, fps, written, lock, lasts)).sum();
+    // A clip that a person put later keeps its place behind the clip it stood behind, and follows any other one.
+    let ahead = |clips: &[Clip], n: usize| n.checked_sub(1).map(|n| name_key(shows(&clips[n])));
+    for n in 0..after.len() {
+        let stays = before.iter().enumerate().any(|(was, held)| held.at == after[n].at && name_key(shows(held)) == name_key(shows(&after[n])) && ahead(&before, was) == ahead(&after, n));
+        if !stays {
+            after[n].at = None;
+        }
+    }
+    let known = film_frames(&after, |clip| frames_of(clip, fps, written, lock, lasts));
     let length = known.map(|frames| frames as f64 / fps);
     if let (Some(asked), Some(length)) = (asked.length_s, length)
         && wrongs.is_empty()
         && (length - asked).abs() > NEAR_S
     {
         wrongs.push(wrong("length_s", {
-            let each = after.iter().filter_map(|clip| Some(format!("{} {:.1}", shows(clip), frames_of(clip, fps, written, lock, lasts)? as f64 / fps))).collect::<Vec<_>>().join(", ");
+            // The gaps as well, or it would shorten a shot for one.
+            let mut end = 0;
+            let mut each: Vec<String> = vec![];
+            for clip in &after {
+                let frames = frames_of(clip, fps, written, lock, lasts).unwrap_or_default();
+                let gap = clip.at.unwrap_or_default().saturating_sub(end);
+                if gap > 0 {
+                    each.push(format!("a gap of {:.1}", gap as f64 / fps));
+                }
+                each.push(format!("{} {:.1}", shows(clip), frames as f64 / fps));
+                end += gap + frames;
+            }
+            let each = each.join(", ");
             let by = (length - asked).abs();
             format!("The film would last {length:.1} seconds and not {asked}: {each}. That's {by:.1} too {}, so {} by {by:.1} in all.", if length < asked { "short" } else { "long" }, if length < asked { "make shots longer, or add one," } else { "make shots shorter, or leave one out," })
         }));
