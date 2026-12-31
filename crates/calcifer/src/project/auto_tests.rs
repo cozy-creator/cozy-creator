@@ -28,14 +28,30 @@ async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
 /// `machine` holds all of `models` and nothing else, and is as `too` makes it.
 fn holds(api: &Api, machine: &str, models: &[(&str, u64)], too: impl Fn(&mut v1::StatusFrame)) {
     let mut frame = api.machines.frame(machine).unwrap();
-    frame.models = models.iter().map(|(model, gb)| {
-        let (model, release) = model.split_once('@').unwrap();
-        let held = v1::Checkpoint { tree: format!("sha256:{model}@{release}"), manifest: "sha256:header".into(), release: release.into(), role: "model".into(), bytes: gb * GB, held_bytes: gb * GB, complete: Some(true), ..Default::default() };
+    frame.models = models.iter().map(|(written, gb)| {
+        let (model, release) = written.split_once('@').unwrap_or((written, ""));
+        let held = v1::Checkpoint { tree: format!("sha256:{written}"), manifest: "sha256:header".into(), release: release.into(), role: "model".into(), bytes: gb * GB, held_bytes: gb * GB, complete: Some(true), ..Default::default() };
         v1::Model { model: model.into(), checkpoints: vec![held], ..Default::default() }
     }).collect();
     too(&mut frame);
     api.machines.stream_test_frame(machine, frame);
     api.calcifer.machine_changed();
+}
+
+/// A LoRA for Klein, as the Hub's list has it.
+fn on_the_hub(api: &Api, lora: &str) {
+    let card = json!({"model": {"org": "acme", "name": lora, "created_at": "2026-12-01T00:00:00Z", "kind": "lora", "family": "flux-3-klein", "triggers": [], "strength": 0.8, "tags": ["ink"]}, "releases": [], "checkpoints": []});
+    api.machines.hubs.model_tags.record_card(&api.machines.hubs.default_origin(), &serde_json::from_value(card).unwrap());
+}
+
+/// Another rental, with room for everything.
+fn second(api: &Arc<Api>, root: &std::path::Path) {
+    rental(api, "second", 7, Some(1 << 40));
+    let mut frame = api.machines.frame("second").unwrap();
+    frame.node.worker_id = "second's".into();
+    frame.disk = Some(v1::Disk { total_bytes: 900 * GB, free_bytes: 600 * GB, reserve_bytes: 50 * GB, ..Default::default() });
+    api.machines.stream_test_frame("second", frame);
+    up(api, root, "second");
 }
 
 async fn makes_auto(api: &Arc<Api>, project: &Project, on: &[&str]) {
@@ -135,12 +151,7 @@ fn a_box_on_auto_goes_where_there_is_room() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project) = stage(root.path()).await;
-        rental(&api, "second", 7, Some(1 << 40));
-        let mut frame = api.machines.frame("second").unwrap();
-        frame.node.worker_id = "second's".into();
-        frame.disk = Some(v1::Disk { total_bytes: 900 * GB, free_bytes: 600 * GB, reserve_bytes: 50 * GB, ..Default::default() });
-        api.machines.stream_test_frame("second", frame);
-        up(&api, root.path(), "second");
+        second(&api, root.path());
         makes_auto(&api, &project, &["rental", "second"]).await;
         answers(&api, &project, BOTH).await;
         let (run, routed) = made(&api, &project, 1).await;
@@ -213,11 +224,7 @@ fn what_lies_on_a_machine_without_a_gpu_isnt_there_for_auto() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project) = stage(root.path()).await;
-        let hub = api.machines.hubs.default_origin();
-        for lora in ["here", "both"] {
-            let card = json!({"model": {"org": "acme", "name": lora, "created_at": "2026-12-01T00:00:00Z", "kind": "lora", "family": "flux-3-klein", "triggers": [], "strength": 0.8, "tags": ["ink"]}, "releases": [], "checkpoints": []});
-            api.machines.hubs.model_tags.record_card(&hub, &serde_json::from_value(card).unwrap());
-        }
+        ["here", "both"].iter().for_each(|lora| on_the_hub(&api, lora));
         let _runs = here(&api, 800, 100);
         let bare = |frame: &mut v1::StatusFrame| frame.gpus.clear();
         holds(&api, "local", &[("acme/here@1.0.0", 1), ("acme/both@1.0.0", 1), WEIGHTS[0], WEIGHTS[1]], bare);
@@ -249,5 +256,33 @@ fn the_better_model_is_measured_where_it_had_no_room() {
         assert_eq!((run.machine.as_deref(), run.target.contains("flux.3-klein/image")), (Some("rental"), true));
         assert_eq!(routed.better.unwrap().line, "Qwen Image 2.1 would suit this better and takes 69 GB.");
         api.down().await.unwrap();
+    });
+}
+
+/// A LoRA that only one of a person's machines has may be chosen, and the box goes there. Where that one can't make it, the LoRA goes along, as
+/// one that a person names does.
+#[test]
+fn a_lora_that_one_machine_has_is_used() {
+    deep(async {
+        for (full, goes_to) in [(false, "second"), (true, "rental")] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project) = stage(root.path()).await;
+            second(&api, root.path());
+            free(&api, 300);
+            on_the_hub(&api, "ink");
+            fit::weighs(&api.machines.hubs.default_origin(), "acme/ink", GB / 2);
+            holds(&api, "rental", &WEIGHTS[..2], |_| {});
+            holds(&api, "second", &[&WEIGHTS[..2], &[("acme/ink", 1)]].concat(), |_| {});
+            makes_auto(&api, &project, &["rental", "second"]).await;
+            nth(&api, &project, 0).await;
+            if full {
+                holds(&api, "second", &[("acme/ink", 1)], |frame| frame.disk = Some(v1::Disk { total_bytes: 900 * GB, free_bytes: 50 * GB, reserve_bytes: 50 * GB, ..Default::default() }));
+            }
+            let asked = answers(&api, &project, r#"{"tool":"flux.3-klein/image","loras":[{"model":"acme/ink","strength":0.8}]}"#).await;
+            assert!(asked.spec.payload.unwrap().get().contains("- acme/ink | fam:flux-3-klein"));
+            let (run, routed) = made(&api, &project, 1).await;
+            assert_eq!((run.machine.as_deref(), routed.loras.iter().map(|lora| lora.model.as_str()).collect::<Vec<_>>()), (Some(goes_to), vec!["acme/ink"]), "{full}");
+            api.down().await.unwrap();
+        }
     });
 }

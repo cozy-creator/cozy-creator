@@ -252,7 +252,7 @@ pub(crate) struct RouteInput {
     pub(crate) user_params: Map<String, Value>,
     /// Optional reference image thumbnails attached as VLM vision context.
     pub(crate) images: Vec<VlmImage>,
-    /// The machines that may make it: what's on them already is told, and only their checkpoints and LoRAs may be chosen.
+    /// The machines that may make it: what's on them already is told, and only checkpoints and LoRAs that one of them has may be chosen.
     pub(crate) on: Vec<On>,
 }
 
@@ -1538,12 +1538,12 @@ async fn prepared_route(
     let frames: Vec<_> = (input.on.iter().filter_map(|on| api.machines.frame(&on.to_string())))
         .filter(|frame| !frame.gpus.is_empty() && frame.node.gpu_problems.is_empty())
         .collect();
-    // A checkpoint or LoRA that Auto chooses is never downloaded for that, whichever of them makes it.
+    // Auto chooses a checkpoint or LoRA only if one of them has it. The quotes count its download elsewhere, as if a person had named it.
     let whole = |frame: &::api::machine::StatusFrame, slug: &str| {
         (frame.models.iter().filter(|model| canonical_model_slug(&model.model) == slug).flat_map(|model| &model.checkpoints))
             .any(|held| held.complete == Some(true) || held.bytes > 0 && held.held_bytes >= held.bytes)
     };
-    let held = |model: &str| !frames.is_empty() && frames.iter().all(|frame| whole(frame, &canonical_model_slug(model)));
+    let held = |model: &str| frames.iter().any(|frame| whole(frame, &canonical_model_slug(model)));
     catalog.checkpoints.retain(|checkpoint| held(&checkpoint.model));
     catalog.loras.retain(|lora| held(&lora.model));
 
