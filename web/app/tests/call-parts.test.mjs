@@ -69,6 +69,10 @@ describe("The parameters of a call", () => {
     assert.deepEqual(asked.settings, { duration_s: 8, aspect_ratio: "9:16", seed: 4 })
     assert.deepEqual(said({ aspect_ratio: "9:16" }, asked.settings).slice(0, 2).map((row) => row.slice(0, 3)), [["Length", "8 s", "expander"], ["Shape", "9:16", "person"]])
   })
+  it("say what went out, where that isn't what somebody set", () => {
+    const rows = rowsOf(fields, { duration_s: 40, aspect_ratio: "9:16", turbo: false }, { sent: { duration_s: 15, aspect_ratio: "9:16" } })
+    assert.deepEqual(rows.map(({ label, shown, by }) => [label, shown, by]), [["Length", "15 s (set: 40 s)", "person"], ["Shape", "9:16", "person"], ["Turbo", "Off", "person"]])
+  })
   it("say what isn't chosen yet, and nothing of what nobody sets", () => {
     assert.deepEqual(said({}, {}, true)[0], ["Length", "5 s", undefined, 5])
     assert.deepEqual(said({}, {}), [["Length", "5 s", undefined, 5], ["Turbo", "On", undefined, true]])

@@ -1445,6 +1445,59 @@ fn an_expansion_holds_settings_and_a_take_keeps_its_request() {
     });
 }
 
+/// What take `number` of the shot says its model read, `full` or not.
+async fn prompt_read(api: &Arc<Api>, project: &Project, number: u32, full: bool) -> Value {
+    let asked = Query(serde_json::from_value(json!({"names": format!("shot.{number}"), "full": full})).unwrap());
+    let read = nodes::read(State(api.clone()), Path(project.id.clone()), asked).await.unwrap().0;
+    serde_json::to_value(read).unwrap()["nodes"]["shot"]["takes"][0]["prompt_read"].clone()
+}
+
+/// `take`'s run ends with `result`: its number in the box.
+async fn lands_with(api: &Arc<Api>, project: &Project, take: &str, result: &Value) -> u32 {
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(take)));
+    let video = v1::Product { output: "video".into(), rev: 1, length: 42, digest, media_type: "video/mp4".into(), ..Default::default() };
+    let said = v1::Json::parse(&result.to_string()).unwrap();
+    ends(api, project, take, v1::Outcome { status: "succeeded".into(), result: Some(said), outputs: vec![video], ..Default::default() }).await;
+    project.folder.lock().unwrap().asset("shot").unwrap().by_id(take).unwrap().number
+}
+
+/// A model says in its run's result what it read, and the take read in full has it, also where that's what was sent. A project opened on another computer brings its
+/// runs with it. Where it isn't known there is none: for a shot made in several goes, a model that doesn't say, and a run that isn't here, as after a sync.
+#[test]
+fn a_take_says_what_its_model_read() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": "A lit street."}, "rewriter": "off"})).await;
+        const SECTIONS: &str = "integrated_multimodal_description: A lit street.\n\nnon_diegetic_music: N/A";
+        let mut first = None;
+        for (result, known) in [(json!({"prompt": SECTIONS}), Some(SECTIONS)), (json!({"prompt": "A lit street."}), Some("A lit street.")), (json!({"prompt": SECTIONS, "shot": {}}), None), (json!({"prompt": ""}), None), (json!({}), None)] {
+            let take = asked(&api, &project, json!({"join": false})).await.unwrap().takes.remove(0);
+            let number = lands_with(&api, &project, &take, &result).await;
+            assert_eq!(prompt_read(&api, &project, number, true).await, json!(known), "{result}");
+            assert_eq!(prompt_read(&api, &project, number, false).await, Value::Null, "only in full");
+            first.get_or_insert(number);
+        }
+        let dir = project.folder.dir.clone();
+        api.down().await.unwrap();
+        drop((api, project));
+        let other = super::copied_tests::computer(&root.path().join("another"));
+        let there = other.projects.open(&other, &dir).unwrap();
+        assert_eq!(prompt_read(&other, &there, first.unwrap(), true).await, json!(SECTIONS), "the project's folder has its runs");
+        other.down().await.unwrap();
+        drop((other, there));
+        // A sync brings the takes and not the runs.
+        let records = rusqlite::Connection::open(dir.join("project.db")).unwrap();
+        records.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM outputs; DELETE FROM runs").unwrap();
+        drop(records);
+        let synced = super::copied_tests::computer(&root.path().join("third"));
+        let there = synced.projects.open(&synced, &dir).unwrap();
+        assert!(there.folder.lock().unwrap().asset("shot").unwrap().versions.iter().all(|version| version.request.is_some()));
+        assert_eq!(prompt_read(&synced, &there, first.unwrap(), true).await, Value::Null, "its run isn't here");
+        synced.down().await.unwrap();
+    });
+}
+
 /// A chat's answer keeps no request: each is sent the whole conversation, which its turns hold already.
 #[test]
 fn a_chats_answers_dont_keep_the_conversation_again() {
@@ -1472,7 +1525,7 @@ fn a_chats_answers_dont_keep_the_conversation_again() {
     });
 }
 
-/// Of what a take of an encrypted project was asked with, nothing is written outside it: not while it's on its way, and not once it's there.
+/// Of what a take of an encrypted project was asked with, and of what its model read, nothing is written outside it: not while it's on its way, and not once it's there.
 #[test]
 fn an_encrypted_projects_request_stays_in_it() {
     deep(async {
@@ -1494,9 +1547,11 @@ fn an_encrypted_projects_request_stays_in_it() {
         let pending = sent(&project, &take).await;
         assert!(json!(pending.version.request).to_string().contains(WORD));
         kept_in_it("on its way");
-        lands(&api, &project, &take).await;
-        let lock = project.folder.lock().unwrap();
-        assert!(lock.asset("shot").unwrap().versions.iter().any(|version| version.id == take && version.request == pending.version.request));
+        // What its model says it read is the project's too.
+        let read = format!("summary: a {WORD} on a square");
+        let number = lands_with(&api, &project, &take, &json!({"prompt": read})).await;
+        assert_eq!(prompt_read(&api, &project, number, true).await, json!(read));
+        assert_eq!(project.folder.lock().unwrap().asset("shot").unwrap().by_id(&take).unwrap().request, pending.version.request);
         kept_in_it("there");
         api.down().await.unwrap();
     });

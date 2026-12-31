@@ -2744,233 +2744,14 @@ impl ExecBackend for CpuRefBackend {
                 }
                 Ok(())
             }
-            OpKind::Moe {
-                experts,
-                top_k,
-                in_features,
-                hidden,
-                act,
-                router,
-                router_weight,
-                router_bias,
-                expert_weights,
-                packed_experts,
-                shared_weights,
-                ..
-            } => {
-                use crate::exec::cuda_backend::{dequantize_ggml_row_f32_pub, ggml_cpu_row_bytes_pub};
-                use crate::exec::graph::{FfnAct, MoeExpertWeights, RouterScore};
-                let router_score = &router.score;
-                let renormalize = &router.renorm;
-                let in_desc = input_descs[0];
-                let out_desc = output_descs[0];
-                let in_off = input_slices[0].1.offset as usize;
-                let out_off = output_slices[0].1.offset as usize;
-                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
-                    context: node.name.clone(),
-                    detail: e.to_string(),
-                })?;
-                let tokens = numel / (*in_features).max(1);
-                let rw_bytes = resolve_weight_slice(
-                    &self.pinned_weights,
-                    &self.staged_slots,
-                    router_weight,
-                    weight_slot,
-                )?;
-                let rw_dt = weight_dtype(router_weight)?;
-                let rb_pair = match router_bias {
-                    Some(b) => Some((
-                        resolve_weight_slice(
-                            &self.pinned_weights,
-                            &self.staged_slots,
-                            b,
-                            weight_slot,
-                        )?,
-                        weight_dtype(b)?,
-                    )),
-                    None => None,
-                };
-                let dot_row = |w_ref: &crate::exec::graph::WeightRef,
-                               w_bytes: &[u8],
-                               row_idx: usize,
-                               cols: usize,
-                               x_vec: &[f32]|
-                 -> Result<f32, ExecError> {
-                    if w_ref.encoding.is_ggml() {
-                        let rb = ggml_cpu_row_bytes_pub(w_ref.encoding, cols)?;
-                        let start = row_idx * rb;
-                        let mut row_f32 = vec![0.0_f32; cols];
-                        dequantize_ggml_row_f32_pub(
-                            w_ref.encoding,
-                            &w_bytes[start..start + rb],
-                            cols,
-                            &mut row_f32,
-                        )?;
-                        let mut acc = 0.0_f32;
-                        for (k, &xv) in x_vec.iter().enumerate() {
-                            acc += xv * row_f32[k];
-                        }
-                        Ok(acc)
-                    } else {
-                        let w_dt = weight_dtype(w_ref)?;
-                        let w_row = row_idx * cols;
-                        let mut acc = 0.0_f32;
-                        for (k, &xv) in x_vec.iter().enumerate() {
-                            acc += xv * read_elem_f32(w_bytes, 0, w_row + k, w_dt)?;
-                        }
-                        Ok(acc)
-                    }
-                };
-                let run_ffn = |ew: &MoeExpertWeights,
-                               expert_offset: usize,
-                               x_tok: &[f32]|
-                 -> Result<Vec<f32>, ExecError> {
-                    let up_b = resolve_weight_slice(
-                        &self.pinned_weights,
-                        &self.staged_slots,
-                        &ew.up_proj,
-                        weight_slot,
-                    )?;
-                    let dn_b = resolve_weight_slice(
-                        &self.pinned_weights,
-                        &self.staged_slots,
-                        &ew.down_proj,
-                        weight_slot,
-                    )?;
-                    let gate_b = match &ew.gate_proj {
-                        Some(gw) => Some((
-                            gw,
-                            resolve_weight_slice(
-                                &self.pinned_weights,
-                                &self.staged_slots,
-                                gw,
-                                weight_slot,
-                            )?,
-                        )),
-                        None => None,
-                    };
-                    let mut mid = vec![0.0_f32; *hidden];
-                    let up_row_base = expert_offset * (*hidden);
-                    for h in 0..*hidden {
-                        let up_v = dot_row(&ew.up_proj, up_b, up_row_base + h, *in_features, x_tok)?;
-                        mid[h] = match act {
-                            FfnAct::SwiGlu => {
-                                let (gw, gb) = gate_b.ok_or_else(|| ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: "SwiGlu expert missing gate_proj".to_owned(),
-                                })?;
-                                let gv = dot_row(gw, gb, up_row_base + h, *in_features, x_tok)?;
-                                (gv / (1.0_f32 + (-gv).exp())) * up_v
-                            }
-                            FfnAct::GeGlu => {
-                                let (gw, gb) = gate_b.ok_or_else(|| ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: "GeGlu expert missing gate_proj".to_owned(),
-                                })?;
-                                let gv = dot_row(gw, gb, up_row_base + h, *in_features, x_tok)?;
-                                gelu_erf(gv) * up_v
-                            }
-                            FfnAct::Silu => up_v / (1.0_f32 + (-up_v).exp()),
-                            FfnAct::Gelu => {
-                                let k = (2.0_f32 / std::f32::consts::PI).sqrt();
-                                0.5_f32
-                                    * up_v
-                                    * (1.0_f32
-                                        + (k * (up_v + 0.044715_f32 * up_v * up_v * up_v)).tanh())
-                            }
-                            FfnAct::GeluErf => gelu_erf(up_v),
-                            FfnAct::Relu2 => {
-                                let r = up_v.max(0.0_f32);
-                                r * r
-                            }
-                        };
-                    }
-                    let mut out_tok = vec![0.0_f32; *in_features];
-                    let dn_row_base = expert_offset * (*in_features);
-                    for (o, dst) in out_tok.iter_mut().enumerate() {
-                        *dst = dot_row(&ew.down_proj, dn_b, dn_row_base + o, *hidden, &mid)?;
-                    }
-                    Ok(out_tok)
-                };
-
-                let mut x_tok = vec![0.0_f32; *in_features];
-                let mut logits = vec![0.0_f32; *experts];
-                let mut scores = vec![0.0_f32; *experts];
-                let mut out_all = vec![0.0_f32; tokens * *in_features];
-                for t in 0..tokens {
-                    let base = t * *in_features;
-                    for (k, dst) in x_tok.iter_mut().enumerate() {
-                        *dst = read_elem_f32(&self.arena, in_off, base + k, in_desc.dtype)?;
-                    }
-                    for e in 0..*experts {
-                        let mut acc = match rb_pair {
-                            Some((bb, bdt)) => read_elem_f32(bb, 0, e, bdt)?,
-                            None => 0.0_f32,
-                        };
-                        let w_row = e * *in_features;
-                        for (k, &xv) in x_tok.iter().enumerate() {
-                            acc += xv * read_elem_f32(rw_bytes, 0, w_row + k, rw_dt)?;
-                        }
-                        logits[e] = acc;
-                    }
-                    match router_score {
-                        RouterScore::Softmax => {
-                            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                            let mut sum = 0.0_f32;
-                            for (e, &l) in logits.iter().enumerate() {
-                                let v = (l - max_l).exp();
-                                scores[e] = v;
-                                sum += v;
-                            }
-                            let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
-                            for s in &mut scores {
-                                *s *= inv;
-                            }
-                        }
-                        RouterScore::Sigmoid => {
-                            for (e, &l) in logits.iter().enumerate() {
-                                scores[e] = 1.0_f32 / (1.0_f32 + (-l).exp());
-                            }
-                        }
-                    }
-                    let mut order: Vec<usize> = (0..*experts).collect();
-                    order.sort_by(|&a, &b| {
-                        scores[b]
-                            .total_cmp(&scores[a])
-                            .then_with(|| a.cmp(&b))
-                    });
-                    let mut chosen: Vec<(usize, f32)> = order
-                        .into_iter()
-                        .take(*top_k)
-                        .map(|e| (e, scores[e]))
-                        .collect();
-                    if *renormalize {
-                        let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
-                        if sum > 0.0 {
-                            for (_, w) in &mut chosen {
-                                *w /= sum;
-                            }
-                        }
-                    }
-                    let acc_slice = &mut out_all[base..base + *in_features];
-                    for &(e, w) in &chosen {
-                        let e_out = match packed_experts {
-                            Some(pe) => run_ffn(pe, e, &x_tok)?,
-                            None => run_ffn(&expert_weights[e], 0, &x_tok)?,
-                        };
-                        for (dst, &v) in acc_slice.iter_mut().zip(e_out.iter()) {
-                            *dst += w * v;
-                        }
-                    }
-                    for sw in shared_weights {
-                        let s_out = run_ffn(sw, 0, &x_tok)?;
-                        for (dst, &v) in acc_slice.iter_mut().zip(s_out.iter()) {
-                            *dst += v;
-                        }
-                    }
-                }
-                for (i, &val) in out_all.iter().enumerate() {
-                    write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, val)?;
+            OpKind::Moe { .. } => {
+                let (x, out) = (input_descs[0], output_descs[0]);
+                let (from, to) = (input_slices[0].1.offset as usize, output_slices[0].1.offset as usize);
+                let numel = x.numel().map_err(|e| ExecError::Backend { context: node.name.clone(), detail: e.to_string() })?;
+                let x = (0..numel).map(|i| read_elem_f32(&self.arena, from, i, x.dtype)).collect::<Result<Vec<_>, _>>()?;
+                let sums = crate::exec::moe_ref::moe(&node.op, &node.name, &x, |w| resolve_weight_slice(&self.pinned_weights, &self.staged_slots, w, weight_slot))?;
+                for (i, sum) in sums.into_iter().enumerate() {
+                    write_elem_f32(&mut self.arena, to, i, out.dtype, sum)?;
                 }
                 Ok(())
             }
@@ -4137,6 +3918,88 @@ mod tests {
         };
         let direct_ladder = plan_residency_ladder(&graph, &arena, &direct_budget).unwrap();
         assert_eq!(direct_ladder.primary().unwrap().graph_fingerprint, graph.fingerprint);
+    }
+
+    /// The thread that launches the card's work also copies weights, and waits in a copy until the block before has left the slot.
+    /// So whatever else the card can compute meanwhile has to be launched by then.
+    #[test]
+    fn all_blocks_before_are_launched_when_a_streamed_one_is_copied() {
+        const MIB: u64 = 1024 * 1024;
+        let mut gb = GraphBuilder::new();
+        let mut cur = gb.input("x", TensorDesc::contiguous(vec![2, 16], DType::F32));
+        for at in 0..8 {
+            let block = gb.block_enter(format!("blk_{at}"));
+            let w = WeightRef::new("model", format!("blk.{at}.weight"), 2 * MIB, WeightEncoding::F32);
+            cur = gb.linear(format!("lin_{at}"), cur, 16, 16, w, None, PrecisionReq::strict_f32());
+            gb.block_exit(block);
+        }
+        gb.mark_output(cur);
+        let graph = gb.finish().unwrap();
+        let choices = select_kernels_for_graph(&graph, ExecTarget::CpuRef).unwrap();
+        let arena = allocate_arena(&graph, &choices).unwrap();
+
+        // Room for one slot, for two, and for two beside three blocks that stay.
+        for (weights_mib, slots, streamed) in [(2, 1, 8), (4, 2, 8), (10, 2, 5)] {
+            let budget = HardwareBudget {
+                usable_vram_bytes: arena.vmm_window_bytes + weights_mib * MIB,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 4,
+                block_compute_ms_hint: 5.0,
+            };
+            let ladder = plan_residency_ladder(&graph, &arena, &budget).unwrap();
+            let plan = ladder.primary().unwrap();
+            assert_eq!((plan.ring_slots, plan.streamed_blocks.len()), (slots, streamed), "{:?}", plan.residency_mode);
+            verify_schedule(&graph, plan).unwrap();
+
+            let runs = |block: crate::exec::graph::BlockId, enter: bool| {
+                plan.schedule.iter().position(|op| match op {
+                    ScheduleOp::ComputeNode { node_id, .. } => match graph.node(*node_id).unwrap().op {
+                        OpKind::BlockEnter(at) => enter && at == block,
+                        OpKind::BlockExit(at) => !enter && at == block,
+                        _ => false,
+                    },
+                    _ => false,
+                })
+            };
+            let copied = |block: crate::exec::graph::BlockId| {
+                plan.schedule.iter().position(|op| matches!(op, ScheduleOp::WeightH2D { block: Some(at), .. } if *at == block))
+            };
+            for &at in &plan.streamed_blocks[slots..] {
+                let copied = copied(graph.blocks[at].id);
+                assert!(copied > runs(graph.blocks[at - 1].id, false), "block {at} is copied before the last one is launched");
+                assert!(copied < runs(graph.blocks[at].id, true), "block {at} runs before it is copied");
+            }
+        }
+    }
+
+    /// Numbers by MAGI-2's own lines (`magi2.py`, `MultiHeadMoE`): the bias changes which experts are chosen, not their weights.
+    #[test]
+    fn a_router_picks_by_the_biased_scores_and_weighs_by_the_others() {
+        use crate::exec::graph::{CanonicalF32, Router, RouterScore};
+        let logits = [
+            [-0.820_134_5, 0.395_631_2, 1.926_368_1, -0.330_011_7, 0.198_445_1, 0.782_072_7],
+            [1.039_107_7, -0.724_510_7, -0.848_908_6, -1.216_929_4, -1.815_728_7, -0.345_242],
+            [-2.061_477_9, 0.674_100_7, -1.323_345_8, -1.359_769, -0.866_701_6, -0.564_006_7],
+        ];
+        let bias = [0.0, 0.3, -0.2, 0.05, 0.0, 0.6];
+        let router = Router { score: RouterScore::Sigmoid, scale: CanonicalF32::new(5.16), ..Router::default() };
+        let want = [
+            [(5, 1.641_656), (1, 1.429_933_1), (2, 2.088_410_6)],
+            [(5, 1.445_652_7), (0, 2.576_060_3), (1, 1.138_286_8)],
+            [(5, 1.416_463_4), (1, 2.587_536_3), (4, 1.156)],
+        ];
+        for (logits, want) in logits.iter().zip(want) {
+            for ((e, weight), (want_e, want_weight)) in router.picks(logits, Some(&bias), 3).into_iter().zip(want) {
+                assert_eq!(e, want_e);
+                assert!((weight - want_weight).abs() < 1e-6, "{weight} for {want_weight}");
+            }
+        }
+        let unbiased = |logits: &[f32]| router.picks(logits, None, 3).into_iter().map(|(e, _)| e).collect::<Vec<_>>();
+        assert_eq!(logits.map(|l| unbiased(&l)), [[2, 5, 1], [0, 5, 1], [1, 5, 4]]);
+        // Two alike: the first. And unless they are to add up to 1, the weights are the scores.
+        let plain = Router { renorm: false, ..Router::default() };
+        assert_eq!(plain.picks(&[1.0; 4], None, 2), [(0, 0.25), (1, 0.25)]);
     }
 
     /// Codex Counterexample #1 (`design/strassen-model-cutover.md`):

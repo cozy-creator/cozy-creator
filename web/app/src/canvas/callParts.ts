@@ -146,8 +146,9 @@ const empty = (value: unknown) => value === undefined || value === null || value
 
 /** Every parameter that counts in a call, in its tool's order: as a person set it, else as whoever wrote the call chose it, else as its tool has it.
  *  `chosen`: undefined until it's written. `asWritten`: nobody chooses any more. `hears`: it's given a sound, or a video that may have one.
+ *  `sent`: what went out, which isn't always what somebody set.
  *  `auto`: its model is still to be chosen, and all of it with that. */
-export function rowsOf(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>, { chosen, asWritten = false, hears = true, auto = false }: { chosen?: Readonly<Record<string, unknown>>; asWritten?: boolean; hears?: boolean; auto?: boolean } = {}): CallRow[] {
+export function rowsOf(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>, { chosen, sent, asWritten = false, hears = true, auto = false }: { chosen?: Readonly<Record<string, unknown>>; sent?: Readonly<Record<string, unknown>>; asWritten?: boolean; hears?: boolean; auto?: boolean } = {}): CallRow[] {
   const open = !chosen && !asWritten
   const kept = values.keep_size ?? chosen?.keep_size
   return fields.flatMap((field): CallRow[] => {
@@ -160,7 +161,8 @@ export function rowsOf(fields: readonly ToolField[], values: Readonly<Record<str
     if (!SETTABLE.includes(field.type) || ["keep_size", "seed"].includes(field.field)) return []
     const label = /^duration(_s)?$/.test(field.field) ? "Length" : field.type === "shape" ? "Shape" : isPromotedMegapixelsField(field) ? "Size" : field.field === "generate_audio" ? "Sound" : field.label
     const said = (value: unknown) => (field.field === "generate_audio" ? (value ? "Made with the picture" : hears && (values.hear_source_audio ?? chosen?.hear_source_audio) ? "The source's" : "None") : wordOf(field, value))
-    if (!empty(set)) return [{ name: field.field, label, shown: said(set), by: "person" }]
+    const went = sent?.[field.field]
+    if (!empty(set)) return [{ name: field.field, label, shown: empty(went) || said(went) === said(set) ? said(set) : `${said(went)} (set: ${said(set)})`, by: "person" }]
     // What has no effect here says nothing.
     if ((field.when && !holds(field.when, values[field.when.field] ?? fields.find((one) => one.field === field.when!.field)?.default)) || (field.field === "hear_source_audio" && !hears)) return []
     if (kept === true && isPromotedMegapixelsField(field)) return [{ name: field.field, label, shown: "As the original", by: values.keep_size === true ? "person" : "expander" }]

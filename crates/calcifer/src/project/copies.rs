@@ -2,8 +2,8 @@
 //! of `files/`. Here its copies follow: the one it was uploaded as, those that runs had staged, the pieces cut from it for a run, and what this computer's
 //! machine kept to save itself work.
 //!
-//! What goes is told by the document, which marks what a purge took (`Document::purged_files`), never by nothing naming it; and only a file that `files/`
-//! doesn't have: a take that was marked by mistake (cl-1873) still has its file there, and keeps every copy.
+//! What goes is told by the document, which marks what a purge took (`Document::purged_files`), never by nothing naming it; and only a file that neither
+//! `files/` nor a machine has: a take that was marked by mistake (cl-1873) still has its file there, and keeps every copy.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -37,7 +37,7 @@ pub(super) fn clear(api: &Api, folder: &Folder) -> Result<Left, Error> {
     let _collecting = folder.collecting();
     let (doc, lock) = (folder.document()?, folder.lock()?);
     let marked = doc.map(|doc| doc.purged_files(&[])).transpose()?.unwrap_or_default();
-    let mut gone: BTreeSet<String> = marked.into_iter().filter(|sha256| !lock.files.contains_key(sha256)).collect();
+    let mut gone: BTreeSet<String> = marked.into_iter().filter(|sha256| lock.files.get(sha256).is_none_or(|file| folder.missing(file))).collect();
     if gone.is_empty() && owed == Copies::NeverLooked {
         // One that can't be written is looked at again as it opens next.
         let _ = folder.copies_gone();

@@ -20,7 +20,7 @@ import { chipWords, isEditPlate, mentionsIn, slotDisplayLabel, slotFieldFor, wit
 import { paintTriggers, takesWords, typedIn, unpaint, useTriggers } from "./triggers"
 import { UNSUPPORTED, UnsupportedNote, usable } from "./Unsupported"
 import { isSelf, mentionFrom, NO_BARE_SELF } from "./versions"
-import { carried } from "./words"
+import { carried, selectedIn } from "./words"
 
 /** A character span `[start, end)` in what the box says as plain text (`read(box)`). */
 interface TextSpan {
@@ -653,9 +653,11 @@ export function MentionText({
       lastTextRef.current = current
       return
     }
-    // Typed in, and what it says moved under the caret (another's words merged in): the caret stays where it was in the words.
+    // Typed in, and what it says moved under the caret (another's words merged in): the caret stays where it was in the words, and what's selected
+    // stays selected. As a caret alone, what's typed next would stand beside the words it was to replace.
     const said = focused ? current : null
     const at = said === null ? null : caretIn(el)
+    const picked = said === null ? null : selectionOffsets(el)
     el.replaceChildren(...nodes)
     const after = read(el)
     lastTextRef.current = after
@@ -672,10 +674,12 @@ export function MentionText({
     }
     if (at !== null && said !== null) {
       const targetAt = typing ? at : carried(said, value, at)
-      caretAt(el, targetAt)
+      const still = picked && picked.anchor !== picked.focus ? (typing ? picked : selectedIn(said, value, picked)) : null
+      if (still) selectOffsets(el, still.anchor, still.focus)
+      else caretAt(el, targetAt)
       const selection = document.getSelection()
       caret.current = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null
-      lastSelectionRef.current = { anchor: targetAt, focus: targetAt }
+      lastSelectionRef.current = still ?? { anchor: targetAt, focus: targetAt }
       return
     }
     // What it pointed into is gone: a name dropped now goes at the end.

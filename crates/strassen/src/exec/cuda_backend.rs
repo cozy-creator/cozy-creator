@@ -49,11 +49,13 @@ use crate::exec::executor::{
     export_bound_outputs, outputs_leave, refuse_away_from_its_place, release_exported_device_outputs,
 };
 use crate::exec::graph::{
-    AttentionMask, AttnBiasKind, AttnSegKind, CausalPadding, DType, ElementwiseOp, FfnAct,
-    FramesBefore, GGML_WEIGHT_TAIL_BYTES, GateMode, GraphFingerprint, Layout, MoeExpertWeights,
-    NodeId, NormKind, Nvfp4ScaleOrder, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc,
+    AttentionMask, AttnBiasKind, AttnSegKind, CausalPadding, DType, ElementwiseOp,
+    FramesBefore, GGML_WEIGHT_TAIL_BYTES, GateMode, GraphFingerprint, Layout,
+    NodeId, NormKind, Nvfp4ScaleOrder, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, SlotId, TensorDesc,
     ValId, WeightEncoding, WeightRef, causal_conv3d_shapes, nvfp4_scale_bytes, staged_bytes,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::graph::{FfnAct, MoeExpertWeights, Router, RouterScore};
 #[cfg(feature = "cuda")]
 use crate::exec::graphlets::{
     CapturedGraphlet, GraphletCache, GraphletKey, ScheduleSegment, digest_pinned_vas,
@@ -127,6 +129,8 @@ pub(crate) mod attention;
 mod experts;
 #[cfg(feature = "cuda")]
 mod follow;
+#[cfg(feature = "cuda")]
+mod moe_int8;
 mod residency;
 #[cfg(feature = "cuda")]
 use follow::{DirectInputs, Trace};
@@ -8527,7 +8531,7 @@ impl LiveExecBackend {
         let (ops, stream) = (cuda.ops(), cuda.compute_stream());
         ops.w4a8_unpack(
             from + part(&stored, "weight")?, from + part(&stored, "group_scale")?, from + part(&stored, "codebook")?,
-            to + part(&plain, "weight")?, dim(n)?, dim(k)?, self.engine.sm_count(), stream,
+            to + part(&plain, "weight")?, dim(n)?, dim(k)?, 1, self.engine.sm_count(), stream,
         )
         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         cuda.dtod_async(to + part(&plain, "scale")?, from + part(&stored, "scale")?, n * 4).map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -12585,7 +12589,10 @@ impl LiveExecBackend {
                 let x = input(0, 1)?;
                 let numel = x.numel().map_err(|e| refuse(e.to_string()))?;
                 let tokens = numel / (*in_features).max(1);
-                if let Some(pe) = packed_experts
+                if let Some(pe) = packed_experts.as_ref().filter(|pe| pe.is_int8()) {
+                    let shape = moe_int8::Shape { tokens, experts: *experts, top_k: *top_k, dim: *in_features, hidden: *hidden };
+                    moe_int8::workspace_bytes(&shape, pe).ok_or_else(|| Error::Config("the moe's workspace overflows".into()))
+                } else if let Some(pe) = packed_experts
                     && pe.up_proj.encoding.is_ggml()
                 {
                     let packed_ws = moe_packed_ggml_cuda_workspace_bytes(
@@ -13370,6 +13377,7 @@ impl LiveExecBackend {
             let built = match kernel_id.as_str() {
                 _ if graph.node(*node_id).is_some_and(|node| node.op.unpacks().is_some()) => cuda.ops().has_w4a8_unpack(),
                 "gemm_int8_mma" => cuda.ops().has_int8_convrot(),
+                "cuda_backend::int8_moe" => cuda.ops().has_moe_gemm_int8(),
                 "gemm_fp8_tma" => cuda.ops().has_fp8_gemm(),
                 "cublaslt_matmul_fp8" => {
                     cuda.ops().has_fp8_quantize()
@@ -18428,14 +18436,13 @@ impl LiveExecBackend {
                 router,
                 router_weight,
                 router_bias,
+                pick_bias,
                 expert_weights,
                 packed_experts,
                 expert_slots,
                 shared_weights,
                 ..
             } => {
-                let router_score = &router.score;
-                let renormalize = &router.renorm;
                 let in_desc = input_descs[0];
                 let out_desc = output_descs[0];
                 let numel = in_desc.numel().map_err(|e| ExecError::Backend {
@@ -18450,6 +18457,21 @@ impl LiveExecBackend {
                     detail: "CUDA Moe requires workspace slice".to_owned(),
                 })?;
                 let ws_base = ptr_of(ws)?;
+                if let Some(experts_in_int8) = packed_experts.as_ref().filter(|pe| pe.is_int8()) {
+                    let shape = moe_int8::Shape { tokens, experts: *experts, top_k: *top_k, dim: *in_features, hidden: *hidden };
+                    let inputs = moe_int8::Inputs {
+                        x: x_ptr,
+                        out: out_ptr,
+                        workspace: (ws_base, ws.len),
+                        router,
+                        router_weight,
+                        router_bias: router_bias.as_ref(),
+                        pick_bias: pick_bias.as_ref(),
+                        experts: experts_in_int8,
+                        weight_slot,
+                    };
+                    return moe_int8::launch(cuda, state, &node.name, &shape, &inputs, self.engine.sm_count(), stream);
+                }
                 if let Some(pe) = packed_experts
                     && pe.up_proj.encoding.is_ggml()
                 {
@@ -18466,10 +18488,10 @@ impl LiveExecBackend {
                         *in_features,
                         *hidden,
                         *act,
-                        *router_score,
-                        *renormalize,
+                        router,
                         router_weight,
                         router_bias.as_ref(),
+                        pick_bias.as_ref(),
                         pe,
                         expert_slots.as_ref(),
                         shared_weights,
@@ -18598,50 +18620,10 @@ impl LiveExecBackend {
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); *experts];
-                let mut scores = vec![0.0_f32; *experts];
                 for t in 0..tokens {
-                    let row = &logits_bytes_host[t * *experts * 4..(t + 1) * *experts * 4];
-                    let row_logits: Vec<f32> = row
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
-                    match router_score {
-                        RouterScore::Softmax => {
-                            let max_l =
-                                row_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                            let mut sum = 0.0_f32;
-                            for (e, &l) in row_logits.iter().enumerate() {
-                                let v = (l - max_l).exp();
-                                scores[e] = v;
-                                sum += v;
-                            }
-                            let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
-                            for s in &mut scores {
-                                *s *= inv;
-                            }
-                        }
-                        RouterScore::Sigmoid => {
-                            for (e, &l) in row_logits.iter().enumerate() {
-                                scores[e] = 1.0_f32 / (1.0_f32 + (-l).exp());
-                            }
-                        }
-                    }
-                    let mut order: Vec<usize> = (0..*experts).collect();
-                    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
-                    let mut chosen: Vec<(usize, f32)> = order
-                        .into_iter()
-                        .take(*top_k)
-                        .map(|e| (e, scores[e]))
-                        .collect();
-                    if *renormalize {
-                        let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
-                        if sum > 0.0 {
-                            for (_, w) in &mut chosen {
-                                *w /= sum;
-                            }
-                        }
-                    }
-                    for (e, w) in chosen {
+                    let row = logits_bytes_host[t * *experts * 4..][..*experts * 4].chunks_exact(4);
+                    let logits: Vec<f32> = row.map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    for (e, w) in router.picks(&logits, None, *top_k) {
                         by_expert[e].push((t, w));
                     }
                 }
@@ -22657,10 +22639,10 @@ fn launch_cuda_moe_packed_ggml(
     in_features: usize,
     hidden: usize,
     act: FfnAct,
-    router_score: RouterScore,
-    renormalize: bool,
+    router: &Router,
     router_weight: &WeightRef,
     router_bias: Option<&WeightRef>,
+    pick_bias: Option<&WeightRef>,
     pe: &MoeExpertWeights,
     expert_slots: Option<&ExpertSlots>,
     shared_weights: &[MoeExpertWeights],
@@ -22738,25 +22720,18 @@ fn launch_cuda_moe_packed_ggml(
             .linear_f32(x_f32, rw_f32, logits_f32, tokens, experts, in_features, cuda.cublas_workspace(), stream)
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
     }
-    if let Some(rb) = router_bias {
-        let rb_ptr = resolve_cuda_weight_ptr(state, rb, weight_slot)?;
-        let rb_dt = weight_dtype(rb)?;
-        let rb_f32 = if rb_dt == DType::F32 {
-            rb_ptr
-        } else {
-            cuda.ops()
-                .cast_dtype(
-                    rb_ptr,
-                    acc_f32,
-                    experts as i64,
-                    dtype_to_cast_code(rb_dt)?,
-                    0,
-                    stream,
-                )
-                .map_err(|e| map_strassen_err(node_name, 0, e))?;
-            acc_f32
-        };
-        add_bias_f32_any(cuda, logits_f32, rb_f32, tokens, experts, stream)
+    let bias_f32 = |bias: &WeightRef| -> Result<CuDevicePtr, ExecError> {
+        let (ptr, dtype) = (resolve_cuda_weight_ptr(state, bias, weight_slot)?, weight_dtype(bias)?);
+        if dtype == DType::F32 {
+            return Ok(ptr);
+        }
+        cuda.ops()
+            .cast_dtype(ptr, acc_f32, experts as i64, dtype_to_cast_code(dtype)?, 0, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        Ok(acc_f32)
+    };
+    if let Some(bias) = router_bias {
+        add_bias_f32_any(cuda, logits_f32, bias_f32(bias)?, tokens, experts, stream)
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
     }
 
@@ -22764,71 +22739,46 @@ fn launch_cuda_moe_packed_ggml(
     if is_supported_topk_moe_experts(experts) {
         let topk_launch = GgmlTopkMoeLaunch {
             logits: logits_f32,
-            bias: None,
+            bias: pick_bias.map(bias_f32).transpose()?,
             weights_out: topk_w_f32,
             ids_out: topk_ids_i32,
             n_rows: tokens as i32,
             n_experts: experts as i32,
             n_expert_used: top_k as i32,
-            use_sigmoid: router_score == RouterScore::Sigmoid,
+            use_sigmoid: router.score == RouterScore::Sigmoid,
             use_sqrt_softplus: false,
-            with_norm: renormalize,
+            with_norm: router.renorm,
             delayed_softmax: false,
             n_groups: 0,
             n_group_used: 0,
             clamp_val: 0.0,
             norm_bias: 0.0,
-            scale_val: 1.0,
+            scale_val: router.scale.to_f32(),
         };
         cuda.ops()
             .ggml_topk_moe(&topk_launch, stream)
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
     } else {
-        let mut logits_host = vec![0u8; tokens * experts * 4];
-        arena
-            .download_at_sync(ws.offset as usize + logits_off_rel, &mut logits_host, stream)
-            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        let read = |from: usize, numbers: usize| -> Result<Vec<f32>, ExecError> {
+            let mut bytes = vec![0u8; numbers * 4];
+            arena.download_at_sync(from, &mut bytes, stream).map_err(|e| map_strassen_err(node_name, 0, e))?;
+            Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let logits = read(ws.offset as usize + logits_off_rel, tokens * experts)?;
+        let pick_bias = match pick_bias {
+            Some(bias) => {
+                let bias = bias_f32(bias)?;
+                if bias != acc_f32 {
+                    cuda.dtod_async(acc_f32, bias, experts * 4).map_err(|e| map_strassen_err(node_name, 0, e))?;
+                }
+                Some(read((ws.offset + (acc_f32 - ws_base)) as usize, experts)?)
+            }
+            None => None,
+        };
         let mut w_host = Vec::with_capacity(tokens * top_k * 4);
         let mut id_host = vec![0u8; tokens * experts * 4];
-        let mut scores = vec![0.0_f32; experts];
-        for t in 0..tokens {
-            let row = &logits_host[t * experts * 4..(t + 1) * experts * 4];
-            let rl: Vec<f32> = row
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            match router_score {
-                RouterScore::Softmax => {
-                    let max_l = rl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let mut sum = 0.0_f32;
-                    for (e, &l) in rl.iter().enumerate() {
-                        let v = (l - max_l).exp();
-                        scores[e] = v;
-                        sum += v;
-                    }
-                    let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
-                    for s in &mut scores {
-                        *s *= inv;
-                    }
-                }
-                RouterScore::Sigmoid => {
-                    for (e, &l) in rl.iter().enumerate() {
-                        scores[e] = 1.0_f32 / (1.0_f32 + (-l).exp());
-                    }
-                }
-            }
-            let mut order: Vec<usize> = (0..experts).collect();
-            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
-            let mut chosen: Vec<(usize, f32)> =
-                order.into_iter().take(top_k).map(|e| (e, scores[e])).collect();
-            if renormalize {
-                let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
-                if sum > 0.0 {
-                    for (_, w) in &mut chosen {
-                        *w /= sum;
-                    }
-                }
-            }
+        for (t, logits) in logits.chunks_exact(experts).enumerate() {
+            let chosen = router.picks(logits, pick_bias.as_deref(), top_k);
             for (k, &(e, w)) in chosen.iter().enumerate() {
                 w_host.extend_from_slice(&w.to_le_bytes());
                 let off = (t * experts + k) * 4;
@@ -22910,6 +22860,7 @@ fn launch_cuda_moe_packed_ggml(
             FfnAct::Gelu => need_cv()?
                 .unary(DType::F32, mid_a_f32, mid_a_f32, 6, 0.0, mid_numel, stream)
                 .map_err(|e| map_strassen_err(node_name, 0, e)),
+            FfnAct::SwiGlu7 => Err(ExecError::Backend { context: node_name.to_owned(), detail: "SwiGLU7 needs experts in INT8 or W4A8".to_owned() }),
             FfnAct::GeluErf => need_cv()?
                 .unary(DType::F32, mid_a_f32, mid_a_f32, 1, 0.0, mid_numel, stream)
                 .map_err(|e| map_strassen_err(node_name, 0, e)),
@@ -23937,6 +23888,7 @@ fn launch_cuda_moe_expert_ffn_offset(
                 });
             }
         },
+        FfnAct::SwiGlu7 => return Err(ExecError::Backend { context: node_name.to_owned(), detail: "SwiGLU7 needs experts in INT8 or W4A8".to_owned() }),
         FfnAct::GeluErf => {
             cv.unary(dtype, mid_a, mid_a, 1, 0.0, mid_numel, stream)
                 .map_err(|e| map_strassen_err(node_name, 0, e))?;
@@ -26616,230 +26568,14 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
-            OpKind::Moe {
-                experts,
-                top_k,
-                in_features,
-                hidden,
-                act,
-                router,
-                router_weight,
-                router_bias,
-                expert_weights,
-                packed_experts,
-                shared_weights,
-                ..
-            } => {
-                let router_score = &router.score;
-                let renormalize = &router.renorm;
-                let in_desc = input_descs[0];
-                let out_desc = output_descs[0];
-                let in_off = input_slices[0].1.offset as usize;
-                let out_off = output_slices[0].1.offset as usize;
-                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
-                    context: node.name.clone(),
-                    detail: e.to_string(),
-                })?;
-                let tokens = numel / (*in_features).max(1);
-                let rw_bytes = resolve_cpu_weight_slice(
-                    &self.cpu_pinned,
-                    &self.cpu_staged,
-                    router_weight,
-                    weight_slot,
-                )?
-                .to_vec();
-                let rw_dt = weight_dtype(router_weight)?;
-                let rb_pair = match router_bias {
-                    Some(b) => Some((
-                        resolve_cpu_weight_slice(
-                            &self.cpu_pinned,
-                            &self.cpu_staged,
-                            b,
-                            weight_slot,
-                        )?
-                        .to_vec(),
-                        weight_dtype(b)?,
-                    )),
-                    None => None,
-                };
-                let dot_row = |w_ref: &WeightRef,
-                               w_bytes: &[u8],
-                               row_idx: usize,
-                               cols: usize,
-                               x_vec: &[f32]|
-                 -> Result<f32, ExecError> {
-                    if w_ref.encoding.is_ggml() {
-                        let rb = ggml_cpu_row_bytes(w_ref.encoding, cols)?;
-                        let start = row_idx * rb;
-                        let mut row_f32 = vec![0.0_f32; cols];
-                        dequantize_ggml_row_f32(
-                            w_ref.encoding,
-                            &w_bytes[start..start + rb],
-                            cols,
-                            &mut row_f32,
-                        )?;
-                        let mut acc = 0.0_f32;
-                        for (k, &xv) in x_vec.iter().enumerate() {
-                            acc += xv * row_f32[k];
-                        }
-                        Ok(acc)
-                    } else {
-                        let w_dt = weight_dtype(w_ref)?;
-                        let w_row = row_idx * cols;
-                        let mut acc = 0.0_f32;
-                        for (k, &xv) in x_vec.iter().enumerate() {
-                            acc += xv * read_elem_f32(w_bytes, 0, w_row + k, w_dt)?;
-                        }
-                        Ok(acc)
-                    }
-                };
-                let run_ffn = |ew: &MoeExpertWeights,
-                               expert_offset: usize,
-                               x_tok: &[f32]|
-                 -> Result<Vec<f32>, ExecError> {
-                    let up_b = resolve_cpu_weight_slice(
-                        &self.cpu_pinned,
-                        &self.cpu_staged,
-                        &ew.up_proj,
-                        weight_slot,
-                    )?;
-                    let dn_b = resolve_cpu_weight_slice(
-                        &self.cpu_pinned,
-                        &self.cpu_staged,
-                        &ew.down_proj,
-                        weight_slot,
-                    )?;
-                    let gate_pair = match &ew.gate_proj {
-                        Some(gw) => Some((
-                            gw,
-                            resolve_cpu_weight_slice(
-                                &self.cpu_pinned,
-                                &self.cpu_staged,
-                                gw,
-                                weight_slot,
-                            )?,
-                        )),
-                        None => None,
-                    };
-                    let mut mid = vec![0.0_f32; *hidden];
-                    let up_row_base = expert_offset * (*hidden);
-                    for h in 0..*hidden {
-                        let up_v =
-                            dot_row(&ew.up_proj, up_b, up_row_base + h, *in_features, x_tok)?;
-                        mid[h] = match act {
-                            FfnAct::SwiGlu => {
-                                let (gw, gb) = gate_pair.ok_or_else(|| ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: "SwiGlu expert missing gate_proj".to_owned(),
-                                })?;
-                                let gv = dot_row(gw, gb, up_row_base + h, *in_features, x_tok)?;
-                                (gv / (1.0_f32 + (-gv).exp())) * up_v
-                            }
-                            FfnAct::GeGlu => {
-                                let (gw, gb) = gate_pair.ok_or_else(|| ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: "GeGlu expert missing gate_proj".to_owned(),
-                                })?;
-                                let gv = dot_row(gw, gb, up_row_base + h, *in_features, x_tok)?;
-                                gelu_erf(gv) * up_v
-                            }
-                            FfnAct::Silu => up_v / (1.0_f32 + (-up_v).exp()),
-                            FfnAct::Gelu => {
-                                let k = (2.0_f32 / std::f32::consts::PI).sqrt();
-                                0.5_f32
-                                    * up_v
-                                    * (1.0_f32
-                                        + (k * (up_v + 0.044715_f32 * up_v * up_v * up_v)).tanh())
-                            }
-                            FfnAct::GeluErf => gelu_erf(up_v),
-                            FfnAct::Relu2 => {
-                                let r = up_v.max(0.0_f32);
-                                r * r
-                            }
-                        };
-                    }
-                    let mut out_tok = vec![0.0_f32; *in_features];
-                    let dn_row_base = expert_offset * (*in_features);
-                    for (o, dst) in out_tok.iter_mut().enumerate() {
-                        *dst = dot_row(&ew.down_proj, dn_b, dn_row_base + o, *hidden, &mid)?;
-                    }
-                    Ok(out_tok)
-                };
-
-                let mut x_tok = vec![0.0_f32; *in_features];
-                let mut logits = vec![0.0_f32; *experts];
-                let mut scores = vec![0.0_f32; *experts];
-                let mut out_all = vec![0.0_f32; tokens * *in_features];
-                for t in 0..tokens {
-                    let base = t * *in_features;
-                    for (k, dst) in x_tok.iter_mut().enumerate() {
-                        *dst = read_elem_f32(&self.cpu_arena, in_off, base + k, in_desc.dtype)?;
-                    }
-                    for e in 0..*experts {
-                        let mut acc = match &rb_pair {
-                            Some((bb, bdt)) => read_elem_f32(bb, 0, e, *bdt)?,
-                            None => 0.0_f32,
-                        };
-                        let w_row = e * *in_features;
-                        for (k, &xv) in x_tok.iter().enumerate() {
-                            acc += xv * read_elem_f32(&rw_bytes, 0, w_row + k, rw_dt)?;
-                        }
-                        logits[e] = acc;
-                    }
-                    match router_score {
-                        RouterScore::Softmax => {
-                            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                            let mut sum = 0.0_f32;
-                            for (e, &l) in logits.iter().enumerate() {
-                                let v = (l - max_l).exp();
-                                scores[e] = v;
-                                sum += v;
-                            }
-                            let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
-                            for s in &mut scores {
-                                *s *= inv;
-                            }
-                        }
-                        RouterScore::Sigmoid => {
-                            for (e, &l) in logits.iter().enumerate() {
-                                scores[e] = exec_sigmoid_f64(f64::from(l)) as f32;
-                            }
-                        }
-                    }
-                    let mut order: Vec<usize> = (0..*experts).collect();
-                    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
-                    let mut chosen: Vec<(usize, f32)> = order
-                        .into_iter()
-                        .take(*top_k)
-                        .map(|e| (e, scores[e]))
-                        .collect();
-                    if *renormalize {
-                        let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
-                        if sum > 0.0 {
-                            for (_, w) in &mut chosen {
-                                *w /= sum;
-                            }
-                        }
-                    }
-                    let acc_slice = &mut out_all[base..base + *in_features];
-                    for &(e, w) in &chosen {
-                        let e_out = match packed_experts {
-                            Some(pe) => run_ffn(pe, e, &x_tok)?,
-                            None => run_ffn(&expert_weights[e], 0, &x_tok)?,
-                        };
-                        for (dst, &v) in acc_slice.iter_mut().zip(e_out.iter()) {
-                            *dst += w * v;
-                        }
-                    }
-                    for sw in shared_weights {
-                        let s_out = run_ffn(sw, 0, &x_tok)?;
-                        for (dst, &v) in acc_slice.iter_mut().zip(s_out.iter()) {
-                            *dst += v;
-                        }
-                    }
-                }
-                for (i, &val) in out_all.iter().enumerate() {
-                    write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, val)?;
+            OpKind::Moe { .. } => {
+                let (x, out) = (input_descs[0], output_descs[0]);
+                let (from, to) = (input_slices[0].1.offset as usize, output_slices[0].1.offset as usize);
+                let numel = x.numel().map_err(|e| ExecError::Backend { context: node.name.clone(), detail: e.to_string() })?;
+                let x = (0..numel).map(|i| read_elem_f32(&self.cpu_arena, from, i, x.dtype)).collect::<Result<Vec<_>, _>>()?;
+                let sums = crate::exec::moe_ref::moe(&node.op, &node.name, &x, |w| resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, w, weight_slot))?;
+                for (i, sum) in sums.into_iter().enumerate() {
+                    write_elem_f32(&mut self.cpu_arena, to, i, out.dtype, sum)?;
                 }
                 Ok(())
             }
@@ -34843,7 +34579,7 @@ mod qwen4_primitives_tests {
     use super::*;
     use crate::SmArch;
     use crate::author::{CheckpointWeightStore, Net};
-    use crate::exec::graph::{Moe, MoeKeys, Router};
+    use crate::exec::graph::{FfnAct, Moe, MoeKeys, Router};
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
 
     #[test]
@@ -35029,12 +34765,7 @@ mod qwen4_primitives_tests {
                     shared: 0,
                     hidden: hid,
                     act: FfnAct::SwiGlu,
-                    router: Router {
-                        dtype: DType::F32,
-                        score: RouterScore::Softmax,
-                        renorm: true,
-                        combine: DType::F32,
-                    },
+                    router: Router::default(),
                     keys: MoeKeys {
                         router: "ffn_gate_inp".to_owned(),
                         expert_prefix: "experts".to_owned(),
@@ -35043,6 +34774,7 @@ mod qwen4_primitives_tests {
                         up_proj: "ffn_up_exps".to_owned(),
                         down_proj: "ffn_down_exps".to_owned(),
                         packed_experts: true,
+                        pick_bias: None,
                     },
                 },
             )

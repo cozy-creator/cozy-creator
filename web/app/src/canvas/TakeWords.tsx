@@ -56,7 +56,7 @@ export function TakeWords({ name, view, number, line }: { name: string; view: No
   const said = values[main]
   const asked = askedIn(made?.request, main)
   const words = typeof said === "string" ? said.trim() : ""
-  const prompt = asked.prompt ?? details?.enhancedPrompt?.text ?? words
+  const prompt = made?.prompt_read ?? asked.prompt ?? details?.enhancedPrompt?.text ?? words
   const model = details?.model
   const called = model?.toolLabel ?? (tool ? toolName(tool) : "")
   // Asked by the command line, it's beside what the box says.
@@ -69,7 +69,7 @@ export function TakeWords({ name, view, number, line }: { name: string; view: No
         ...[...(model?.checkpoint ? [model.checkpoint] : []), ...(model?.extraModels ?? [])].map((one, i) => ({ name: `model.${i}`, label: "Checkpoint", shown: one.label })),
         ...(details?.loras ?? []).map((lora, i) => ({ name: `lora.${i}`, label: "LoRA", shown: lora.strength === undefined ? lora.label : `${lora.label}, ${lora.strength}` })),
         ...goesOnRow(pickup ? store.goesOnFrom(name, pickup) : null),
-        ...rowsOf(fields, { ...values, pickup }, { chosen: made.request ? asked.settings : ((made.inferred_params ?? {}) as Record<string, unknown>), hears: givesSound(refs) }),
+        ...rowsOf(fields, { ...values, pickup }, { chosen: made.request ? asked.settings : ((made.inferred_params ?? {}) as Record<string, unknown>), sent: asked.settings, hears: givesSound(refs) }),
         ...(seed != null ? [{ name: "seed", label: "Seed", shown: String(seed) }] : []),
       ]
     : []

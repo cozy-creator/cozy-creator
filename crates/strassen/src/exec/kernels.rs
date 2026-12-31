@@ -548,6 +548,13 @@ const fn ggml_moe(kernel_id: &'static str, w: WeightEncoding) -> KernelRow {
     KernelRow { effects, workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend(kernel_id, OpTag::Moe, EncodingMatch::Exact(w)) }
 }
 
+/// Experts in 8 bits, or in 4 and unpacked first.
+#[rustfmt::skip]
+const fn int8_moe(w: WeightEncoding) -> KernelRow {
+    let effects = quant_linear(OperandQuant::Int8, w.fidelity(), Accumulation::I32);
+    KernelRow { sm_mask: SmMask::INT8_MMA, activation: DTypeMask::BF16, effects, workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, ..backend("cuda_backend::int8_moe", OpTag::Moe, EncodingMatch::Exact(w)) }
+}
+
 #[rustfmt::skip]
 const fn ggml_embedding(kernel_id: &'static str, w: WeightEncoding) -> KernelRow {
     let effects = PrecisionEffects { weight_fidelity: w.fidelity(), ..EXACT };
@@ -685,6 +692,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::shard_sequence", OpTag::ShardSequence, NO_W) },
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_sequence", OpTag::GatherSequence, NO_W) },
     KernelRow { workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::moe", OpTag::Moe, EncodingMatch::DenseFloat) },
+    int8_moe(WeightEncoding::Int8),
+    int8_moe(WeightEncoding::W4a8),
     ggml_moe("cuda_backend::ggml_q8_0_moe", WeightEncoding::GgmlQ8_0),
     ggml_moe("cuda_backend::ggml_q4_0_moe", WeightEncoding::GgmlQ4_0),
     ggml_moe("cuda_backend::ggml_q4_1_moe", WeightEncoding::GgmlQ4_1),
@@ -1015,7 +1024,7 @@ pub fn select_kernel_from_table(
             }
             _ => false,
         }
-    } else if chosen.kernel_id.ends_with("_moe") {
+    } else if chosen.kernel_id != "cuda_backend::int8_moe" && chosen.kernel_id.ends_with("_moe") {
         match (&node.op, input_descs.first()) {
             (
                 OpKind::Moe {

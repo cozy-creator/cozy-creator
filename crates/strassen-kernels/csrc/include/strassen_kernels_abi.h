@@ -731,6 +731,9 @@ STRASSEN_EXPORT CuResult gemm_fp8_tma(const void* q, const void* w, const float*
 STRASSEN_KERNEL(fn_type = "FnCozyInt8MmaSyncGemm", unit = "adapted/gemm_int8_mma.cu", group = "quant", precision = "cutlass", sm = "sm80,sm86,sm89,sm90,sm100,sm120,sm121", os = "all", domain = "int8", optional = true, guard = "GEMM_INT8_MMA", required_symbol = true)
 STRASSEN_EXPORT CuResult gemm_int8_mma(const int8_t* q, const int8_t* w, const float* scales, const float* w_scale, const void* bias, void* out, int64_t ldo, bool out_half, int m, int n, int k, int sms, int config, void* workspace, size_t workspace_bytes, cudaStream_t stream);
 
+STRASSEN_KERNEL(fn_type = "FnStrassenMoeGemmInt8Mma", unit = "adapted/moe_gemm_int8_mma.cu", group = "quant", precision = "cutlass", sm = "sm80,sm86,sm89,sm90,sm100,sm120,sm121", os = "all", domain = "int8", optional = true, guard = "GEMM_INT8_MMA", required_symbol = true)
+STRASSEN_EXPORT CuResult moe_gemm_int8_mma(const int8_t* x, const float* x_scales, const int32_t* row_token, const int8_t* w, const float* scales, const float* up_scales, const int32_t* ids, const int32_t* row_place, void* out, bool pair, int rows, int experts, int top_k, int ids_stride, int n, int k, int sms, void* workspace, size_t workspace_bytes, cudaStream_t stream);
+
 STRASSEN_KERNEL(fn_type = "FnStrassenInt8TmaGemm", unit = "adapted/gemm_int8_tma.cu", group = "quant", precision = "cutlass", sm = "sm90,sm100", os = "linux", domain = "int8", optional = true, guard = "GEMM_INT8_TMA", required_symbol = true)
 STRASSEN_EXPORT CuResult gemm_int8_tma(const int8_t* q, const int8_t* w, const float* scales, const float* w_scale, const void* bias, void* out, int64_t ldo, bool out_half, int m, int n, int k, int sms, int config, void* workspace, size_t workspace_bytes, cudaStream_t stream);
 
@@ -1137,7 +1140,7 @@ STRASSEN_KERNEL(fn_type = "FnStrassenUpsampleNearest2xBf16", unit = "custom/resa
 STRASSEN_EXPORT CuResult upsample_nearest_2x_bf16(const void* src, void* dst, int batch, int channels, int h_in, int w_in, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenW4A8Unpack", unit = "custom/w4a8_unpack.cu", group = "quant", precision = "ieee", sm = "sm80,sm86,sm89,sm90,sm100,sm120,sm121", os = "all", domain = "w4a8_group16", optional = true, guard = "W4A8_UNPACK", required_symbol = true)
-STRASSEN_EXPORT CuResult w4a8_unpack(const uint8_t* w, const uint8_t* s, const float* codebook, int8_t* out, int n, int k, int sms, cudaStream_t stream);
+STRASSEN_EXPORT CuResult w4a8_unpack(const uint8_t* w, const uint8_t* s, const float* codebook, int8_t* out, int n, int k, int row_step, int sms, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenWindowAttentionNa3d", unit = "shims/comfy_kitchen.cu", group = "attn_sol", precision = "comfy_kitchen", sm = "all", os = "all", head_dims = "16,32,48,64,128", optional = true, guard = "COMFY_KITCHEN_NA3D", required_symbol = true)
 STRASSEN_EXPORT CuResult window_attention_3d(const void* q, const void* k, const void* v, void* out, int batch, int tq, int tk, int h_size, int w_size, int num_heads, int kv_heads, int head_dim, const int* kh, const int* kw, int n_windows, int temporal_window, int clamp, float scale, int dtype_code, cudaStream_t stream);
@@ -1340,6 +1343,7 @@ STRASSEN_BUNDLE(name = "StrassenQuantOpsBundle", all_optional = true)
 STRASSEN_BUNDLE_FIELD(int8_rotate_quantize, quantize_int8_hadamard, false)
 STRASSEN_BUNDLE_FIELD(int8_rotate_quantize_prologue, quantize_int8_hadamard, false)
 STRASSEN_BUNDLE_FIELD(int8_mma_sync_gemm, gemm_int8_mma, false)
+STRASSEN_BUNDLE_FIELD(moe_gemm_int8_mma, moe_gemm_int8_mma, false)
 STRASSEN_BUNDLE_FIELD(int8_tma_gemm, gemm_int8_tma, false)
 STRASSEN_BUNDLE_FIELD(int8_gemv, gemv_int8_hadamard, false)
 STRASSEN_BUNDLE_FIELD(fp8_quantize, quantize_fp8_rowwise, false)

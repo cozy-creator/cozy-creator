@@ -393,9 +393,15 @@ impl WeightEncoding {
     /// `Int8` is `int8.convrot` (rotation 256) and `Fp8` is `fp8.rowwise` (E4M3), each `weight`
     /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, an E4M3 `scale` per 16
     /// values in cuBLASLt's order ([`nvfp4_scale_at`]) and F32 `scale_2`; `W4a8` is `weight` `[n, k/2]`, E4M3 `group_scale` `[n, k/16]`, F32 `scale` per row
-    /// and the 16 levels of `codebook`. `None` for other encodings or a shape that is not `[n, k]`.
+    /// and the 16 levels of `codebook`. `None` for other encodings or a shape that is not `[n, k]` or
+    /// `[experts, n, k]`.
     pub fn quant_layout(self, shape: &[usize]) -> Option<QuantLayout> {
-        let &[n, k] = shape else { return None };
+        let (n, k) = match *shape {
+            [n, k] => (n, k),
+            // Experts behind one another are one matrix.
+            [experts, n, k] => (experts.checked_mul(n)?, k),
+            _ => return None,
+        };
         let (n, k) = (n as u64, k as u64);
         let (codes, groups, rows) = (n.checked_mul(k.div_ceil(2)), n.checked_mul(k.div_ceil(16)), n.checked_mul(4));
         let sizes: &[(&'static str, Option<u64>)] = match self {
@@ -1372,6 +1378,8 @@ pub enum FfnAct {
     GeluErf,
     SwiGlu,
     GeGlu,
+    /// `gate * sigmoid(1.702 * gate) * (up + 1)`, the gate at most 7 and up within 7 of 0.
+    SwiGlu7,
     Relu2,
 }
 
@@ -1390,6 +1398,9 @@ pub struct Router {
     pub score: RouterScore,
     pub renorm: bool,
     pub combine: DType,
+    /// What the experts' weights are multiplied by in the end.
+    #[serde(default = "Router::unscaled")]
+    pub scale: CanonicalF32,
 }
 
 impl Default for Router {
@@ -1399,7 +1410,36 @@ impl Default for Router {
             score: RouterScore::Softmax,
             renorm: true,
             combine: DType::F32,
+            scale: Self::unscaled(),
         }
+    }
+}
+
+impl Router {
+    fn unscaled() -> CanonicalF32 {
+        CanonicalF32::new(1.0)
+    }
+
+    /// The `top_k` experts of a token by its `logits`, the best first and of two alike the first, each with the weight of its
+    /// output. `pick_bias` is added to the scores for the choice only.
+    pub(crate) fn picks(&self, logits: &[f32], pick_bias: Option<&[f32]>, top_k: usize) -> Vec<(usize, f32)> {
+        let scores: Vec<f32> = match self.score {
+            RouterScore::Softmax => {
+                let largest = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let powers: Vec<f32> = logits.iter().map(|&l| (l - largest).exp()).collect();
+                let sum: f32 = powers.iter().sum();
+                let inverse = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                powers.into_iter().map(|p| p * inverse).collect()
+            }
+            RouterScore::Sigmoid => logits.iter().map(|&l| (1.0 / (1.0 + (-f64::from(l)).exp())) as f32).collect(),
+        };
+        let chosen_by = |e: usize| scores[e] + pick_bias.map_or(0.0, |bias| bias[e]);
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        order.sort_by(|&a, &b| chosen_by(b).total_cmp(&chosen_by(a)).then(a.cmp(&b)));
+        order.truncate(top_k);
+        let sum: f32 = order.iter().map(|&e| scores[e]).sum();
+        let sum = if self.renorm && sum > 0.0 { sum } else { 1.0 };
+        order.into_iter().map(|e| (e, scores[e] / sum * self.scale.to_f32())).collect()
     }
 }
 
@@ -1417,6 +1457,9 @@ pub struct MoeKeys {
     /// separate `{expert_prefix}.{e}.{proj}.weight` tensors (GGUF Qwen4 / Qwen3.5-MoE layout).
     #[serde(default)]
     pub packed_experts: bool,
+    /// One number for each expert that steers the choice only ([`Router`]), if the model has them.
+    #[serde(default)]
+    pub pick_bias: Option<String>,
 }
 
 impl Default for MoeKeys {
@@ -1429,6 +1472,7 @@ impl Default for MoeKeys {
             up_proj: "up_proj".to_owned(),
             down_proj: "down_proj".to_owned(),
             packed_experts: false,
+            pick_bias: None,
         }
     }
 }
@@ -1451,6 +1495,14 @@ pub struct MoeExpertWeights {
     pub gate_proj: Option<WeightRef>,
     pub up_proj: WeightRef,
     pub down_proj: WeightRef,
+}
+
+impl MoeExpertWeights {
+    /// In 8 bits, or in 4 that become 8 before the product.
+    pub(crate) fn is_int8(&self) -> bool {
+        let int8 = |w: &WeightRef| matches!(w.encoding, WeightEncoding::Int8 | WeightEncoding::W4a8);
+        self.gate_proj.iter().chain([&self.up_proj, &self.down_proj]).all(int8)
+    }
 }
 
 impl MoeExpertWeights {
@@ -2139,6 +2191,9 @@ pub enum OpKind {
         router: Router,
         router_weight: WeightRef,
         router_bias: Option<WeightRef>,
+        /// `[experts]`, added to the scores for the choice only.
+        #[serde(default)]
+        pick_bias: Option<WeightRef>,
         expert_weights: Vec<MoeExpertWeights>,
         /// Optional packed 3D `[experts, out, in]` routed expert weights (GGUF MoE layout).
         #[serde(default)]
@@ -2575,6 +2630,7 @@ impl OpKind {
             Self::Moe {
                 router_weight,
                 router_bias,
+                pick_bias,
                 expert_weights,
                 packed_experts,
                 expert_slots,
@@ -2582,9 +2638,8 @@ impl OpKind {
                 ..
             } => {
                 out.push(router_weight);
-                if let Some(b) = router_bias {
-                    out.push(b);
-                }
+                out.extend(router_bias);
+                out.extend(pick_bias);
                 if let Some(slots) = expert_slots {
                     out.push(&slots.room);
                 }
@@ -3532,6 +3587,7 @@ impl CanonicalHasher {
                 router,
                 router_weight,
                 router_bias,
+                pick_bias,
                 expert_weights,
                 packed_experts,
                 expert_slots,
@@ -3549,6 +3605,7 @@ impl CanonicalHasher {
                     FfnAct::SwiGlu => 4,
                     FfnAct::GeGlu => 5,
                     FfnAct::Relu2 => 6,
+                    FfnAct::SwiGlu7 => 7,
                 });
                 self.write_str(router.dtype.as_str());
                 self.write_u8(match router.score {
@@ -3559,6 +3616,8 @@ impl CanonicalHasher {
                 self.write_str(router.combine.as_str());
                 self.write_weight_ref(router_weight);
                 self.write_opt_weight(router_bias.as_ref());
+                self.write_opt_weight(pick_bias.as_ref());
+                self.write_u32(router.scale.to_bits());
                 self.write_usize(expert_weights.len());
                 for ew in expert_weights {
                     self.write_opt_weight(ew.gate_proj.as_ref());

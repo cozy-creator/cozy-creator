@@ -3135,7 +3135,7 @@ async fn run_approved_loop(
     let (mut messages, mut next_ord, mut last_turn_id) = {
         let _access = vault::admit_root(&project.root).await?;
         project.require_view()?;
-        let existing = director_chat::load_turns(&project, &box_id)?;
+        let existing = director_chat::as_sent(&project, director_chat::load_turns(&project, &box_id)?)?;
         let hist = director_chat::build_history_state(&project.id, &existing);
         let ord = existing.last().map_or(1, |(r, _)| r.ord + 1);
         let after = existing.last().map(|(r, _)| r.turn_id.clone());

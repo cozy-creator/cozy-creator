@@ -12,6 +12,7 @@ license = "BSD-3-Clause"
 used_by = [
     "csrc/custom/gemm_fp8_gated_residual_tma.cu",
     "csrc/adapted/gemm_int8_mma.cu",
+    "csrc/adapted/moe_gemm_int8_mma.cu",
     "csrc/adapted/gemm_int8_tma.cu",
     "csrc/adapted/gemm_fp8_tma.cu",
     "csrc/adapted/gemm_fp8_tma_windows.cu",

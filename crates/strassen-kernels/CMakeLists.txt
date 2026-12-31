@@ -300,6 +300,7 @@ endif()
 # Retain `csrc/adapted/gemm_int8_mma.cu` (full bias/ldo/out_half support) rather than swapping for comfy-kitchen's restricted INT8 GEMM.
 if(NOT STRASSEN_SM STREQUAL "103")
     sk_add_cutlass_unit("${CSRC_DIR}/adapted/gemm_int8_mma.cu" COZY_MMA_SYNC CUTLASS_ENABLE_GDC_FOR_SM90 CUTLASS_ENABLE_GDC_FOR_SM100)
+    sk_add_cutlass_unit("${CSRC_DIR}/adapted/moe_gemm_int8_mma.cu")
     list(APPEND TABLE_DEFINES HAVE_GEMM_INT8_MMA)
 endif()
 set(_cozy_family "")

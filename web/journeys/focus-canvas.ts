@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { expect, type Locator, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_MODEL, VIDEO_TOOL, waitForCanvasReady } from "./harness"
+import { createScratchProject, filed, IMAGE_MODEL, layOver, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_MODEL, VIDEO_TOOL, waitForCanvasReady } from "./harness"
 import { AS_WRITTEN } from "./video-verify"
 
 const OTHER_IMAGE_MODEL = "qwen-image-2"
@@ -1058,9 +1058,8 @@ test("one more of an older take is asked for with its own words, a double click 
   try {
     const [red, teal] = ["red", "teal"].map((color) => filed(scratch, color, "image", `color=c=${color}:size=1280x720`).split("takes:\n")[1])
     runCozy(["apply", "-f", "-"], scratch.projectDir, `boat:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: "A green boat."\n  takes:\n${red}${teal}`)
-    // Nothing is rendered here, so what its takes were made with, and that a third one failed, is put on what Calcifer answers.
-    await page.addInitScript(() => {
-      const own = window.fetch
+    // Nothing is rendered here, so what its takes were made with, and that a third one failed, is put on what Calcifer says.
+    await layOver(page, () => {
       const says = (number: number) => ["A red boat.", "A green boat.", "A gold boat."][number - 1]
       const held = sessionStorage.getItem("hold") ? new Promise<void>((done) => Object.assign(window, { letGo: done })) : undefined
       const marked = (value: unknown): unknown => {
@@ -1068,17 +1067,14 @@ test("one more of an older take is asked for with its own words, a double click 
         if (!value || typeof value !== "object") return value
         const held = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, marked(inner)])) as Record<string, unknown>
         if (Array.isArray(held.versions)) held.versions = [1, 2, 3].map((number) => ({ ...(held.versions as { number: number }[]).find((take) => take.number === number), number, fields: { seed: 7, prompt: says(number) } }))
-        if (Array.isArray(held.takes)) held.takes = held.takes.map((take: { number: number }) => ("origin" in take ? { ...take, origin: "rendered", tool: "flux.3-klein/image", fields: { seed: 7, prompt: says(take.number) }, ...(take.number === 2 ? { request: { prompt: { text: "A green boat on flat water." }, aspect_ratio: "9:16", seed: 7 } } : {}) } : take))
+        if (Array.isArray(held.takes)) held.takes = held.takes.map((take: { number: number }) => ("origin" in take ? { ...take, origin: "rendered", tool: "flux.3-klein/image", fields: { seed: 7, prompt: says(take.number) }, ...(take.number === 2 ? { request: { prompt: { text: "A green boat on flat water." }, aspect_ratio: "9:16", seed: 7 }, prompt_read: "summary: A green boat, as its model wrote it." } : {}) } : take))
         if (held.name === "boat" && Array.isArray(held.prefixes) && !held.prefixes.some((take: { number: number }) => take.number === 3))
           held.prefixes = [...held.prefixes, { number: 3, id: "project-0123456789abcdef0123456789abcdef", prefix: "", run: 7, failure: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory." } }]
         return held
       }
-      window.fetch = async (...asked) => {
-        const answer = await own(...asked)
-        if (!answer.ok || !answer.url.includes("/v1/projects/") || !answer.headers.get("Content-Type")?.includes("application/json")) return answer
-        const body = await answer.text()
-        if (held && body.includes('"versions":[')) await held
-        return new Response(body ? JSON.stringify(marked(JSON.parse(body))) : null, answer)
+      return async (said, json) => {
+        if (held && json.includes('"versions":[')) await held
+        return marked(said)
       }
     })
     // An ask that's sent twice under one key is one render.
@@ -1158,7 +1154,7 @@ test("one more of an older take is asked for with its own words, a double click 
     await shots.snap(page, "take_in_full")
     // One that kept what its model was asked with shows that, to the word, and what nobody had set.
     await tile(2).click()
-    await expect(other.getByRole("group", { name: "The prompt in full" })).toHaveText("A green boat on flat water.")
+    await expect(other.getByRole("group", { name: "The prompt in full" })).toContainText("A green boat, as its model wrote it.")
     await expect(other.locator('[data-param="aspect_ratio"][data-by="expander"]')).toContainText("9:16")
     await expect(other.locator(".tw-prompt > p")).toHaveText("A green boat.")
     await shots.snap(page, "take_as_it_was_asked")
@@ -1224,6 +1220,57 @@ test("one more of an older take is asked for with its own words, a double click 
   }
 })
 
+
+test("what's typed over the words of a take that's gone on from stays as it's typed, however late those are saved, and over a change from elsewhere", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("typed-over", info)
+  const scratch = createScratchProject("typed_over")
+  let release = () => {}
+  try {
+    const [red, teal] = ["red", "teal"].map((color) => filed(scratch, color, "image", `color=c=${color}:size=1280x720`).split("takes:\n")[1])
+    const boat = (words: string) => `boat:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: "${words}"\n`
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${boat("A red boat.")}  takes:\n${red}${teal}`)
+    // What the box itself says is saved only once the test says so.
+    const saved = new Promise<void>((done) => (release = done))
+    await page.route(/\/v1\/projects\/[^/]+\/assets\/boat$/, async (route) => {
+      if (route.request().method() === "PATCH") await saved
+      await route.continue()
+    })
+    await page.goto(`${scratch.url}/nodes/boat`)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="boat"]')
+    await focus.locator('.take[data-take="2"]').click()
+    await focus.locator(".focus-frame").hover()
+    await focus.getByRole("button", { name: "Go on" }).click()
+    const words = focus.locator(".in-frame .mention-text")
+    await expect(words).toHaveText(/v2 A red boat\.$/)
+    await words.click()
+    await page.keyboard.press("ControlOrMeta+a")
+    await page.waitForTimeout(1500)
+    await expect(words, "nothing goes back to what was there before").toHaveText(/v2 A red boat\.$/)
+    await page.keyboard.type("A paper boat.")
+    await expect(words).toHaveText("A paper boat.")
+    release()
+    await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/prompt: "?A paper boat\."?\n/)
+    await page.waitForTimeout(1000)
+    await expect(words).toHaveText("A paper boat.")
+    await shots.snap(page, "as_typed")
+
+    // Changed from elsewhere under a selection, all of it is still selected.
+    await page.keyboard.press("ControlOrMeta+a")
+    const rev = /^ *rev: .*$/m.exec(runCozy(["get", "boat"], scratch.projectDir))![0]
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${boat("A paper boat at night.")}${rev}\n`)
+    await expect(words).toHaveText("A paper boat at night.")
+    await page.keyboard.type("A kite.")
+    await expect(words).toHaveText("A kite.")
+    await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/prompt: "?A kite\."?\n/)
+    await expect(words).toHaveText("A kite.")
+    health.assertClean("at the end")
+  } finally {
+    release()
+    await page.close()
+    scratch.cleanup()
+  }
+})
 
 test("a video's Focus: its line sets how long it gets, what it begins and ends with, which part is changed and from where it goes on", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
