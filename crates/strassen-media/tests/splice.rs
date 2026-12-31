@@ -323,15 +323,21 @@ fn what_is_there_already_is_not_encoded_again() {
     // Different in every frame, so that a frame that's lost, doubled or encoded again shows.
     let picture: Vec<u8> = (0..24usize).flat_map(|f| (0..384usize).flat_map(move |y| (0..672usize).flat_map(move |x| [(x + 7 * f) as u8, (y * 3 + 5 * f) as u8, ((x * y) >> 6) as u8]))).collect();
     let heard: Vec<f32> = (0..32_000).map(|i| sound_at(f64::from(i) / 32_000.0) as f32).collect();
-    let earlier = dir.path().join("earlier.mp4");
-    for config in [Mp4StreamWriterConfig::new(&first, 672, 384).for_keeping(), Mp4StreamWriterConfig::new(&earlier, 672, 384).with_preset("ultrafast")] {
+    // As films were written before: with a key frame in 250 frames.
+    let (sparse, earlier) = (dir.path().join("sparse.mp4"), dir.path().join("earlier.mp4"));
+    let before = |config: Mp4StreamWriterConfig| config.with_keyframe_interval(250);
+    for config in [
+        Mp4StreamWriterConfig::new(&first, 672, 384).for_keeping(),
+        before(Mp4StreamWriterConfig::new(&sparse, 672, 384).for_keeping()),
+        before(Mp4StreamWriterConfig::new(&earlier, 672, 384).with_preset("ultrafast")),
+    ] {
         let mut writer = Mp4StreamWriter::start(config, Some((&heard, &heard))).unwrap();
         writer.push_rgb8_chunk(&picture, 24).unwrap();
         writer.finish().unwrap();
     }
     let (made, other) = (clip(dir.path(), "made.mp4", &Clip { rate: "24", size: "672x384", seconds: 1.0, ..HD }), dir.path().join("other.mp4"));
     ffmpeg(&["-i", made.to_str().unwrap(), "-c:v", "libx264", "-preset", "medium", "-c:a", "copy"], &other);
-    for (source, once) in [(&first, 0), (&earlier, 0), (&other, 1)] {
+    for (source, once) in [(&first, 0), (&sparse, 0), (&earlier, 0), (&other, 1)] {
         let read = |path: &Path| Mp4Reader::read_video_frames_rgb8(path, 0, None).unwrap();
         let mut film = source.clone();
         let (mut kept, mut kept_sound) = (read(source), sound_packets(source));
@@ -360,6 +366,9 @@ fn what_is_there_already_is_not_encoded_again() {
         let own: Vec<_> = (24..whole.frame_count).map(|i| whole.frame(i).unwrap()).collect();
         assert!(own.iter().all(|frame| red([0, 1, 2].map(|c| f64::from(frame[frame.len() / 6 * 3 + c])))), "each part is the part's own");
         assert!(off_sound(&film) < 0.05, "{:.3}: the sound has a gap, a click or a drift", off_sound(&film));
+        let flags = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=flags", "-of", "csv=p=0"]).arg(&film).output().unwrap();
+        let keys: Vec<usize> = String::from_utf8(flags.stdout).unwrap().lines().enumerate().filter(|(_, flags)| flags.starts_with('K')).map(|(at, _)| at).collect();
+        assert!(keys.len() >= 9 && keys.windows(2).all(|two| two[1] - two[0] <= 24), "a key frame a second: {keys:?}");
         let times = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0"]).arg(&film).output().unwrap();
         let mut times: Vec<f64> = String::from_utf8(times.stdout).unwrap().lines().map(|line| line.trim_end_matches(',').parse().unwrap()).collect();
         times.sort_by(f64::total_cmp);

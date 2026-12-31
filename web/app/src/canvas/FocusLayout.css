@@ -36,7 +36,7 @@
 }
 /* The assistant's chat (cl-1926) opens at the top of the references' column, which is as wide as the chat then. */
 .focus-viewport.framed .card.focus-card.has-chat {
-  --column-w: var(--chat-w);
+  --column-w: minmax(240px, var(--chat-w));
 }
 .focus-column {
   grid-column: 1;
@@ -47,14 +47,14 @@
   flex-direction: column;
   gap: 16px;
 }
-/* In a low window the chat gets smaller first; then the references scroll, down to their title and a row. */
+/* The chat has what the references leave; where they're many, they scroll, down to their title and a row. */
 .focus-chat-room {
-  flex: 0 1000 auto;
+  flex: 1 0 60%;
   min-height: 200px;
 }
 /* Pulled, the references give way to it. */
 .focus-chat-room[data-pulled] {
-  flex-shrink: 1;
+  flex: 0 1 auto;
   max-height: 100%;
 }
 .focus-chat-room[data-pulled]:has(+ .focus-column-below .focus-ref-row) {
@@ -66,6 +66,9 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+.focus-column-below:empty {
+  display: none;
 }
 .focus-chat-room + .focus-column-below:has(.focus-ref-row) {
   min-height: 98px;
@@ -195,8 +198,17 @@
   height: 12px;
 }
 /* The takes: each as wide as the column, its number on it. */
-.framed .focus-card > .takes-toggle {
-  display: none;
+.focus-viewport.framed .card.focus-card > .takes-toggle {
+  grid-row: 1;
+  align-self: start;
+  justify-self: end;
+  width: 34px;
+  height: 38px;
+  margin: 0;
+  padding: 0;
+}
+.focus-viewport.framed .card.focus-card:has(> .takes-toggle:not([data-room])) {
+  --takes-rail-w: 34px;
 }
 .focus-viewport.framed .focus-card > .here-side {
   width: calc(100% + 8px);
@@ -208,8 +220,12 @@
   gap: 12px;
   padding: 0;
 }
+/* Beside what folds the takes away, and there however far they're scrolled. */
 .framed .here-side .take-new-btn {
-  width: 100%;
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  width: calc(100% - 42px);
   height: 38px;
   min-height: 0;
   border: 2px dashed var(--line2);
@@ -249,8 +265,10 @@
   height: 10px;
   box-shadow: none;
 }
-.framed .here-side.media-history .media-version-entry > .take {
+.framed .focus-card > .here-side.media-history .media-version-entry > .take:nth-child(n) {
   box-sizing: border-box;
+  max-height: none;
+  min-height: 0;
   width: 100%;
   height: auto;
   margin: 0;
@@ -320,7 +338,7 @@
   border-radius: 10px;
   background: var(--panel);
 }
-.framed .edit-target-source img {
+.framed .edit-target-source :is(img, video) {
   opacity: 0.27;
   filter: saturate(0.65);
 }
@@ -371,6 +389,9 @@
   right: 18px;
   width: auto;
   height: 27px;
+}
+.focus-below:has(.fl-line, .fs-part) .focus-below-end > .enhanced-drawer > .enhanced-drawer-toggle {
+  top: 47px;
 }
 .focus-below-end:has(.enhanced-drawer-toggle[aria-expanded="false"]) {
   min-height: 0;
@@ -432,6 +453,16 @@
   border: 2px dashed var(--line2);
   border-radius: 12px;
   background: var(--panel);
+}
+/* A video's preview has the whole of it, and the words are the line below. */
+.framed .focus-frame .media:has(> .latent-preview) > .making:has(~ .latent-preview) {
+  display: none;
+}
+.framed .focus-frame .media:has(> .latent-preview):has(> .making) {
+  border: 0;
+}
+.framed .focus-frame .making ~ .latent-preview img {
+  opacity: 1;
 }
 .framed .focus-frame .making-pictures {
   border-radius: 10px;

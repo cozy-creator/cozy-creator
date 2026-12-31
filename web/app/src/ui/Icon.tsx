@@ -11,11 +11,19 @@ const STROKES = {
   plus: "M10 4.5v11M4.5 10h11",
   minus: "M4.5 10h11",
   back: "M12 4.5L6.5 10l5.5 5.5",
+  left: "M16 10H4.5M9.200 5l-5 5 5 5",
+  /** The canvas: boxes lying about on it. */
+  canvas: "M3 4h6v5H3zM12 6.500h5V11h-5zM5.500 12h6v4.500h-6z",
   forward: "M8 4.5l5.5 5.5L8 15.5",
   edit: "M12.8 4.2l3 3L7.2 15.8l-3.7.7.7-3.7z",
   picture: "M3.5 4.5h13v11h-13zM3.5 13l3.8-3.6 2.8 2.6 2.3-1.9 4.1 3.6",
   video: "M3.5 5h13v10h-13zM6.5 5v10M13.5 5v10M3.5 8.3h3M3.5 11.7h3M13.5 8.3h3M13.5 11.7h3",
   sound: "M4 8.5v3M7.3 6v8M10.6 3.5v13M13.9 6v8M17 8.5v3",
+  /** A picture a video begins with, and one it ends with. */
+  first: "M5 5v10M8.5 5.8v8.4l6.5-4.2z",
+  last: "M15 5v10M5 5.8v8.4l6.5-4.2z",
+  /** From its end on. */
+  goOn: "M3 10h9.5M9 6l4 4-4 4M16.5 5v10",
   touch: "M10 3.5l1.5 4.9 5 1.6-5 1.6L10 16.5l-1.5-4.9-5-1.6 5-1.6z",
   download: "M10 3v10M5.5 8.8L10 13.3l4.5-4.5M4 16.5h12",
   upload: "M10 13V3M5.5 7.2L10 2.7l4.5 4.5M4 16.5h12",

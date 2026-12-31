@@ -194,7 +194,7 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await shots.snap(page, "thought")
 
     // 11. At rest on the canvas, its box shows the answer.
-    await page.getByRole("button", { name: "Back to canvas" }).click()
+    await page.getByRole("button", { name: "Up to the canvas" }).click()
     await waitForCanvasReady(page)
     await shots.snap(page, "on_the_canvas")
 

@@ -212,12 +212,13 @@ export function Waits({ name, message, first, onSend, onChange, onBack }: { name
   )
 }
 
-export function Failed({ name, failure }: { name: string; failure: ErrorBody }) {
+export function Failed({ name, failure, children }: { name: string; failure: ErrorBody; children?: ReactNode }) {
   const said = formatRenderFailure(name, failure)
   return (
     <div className="chat-failed" role="alert">
       <p>{failure.message}</p>
       {said.remedy && <p className="muted">{said.remedy}</p>}
+      {children}
     </div>
   )
 }

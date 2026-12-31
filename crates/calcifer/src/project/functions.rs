@@ -1239,8 +1239,9 @@ async fn usually<'a>(at: &At<'_>, args: &Args<'a>) -> Result<(Args<'a>, String),
     }
     let read = at.project.folder.node_snapshot()?;
     let named = args.name("name")?;
-    // Of `<Ines.2>` it's her box that changes.
-    let held = read.written.get(named).or_else(|| read.written.get(graph::mention(named)?.name)).or_else(|| read.written.get(&plain(named)));
+    // Of `<Ines.2>` it's her box that changes. `Harbour.Night` is a name of its own, which never writes over Harbour (cl-1966).
+    let mentioned = || graph::mention(named).filter(|mention| mention.part.is_none()).and_then(|mention| read.written.get(mention.name));
+    let held = read.written.get(named).or_else(mentioned).or_else(|| read.written.get(&plain(named)));
     let name = held.map_or_else(|| plain(named), |held| held.name.clone());
     given.insert("name".into(), name.into());
     let text = given.remove(TEXT);

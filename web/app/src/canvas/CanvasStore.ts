@@ -1,3 +1,4 @@
+import type { Step } from "../app/trail"
 import { onTimeline } from "./timeline/opens"
 import type { Board, CanvasNode } from "./board/Board"
 import type { CropRect } from "./cropMath"
@@ -37,6 +38,7 @@ import type {
   VersionMoved,
   VersionPrefix,
   With,
+  Pickup,
   MessageNow,
   WorkNow,
   WorkSay,
@@ -63,7 +65,9 @@ import { fieldsOf, fullRows, heldTo, isEdit, mainText, startingFields } from "./
 import {
   angleOf,
   baseOf,
+  FPS,
   framePointOf,
+  framesIn,
   isEditMention,
   mentionRoleOf,
   rolePrefixOf,
@@ -71,6 +75,7 @@ import {
   splitRolePrefix,
   stripRolePrefix,
 } from "./ranges"
+import { isLength } from "./inferredParams"
 import { addPhotos, editLook, update as updateCharacter } from "./character/edit"
 import { characterOf, resolveLook } from "./character/model"
 import { asName, freeName, nameKey } from "./names"
@@ -146,7 +151,7 @@ import {
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf, pickedUpscale } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
-import { loadAssistantShut, loadRetaken, plainProject, saveAssistantShut, saveRetaken, saveViewed } from "../app/view"
+import { loadAssistantShut, loadAssistantWidth, loadRetaken, loadTakesShut, plainProject, saveAssistantShut, saveRetaken, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
 import {
   EMPTY_SET,
@@ -205,6 +210,7 @@ import {
   type NodeOverlay,
   type NodeRecord,
   type NodeUiState,
+  type TimelinePlace,
   type OptimisticTake,
   type OverlayEffect,
   type OverlayEvent,
@@ -450,6 +456,18 @@ interface HeldDrafts {
 
 const asKept = ({ id, number, createdAt, tool, fields }: DraftTake, active: boolean): Draft => ({ id, number, at_ms: createdAt, active, tool, fields: fields as Draft["fields"] })
 
+/** The number of a box's newest take. */
+const newestOf = (rec: NodeRecord) => Math.max(0, ...(rec.asset?.prefixes ?? []).map(({ number }) => number))
+
+/** A film that's gone on from at `out_frame`; no `path` where another machine keeps it. */
+export interface GoesOnFrom {
+  sha256: string
+  path?: string
+  fps: number
+  frames: number
+  out_frame: number
+}
+
 /**
  * Single `NodeId`-keyed project card store backed by pure `NodeOverlay`, `PoseOverlay`, and `RenderOverlay` FSMs.
  */
@@ -492,17 +510,29 @@ export class CanvasStore {
   /** What's typed to it and not sent. */
   readonly toAssistant = signal<{ readonly text: string; readonly pasted: Pasted }>({ text: "", pasted: [] })
   readonly telling = signal<readonly Telling[]>([])
+  /** The box of the clip that's picked on the Timeline in Focus. */
+  readonly clipPicked = signal<string | null>(null)
   /** Whether the chat with it is open: on the canvas and in Focus alike. */
   readonly assistantOpen: Signal<boolean>
   /** Takes of the assistant's that were stopped, each with the one its card asked for instead and now shows. */
   readonly retaken: Signal<ReadonlyMap<string, string>>
   /** The caret goes to its field as that's shown next. */
   readonly assistantCaret = signal(false)
-  /** In Focus: how high the frame is, and the room that its left column has for the chat, on the screen. */
-  readonly frameHeight = signal(0)
-  readonly chatRoom = signal<{ readonly top: number; readonly height: number } | null>(null)
+  /** In Focus: the room that its left column has for the chat, on the screen. */
+  readonly chatRoom = signal<{ readonly top: number; readonly height: number; readonly width: number } | null>(null)
+  /** How wide somebody has pulled the chat. */
+  readonly chatWidth = signal<number | undefined>(loadAssistantWidth())
   /** How high somebody pulls the chat there, as they do. */
   readonly chatPulled = signal<number | undefined>(undefined)
+  /** Whether the takes beside a box in Focus are folded away. */
+  readonly takesShut = signal(loadTakesShut())
+  /** In Focus: how many things hold the picture still, a film that plays, a clip that's dragged. */
+  readonly still = signal(0)
+  /** Until what it returns is called. */
+  holdStill(): () => void {
+    this.still.set(this.still.get() + 1)
+    return () => this.still.set(this.still.get() - 1)
+  }
 
   readonly outbox: OutboxPort
   readonly history: PageHistory<Snap[]>
@@ -1923,6 +1953,8 @@ export class CanvasStore {
       }
     }
     if (next !== words) this.setDraft(rec.localName, field, next)
+    // It's changed itself, and not gone on from.
+    if (this.valueOf(rec.localName, "pickup") != null) this.setDraft(rec.localName, "pickup", null)
     this.openDraft(rec.localName)
     this.syncActiveDraftFromLive(rec.id)
   }
@@ -1956,17 +1988,22 @@ export class CanvasStore {
     return typeof said === "string" ? this.pictureOf(name, mentionsIn(said)[0] ?? null) : null
   }
 
-  private pictureOf(name: string, mention: string | null) {
+  /** What a video's words edit: its first frame lies pale behind them. */
+  editedVideo(name: string) {
+    return this.get(name)?.asset?.tool ? this.pictureOf(name, this.editTargetOf(name), "video") : null
+  }
+
+  private pictureOf(name: string, mention: string | null, kind: "image" | "video" = "image") {
     const rec = this.get(name)
     if (!rec || !mention) return null
     const read = this.mentionOf(mention, rec.localName)
     const of = read ? this.get(read.name) : undefined
-    if (!of?.asset || of.asset.kind !== "image") return null
+    if (!of?.asset || of.asset.kind !== kind) return null
     const file =
       read?.number !== undefined
         ? of.asset.prefixes?.find((held) => held.number === read.number)?.main
         : selectedOf(of)
-    if (!file || file.absent || file.field !== "image" || !file.width || !file.height) return null
+    if (!file || file.absent || file.field !== kind || !file.width || !file.height) return null
     const version = read?.number ?? of.asset.prefixes?.find((held) => held.main?.sha256 === file.sha256)?.number
     return { targetName: of.localName, version, sha256: file.sha256, width: file.width, height: file.height }
   }
@@ -3425,8 +3462,21 @@ export class CanvasStore {
     const { text, pasted } = this.toAssistant.get()
     if (!project || !text.trim()) return
     this.acceptNames()
-    const said: Telling = { take: newTakeId(), text, pasted: counted(pasted, text), at }
     this.toAssistant.set({ text: "", pasted: [] })
+    this.tells(project, { take: newTakeId(), text, pasted: counted(pasted, text), at })
+  }
+
+  /** Tells the assistant what `turn` said once more: it had no answer. */
+  async tellAgain(turn: Turn) {
+    const project = this.projectId
+    const text = await this.wordsOf(this.assistantName.get(), turn)
+    if (!project || !text?.trim() || this.projectId !== project) return
+    const { box, take, selected } = turn.asked?.at ?? {}
+    const at = turn.asked?.at ? { box: box ?? undefined, take: take ?? undefined, selected } : undefined
+    this.tells(project, { take: newTakeId(), text, pasted: turn.asked?.pasted ?? [], at })
+  }
+
+  private tells(project: string, said: Telling) {
     this.telling.set([...this.telling.get(), said])
     const saved = Promise.all([...this.activeRecords()].map((rec) => this.ready(rec.localName)))
     this.outbox.add<MessageNow[]>({
@@ -3435,7 +3485,7 @@ export class CanvasStore {
       send: (once: WriteInTurn["once"], action: string) => saved.then(() => tellAssistant(this.client, project, said, { once, action })),
       refused: (error) => {
         this.telling.set(this.telling.get().filter((one) => one !== said))
-        this.backToAssistant(said.text, said.pasted)
+        this.backToAssistant(said.text, pastedOf(said))
         this.here("Couldn't send that", error)
       },
     })
@@ -4488,6 +4538,58 @@ export class CanvasStore {
     this.run(rec.localName)
   }
 
+  /** A draft that goes on from the end of take `number`, with its model and settings: what happens next is still to be written. */
+  async goOn(name: string, number: number) {
+    const id = this.idOf(name)
+    if (!id) return
+    const writing = Boolean(this.getById(id)?.ui.hereWords)
+    const inputs = (await this.fetchVersionInputs(id)).get(number)
+    const rec = this.getById(id)
+    const film = versionIn(rec?.asset, number)?.main
+    if (!this.active || !rec?.asset || !film || !canDraftNewTake(rec.asset) || (rec.ui.hereWords && !writing)) return
+    if (writing && !watched(rec)) {
+      this.ensureDraftForId(id, false)
+      this.syncActiveDraftFromLive(id)
+    }
+    // Made by what can't go on from a take, it's gone on from by the box's own model.
+    const made = resolveInheritedVersionState(inputs, this.liveSeedFor(rec), this.tools.get())
+    const { tool, fields } = lookupTool(this.tools.get(), made.tool, rec.asset.kind)?.pickup ? made : this.liveSeedFor(rec)
+    const settings = Object.entries(fields).filter(([field, value]) => field !== "seed" && field !== "enhanced" && !isLength(field) && !textsIn(value).some((text) => mentionsIn(text).length))
+    const said = mainText(lookupTool(this.tools.get(), tool, rec.asset.kind)?.fields ?? [])?.field ?? "prompt"
+    const pickup = { take: `<${rec.localName}.${number}>`, out_frame: framesIn(film, FPS) }
+    const created = createDraftTake(this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS, { tool, fields: { ...Object.fromEntries(settings), [said]: "", pickup } }, undefined, undefined, this.highestTakeNumberOf(rec))
+    this.draftTakes.set(id, created.state)
+    this.switchTo(id, created.draft)
+    this.focusing = rec.localName
+    this.updateRecord(id, (cur) => ({ ...cur, render: clearWatchOverlay(cur.render), ui: { ...cur.ui, hereWords: true } }))
+  }
+
+  /** What the draft of box `name` goes on from, and at which of its frames; only what it's `called` where that isn't there any more. */
+  goesOnFrom(name: string): { called: string; film?: GoesOnFrom } | null {
+    const rec = this.get(name)
+    const pickup = rec?.asset?.tool ? this.valueOf(name, "pickup") : undefined
+    if (!pickup || typeof pickup !== "object" || !lookupTool(this.tools.get(), rec!.asset!.tool, rec!.asset!.kind)?.pickup) return null
+    const { take, out_frame } = pickup as Partial<Pickup>
+    const mention = mentionsIn(String(take ?? ""))[0]
+    const file = mention && this.fileOf(mention, name)
+    const from = mention && this.mentionOf(mention, name)
+    if (!from || !file || file.field !== "video" || typeof out_frame !== "number") {
+      const [of, number] = String(take ?? "").replace(/^<|>$/g, "").split(/\.(?=\d+$)/)
+      return { called: nameKey(of) === nameKey(rec!.localName) ? `v${number}` : of }
+    }
+    const fps = file.fps ?? FPS
+    const frames = framesIn(file, fps)
+    const called = from.name === rec!.localName ? `v${from.number}` : from.name
+    return { called, film: { sha256: file.sha256, path: file.absent ? undefined : file.path, fps, frames, out_frame: Math.min(out_frame, frames) } }
+  }
+
+  /** At another of its frames, or not at all. */
+  goOnAt(name: string, out_frame: number | null) {
+    if (out_frame === null) return void this.setFields(name, { pickup: null })
+    const pickup = this.valueOf(name, "pickup")
+    if (pickup && typeof pickup === "object") void this.setFields(name, { pickup: { ...pickup, out_frame } })
+  }
+
   /** The words before a mention that box `name` can say: its model's, and what works on something finished, of any package, each once. */
   keywordsOf(name: string): NonNullable<Tool["workflows"]> {
     const asset = this.get(name)?.asset
@@ -4568,13 +4670,45 @@ export class CanvasStore {
     return this.placeBeside(name, tool, "Shot", seconds && lasts ? { [lasts.field]: seconds } : {})
   }
 
-  /** Focus goes from the Timeline `name` to `shot`'s box, which leads back to where it was. */
-  openShot(name: string, shot: string, leftAt: { clip: number; frame: number }) {
-    const [from, to] = [this.get(name), this.get(shot)]
-    if (!from || !to) return
-    this.patchUiById(from.id, { leftAt })
-    this.patchUiById(to.id, { backTo: from.id })
-    this.ports.openHere(to.localName)
+  /** What the box of a step back is called now; none if it's gone. */
+  nameAt({ path, box }: Step): string | undefined {
+    const known = box && this.getById(box as NodeId)?.localName
+    if (known && this.idOf(known) === box) return known
+    const called = decodeURIComponent(path.split("/nodes/")[1] ?? "")
+    return called && this.get(called) ? called : undefined
+  }
+
+  /** Where the Timeline that's open is now. */
+  timelineAt: (() => TimelinePlace) | undefined
+  /** How each box was as Focus left it: gone back to, it's so again. */
+  private leftIn = new Map<NodeId, { ui: Partial<NodeUiState>; viewed?: number; newer?: boolean; draft?: string; newest: number }>()
+
+  /** Focus leaves box `name`: how it is, for whoever comes back. */
+  leaves(name: string) {
+    const rec = this.get(name)
+    if (!rec) return
+    const { viewed, newer, hereWords, focusTab, characterLook, characterDraft, characterPreview, characterSheet } = rec.ui
+    const writing = Boolean(hereWords) && !watched(rec)
+    this.leftIn.set(rec.id, { ui: { focusTab, characterLook, characterDraft, characterPreview, characterSheet }, viewed, newer, newest: newestOf(rec), draft: writing ? (this.draftTakes.get(rec.id)?.activeDraftId ?? "") : undefined })
+    if (isEdit(rec.asset) && this.timelineAt) this.patchUiById(rec.id, { leftAt: this.timelineAt() })
+  }
+
+  /** Box `name`, just opened, is as it was left: the take that was looked at, or the draft that was written. A take made since is the newer thing to see. */
+  asLeft(name: string) {
+    const rec = this.get(name)
+    const left = rec && this.leftIn.get(rec.id)
+    if (!rec || !left) return
+    const since = newestOf(rec) > left.newest
+    const { focusTab, characterLook } = left.ui
+    this.patchUiById(rec.id, since ? { focusTab, characterLook } : left.ui)
+    if (since) return
+    if (left.draft !== undefined) {
+      if (left.draft && this.draftTakes.get(rec.id)?.drafts.some(({ id }) => id === left.draft)) this.selectDraftTake(rec.localName, left.draft)
+      else this.openDraft(rec.localName)
+    } else if (left.viewed !== undefined && rec.asset?.prefixes?.some(({ number }) => number === left.viewed)) {
+      this.view(rec.localName, left.viewed)
+      if (left.newer) this.patchUiById(rec.id, { newer: true })
+    }
   }
 
   /** A box of `tool` beside box `from`, called `called` or near it: its name. */
@@ -5644,12 +5778,12 @@ export class CanvasStore {
   }
 
   /** Saves `fields` of box `name`, in its turn. What each was `drawn` from is what this changed: that goes onto the newest there is of it here by
-   *  then, a save of what it names (`oweNames`) included. One without goes whole. */
-  patchInTurn(name: string, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}): Promise<AssetPatched> {
+   *  then, a save of what it names (`oweNames`) included. One without goes whole. It's part of `step`, if that's given. */
+  patchInTurn(name: string, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}, step?: string): Promise<AssetPatched> {
     const rec = this.get(name)
     if (!rec) return Promise.reject(new Error(`Unknown box ${name}`))
     const { id } = rec
-    const edit = this.stepNode(rec.localName, `Set ${this.fieldLabels(fields)} on ${rec.localName}`)
+    const edit = step ?? this.stepNode(rec.localName, `Set ${this.fieldLabels(fields)} on ${rec.localName}`)
     const saying = this.saying(id, fields, drawn)
     let asked: AssetPatch | undefined
     const drawnOn = (field: string) => {
@@ -5678,9 +5812,15 @@ export class CanvasStore {
           return this.client.patchAsset(this.projectId!, served, asked, write)
         },
         edit,
-        done: (answer) => {
+        done: (answer, at) => {
           this.typedAnswered(id, answer, asked!.fields, true)
           this.went(id, saying.fields)
+          if (sentFieldsOf(this.getById(id))) {
+            // They're shown until a row that has this save too.
+            const has = this.since(id, at)
+            this.changeWords(id, ({ seq, acked }) => ({ seq: Math.max(seq, has), acked: Math.max(acked ?? -1, has) }))
+            this.readAfter([id])
+          }
           done(answer)
         },
         refused: (error) => {
@@ -6257,6 +6397,13 @@ export class CanvasStore {
 
   newStep(words: string, names: string[] = [], edit?: string, scope: string = SCOPE_CANVAS, nodeId?: NodeId, touchesAsset: boolean = scope !== SCOPE_CANVAS): string {
     return this.step(words, names, edit, scope, nodeId, touchesAsset)
+  }
+
+  /** A step of box `name`'s page that changes `others` too, or them alone: Undo there takes it back. */
+  stepOn(name: string, others: string[], words: string): string {
+    const edit = this.step(words, [name, ...others], undefined, this.nodeScopeFor(name), this.idOf(name), true)
+    this.history.stepOf({ edit })!.apart = true
+    return edit
   }
 
   joinStep(edit: string, names: string[]) {

@@ -32,6 +32,8 @@ use crate::{
 pub(super) const ABOUT: &str = include_str!("timeline_plan.md");
 /// How far the film may be from the length its person asked for, in seconds.
 const NEAR_S: f64 = 0.5;
+/// How far off it may be, as a part of that length, for its shots to be made to fit.
+const FITS: f64 = 0.2;
 /// How long a new shot is that says nothing of it, in seconds: the page's `SLOT_S`.
 const USUAL_S: f64 = 10.0;
 /// The slots of a shot's words that name the one it goes on from.
@@ -217,6 +219,11 @@ fn frames_of(clip: &Clip, fps: f64, written: &Written, lock: &Lock, lasts: impl 
     Some(((seconds * fps).round() as u64).saturating_sub(first))
 }
 
+/// How many frames `clips` last together, black before those that are put later. None: nobody can say of one of them.
+fn film_frames(clips: &[Clip], frames: impl Fn(&Clip) -> Option<u64>) -> Option<u64> {
+    clips.iter().try_fold(0, |end: u64, clip| Some(clip.at.unwrap_or_default().max(end) + frames(clip)?))
+}
+
 /// The films that show box `name`, each with its clips in order: which is the first shot, only that says.
 pub(super) fn films_of(written: &Written, name: &str) -> Vec<(String, Vec<String>)> {
     let films = written.boxes.iter().filter(|held| is_timeline(held)).map(|held| (held.name.clone(), clips_of(held).iter().map(|clip| bare(&clip.clip).to_owned()).collect::<Vec<_>>()));
@@ -231,7 +238,7 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
     let at = |frames: u64| (frames as f64 / fps * 100.0).round() / 100.0;
     let film: Vec<Value> = clips.iter().map(|clip| {
         let mut said = Map::from_iter([("clip".to_owned(), json!(bare(&clip.clip)))]);
-        let points = [("from_s", clip.first), ("to_s", clip.out), ("seconds", clip.frames)];
+        let points = [("from_s", clip.first), ("to_s", clip.out), ("seconds", clip.frames), ("begins_at_s", clip.at)];
         said.extend(points.into_iter().filter_map(|(key, frames)| Some((key.to_owned(), json!(at(frames?))))));
         Value::Object(said)
     }).collect();
@@ -243,7 +250,7 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
         }
         json!({ "shot": held.name, "kind": kind_of(held, &lock, folder), "state": stands(held, &lock), "fields": fields })
     }).collect();
-    let lasts: Option<u64> = clips.iter().map(|clip| frames_of(clip, fps, &written, &lock, |_| None)).sum();
+    let lasts = film_frames(&clips, |clip| frames_of(clip, fps, &written, &lock, |_| None));
     let chain = chain(clips.iter().map(|clip| (shows(clip), written.get(shows(clip)).and_then(|held| held.get("prompt")?.as_str()).unwrap_or_default())), &|name| written.get(name).is_some());
     Ok(Some((Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into()), ("chain".to_owned(), chain.into()), ("shots".to_owned(), shots.into())]), words.join("\n\n"))))
 }
@@ -476,7 +483,8 @@ fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<
     (shots, film, notes)
 }
 
-fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Result<Draft, Vec<Wrong>> {
+/// `fit`: by how much the shots of the call are made longer or shorter than it says, so that the film has its length.
+fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f64) -> Result<Draft, Vec<Wrong>> {
     let NodeSnapshot { written, heads, lock, .. } = read;
     let held = held_as(written, &asked.name);
     let timeline = held.map_or_else(|| as_name(&asked.name), |held| held.name.clone());
@@ -582,7 +590,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         // What goes on carries some of the shot before in, and has that much less room of its own.
         let carried = if shot.follows == Some(Follows::GoesOn) { CARRIED_S } else { 0.0 };
         let most = length.longest.filter(|_| carried == 0.0).or(length.max).unwrap_or(f64::MAX) - carried;
-        let seconds = shot.seconds.filter(|seconds| *seconds > 0.0).or(there.is_none().then_some(USUAL_S));
+        let seconds = shot.seconds.filter(|seconds| *seconds > 0.0).or(there.is_none().then_some(USUAL_S)).map(|seconds| if fit == 1.0 { seconds } else { (seconds * fit * 10.0).round() / 10.0 });
         if seconds.is_some_and(|seconds| seconds > most) {
             notes.push(format!("{name} is {most} s, the longest its model makes."));
         }
@@ -655,7 +663,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             film.iter().enumerate().filter_map(|(n, clip)| {
                 let path = |key: &str| format!("film[{n}].{key}");
                 let inner = bare(&clip.clip);
-                let of = graph::mention(inner).map_or_else(|| as_name(inner), |read| read.name.to_owned());
+                let of = graph::mention(inner).filter(|read| read.part.is_none()).map_or_else(|| as_name(inner), |read| read.name.to_owned());
                 let (call, there) = (of_call(&of), written.get(&of));
                 if call.is_none() && there.is_none() {
                     notes.push(format!("The film leaves out {of}: there's no such shot and no such box yet."));
@@ -712,15 +720,41 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         let field = length_of(&tool)?;
         held.get(&field.field).or(field.default.as_ref())?.as_f64()
     };
-    let known: Option<u64> = after.iter().map(|clip| frames_of(clip, fps, written, lock, lasts)).sum();
+    // A clip that a person put later keeps its place behind the clip it stood behind, and follows any other one.
+    let ahead = |clips: &[Clip], n: usize| n.checked_sub(1).map(|n| name_key(shows(&clips[n])));
+    for n in 0..after.len() {
+        let stays = before.iter().enumerate().any(|(was, held)| held.at == after[n].at && name_key(shows(held)) == name_key(shows(&after[n])) && ahead(&before, was) == ahead(&after, n));
+        if !stays {
+            after[n].at = None;
+        }
+    }
+    let known = film_frames(&after, |clip| frames_of(clip, fps, written, lock, lasts));
     let length = known.map(|frames| frames as f64 / fps);
-    if let (Some(asked), Some(length)) = (asked.length_s, length)
-        && (length - asked).abs() > NEAR_S
+    if let (Some(want), Some(length)) = (asked.length_s, length)
+        && (length - want).abs() > NEAR_S
     {
-        let each = after.iter().filter_map(|clip| Some(format!("{} {:.1}", shows(clip), frames_of(clip, fps, written, lock, lasts)? as f64 / fps))).collect::<Vec<_>>().join(", ");
-        let by = (length - asked).abs();
-        let mend = if length < asked { "longer, or add one" } else { "shorter, or leave one out" };
-        notes.push(format!("The film lasts {length:.1} seconds and not {asked}: {each}. Make shots {mend}, {by:.1} in all: call this again with only those shots and their `seconds`."));
+        // Models can't add up: nearly right, the shots of this call are made to fit, each by the same part.
+        let ours: f64 = after.iter().filter_map(|clip| of_call(shows(clip))?.1).sum::<u64>() as f64 / fps;
+        if fit == 1.0 && wrongs.is_empty() && ours > 0.0 && (length - want).abs() <= want * FITS {
+            let fitted = draft(api, folder, read, asked, (ours + want - length) / ours)?;
+            if fitted.length_s.is_some_and(|length| (length - want).abs() <= NEAR_S) {
+                return Ok(fitted);
+            }
+        }
+        // The gaps as well, or it would shorten a shot for one.
+        let mut end = 0;
+        let mut each: Vec<String> = vec![];
+        for clip in &after {
+            let frames = frames_of(clip, fps, written, lock, lasts).unwrap_or_default();
+            let gap = clip.at.unwrap_or_default().saturating_sub(end);
+            if gap > 0 {
+                each.push(format!("a gap of {:.1}", gap as f64 / fps));
+            }
+            each.push(format!("{} {:.1}", shows(clip), frames as f64 / fps));
+            end += gap + frames;
+        }
+        let mend = if length < want { "Add shots, or make some longer" } else { "Leave shots out, or make some shorter" };
+        notes.push(format!("The film lasts {length:.1} seconds and not {want}: {}. {mend}.", each.join(", ")));
     }
     if !wrongs.is_empty() {
         return Err(wrongs);
@@ -775,6 +809,9 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             notes.push(format!("{name}'s `expanded` doesn't name {}, as its `prompt` does. Give it again with them.", gone.join(", ")));
         }
     }
+    if fit != 1.0 {
+        notes.push(format!("The shots didn't add up to {} seconds, so each was made {} by the same part, and now they do.", asked.length_s.unwrap_or_default(), if fit > 1.0 { "longer" } else { "shorter" }));
+    }
     Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
 }
 
@@ -796,7 +833,7 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     for words in asked.shots.iter_mut().flat_map(|shot| [&mut shot.prompt, &mut shot.expanded]).flatten() {
         *words = functions::spelled(words, &is_box);
     }
-    let Draft { name, nodes, made, changed, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked).map_err(|wrongs| told(&wrongs))?;
+    let Draft { name, nodes, made, changed, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked, 1.0).map_err(|wrongs| told(&wrongs))?;
     let new = read.written.get(&name).is_none();
     drop(read);
     let worked = apply::worked(api, project, &Apply { nodes, ..Apply::default() }).await?;

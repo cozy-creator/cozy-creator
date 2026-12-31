@@ -558,6 +558,9 @@ pub(crate) async fn open_gauges(identity: &Arc<MachineIdentity>, runs: &Arc<Runs
             Ok(Gauges::Recorded(Arc::new(by.into_iter().collect())))
         }
         None => {
+            if runs.service.pool().is_some_and(|p| p.has_arbiter()) {
+                return Ok(Gauges::Cached(Arc::new(Vec::new())));
+            }
             let gpus: Vec<(u32, String)> = identity.gpus.iter().map(|gpu| (gpu.device_index, gpu.device_uuid.clone())).collect();
             if !gpus.is_empty() && gpus.iter().all(|(_, uuid)| platform::gpu::is_monitored(uuid)) {
                 if platform::gpu::monitor_has_nvml() {

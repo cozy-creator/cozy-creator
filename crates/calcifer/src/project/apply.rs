@@ -12,7 +12,7 @@ use std::{
 use api::{
     calcifer::{
         node::{self, Applied, Apply, Changed, Conflict, Outcome, Said},
-        project::{AssetPatch, Card, NewAsset, Splice},
+        project::{AssetPatch, Card, NewAsset, Pickup, Splice},
         tool::{FieldType, Tool, ToolField},
     },
     error::{Error, Kind},
@@ -1201,6 +1201,11 @@ impl Planning<'_> {
                 }
             } else if tool.fields.iter().any(|field| field.field == *key) {
                 continue;
+            } else if key == "pickup" && tool.pickup.is_some() {
+                match value.is_null() || serde_json::from_value::<Pickup>(value.clone()).is_ok() {
+                    true => drop(checked.insert(key.clone(), value.clone())),
+                    false => self.told.error(path, "what it goes on from, as {take: \"<shot_1.3>\", out_frame: 240}"),
+                }
             } else if slots.iter().any(|(slot, _)| slot == key) || (held.contains_key(key) && *key != node::LORAS) {
                 match value {
                     Value::String(_) | Value::Null => drop(checked.insert(key.clone(), value.clone())),
