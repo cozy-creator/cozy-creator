@@ -1135,10 +1135,8 @@ impl KernelSidecarBundle {
     }
 
     #[inline]
-    pub fn has_moe_grouped_gemm_swiglu(&self) -> bool {
-        self.elementwise
-            .as_ref()
-            .is_some_and(|e| e.moe_grouped_gemm_swiglu_bf16.is_some())
+    pub fn has_moe_gemm_int8(&self) -> bool {
+        self.quant.moe_gemm_int8_mma.is_some()
     }
 
     #[inline]
@@ -1341,13 +1339,6 @@ impl KernelSidecarBundle {
         self.cudnn
             .as_ref()
             .is_some_and(|c| c.sdpa_causal_bf16.is_some())
-    }
-
-    #[inline]
-    pub fn has_moe_ops(&self) -> bool {
-        self.elementwise
-            .as_ref()
-            .is_some_and(|e| e.gather_rows_bf16.is_some() && e.moe_combine_bf16.is_some())
     }
 
     #[inline]

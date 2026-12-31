@@ -99,7 +99,7 @@ fn p038_conv3d_int8_mma_forbids_atomic_add_and_dead_gn_stats() {
     }
 
     // Only integer atomics are allowed in Cozy custom/adapted kernels (02 §2b rule 5).
-    let integer_atomic_allowlist = ["custom/attention_quantize.cu", "custom/moe.cu"];
+    let integer_atomic_allowlist = ["custom/attention_quantize.cu"];
     for subdir in ["custom", "adapted"] {
         let mut files = Vec::new();
         collect_csrc_files(&csrc.join(subdir), &mut files);
@@ -142,6 +142,7 @@ fn p039_zero_launch_path_cuda_func_set_attribute_calls() {
         "custom/gemm_fp8_gated_residual_tma.cu",
         "adapted/gemm_tma.cuh",
         "adapted/gemm_int8_mma.cu",
+        "adapted/moe_gemm_int8_mma.cu",
         "adapted/gemm_fp8_tma_windows.cu",
     ];
     for rel in migrated_files {

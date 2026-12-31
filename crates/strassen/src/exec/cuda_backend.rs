@@ -8476,7 +8476,7 @@ impl LiveExecBackend {
         let (ops, stream) = (cuda.ops(), cuda.compute_stream());
         ops.w4a8_unpack(
             from + part(&stored, "weight")?, from + part(&stored, "group_scale")?, from + part(&stored, "codebook")?,
-            to + part(&plain, "weight")?, dim(n)?, dim(k)?, self.engine.sm_count(), stream,
+            to + part(&plain, "weight")?, dim(n)?, dim(k)?, 1, self.engine.sm_count(), stream,
         )
         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         cuda.dtod_async(to + part(&plain, "scale")?, from + part(&stored, "scale")?, n * 4).map_err(|e| map_strassen_err(&node.name, 0, e))?;
