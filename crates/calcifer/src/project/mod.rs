@@ -9074,7 +9074,7 @@ impl Walk {
                                 cancel,
                                 in_line: Some(in_line),
                                 box_label: Some(crate::enhance::BoxLabel {
-                                    box_id: asset.id.clone(),
+                                    box_id: self.folder().reading_boxes(|written| written.get(&name).map(|held| draft_takes::slot(held, next.take.as_ref().and_then(|take| Some(take.draft.as_ref()?.id.as_str())))))?.unwrap_or_else(|| asset.id.clone()),
                                     box_name: name.clone(),
                                     generation: None,
                                 }),

@@ -172,18 +172,21 @@ pub(super) fn ask(written: &mut Written, names: &[String], id: &str) -> Result<D
     Ok(Drafted { id: id.to_owned(), said: says(draft.tool.as_deref(), &draft.fields) })
 }
 
-/// What the making of draft `id`'s plan goes by, to be stopped or taken over: the open one's is its box's.
-pub(super) fn slot(held: &Boxed, id: &str) -> String {
-    if is_open(held, id) { id_of(held) } else { closed_slot(held, id) }
+/// What the making of a plan goes by, to be stopped or taken over: draft `id`'s, open or not. None: the open one's, else that of the box's own words.
+pub(super) fn slot(held: &Boxed, id: Option<&str>) -> String {
+    match id.or(open_of(held).map(String::as_str)) {
+        Some(id) => slot_of(&id_of(held), id),
+        None => id_of(held),
+    }
 }
 
-fn closed_slot(held: &Boxed, id: &str) -> String {
-    format!("{}/{id}", id_of(held))
+pub(super) fn slot_of(box_id: &str, draft: &str) -> String {
+    format!("{box_id}/{draft}")
 }
 
 /// All that a plan of box `held` can be made by now: its own words', and each of its drafts'.
 pub(super) fn slots(held: &Boxed) -> Vec<String> {
-    kept(held).into_iter().flat_map(Map::keys).map(|id| closed_slot(held, id)).chain([id_of(held)]).collect()
+    kept(held).into_iter().flat_map(Map::keys).map(|id| slot(held, Some(id))).chain([id_of(held)]).collect()
 }
 
 /// What `drafted` was rewritten to for `model` is kept with it, unless it says something else by now. Whether it was.
@@ -201,7 +204,10 @@ pub(super) fn keep_rewrite(folder: &Folder, name: &str, drafted: &Drafted, model
         if says(draft.tool.as_deref(), &draft.fields) != drafted.said {
             return Ok(false);
         }
-        draft.fields.insert(ENHANCED.to_owned(), json!({ model: rewrite.to_value() }));
+        match draft.fields.entry(ENHANCED).or_insert_with(|| json!({})) {
+            Value::Object(kept) => drop(kept.insert(model.to_owned(), rewrite.to_value())),
+            kept => *kept = json!({ model: rewrite.to_value() }),
+        }
         folder.edit(|written| {
             put_in(written.get_mut(name)?, &draft);
             Ok(true)
@@ -603,9 +609,12 @@ pub(super) async fn put(State(api): State<Arc<Api>>, Path((id, name, draft)): Pa
     let _view = api.projects.store(&api, &id).await.map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
     project.require_view().map_err(Refusal)?;
-    act(&project, &name, |written, lock| {
+    let stale = act(&project, &name, |written, lock| {
         let held = written.get_mut(&name)?;
         let was = list(held).into_iter().find(|was| was.id == draft);
+        // An open one says what its box does.
+        let said_so_far = was.as_ref().map(|was| if is_open(held, &draft) { said(held) } else { (was.tool.clone(), was.fields.clone()) });
+        let anew = said_so_far.is_some_and(|(tool, fields)| says(tool.as_deref(), &fields) != says(asked.tool.as_deref(), &asked.fields));
         let at_ms = was.as_ref().map(|was| was.at_ms).or(Some(asked.at_ms).filter(|at| *at > 0)).unwrap_or_else(super::now_ms);
         let number = Some(asked.number).filter(|number| *number > 0).or(was.as_ref().map(|was| was.number)).unwrap_or_else(|| next_number(held, lock));
         let from = asked.from.clone().or(was.and_then(|was| was.from));
@@ -615,8 +624,9 @@ pub(super) async fn put(State(api): State<Arc<Api>>, Path((id, name, draft)): Pa
             (false, true) => *open = None,
             _ => {}
         });
-        Ok(())
+        Ok(anew.then(|| slot(held, Some(&draft))))
     }).map_err(Refusal)?;
+    stale.map(|slot| api.enhancer.cancel_box(&project.id, &slot));
     Ok(Json(told(&project, &name).map_err(Refusal)?))
 }
 
@@ -706,10 +716,9 @@ pub(super) async fn patch(State(api): State<Arc<Api>>, Path((id, name, draft)): 
     };
     let drafts = told(&project, &name).map_err(Refusal)?;
     let (fields, heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
-    // A plan of what it said before isn't made to its end. One that's only opened goes on.
+    // A plan of what it said before isn't made to its end. One that's only opened or closed goes on, but for that of words that were the box's alone.
     let stale = folder.reading_boxes(|written| written.get(&name).map(|held| {
-        let its = words.then(|| closed_slot(held, &draft));
-        its.into_iter().chain((is_open(held, &draft) && (words || asked.active.is_some())).then(|| id_of(held))).collect::<Vec<_>>()
+        words.then(|| slot(held, Some(&draft))).into_iter().chain(asked.active.is_some().then(|| id_of(held))).collect::<Vec<_>>()
     })).map_err(Refusal)?;
     stale.iter().flatten().for_each(|slot| drop(api.enhancer.cancel_box(&project.id, slot)));
     Ok(Json(DraftPatched { drafts, etag, was, warnings, fields, heads }))
@@ -916,7 +925,7 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, name, draft)):
     let slot = act(&project, &name, |written, _| {
         let held = written.get_mut(&name)?;
         changed(held, |_, drafts| drop(drafts.remove(&draft)));
-        Ok(closed_slot(held, &draft))
+        Ok(slot(held, Some(&draft)))
     }).map_err(Refusal)?;
     api.enhancer.cancel_box(&project.id, &slot);
     Ok(Json(told(&project, &name).map_err(Refusal)?))

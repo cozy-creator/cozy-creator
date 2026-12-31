@@ -660,7 +660,7 @@ pub(super) async fn cancel_plan(State(api): State<Arc<Api>>, Path((id, name, dra
     let project = api.projects.get(&api, &id)?;
     let _access = vault::admit_root(project.folder_root()).await.map_err(Refusal)?;
     project.require_view().map_err(Refusal)?;
-    let slot = project.folder.reading_boxes(|written| written.get(&name).map(|held| draft_takes::slot(held, &draft))).map_err(Refusal)?;
+    let slot = project.folder.reading_boxes(|written| written.get(&name).map(|held| draft_takes::slot(held, Some(&draft)))).map_err(Refusal)?;
     slot.map(|slot| api.enhancer.cancel_box(&project.id, &slot));
     Ok(StatusCode::NO_CONTENT)
 }
@@ -695,17 +695,17 @@ fn ahead(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetRequest) ->
     tokio::spawn(crate::private_io::context(crate::private_io::current(), Box::pin(enhance(api, id, name, asked))))
 }
 
-/// Box `name` was changed, but not its words: a rewrite it has waiting is asked for as the box is now. The same one keeps its place.
-pub(super) fn follow(api: &Arc<Api>, project: &super::Project, name: &str, box_id: &str) {
-    let Some(was) = api.enhancer.ahead(&project.id, box_id) else { return };
+/// Box `name` was changed, but not its words: a rewrite it has waiting (`draft_takes::slot`) is asked for as the box is now. The same one keeps its place.
+pub(super) fn follow(api: &Arc<Api>, project: &super::Project, name: &str, slot: &str) {
+    let Some(was) = api.enhancer.ahead(&project.id, slot) else { return };
     let asking = ahead(api.clone(), project.id.clone(), name.to_owned(), EnhanceAssetRequest { speculative: true, ..Default::default() });
-    let (api, project, box_id) = (api.clone(), project.id.clone(), box_id.to_owned());
+    let (api, project, slot) = (api.clone(), project.id.clone(), slot.to_owned());
     tokio::spawn(async move {
         let answer = asking.await;
         // It needs none any more, or can't have one: the old one's words are no longer the box's.
         let goes_on = matches!(&answer, Ok(Ok(said)) if matches!(said["status"].as_str(), Some("enhanced" | "superseded" | "canceled")));
-        if !goes_on && api.enhancer.ahead(&project, &box_id) == Some(was) {
-            api.enhancer.cancel_box(&project, &box_id);
+        if !goes_on && api.enhancer.ahead(&project, &slot) == Some(was) {
+            api.enhancer.cancel_box(&project, &slot);
         }
     });
 }
@@ -720,8 +720,10 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
 
         // Only the draft itself is read: its words, settings and what they mention.
         let mut written = project.folder.written().map_err(Refusal)?;
-        let slot = asked.draft.as_ref().and_then(|draft| Some(draft_takes::slot(written.get(&name)?, draft)));
-        let drafted = match &asked.draft {
+        // What the box says is its open draft's.
+        let draft = asked.draft.clone().or_else(|| written.get(&name).and_then(draft_takes::open_of).cloned());
+        let slot = written.get(&name).map(|held| draft_takes::slot(held, draft.as_deref()));
+        let drafted = match &draft {
             Some(draft) => Some(draft_takes::ask(&mut written, std::slice::from_ref(&name), draft).map_err(Refusal)?),
             None => None,
         };
@@ -740,8 +742,7 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
         let canonical_name = asset.name.clone();
         let box_id = match slot {
             Some(slot) => slot,
-            None if asset.id.is_empty() => format!("name:{}", graph::name_key(&asset.name)),
-            None => asset.id.clone(),
+            None => super::unseen::key_of(&asset.id, &asset.name),
         };
 
         let mode = asked
@@ -1131,13 +1132,8 @@ pub(super) async fn cancel_enhance_asset(
         .await
         .map_err(Refusal)?;
     project.require_view().map_err(Refusal)?;
-    let box_id = project
-        .folder
-        .reading_boxes(|written| written.get(&name).map(super::unseen::id_of))
-        .map_err(Refusal)?;
-    if let Some(box_id) = box_id {
-        api.enhancer.cancel_box(&project.id, &box_id);
-    }
+    let slot = project.folder.reading_boxes(|written| written.get(&name).map(|held| draft_takes::slot(held, None))).map_err(Refusal)?;
+    slot.map(|slot| api.enhancer.cancel_box(&project.id, &slot));
     Ok(StatusCode::NO_CONTENT)
 }
 

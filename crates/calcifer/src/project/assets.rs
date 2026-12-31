@@ -555,12 +555,12 @@ pub(super) async fn patch(
         let words = asked.tool.is_some() || fields.contains(format::PROMPT);
         let settings = fields.iter().any(|field| !matches!(*field, format::ENHANCED | "starred"));
         if (words || settings)
-            && let Ok(Some(box_id)) = folder.reading_boxes(|written| written.get(&name).map(super::unseen::id_of))
+            && let Ok(Some(slot)) = folder.reading_boxes(|written| written.get(&name).map(|held| super::draft_takes::slot(held, None)))
         {
             // New words are asked for as their person pauses or leaves them; nobody asks again for a setting.
             match words {
-                true => drop(api.enhancer.cancel_box(&project.id, &box_id)),
-                false => super::vlm_routes::follow(&api, &project, &name, &box_id),
+                true => drop(api.enhancer.cancel_box(&project.id, &slot)),
+                false => super::vlm_routes::follow(&api, &project, &name, &slot),
             }
         }
         Ok(Json(patched))
