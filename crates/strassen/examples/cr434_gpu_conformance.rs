@@ -5201,12 +5201,7 @@ fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
         shared,
         hidden,
         act: FfnAct::SwiGlu,
-        router: Router {
-            dtype: DType::F32,
-            score: RouterScore::Softmax,
-            renorm: true,
-            combine: DType::F32,
-        },
+        router: Router::default(),
         keys: MoeKeys::default(),
     };
 
