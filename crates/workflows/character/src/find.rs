@@ -20,8 +20,8 @@ const A_SECOND: f64 = 2.0;
 const CLOSEST: f64 = 4.0;
 /// As many as the language model takes in one question.
 const SHOWN: usize = 16;
-/// How many it's shown of few people, some moments of each.
-const MOMENTS: usize = 8;
+/// The side of a face that shows somebody as well as any larger one.
+const FACE_SIDE: f64 = 128.0;
 /// The side of a head and shoulders, in pixels. A picture that is larger than this gives H3 no more.
 const SIDE: u32 = 768;
 const LARGE: f64 = 384.0;
@@ -341,10 +341,13 @@ impl Seen {
     fn each(&self, look: &Look) -> Vec<(f64, Hit)> {
         let hits = self.of(look);
         let all = appearances(&hits);
-        let of_each = if look.looks.is_some() { (MOMENTS / all.len().max(1)).clamp(1, 4) } else { 1 };
+        let of_each = if look.looks.is_some() { (SHOWN / all.len().max(1)).clamp(1, 6) } else { 1 };
         let mut best: Vec<(f64, Hit)> = all.iter().flat_map(|one| {
             // Somebody is known by their face.
-            let faced = |hit: &Hit| if look.give() == Give::Head && self.face(hit).is_none() { 0.3 } else { 1.0 };
+            let faced = |hit: &Hit| match look.give() {
+                Give::Head => self.face(hit).map_or(0.0, |face| area(face).sqrt() / FACE_SIDE).clamp(0.3, 1.0),
+                _ => 1.0,
+            };
             let mut ranked: Vec<(f64, Hit)> = worth(one, &hits, &self.pictures).into_iter().zip(one).map(|(worth, hit)| (worth * faced(hit), *hit)).filter(|(worth, _)| *worth > 0.0).collect();
             ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
             apart(&ranked, of_each)
@@ -353,11 +356,11 @@ impl Seen {
         best
     }
 
-    /// The face in the upper half of somebody.
+    /// The face of somebody: of those in their upper half the highest one. Whoever sits or stands before them has theirs lower.
     fn face(&self, hit: &Hit) -> Option<[f64; 4]> {
         let half = [hit.bounds[0], hit.bounds[1], hit.bounds[2], f64::midpoint(hit.bounds[1], hit.bounds[3])];
         let within = |face: &&Hit| face.score > SURE && face.frame == hit.frame && self.names[face.name] == FACE && common(face.bounds, half) > 0.6 * area(face.bounds);
-        self.hits.iter().filter(within).max_by(|a, b| area(a.bounds).total_cmp(&area(b.bounds))).map(|face| face.bounds)
+        self.hits.iter().filter(within).min_by(|a, b| a.bounds[1].total_cmp(&b.bounds[1])).map(|face| face.bounds)
     }
 
     fn chosen(&self, of: usize, look: &Look, hit: &Hit) -> Chosen {
@@ -424,14 +427,17 @@ async fn meant(req: &mut Request<'_>, seen: &Seen, best: &[(f64, Hit)], looks: &
     let mut shown = vec![];
     for (_, hit) in best.iter().take(SHOWN) {
         let (width, height) = seen.sides(hit.frame);
-        let CropRect { x, y, width, height } = part(width, height, with_room(hit.bounds));
+        let CropRect { x, y, width, height } = match give {
+            Give::Head => head(width, height, hit.bounds, seen.face(hit)),
+            _ => part(width, height, with_room(hit.bounds)),
+        };
         let image = StagedMedia::new(seen.frames[hit.frame].staged_ref()).map_err(invalid)?;
         shown.push(req.spawn(CROP, CropInput { image, x, y, width, height, side: Some(width.max(height).min(SIDE)) }).await?.staged_ref());
     }
     let count = shown.len();
-    let first = if give == Give::Head { "the one whose face is seen best" } else { "the one that shows most of them, with nothing before them" };
+    let first = if give == Give::Head { "the one that shows their face best, turned to us, with open eyes and nothing before it" } else { "the one that shows most of them, with nothing before them" };
     let question = format!(
-        "These {count} pictures are cut out of one video, numbered from 1, each around one of those in it, who fills its height. Which are cut out around the one described here? \
+        "These {count} pictures are cut out of one video, numbered from 1, each around one of those in it, who is in its middle. Which are cut out around the one described here? \
          None, if that one isn't there. Do not take somebody else for them, nor whoever stands beside them. Put {first} first.\nThe one described: {looks}"
     );
     let number = json!({"type": "integer", "minimum": 1, "maximum": count});
@@ -497,7 +503,8 @@ pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Resu
             Give::Head => {
                 let head = req.spawn(CROP, CropInput { image, x, y, width, height, side: Some(SIDE) }).await?;
                 let cut = RemoveBackgroundInput::from_wire_value(json!({"image": head.staged_ref(), "output_mode": "white"})).map_err(invalid)?;
-                req.spawn(birefnet::REMOVE_BACKGROUND, cut).await?
+                let cut = req.spawn(birefnet::REMOVE_BACKGROUND, cut).await?;
+                alone(req, &seen, &one, &cut).await?
             }
             Give::CutOut => cut_out(req, &seen, &one).await?,
         };
@@ -534,28 +541,56 @@ fn without_crumbs(mut shown: Vec<bool>, width: usize) -> Vec<bool> {
     shown
 }
 
-/// The thing itself on white, by its outline.
-async fn cut_out(req: &mut Request<'_>, seen: &Seen, one: &Chosen) -> Result<Image> {
+/// Where `one` is in its picture, by its outline: a yes or no for each pixel of the part that's given.
+async fn outline(req: &mut Request<'_>, seen: &Seen, one: &Chosen) -> Result<Vec<bool>> {
     let frame = &seen.frames[one.frame];
     let segment = json!({"images": [frame.staged_ref()], "what": [seen.names[one.name]], "most": 50});
     let outlines = req.spawn(sam3::SEGMENT, SegmentInput::from_wire_value(segment).map_err(invalid)?).await?;
     let near = |n: &usize| <[f64; 4]>::try_from(outlines.boxes[*n].clone()).map_or(0.0, |bounds| alike(bounds, one.bounds));
     let at = (0..outlines.masks.len()).max_by(|a, b| near(a).total_cmp(&near(b))).ok_or_else(|| invalid("What was found has no outline."))?;
-    let (picture, mask) = (req.open_image(frame).await?, req.open_image(&outlines.masks[at]).await?);
-    let (rgb, mask) = (picture.to_rgb8()?, mask.to_rgb8()?);
+    let mask = req.open_image(&outlines.masks[at]).await?;
+    let (across, mask) = (mask.width(), mask.to_rgb8()?);
     let CropRect { x, y, width, height } = one.part;
-    let at = |column: usize, line: usize| ((line + y as usize) * picture.width() as usize + column + x as usize) * 3;
-    let (width_px, height_px) = (width as usize, height as usize);
-    let shown = without_crumbs((0..width_px * height_px).map(|n| mask[at(n % width_px, n / width_px)] > 127).collect(), width_px);
+    let shown = (y..y + height).flat_map(|line| (x..x + width).map(move |column| (line * across + column) as usize * 3)).map(|n| mask[n] > 127).collect();
+    Ok(without_crumbs(shown, width as usize))
+}
+
+/// The thing itself on white, by its outline.
+async fn cut_out(req: &mut Request<'_>, seen: &Seen, one: &Chosen) -> Result<Image> {
+    let shown = outline(req, seen, one).await?;
+    let picture = req.open_image(&seen.frames[one.frame]).await?;
+    let (across, rgb) = (picture.width() as usize, picture.to_rgb8()?);
+    let CropRect { x, y, width, height } = one.part;
+    let (columns, lines) = (width as usize, height as usize);
     let mut made = Vec::with_capacity(shown.len() * 3);
     for n in 0..shown.len() {
         // How much of the nine pixels around it is of the thing, so that its edge isn't a staircase.
-        let (column, line) = (n % width_px, n / width_px);
-        let around = (line.saturating_sub(1)..=(line + 1).min(height_px - 1)).flat_map(|line| (column.saturating_sub(1)..=(column + 1).min(width_px - 1)).map(move |column| line * width_px + column));
+        let (column, line) = (n % columns, n / columns);
+        let around = (line.saturating_sub(1)..=(line + 1).min(lines - 1)).flat_map(|line| (column.saturating_sub(1)..=(column + 1).min(columns - 1)).map(move |column| line * columns + column));
         let (of_it, all) = around.fold((0u32, 0u32), |(of_it, all), n| (of_it + u32::from(shown[n]), all + 1));
-        made.extend((0..3).map(|c| ((u32::from(rgb[at(column, line) + c]) * of_it + 255 * (all - of_it)) / all) as u8));
+        let from = ((line + y as usize) * across + column + x as usize) * 3;
+        made.extend((0..3).map(|c| ((u32::from(rgb[from + c]) * of_it + 255 * (all - of_it)) / all) as u8));
     }
     req.image_from_host(HostImage::from_rgb8(width, height, made)?, &ImageEncode::png()).await
+}
+
+/// `cut`, a head on white, without whoever else was in its part of the picture: what's further from `one`'s outline than hair flies.
+async fn alone(req: &mut Request<'_>, seen: &Seen, one: &Chosen, cut: &Image) -> Result<Image> {
+    let (columns, lines) = (one.part.width as usize, one.part.height as usize);
+    let near = grown(&outline(req, seen, one).await?, columns, columns.div_ceil(25));
+    let picture = req.open_image(cut).await?;
+    let (width, height, mut rgb) = (picture.width() as usize, picture.height() as usize, picture.to_rgb8()?);
+    for (n, pixel) in rgb.chunks_exact_mut(3).enumerate() {
+        if !near[(n / width) * lines / height * columns + (n % width) * columns / width] { pixel.fill(255) }
+    }
+    req.image_from_host(HostImage::from_rgb8(width as u32, height as u32, rgb.to_vec())?, &ImageEncode::png()).await
+}
+
+/// `shown`, in rows of `width`, with `by` more pixels on each side.
+fn grown(shown: &[bool], width: usize, by: usize) -> Vec<bool> {
+    let lines = shown.len() / width;
+    let across: Vec<bool> = (0..shown.len()).map(|n| { let (line, at) = (n / width * width, n % width); shown[line + at.saturating_sub(by)..=line + (at + by).min(width - 1)].contains(&true) }).collect();
+    (0..shown.len()).map(|n| (n / width).saturating_sub(by)..=(n / width + by).min(lines - 1)).enumerate().map(|(n, mut near)| near.any(|line| across[line * width + n % width])).collect()
 }
 
 /// The pictures that `video` shows at `at_s`.
@@ -623,6 +658,7 @@ mod tests {
         let rows = |rows: [&str; 4]| rows.concat().chars().map(|c| c == '#').collect::<Vec<_>>();
         let seen = rows(["#...####....", "....####....", "....######..", "....####..#."]);
         assert_eq!(without_crumbs(seen, 12), rows(["....####....", "....####....", "....######..", "....####...."]));
+        assert_eq!(grown(&rows(["............", "............", "...#.......#", "............"]), 12, 1), rows(["............", "..###.....##", "..###.....##", "..###.....##"]));
     }
 
     fn hit(frame: usize, bounds: [f64; 4]) -> Hit {
