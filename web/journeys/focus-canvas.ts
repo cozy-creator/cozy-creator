@@ -686,7 +686,7 @@ test("a side that's folded leaves its room to the picture, and the timeline stay
   try {
     const clip = (name: string, color: string) => filed(scratch, name, "video", `color=c=${color}:size=640x360:rate=24`)
     const picture = filed(scratch, "Plum", "image", "color=c=0x703060:size=640x360:rate=24")
-    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip("Brick", "0xb03020")}${clip("Lagoon", "0x208080")}${picture}film:\n  kind: edit\n  cozy/edit:\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<Brick>"\n            - clip: "<Lagoon>"\n`)
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip("Brick", "0xb03020")}${clip("Lagoon", "0x208080")}${picture}film:\n  kind: edit\n  cozy/edit:\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<Brick>"\n            - clip: "<Lagoon>"\n              at: 168\n`)
     await page.setViewportSize({ width: 1440, height: 900 })
     const film = page.locator('section.focus-viewport[data-focused-asset="film"]')
     const rect = async (of: string) => (await page.locator(of).first().boundingBox())!
@@ -729,6 +729,27 @@ test("a side that's folded leaves its room to the picture, and the timeline stay
     await page.getByRole("button", { name: /^Show the assistant/ }).click()
     await film.getByRole("button", { name: "Assets", exact: true }).click()
     await expect.poll(rests).toBe(both)
+    expect(await rect(".tl")).toEqual(line)
+
+    // The border over the timeline is pulled: the film takes what the clips give, as somebody left it, until a double-click.
+    await film.getByRole("button", { name: "Hide assets" }).click()
+    const large = await rests()
+    const border = page.getByRole("separator", { name: "Height of the clips" })
+    const { x, y, width: across } = (await border.boundingBox())!
+    await page.mouse.move(x + across / 2, y + 8)
+    await page.mouse.down()
+    await page.mouse.move(x + across / 2, y + 48, { steps: 8 })
+    await page.mouse.up()
+    const lower = { ...line, y: line.y + 40, height: line.height - 40 }
+    await expect.poll(() => rect(".tl")).toEqual(lower)
+    // A gap is as high as the clips beside it.
+    const [one, gap] = [await rect(".tl-clip"), await rect(".tl-gap")]
+    expect([gap.y, gap.height, one.height]).toEqual([one.y, one.height, 60])
+    await shots.snap(page, "pulled_down")
+    await page.reload()
+    await expect.poll(() => rect(".tl")).toEqual(lower)
+    await border.dblclick()
+    await expect.poll(rests).toBe(large)
     expect(await rect(".tl")).toEqual(line)
 
     // A picture's takes fold the same way, for every box, and stay folded.

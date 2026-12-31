@@ -56,6 +56,7 @@ function write(key: string, value: unknown) {
 
 const TOOLS_KEY = "cozy.tools-shut"
 const ASSETS_KEY = "cozy.timeline-assets"
+const CLIPS_KEY = "cozy.timeline-clips"
 const TAKES_KEY = "cozy.takes-shut"
 const ASSISTANT_KEY = "cozy.assistant-height"
 const ASSISTANT_WIDTH = "cozy.assistant-width"
@@ -72,6 +73,10 @@ export const saveToolsShut = (shut: boolean) => write(TOOLS_KEY, shut)
 /** Whether a Timeline shows the project's assets beside it: until they're folded away. */
 export const loadAssetsOpen = () => read<boolean>(ASSETS_KEY) !== false
 export const saveAssetsOpen = (open: boolean) => write(ASSETS_KEY, open)
+
+/** How high a Timeline's clips are, once somebody has pulled the border over them. */
+export const loadClipsHeight = () => read<number>(CLIPS_KEY) ?? undefined
+export const saveClipsHeight = (height: number | undefined) => write(CLIPS_KEY, height ?? null)
 
 /** Whether the takes beside a box in Focus are folded away. */
 export const loadTakesShut = () => read<boolean>(TAKES_KEY) === true
