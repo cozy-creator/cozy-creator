@@ -1225,6 +1225,57 @@ test("one more of an older take is asked for with its own words, a double click 
 })
 
 
+test("what's typed over the words of a take that's gone on from stays as it's typed, however late those are saved, and over a change from elsewhere", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("typed-over", info)
+  const scratch = createScratchProject("typed_over")
+  let release = () => {}
+  try {
+    const [red, teal] = ["red", "teal"].map((color) => filed(scratch, color, "image", `color=c=${color}:size=1280x720`).split("takes:\n")[1])
+    const boat = (words: string) => `boat:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: "${words}"\n`
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${boat("A red boat.")}  takes:\n${red}${teal}`)
+    // What the box itself says is saved only once the test says so.
+    const saved = new Promise<void>((done) => (release = done))
+    await page.route(/\/v1\/projects\/[^/]+\/assets\/boat$/, async (route) => {
+      if (route.request().method() === "PATCH") await saved
+      await route.continue()
+    })
+    await page.goto(`${scratch.url}/nodes/boat`)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="boat"]')
+    await focus.locator('.take[data-take="2"]').click()
+    await focus.locator(".focus-frame").hover()
+    await focus.getByRole("button", { name: "Go on" }).click()
+    const words = focus.locator(".in-frame .mention-text")
+    await expect(words).toHaveText(/v2 A red boat\.$/)
+    await words.click()
+    await page.keyboard.press("ControlOrMeta+a")
+    await page.waitForTimeout(1500)
+    await expect(words, "nothing goes back to what was there before").toHaveText(/v2 A red boat\.$/)
+    await page.keyboard.type("A paper boat.")
+    await expect(words).toHaveText("A paper boat.")
+    release()
+    await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/prompt: "?A paper boat\."?\n/)
+    await page.waitForTimeout(1000)
+    await expect(words).toHaveText("A paper boat.")
+    await shots.snap(page, "as_typed")
+
+    // Changed from elsewhere under a selection, all of it is still selected.
+    await page.keyboard.press("ControlOrMeta+a")
+    const rev = /^ *rev: .*$/m.exec(runCozy(["get", "boat"], scratch.projectDir))![0]
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${boat("A paper boat at night.")}${rev}\n`)
+    await expect(words).toHaveText("A paper boat at night.")
+    await page.keyboard.type("A kite.")
+    await expect(words).toHaveText("A kite.")
+    await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/prompt: "?A kite\."?\n/)
+    await expect(words).toHaveText("A kite.")
+    health.assertClean("at the end")
+  } finally {
+    release()
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 test("a video's Focus: its line sets how long it gets, what it begins and ends with, which part is changed and from where it goes on", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("video-frame", info)

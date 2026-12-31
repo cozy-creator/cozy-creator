@@ -14,14 +14,24 @@ for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTM
 Object.defineProperty(globalThis, "localStorage", { value: storage(), configurable: true })
 Object.defineProperty(globalThis, "sessionStorage", { value: storage(), configurable: true })
 
-let vite, CanvasStore, ApiError, carried, edits, merge, mergedOf
+let vite, CanvasStore, ApiError, carried, edits, merge, mergedOf, selectedIn
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
-  ;({ carried, edits, merge, mergedOf } = await vite.ssrLoadModule("/src/canvas/words.ts"))
+  ;({ carried, edits, merge, mergedOf, selectedIn } = await vite.ssrLoadModule("/src/canvas/words.ts"))
   ;({ ApiError } = await vite.ssrLoadModule("/src/api/client.ts"))
 })
 after(() => vite.close())
+
+it("what's selected stays selected as the words change under it", () => {
+  const at = (from, to, anchor, focus) => { const now = selectedIn(from, to, { anchor, focus }); return to.slice(Math.min(now.anchor, now.focus), Math.max(now.anchor, now.focus)) }
+  const [old, chip] = ["A red boat.", "<edit:self.2> A red boat."]
+  assert.equal(at(chip, old, 0, chip.length), old)
+  assert.equal(at(old, chip, old.length, 0), chip)
+  assert.equal(at(old, "A red boat at night.", 0, old.length), "A red boat at night.")
+  assert.equal(at(old, chip, 2, 5), "red")
+  assert.deepEqual(selectedIn(old, chip, { anchor: 5, focus: 2 }), { anchor: 19, focus: 16 })
+})
 
 let chosen = 0
 
