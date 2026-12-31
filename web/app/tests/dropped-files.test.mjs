@@ -145,6 +145,22 @@ describe("A Timeline's shape", () => {
       ["still and shot aren't made yet.", "old isn't in the project any more.", "far is not on this computer."],
     )
   })
+  it("shows the frame an end is pulled to by the cut that makes, and never opens the clip beside it", async () => {
+    const { Preview } = await load("canvas/timeline/Preview")
+    const { inSteps, lay } = await load("canvas/timeline/model")
+    const preview = new Preview({}, "p"), opened = []
+    preview.load = async (path) => (opened.push(path), false)
+    const cut = (out) => lay([{ clip: "<a>", path: "a.mp4", sha256: "a", field: "video", holds: 240, out }, { clip: "<b>", path: "b.mp4", sha256: "b", field: "video", holds: 240 }], 24, 1)
+    preview.edit(cut(48), 24)
+    preview.seek(47)
+    for (const out of [60, 90, 30, 200]) preview.edit(cut(out), 24, out - 1)
+    assert.deepEqual([preview.frame.get(), preview.showing.get(), new Set(opened)], [199, 0, new Set(["a.mp4"])])
+    // As the page then draws that cut, it's there already.
+    const before = opened.length
+    preview.edit(cut(200), 24)
+    assert.equal(opened.length, before)
+    assert.deepEqual([31, 100, 290, 5000].map((frames) => inSteps(frames, 24, { min: 5, max: 60, step: 1 })), [5, 5, 12, 60])
+  })
   it("says a time as people read it", async () => {
     const { clockAt, rulerLabel } = await load("canvas/timeline/model")
     assert.deepEqual([0, 47, 1512].map((frame) => clockAt(frame, 24)), ["0:00", "0:01", "1:03"])
