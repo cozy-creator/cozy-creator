@@ -1679,7 +1679,7 @@ fn a_canceled_render_lets_its_chat_go_on() {
             assert_eq!((status, &canceled["dropped"]), (200, &json!(["shot_2"])), "{canceled}");
             chat.till(|chat| chat.went_on(&answer)).await;
             let did = chat.turn(&answer).did["call_0"].clone();
-            assert!(did.failed && did.output.starts_with("shot_2 was canceled."), "{did:?}");
+            assert!(did.failed && did.output.starts_with("shot_2 was canceled. Don't start it again"), "{did:?}");
             if rewriting {
                 chat.canceled(1).await;
             }

@@ -226,10 +226,10 @@ pub(super) fn function(name: &str) -> Result<&'static Function, Error> {
     })
 }
 
-/// JSON schemas for Cozy's read-only project inspection functions (`list_boxes`, `read_box`,
-/// `look_at`), reused verbatim by node-scoped Director Chat (`cl-1846` §1).
+/// JSON schemas for Cozy's read-only project inspection functions (`list_boxes`, `grep_search`,
+/// `read_box`, `look_at`), reused verbatim by node-scoped Director Chat (`cl-1846` §1).
 pub(super) fn read_only_tool_schemas() -> Vec<Value> {
-    const ALLOWED: [&str; 3] = ["list_boxes", "read_box", "look_at"];
+    const ALLOWED: [&str; 4] = ["list_boxes", "grep_search", "read_box", "look_at"];
     FUNCTIONS
         .iter()
         .filter(|f| ALLOWED.contains(&f.name))
@@ -519,7 +519,7 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
         match (job.state, job.number) {
             (JobState::Done, Some(number)) => format!("{} take {number} is done.", job.asset),
             (JobState::Done, None) => format!("{}: {}", job.asset, why().unwrap_or_else(|| "it was made already".into())),
-            (JobState::Canceled, _) => format!("{} was canceled.", job.asset),
+            (JobState::Canceled, _) => format!("{} was canceled. Don't start it again unless the person asks for it.", job.asset),
             _ => format!("{} didn't render: {}", job.asset, why().unwrap_or_else(|| "it was never sent".into())),
         }
     };
@@ -744,7 +744,8 @@ fn one(of: &str, field: &str, fields: &Map<String, Value>) -> Result<Value, Erro
 pub(super) fn boxes_of(read: &NodeSnapshot) -> Vec<&Boxed> {
     let mut boxes: Vec<(usize, &Boxed)> = read.written.boxes.iter().filter(|held| held.id != assistant::ID).enumerate().collect();
     let used = |held: &Boxed| read.lock.asset(&held.name).and_then(|asset| asset.versions.iter().filter_map(|version| version.created_at_ms).max());
-    boxes.sort_by_cached_key(|(at, held)| std::cmp::Reverse((used(held), *at)));
+    // One without a take is new: it comes first.
+    boxes.sort_by_cached_key(|(at, held)| std::cmp::Reverse((used(held).unwrap_or(i64::MAX), *at)));
     boxes.into_iter().map(|(_, held)| held).collect()
 }
 
