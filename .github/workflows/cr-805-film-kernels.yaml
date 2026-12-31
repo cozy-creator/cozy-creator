@@ -1,0 +1,33 @@
+name: cr-805-film-kernels
+# Lives on this check branch only: the kernels of two cards from this branch, put nowhere but here, and the program that tries them.
+on:
+  push:
+    branches: [check/cr-805-film-in-one-product]
+permissions:
+  contents: read
+jobs:
+  kernels:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:13.2.0-devel-rockylinux8@sha256:3fd901e4420f5a65ed2540677501b96b1d66488220378898416a3b4b635cb8fe
+    timeout-minutes: 120
+    strategy:
+      matrix: { sm: [120] }
+    steps:
+      - run: |
+          dnf install -y -q --enablerepo=powertools gcc-toolset-13-gcc-c++ git cmake ninja-build xz
+          echo /opt/rh/gcc-toolset-13/root/usr/bin >> "$GITHUB_PATH"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - run: |
+          export HOME=/root; curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"; export PATH=/root/.cargo/bin:$PATH
+          get() { mkdir -p "$2" && git -C "$2" init -q && git -C "$2" fetch -q --depth 1 "https://github.com/$1" "$3" && git -C "$2" checkout -q FETCH_HEAD; }
+          git config --global --add safe.directory '*'
+          get NVIDIA/cutlass third_party/cutlass 0383f97e16189dd5872503395e2f9be7dcf26c3f
+          get Comfy-Org/comfy-kitchen third_party/comfy-kitchen ab8e3cb3656344814806ef58622389ffbe0dbedf
+          get NVIDIA/cudnn-frontend third_party/cudnn-frontend 9fcfa0e86cff618778fcfb9eb0e96b541dcf2cef
+          get ggml-org/llama.cpp third_party/llama.cpp 6790357d4f99d81e3ead72b4e7f64e33467d6066
+          curl -fsSL https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz | tar -xJ -C /tmp --wildcards '*/include/*'; mkdir -p third_party/cudnn-include; cp /tmp/cudnn-*/include/*.h third_party/cudnn-include/
+          R=$PWD; cd crates/strassen-kernels
+          cmake --preset sm${{ matrix.sm }} -DCUTLASS_DIR=$R/third_party/cutlass -DCOMFY_KITCHEN_DIR=$R/third_party/comfy-kitchen -DCUDNN_FRONTEND_DIR=$R/third_party/cudnn-frontend -DCUDNN_INCLUDE_DIR=$R/third_party/cudnn-include -DSTRASSEN_LLAMA_CPP_DIR=$R/third_party/llama.cpp
+          cmake --build --preset sm${{ matrix.sm }} --parallel 4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: "kernels-sm${{ matrix.sm }}", path: "crates/strassen-kernels/build/sm${{ matrix.sm }}/libstrassen_kernels_sm${{ matrix.sm }}.so" }

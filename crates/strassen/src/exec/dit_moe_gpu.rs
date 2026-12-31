@@ -1824,6 +1824,7 @@ impl DitMoeGpuExecutor {
                         unpack_ptr,
                         n as i32,
                         k as i32,
+                        1,
                         sms,
                         stream,
                     )?;
@@ -2319,6 +2320,7 @@ impl DitMoeGpuExecutor {
                     unpack_ptr,
                     n as i32,
                     k as i32,
+                    1,
                     sms,
                     stream,
                 )?;
@@ -2804,6 +2806,81 @@ impl DitMoeGpuExecutor {
     // GPU-Native MoE Head Forward + Double-Buffered Staged Slab Streaming
     // ------------------------------------------------------------------------
 
+    /// The same head by Strassen's product for all experts: each slab is unpacked to its place in the head's INT8 weights as it arrives, then
+    /// all rows are multiplied at once.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_head_in_one(
+        &mut self,
+        x_bf16: CuDevicePtr,
+        router_weight: &QuantLinearWeight,
+        pick_bias: Option<CuDevicePtr>,
+        slab_batches: &[MoeExpertSlabBatch],
+        weight_bank: &mut ThreeTierWeightBank,
+        out_bf16: CuDevicePtr,
+        cfg: MoeHeadConfig,
+    ) -> Result<()> {
+        use crate::exec::cuda_backend::moe_int8::{Rooms, Shape, Weights, multiply};
+        use crate::exec::graph::{CanonicalF32, Router, RouterScore};
+        let t0 = Instant::now();
+        self.engine.bind_current_thread_context()?;
+        let (e, d, n) = (cfg.num_experts, cfg.d_head, cfg.inter_dim);
+        let shape = Shape { tokens: cfg.num_tokens, experts: e, top_k: cfg.top_k, dim: d, hidden: n };
+        let rooms = Rooms::of(&shape, true).ok_or_else(|| Error::Config("the head's workspace overflows".into()))?;
+        let scales = (e * n * 4).next_multiple_of(256) as u64;
+        let sms = self.engine.sm_count();
+        let base = {
+            let cuda = self.engine.cuda_inner()?;
+            ensure_scratch_buf(&mut self.moe_y_sorted_scratch, cuda, rooms.bytes as usize + 3 * scales as usize)?
+        };
+        let (gate_up, down) = (base + rooms.gate_up, base + rooms.down);
+        let gate_scales = base + rooms.bytes;
+        let (up_scales, down_scales) = (gate_scales + scales, gate_scales + 2 * scales);
+        if router_weight.format != DitQuantFormat::F32 || !cfg.gate_first {
+            return Err(Error::Config("the head in one product takes a router in F32 and the gate first".into()));
+        }
+        if let Some(first) = slab_batches.first() {
+            weight_bank.prefetch_slab(first.slab, 0)?;
+        }
+        for (pos, batch) in slab_batches.iter().enumerate() {
+            if let Some(next) = slab_batches.get(pos + 1) {
+                weight_bank.prefetch_slab(next.slab, (pos + 1) & 1)?;
+            }
+            let slab = weight_bank.acquire_slab_device_ptr(batch.slab, pos & 1)?;
+            let cuda = self.engine.cuda_inner()?;
+            let (ops, stream) = (cuda.ops(), cuda.compute_stream());
+            for expert in &batch.experts {
+                let at = expert.expert_index as u64;
+                let (gu, dn) = (expert.gate_up.resolve(slab), expert.down.resolve(slab));
+                let part = |p: Option<CuDevicePtr>| p.ok_or_else(|| Error::Config("the head in one product takes experts in W4A8".into()));
+                if [gu.format, dn.format] != [DitQuantFormat::W4a8ConvRot; 2] {
+                    return Err(Error::Config("the head in one product takes experts in W4A8".into()));
+                }
+                let (groups, book, scale) = (part(gu.aux_ptr)?, part(gu.codebook_ptr)?, part(gu.scale_ptr)?);
+                let to = gate_up + at * (2 * n * d) as u64;
+                for half in 0..2_u64 {
+                    let rows = half * n as u64;
+                    ops.w4a8_unpack(
+                        gu.weight_ptr + rows * (d / 2) as u64, groups + rows * (d / 16) as u64, book, to + half * d as u64, n as i32, d as i32, 2, sms, stream,
+                    )?;
+                }
+                cuda.dtod_async(gate_scales + at * (n * 4) as u64, scale, n * 4)?;
+                cuda.dtod_async(up_scales + at * (n * 4) as u64, scale + (n * 4) as u64, n * 4)?;
+                ops.w4a8_unpack(dn.weight_ptr, part(dn.aux_ptr)?, part(dn.codebook_ptr)?, down + at * (d * n) as u64, d as i32, n as i32, 1, sms, stream)?;
+                cuda.dtod_async(down_scales + at * (d * 4) as u64, part(dn.scale_ptr)?, d * 4)?;
+            }
+            weight_bank.release_slab_slot(batch.slab, pos & 1)?;
+        }
+        let weights = Weights {
+            gate_up, gate_scales, up_scales, down, down_scales, router: router_weight.weight_ptr, router_bias: None, pick_bias,
+        };
+        let router = Router { score: RouterScore::Sigmoid, scale: CanonicalF32::new(cfg.route_scale), ..Router::default() };
+        let cuda = self.engine.cuda_inner()?;
+        multiply(cuda, &shape, &rooms, base, &weights, &router, (x_bf16, out_bf16), sms, cuda.compute_stream())?;
+        weight_bank.flush_metrics(&mut self.metrics);
+        self.metrics.moe_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
     /// Execute ONE MAGI-2 MoE head (`E` experts, `top_k`, `route_scale`, optional `expert_bias`)
     /// 100% on GPU with zero activation host copies:
     /// 1. Router linear `[S, d_head] @ [E, d_head]^T -> logits_f32[S, E]`
@@ -2844,6 +2921,10 @@ impl DitMoeGpuExecutor {
             )));
         }
 
+        // This branch only, to make one film both ways with one program.
+        if std::env::var_os("MAGI2_EXPERTS_IN_ONE").is_some() {
+            return self.moe_head_in_one(x_bf16, router_weight, expert_bias_f32, slab_batches, weight_bank, out_bf16, cfg);
+        }
         self.engine.bind_current_thread_context()?;
         let t0 = Instant::now();
         let total_tokens = s

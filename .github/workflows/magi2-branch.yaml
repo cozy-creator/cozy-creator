@@ -3,7 +3,7 @@ name: magi2-branch
 # compare it with the original, built off the dev box on a free runner.
 on:
   push:
-    branches: [fix/magi-2-against-the-original, fix/cr-805-magi2-read-ahead]
+    branches: [check/cr-805-film-in-one-product]
 permissions:
   contents: read
 concurrency:

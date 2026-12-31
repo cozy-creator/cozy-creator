@@ -13,7 +13,7 @@ const TILE: usize = 128;
 /// `moe_gemm_int8_mma`'s own.
 const WORKSPACE_AN_EXPERT: usize = 64;
 
-pub(super) struct Shape {
+pub(crate) struct Shape {
     pub tokens: usize,
     pub experts: usize,
     pub top_k: usize,
@@ -23,34 +23,34 @@ pub(super) struct Shape {
 
 /// Where everything lies in the workspace, in bytes from its start.
 #[derive(Default)]
-struct Rooms {
-    tokens: usize,
-    router: u64,
-    gate_up: u64,
-    down: u64,
-    router_bias: u64,
-    pick_bias: u64,
-    x: u64,
-    logits: u64,
-    pick_weights: u64,
-    picks: u64,
-    row_token: u64,
-    row_place: u64,
-    tiles: u64,
-    x_int8: u64,
-    x_scales: u64,
-    sorted: u64,
-    mid: u64,
-    mid_int8: u64,
-    mid_scales: u64,
-    out: u64,
-    sum: u64,
-    groups: u64,
-    bytes: u64,
+pub(crate) struct Rooms {
+    pub(crate) tokens: usize,
+    pub(crate) router: u64,
+    pub(crate) gate_up: u64,
+    pub(crate) down: u64,
+    pub(crate) router_bias: u64,
+    pub(crate) pick_bias: u64,
+    pub(crate) x: u64,
+    pub(crate) logits: u64,
+    pub(crate) pick_weights: u64,
+    pub(crate) picks: u64,
+    pub(crate) row_token: u64,
+    pub(crate) row_place: u64,
+    pub(crate) tiles: u64,
+    pub(crate) x_int8: u64,
+    pub(crate) x_scales: u64,
+    pub(crate) sorted: u64,
+    pub(crate) mid: u64,
+    pub(crate) mid_int8: u64,
+    pub(crate) mid_scales: u64,
+    pub(crate) out: u64,
+    pub(crate) sum: u64,
+    pub(crate) groups: u64,
+    pub(crate) bytes: u64,
 }
 
 impl Rooms {
-    fn of(s: &Shape, down_is_packed: bool) -> Option<Self> {
+    pub(crate) fn of(s: &Shape, down_is_packed: bool) -> Option<Self> {
         let tokens = s.tokens.min((s.experts * ROWS_AN_EXPERT).div_ceil(s.top_k));
         let rows = tokens.checked_mul(s.top_k)?;
         let mut r = Self { tokens, ..Self::default() };
@@ -88,11 +88,11 @@ impl Rooms {
     }
 }
 
-pub(super) fn workspace_bytes(shape: &Shape, experts: &MoeExpertWeights) -> Option<u64> {
+pub(crate) fn workspace_bytes(shape: &Shape, experts: &MoeExpertWeights) -> Option<u64> {
     Rooms::of(shape, experts.down_proj.encoding == WeightEncoding::W4a8).map(|r| r.bytes)
 }
 
-pub(super) struct Inputs<'a> {
+pub(crate) struct Inputs<'a> {
     pub x: CuDevicePtr,
     pub out: CuDevicePtr,
     pub workspace: (CuDevicePtr, u64),
@@ -105,21 +105,21 @@ pub(super) struct Inputs<'a> {
 }
 
 /// The weights as the launches read them: INT8 values, and F32 for the rest.
-struct Weights {
+pub(crate) struct Weights {
     /// `[experts, 2 * hidden, dim]`, gate and up in turns.
-    gate_up: CuDevicePtr,
-    gate_scales: CuDevicePtr,
-    up_scales: CuDevicePtr,
+    pub(crate) gate_up: CuDevicePtr,
+    pub(crate) gate_scales: CuDevicePtr,
+    pub(crate) up_scales: CuDevicePtr,
     /// `[experts, dim, hidden]`
-    down: CuDevicePtr,
-    down_scales: CuDevicePtr,
-    router: CuDevicePtr,
-    router_bias: Option<CuDevicePtr>,
-    pick_bias: Option<CuDevicePtr>,
+    pub(crate) down: CuDevicePtr,
+    pub(crate) down_scales: CuDevicePtr,
+    pub(crate) router: CuDevicePtr,
+    pub(crate) router_bias: Option<CuDevicePtr>,
+    pub(crate) pick_bias: Option<CuDevicePtr>,
 }
 
 /// `x` and `out` are BF16.
-pub(super) fn launch(
+pub(crate) fn launch(
     cuda: &CudaEngineInner,
     state: &CudaExecState,
     name: &str,
@@ -186,7 +186,7 @@ fn int(n: usize) -> Result<i32, Error> {
 
 /// Routes the rows and multiplies them, part after part.
 #[allow(clippy::too_many_arguments)]
-fn multiply(
+pub(crate) fn multiply(
     cuda: &CudaEngineInner,
     s: &Shape,
     rooms: &Rooms,
