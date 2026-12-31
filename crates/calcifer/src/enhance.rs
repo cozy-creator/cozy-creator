@@ -2109,11 +2109,11 @@ pub(crate) fn compile_project_bundle(
     let Some(canon) = canonical(call.callable, &bound.payload, call.fields, edits.clone(), &explicit_fields, &empty_kinds) else {
         return Ok(None);
     };
+    let human_prompt = binder::semantic_human_prompt(call).unwrap_or_else(|| canon.prompt.clone());
     // It's written in full already.
-    if ::api::guides::written_in_form(call.package, &canon.prompt) {
+    if ::api::guides::written_in_form(call.package, &human_prompt) {
         return Ok(None);
     }
-    let human_prompt = binder::semantic_human_prompt(call).unwrap_or_else(|| canon.prompt.clone());
     let bundle = build_prompt_bundle(
         call.package,
         call.callable,
