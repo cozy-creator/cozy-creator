@@ -27,7 +27,7 @@ fn plain(weight: &WeightRef, bytes: &[u8], rows: usize, cols: usize) -> Result<V
     }
 }
 
-fn activation(act: FfnAct, gate: f32, up: f32) -> f32 {
+pub(crate) fn activation(act: FfnAct, gate: f32, up: f32) -> f32 {
     let silu = |v: f32| v / (1.0 + (-v).exp());
     match act {
         FfnAct::SwiGlu => silu(gate) * up,
