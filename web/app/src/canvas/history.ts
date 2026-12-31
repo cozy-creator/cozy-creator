@@ -24,6 +24,8 @@ export interface Step<S> {
   touchesAsset?: boolean
   /** Done on this scope's page to another box too, or to that alone: Calcifer files it there, and what it lists of this scope says nothing of it. */
   apart?: boolean
+  /** When the newest entry listed of its scope was made, as it was done. */
+  seen?: number
   words: string
   before: S
   /** What it showed after, once undone: Redo shows it again. */
@@ -261,6 +263,7 @@ export class PageHistory<S> {
   /** This page did something new in `step.scope`: clears Redo ONLY for `step.scope`. */
   did(step: Step<S>) {
     if (this.retired) return
+    step.seen = this.entriesFor(step.scope)[0]?.at_ms
     this.steps.push(step)
     let count = 0
     for (let i = this.steps.length - 1; i >= 0; i--) {
@@ -369,7 +372,9 @@ export class PageHistory<S> {
     const own = [...this.steps].reverse().find((step) => (step.scope === scope || (scope === SCOPE_CANVAS && this.reachable(step))) && !this.isUndone({ edit: step.edit }))
     if (own && own.scope !== scope) return { target: { edit: own.edit, scope: own.scope }, words: own.words }
     const entry = own && entries.find((held) => held.edits?.includes(own.edit))
-    if (own && !entry) return { target: { edit: own.edit, scope }, words: own.words }
+    // A step that's filed elsewhere has no place among these entries: what somebody else did here since goes before it.
+    const since = own?.apart && top && top.at_ms > (own.seen ?? 0) && !this.stepOf({ entry: top.id })
+    if (own && !entry && !since) return { target: { edit: own.edit, scope }, words: own.words }
     const later = entry && top && this.stepOf({ entry: top.id }) && entries.indexOf(top) < entries.indexOf(entry)
     const next = later ? entry : top
     return next && { target: { entry: next.id, scope }, words: next.words, by: next.by }

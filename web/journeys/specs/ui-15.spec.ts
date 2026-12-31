@@ -88,7 +88,10 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
           return Number(execFileSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames", "-of", "csv=p=0", file], { encoding: "utf8" }).trim())
         }
         expect(await lasts(), "five seconds, eight of black, five seconds").toBe(18 * 24)
-        await gaps.click()
+        // By the keys alone.
+        await gaps.focus()
+        await page.keyboard.press("Enter")
+        await expect(gaps).toHaveAttribute("aria-pressed", "true")
         await page.keyboard.press("Delete")
         await expect.poll(() => said(scratch)).toBe("one three")
         await expect(gaps).toHaveCount(0)

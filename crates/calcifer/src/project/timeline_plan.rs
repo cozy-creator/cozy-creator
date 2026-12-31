@@ -485,7 +485,19 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         && (length - asked).abs() > NEAR_S
     {
         wrongs.push(wrong("length_s", {
-            let each = after.iter().filter_map(|clip| Some(format!("{} {:.1}", shows(clip), frames_of(clip, fps, written, lock, lasts)? as f64 / fps))).collect::<Vec<_>>().join(", ");
+            // The gaps as well, or it would shorten a shot for one.
+            let mut end = 0;
+            let mut each: Vec<String> = vec![];
+            for clip in &after {
+                let frames = frames_of(clip, fps, written, lock, lasts).unwrap_or_default();
+                let gap = clip.at.unwrap_or_default().saturating_sub(end);
+                if gap > 0 {
+                    each.push(format!("a gap of {:.1}", gap as f64 / fps));
+                }
+                each.push(format!("{} {:.1}", shows(clip), frames as f64 / fps));
+                end += gap + frames;
+            }
+            let each = each.join(", ");
             let by = (length - asked).abs();
             format!("The film would last {length:.1} seconds and not {asked}: {each}. That's {by:.1} too {}, so {} by {by:.1} in all.", if length < asked { "short" } else { "long" }, if length < asked { "make shots longer, or add one," } else { "make shots shorter, or leave one out," })
         }));

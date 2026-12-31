@@ -726,10 +726,21 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     [commit, fps],
   )
 
+  /** Picks the gap before clip `index`, with the playhead at `frame` in it. */
+  const pickGap = (index: number, frame: number) => {
+    armed.current = null
+    pressed.current = null
+    setSelected(null)
+    setPickedGap(index)
+    preview.seek(frame)
+  }
+
   /** The gap before clip `index` closed: that one and those behind it move up. */
   const closeGap = useCallback(
     (index: number) => {
       setPickedGap(null)
+      // Its button goes with it: the keys stay the timeline's.
+      box.current?.focus({ preventScroll: true })
       commit(closed(current.current, fps, index))
     },
     [commit, fps],
@@ -1046,19 +1057,17 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
                   className="tl-gap"
                   aria-pressed={pickedGap === held.index}
                   aria-label={`Gap of ${tenths(held.gap, fps)} s before ${held.clip.name ?? named(held.clip)}`}
-                  title="Nothing plays here. Click it and press Delete to close it"
+                  title="Nothing plays here. Pick it and press Delete to close it"
                   style={{ transform: `translateX(${held.x - held.gap * scale}px)`, width: held.gap * scale }}
                   onPointerDown={(event) => {
                     if (event.button !== 0) return
                     event.stopPropagation()
-                    armed.current = null
-                    pressed.current = null
-                    setSelected(null)
-                    setPickedGap(held.index)
-                    preview.seek(frameAt(layout, xAt(event.clientX)))
+                    pickGap(held.index, frameAt(layout, xAt(event.clientX)))
                     box.current?.focus({ preventScroll: true })
                     event.preventDefault()
                   }}
+                  // By the keys: a pointer has picked it already.
+                  onClick={(event) => event.detail === 0 && pickGap(held.index, held.at - held.gap)}
                 />
               ))}
               {(clips.length ? [layout.width + (caret !== null ? GAP : 0)] : Array.from({ length: OPEN_S / SLOT_S }, (_, n) => n * SLOT_S * fps * scale)).map((x) => (

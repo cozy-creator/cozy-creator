@@ -149,6 +149,24 @@ describe("PageHistory scoped undo/redo (cl-1842)", () => {
     assert.deepEqual(back, ["Made Shot_1 8 s long", "Moved a clip", "Made Shot_1 13 s long"])
   })
 
+  it("takes back what the assistant did since before a pull that's filed with its shot", async () => {
+    let listed = { entries: [entry("old", "Added two clips", "node:film", { by: { via: "chat" } })], undo: "old" }
+    const history = new PageHistory({ history: async () => listed }, () => "proj-1", () => new Set())
+    history.setScope("node:film")
+    await settle()
+    history.did({ edit: "pull", words: "Made Shot_1 13 s long", scope: "node:film", apart: true, before: [] })
+    assert.equal(history.nextUndo()?.words, "Made Shot_1 13 s long", "an older one stays behind it")
+    listed = { entries: [entry("new", "Planned the film", "node:film", { by: { via: "chat" }, at_ms: 2000 }), ...listed.entries], undo: "new" }
+    history.read()
+    await settle()
+    const back = []
+    for (let next = history.nextUndo(); next; next = history.nextUndo()) {
+      back.push(next.words)
+      history.mark(next.target, true)
+    }
+    assert.deepEqual(back, ["Planned the film", "Made Shot_1 13 s long", "Added two clips"])
+  })
+
   it("keeps cross-scope chat entries reachable via entryOf while focused on a chat node", async () => {
     const client = {
       history: async (_id, _limit, scope) => ({

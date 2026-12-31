@@ -2210,6 +2210,26 @@ fn a_wrong_plan_does_nothing_and_every_fault_is_named() {
     });
 }
 
+/// A person's gap in a film counts in its length, and a plan whose length is off is told where it is.
+#[test]
+fn a_plan_that_is_too_long_hears_of_the_gaps() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let film = json!([{"clip": "Quay"}, {"clip": "Crane"}]);
+        chat.does("Rain and wind", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0), shot("Crane", "Wind.", 6.0)], "film": film}))]).await;
+        chat.project.folder.edit(|written| {
+            let held = written.boxes.iter_mut().find(|held| held.name == "Storm").unwrap();
+            let mut tracks = held.get("tracks").unwrap().clone();
+            tracks[0]["clips"][1]["at"] = json!(240);
+            held.set("tracks", tracks);
+            Ok(())
+        }).unwrap();
+        let did = chat.does("Twelve seconds", &[("plan_timeline", json!({"name": "Storm", "length_s": 12, "film": film}))]).await;
+        assert!(did[0].failed && did[0].output.contains("would last 16.0 seconds and not 12: Quay 6.0, a gap of 4.0, Crane 6.0."), "{}", did[0].output);
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// A plan is taken as it's meant: a shot called as the film gets a name of its own, what the person brought in is shown as it is, a clip's length is its
 /// shot's, longer than before too, and a new shot that the film doesn't name comes at its end.
 #[test]
