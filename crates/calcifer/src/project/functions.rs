@@ -1082,6 +1082,15 @@ fn models_named(tool: &Tool, fields: &Map<String, Value>, held: Option<&Map<Stri
     Ok(())
 }
 
+/// `words` with `<Post office>` written `<Post_office>`, where that's what a box is called: models write a name as it's said, and one that names no box
+/// shows nobody.
+pub(super) fn spelled(words: &str, is_box: &dyn Fn(&str) -> bool) -> String {
+    graph::bracketed(words).into_iter().filter(|inner| graph::mention(inner).is_none()).fold(words.to_owned(), |words, inner| {
+        let name: String = inner.trim().chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.') { c } else { '_' }).collect();
+        if graph::mention(&name).is_some_and(|read| is_box(read.name)) { words.replace(&format!("<{inner}>"), &format!("<{name}>")) } else { words }
+    })
+}
+
 /// What's said of each `<…>` in `fields` that names none of `boxes`: it may be meant as it stands.
 fn unnamed<'a>(fields: Option<&Value>, boxes: impl Iterator<Item = &'a str>) -> String {
     let mut said = vec![];
@@ -1145,6 +1154,21 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
 
 async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
+    let mut given = args.given.clone();
+    {
+        let read = folder.node_snapshot()?;
+        let is_box = |name: &str| read.written.get(name).is_some();
+        let right = |held: &mut Map<String, Value>, key: &str| {
+            if let Some(Value::String(words)) = held.get_mut(key) {
+                *words = spelled(words, &is_box);
+            }
+        };
+        ["prompt", "expanded"].into_iter().for_each(|key| right(&mut given, key));
+        if let Some(Value::Object(fields)) = given.get_mut("fields") {
+            right(fields, "prompt");
+        }
+    }
+    let args = &Args { of: args.of, given };
     let full = args.words("expanded").filter(|words| !words.trim().is_empty()).map(str::to_owned);
     let short = args.words("prompt").or_else(|| args.given.get("fields")?.get("prompt")?.as_str()).map(str::to_owned);
     let usual;

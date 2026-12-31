@@ -18,7 +18,7 @@ use super::{
     Project,
     apply::{self, Worked},
     folder::{Folder, Lock, NodeSnapshot},
-    format,
+    format, functions,
     graph::{self, name_key},
     history, nodes, tools, vlm_routes,
     written::{Boxed, Written},
@@ -764,7 +764,12 @@ pub(super) struct Work {
 
 pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<String, Value>) -> Result<Work, Error> {
     let read = project.folder.node_snapshot()?;
-    let asked = parse(given).map_err(|wrongs| told(&wrongs))?;
+    let mut asked = parse(given).map_err(|wrongs| told(&wrongs))?;
+    let new: Vec<String> = asked.shots.iter().map(|shot| name_key(&as_name(&shot.shot))).collect();
+    let is_box = |name: &str| read.written.get(name).is_some() || new.contains(&name_key(name));
+    for words in asked.shots.iter_mut().flat_map(|shot| [&mut shot.prompt, &mut shot.expanded]).flatten() {
+        *words = functions::spelled(words, &is_box);
+    }
     let Draft { name, nodes, made, changed, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked).map_err(|wrongs| told(&wrongs))?;
     let new = read.written.get(&name).is_none();
     drop(read);

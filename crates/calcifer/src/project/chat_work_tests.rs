@@ -2373,6 +2373,13 @@ fn a_shot_says_how_it_follows() {
         let early = chat.does("Another end", &[("plan_timeline", json!({"name": "Early", "shots": [made("Gate", "A gate.", json!({"picture": "Gate_wide"}))], "film": [{"clip": "Gate"}, {"clip": "Later"}]}))]).await;
         assert!(!early[0].failed && early[0].output.contains("no image box called Gate_wide") && early[0].output.contains("leaves out Later"), "{early:?}");
         assert_eq!(chat.field("Gate", "prompt"), "A gate.");
+        // A name written as it's said is the box's, in a shot and in a picture made from one.
+        chat.does("Both of them", &[
+            ("plan_timeline", json!({"name": "Early", "shots": [made("Hall", "The hall of <shot 2>, at night.", json!({"expanded": "summary:\nThe hall in <shot 2>."}))]})),
+            ("write_box", json!({"name": "Hall_wide", "kind": "image", "prompt": "The room as in <shot 2>, seen wide."})),
+        ]).await;
+        assert_eq!(["Hall", "Hall_wide"].map(|name| chat.field(name, "prompt")), [json!("The hall of <shot_2>, at night."), json!("The room as in <shot_2>, seen wide.")]);
+        assert_eq!(full(&chat, "Hall").as_deref(), Some("summary:\nThe hall in <shot_2>."));
         // Its picture given again leaves no hole where the words name it, and whom only the short words name is said.
         let gate = |more: Value| ("plan_timeline", json!({"name": "Early", "shots": [made("Arch", "She walks through <shot_2>, slowly.", more)]}));
         let twice = chat.does("Through the arch", &[gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_1", "expanded": "summary:\n[video continuation] She walks."}))]).await;
