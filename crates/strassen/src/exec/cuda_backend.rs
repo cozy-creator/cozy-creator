@@ -34424,7 +34424,7 @@ mod qwen4_primitives_tests {
     use super::*;
     use crate::SmArch;
     use crate::author::{CheckpointWeightStore, Net};
-    use crate::exec::graph::{Moe, MoeKeys, Router};
+    use crate::exec::graph::{FfnAct, Moe, MoeKeys, Router};
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
 
     #[test]
