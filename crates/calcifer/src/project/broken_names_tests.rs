@@ -140,6 +140,26 @@ fn a_chat_is_asked_about_words_in_angle_brackets() {
     });
 }
 
+/// To the project's assistant a box that isn't made yet is a name: nothing is refused, and nothing waits for it. Any other box needs it.
+#[test]
+fn the_assistant_may_be_asked_about_a_box_that_isnt_made() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (page, _) = Page::open(root.path()).await;
+        boxes(&page).await;
+        page.ask("POST", "assistant", json!({"take": super::new_key(), "text": "Hello", "on": ["rental"]})).await;
+        for name in ["assistant", "Talk"] {
+            written(&page, name, "qwen4/write", json!({"prompt": "Use <Mara>, then <Performer>."}));
+        }
+        let doc = super::format::Doc::load(&page.project.folder).unwrap();
+        let waits_for = |name: &str| doc.upstream[doc.find(name).unwrap()].iter().map(|&j| doc.assets[j].name.clone()).collect::<Vec<_>>();
+        assert_eq!((waits_for("assistant"), waits_for("Talk")), (vec!["Performer".to_owned()], vec!["Mara".to_owned(), "Performer".to_owned()]));
+        assert_eq!(says(&page, "assistant").await, None);
+        assert!(says(&page, "Talk").await.is_some_and(|said| said.contains("Mara has no picture yet")));
+        page.api.down().await.unwrap();
+    });
+}
+
 /// A name written as it's said is no word of the prompt: it's refused with the box it means, or as one that nobody has.
 #[test]
 fn a_name_with_a_space_is_never_left_out_without_a_word() {
