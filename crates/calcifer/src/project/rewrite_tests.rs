@@ -1445,6 +1445,33 @@ fn an_expansion_holds_settings_and_a_take_keeps_its_request() {
     });
 }
 
+/// Of what a take of an encrypted project was asked with, nothing is written outside it: not while it's on its way, and not once it's there.
+#[test]
+fn an_encrypted_projects_request_stays_in_it() {
+    deep(async {
+        const WORD: &str = "zinnia-lamplighter";
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _vault) = super::files_room_tests::stage(root.path(), 1 << 30);
+        applied(&api, &project, json!({TOOL: {"prompt": format!("A {WORD} crosses the square")}, "rewriter": "off"})).await;
+        let take = asked(&api, &project, json!({"join": false})).await.unwrap().takes.remove(0);
+        let has = |file: &std::path::PathBuf| std::fs::read(file).unwrap_or_default().windows(WORD.len()).any(|part| part == WORD.as_bytes());
+        let kept_in_it = |when: &str| {
+            let (within, outside): (Vec<_>, Vec<_>) = super::director_loop_tests::snapshot_tree_files(root.path()).into_iter().filter(has)
+                .partition(|file| file.starts_with(&project.folder.dir));
+            assert!(!within.is_empty() && outside.is_empty(), "{when}: {within:?} {outside:?}");
+        };
+        let pending = sent(&project, &take).await;
+        assert!(json!(pending.version.request).to_string().contains(WORD));
+        kept_in_it("on its way");
+        lands(&api, &project, &take).await;
+        let lock = project.folder.lock().unwrap();
+        assert!(lock.asset("shot").unwrap().versions.iter().any(|version| version.id == take && version.request == pending.version.request));
+        kept_in_it("there");
+        api.down().await.unwrap();
+    });
+}
+
 /// A box that a rewrite mentions is called something else: the next render still sends its picture, by the name that its words have for it.
 #[test]
 fn a_rename_leaves_a_rewrite_its_pictures() {
