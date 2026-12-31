@@ -444,7 +444,7 @@ test("a Timeline opens its shots' boxes and leads back, and a shot that isn't ma
   }
 })
 
-test("a clip's frames, zoomed in and straight out again, are never drawn from an address that's given up", async ({ page }) => {
+test("a clip's frames keep their shape, and a zoom asks for no others", async ({ page }) => {
   test.setTimeout(180_000)
   const health = new PageHealthGuard(page)
   const scratch = createScratchProject("timeline_zoomed")
@@ -460,16 +460,13 @@ test("a clip's frames, zoomed in and straight out again, are never drawn from an
     const zoom = async (way: "in" | "out") => {
       for (let i = 0; i < 6; i++) await page.getByRole("button", { name: `Zoom ${way} timeline` }).click()
     }
-    // The other frames are asked for, and on their way for longer than they're wanted.
-    await page.route(/strip=/, async (route) => {
-      await new Promise((done) => setTimeout(done, 2000))
-      await route.continue().catch(() => {})
-    })
-    const others = page.waitForRequest(/strip=/)
+    let asked = 0
+    page.on("request", (request) => void (/strip=/.test(request.url()) && asked++))
     await zoom("in")
-    await others
+    expect(await drawn(), "never empty while it's zoomed").toBe(true)
     await zoom("out")
-    await page.waitForTimeout(3000)
+    await zoom("out")
+    expect(asked).toBe(0)
     await expect.poll(drawn).toBe(true)
     health.assertClean("at the end")
   } finally {

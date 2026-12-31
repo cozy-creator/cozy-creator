@@ -876,7 +876,7 @@
   flex: none;
   height: 66px;
   overflow: hidden;
-  background: var(--stage);
+  background: var(--card2);
 }
 .tl-sound {
   position: relative;
