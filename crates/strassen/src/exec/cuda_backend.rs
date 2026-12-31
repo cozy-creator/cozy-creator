@@ -128,6 +128,8 @@ pub(crate) mod attention;
 #[cfg(feature = "cuda")]
 mod experts;
 #[cfg(feature = "cuda")]
+mod attention_key_bias;
+#[cfg(feature = "cuda")]
 mod follow;
 #[cfg(feature = "cuda")]
 pub mod moe_int8;
@@ -12539,6 +12541,7 @@ impl LiveExecBackend {
                         .map_err(Error::Config)
                 }
             }
+            ("int8_attention_key_bias_workspace_bytes", OpKind::MaskedAttention { params, .. }) => attention_key_bias::workspace_bytes(cuda, params, input(0, 4)?, input(1, 4)?),
             ("masked_sdpa_workspace_bytes", OpKind::MaskedAttention { params: p, .. }) => {
                 let (q, k) = (input(0, 4)?, input(1, 4)?);
                 let (_, _, esq, esk) = effective_attn_dims(graph, node, p, q, k)?;
@@ -13291,6 +13294,7 @@ impl LiveExecBackend {
                 _ if graph.node(*node_id).is_some_and(|node| node.op.unpacks().is_some()) => cuda.ops().has_w4a8_unpack(),
                 "gemm_int8_mma" => cuda.ops().has_int8_convrot(),
                 "cuda_backend::int8_moe" => cuda.ops().has_moe_gemm_int8(),
+                attention_key_bias::KERNEL => cuda.ops().has_int8_attention(),
                 "gemm_fp8_tma" => cuda.ops().has_fp8_gemm(),
                 "cublaslt_matmul_fp8" => {
                     cuda.ops().has_fp8_quantize()
@@ -16655,6 +16659,11 @@ impl LiveExecBackend {
                     detail: "CUDA MaskedAttention requires prepared workspace slice".to_owned(),
                 })?;
                 let ws_base = ptr_of(ws)?;
+                if kernel_id == attention_key_bias::KERNEL {
+                    let at = [ptr_of(&input_slices[0].1)?, ptr_of(&input_slices[1].1)?, ptr_of(&input_slices[2].1)?, ptr_of(&output_slices[0].1)?];
+                    let bias = |input: usize| ptr_of(&input_slices[input].1);
+                    return attention_key_bias::launch(cuda, &node.name, params, extra, &input_descs, at, bias, (ws_base, ws.len), stream);
+                }
                 let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
                     context: node.name.clone(),
                     detail: "CUDA MaskedAttention requires conv_vae sidecar ops".to_owned(),
