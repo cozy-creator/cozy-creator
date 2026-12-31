@@ -9059,6 +9059,7 @@ impl Walk {
                     turn.at = asked.and_then(|asked| asked.at.clone());
                     turn.pasted = pasted.to_vec();
                     turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks(), doc.assets[i].id == assistant::ID);
+                    assistant::arm(self.folder(), &mut input);
                     if turn.asks() {
                         let is_assistant = doc.assets[i].id == assistant::ID && !turn.functions.is_empty();
                         let told = if is_assistant { String::new() } else { functions::told(self.folder(), &turn.functions)? };

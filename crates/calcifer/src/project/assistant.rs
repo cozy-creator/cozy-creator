@@ -196,6 +196,24 @@ pub(super) fn looking(folder: &Folder, at: &LookedAt) -> Result<String, Error> {
     Ok(format!("[As they write this, the person {}. \"This\" and \"it\" most likely mean that.]", said.join(" and ")))
 }
 
+/// For the comparison alone (cl-1928): what a project's assistant has, by how its folder's name begins. `piece`: all. `words`: no `old` and `new`. `now`:
+/// not the whole words of changed boxes either.
+pub(super) fn arm(folder: &Folder, input: &mut serde_json::Map<String, Value>) {
+    if begins(folder, "piece") {
+        return;
+    }
+    for function in input.get_mut("tools").and_then(|tools| tools.get_mut("functions")).and_then(Value::as_array_mut).into_iter().flatten().filter(|function| function["name"] == "write_box") {
+        let given = function["parameters"]["properties"].as_object_mut().expect("its fields");
+        (given.remove("old"), given.remove("new"));
+        given["prompt"]["description"] = json!("What it shows, or a text's own words");
+        function["description"] = json!(function["description"].as_str().unwrap_or_default().replace(": for a small change of the words give `old` and `new`, and the rest stays as it is", ""));
+    }
+}
+
+fn begins(folder: &Folder, arm: &str) -> bool {
+    folder.dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(arm))
+}
+
 /// The whole words of each box that somebody else has changed since the model of chat `name` last had them (cl-1943), and the revision they're of. It
 /// goes on from its own last version otherwise, and writes over what was typed there without knowing. `after`: the turn the message goes on from.
 pub(super) fn changed(folder: &Folder, name: &str, after: Option<&String>) -> Result<(String, String), Error> {
@@ -222,7 +240,7 @@ pub(super) fn changed(folder: &Folder, name: &str, after: Option<&String>) -> Re
         let rest = if cut < now.len() { ", and more, which read_box shows" } else { "" };
         said.push(format!("{}: {}{rest}", held.name, json!(now[..cut])));
     }
-    if said.is_empty() {
+    if said.is_empty() || begins(folder, "now") {
         return Ok((String::new(), rev));
     }
     Ok((format!("[Somebody has changed these boxes since you last had them. They say now:\n{}\n]", said.join("\n")), rev))
