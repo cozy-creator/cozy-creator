@@ -15,10 +15,10 @@ async function opens(page: Page, name: "film" | "Dusk") {
   await expect(focus(page, name)).toBeVisible()
 }
 
-test("UI-14: Back goes to the view a box was opened from, as it was left, step by step, and Up to the canvas", async ({ page }, info) => {
+test("UI-16: Back goes to the view a box was opened from, as it was left, step by step, and Up to the canvas", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
-  const shots = new StepScreenshots("ui-14", info)
-  const scratch = createScratchProject("ui14_back")
+  const shots = new StepScreenshots("ui-16", info)
+  const scratch = createScratchProject("ui16_back")
   try {
     const takes = ["red", "teal"].map((color) => filed(scratch, color, "image", `color=c=${color}:size=640x360`).split("takes:\n")[1]).join("")
     const shot = (name: string) => `${name}:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: "A pier in the light of <Dusk>."\n    duration_s: 6\n`
@@ -97,6 +97,16 @@ test("UI-14: Back goes to the view a box was opened from, as it was left, step b
     await page.goBack()
     await expect(words).toHaveText("Fog over a quay.")
     await up(page).click()
+    await waitForCanvasReady(page)
+
+    // Not so if a take was made since: that's the newer thing to see.
+    const rev = /rev: "?([\w-]+)"?/.exec(runCozy(["get", "Dusk"], scratch.projectDir))?.[1]
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Dusk", "image", "color=c=orange:size=640x360")}  rev: "${rev}"\n`)
+    await expect.poll(() => (JSON.parse(runCozy(["get", "--json"], scratch.projectDir)).nodes as { name: string; latest: string }[]).find(({ name }) => name === "Dusk")?.latest).toMatch(/^3 /)
+    await page.goBack()
+    await expect(focus(page, "Dusk").locator('.take[data-take="3"]')).toBeVisible()
+    await expect(words).toHaveCount(0)
+    await up(page).click()
 
     // A box deleted meanwhile is passed over, by the button and by the browser's Back.
     await opens(page, "film")
@@ -117,6 +127,11 @@ test("UI-14: Back goes to the view a box was opened from, as it was left, step b
     await other.goto(`${scratch.url}/nodes/Dusk`)
     await back(other, "the canvas").click()
     await expect(focus(other, "Dusk")).toHaveCount(0)
+    await waitForCanvasReady(other)
+    // Gone back to, a box that's deleted by now leaves one on the canvas.
+    runCozy(["delete", "Dusk"], scratch.projectDir)
+    await other.goBack()
+    await expect(other).toHaveURL(new RegExp(`${scratch.url}$`))
     await waitForCanvasReady(other)
     await other.close()
     health.assertClean("at the end")

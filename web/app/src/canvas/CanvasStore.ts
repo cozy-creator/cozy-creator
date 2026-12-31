@@ -455,6 +455,9 @@ const asKept = ({ id, number, createdAt, tool, fields }: DraftTake, active: bool
 /**
  * Single `NodeId`-keyed project card store backed by pure `NodeOverlay`, `PoseOverlay`, and `RenderOverlay` FSMs.
  */
+/** The number of a box's newest take. */
+const newestOf = (rec: NodeRecord) => Math.max(0, ...(rec.asset?.prefixes ?? []).map(({ number }) => number))
+
 export class CanvasStore {
   private retired = false
   projectId: string | null
@@ -4581,28 +4584,32 @@ export class CanvasStore {
   /** Where the Timeline that's open is now. */
   timelineAt: (() => TimelinePlace) | undefined
   /** How each box was as Focus left it: gone back to, it's so again. */
-  private leftIn = new Map<NodeId, { ui: Partial<NodeUiState>; viewed?: number; draft?: string }>()
+  private leftIn = new Map<NodeId, { ui: Partial<NodeUiState>; viewed?: number; newer?: boolean; draft?: string; newest: number }>()
 
   /** Focus leaves box `name`: how it is, for whoever comes back. */
   leaves(name: string) {
     const rec = this.get(name)
     if (!rec) return
-    const { viewed, hereWords, focusTab, characterLook, characterDraft, characterPreview, characterSheet } = rec.ui
+    const { viewed, newer, hereWords, focusTab, characterLook, characterDraft, characterPreview, characterSheet } = rec.ui
     const writing = Boolean(hereWords) && !watched(rec)
-    this.leftIn.set(rec.id, { ui: { focusTab, characterLook, characterDraft, characterPreview, characterSheet }, viewed, draft: writing ? (this.draftTakes.get(rec.id)?.activeDraftId ?? "") : undefined })
+    this.leftIn.set(rec.id, { ui: { focusTab, characterLook, characterDraft, characterPreview, characterSheet }, viewed, newer, newest: newestOf(rec), draft: writing ? (this.draftTakes.get(rec.id)?.activeDraftId ?? "") : undefined })
     if (isEdit(rec.asset) && this.timelineAt) this.patchUiById(rec.id, { leftAt: this.timelineAt() })
   }
 
-  /** Box `name`, just opened, is as it was left: the take that was looked at, or the draft that was written. */
+  /** Box `name`, just opened, is as it was left: the take that was looked at, or the draft that was written. A take made since is the newer thing to see. */
   asLeft(name: string) {
     const rec = this.get(name)
     const left = rec && this.leftIn.get(rec.id)
     if (!rec || !left) return
     this.patchUiById(rec.id, left.ui)
+    if (newestOf(rec) > left.newest) return
     if (left.draft !== undefined) {
       if (left.draft && this.draftTakes.get(rec.id)?.drafts.some(({ id }) => id === left.draft)) this.selectDraftTake(rec.localName, left.draft)
       else this.openDraft(rec.localName)
-    } else if (left.viewed !== undefined && rec.asset?.prefixes?.some(({ number }) => number === left.viewed)) this.view(rec.localName, left.viewed)
+    } else if (left.viewed !== undefined && rec.asset?.prefixes?.some(({ number }) => number === left.viewed)) {
+      this.view(rec.localName, left.viewed)
+      if (left.newer) this.patchUiById(rec.id, { newer: true })
+    }
   }
 
   /** A box of `tool` beside box `from`, called `called` or near it: its name. */

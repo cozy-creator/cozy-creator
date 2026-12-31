@@ -47,4 +47,7 @@ it("keeps with each entry of the history what stood before it", () => {
   window.history.state = entries[0]
   at("/p/A/nodes/film", "POP", "k1")
   assert.deepEqual([trail.get().map(({ path }) => path), cameBack(), boxHere()], [["/p/A"], true, "1"])
+  at("/p/B", "PUSH", "k3")
+  at("/p/B/nodes/Pier", "PUSH", "k4")
+  assert.deepEqual(trail.get().map(({ path }) => path), ["/p/B"])
 })

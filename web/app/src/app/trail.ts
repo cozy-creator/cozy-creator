@@ -18,6 +18,7 @@ export const visits = signal(0)
 let here: Step = { path: "" }
 let back = false
 
+const projectAt = (path: string) => path.match(/^\/p\/([^/]+)/)?.[1]
 const kept = (): { trail?: Step[]; box?: string } => window.history.state?.view ?? {}
 const keep = () => window.history.replaceState({ ...window.history.state, view: { trail: trail.get(), box: here.box } }, "")
 
@@ -46,7 +47,9 @@ export function followTrail(router: Router): Router {
       visits.set(visits.get() + 1)
       return
     }
-    if (historyAction === "PUSH") trail.set([...trail.get(), here].slice(-MOST))
+    // What stood before a view of another project leads nowhere from here.
+    if (projectAt(pathname) !== projectAt(here.path)) trail.set([])
+    else if (historyAction === "PUSH") trail.set([...trail.get(), here].slice(-MOST))
     here = { path: pathname, box: here.path === pathname || historyAction === "REPLACE" ? here.box : undefined }
     keep()
     visits.set(visits.get() + 1)

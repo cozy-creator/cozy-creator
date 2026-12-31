@@ -113,6 +113,8 @@ export function useFocusCameraController({
   const unmountedRef = useRef(false)
   /** The visit that Focus has just left, while the address still says so. */
   const closing = useRef<number | null>(null)
+  /** The visit that Back has been asked to leave. */
+  const left = useRef<number | null>(null)
   const pendingRenameTo = useRef<string | null>(null)
   const openedNow = useRef(opened)
   openedNow.current = opened
@@ -432,8 +434,13 @@ export function useFocusCameraController({
 
   /** To the view this one was opened from, as the browser's own Back goes. With none in this project, to the canvas. */
   const goBack = useCallback(() => {
+    // Asked again before the browser has gone, it isn't a step more.
+    if (left.current === visits.get()) return
     const at = before()
-    if (at) navigate(-at.by)
+    if (at) {
+      left.current = visits.get()
+      navigate(-at.by)
+    }
     else if (store.inPlace || store.focusedName.get()) leaveHere()
     else navigate(to(), { replace: true })
   }, [before, navigate, store, leaveHere, to])
