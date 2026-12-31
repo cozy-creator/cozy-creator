@@ -640,8 +640,8 @@ pub struct Magi2GenerateReport {
     /// Aggregated DiT GPU hardware telemetry across all base & refiner steps (`None` for mock/CPU
     /// backends that do not report [`DitStepMetrics`]).
     pub dit_metrics: Option<DitStepMetrics>,
-    /// Measured aggregate DirectDisk streaming throughput (`GB/s`, `0.0` if no disk reads).
-    pub disk_read_gbps: f64,
+    /// How long a step waited for weights from the disk, on average.
+    pub disk_wait_ms_per_step: f64,
     /// Measured aggregate PCIe Host-to-Device streaming throughput (`GB/s`, `0.0` if no H2D).
     pub h2d_pcie_gbps: f64,
     pub output_mp4: PathBuf,
@@ -862,7 +862,7 @@ pub fn run_magi2_generate(
             };
             if schedule.steps <= 30 || step_idx < 3 || step_idx + 1 == schedule.steps || (step_idx + 1) % 10 == 0 {
                 eprintln!(
-                    "[magi2 base {}/{}] t={:.4}->{:.4} step={:.1}ms v_vel_rms={:.3} a_vel_rms={:.3} z_v_rms={:.3} z_a_rms={:.3} h2d={:.2}GiB disk={:.2}GiB peak_vram={:.2}GiB skip={}",
+                    "[magi2 base {}/{}] t={:.4}->{:.4} step={:.1}ms v_vel_rms={:.3} a_vel_rms={:.3} z_v_rms={:.3} z_a_rms={:.3} h2d={:.2}GiB disk={:.2}GiB waited={:.1}s peak_vram={:.2}GiB skip={}",
                     step_idx + 1,
                     schedule.steps,
                     vt,
@@ -874,6 +874,7 @@ pub fn run_magi2_generate(
                     rms(&audio_latent),
                     m.h2d_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     m.disk_read_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    m.disk_wait_ms / 1e3,
                     m.peak_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     out.moe_skipped,
                 );
@@ -1145,13 +1146,8 @@ pub fn run_magi2_generate(
     }
     let mux_ms = t_mux.elapsed().as_secs_f64() * 1000.0;
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-    let (disk_read_gbps, h2d_pcie_gbps) = match &agg_dit_metrics {
+    let (disk_wait_ms_per_step, h2d_pcie_gbps) = match &agg_dit_metrics {
         Some(m) => {
-            let disk = if m.disk_read_ms > 0.0 {
-                (m.disk_read_bytes as f64 / 1e9) / (m.disk_read_ms / 1e3)
-            } else {
-                0.0
-            };
             // `h2d_ms` records async `cuMemcpyHtoDAsync` enqueue time rather than DMA completion,
             // so report honest sustained step-averaged H2D throughput (`h2d_bytes / step_ms`).
             let h2d = if m.step_ms > 0.0 && m.h2d_bytes > 0 {
@@ -1159,7 +1155,7 @@ pub fn run_magi2_generate(
             } else {
                 0.0
             };
-            (disk, h2d)
+            (m.disk_wait_ms / (schedule.steps + refiner_steps_run) as f64, h2d)
         }
         None => (0.0, 0.0),
     };
@@ -1195,7 +1191,7 @@ pub fn run_magi2_generate(
         total_ms,
         peak_vram_mib,
         dit_metrics: agg_dit_metrics,
-        disk_read_gbps,
+        disk_wait_ms_per_step,
         h2d_pcie_gbps,
         output_mp4: req.output_mp4.clone(),
         wav_output: req.wav_output.clone(),

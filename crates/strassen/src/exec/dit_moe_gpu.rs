@@ -173,7 +173,8 @@ pub struct DitStepMetrics {
     pub moe_ms: f64,
     pub comm_ms: f64,
     pub disk_read_bytes: u64,
-    pub disk_read_ms: f64,
+    /// Waited for weights from the disk that weren't there yet when they were needed.
+    pub disk_wait_ms: f64,
     pub h2d_bytes: u64,
     pub h2d_ms: f64,
     pub peak_vram_bytes: u64,
@@ -195,7 +196,7 @@ impl DitStepMetrics {
         self.moe_ms += other.moe_ms;
         self.comm_ms += other.comm_ms;
         self.disk_read_bytes = self.disk_read_bytes.saturating_add(other.disk_read_bytes);
-        self.disk_read_ms += other.disk_read_ms;
+        self.disk_wait_ms += other.disk_wait_ms;
         self.h2d_bytes = self.h2d_bytes.saturating_add(other.h2d_bytes);
         self.h2d_ms += other.h2d_ms;
         self.peak_vram_bytes = self.peak_vram_bytes.max(other.peak_vram_bytes);
@@ -641,14 +642,14 @@ impl Slab {
         Ok(out)
     }
 
-    /// `None` if the budget for page-locked RAM or the machine has no room for it.
+    /// `None` if the budget for page-locked RAM or the machine has no room for it, or it can't be locked.
     fn in_ram(&self, driver: &Arc<CudaDriver>, context: ContextHandle) -> Result<Option<PinnedHostBuf>> {
         let Some(mut ram) = RamToLock::try_alloc(self.bytes, varena::global_pinned_host_budget()) else {
             return Ok(None);
         };
         let filled = self.fill(ram.as_uninit())?;
         let _context = driver.push_context(context)?;
-        ram.lock(Arc::clone(driver), filled).map(Some)
+        Ok(ram.lock(Arc::clone(driver), filled).inspect_err(|err| tracing::warn!("weights stay out of RAM: {err}")).ok())
     }
 }
 
@@ -683,7 +684,7 @@ pub struct ThreeTierWeightBank {
     disk_slabs: usize,
     staging: [StagingSlot; 2],
     disk_read_bytes: u64,
-    disk_read_ms: f64,
+    disk_wait_ms: f64,
     h2d_bytes: u64,
     h2d_ms: f64,
     disk_streamed_slabs: usize,
@@ -711,7 +712,7 @@ impl ThreeTierWeightBank {
             disk_slabs: 0,
             staging,
             disk_read_bytes: 0,
-            disk_read_ms: 0.0,
+            disk_wait_ms: 0.0,
             h2d_bytes: 0,
             h2d_ms: 0.0,
             disk_streamed_slabs: 0,
@@ -759,7 +760,9 @@ impl ThreeTierWeightBank {
             loop {
                 let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(slab) = slabs.get(n) else { return Ok::<_, Error>(done) };
-                done.push((n, slab.in_ram(&driver, context)?));
+                // Nothing is left to the others after an error.
+                let ram = slab.in_ram(&driver, context).inspect_err(|_| next.store(slabs.len(), std::sync::atomic::Ordering::Relaxed))?;
+                done.push((n, ram));
             }
         };
         let done = std::thread::scope(|threads| {
@@ -867,7 +870,7 @@ impl ThreeTierWeightBank {
                 let waited = Instant::now();
                 let mut room = ahead.take(handle.slab_id)?;
                 self.disk_read_bytes = self.disk_read_bytes.saturating_add(handle.byte_len as u64);
-                self.disk_read_ms += waited.elapsed().as_secs_f64() * 1e3;
+                self.disk_wait_ms += waited.elapsed().as_secs_f64() * 1e3;
                 self.disk_streamed_slabs = self.disk_streamed_slabs.saturating_add(1);
 
                 let started = Instant::now();
@@ -938,7 +941,7 @@ impl ThreeTierWeightBank {
     /// Flush accumulated disk/H2D/residency telemetry into `metrics` and reset bank delta counters.
     pub fn flush_metrics(&mut self, metrics: &mut DitStepMetrics) {
         metrics.disk_read_bytes = metrics.disk_read_bytes.saturating_add(self.disk_read_bytes);
-        metrics.disk_read_ms += self.disk_read_ms;
+        metrics.disk_wait_ms += self.disk_wait_ms;
         metrics.h2d_bytes = metrics.h2d_bytes.saturating_add(self.h2d_bytes);
         metrics.h2d_ms += self.h2d_ms;
         metrics.vram_resident_slabs = self.vram_slabs.len();
@@ -947,7 +950,7 @@ impl ThreeTierWeightBank {
             .disk_streamed_slabs
             .saturating_add(self.disk_streamed_slabs);
         self.disk_read_bytes = 0;
-        self.disk_read_ms = 0.0;
+        self.disk_wait_ms = 0.0;
         self.h2d_bytes = 0;
         self.h2d_ms = 0.0;
         self.disk_streamed_slabs = 0;
@@ -4044,7 +4047,7 @@ mod tests {
             moe_ms: 5.0,
             comm_ms: 2.0,
             disk_read_bytes: 1024,
-            disk_read_ms: 1.5,
+            disk_wait_ms: 1.5,
             h2d_bytes: 2048,
             h2d_ms: 0.5,
             peak_vram_bytes: 10_000,
@@ -4058,7 +4061,7 @@ mod tests {
             moe_ms: 6.0,
             comm_ms: 2.0,
             disk_read_bytes: 512,
-            disk_read_ms: 0.5,
+            disk_wait_ms: 0.5,
             h2d_bytes: 1024,
             h2d_ms: 0.25,
             peak_vram_bytes: 15_000,

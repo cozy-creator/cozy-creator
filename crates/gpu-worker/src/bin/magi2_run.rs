@@ -717,13 +717,13 @@ fn print_generate_summary(r: &Magi2GenerateReport) {
     if let Some(ref m) = r.dit_metrics {
         let gib = 1024.0 * 1024.0 * 1024.0;
         println!(
-            "  dit_gpu: step={:.1}ms attn={:.1}ms moe={:.1}ms comm={:.1}ms | disk={:.2} GiB ({:.2} GB/s) | pcie_h2d={:.2} GiB ({:.2} GB/s) | peak_vram={:.2} GiB | slabs[vram={}, ram={}, disk_streamed={}]",
+            "  dit_gpu: step={:.1}ms attn={:.1}ms moe={:.1}ms comm={:.1}ms | disk={:.2} GiB ({:.1} ms a step waited) | pcie_h2d={:.2} GiB ({:.2} GB/s) | peak_vram={:.2} GiB | slabs[vram={}, ram={}, disk_streamed={}]",
             m.step_ms,
             m.attn_ms,
             m.moe_ms,
             m.comm_ms,
             m.disk_read_bytes as f64 / gib,
-            r.disk_read_gbps,
+            r.disk_wait_ms_per_step,
             m.h2d_bytes as f64 / gib,
             r.h2d_pcie_gbps,
             m.peak_vram_bytes as f64 / gib,

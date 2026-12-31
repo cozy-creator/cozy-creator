@@ -4198,7 +4198,7 @@ mod cuda_impl {
                 agg_metrics.disk_read_bytes = agg_metrics
                     .disk_read_bytes
                     .saturating_add(out.metrics.disk_read_bytes);
-                agg_metrics.disk_read_ms = agg_metrics.disk_read_ms.max(out.metrics.disk_read_ms);
+                agg_metrics.disk_wait_ms = agg_metrics.disk_wait_ms.max(out.metrics.disk_wait_ms);
                 agg_metrics.h2d_bytes = agg_metrics.h2d_bytes.saturating_add(out.metrics.h2d_bytes);
                 agg_metrics.h2d_ms = agg_metrics.h2d_ms.max(out.metrics.h2d_ms);
                 agg_metrics.peak_vram_bytes = agg_metrics
