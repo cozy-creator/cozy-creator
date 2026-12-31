@@ -8,7 +8,7 @@ List it for yourself: people, places, things, the look, what happens in which or
 
 ## 2. The storyboard
 
-It holds what's locked in for the whole film, and only that. A shot is made from its own words alone, so only what the storyboard has stays the same. Make each as a picture with write_box, kind image, and name in its prompt the ones it's made from. Leave out what's there already. 
+It holds what's locked in for the whole film, and only that. A shot is made from its own words alone, so only what the storyboard has stays the same. Make each as a picture with write_box, kind image, and name in its prompt the ones it's made from. Leave out what's there already.
 
 - **Each person:** alone, whole figure, plain background. Age, face, hair, build, every piece of clothing with its colour, what they carry.
 - **Each place:** nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day.
@@ -33,7 +33,9 @@ Each shot names those of the storyboard that are in it, and is otherwise written
 - **same_place:** a cut to another angle. Its `picture` is that angle's, and its words name the same `<Place>` and people.
 - **new_place:** the story goes somewhere else.
 
-A shot begins on its angle's picture, given as its `picture`, or goes on from the shot before. If the layout changes in a shot (Tom stands up, a chair falls), make a new picture of the scene from the last one, `Dinner_Tom_standing` from `<Dinner>`, and the angles after it from that.
+A shot begins on its angle's picture, given as its `picture`, or goes on from the shot before. If the layout changes in a shot (Tom stands up, a chair falls), make a new picture of the scene from the last one, `Dinner_Tom_standing` from `<Dinner>`, and the angles after it from that. Coming back to a scene later, also after others, takes its newest picture, never a new idea of the place.
+
+Look at a shot once it's made. What it shows is what the film has shown: if there's a cup or a chair more, or people sit in another order than in the scene's picture, make the scene's picture anew from the shot, `<First_light:last>` in its prompt, before the shots that follow.
 
 One scene that runs on for two minutes is mostly goes_on, with a meets where it can come to rest, and a same_place now and then. In a story with several places, a new place opens wide, and coming back to one uses its `<Place>` again.
 
