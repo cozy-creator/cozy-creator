@@ -6,6 +6,7 @@
 // unchanged. Ours are the epilogue, as CUTLASS's knows no scales by row, and the launch that finds each expert's rows.
 // clang-format off
 #include <cutlass/cutlass.h>
+#include <cutlass/device_kernel.h>
 #include <cutlass/gemm/kernel/gemm_grouped.h>
 #include <cutlass/gemm/threadblock/default_mma.h>
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
