@@ -3600,13 +3600,29 @@ mod tests {
                 actor: actor_id(of.actor), alias: "held".into(), generation: generation.clone(), package: "acme/held".into(), release: "0.1.0".into(), interface: interface.clone(), ..Default::default()
             }).unwrap();
         }
-        // A run of `model`, until it's past its preparation: its state then, and why it failed.
-        let run = async |of: &InProcessMachine, id: &str, model: v1::ModelChoice, signs: bool| {
+        // Another package, whose own model is one commit outside the Hub. That was made here before.
+        let open = format!("hf://nobody-at-all/open@{}/weights.safetensors", "0123456789".repeat(4));
+        let mut card = card;
+        card["application"] = "open:app".into();
+        card["entrypoints"][0]["models"][0]["default"] = open.as_str().into();
+        let generation = "c".repeat(32);
+        crate::published::publish_native_generation(runs.service.catalog.root(), &generation, "acme/open", "0.1.0", &card, "", &native).unwrap();
+        let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+        for of in [&machine, &guest] {
+            runs.service.engine.bind_installation(crate::journal::Installation {
+                actor: actor_id(of.actor), alias: "open".into(), generation: generation.clone(), package: "acme/open".into(), release: "0.1.0".into(), interface: interface.clone(), ..Default::default()
+            }).unwrap();
+        }
+        crate::storage::set_local(store, "source-open", &header, &Default::default(), "").unwrap();
+        let asked = tensorfs::sha256::hex_digest(format!("source-v1 {}", serde_json::json!([open, [], "", {}])).as_bytes());
+        crate::held_models::keep_asked(store, "local/source-open", &asked).unwrap();
+        // A run of `package`, until it's past its preparation: its state then, and why it failed.
+        let run_of = async |of: &InProcessMachine, id: &str, package: &str, models: Vec<v1::ModelChoice>, signs: bool| {
             let spec = v1::RunSpec {
                 kind: v1::RunKind::Call,
-                source: Some(v1::Source::Installation("held".into())),
+                source: Some(v1::Source::Installation(package.into())),
                 entrypoint: "run".into(),
-                models: vec![v1::ModelChoice { parameter: "model".into(), ..model }],
+                models,
                 hub: Some(v1::HubAccess { origin: origin.clone(), signs, ..Default::default() }),
                 ..Default::default()
             };
@@ -3623,6 +3639,9 @@ mod tests {
                 assert!(std::time::Instant::now() < until, "{id} is still being prepared");
                 tokio::time::sleep(Duration::from_micros(100)).await;
             }
+        };
+        let run = async |of: &InProcessMachine, id: &str, model: v1::ModelChoice, signs: bool| {
+            run_of(of, id, "held", vec![v1::ModelChoice { parameter: "model".into(), ..model }], signs).await
         };
         let named = |release: &str| v1::ModelChoice { model: "author/private".into(), release: release.into(), ..Default::default() };
         let by_tree = v1::ModelChoice { model: "author/private".into(), manifest: tree.id(), ..Default::default() };
@@ -3641,6 +3660,11 @@ mod tests {
                 let (state, why) = run(&machine, &format!("{way}-{signs}"), model.clone(), signs).await;
                 assert!(!["needs_access", "canceled"].contains(&state.as_str()) && !why.contains("model_") && !why.contains("Hub"), "by {way}: {state} {why}");
             }
+        }
+        // Hugging Face has no such repository, so whoever asked it would fail.
+        for (whose, of) in [("owner", &machine), ("guest", &guest)] {
+            let (state, why) = run_of(of, &format!("open-{whose}"), "open", vec![], false).await;
+            assert!(!["needs_access", "canceled"].contains(&state.as_str()) && !why.contains("model_"), "a package's own model, {whose}: {state} {why}");
         }
         let missing = v1::ModelChoice { model: "author/missing".into(), release: "0.1.0".into(), ..Default::default() };
         assert_eq!(run(&machine, "missing", missing, true).await.0, "needs_access");

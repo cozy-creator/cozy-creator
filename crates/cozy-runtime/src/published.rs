@@ -518,6 +518,9 @@ impl Publisher {
                 format!("{path} names a source and a catalog checkpoint"),
             ));
         }
+        // A package's own model, pinned to one commit, can't have moved: once it's here, nobody is asked for it, whoever runs it.
+        let own = slot["default"].as_str() == Some(choice.source.as_str()) && one_commit(&choice.source);
+        let kept = (kept.0, kept.1, kept.2 || own);
         let import = crate::activity::Import::new(&choice.source, job.caller.sent_as());
         let only_held = crate::ahead::only_held(&self.store, job.caller.sent_as());
         let made = self.make(ModelSource::Named(&choice.source), choice, providers, kept, Some(&Loads::of(slot, &choice.components)), only_held, job.imports.as_deref(), job.ends(&self.machine), &|stage, moved, total| {
@@ -3970,6 +3973,12 @@ pub(crate) fn default_choice(slot: &Value, path: &str) -> Option<stored::ModelCh
     Some(stored::ModelChoice { parameter: path.into(), model, release: release.into(), lane, ..Default::default() })
 }
 
+/// Whether `source` names one commit of a repository at Hugging Face.
+fn one_commit(source: &str) -> bool {
+    let revision = source.strip_prefix("hf://").and_then(|rest| rest.split_once('@')).and_then(|(_, rest)| rest.split('/').next());
+    revision.is_some_and(|revision| revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn find_slot_choice_for<'a>(
     slot: &Value,
     source_path: Option<&str>,
@@ -4243,6 +4252,9 @@ mod tests {
         let of = |default: &str| default_choice(&json!({"default": default}), "segment.models.model").unwrap();
         let open = of("hf://Someone/model@0123abc/weights.safetensors");
         assert_eq!((open.source.as_str(), open.model.as_str(), open.release.as_str()), ("hf://Someone/model@0123abc/weights.safetensors", "", ""));
+        let commit = "0123456789".repeat(4);
+        assert!(one_commit(&format!("hf://Someone/model@{commit}/weights.safetensors")) && one_commit(&format!("hf://Someone/model@{commit}")));
+        assert!(!["hf://Someone/model@main/weights.safetensors", "hf://Someone/model/weights.safetensors", "https://a.example/@0123"].into_iter().any(one_commit));
         let hub = of("someone/model@1.0.0");
         assert_eq!((hub.source.as_str(), hub.model.as_str(), hub.release.as_str()), ("", "someone/model", "1.0.0"));
     }
