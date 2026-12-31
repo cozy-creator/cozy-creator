@@ -50,6 +50,17 @@ pub(crate) fn cache(scope: Option<&Scope>, ordinary: PathBuf, name: &str) -> Res
     Ok(dir)
 }
 
+/// Puts the finished `part` at `at`, unless that's there: its name says what's in it, so it's the same. In an encrypted project a file that is
+/// replaced can seem to be missing to whoever opens it just then (cl-1939).
+pub(crate) fn put_once(part: tempfile::TempPath, at: &Path) -> std::io::Result<()> {
+    match part.persist_noclobber(at) {
+        Err(_) if fs::metadata(at).is_ok_and(|there| there.len() > 0) => Ok(()),
+        // An empty one is what a power loss left. And without replacing there, an encrypted project needs hard links, which not every disk has.
+        Err(not) => not.path.persist(at).map_err(|why| why.error),
+        Ok(()) => Ok(()),
+    }
+}
+
 /// Calcifer's log says `what` happened to a project, never which one. `detail`, which may name something of it, goes to its own log.
 pub(crate) fn warn_of(storage: &Path, what: &str, detail: impl FnOnce() -> String) {
     tracing::warn!("a project: {what}");
