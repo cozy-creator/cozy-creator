@@ -2385,6 +2385,34 @@ fn a_full_prompt_reaches_its_model_with_every_picture_it_names() {
     });
 }
 
+/// A full prompt is kept also where the short one stays as it is: written again word for word, or left out of the call.
+#[test]
+fn a_full_prompt_is_kept_beside_a_short_one_that_stays() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let write = |more: Value| {
+            let mut pier = json!({"name": "Pier"});
+            pier.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap());
+            ("write_box", pier)
+        };
+        let did = chat.does("A pier", &[write(json!({"kind": "image", "tool": IMAGE, "prompt": "A pier at dawn."}))]).await;
+        assert!(!did[0].failed, "{did:?}");
+        for (more, full) in [(json!({"prompt": "A pier at dawn."}), "The image is a wide photograph of a pier."), (json!({}), "The image is a tall photograph of a pier.")] {
+            let mut more = more;
+            more["expanded"] = json!(full);
+            let did = chat.does("In full", &[write(more)]).await;
+            assert!(!did[0].failed && did[0].output.contains("Kept Pier's full prompt"), "{}", did[0].output);
+            let (doc, lock) = (Doc::load(&chat.project.folder).unwrap(), chat.project.folder.lock().unwrap());
+            let (i, stand) = (doc.find("Pier").unwrap(), doc.stand(&lock));
+            assert_eq!(doc.enhanced_in_force(i, &stand).and_then(|held| held.prompt.clone()).as_deref(), Some(full));
+            assert_eq!(chat.field("Pier", "prompt"), "A pier at dawn.");
+        }
+        let did = chat.does("Again", &[write(json!({"prompt": "A pier at dawn."}))]).await;
+        assert!(did[0].output.contains("is like that already"), "{}", did[0].output);
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// Each shot says how it follows another. That stands in its words, and the answer says what hangs together in the film.
 #[test]
 fn a_shot_says_how_it_follows() {

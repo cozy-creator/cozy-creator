@@ -1234,10 +1234,7 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     }
     let read = folder.node_snapshot()?;
     let short = short.or_else(|| Some(read.written.get(named)?.get("prompt")?.as_str()?.to_owned()));
-    let mut doing = write_onto(at, args, read).await?;
-    if let Then::Write { expanded, .. } = &mut doing.then {
-        *expanded = short.zip(full);
-    }
+    let mut doing = write_onto(at, args, read, short.zip(full)).await?;
     doing.did.output += left_out;
     doing.did.output += said;
     Ok(doing)
@@ -1312,8 +1309,9 @@ async fn usually<'a>(at: &At<'_>, args: &Args<'a>) -> Result<(Args<'a>, String),
     Ok((args(given), left_out))
 }
 
-/// `write_box` of the project as `read`, which others may have changed by the time a tool is found and the write is worked out.
-pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot) -> Result<Doing, Error> {
+/// `write_box` of the project as `read`, which others may have changed by the time a tool is found and the write is worked out. `expanded`: a full prompt
+/// to keep beside the short one that it belongs to, also where nothing else changes.
+async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot, expanded: Option<(String, String)>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
     let named = args.name("name")?;
     let fields = args.given.get("fields").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -1349,7 +1347,7 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     if let Some(approved) = args.count("approved") {
         node.insert("approved".into(), if approved == 0 { Value::Null } else { approved.into() });
     }
-    if node.is_empty() && held.is_some() {
+    if node.is_empty() && held.is_some() && expanded.is_none() {
         return Err(wrong("Say what to change: `fields`, `text`, `description`, `tool` or `approved`."));
     }
     if held.is_some() {
@@ -1381,15 +1379,17 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     let changed = changed.join(", ");
     let mut notes = [answer.warnings.as_slice(), &answer.notes, &answer.kept].iter().filter(|said| !said.is_empty()).map(|said| format!("\n{}", lines(said))).collect::<String>();
     notes += &unnamed;
-    if !made && answer.nodes.first().is_none_or(|node| node.did == "unchanged") {
+    let as_it_was = !made && answer.nodes.first().is_none_or(|node| node.did == "unchanged");
+    if as_it_was && expanded.is_none() {
         return Ok(Doing::read(format!("{name} is like that already, so nothing changed.{notes}"), format!("Left {name} as it was")));
     }
     let (output, said) = match made {
+        _ if as_it_was => (format!("Kept {name}'s full prompt; all else in it is as it was.{notes}"), format!("Kept {name}'s full prompt")),
         true if !changed.is_empty() => (format!("Made {name}: {changed}.{notes}"), format!("Made {name}: {changed}")),
         true => (format!("Made {name}.{notes}"), format!("Made {name}")),
         false => (format!("Changed {name}: {changed}.{notes}"), format!("Changed {name}: {changed}")),
     };
-    Ok(Doing { did: Did { output, said, ..Did::default() }, asks: None, then: Then::Write { name, worked: Box::new(worked), expanded: None } })
+    Ok(Doing { did: Did { output, said, ..Did::default() }, asks: None, then: Then::Write { name, worked: Box::new(worked), expanded } })
 }
 
 /// Makes and changes the shots of a film, and lays them on its Timeline (`timeline_plan`).
