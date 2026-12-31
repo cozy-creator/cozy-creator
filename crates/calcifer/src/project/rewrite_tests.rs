@@ -1622,3 +1622,70 @@ fn a_draft_is_rewritten_ahead_and_keeps_it() {
         api.down().await.unwrap();
     });
 }
+
+/// A rewrite made ahead is its draft's, whether that's opened or closed meanwhile: opening it alone stops nothing, and what makes the rewrite useless stops it
+/// all the same. What the draft kept for another model stays.
+#[test]
+fn a_rewrite_made_ahead_stays_its_drafts() {
+    deep(async {
+        let mut wrong = vec![];
+        for case in ["goes on", "goes on, closed again", "a stop", "typed in the box", "asked for again", "written by a chat", "typed and closed", "put"] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+            super::plain_tests::has_qwen4(&api);
+            project.folder.set_machines(&["rental".into()]).unwrap();
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS}})).await;
+            let write = |id: Option<&str>, words: &str, open: bool| {
+                let mut fields = Map::from_iter([("prompt".to_owned(), json!(words))]);
+                if id.is_none() { fields.insert("enhanced".to_owned(), json!({"another/model": {"prompt": "Its own."}})); }
+                let draft = draft_takes::DraftWrite { name: "shot".into(), id: id.map(str::to_owned), tool: Some(TOOL.into()), fields, open, ..Default::default() };
+                draft_takes::write(&api, &project, &[draft]).unwrap().remove(0).0
+            };
+            let store = api.projects.store(&api, &project.id).await.unwrap();
+            let rewrites = || store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+            let night = "The same platform at night.";
+            let of = || rewrites().into_iter().filter(|run| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"] == night).collect::<Vec<_>>();
+            let over = || of().iter().all(|run| run.cancel_requested || run.status.is_some());
+            let id = write(None, night, false);
+            until("asked for", || !of().is_empty()).await;
+            let at = || Path((project.id.clone(), "shot".to_owned(), id.clone()));
+            let patch = async |body: Value| drop(draft_takes::patch(State(api.clone()), at(), Ok(Bytes::from(body.to_string()))).await.map_err(|refused| refused.0).unwrap());
+            if !matches!(case, "written by a chat" | "put") { patch(json!({"active": true})).await; }
+            match case {
+                "goes on" => {}
+                "goes on, closed again" => patch(json!({"active": false})).await,
+                "a stop" => drop(vlm_routes::cancel_plan(State(api.clone()), at()).await.map_err(|refused| refused.0).unwrap()),
+                "typed in the box" => drop(assets::patch(State(api.clone()), Path((project.id.clone(), "shot".into())), Ok(Bytes::from(json!({"fields": {"prompt": "At dawn."}}).to_string()))).await.map_err(|refused| refused.0).unwrap()),
+                "asked for again" => vlm_routes::plan_ahead(&api, &project, "shot", &id),
+                "written by a chat" => drop(write(Some(&id), "At dawn.", true)),
+                "typed and closed" => patch(json!({"active": false, "fields": {"prompt": "At dawn."}})).await,
+                _ => drop(draft_takes::put(State(api.clone()), at(), Ok(Bytes::from(json!({"tool": TOOL, "fields": {"prompt": "At dawn."}, "active": false}).to_string()))).await.map_err(|refused| refused.0).unwrap()),
+            }
+            let useless = !matches!(case, "goes on" | "goes on, closed again" | "asked for again");
+            let mut ends = false;
+            for _ in 0..40 {
+                ends = over();
+                if ends && useless { break }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if ends != useless || of().len() != 1 { wrong.push(format!("{case}: over {ends}, asked {} times", of().len())); }
+            if !useless && !ends {
+                rewrite_ends(&api, &store, &of()[0], Ok(json!({"prompt": REWRITTEN})));
+                let kept = || project.folder.reading_boxes(|written| {
+                    let held = written.get("shot").unwrap();
+                    let draft = draft_takes::list(held).into_iter().find(|draft| draft.id == id).unwrap();
+                    let kept = if draft.active { held.get("enhanced").cloned() } else { draft.fields.get("enhanced").cloned() };
+                    kept.and_then(|kept| Some(kept.as_object()?.values().filter_map(|kept| kept["prompt"].as_str().map(str::to_owned)).collect::<std::collections::BTreeSet<_>>())).unwrap_or_default()
+                }).unwrap();
+                for _ in 0..40 {
+                    if kept().contains(REWRITTEN) { break }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if kept() != ["Its own.".to_owned(), REWRITTEN.to_owned()].into() { wrong.push(format!("{case}: kept {:?}", kept())); }
+            }
+            api.down().await.unwrap();
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
