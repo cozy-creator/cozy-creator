@@ -97,6 +97,10 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         // Past the end of its video it says why, and offers a longer take, which is written and not rendered.
         await pull("Ours", "out", 7, async () => { await expect(bubble).toHaveText("This clip is 5 s long") })
         await shots.snap(page, "a_longer_take")
+        // That pull changed nothing: Undo takes back the one before it.
+        expect(clipsOf(scratch)[2]).toEqual({ clip: "<Ours>" })
+        await undo.click()
+        await expect.poll(() => clipsOf(scratch)[3].frames ?? 72).toBe(72)
         await page.getByRole("button", { name: "Make a take of 12 s" }).click()
         await expect(page).toHaveURL(/\/nodes\/Ours$/)
         await expect.poll(() => node(scratch, "Ours")["minimax-h3"].duration_s).toBe(12)

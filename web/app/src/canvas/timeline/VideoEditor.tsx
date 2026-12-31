@@ -18,7 +18,7 @@ import { displayAspect, isRatio, valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
 import { AssetsPanel } from "./AssetsPanel"
 import { isJoining } from "./exportFilm"
-import { boxOf, broughtBack, clipAt, clockAt, clipOf, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, heldToTakes, indexAt, inSteps, isCutNow, isStill, lay, lengthOf, mention, moved, named, plannedOf, type Placed, type Pulled, rulerLabel, span, split, trimmedIn, trimmedOut, withPlans, xOf } from "./model"
+import { boxOf, broughtBack, clipAt, clockAt, clipOf, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, heldToTakes, indexAt, inSteps, isCutNow, isStill, lay, lengthOf, mention, moved, named, plannedOf, type Placed, type Pulled, rulerLabel, sameCut, span, split, trimmedIn, trimmedOut, withPlans, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
 import { Preview } from "./Preview"
@@ -218,6 +218,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   const reading = viewed ?? asset?.timeline
   const written = reading?.tracks[0]?.clips ?? NONE
   const [draft, setDraft] = useState<ClipNow[] | null>(null)
+  const drafted = useRef(draft)
+  drafted.current = draft
   // What the version was cut with that the draft carries on from, until the box says the same.
   const [carried, setCarried] = useState<CutSettings | null>(null)
   const from = viewed ?? (draft ? carried : null)
@@ -597,6 +599,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       pressed.current = null
       const from = xAt(event.clientX)
       const before = current.current
+      const was = drafted.current
       const { clip, w, at } = place.current.placed[index]
       const frozenScale = pixels.current
       const planned = plannedOf(clip)
@@ -664,7 +667,9 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
             if (takes && seconds !== undefined && Math.round(seconds * fps) !== planned) stretch(shot, takes.field, seconds)
             return
           }
-          if (latest) commit(latest)
+          // Pulled back to where it was, or against its end all along, it's no step for Undo.
+          if (latest && !sameCut(latest, before)) commit(latest)
+          else setDraft(was)
           gesture.current = false
           if (past > 0 && takes && clip.holds) {
             const wanted = inSteps(clip.holds + past, fps, takes)
@@ -831,8 +836,13 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
         const shot = boxOf(clips[index])
         const takes = lengthOf(store, shot)
         setTrim({ index, side, w: layout.placed[index].w })
-        if (!planned) commit(pull(clips, index, side, by))
-        else if (takes) stretch(shot, takes.field, inSteps(planned + by * (side === "in" ? -1 : 1) * takes.step * fps, fps, takes))
+        if (!planned) {
+          const next = pull(clips, index, side, by)
+          if (!sameCut(next, clips)) commit(next)
+        } else if (takes) {
+          const seconds = inSteps(planned + by * (side === "in" ? -1 : 1) * takes.step * fps, fps, takes)
+          if (Math.round(seconds * fps) !== planned) stretch(shot, takes.field, seconds)
+        }
       } else {
         preview.seek(preview.frame.get() + by)
         seePlayhead()

@@ -32,7 +32,7 @@ use crate::{
 pub(super) const ABOUT: &str = include_str!("timeline_plan.md");
 /// How far the film may be from the length its person asked for, in seconds.
 const NEAR_S: f64 = 0.5;
-/// How long a new shot is that says nothing of it, in seconds: the page's `NEW_SHOT_S`.
+/// How long a new shot is that says nothing of it, in seconds: the page's `SLOT_S`.
 const USUAL_S: f64 = 10.0;
 
 /// What's wrong with a call, for the model to mend.

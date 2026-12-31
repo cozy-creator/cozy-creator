@@ -184,6 +184,9 @@ export const wire = (clips: ClipNow[]) => ({
   ],
 })
 
+/** Whether two rows of clips are written alike. */
+export const sameCut = (one: ClipNow[], other: ClipNow[]) => JSON.stringify(wire(one)) === JSON.stringify(wire(other))
+
 /** SMPTE timecode, non-drop: `HH:MM:SS:FF`, where people read time. A trim is read in frames. */
 export function timecode(frame: number, fps: number): string {
   const { hours, minutes, seconds, frames } = frameParts(frame, fps)

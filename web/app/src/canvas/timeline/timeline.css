@@ -928,6 +928,7 @@
   object-fit: fill;
 }
 .tl-tile {
+  position: relative;
   flex: none;
   height: 100%;
   overflow: hidden;
