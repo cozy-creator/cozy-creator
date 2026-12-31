@@ -4,7 +4,7 @@
 //! directly to `strassen::author` + `strassen::exec::CudaExecBackend` + `OomStepDownRunner`.
 //!
 //! Architecture invariants:
-//! - Strictly `#![forbid(unsafe_code)]`, ZERO `cozy-runtime` dependencies, ZERO backend `#[cfg]`
+//! - Strictly `#![forbid(unsafe_code)]`, ZERO `gpu-worker` dependencies, ZERO backend `#[cfg]`
 //!   gates, ZERO manual VMM / VRAM / graph-key / release plumbing.
 //! - Every declared entrypoint (`generate`, `generate_turbo`, `image`, `upscale`) parses a
 //!   typed `#[derive(ModelInputs)]` contract from `cozy_model_catalog::models::flux_2::*`.

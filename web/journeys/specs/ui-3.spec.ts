@@ -92,7 +92,7 @@ test("@gpu UI-3: Live Run + Takes UX & cl-1390 Draft Invariant", async ({ page }
     await shots.snap(page, "edit_from_take_1")
 
     // 5. Exit Focus cleanly back to canvas and verify thumbnail rendered on card
-    await focusView.getByRole("button", { name: "Back to canvas" }).click()
+    await focusView.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(focusView).toBeHidden({ timeout: 15_000 })
     await waitForCanvasReady(page)
     const cardMedia = await readInspection(

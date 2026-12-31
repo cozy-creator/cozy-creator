@@ -1,4 +1,4 @@
-import type { GpuHeat, Machine } from "../../api/calcifer"
+import { ENDING_COSTS, type GpuHeat, type Machine } from "../../api/calcifer"
 import { bytes, span, usd } from "../format"
 
 /** What `name` in a route means: a machine's name, former name or rental id. */
@@ -13,12 +13,16 @@ export const handle = (machine: Machine) => (machine.placeholder ? (machine.rent
 /** What it's called in a route that must survive a rename: its rental id, else its name. */
 export const stableName = (machine: Machine) => machine.rental_id ?? machine.name
 
-/** `gpus` cards `sku` as people read them, counted from two on: `RTX A4000`, `2× RTX 4090`. */
-export const cards = (sku: string, gpus?: number | null) => `${(gpus ?? 1) > 1 ? `${gpus}× ` : ""}${sku.replaceAll(/[-_]/g, " ").toUpperCase()}`
+/** `gpus` cards `sku` as people read them, counted from two on: `RTX A4000`, `2× RTX 4090`,
+ *  or `RTX PRO 6000 (Standard 2×)` when the Hub supplies a human-readable `displayName`. */
+export const cards = (sku: string, gpus?: number | null, displayName?: string | null) => {
+  const label = displayName?.trim() || sku.replaceAll(/[-_]/g, " ").toUpperCase()
+  return `${(gpus ?? 1) > 1 ? `${gpus}× ` : ""}${label}`
+}
 
 /** `Renting an RTX 4090…`, as Calcifer says a rental that its Hub hasn't named yet (`Machine.placeholder`). */
-export const rentingWords = (sku: string, gpus?: number | null) => {
-  const what = cards(sku, gpus)
+export const rentingWords = (sku: string, gpus?: number | null, displayName?: string | null) => {
+  const what = cards(sku, gpus, displayName)
   return `Renting ${/^\d+×/.test(what) ? "" : /^[AEFHILMNORSX8]/.test(what) ? "an " : "a "}${what}…`
 }
 
@@ -59,13 +63,13 @@ export function stateWords(machine: Machine, now: number): string {
   }
 }
 
-/** What a rental that's ending waits for, and that it still costs money. */
+/** What a rental that's ending waits for, and what it costs. Whether its Hub has the request, only `end_unconfirmed` says. */
 export const endingWords = (machine: Machine) =>
   machine.end_unconfirmed
-    ? `The Hub hasn't confirmed it has ended: ${machine.end_unconfirmed}`
+    ? machine.end_unconfirmed
     : machine.ending
       ? `Ending once this finishes: ${machine.ending}`
-      : "Costs money until the Hub confirms it has ended"
+      : ENDING_COSTS
 
 /** Why nothing runs on it, and what becomes of it (cl-977). */
 export function brokenWords(machine: Machine): string {
@@ -119,20 +123,31 @@ export function isMachineBusy(machine: Machine): boolean {
   return false
 }
 
-/** When an idle machine ends itself; omitted while actively running user jobs (Owner decision 2026-12-18). */
+/** Its runs, every computer's: Calcifer counts one it sent as running, but only the machine says which of those run and which wait (cl-1193). */
+export function runCounts(machine: Machine): { running: number; queued: number } {
+  const runs = machine.status?.runs
+  const others = machine.status?.others ?? []
+  const theirs = others.filter((other) => other.running).length
+  const total = machine.running + machine.queued
+  const running = (runs ? Math.min(total - others.length, runs.filter((held) => held.state === "running" && (!held.run || held.run.kind === "call")).length) : machine.running - theirs) + theirs
+  return { running, queued: total - running }
+}
+
+/** When an idle machine ends itself; omitted while actively running user jobs (Owner decision 2026-12-18), and once it ends or is broken,
+ *  which say themselves what becomes of it. */
 export function endsWords(machine: Machine, now: number): string {
-  if (machine.state !== "ending" && isMachineBusy(machine)) return ""
+  if (machine.state !== "ready" || machine.broken || isMachineBusy(machine)) return ""
   const deadline = machine.status?.idle_deadline_ms
   if (deadline != null) return deadline > now ? `Ends in ${span((deadline - now) / 1000)} if it stays idle` : "Ending now"
   return machine.status && machine.kind === "rental" ? "Ends 15 minutes after its last run" : ""
 }
 
-/** What keeps it up that is no job, as it says (cl-1193): `An SSH session is open`, `Kept up by a keepalive 2m ago`. */
+/** What keeps it up that is no job, as it says (cl-1193): `An SSH session is open`, `Kept running 2m ago`. */
 export function holdWords(machine: Machine, now: number): string[] {
   const status = machine.status
   if (!status || machine.state === "ended") return []
   const ssh = status.ssh_sessions ? [status.ssh_sessions === 1 ? "An SSH session is open" : `${status.ssh_sessions} SSH sessions are open`] : []
-  const kept = status.kept_alive_ms != null ? [`Kept up by a keepalive ${span((now - status.kept_alive_ms) / 1000)} ago`] : []
+  const kept = status.kept_alive_ms != null ? [`Kept running ${span((now - status.kept_alive_ms) / 1000)} ago`] : []
   return [...ssh, ...kept]
 }
 

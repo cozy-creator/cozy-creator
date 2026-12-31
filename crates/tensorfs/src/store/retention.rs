@@ -2,8 +2,8 @@
 //!
 //! - an in-process [`Hold`] (open checkpoint, writer, active operation) or durable worker lease
 //!   owned by [`super::StoreWriter`] (`leases/<id>.json`);
-//! - a header file a Writer wrote or `open(path)` opened, while that file still holds that header
-//!   (`files/<sha256 of the path>`);
+//! - a header file that `open(path)` opened (`files/<sha256 of the path>`), till that file is seen to
+//!   hold another or to be gone. One that can't be read, or whose disk is away, still roots it all;
 //! - a `local/` model ref.
 //!
 //! Everything else is cache. A use (`uses/<name>`: the digests it keeps, its mtime the last use)
@@ -80,20 +80,50 @@ impl Drop for Hold {
 struct FileRoot {
     path: PathBuf,
     header: ObjectRef,
+    /// The disk the file was on (`platform::durable::device`).
+    #[serde(default)]
+    disk: Option<u64>,
 }
 
-/// The header `root`'s file holds, when it still holds it; an unreadable file still holds it.
-fn file_header(root: &FileRoot) -> Option<Option<Header>> {
-    let kept = |e: io::Error| !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
-    match fs::metadata(&root.path) {
-        Ok(meta) if !meta.is_file() || meta.len() != root.header.length => None,
-        Ok(_) => match fs::read(&root.path) {
-            Ok(bytes) if ObjectRef::of(&bytes) == root.header => Some(Header::from_cbor(&bytes).ok()),
-            Ok(_) => None,
-            Err(e) => kept(e).then_some(None),
-        },
-        Err(e) => kept(e).then_some(None),
+/// What's seen of a `FileRoot`'s file.
+enum Seen {
+    Holds(Header),
+    /// It holds another header, or its disk is there and it isn't.
+    Gone,
+    /// It can't be read, or its disk is away.
+    CantTell,
+}
+
+impl FileRoot {
+    fn seen(&self) -> Seen {
+        match fs::metadata(&self.path) {
+            Ok(meta) if !meta.is_file() || meta.len() != self.header.length => Seen::Gone,
+            Ok(_) => match fs::read(&self.path) {
+                Ok(bytes) if ObjectRef::of(&bytes) == self.header => Header::from_cbor(&bytes).map_or(Seen::CantTell, Seen::Holds),
+                Ok(_) => Seen::Gone,
+                Err(_) => Seen::CantTell,
+            },
+            Err(e) if absent(&e) && self.disk_is_there() => Seen::Gone,
+            Err(_) => Seen::CantTell,
+        }
     }
+
+    /// Whether what's left of the file's path is on the disk it was on. Of a drive that's away, that's the folder it was mounted on, or
+    /// one above it.
+    fn disk_is_there(&self) -> bool {
+        for folder in self.path.ancestors().skip(1) {
+            match platform::durable::device(folder).map_err(io::Error::from) {
+                Ok(disk) => return self.disk == Some(disk),
+                Err(e) if absent(&e) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+}
+
+fn absent(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
 
 /// What the use at `path` keeps (None when absent). Uses aren't flushed, so a power loss may leave one empty, which in an encrypted
@@ -180,13 +210,15 @@ impl Store {
         marked.iter().filter_map(|path| path.file_name()?.to_str().map(str::to_owned)).collect()
     }
 
-    /// Roots `header` while the file at `path` (absolute) holds it: one record per path, so saving
-    /// another header there replaces it.
+    /// Roots `header`, and all it names, till the file at `path` is seen not to hold it any more: one record per path, so opening
+    /// another header there replaces it. The header is put here too: it says what to keep while the file can't be read.
     pub fn root_file(&self, path: &Path, header: &ObjectRef) -> Result<()> {
         let path = platform::durable::canonical(path).map_err(|e| fail("resolve", path)(e.into()))?;
         let id = ObjectRef::of(path.as_os_str().as_encoded_bytes()).sha256;
         let record = self.root.join("files").join(id);
-        let root = FileRoot { path, header: header.clone() };
+        let _kept = self.put_file_pinned(&path, Some(header))?;
+        let disk = platform::durable::device(&path).map_err(|e| fail("stat", &path)(e.into()))?;
+        let root = FileRoot { path, header: header.clone(), disk: Some(disk) };
         let bytes = serde_json::to_vec(&root).map_err(|e| invalid(&record, e))?;
         let _gc = self.gc_read();
         self.commit(&record, &bytes, true)
@@ -214,17 +246,19 @@ impl Store {
         for record in list(&self.root.join("files"))? {
             let bytes = fs::read(&record).map_err(fail("read", &record))?;
             let file: FileRoot = serde_json::from_slice(&bytes).map_err(|e| invalid(&record, e))?;
-            match file_header(&file) {
-                Some(header) => {
-                    header.iter().flat_map(Header::objects).for_each(|o| root(o.sha256.clone(), 0));
-                    root(file.header.sha256.clone(), 0);
-                    // A header file inside a snapshot keeps its folder.
-                    if let Ok(inside) = file.path.strip_prefix(self.root.join("snapshots")) {
-                        inside.iter().next().and_then(|n| n.to_str()).into_iter().for_each(|n| root(n.to_owned(), 0));
+            match file.seen() {
+                Seen::Holds(header) => header.objects().chain([&file.header]).for_each(|o| root(o.sha256.clone(), 0)),
+                Seen::CantTell => self.closure(&file.header)?.into_iter().for_each(|o| root(o.sha256, 0)),
+                Seen::Gone => {
+                    if reap {
+                        self.remove_record(&record)?;
                     }
+                    continue;
                 }
-                None if reap => drop(self.remove_record(&record)?),
-                None => {}
+            }
+            // A header file inside a snapshot keeps its folder.
+            if let Ok(inside) = file.path.strip_prefix(self.root.join("snapshots")) {
+                inside.iter().next().and_then(|n| n.to_str()).into_iter().for_each(|n| root(n.to_owned(), 0));
             }
         }
         for model in self.refs()?.iter().filter(|r| local(r) && removed_ref.is_none_or(|name| !r.name.eq_ignore_ascii_case(name))) {
@@ -575,7 +609,7 @@ mod tests {
         let obj = store.put_bytes(b"pinned-payload").unwrap();
 
         let missing_header = dir.path().join("vanished.cozytensors");
-        fs::write(&missing_header, b"placeholder").unwrap();
+        fs::write(&missing_header, b"pinned-payload").unwrap();
         store.root_file(&missing_header, &obj).unwrap();
         fs::remove_file(&missing_header).unwrap();
         assert_eq!(list(&store.root().join("files")).unwrap().len(), 1);
@@ -642,6 +676,46 @@ mod tests {
             assert!(free < kept_from_models(total), "{total} {free}");
             assert_eq!(free >= super::super::kept_from_files(total), takes, "{total} {free}");
         }
+    }
+
+    /// A model that's only here is kept by its name and its list. One of them that can't be read says nothing of its weights: nothing is
+    /// deleted then.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_models_weights_stay_when_its_name_or_its_list_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        let weights = store.put_bytes(b"weights").unwrap();
+        let header = crate::format::Header::new(vec![weights.clone()], None, vec![], Default::default()).unwrap();
+        let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let tree = store.put_tree(&crate::format::Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
+        store.update_ref("local/mine", |_| {
+            let mut model = Model::new("local/mine");
+            model.set_lane("1.0.0", "bf16", tree.clone());
+            Some(model)
+        }).unwrap();
+        let clean = || store.collect_garbage(u64::MAX, Duration::ZERO);
+        clean().unwrap();
+        assert!(store.holds(&weights));
+
+        let (names, aside) = (store.root().join("refs").join("local"), dir.path().join("aside"));
+        fs::rename(&names, &aside).unwrap();
+        std::os::unix::fs::symlink(&names, &names).unwrap();
+        assert!(clean().is_err());
+        assert!(store.holds(&weights), "its name can't be read");
+        fs::rename(&names, dir.path().join("loop")).unwrap();
+        fs::rename(&aside, &names).unwrap();
+
+        // A folder opens like a file and fails at its first byte.
+        let list = store.path(&tree).unwrap();
+        fs::rename(&list, &aside).unwrap();
+        fs::create_dir(&list).unwrap();
+        assert!(clean().is_err());
+        assert!(store.holds(&weights), "its list can't be read");
+        fs::remove_dir(&list).unwrap();
+        fs::rename(&aside, &list).unwrap();
+        clean().unwrap();
+        assert!(store.holds(&weights));
     }
 
     #[test]

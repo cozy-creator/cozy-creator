@@ -20,6 +20,8 @@ pub(super) struct FakeMount {
     /// Its unmount waits for this. The view stays, unless `gone_first`: then what served it hasn't ended, which is an error the first time.
     held_up: Arc<Mutex<()>>,
     gone_first: Arc<AtomicBool>,
+    /// What its keeper was told: the end of its maximum, and what holds it. A `reauth` says that nothing does.
+    told: Arc<Mutex<Vec<(Option<i64>, u8)>>>,
 }
 
 impl MountHandle for FakeMount {
@@ -62,9 +64,10 @@ impl MountHandle for FakeMount {
     fn touch(
         &self,
         _idle_deadline_ms: Option<i64>,
-        _hard_deadline_ms: Option<i64>,
-        _held: u8,
+        hard_deadline_ms: Option<i64>,
+        held: u8,
     ) -> project_mount::Result<()> {
+        self.told.lock().unwrap().push((hard_deadline_ms, held));
         Ok(())
     }
 
@@ -72,8 +75,9 @@ impl MountHandle for FakeMount {
         &self,
         _idle_timeout_s: u64,
         _idle_deadline_ms: Option<i64>,
-        _hard_deadline_ms: Option<i64>,
+        hard_deadline_ms: Option<i64>,
     ) -> project_mount::Result<()> {
+        self.told.lock().unwrap().push((hard_deadline_ms, 0));
         Ok(())
     }
 }
@@ -148,6 +152,7 @@ pub(super) fn hold(api: &Api, root: &FsPath, view: &FsPath, keybag: Keybag, secr
         detached: Arc::new(AtomicBool::new(false)),
         held_up: Arc::default(),
         gone_first: Arc::default(),
+        told: Arc::default(),
     };
     ROOTS.lock().unwrap().insert(view.to_owned(), root.to_owned());
     RUNTIMES.lock().unwrap().insert(root.to_owned(), (runtime.clone(), outside(&runtime)));
@@ -454,6 +459,93 @@ async fn a_lock_goes_on_past_a_request_that_waits() {
     assert_eq!(changed.unwrap_or_else(|refused| panic!("{refused:?}")).vault.state, "locked");
     assert!(began.elapsed() > LOCK_DRAIN && began.elapsed() < LOCK_FORCE && !vault.mount.forced_end.load(Ordering::Acquire), "{:?}", began.elapsed());
     asks.await.unwrap();
+}
+
+/// A project that nothing else holds stays open till a request to it is answered (cl-1915), and a lock goes past that request at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_lock_goes_past_a_request_that_keeps_its_project_open() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "answers", "secret-passphrase-answers");
+    let open = || api.projects.now_open().iter().any(|project| project.id == vault.id);
+    let (asked, answer) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    let (asks, waits) = (asked.clone(), answer.clone());
+    let route = axum::Router::new()
+        .route("/v1/projects/{id}/slow", axum::routing::get(move || async move { asks.notify_one(); waits.notified().await; "said" }))
+        .route_layer(axum::middleware::from_fn_with_state(api.clone(), super::super::keyed::answered));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/projects/{}/slow", listener.local_addr().unwrap(), vault.id);
+    let served = tokio::spawn(async move { axum::serve(listener, route).await });
+    assert!(!open());
+    let slow = tokio::spawn(async move { reqwest::get(url).await.unwrap().text().await.unwrap() });
+    asked.notified().await;
+    assert!(open(), "it's open while the request is answered");
+    let began = Instant::now();
+    let changed = operated(&api, &vault, "lock", None).and_then(|changed| tokio::task::block_in_place(|| once_locked(&vault.root, changed)));
+    assert_eq!(changed.unwrap_or_else(|refused| panic!("{refused:?}")).vault.state, "locked");
+    assert!(began.elapsed() < LOCK_DRAIN / 2 && !vault.mount.forced_end.load(Ordering::Acquire), "{:?}", began.elapsed());
+    assert!(!open() && !slow.is_finished());
+    answer.notify_one();
+    assert_eq!(slow.await.unwrap(), "said");
+    served.abort();
+}
+
+/// After an update a project is read from another build's rows. What a lock writes down of the work it ends needs nothing of the document, which
+/// takes seconds to read in a large project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_never_reads_the_document() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "unread", "secret-passphrase-unread");
+    let at = vault.mount.view.join(db::DB);
+    let read = || db::DECODED.lock().unwrap().iter().filter(|its| **its == at).count();
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    project.folder.document().unwrap();
+    assert!(read() > 0);
+    drop(project);
+    while api.projects.now_open().iter().any(|project| project.id == vault.id) { tokio::time::sleep(Duration::from_millis(20)).await; }
+    let theirs = "UPDATE meta SET value = json_set(value, '$.by', substr(json_extract(value, '$.by'), 1, 17) || 'another build') WHERE key = 'rows_at'";
+    assert_eq!(rusqlite::Connection::open(&at).unwrap().execute(theirs, []).unwrap(), 1);
+    let before = read();
+    let _open = api.projects.open(&api, &vault.root).unwrap();
+    let changed = operated(&api, &vault, "lock", None).and_then(|changed| tokio::task::block_in_place(|| once_locked(&vault.root, changed)));
+    assert_eq!(changed.unwrap_or_else(|refused| panic!("{refused:?}")).vault.state, "locked");
+    assert_eq!(read(), before);
+}
+
+/// A run that a lock ended may land only once the lock has the project, as in a large one: the walk ends then, as the lock waits for that, and the
+/// landing stays owed to the next one (cl-1940).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_walk_ends_as_a_lock_has_its_project() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "walks", "one");
+    clocks_off(&vault.root);
+    let (run, number, driving) = insert_active_here_run(&api, &vault);
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    super::super::chat_tests::make(&api, &project, serde_json::json!({"name": "shot", "exact": true, "kind": "image", "tool": "qwen-image-2/image", "fields": {"prompt": "A fox"}})).await;
+    let key = format!("idem-{}", run.as_str());
+    let pending = super::super::folder::Pending {
+        kind: "image".into(), job: key.clone(), ask: String::new(), asset: "shot".into(), version: super::super::folder::Version { id: key.clone(), number: 1, ..Default::default() }, run: number,
+        take: None, words: None, target: Default::default(), stopped: false, box_id: String::new(),
+    };
+    project.folder.update_walk(|walk| drop(walk.pending.insert(key.clone(), pending))).unwrap();
+    super::super::walk_under(&api, &project, &mut project.walking.lock().unwrap());
+    while !project.jobs.board().jobs.iter().any(|job| job.asset == "shot") { tokio::time::sleep(Duration::from_millis(10)).await; }
+
+    let ended = tokio::task::block_in_place(|| {
+        let turn = transition(&api, &vault.root, Closing::Closes, Instant::now() + LOCK_DRAIN).unwrap_or_else(|why| panic!("{why:?}"));
+        let store = api.projects.transition_store(&api, &vault.id, &turn).unwrap();
+        let outcome = api::machine::Outcome { status: "canceled".into(), ..Default::default() };
+        api.calcifer.publish(&run, store.settle(run.as_str(), &outcome, 1).unwrap());
+        drop(driving);
+        stirred_until(Instant::now() + LOCK_DRAIN / 2, || project.walking.try_lock().is_ok_and(|walking| !*walking))
+    });
+    assert!(ended, "the walk goes on under a lock that waits for its end");
+    assert!(project.folder.walk_now().unwrap().pending.contains_key(&key));
 }
 
 /// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.
@@ -2164,6 +2256,83 @@ async fn mount_record_has_zero_keys_and_adopted_session_requires_reauth_for_key_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlocking_an_open_project_again_keeps_the_times_it_was_opened_with() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "keeps-its-times", "a passphrase of some length");
+    clocks_off(&vault.root);
+    let unlock = |idle, maximum| {
+        let mut ask = VaultAsk { action: "unlock".into(), passphrase: Some(vault.passphrase.clone()), recovery_secret: None, idle_timeout_s: idle, max_duration_s: maximum };
+        tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).unwrap();
+    };
+    let times = || { let session = held(&vault.root).unwrap(); let session = session.lock().unwrap(); (session.idle, session.maximum, session.began_ms) };
+    unlock(Some(300), Some(3600));
+
+    // Opened 50 minutes ago and in use since, and Calcifer restarted: it no longer has the secret, and work waits for a machine.
+    let opened = super::super::now_ms() - 50 * 60_000;
+    let ends = {
+        let session = held(&vault.root).unwrap();
+        let mut session = session.lock().unwrap();
+        session.began_ms = opened;
+        session.timer = SessionTimer::restore(SessionPolicy { idle_seconds: Some(300), maximum_seconds: Some(3600) }, ms_to_system_time(opened), SystemTime::now());
+        session.timer.hold(Hold::Waiting);
+        session.secret = None;
+        session.timer.deadline().unwrap()
+    };
+    unlock(None, None);
+    assert_eq!(times(), (300, 3600, opened));
+    {
+        let session = held(&vault.root).unwrap();
+        let session = session.lock().unwrap();
+        assert!(session.secret.is_some() && session.timer.held() == Hold::Waiting);
+        assert!(session.timer.deadline().unwrap() < ends + Duration::from_secs(5), "its hour began anew");
+    }
+
+    // A render goes on past its maximum. Its keeper is never told of a maximum that has passed with nothing at work: that ends the project.
+    unlock(Some(300), Some(1));
+    held(&vault.root).unwrap().lock().unwrap().timer.hold(Hold::Working);
+    let (_, _, began) = times();
+    std::thread::sleep(Duration::from_millis(1100));
+    for (idle, now) in [(None, 300), (Some(600), 600)] {
+        vault.mount.told.lock().unwrap().clear();
+        unlock(idle, None);
+        assert_eq!(times(), (now, 1, began));
+        let told = vault.mount.told.lock().unwrap().clone();
+        assert!(told.last() == Some(&(Some(began + 1000), 2)) && told.iter().all(|(end, held)| end.is_none() || *held == 2), "{told:?}");
+        assert!(held(&vault.root).unwrap().lock().unwrap().timer.held() == Hold::Working && status(&vault.root).state == "unlocked");
+    }
+
+    unlock(Some(300), Some(3600));
+    // What another key opens it with: its own times unless named, counted from its opening, and none if they're over by then.
+    {
+        let session = held(&vault.root).unwrap();
+        let mut session = session.lock().unwrap();
+        let ask = |idle_timeout_s, max_duration_s| VaultAsk { action: "rotate".into(), passphrase: None, recovery_secret: None, idle_timeout_s, max_duration_s };
+        let now = super::super::now_ms();
+        (session.began_ms, session.timer) = (now - 50 * 60_000, timer(300, 3600));
+        let kept = Times::of(Some(&session), &ask(None, None));
+        assert_eq!((kept.idle, kept.maximum, kept.began_ms, kept.over()), (300, 3600, Some(session.began_ms), false));
+        let left = kept.timer(now).deadline().unwrap().duration_since(SystemTime::now()).unwrap();
+        assert!(left <= Duration::from_secs(300));
+        assert!(Times { began_ms: Some(now - 70 * 60_000), ..kept }.over());
+        let named = Times::of(Some(&session), &ask(Some(900), Some(0)));
+        assert_eq!((named.idle, named.maximum, named.began_ms, named.over()), (900, 0, None, false));
+        let shut = Times::of(None, &ask(None, None));
+        assert_eq!((shut.idle, shut.maximum, shut.began_ms), (DEFAULT_IDLE, 0, None));
+        (session.began_ms, session.timer) = (now, timer(300, 3600));
+    }
+
+    // Out of a lock it's opened anew, and its limits stay. Times that are named count from then on.
+    held(&vault.root).unwrap().lock().unwrap().closing = true;
+    unlock(None, None);
+    let (idle, maximum, began) = times();
+    assert!((idle, maximum) == (300, 3600) && began > opened);
+    unlock(Some(900), Some(0));
+    assert_eq!((times().0, times().1), (900, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retire_orphaned_views_skips_live_supervisor_lock_and_retires_dead_ones() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
@@ -2386,7 +2555,7 @@ async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_deta
     assert!(detached_mount.end().is_err(), "DetachedMount::end must refuse");
 }
 
-fn rental(name: &str, address: &str, server: &engine::in_process::SealedVaultWorkerServer, key: PathBuf) -> crate::store::MachineRow {
+fn rental(name: &str, address: &str, server: &cozy_runtime::in_process::SealedVaultWorkerServer, key: PathBuf) -> crate::store::MachineRow {
     crate::store::MachineRow {
         name: name.into(),
         kind: api::calcifer::MachineKind::Rental,
@@ -2470,7 +2639,7 @@ async fn a_machine_locks_a_project_once_this_computer_has_disconnected() {
     let key = MlDsa65Keypair::from_seed(&[0x5a; 32]).unwrap();
     crate::machines::write_key(&key_path, &key).unwrap();
     let there = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let server = cozy_runtime::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
     let way = Way::to(server.address()).await;
     let row = rental("rental-away", &way.address, &server, key_path);
     api.calcifer.store().put_machine(&row).unwrap();
@@ -2557,7 +2726,7 @@ async fn a_rental_out_of_reach_ends_the_run_of_a_locked_project() {
     let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5c; 32]).unwrap();
     crate::machines::write_key(&key_path, &key).unwrap();
     let there = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let server = cozy_runtime::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
     let way = Way::to(server.address()).await;
     let row = rental("rental-out", &way.address, &server, key_path);
     api.calcifer.store().put_machine(&row).unwrap();
@@ -2590,7 +2759,7 @@ async fn a_rental_out_of_reach_ends_the_run_of_a_locked_project() {
 /// A computer that was joined to this one.
 struct Desk {
     name: &'static str,
-    server: engine::in_process::SealedVaultWorkerServer,
+    server: cozy_runtime::in_process::SealedVaultWorkerServer,
     key: api::machine::capability::MlDsa65Keypair,
     there: tempfile::TempDir,
 }
@@ -2599,7 +2768,7 @@ impl Desk {
     async fn start(name: &'static str) -> Self {
         let there = tempfile::tempdir().unwrap();
         let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5d; 32]).unwrap();
-        let server = engine::in_process::SealedVaultWorkerServer::start_joined(there.path(), vec![key.verifying_key()]).await.unwrap();
+        let server = cozy_runtime::in_process::SealedVaultWorkerServer::start_joined(there.path(), vec![key.verifying_key()]).await.unwrap();
         Self { name, server, key, there }
     }
 
@@ -2636,6 +2805,283 @@ impl Desk {
         }).unwrap();
         run
     }
+}
+
+/// A rental that stays the same machine is known from its first answer on. In its place another one gets nothing, whatever it says. One that
+/// doesn't stay the same is followed as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rental_that_is_another_machine_gets_nothing() {
+    use cozy_runtime::in_process::SealedVaultWorkerServer as Server;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let mine = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5e; 32]).unwrap();
+    let key_path = temp.path().join("rented-key.pem");
+    crate::machines::write_key(&key_path, &mine).unwrap();
+    let folders: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let is_now = |name: &str, server: &Server| {
+        api.calcifer.store().put_machine(&rental(name, server.address(), server, key_path.clone())).unwrap();
+        api.calcifer.link(name).unwrap().unwrap()
+    };
+    let refused = |answer: Result<(), crate::link::LinkError>| matches!(answer, Err(crate::link::LinkError::Refused { code, .. }) if code == "another_machine");
+    let asks = async |link: crate::link::Link| link.status().await.map(drop);
+
+    let first = Server::start_hosted(folders[0].path(), [1; 32], vec![mine.verifying_key()]).await.unwrap();
+    asks(is_now("rented", &first)).await.unwrap();
+    // On another host, with another certificate of the same key.
+    let moved = Server::start_hosted(folders[1].path(), [1; 32], vec![mine.verifying_key()]).await.unwrap();
+    assert_ne!(moved.cert_pin(), first.cert_pin());
+    asks(is_now("rented", &moved)).await.unwrap();
+
+    // Another machine, one of our own kind and one that says nothing of itself.
+    let false_one = Server::start_hosted(folders[2].path(), [2; 32], vec![mine.verifying_key()]).await.unwrap();
+    assert!(refused(asks(is_now("rented", &false_one)).await));
+    let silent = Server::start(folders[3].path(), vec![mine.verifying_key()]).await.unwrap();
+    assert!(refused(asks(is_now("rented", &silent)).await));
+    asks(is_now("rented", &moved)).await.unwrap();
+
+    // A rental that never said that it stays the same, started anew.
+    asks(is_now("elsewhere", &silent)).await.unwrap();
+    let again = tempfile::tempdir().unwrap();
+    let again = Server::start(again.path(), vec![mine.verifying_key()]).await.unwrap();
+    asks(is_now("elsewhere", &again)).await.unwrap();
+
+    // One that is met while it starts is known all the same.
+    let starting = Server::start_hosted(folders[4].path(), [4; 32], vec![mine.verifying_key()]).await.unwrap();
+    let (address, booting) = Server::booting(folders[4].path(), [4; 32]).unwrap();
+    api.calcifer.store().put_machine(&rental("starting", &address, &starting, key_path.clone())).unwrap();
+    let link = api.calcifer.link("starting").unwrap().unwrap();
+    assert!(link.status().await.unwrap().booting.is_some());
+    let rented = crate::hosted::Rented { id: "r-starting".into(), home: api.machines.hubs.home().clone() };
+    assert_eq!(rented.known().unwrap(), Some(hex::encode(starting.spki_id())));
+    booting.abort();
+    api.machines.close();
+}
+
+/// What each project opens its files on rentals with. One from before gets its secret as it's opened, and keeps it. The same folder on another
+/// computer is the same project with the same secret; a copy beside it is another one, with its own. An encrypted project has none here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_has_one_secret_of_its_own() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let (id, root) = (project.id.clone(), project.root.clone());
+    let kept = |root: &FsPath, id: &str| db::store_secret(&db::connect(&root.join(db::DB), true).unwrap(), id).unwrap().map(|secret| hex::encode(*secret));
+    project.folder.journal_write(|tx| Ok(tx.execute("DELETE FROM meta WHERE key = 'store_secret'", [])?)).unwrap();
+    super::super::stop(&api, &project).unwrap();
+    drop(project);
+    assert_eq!(kept(&root, &id), None);
+
+    let opened = api.projects.open(&api, &root).unwrap();
+    let has = opened.located().store.unwrap().unwrap();
+    let given = kept(&root, &id);
+    assert!(given.is_some());
+    super::super::stop(&api, &opened).unwrap();
+    drop(opened);
+    let [elsewhere, beside] = ["elsewhere", "beside"].map(|name| temp.path().join(name).join("project"));
+    for copy in [&elsewhere, &beside] {
+        fs::create_dir_all(copy).unwrap();
+        db::connect(&root.join(db::DB), true).unwrap().execute("VACUUM INTO ?1", [copy.join(db::DB).to_str().unwrap()]).unwrap();
+    }
+    let again = api.projects.open(&api, &root).unwrap();
+    assert_eq!((kept(&root, &id), again.located().store.unwrap().unwrap()), (given.clone(), has.clone()));
+
+    let other = make_api(&temp.path().join("another-computer"));
+    let there = other.projects.open(&other, &elsewhere).unwrap();
+    assert_eq!((&there.id, there.located().store.unwrap().unwrap()), (&id, has.clone()));
+    let copied = api.projects.open(&api, &beside).unwrap();
+    assert_ne!(copied.id, id);
+    assert_ne!(copied.located().store.unwrap().unwrap(), has);
+    assert!(kept(&beside, &copied.id).is_some_and(|own| Some(own) != given));
+
+    let vault = open_test_vault(&api, temp.path(), "encrypted", "pass-of-its-own");
+    let encrypted = api.projects.open(&api, &vault.root).unwrap();
+    assert!(encrypted.located().store.is_none());
+    assert!(encrypted.folder.journal_read(|conn| db::store_secret(conn, &encrypted.id)).unwrap().is_none());
+}
+
+/// A secret that can't be read is never made anew. The project opens and works; to a machine that keeps projects nothing of it is sent, and it
+/// says why, until the secret can be read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_without_its_key_sends_nothing_to_a_machine_that_keeps_projects() {
+    use cozy_runtime::in_process::SealedVaultWorkerServer as Server;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let (id, root) = (project.id.clone(), project.root.clone());
+    let spelled = || -> String { db::connect(&root.join(db::DB), true).unwrap().query_row("SELECT value FROM meta WHERE key = 'store_secret'", [], |row| row.get(0)).unwrap() };
+    let whole = spelled();
+    let becomes = |project: &super::super::Project, value: &str| project.folder.journal_write(|tx| Ok(tx.execute("UPDATE meta SET value = ?1 WHERE key = 'store_secret'", [value])?)).unwrap();
+    let damaged = format!("{id} not hex");
+    becomes(&project, &damaged);
+    super::super::stop(&api, &project).unwrap();
+    drop(project);
+
+    let project = api.projects.open(&api, &root).unwrap();
+    assert!(project.located().store.unwrap().unwrap_err().contains("secret"));
+    assert_eq!(spelled(), damaged, "it isn't made anew");
+
+    let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5e; 32]).unwrap();
+    let key_path = temp.path().join("rented-key.pem");
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let (keeps, ordinary) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let server = Server::start_hosted(keeps.path(), [1; 32], vec![key.verifying_key()]).await.unwrap();
+    let plain = Server::start(ordinary.path(), vec![key.verifying_key()]).await.unwrap();
+    for (name, server) in [("keeps", &server), ("plain", &plain)] {
+        api.calcifer.store().put_machine(&rental(name, server.address(), server, key_path.clone())).unwrap();
+        follow(&api, name).await;
+    }
+    let asks = async |name: &str| {
+        let link = api.calcifer.link(name).unwrap().unwrap();
+        let link = crate::private_io::existing_run_link(&project.located(), name, &link).await.unwrap();
+        link.cancel(&crate::store::Sent::for_test("a-run-it-never-had")).await.map(drop)
+    };
+    let refused = asks("keeps").await;
+    assert!(matches!(&refused, Err(crate::link::LinkError::Refused { code, message, .. }) if code == "project_key_missing" && message.contains("secret")), "{refused:?}");
+    assert_eq!(server.open_scopes(), Vec::<String>::new());
+    // One that keeps none is asked as ever.
+    let ordinary = asks("plain").await;
+    assert!(!matches!(&ordinary, Err(crate::link::LinkError::Refused { code, .. }) if code == "project_key_missing"), "{ordinary:?}");
+
+    becomes(&project, &whole);
+    let answered = asks("keeps").await;
+    assert!(!matches!(&answered, Err(crate::link::LinkError::Refused { code, .. }) if code == "project_key_missing"), "{answered:?}");
+    assert_eq!(server.open_scopes().len(), 1);
+    api.machines.close();
+}
+
+/// What a project has on a rental that keeps projects opens again wherever that runs, and only by the project: its secret isn't on the
+/// machine, nor what was made there in the clear, and a copy of the project has another one. It closes as this computer goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rental_keeps_a_project_that_only_the_project_opens() {
+    use cozy_runtime::in_process::SealedVaultWorkerServer as Server;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5e; 32]).unwrap();
+    let key_path = temp.path().join("rented-key.pem");
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let there = tempfile::tempdir().unwrap();
+    // Followed as Cozy does it: without that nobody is there, and what was opened closes again.
+    let is_now = async |server: &Server, name: &str| {
+        api.calcifer.store().put_machine(&rental(name, server.address(), server, key_path.clone())).unwrap();
+        follow(&api, name).await;
+        api.calcifer.link(name).unwrap().unwrap()
+    };
+    let opens = async |link: &crate::link::Link, project: &Arc<super::super::Project>| {
+        let link = crate::private_io::existing_run_link(&project.located(), "rented", link).await.unwrap();
+        link.cancel(&crate::store::Sent::for_test("a-run-it-never-had")).await.map(drop)
+    };
+    let holds = |what: &[u8]| {
+        let (mut folders, mut found) = (vec![there.path().to_owned()], vec![]);
+        while let Some(folder) = folders.pop() {
+            for path in fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()) {
+                match path.is_dir() {
+                    true => folders.push(path),
+                    false if fs::read(&path).is_ok_and(|bytes| bytes.windows(what.len()).any(|part| part == what)) => found.push(path),
+                    false => {}
+                }
+            }
+        }
+        found
+    };
+
+    let server = Server::start_hosted(there.path(), [1; 32], vec![key.verifying_key()]).await.unwrap();
+    let link = is_now(&server, "rented").await;
+    opens(&link, &project).await.unwrap();
+    let [scope] = &server.open_scopes()[..] else { panic!("{:?}", server.open_scopes()) };
+    assert!(scope.starts_with("project:"));
+    let made = &b"what was made for the project"[..];
+    server.over_in(scope, &key.verifying_key(), "a-run", Some(("latents", made))).unwrap();
+
+    // Its secret and its key are nowhere on the machine, and neither is what was made.
+    let db = project.root.join(db::DB);
+    let secret = db::store_secret(&db::connect(&db, true).unwrap(), &project.id).unwrap().unwrap();
+    let root = project.located().store.unwrap().unwrap();
+    let (_, opens_with) = root.0.derive_scope(&server.spki_id()).unwrap();
+    for hidden in [&secret[..], hex::encode(*secret).as_bytes(), root.0.as_bytes(), opens_with.as_bytes(), hex::encode(opens_with.as_bytes()).as_bytes(), made] {
+        assert_eq!(holds(hidden), Vec::<PathBuf>::new());
+    }
+    assert!(!format!("{:?}", project.located()).contains(&hex::encode(*secret)[..16]));
+
+    // A copy has its own, and gets nothing of this one's.
+    let copy = temp.path().join("copy");
+    fs::create_dir(&copy).unwrap();
+    db::connect(&db, true).unwrap().execute("VACUUM INTO ?1", [copy.join(db::DB).to_str().unwrap()]).unwrap();
+    // It's in one row, and in nothing that a sync sends.
+    let rest = temp.path().join("without.db");
+    fs::copy(copy.join(db::DB), &rest).unwrap();
+    rusqlite::Connection::open(&rest).unwrap().execute_batch("DELETE FROM meta WHERE key = 'store_secret'; VACUUM;").unwrap();
+    let hidden = hex::encode(*secret);
+    let has = |path: &FsPath| fs::read(path).unwrap().windows(hidden.len()).any(|part| part == hidden.as_bytes());
+    assert!(has(&copy.join(db::DB)) && !has(&rest));
+    let copied = api.projects.open(&api, &copy).unwrap();
+    assert_ne!(copied.id, project.id);
+    assert_ne!(*db::store_secret(&db::connect(&copy.join(db::DB), true).unwrap(), &copied.id).unwrap().unwrap(), *secret);
+    opens(&link, &copied).await.unwrap();
+    assert_eq!(server.open_scopes().len(), 2);
+    assert_ne!(copied.located().store.unwrap().unwrap().0.scope_id(&server.spki_id()).unwrap(), *scope);
+
+    // The machine starts on another host with the same folders: closed, until the project opens it.
+    let scope = scope.clone();
+    api.machines.ended("rented", "it moved");
+    drop(server);
+    let server = Server::start_hosted(there.path(), [1; 32], vec![key.verifying_key()]).await.unwrap();
+    assert_eq!(server.open_scopes(), Vec::<String>::new());
+    let link = is_now(&server, "moved").await;
+    opens(&link, &project).await.unwrap();
+    assert_eq!(server.open_scopes(), [scope]);
+    // What was made is there still.
+    let link = crate::private_io::existing_run_link(&project.located(), "moved", &link).await.unwrap();
+    assert_eq!(link.held(&api::ids::Digest::of(made), made.len() as u64).await.unwrap(), made.len() as u64);
+    api.machines.close();
+}
+
+/// What belongs to no project is kept on such a rental as a project is: its runs' files are in memory, it closes as this computer goes, and
+/// only this computer opens it again. But it isn't counted among the projects that are locked there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_belongs_to_no_project_is_no_locked_project() {
+    use cozy_runtime::in_process::SealedVaultWorkerServer as Server;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5e; 32]).unwrap();
+    let key_path = temp.path().join("rented-key.pem");
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let server = Server::start_hosted(there.path(), [1; 32], vec![key.verifying_key()]).await.unwrap();
+    let way = Way::to(server.address()).await;
+    let row = rental("rented", &way.address, &server, key_path);
+    api.calcifer.store().put_machine(&row).unwrap();
+    follow(&api, "rented").await;
+    let link = api.calcifer.link("rented").unwrap().unwrap();
+    let of_project = crate::private_io::existing_run_link(&project.located(), "rented", &link).await.unwrap();
+    let opens = async |link: &crate::link::Link| link.cancel(&crate::store::Sent::for_test("a-run-it-never-had")).await.map(drop);
+
+    opens(&link).await.unwrap();
+    let [none] = &server.open_scopes()[..] else { panic!("{:?}", server.open_scopes()) };
+    assert!(none.starts_with(project_vault::wrap::NO_PROJECT), "{none}");
+    let files = server.run_root(none).unwrap();
+    assert!(files.starts_with("/dev/shm") && files.is_dir(), "{}", files.display());
+    opens(&of_project).await.unwrap();
+    assert_eq!(server.open_scopes().len(), 2);
+
+    // This computer goes and comes back: both have closed, and it's told of the project alone.
+    way.cut(true);
+    for _ in 0..1000 {
+        if server.open_scopes().is_empty() { break; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(server.open_scopes(), Vec::<String>::new());
+    assert!(!files.exists());
+    let frame = link.status().await.unwrap();
+    assert_eq!(frame.vault_scopes.iter().filter(|scope| scope.locked).count(), 2);
+    api.machines.observe("rented", frame);
+    assert_eq!(api.machines.picture(&row).unwrap().status.unwrap().locked_projects, 1);
+    opens(&link).await.unwrap();
+    assert_eq!(server.open_scopes(), [none.clone()]);
+    api.machines.close();
 }
 
 /// Before an ordinary project is deleted, its settings can name the joined computers that have runs of it, left ones too: those stay there.
@@ -2925,7 +3371,7 @@ async fn a_list_that_failed_is_sent_again() {
     let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5b; 32]).unwrap();
     crate::machines::write_key(&key_path, &key).unwrap();
     let there = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let server = cozy_runtime::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
     let way = Way::to(server.address()).await;
     let row = rental("rental-lists", &way.address, &server, key_path);
     api.calcifer.store().put_machine(&row).unwrap();
@@ -3017,7 +3463,7 @@ async fn the_first_warm_run_adds_to_the_machines_warm_set() {
     let key = MlDsa65Keypair::from_seed(&[0x5b; 32]).unwrap();
     crate::machines::write_key(&key_path, &key).unwrap();
     let there = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let server = cozy_runtime::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
     let store = api.calcifer.maintenance_store();
     store.put_machine(&rental("rental-warm", server.address(), &server, key_path)).unwrap();
 
@@ -3069,7 +3515,7 @@ async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
     crate::machines::write_key(&key_path, &signing_key).unwrap();
 
     let server_dir = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(
+    let server = cozy_runtime::in_process::SealedVaultWorkerServer::start(
         server_dir.path(),
         vec![signing_key.verifying_key()],
     )
@@ -3313,7 +3759,7 @@ async fn adopted_session_rehydrates_remote_scope_sync_and_revokes_remote_on_lock
     crate::machines::write_key(&key_path, &signing_key).unwrap();
 
     let server_dir = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(
+    let server = cozy_runtime::in_process::SealedVaultWorkerServer::start(
         server_dir.path(),
         vec![signing_key.verifying_key()],
     )

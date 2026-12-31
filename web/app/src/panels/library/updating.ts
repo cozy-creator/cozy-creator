@@ -3,7 +3,9 @@ import { useEffect } from "react"
 import type { CozyUpdated, Run } from "../../api/calcifer"
 import { ApiError } from "../../api/client"
 import { useConnection } from "../../app/Connection"
-import { say } from "../../ui/notes"
+import { useNavigate } from "react-router-dom"
+import { useTo } from "../../app/project"
+import { happened } from "../../ui/notes"
 import { signal, useSignal } from "../../ui/signal"
 import { shown } from "../format"
 
@@ -64,6 +66,8 @@ export function endWords(one: Updating, run: Pick<Run, "status" | "reason" | "re
 export function useUpdateEnds() {
   const { client, bridge } = useConnection()
   const queries = useQueryClient()
+  const navigate = useNavigate()
+  const to = useTo()
   const all = useSignal(updating)
   const reloads = useSignal(bridge.newVersion) !== null
   useEffect(() => {
@@ -81,7 +85,7 @@ export function useUpdateEnds() {
         if (words === null || over.signal.aborted || bridge.newVersion.get() !== null) continue
         keep(updating.get().filter((other) => other.run !== one.run))
         endedAs(one.package, words)
-        if (words) say(words)
+        if (words) happened({ what: "installed", why: words, at: { name: () => shown(one.package), isOpen: () => /\/packages(\/|$)/.test(location.pathname), open: () => navigate(to("packages")) } })
         for (const key of ["installed-packages", "tools", "tools-browse"]) void queries.invalidateQueries({ queryKey: [key] })
       }
     }
@@ -91,5 +95,5 @@ export function useUpdateEnds() {
       over.abort()
       clearInterval(timer)
     }
-  }, [all, reloads, client, bridge, queries])
+  }, [all, reloads, client, bridge, queries, navigate, to])
 }

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# The engine's router and the machine API document (crates/engine/api/openapi.yaml) name the same routes, by method and
+# The engine's router and the machine API document (crates/cozy-runtime/api/openapi.yaml) name the same routes, by method and
 # path (parameter names aside), both ways; and every route the machine client calls is in the document.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-doc=$root/crates/engine/api/openapi.yaml
-routers=("$root/crates/engine/src/api/http.rs" "$root/crates/engine/src/api/server.rs" "$root/crates/engine/src/api/vault.rs")
+doc=$root/crates/cozy-runtime/api/openapi.yaml
+routers=("$root/crates/cozy-runtime/src/api/http.rs" "$root/crates/cozy-runtime/src/api/server.rs" "$root/crates/cozy-runtime/src/api/vault.rs")
 client=$root/crates/calcifer/src/machine_client.rs
 shape() { sed -E 's/\{[^}]*\}/{}/g' | sort -u; }
 fail() { echo "machine-routes: $*" >&2; exit 1; }

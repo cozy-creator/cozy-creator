@@ -23,11 +23,13 @@ test("UI-1: Cold Start -> Encrypted Create -> Recovery Key Gate -> Clean PixiJS 
     await expect(page.locator("header.top")).toBeVisible()
     await shots.snap(page, "cold_start")
 
-    // 2. Click top-bar `+` to open New Project modal via real mouse click
-    const plusBtn = page.locator('button.ptab.add[aria-label="New project"]')
-    await expect(plusBtn).toBeVisible()
-    await plusBtn.click()
+    // 2. The canvas' own button opens New project, as the bar's `+` does
     const modal = page.locator('section.new-project[aria-label="New project"]')
+    await page.getByRole("button", { name: /^Start (your first|a new) project$/ }).click()
+    await expect(modal).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(modal).toBeHidden()
+    await page.locator('button.ptab.add[aria-label="New project"]').click()
     await expect(modal).toBeVisible()
 
     // 3. Fill scratch folder path (encrypted default checkbox stays unchecked!)

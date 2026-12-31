@@ -52,7 +52,7 @@ next: cozy explain --guide video-editing";
 #[derive(Parser, Debug)]
 #[command(
     name = "cozy",
-    version = ::api::VERSION,
+    version = ::api::version(),
     disable_help_subcommand = true,
     about = "Run models on your machines and rented GPUs",
     after_help = NEXT
@@ -573,7 +573,7 @@ mod guide_tests {
             "cozy", "discover", "--capability", "t2i", "--style", "editorial", "--query", "wushu action", "--kind", "lora", "--lineage", "qwen-image-2", "--json"
         ]).is_ok());
         assert!(Cli::try_parse_from([
-            "cozy", "route", "--kind", "image", "--style", "realistic", "cinematic neon samurai"
+            "cozy", "route", "--capability", "t2v", "cinematic neon samurai"
         ]).is_ok());
     }
 

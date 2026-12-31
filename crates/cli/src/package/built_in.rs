@@ -28,7 +28,7 @@ impl BuiltIn {
             package: package.shown(),
             title: package.title(),
             summary: package.summary,
-            release: api::RELEASE,
+            release: api::release(),
             functions,
         })
     }

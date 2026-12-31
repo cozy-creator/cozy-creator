@@ -246,7 +246,7 @@ function placeOneInGrid(anchor: Box[], { w, h }: Size, allBoxes: Box[] = anchor)
 /**
  * Find non-overlapping canvas homes for `names` clear of `placed`.
  * - Single box (`names.length === 1`):
- *   - If empty canvas -> `(0, 0)`.
+ *   - If empty canvas -> inside `on`, else `(0, 0)`.
  *   - If it reads an existing box and the spot directly right of the rightmost read is free -> sit right there.
  *   - Else if `on` (visible viewport) shows empty canvas with no existing boxes -> place cleanly inside `on`.
  *   - Else -> expand the existing local grid (the cluster in view if `on` is given, else all `placed`) into a
@@ -273,7 +273,7 @@ export function homesFor(
     let at: Point | undefined
 
     if (!boxes.length) {
-      at = { x: 0, y: 0 }
+      at = (on && roomIn(on, s.w, s.h, boxes)) ?? { x: 0, y: 0 }
     } else {
       const readBoxes = reads(name).flatMap((source) => placed.get(source) ?? [])
       if (readBoxes.length) {

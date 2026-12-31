@@ -12,8 +12,8 @@ use crate::{
 
 const EXAMPLES: &str = "Examples
   cozy route \"cinematic neon samurai in rain\"
-  cozy route --kind video --style realistic \"slow dolly through misty bamboo forest\"
-  cozy route --capability t2i --style anime --max-vram-gb 24 --json \"magical girl rooftop\"";
+  cozy route --kind video \"slow dolly through misty bamboo forest\"
+  cozy route --capability t2v --json \"magical girl rooftop\"";
 
 /// Route a prompt via Qwen4-35B using TensorHub routing scores, compatible LoRAs, and lineage guides.
 #[derive(clap::Args, Debug)]
@@ -25,15 +25,9 @@ pub(crate) struct Args {
     /// Media kind (`image`, `video`, or `audio`).
     #[arg(long, value_name = "KIND", value_parser = ["image", "video", "audio"])]
     kind: Option<String>,
-    /// Optional capability hint (for example: t2i, edit, ref, t2v, i2v, upscale).
+    /// Without --kind, what it's to do: `t2v` or `i2v` for a video, `tts` or `music` for audio, `t2i` or `edit` for a picture.
     #[arg(long, value_name = "CAPABILITY")]
     capability: Option<String>,
-    /// Optional style hint (for example: realistic, anime, illustration, typography).
-    #[arg(long, value_name = "STYLE")]
-    style: Option<String>,
-    /// Optional VRAM ceiling in GiB for benchmark routing scores.
-    #[arg(long, value_name = "GB")]
-    max_vram_gb: Option<u32>,
     /// Optional project name, id, or path (defaults to current project if inside one).
     #[arg(long, value_name = "PROJECT")]
     project: Option<String>,
@@ -62,11 +56,9 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         "prompt": prompt,
         "kind": args.kind,
         "capability": args.capability,
-        "style": args.style,
         "model": "auto",
         "project": project,
         "hub": ctx.hub().as_str(),
-        "max_vram_gb": args.max_vram_gb,
         "refresh_catalog": args.refresh_catalog,
     });
 
@@ -81,6 +73,9 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     let mut table = Table::new(ctx, ["FIELD", "VALUE"]);
     for (label, value) in route_fields(&routed) {
         table = table.row([label.to_owned(), value.to_owned()]);
+    }
+    if let Some(line) = routed["better"]["line"].as_str() {
+        table = table.row(["better".to_owned(), line.to_owned()]);
     }
     if let Some(loras) = routed
         .get("loras")

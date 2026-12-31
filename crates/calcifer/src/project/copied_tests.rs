@@ -51,6 +51,65 @@ pub(super) fn copy(from: &FsPath, to: &FsPath) -> PathBuf {
     platform::durable::canonical(to).unwrap()
 }
 
+/// A backup is opened while the project's drive is away, or while the project can't be read. It waits: opened as the project it would take
+/// its place, and as a copy it would lose its id, which only the project's own folder can tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_waits_until_its_original_can_be_read() {
+    let home = tempfile::tempdir().unwrap();
+    let api = computer(home.path());
+    let base = platform::durable::canonical(home.path()).unwrap();
+    let (drive, aside) = (base.join("drive"), base.join("aside"));
+    let id = "project-on-a-drive";
+    let root = project(&drive.join("film"), id);
+    let opens = |at: &FsPath| api.projects.open(&api, at).map(|project| {
+        let is = (project.id.clone(), project.code.clone(), project.key(), db::store_secret(&db::connect(&at.join(db::DB), true).unwrap(), &project.id).unwrap().unwrap());
+        stop(&api, &project).unwrap();
+        is
+    }).map_err(|error| (error.code.clone(), error.message.contains(&*root.to_string_lossy())));
+    let was = opens(&root).unwrap();
+    let backup = copy(&root, &base.join("backup/film"));
+    let held = || std::fs::read(backup.join(db::DB)).unwrap();
+    let (before, waits) = (held(), Err(("project_copy".to_owned(), true)));
+
+    // Without its drive an empty folder is there.
+    let unmount = || { std::fs::rename(&drive, &aside).unwrap(); std::fs::create_dir(&drive).unwrap(); };
+    let mount = || { std::fs::remove_dir(&drive).unwrap(); std::fs::rename(&aside, &drive).unwrap(); };
+    for listed in [false, true] {
+        unmount();
+        if listed { assert!(indexed(&api).unwrap().iter().any(|entry| entry.id == id && entry.away)); }
+        assert_eq!(opens(&backup), waits);
+        mount();
+        assert_eq!(opens(&root).unwrap(), was);
+    }
+    // It's there, and its database can't be read.
+    std::fs::rename(root.join(db::DB), base.join("whole.db")).unwrap();
+    std::fs::write(root.join(db::DB), "damaged").unwrap();
+    assert_eq!(opens(&backup), waits);
+    assert!(held() == before, "nothing of the backup changed");
+    std::fs::rename(base.join("whole.db"), root.join(db::DB)).unwrap();
+
+    // Its drive is somewhere else now: it's the project itself, as long as the drive tells when a folder was made.
+    if std::fs::metadata(&root).unwrap().created().is_ok() {
+        unmount();
+        assert_eq!(opens(&aside.join("film")).unwrap(), was);
+        mount();
+    }
+    assert_eq!(opens(&root).unwrap(), was);
+
+    // It's there with this id, though it couldn't be read as the backup was compared with it.
+    assert_eq!(sure_of_original(&api, id, &backup).unwrap_err().code, "project_copy");
+
+    // Beside it, the backup is a project of its own, with a secret of its own.
+    let beside = copy(&root, &base.join("beside"));
+    let other = opens(&beside).unwrap();
+    assert!(other.0 != was.0 && other.1 != was.1 && other.2 != was.2 && other.3 != was.3);
+    // Off the list, or deleted, the project goes on in its backup.
+    unmount();
+    unlist(State(api.clone()), Path(id.to_owned())).await.map(drop).map_err(|refused| refused.0).unwrap();
+    assert_eq!(opens(&backup).unwrap(), was);
+    off(&api).await;
+}
+
 /// A copy made while the project was open has a log. One made over it once the project is closed has the newer project, whole.
 #[test]
 fn a_copy_over_an_earlier_one_has_the_newer_project() {

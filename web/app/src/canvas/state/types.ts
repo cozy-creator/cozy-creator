@@ -1,7 +1,7 @@
 import type { ChatUi } from "../chat"
 import type { Pasted } from "../pasted"
 import { same } from "../words"
-import type { Agreed, Asks, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
+import type { Agreed, Asks, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing, With } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
 /** Stable per-store canonical node identity, invariant across renames and name reuse. */
@@ -30,6 +30,8 @@ export interface GlimpseFrame {
 
 /** What goes with one render: a pickup, its take's id, and optional new rental: its card, count and agreed price. */
 export interface Also {
+  /** The draft it's made of. */
+  readonly draft?: string
   readonly characterLook?: string
   readonly videoShot?: string
   readonly videoSpan?: string
@@ -40,6 +42,10 @@ export interface Also {
   readonly on?: string
   readonly gpus?: number
   readonly agreed?: Agreed
+  /** Made with this tool and these fields in place of the box's own. */
+  readonly with?: With
+  /** Where what was typed for it is kept till Calcifer has it (`CanvasStore.asking`). */
+  readonly asking?: string
   /** Its prompt isn't rewritten first. */
   readonly asWritten?: boolean
   /** What a chat is asked: its prompt field is only the composer. */
@@ -71,6 +77,8 @@ export interface OptimisticTake {
   readonly ackSeq: MutationSeq | null
   readonly characterLook?: string
   readonly createdAt?: number
+  /** Another tool than its box's makes it. */
+  readonly with?: With
 }
 
 /** In-flight/draft write payload carried inside `writing` (and preserved across concurrent `creating`/`renaming`). */
@@ -88,12 +96,11 @@ export interface PendingWriteState {
   readonly acked?: MutationSeq
 }
 
-/** Snapshot captured on delete so refusal or Undo restores the exact record and detached notes. */
+/** Snapshot captured on delete so refusal or Undo restores the exact record. */
 export interface GoneSnapshot {
   readonly localName: string
   readonly serverName: string
   readonly record: NodeRecord
-  readonly detachedNotes: ReadonlyArray<{ readonly noteId: NodeId; readonly prevCard: Card }>
 }
 
 /**
@@ -189,6 +196,15 @@ export type RenderOverlay =
       readonly suppressedTakes: ReadonlySet<string>
     }
 
+export interface TimelinePlace {
+  readonly clip: number | null
+  /** The row that clip is in, from the lowest. */
+  readonly row: number | null
+  readonly frame: number
+  readonly zoom: number
+  readonly left: number
+}
+
 /** Purely local UI flags and non-optimistic server status metadata for a card. */
 export interface NodeUiState {
   readonly linked?: Standing | "failed"
@@ -202,6 +218,8 @@ export interface NodeUiState {
   readonly fetching?: string
   readonly warnings?: string[]
   readonly viewed?: number
+  /** A take was made while that one was looked at in Focus: the card shows the newer one afterwards. */
+  readonly newer?: boolean
   readonly characterLook?: string
   readonly characterDraft?: boolean
   readonly characterPreview?: string
@@ -209,7 +227,7 @@ export interface NodeUiState {
   readonly seek?: { readonly at: number; readonly ask: number }
   /** Active Focus tab for generative video nodes (`cl-1847`: defaults to `"video"`). */
   readonly focusTab?: "video" | "chat"
-  /** It was a new, empty H3 box as Focus opened it: its timeline shows, empty. */
+  /** Its timeline shows, empty: a person asked for one in an empty H3 box, or took its last shot out. */
   readonly newTimeline?: boolean
   /** Subtle live status pills rendered on the inactive Video/Chat Focus tab. */
   readonly tabBadge?: {
@@ -222,6 +240,8 @@ export interface NodeUiState {
   readonly directorDraftPasted?: Pasted
   /** Target shot ID requested when jumping from a `Chat` diff chip back to the `Video` tab. */
   readonly focusedShotId?: string
+  /** A Timeline's: the clip picked, the playhead, the zoom and how far it was scrolled as Focus left it. */
+  readonly leftAt?: TimelinePlace
   readonly preview?: { readonly url: string; readonly sha256?: string }
   readonly draftName?: string
   readonly aspect?: number
@@ -243,11 +263,8 @@ export interface NodeUiState {
   readonly autoUnread?: boolean
   readonly warned?: boolean
   readonly hot?: boolean
-  readonly refused?: string
   readonly landing?: boolean
   readonly slid?: number
-  readonly attachedHostId?: NodeId
-  readonly attachedTo?: string
   readonly collapsed?: boolean
 }
 
@@ -256,7 +273,12 @@ export interface NodeRecord {
   readonly id: NodeId
   readonly localName: string
   readonly serverName: string | null
+  /** Its row, as the draft says that's written in here. */
   readonly serverAsset?: Asset
+  /** The draft whose words it shows: the one written in here, or else the one the box says. */
+  readonly says?: string
+  /** The one written in here. */
+  readonly draft?: string
   /** The project document's heads `serverAsset` was read at. */
   readonly serverHeads?: string[]
   readonly serverEntity?: Entity

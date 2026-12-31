@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{
     EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec,
-    QuantizePlanSpec, RecipeSpec, RuntimeKind, SlotKind, SlotSpec, entrypoint_spec,
+    QuantizePlanSpec, RecipeSpec, RuntimeKind, SlotKind, SlotSpec, WorkflowSpec, entrypoint_spec,
 };
 use serde_json::Value;
 
@@ -37,7 +37,7 @@ pub struct CaptionInput {
     pub presence_penalty: Option<f64>,
     #[cozy(advanced)]
     pub seed: Option<u64>,
-    #[cozy(advanced)]
+    #[cozy(hidden)]
     pub draft_policy: Option<String>,
 }
 
@@ -110,6 +110,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_ephemeral_outputs(true)
         .with_no_enhance(true)
         .with_tool("Caption", "caption")
+        .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Caption", "prompt", &["image", "video"], "Says in words what it shows") }])
         // A chat describes a picture when it's asked to. A box that is one already goes on.
         .with_hidden_in_palette(true)
         .with_result_json(TEXT_RESULT_JSON),

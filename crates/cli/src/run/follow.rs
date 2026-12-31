@@ -537,6 +537,9 @@ fn fields_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> output::Record
                 .collect();
             summary.push_str(&format!(" + [{}]", loras.join(", ")));
         }
+        if let Some(better) = &routed.better {
+            summary.push_str(&format!(". {}", better.line));
+        }
         record = record.field("routed", summary);
     }
     if let Some(prompt) = run.request.as_ref().map(|r| &r.prompt)
@@ -1184,17 +1187,12 @@ pub(crate) fn still(progress: &Progress) -> Option<i64> {
     (progress.at_ms > 0 && still >= 60).then_some(still)
 }
 
-/// A stopped run for people: how long, where, and what it has cost since. By the minute: a line
+/// A stopped run for people: how long, and where. By the minute: a line
 /// off a terminal changes no faster.
 pub(crate) fn stalled_words(stalled: &Stalled) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     let minutes = (now - stalled.since_ms).max(0) / 60_000;
-    let mut text = format!("NO PROGRESS for {} on {}", output::span(minutes * 60), stalled.machine);
-    if let Some(hourly) = stalled.usd_micros_per_hour {
-        let so_far = hourly * minutes / 60;
-        let _ = write!(text, ", {} so far at {}/h", crate::machine::usd(so_far), api::calcifer::usd_an_hour(hourly));
-    }
-    text
+    format!("NO PROGRESS for {} on {}", output::span(minutes * 60), stalled.machine)
 }
 
 /// A step's time: tenths of a second under a minute, else minutes and seconds.

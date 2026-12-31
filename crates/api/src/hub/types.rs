@@ -531,145 +531,34 @@ pub struct PackageDeletion {
     pub package: String,
 }
 
-/// Metadata describing a WebAssembly Component Model package artifact (`.wasm`) attached to a
-/// release or install card.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct WasmArtifact {
-    /// Lowercase 64-hex SHA-256 digest of `module.wasm`.
-    pub sha256: String,
-    /// Exact byte length of `module.wasm` (`<= 32 MiB`).
-    pub length: u64,
-    /// WIT contract version implemented by the component (e.g. `"cozy:package@0.3.0"`).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub wit_version: String,
-    /// Optional Hub download URL for `module.wasm` (empty when pushed directly via `PUT /v1/objects`).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub url: String,
-    /// Optional publisher signature JSON document.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub signature: Option<Value>,
-    /// Whether this `.wasm` package bundles custom `.fatbin` / `.ptx` / `.metallib` GPU kernels
-    /// requiring process-isolated execution (`cozy __cozy_wasm_gpu_worker`, `#4591`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub uses_custom_gpu_kernels: bool,
-    /// Declared custom GPU kernel bundles shipped with this `.wasm` package.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub custom_kernel_bundles: Vec<crate::custom_kernels::CustomKernelBundle>,
-}
-
-impl WasmArtifact {
-    /// Fail-safe routing check: true whenever `uses_custom_gpu_kernels` is set OR any custom
-    /// kernel bundle is declared.
-    pub fn requires_isolated_gpu_worker(&self) -> bool {
-        self.uses_custom_gpu_kernels || !self.custom_kernel_bundles.is_empty()
-    }
-
-    /// Validate custom GPU kernel manifest declarations and return the package's [`crate::custom_kernels::WasmTrustTier`].
-    pub fn trust_tier(&self) -> Result<crate::custom_kernels::WasmTrustTier, String> {
-        crate::custom_kernels::validate_custom_kernel_declaration(
-            self.uses_custom_gpu_kernels,
-            &self.custom_kernel_bundles,
-        )
-    }
-}
-
-/// The exact files of one release (`cozy.package/1`): its manifest, release files, and downloads.
+/// The files of one release (`cozy.package/1`), each with where to fetch it.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct PackageInstallPlan {
     pub release: String,
-    #[serde(deserialize_with = "null_is_empty")]
-    pub downloads: Vec<PackageInstallFile>,
-    /// Canonical `cozy.package/1` manifest when served directly by a `xs-247` Hub.
-    #[serde(default)]
-    pub manifest: Option<Value>,
-    /// Legacy `package_interface` envelope (base64 JSON) for backward compatibility with older Hubs.
-    pub package_interface: ExactDocument,
-    /// Every file of the release, sorted by path: what `release_digest` is of (xs-196).
-    #[serde(deserialize_with = "null_is_empty")]
-    pub release_files: Vec<PackageReleaseFile>,
-    /// Content-addressed media-typed blobs (`manifest.json`, optional `module.wasm`, optional kernels).
+    pub manifest: Value,
+    /// Every file of the release: what `release_digest` is of (xs-196).
     #[serde(deserialize_with = "null_is_empty")]
     pub files: Vec<crate::package_manifest::ReleaseBlob>,
-    /// Optional release digest served directly by `cozy.package/1` Hubs.
-    #[serde(default)]
-    pub release_digest: Option<String>,
-    /// Optional `.wasm` package artifact descriptor for sandboxed `wasmtime` execution.
-    pub wasm: Option<WasmArtifact>,
 }
 
 impl PackageInstallPlan {
-    /// Resolve the `.wasm` artifact descriptor from this install plan.
-    ///
-    /// Reads `cozy.package/1` `files[]` first (`tensorhub#1726` `DownloadPlan`), matching
-    /// `application/wasm` or `*.wasm`, then falls back to legacy `wasm` and `downloads[]`.
-    pub fn resolved_wasm(&self, interface: &Value) -> Option<WasmArtifact> {
-        let make_artifact = |digest: &str, length: u64, url: String| WasmArtifact {
-            sha256: digest
-                .trim()
-                .strip_prefix("sha256:")
-                .unwrap_or(digest.trim())
-                .to_ascii_lowercase(),
-            length,
-            wit_version: interface
-                .get("module")
-                .and_then(|m| m.get("world"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            url,
-            signature: None,
-            uses_custom_gpu_kernels: crate::interface::uses_custom_gpu_kernels(interface),
-            custom_kernel_bundles: crate::interface::Interface::parse(interface)
-                .map(|i| i.custom_kernel_bundles)
-                .unwrap_or_default(),
-        };
-
-        if let Some(blob) = self.files.iter().find(|f| {
-            f.media_type == crate::package_manifest::MEDIA_TYPE_WASM
-                || f.path == "module.wasm"
-                || f.path.ends_with(".wasm")
-        }) {
-            return Some(make_artifact(
-                &blob.digest,
-                blob.length,
-                blob.url.clone().unwrap_or_default(),
-            ));
-        }
-
-        if let Some(wasm) = &self.wasm {
-            return Some(wasm.clone());
-        }
-
-        self.downloads
-            .iter()
-            .find(|f| f.path == "module.wasm" || f.path.ends_with(".wasm"))
-            .map(|f| {
-                make_artifact(
-                    &f.digest,
-                    f.length.try_into().unwrap_or(0),
-                    f.url.clone(),
-                )
-            })
+    /// The release, still to be checked, and where its module is.
+    pub fn taken(self) -> (super::release::Release, String) {
+        let module = self.files.iter().find(|file| file.path == super::release::MODULE);
+        let url = module.and_then(|file| file.url.clone()).unwrap_or_default();
+        (super::release::Release::answered(listed(&self.files), &self.manifest), url)
     }
+}
 
-    /// Resolve the release's file list covered by `release_digest`: prefers `cozy.package/1`
-    /// `files[]` when present, falling back to legacy `release_files[]`.
-    pub fn resolved_release_files(&self) -> Vec<PackageReleaseFile> {
-        if !self.files.is_empty() {
-            return self
-                .files
-                .iter()
-                .map(|f| PackageReleaseFile {
-                    path: f.path.clone(),
-                    digest: f.digest.clone(),
-                    length: i64::try_from(f.length).unwrap_or(i64::MAX),
-                })
-                .collect();
-        }
-        self.release_files.clone()
-    }
+/// `files` as `release_digest` reads them.
+pub fn listed(files: &[crate::package_manifest::ReleaseBlob]) -> Vec<PackageReleaseFile> {
+    let listed = |file: &crate::package_manifest::ReleaseBlob| PackageReleaseFile {
+        path: file.path.clone(),
+        digest: file.digest.clone(),
+        length: i64::try_from(file.length).unwrap_or(-1),
+    };
+    files.iter().map(listed).collect()
 }
 
 /// One file a committed package release holds: its release path, digest and length.
@@ -695,33 +584,13 @@ pub fn release_digest(files: &[PackageReleaseFile]) -> String {
     format!("sha256:{}", hex::encode(hash.finalize()))
 }
 
-/// One download of an install plan: its presigned URL, digest, release path and length.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct PackageInstallFile {
-    pub url: String,
-    pub digest: String,
-    pub path: String,
-    pub length: i64,
-}
-
-/// A release document's exact bytes.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ExactDocument {
-    /// Standard base64.
-    pub canonical_bytes: String,
-}
-
 /// One committed release: its manifest/interface, and what the package does in a line.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct PackageRelease {
     pub release: PackageReleaseSummary,
-    /// Canonical `cozy.package/1` manifest document when served by a `xs-247` Hub.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manifest: Option<Value>,
+    /// Its `cozy.package/1` manifest.
     #[serde(default)]
-    pub package_interface: Value,
+    pub manifest: Value,
     #[serde(default)]
     pub summary: String,
     /// Content-addressed media-typed blobs carried by this release (`cozy.package/1`).
@@ -735,12 +604,6 @@ pub struct PackageRelease {
     /// `benchmarks` is all there is. The Hub derives both from the one list a publication declares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub benchmark_rows: Option<Vec<PackageBenchmark>>,
-    /// Wasm artifact descriptor (`{url, sha256, length, wit_version, signature}`), when this release ships a `.wasm` module.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wasm: Option<Value>,
-    /// Additional release artifacts (including `artifacts.wasm`), preserved across Hub card caching.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifacts: Option<Value>,
     /// Optional monotonic card revision when declared at top level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
@@ -772,9 +635,6 @@ pub struct PackageReleaseSummary {
     /// Optional RFC 3339 timestamp when the release card was last updated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
-    /// Wasm artifact descriptor when nested under `release.wasm`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wasm: Option<Value>,
 }
 
 /// One file a release declares before upload: its digest, length, release path, and optional media type.
@@ -865,6 +725,9 @@ pub struct RentalDevelopment {
 /// What a rental request costs an hour at the offer it would buy (`POST /v1/rental-quotes`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RentalQuote {
+    /// Human-readable product label supplied by the Hub, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// The one price an hour, the machine with its disk and traffic: an order sends it back as its cap.
     #[serde(default)]
     pub price_usd_micros_per_hour: i64,
@@ -916,6 +779,8 @@ pub struct Rental {
     pub state: String,
     /// The product asked for.
     pub sku: Option<String>,
+    /// Human-readable product label supplied by the Hub, when present.
+    pub sku_display_name: Option<String>,
     /// The card asked for.
     pub requested_accelerator_model: String,
     pub accelerator_count: i64,

@@ -4,7 +4,7 @@ import type { Asset } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { useTo } from "../app/project"
 import { Icon } from "../ui/Icon"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { type Signal, useSignal } from "../ui/signal"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { type Candidate, candidateKey, type Comparison, candidates, comparisonQuery, endOf, nominalFrame, readComparison, resolvePins, stepTime } from "./compare"
@@ -17,12 +17,14 @@ import "./CompareTakes.css"
 // Keep review state for the lifetime of this canvas, never in the project or browser storage.
 const lastReview = new WeakMap<CanvasStore, Comparison>()
 
-export function CompareButton({ view, asset, number }: { view: NodeRecord; asset: Asset; number: number }) {
+/** Opens take `number` beside another of its box. Null: there's none to hold it against. */
+export function useCompare(view: NodeRecord, number: number | undefined): (() => void) | null {
   const store = useCanvasStore()
   const [, setQuery] = useSearchParams()
-  const version = asset.prefixes?.find((take) => take.number === number)
+  const asset = view.asset
+  const version = asset?.prefixes?.find((take) => take.number === number)
   const file = shownOf(view)
-  if (!version?.id || !file?.path || file.absent || !["image", "video"].includes(file.field)) return null
+  if (!asset || !version?.id || !file?.path || file.absent || !["image", "video"].includes(file.field)) return null
   const all = candidates([asset])
   const scope = asset.fields?.character ? takeScope(view) : null
   const sheet = asset.fields?.character ? (file.output === "face" ? "face" : "body") : undefined
@@ -32,9 +34,9 @@ export function CompareButton({ view, asset, number }: { view: NodeRecord; asset
     : all
   const guide = others.find((take) => take.id === version.id && take.sha256 === file.sha256)
   if (!guide) return null
-  const peers = others.filter((take) => take.id !== guide.id && (!scope || take.sha256 !== guide.sha256))
+  const peers = others.filter((take) => (scope ? take.id !== guide.id && take.sha256 !== guide.sha256 : candidateKey(take) !== candidateKey(guide)))
   if (!peers.length) return null
-  const open = () => {
+  return () => {
     const playback = file.field === "video" ? store.playbackOf(asset.name, file.fps ?? 24) : null
     if (playback?.playing.get()) playback.toggle()
     const at = playback ? playback.frame.get() / playback.fps : 0
@@ -47,7 +49,11 @@ export function CompareButton({ view, asset, number }: { view: NodeRecord; asset
     const second = peers.at(-1)
     setQuery(comparisonQuery({ pins: second ? [guide, second] : [guide], times: [], at }), { replace: true })
   }
-  return <button type="button" className="tb" aria-haspopup="dialog" onClick={open}>Compare</button>
+}
+
+export function CompareButton({ view, number }: { view: NodeRecord; number: number }) {
+  const open = useCompare(view, number)
+  return open && <button type="button" className="tb" aria-haspopup="dialog" onClick={open}>Compare</button>
 }
 
 /** A CLI link can open over Wander without first visiting, marking seen, or editing a node. */
@@ -173,10 +179,10 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
                 setCopiedLink(true)
                 setTimeout(() => setCopiedLink(false), 1600)
               },
-              () => say(url),
+              () => here(url),
             )
           } else {
-            say(url)
+            here(url)
           }
         }}>{copiedLink ? "Copied" : "Copy link"}</button>
       </>}
@@ -191,7 +197,6 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
           return <figure key={key} hidden={Boolean(single && single !== key)} data-take={take.label}>
             <figcaption>
               <strong>{take.label}</strong>
-              {index === 0 && <span>Guide</span>}
               {take.approved && <span>Approved</span>}
               {index > 0 && <button type="button" className="iconb" aria-label={`Remove ${take.label} from comparison`}
                 onClick={() => change(takes.filter((item) => item !== take))}><Icon name="close" /></button>}

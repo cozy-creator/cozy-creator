@@ -6,6 +6,236 @@
   grid-column: 1;
   grid-row: 2;
 }
+/* The film, the project's videos and pictures right of it, the timeline under both. */
+.focus-viewport.framed .card.focus-card.edits {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr) auto auto;
+}
+.focus-viewport .focus-card.edits > .focus-viewer {
+  grid-column: 1;
+}
+.focus-viewport .focus-card.edits > .tl {
+  grid-column: 1 / -1;
+}
+/* The assistant's chat left of the film (cl-1926), the timeline under all three. Where there's little room the chat gives way first, down to
+   240px, then the film, down to 320px, then the assets. 304px: that chat, the gaps between the three and the window's edges. */
+.focus-viewport.framed .card.focus-card.edits.has-chat {
+  --assets-most: max(240px, calc(100vw - 624px));
+  grid-template-columns: minmax(240px, var(--chat-w)) minmax(min(520px, calc(100vw - 304px - min(var(--assets-w, 48px), var(--assets-most)))), 1fr) auto;
+}
+.focus-card.edits.has-chat > .tl-assets {
+  max-width: var(--assets-most);
+}
+.focus-card.edits > .focus-column {
+  grid-row: 1;
+}
+.focus-viewport .focus-card.edits.has-chat > .focus-viewer {
+  grid-column: 2;
+}
+.focus-card.edits.has-chat > .tl-assets {
+  grid-column: 3;
+}
+.focus-card.edits.has-chat > .image-controls {
+  grid-column: 1 / -1;
+}
+/* The border between the film and the timeline, pulled as the chat's is. */
+.tl-pull {
+  position: relative;
+  z-index: 4;
+  grid-column: 1;
+  grid-row: 1;
+  align-self: end;
+  height: 16px;
+  margin-bottom: -16px;
+  cursor: row-resize;
+  touch-action: none;
+}
+.focus-card.edits.has-chat > .tl-pull {
+  grid-column: 2;
+}
+.tl-pull::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  left: calc(50% - 22px);
+  width: 44px;
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--line2) 56%, transparent);
+}
+.tl-pull:is(:hover, :active, :focus-visible) {
+  outline: none;
+}
+.tl-pull:is(:hover, :active, :focus-visible)::after {
+  background: var(--ember);
+}
+.tl-assets {
+  position: relative;
+  grid-column: 2;
+  grid-row: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line2);
+  border-radius: var(--round2);
+  background: var(--panel);
+  font-size: var(--body);
+}
+.tl-assets.folded {
+  align-items: flex-end;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.tl-assets .tb {
+  height: 34px;
+  padding: 0 8px;
+}
+.tl-assets > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.tl-new {
+  flex: none;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.tl-new > button {
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 2px dashed var(--line2);
+  border-radius: 8px;
+  background: none;
+  color: var(--ink);
+  font-size: inherit;
+}
+.tl-new > button:hover {
+  border-color: var(--ember);
+}
+.tl-assets .field {
+  flex: none;
+  width: 100%;
+  height: 36px;
+  font-size: inherit;
+}
+.tl-kinds {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 15px;
+}
+.tl-kind {
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: none;
+  color: var(--mute);
+  font: inherit;
+}
+.tl-kind[aria-pressed="true"] {
+  border-color: var(--ember);
+  background: color-mix(in srgb, var(--ember) 14%, transparent);
+  color: var(--ink);
+}
+.tl-find {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tl-assets .tl-find > .field {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+.tl-find > select {
+  flex: none;
+  max-width: 96px;
+  height: 36px;
+  border: 0;
+  background: none;
+  color: var(--mute);
+  font: inherit;
+}
+.tl-assets-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+.tl-widen {
+  position: absolute;
+  top: 0;
+  left: -6px;
+  bottom: 0;
+  width: 12px;
+  cursor: ew-resize;
+  touch-action: none;
+}
+.tl-one {
+  position: absolute;
+  left: 0;
+  top: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: 15px / 1.4 var(--mono);
+  text-align: left;
+  cursor: grab;
+}
+.tl-one-picture {
+  position: relative;
+  display: block;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--stage);
+}
+.tl-one-picture img,
+.tl-one-picture video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.tl-one:hover .tl-one-picture {
+  box-shadow: 0 0 0 2px var(--select);
+}
+.tl-one-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tl-used,
+.tl-lasts {
+  position: absolute;
+  z-index: 1;
+  padding: 0 6px;
+  border-radius: 10px;
+  color: #fff;
+  font: 13px / 20px var(--sans);
+}
+.tl-used {
+  left: 4px;
+  top: 4px;
+  background: #33502f;
+}
+.tl-lasts {
+  right: 4px;
+  bottom: 4px;
+  background: var(--veil);
+}
 .focus-card.edits > .image-controls {
   grid-row: 3;
 }
@@ -70,10 +300,69 @@
   height: 100%;
   object-fit: cover;
 }
+.tl-monitor.covers {
+  background: #000;
+  pointer-events: none;
+}
+.tl-monitor.covers.off {
+  visibility: hidden;
+}
+/* Whole, with black beside it, as its film has it. */
+.tl-monitor[data-framing="fit"] {
+  background: #000;
+}
+.tl-monitor[data-framing="fit"] :is(img, video),
+.tl-monitor canvas[data-framing="fit"] {
+  object-fit: contain;
+  background: #000;
+}
+/* Its shape, and how clips of another one lie in it, in the frame's corner beside the handle that changes it. */
+.tl-shape {
+  position: absolute;
+  right: 28px;
+  bottom: 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tl-shape > .corner {
+  right: -28px;
+  bottom: -10px;
+}
+.focus-viewer .tl-player .tl-shape > :is(.segments, .ratio-rest) {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  color: var(--ink);
+  font-size: var(--small);
+}
+.focus-viewer .tl-player .tl-shape > .ratio-rest {
+  padding: 6px 10px;
+}
+.tl-shape .seg {
+  padding: 3px 10px;
+  font-size: var(--small);
+}
+.tl-shape > .ratio-rest {
+  position: static;
+}
+.focus-viewer[data-resizing] .tl-player .tl-shape > .ratio-rest {
+  border-color: var(--ember);
+  background: color-mix(in srgb, var(--ember) 22%, #000b);
+  color: #fff;
+}
+.focus-viewer[data-full] .tl-shape {
+  display: none;
+}
 .tl-monitor .off {
   visibility: hidden;
 }
 /* A video clip's poster, until its own frame is decoded: never stretched past its own size (cl-1080). */
+/* Nothing to show yet, not even its poster: it says so on a pale ground. */
+.tl-monitor:has(> .thumb-wait) {
+  background: var(--card2);
+}
 .tl-monitor img.tl-stand-in {
   object-fit: scale-down;
 }
@@ -270,6 +559,13 @@
   width: 18px;
   height: 18px;
 }
+.tl-lost {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--bad);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .tl-bar .tl-zoom-step {
   min-width: 40px;
   padding: 4px 8px;
@@ -278,39 +574,230 @@
 .tl-bar .sp {
   flex: 1;
 }
-/* Its tool's fields, its rate, shape and size, in its bar as large as its tools; short of room they wrap, the zoom staying. */
-.tl-fields {
+/* The picked clip's name and tools at the left, play in the middle, the zoom at the right. */
+.tl-picked,
+.tl-zooms {
+  flex: 1 1 0;
   min-width: 0;
-  margin-left: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
-.tl-fields .edit-parameters {
-  gap: 6px 20px;
-  padding-block: 0;
+.tl-zooms {
+  justify-content: flex-end;
 }
-.tl-fields .slide,
-.tl-fields .field {
-  font-size: 18px;
+.tl-picked-name {
+  overflow: hidden;
+  font: 17px / 1.3 var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.tl-fields .field {
-  min-height: 40px;
+.tl-play {
+  flex: none;
 }
-.tl-fields .seg {
-  min-height: 40px;
-  padding: 4px 14px;
-  font-size: 18px;
+.tl-play .tl-transport {
+  background: none;
 }
-.tl-fields .reset {
-  font-size: 17px;
+/* The timeline is where one goes to another moment, and M or the speaker is enough here. */
+.tl-play :is(.tl-scrub, .tl-vol) {
+  display: none;
 }
-.tl-zoom {
-  width: 160px;
-  height: 28px;
+/* A shot that isn't made yet, in the film's place and on the track: what it's to show. */
+.tl-sheet {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  /* Clear of the film's shape in the corner. */
+  padding: 24px 28px 64px;
+  border: 2px dashed var(--line2);
+  border-radius: inherit;
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 19px;
+  line-height: 1.55;
+  cursor: auto;
+}
+.tl-sheet > header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: var(--body);
+}
+.tl-sheet > header > b {
+  margin-right: auto;
+  font: 700 19px / 1.3 var(--mono);
+}
+.tl-sheet .run {
+  height: 40px;
+  padding: 0 16px;
+  font-size: var(--body);
+}
+.tl-sheet > p {
+  flex: 1;
+  min-height: 0;
   margin: 0;
-  accent-color: var(--ember);
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+/* Nothing on the timeline yet: the same pale sheet. */
+.tl-nothing {
+  border: 2px dashed var(--line2);
+  border-radius: var(--round2);
+  background: var(--panel);
+  color: var(--mute);
+}
+.tl-sheet > .mention-text {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+/* The clips its words mention stand right under them. */
+.tl-sheet > .mention-text:has(+ .mention-thumbs:not(:empty)) {
+  flex: 0 1 auto;
+}
+.tl-sheet > .mention-thumbs {
+  flex: none;
+  max-height: 50%;
+  padding: 0;
+  overflow-y: auto;
+}
+.tl-sheet .mention-text {
+  margin: 0 -8px;
+  padding: 4px 8px;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  font-size: inherit;
+  line-height: inherit;
+}
+/* An older cut on the screen says so. */
+.tl-older {
+  position: absolute;
+  left: 12px;
+  bottom: 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 14px;
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: var(--body);
+}
+.focus-viewer[data-full] .tl-older {
+  display: none;
+}
+.tl-lost {
+  max-width: 46ch;
+  color: var(--ood);
+}
+.tl-cuts {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+.tl-cuts > .takes-toggle,
+.tl-sheet .enhanced-drawer {
+  display: none;
+}
+/* The takes of any box, two beside each other as the assets are. */
+.framed .tl-cuts .here-side.media-history {
+  position: static;
+  width: 100%;
+  height: auto;
+  transform: none;
+  overflow: visible;
+  mask-image: none;
+}
+.framed .tl-cuts .here-side.media-history .takes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: 12px;
+  padding: 4px;
+}
+.framed .tl-cuts .here-side.media-history .media-version-entry > .take-off {
+  position: absolute;
+  right: 6px;
+  top: 6px;
+  width: 26px;
+  min-width: 0;
+  height: 26px;
+  margin: 0;
+  opacity: 0;
+}
+.framed .tl-cuts .here-side.media-history .take-at:is(:hover, :focus-within) > .take-off,
+.framed .tl-cuts .here-side.media-history .take-at:has(> .making) > .take-off {
+  opacity: 1;
+}
+.tl-planned-words {
+  margin: 28px 18px 0;
+  /* Whole lines, as many as the clip has room for. */
+  max-height: max(21px, round(down, var(--tl-clips, 100px) - 37px, 21px));
+  overflow: hidden;
+  font: 15px / 1.4 var(--sans);
+  text-align: left;
+  color: var(--mute);
+}
+.tl-film-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.tl-export-at {
+  position: relative;
+}
+.tl-export {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 20;
+  width: 356px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border: 1.5px solid var(--line2);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+.tl-export > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.tl-export .in-place-close {
+  position: static;
+}
+.tl-export .edit-parameters {
+  display: grid;
+  gap: 8px;
+  padding: 0;
+}
+.tl-export .edit-parameters .slide {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr) auto;
+  gap: 8px;
+}
+.tl-export p {
+  margin: 0;
+}
+.tl-lacks {
+  line-height: 1.4;
+  color: var(--ood);
+}
+.focus-viewport.framed .focus-heading-actions .tl-export .run {
+  width: 100%;
+  justify-content: center;
 }
 .tl-scroll {
-  overflow-x: auto;
-  overflow-y: hidden;
+  /* Many rows scroll under the ruler. The film keeps its room. */
+  max-height: max(200px, 46vh);
+  overflow: auto;
   background: var(--well);
 }
 .tl-track {
@@ -319,7 +806,9 @@
   padding-bottom: 10px;
 }
 .tl-rail {
-  position: relative;
+  position: sticky;
+  top: 0;
+  z-index: 5;
   height: 30px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
@@ -347,28 +836,75 @@
 }
 .tl-clips {
   position: relative;
-  height: 100px;
+  height: var(--tl-clips, 100px);
   margin-top: 8px;
   touch-action: none;
 }
-.tl-hint {
+.tl-clips + .tl-clips {
+  margin-top: 4px;
+}
+/* Over the film's own row, or under it: seen, not heard. */
+.tl-clips.thin :is(.tl-picture, .tl-clip.offline),
+.tl-floats.thin .tl-picture {
+  height: 100%;
+}
+.tl-clips.thin .tl-sound,
+.tl-floats.thin .tl-sound {
+  display: none;
+}
+/* A clip on its way to another row, under the hand. */
+.tl-floats {
   position: absolute;
-  inset: 0;
-  margin: 0;
+  top: 0;
+  left: 0;
+  z-index: 9;
+  height: 0;
+  pointer-events: none;
+}
+/* Let go here, it gets a row of its own. */
+.tl-new-row {
+  position: absolute;
+  top: -6px;
+  left: 0;
+  right: 0;
+  z-index: 8;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--select);
+  pointer-events: none;
+}
+.tl-new-row.under {
+  top: auto;
+  bottom: -6px;
+}
+/* Where the next clip goes: an invitation, part of no film. */
+.tl-slot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: var(--tl-clips, 100px);
   display: flex;
   align-items: center;
-  padding: 0 14px;
-  border: 1px dashed var(--line2);
-  border-radius: 6px;
+  justify-content: center;
+  border: 2px dashed var(--line2);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--field) 50%, transparent);
   color: var(--mute);
-  font-size: 18px;
-  pointer-events: none;
+  cursor: pointer;
+}
+.tl-slot .icon {
+  width: 22px;
+  height: 22px;
+}
+.tl-slot:hover {
+  border-color: var(--ember);
+  color: var(--ink);
 }
 .tl-clip {
   position: absolute;
   left: 0;
   top: 0;
-  height: 100px;
+  height: var(--tl-clips, 100px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -380,23 +916,23 @@
   /* Clips slide into place as they're reordered, staying end to end. */
   transition:
     transform 0.18s ease-out,
-    width 0.18s ease-out;
-  animation: tl-in 0.22s cubic-bezier(0.2, 1.5, 0.4, 1);
+    width 0.18s ease-out,
+    opacity 0.18s ease-out;
 }
-@keyframes tl-in {
-  from {
+/* A new one comes up softly. Not the one in the hand, which is drawn anew in every row it comes to. */
+@starting-style {
+  .tl-clip:not(.on) {
     opacity: 0;
-    scale: 0.85;
   }
 }
 .tl-clips.pulling .tl-clip {
   transition: none;
 }
+/* It isn't drawn larger: that would move it from under the hand, the further along the line the more. */
 .tl-clip.lifted {
   z-index: 5;
-  scale: 1.04;
   cursor: grabbing;
-  transition: scale 0.12s;
+  transition: none;
   box-shadow: 0 10px 24px var(--shadow);
 }
 /* Its edge and, selected, its ring, drawn over its frames. */
@@ -424,9 +960,9 @@
 .tl-picture {
   position: relative;
   flex: none;
-  height: 66px;
+  height: calc(var(--tl-clips, 100px) * 0.66);
   overflow: hidden;
-  background: var(--stage);
+  background: var(--card2);
 }
 .tl-sound {
   position: relative;
@@ -437,15 +973,13 @@
 }
 .tl-name {
   position: absolute;
-  left: 4px;
+  left: 7px;
   top: 4px;
-  max-width: calc(100% - 8px);
-  padding: 1px 6px;
+  max-width: calc(100% - 14px);
   overflow: hidden;
-  border-radius: 4px;
-  background: var(--scrim);
-  color: var(--ink);
-  font: 600 17px / 1.4 var(--sans);
+  color: #fff;
+  font: 600 14px / 1.4 var(--sans);
+  text-shadow: 0 0 3px #000c, 0 1px 2px #000c;
   text-overflow: ellipsis;
   white-space: nowrap;
   pointer-events: none;
@@ -461,9 +995,11 @@
 .tl-tiles {
   left: 0;
   right: 0;
+}
+.tl-tiles,
+.tl-frames {
   display: flex;
 }
-.tl-frames img,
 .tl-tile img,
 .tl-wave img {
   display: block;
@@ -472,17 +1008,24 @@
   object-fit: fill;
 }
 .tl-tile {
+  position: relative;
   flex: none;
   height: 100%;
+  overflow: hidden;
 }
 .tl-tile img {
   object-fit: cover;
+}
+/* All its frames in one picture, moved to the one that stands here. */
+.tl-frames .tl-tile img {
+  width: auto;
+  max-width: none;
 }
 /* Offline, a clip lasts nothing: a flag where it stands, saying why. */
 .tl-clip.offline {
   width: 26px;
   margin-left: -13px;
-  height: 66px;
+  height: calc(var(--tl-clips, 100px) * 0.66);
   align-items: center;
   justify-content: center;
   background: var(--bad);
@@ -497,43 +1040,169 @@
 .tl-clip.offline.on::after {
   box-shadow: 0 0 0 3px var(--select);
 }
+/* Not made yet: a place as long as its box asks for, with nothing in it. */
+.tl-clip.planned {
+  background: none;
+  color: var(--mute);
+}
+.tl-clip.planned .tl-name {
+  color: var(--ink);
+  text-shadow: none;
+}
+/* The picture it begins on, and its words beside that. */
+.tl-clip.planned:has(.tl-begins) {
+  flex-direction: row;
+}
+.tl-clip.planned:has(.tl-begins) .tl-name {
+  color: #fff;
+  text-shadow: 0 0 3px #000c, 0 1px 2px #000c;
+}
+.tl-begins {
+  position: relative;
+  flex: none;
+  height: 100%;
+  /* A narrow clip lets its handles stand out, not its picture. */
+  max-width: 100%;
+  overflow: hidden;
+  background: var(--card2);
+}
+.tl-begins img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.tl-begins + .tl-planned-words {
+  margin: 8px 18px 0 10px;
+  max-height: round(down, var(--tl-clips, 100px) - 16px, 21px);
+}
+.tl-clip.planned::after {
+  box-shadow: none;
+  border: 2px dashed var(--line2);
+}
 /* An end you pull: a 28px target around a thin grip once it's wanted. */
+/* A bar at each end of the clip under the pointer and of the picked one, over its frames: what it's pulled longer and shorter by. */
 .tl-handle {
   position: absolute;
   top: 0;
   bottom: 0;
   z-index: 2;
-  width: 28px;
-  max-width: 50%;
+  width: 14px;
+  background: var(--select);
+  opacity: 0;
   cursor: ew-resize;
   touch-action: none;
+  transition: opacity 0.1s;
 }
 .tl-handle::after {
   content: "";
   position: absolute;
-  top: 30px;
-  bottom: 30px;
-  width: 4px;
+  left: 50%;
+  top: 50%;
+  width: 3px;
+  height: 26px;
   border-radius: 2px;
-  background: var(--select);
-  opacity: 0;
-  transition: opacity 0.1s;
+  background: var(--panel);
+  translate: -50% -50%;
 }
 .tl-handle.in {
   left: 0;
-}
-.tl-handle.in::after {
-  left: 3px;
+  border-radius: 6px 0 0 6px;
 }
 .tl-handle.out {
   right: 0;
+  border-radius: 0 6px 6px 0;
 }
-.tl-handle.out::after {
-  right: 3px;
-}
-.tl-clip:hover .tl-handle::after,
-.tl-clip.on .tl-handle::after {
+.tl-clip:hover .tl-handle,
+.tl-clip.on .tl-handle {
   opacity: 1;
+}
+/* Held by one, the others are out of the way. */
+.tl-clips.pulling .tl-clip:not(.on) .tl-handle {
+  opacity: 0;
+}
+.tl-clip:not(.short):hover .tl-name,
+.tl-clip:not(.short).on .tl-name {
+  left: 18px;
+}
+/* Too narrow for them: they stand outside it, while it's picked or under the pointer. */
+.tl-clip.short {
+  overflow: visible;
+}
+.tl-clip.short:hover {
+  z-index: 4;
+}
+.tl-clip.short:not(:hover, .on) .tl-handle {
+  display: none;
+}
+.tl-clip.short .tl-handle.in {
+  left: -14px;
+}
+.tl-clip.short .tl-handle.out {
+  right: -14px;
+}
+.tl-lands {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 1;
+  height: var(--tl-clips, 100px);
+  box-sizing: border-box;
+  border: 2px dashed var(--select);
+  border-radius: 6px;
+  pointer-events: none;
+}
+/* Where an end meets another clip's, the film's start or the playhead. */
+.tl-snap {
+  position: absolute;
+  left: 0;
+  top: 34px;
+  bottom: 0;
+  z-index: 7;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--select);
+  pointer-events: none;
+}
+/* Between two clips that stand apart: black in the film. */
+.tl-gap {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: var(--tl-clips, 100px);
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--ink) 7%, transparent) 0 6px, transparent 6px 12px);
+  cursor: pointer;
+}
+.tl-gap:hover {
+  background-color: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.tl-gap[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 3px var(--select);
+}
+.tl-longer {
+  position: absolute;
+  left: 0;
+  top: 62px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 14px;
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 6px 18px var(--shadow);
+  font-size: var(--body);
+  white-space: nowrap;
+}
+.tl-longer .in-place-close {
+  position: static;
+}
+.tl-bubble.no-further {
+  background: var(--ood);
 }
 .tl-caret {
   position: absolute;
@@ -583,6 +1252,5 @@
 @media (prefers-reduced-motion: reduce) {
   .tl-clip {
     transition: none;
-    animation: none;
   }
 }

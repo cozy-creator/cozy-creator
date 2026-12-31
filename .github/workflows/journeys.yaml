@@ -1,6 +1,7 @@
 name: journeys
+run-name: ${{ inputs.ref && format('journeys {0}', inputs.ref) || '' }}
 # Real end-to-end user journeys (xs-275, xs-276, xs-277, xs-278, xs-279):
-# - Every push to `rc/*` + nightly ($0/day on ubuntu-24.04): CLI CPU journeys (J1, J2, J7a, J8)
+# - Every push to `rc/*` + nightly ($0/day on ubuntu-24.04): CLI CPU journeys (J1, J2, J7a, J8, J9)
 #   and live Playwright Canvas UI CPU journeys (UI-1, UI-2, UI-5) with canonical receipt.json + screenshots.
 #   Nightly discovers the open RC via `git ls-remote --heads origin 'rc/*' | sort -V | tail -n 1`
 #   (never paged `branches?per_page=100`).
@@ -12,6 +13,8 @@ name: journeys
 #   git SHA, binary digest & SIDECAR_SCHEMA_HASH, runs J3–J7b + UI-3/UI-4 (+ optional real cozy-eval),
 #   records benchmark ledger rows & runs the 10% warm-latency regression judge (`cozy-journeys bench-judge`),
 #   emits canonical receipt.json, and verifies termination + $0.00/hr BEFORE deleting isolated home.
+# - A branch: `gh workflow run journeys.yaml --ref rc/<x.y.z> -f ref=<branch>`. It runs on the RC, so it reads the RC's caches, which a run on the
+#   branch can't, and saves 5 minutes or so. With a change to this file itself: `--ref <branch>` and no `ref`.
 on:
   push:
     branches:
@@ -20,6 +23,11 @@ on:
     - cron: '15 7 * * *'
   workflow_dispatch:
     inputs:
+      ref:
+        description: "A branch of this repository to test instead of the one it runs on (scope cpu only)"
+        type: string
+        required: false
+        default: ""
       scope:
         description: "Journey scope to run: cpu (free), gpu (rented pod), or all"
         type: choice
@@ -69,13 +77,14 @@ on:
         required: false
         default: ""
       build_profile:
-        description: "Cargo build profile when not testing a release binary (release, rc-dev, or debug)"
+        description: "Cargo build profile when not testing a release binary; usual: debug without a GPU, as the RC's own runs, whose cache holds that alone, and rc-dev with one"
         type: choice
         options:
+          - usual
           - rc-dev
           - release
           - debug
-        default: rc-dev
+        default: usual
       candidate_sidecar:
         description: "Optional candidate Strassen sidecar tag (strassen-*) or HTTPS URL to install on the pod via --strassen"
         type: string
@@ -93,7 +102,7 @@ on:
         default: false
 
 concurrency:
-  group: journeys-${{ github.event_name }}-${{ inputs.scope || 'cpu' }}-${{ github.ref }}
+  group: journeys-${{ github.event_name }}-${{ inputs.scope || 'cpu' }}-${{ inputs.ref || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -118,6 +127,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           SCOPE: ${{ inputs.scope || 'cpu' }}
+          REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "push" ]; then
@@ -128,7 +138,10 @@ jobs:
             exit 0
           fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "target_ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            [ -z "$REF" ] || [ "$SCOPE" = cpu ] || { echo "::error::a run with a rented GPU tests the ref it runs on: start it with --ref $REF"; exit 1; }
+            # Its commit now, so that each job tests the same one.
+            target=$GITHUB_REF_NAME; [ -z "$REF" ] || target=$(git ls-remote --exit-code origin "refs/heads/$REF" | cut -f1)
+            echo "target_ref=$target" >> "$GITHUB_OUTPUT"
             case "$SCOPE" in
               cpu) echo "run_cpu=true" >> "$GITHUB_OUTPUT"; echo "run_gpu=false" >> "$GITHUB_OUTPUT" ;;
               gpu) echo "run_cpu=false" >> "$GITHUB_OUTPUT"; echo "run_gpu=true" >> "$GITHUB_OUTPUT" ;;
@@ -173,6 +186,8 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.target_ref }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - run: |
           set -euo pipefail
           test=project::power_loss_tests::a_run_outlives_a_power_loss_at_every_moment
@@ -180,7 +195,7 @@ jobs:
           grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/power-loss.txt" || { echo "::error::$test did not run"; exit 1; }
 
   cli-journeys:
-    name: CLI CPU Journeys (J1, J2, J7a, J8)
+    name: CLI CPU Journeys (J1, J2, J7a, J8, J9)
     needs: preflight
     if: needs.preflight.outputs.run_cpu == 'true'
     runs-on: ubuntu-24.04
@@ -198,6 +213,8 @@ jobs:
           install: false
       - uses: ./.github/actions/ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - name: Prepare pinned encrypted filesystem helper & verify FUSE
         run: |
           set -euo pipefail
@@ -214,7 +231,7 @@ jobs:
           TAG: ${{ inputs.tag || '' }}
           RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
           RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
-          BUILD_PROFILE: ${{ inputs.build_profile || 'debug' }}
+          BUILD_PROFILE: ${{ inputs.build_profile != 'usual' && inputs.build_profile || 'debug' }}
         run: |
           set -euo pipefail
           CAND_DIR="$RUNNER_TEMP/candidate-bin"
@@ -288,15 +305,19 @@ jobs:
           echo "cozy_bin=$COZY_BIN" >> "$GITHUB_OUTPUT"
           echo "journeys_bin=$JOURNEYS_BIN" >> "$GITHUB_OUTPUT"
           echo "cozy_sha=$(sha256sum "$COZY_BIN" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-      - name: Run real CPU CLI journeys (J1, J2, J7a, J8)
+      - name: Run real CPU CLI journeys (J1, J2, J7a, J8, J9)
         env:
           COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
           JOURNEYS_BIN: ${{ steps.bin.outputs.journeys_bin }}
           JOURNEY_FILTER: ${{ inputs.journeys || '' }}
+          # J10 may drop a computer's packets here, so that it vanishes without a word.
+          COZY_JOURNEY_PACKETS: '1'
         run: |
           set -euo pipefail
-          # J8's rental takes an encrypted project's runs only where memory can't go to a disk.
+          # J8's and J10's rental takes an encrypted project's runs only where memory can't go to a disk.
           sudo swapoff -a
+          # A connection whose other end is silent ends after 100 s, not 15 minutes.
+          sudo sysctl -qw net.ipv4.tcp_retries2=8
           mkdir -p "$RUNNER_TEMP/cli-artifacts"
           resolved_sha=$(git rev-parse HEAD)
           args=(--scope cpu --isolated-home --cozy-bin "$COZY_BIN" --git-sha "$resolved_sha" --artifacts "$RUNNER_TEMP/cli-artifacts")
@@ -340,6 +361,8 @@ jobs:
           package-json-file: web/app/package.json
           install: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - uses: ./.github/actions/ffmpeg
       - name: Prepare pinned encrypted filesystem helper & verify FUSE
         run: |
@@ -355,7 +378,7 @@ jobs:
           TAG: ${{ inputs.tag || '' }}
           RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
           RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
-          BUILD_PROFILE: ${{ inputs.build_profile || 'debug' }}
+          BUILD_PROFILE: ${{ inputs.build_profile != 'usual' && inputs.build_profile || 'debug' }}
         run: |
           set -euo pipefail
           CAND_DIR="$RUNNER_TEMP/candidate-bin"
@@ -516,6 +539,8 @@ jobs:
           install: false
       - uses: ./.github/actions/ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - name: Prepare pinned encrypted filesystem helper & verify FUSE before rent
         run: |
           set -euo pipefail
@@ -531,7 +556,7 @@ jobs:
           RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
           RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
           CANDIDATE_SIDECAR: ${{ inputs.candidate_sidecar || '' }}
-          BUILD_PROFILE: ${{ inputs.build_profile || 'rc-dev' }}
+          BUILD_PROFILE: ${{ inputs.build_profile != 'usual' && inputs.build_profile || 'rc-dev' }}
         run: |
           set -euo pipefail
           CAND_DIR="$RUNNER_TEMP/candidate-bin"
@@ -606,7 +631,7 @@ jobs:
                 ;;
             esac
           fi
-          "$COZY_BIN" __cozy_runtime --print-kernel-pins \
+          "$COZY_BIN" __gpu_worker --print-kernel-pins \
             | jq -e '.strict == true and (.pins | length) >= 8' >/dev/null \
             || { echo "::error::GPU candidate cozy binary does not carry strict compiled-in KERNEL_PINS"; exit 1; }
           SIDECAR_ARG=""
@@ -803,7 +828,7 @@ jobs:
           expected_ver=$("$COZY_BIN" --version | awk 'NR==1 {sub(/^cozy[[:space:]]+/, ""); print}')
           [ -n "$expected_ver" ] || { echo "::error::failed to read candidate engine version from $COZY_BIN --version"; exit 1; }
 
-          pins_out=$("$COZY_BIN" __cozy_runtime --print-kernel-pins)
+          pins_out=$("$COZY_BIN" __gpu_worker --print-kernel-pins)
           jq -e '.strict == true and (.pins | length) >= 8' <<< "$pins_out" >/dev/null \
             || { echo "::error::candidate $COZY_BIN does not carry strict compiled-in KERNEL_PINS"; exit 1; }
           expected_schema_hash=$(jq -r '.sidecar_schema_hash // .kernel_schema_hash // .schema_hash // empty' <<< "$pins_out")

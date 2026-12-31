@@ -2270,11 +2270,9 @@ class CozyClient:
         *,
         kind: str | None = None,
         capability: str | None = None,
-        style: str | None = None,
         model: str | None = "auto",
         project: str | None = None,
         hub: str | None = None,
-        max_vram_gb: int | None = None,
         params: Mapping[str, JsonValue] | None = None,
         references: Sequence[Mapping[str, JsonValue]] | None = None,
         refresh_catalog: bool = False,
@@ -2287,16 +2285,12 @@ class CozyClient:
             payload["kind"] = kind
         if capability is not None:
             payload["capability"] = capability
-        if style is not None:
-            payload["style"] = style
         if model is not None:
             payload["model"] = model
         if effective_project is not None:
             payload["project"] = effective_project
         if hub is not None:
             payload["hub"] = hub
-        if max_vram_gb is not None:
-            payload["max_vram_gb"] = max_vram_gb
         if params:
             payload["params"] = dict(params)
         if references:

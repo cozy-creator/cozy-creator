@@ -97,8 +97,15 @@ async fn judged(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refusal
 
 async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refusal> {
     let project = api.projects.get(api, id)?;
+    let mut written = project.folder.written().map_err(Refusal)?;
+    if let Some(with) = &asked.with {
+        super::take_with::put(api, &project.folder, &asked.names, with, &mut written).await.map_err(Refusal)?;
+    }
+    if let Some(draft) = &asked.draft {
+        super::draft_takes::ask(&mut written, &asked.names, draft).map_err(Refusal)?;
+    }
     let (targets, boxes, dir) = {
-        let doc = Doc::load(&project.folder).map_err(Refusal)?;
+        let doc = super::workflows::asked(api, &project.folder, &written).map_err(Refusal)?;
         let mut targets: BTreeMap<String, Vec<(String, String, Map<String, Value>)>> = BTreeMap::new();
         let mut boxes = vec![];
         for i in rendered(&doc, asked) {
@@ -111,7 +118,7 @@ async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refu
     };
     let hub = api.machines.hubs.default_origin();
     // What each box's render would send, which its function's needs rules read (cl-1103).
-    let asking = (!boxes.is_empty()).then(|| super::Asking::of(api, &project.folder)).flatten();
+    let asking = (!boxes.is_empty()).then(|| super::Asking::of_written(api, &project.folder, written)).flatten();
     let estimating = estimates(api, &project.id, &dir, &hub, boxes, asking.as_ref());
     // A machine that hasn't said what it has can't be judged: nothing is said of it.
     let Some(gpus) = gpus(api) else { return Ok(Fit { estimates: estimating.await, ..Fit::default() }) };
@@ -225,7 +232,7 @@ async fn timed(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec<On
 }
 
 /// What a rented card takes (`compared`) when the machine of `on`, whose `gpu` (empty: none) takes `run_ms` (none: unknown), runs `job` far slower,
-/// or has no GPU for a job that loads a model on one: its time there, and both times and its cost a render in a line. None: a project's
+/// or has no GPU for a job that loads a model on one: its time there, and in a line both times and what that card costs an hour. None: a project's
 /// own code, or no measured card qualifies.
 async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, on: &placement::Offer, gpu: &str, run_ms: Option<u64>) -> Option<Faster> {
     // A packages checkout's first-party package from source (`_/pkg/fn`) is timed by its source's benchmarks; a project's own code
@@ -245,7 +252,7 @@ async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, on: &placement:
     let here = run_ms.map(|ms| ms as f64).filter(|_| !cpu);
     let references = crate::placement::references_for(api, [job], vec![]);
     let (offer, away) = compared(&references, &job.function, &job.size, api::estimate::runs_of(&job.models), &offers, here)?;
-    let there = format!("a rented {}, {} and {} a render", offer.card, about(away / 1e3), per_render(offer.usd_micros_per_hour, away));
+    let there = format!("a rented {} at {}/h, {} a render", offer.card, ::api::calcifer::usd_an_hour(offer.usd_micros_per_hour), about(away / 1e3));
     let line = match (cpu, on.machine.is_local()) {
         (true, _) => format!("{}. On {there}.", placement::no_gpu_why(on)),
         (false, true) => format!("On this computer's {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
@@ -261,7 +268,7 @@ fn rendered(doc: &Doc, asked: &FitAsk) -> Vec<usize> {
         .names
         .iter()
         .filter_map(|name| find(doc, name).ok())
-        .filter(|&i| doc.makes(i) && doc.tool(i).is_none() && !tool::is_auto(&doc.target(i)))
+        .filter(|&i| doc.makes(i) && doc.assets[i].refused.is_none() && doc.tool(i).is_none() && !tool::is_auto(&doc.target(i)))
         .collect()
 }
 
@@ -339,12 +346,8 @@ fn gb(bytes: u64) -> String {
     format!("{} GB", (bytes as f64 / (1u64 << 30) as f64).round().max(1.0))
 }
 
-/// `ms` on `machine` and what that costs, if it costs: `about 22 min on rensuke, about $0.57`.
-pub(crate) fn takes(api: &Api, machine: &On, ms: i64) -> String {
-    let price = match machine { On::Machine(name) => api.machines.hourly(name), _ => None };
-    let price = price.filter(|hourly| *hourly > 0).map(|hourly| format!(", {}", per_render(hourly, ms as f64))).unwrap_or_default();
-    format!("{} on {machine}{price}", about(ms as f64 / 1e3))
-}
+/// `about 22 min on rensuke`.
+pub(crate) fn takes(machine: &On, ms: i64) -> String { format!("{} on {machine}", about(ms as f64 / 1e3)) }
 
 fn about(seconds: f64) -> String {
     match seconds {
@@ -453,10 +456,7 @@ impl Weights {
         if slots.is_empty() {
             return None;
         }
-        let on_box = (made.get("models").and_then(Value::as_object).into_iter().flatten())
-            .filter_map(|(param, slot)| Some((param.clone(), slot["ref"].as_str()?.to_owned())))
-            .collect();
-        Some(Self { slots, on_box })
+        Some(Self { slots, on_box: on_box(made) })
     }
 
     fn param(slot: &Slot) -> &str {
@@ -530,14 +530,6 @@ fn compared(references: &References, function: &str, size: &JobSize, runs: api::
         .filter(|(_, ms)| here_ms.is_none_or(|here| here > SLOWER * ms && here - ms > LONGER_S * 1e3))
         .min_by(|a, b| cost(a).total_cmp(&cost(b)).then(a.1.total_cmp(&b.1)))
         .map(|(offer, ms)| (offer.clone(), ms))
-}
-
-/// A render's cost at `usd_micros_per_hour` for `ms`, as a person reads it: `about $0.08`, `under $0.01`.
-fn per_render(usd_micros_per_hour: i64, ms: f64) -> String {
-    match usd_micros_per_hour as f64 * ms / 3.6e6 / 1e6 {
-        usd if usd < 0.01 => "under $0.01".into(),
-        usd => format!("about ${usd:.2}"),
-    }
 }
 
 /// The repository (`org/name`) a slot's choice names, as a machine names what it downloads; empty for any other choice.
@@ -693,6 +685,47 @@ pub(super) async fn checkpoints(api: &Api, hub: &str, package: &super::Package, 
     held(api, hub, package, &called, function, made, request, wanted, here).await
 }
 
+/// Whether all that `function` of `package` reads for `request`, with `made`'s choices, is on the machine whose status is `frame`. Asks no one.
+pub(super) fn all_on(package: &super::Package, function: &str, made: &Map<String, Value>, request: &Value, frame: &api::machine::StatusFrame) -> bool {
+    let Ok(interface) = Interface::parse(package.document()) else { return false };
+    let called = super::called(package, function);
+    let theirs = parsed(&called);
+    let (slots, on_box, loras) = (slots_of(&interface, &theirs), on_box(made), loras_of(&interface, function, made));
+    let wanted = super::wants(package, &called, function, Some(request));
+    let on_it = |path: &String| {
+        let Some(slot) = slots.get(path) else { return true };
+        let Some(written) = on_box.get(Weights::param(slot)).or(slot.default.as_ref()) else { return true };
+        let (model, components) = api::model_ref::components(written);
+        whole(frame, model, &if components.is_empty() { slot.fetched_components() } else { components })
+            && loras.get(path).into_iter().flatten().all(|lora| whole(frame, lora, &[]))
+    };
+    wanted.needed.iter().all(on_it) && (wanted.either.is_empty() || wanted.either.iter().any(|slots| slots.iter().all(on_it)))
+}
+
+/// The packages `called`, each by its name.
+fn parsed(called: &[(String, Arc<Value>)]) -> Vec<(&String, Interface)> {
+    called.iter().filter_map(|(name, document)| Some((name, Interface::parse(document).ok()?))).collect()
+}
+
+/// The checkpoints a box's `models` puts in a function's slots, by their names.
+fn on_box(made: &Map<String, Value>) -> BTreeMap<String, String> {
+    (made.get("models").and_then(Value::as_object).into_iter().flatten())
+        .filter_map(|(param, slot)| Some((param.clone(), slot["ref"].as_str()?.to_owned())))
+        .collect()
+}
+
+/// Every slot of a package, by its path: a function's own, and those of the functions it calls, another package's behind its name.
+fn slots_of<'a>(interface: &'a Interface, theirs: &'a [(&String, Interface)]) -> HashMap<String, &'a Slot> {
+    let mut slots: HashMap<String, &Slot> = (interface.callables.iter())
+        .flat_map(|callable| callable.models.iter().chain(interface.call_slots(callable)))
+        .map(|slot| (slot.path.clone(), slot))
+        .collect();
+    for (name, theirs) in theirs {
+        slots.extend(theirs.callables.iter().flat_map(|callable| &callable.models).map(|slot| (format!("{name}/{}", slot.path), slot)));
+    }
+    slots
+}
+
 /// Reads ahead what a quote of any request of `function` reads of the Hub (its slots' cards and headers, whatever its rules say), so
 /// an edit's quote reads none (cl-1123: 44068453992's I2I edit read them on its way, 0.7 s).
 pub(super) async fn read_ahead(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>) {
@@ -728,18 +761,8 @@ fn loras_of(interface: &Interface, function: &str, made: &Map<String, Value>) ->
 #[allow(clippy::too_many_arguments)]
 async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String, Arc<Value>)], function: &str, made: &Map<String, Value>, request: Option<&Value>, wanted: ::needs::Wants, here: Option<&api::machine::StatusFrame>) -> Vec<api::machine::ModelRef> {
     let Ok(interface) = Interface::parse(package.document()) else { return vec![] };
-    let theirs: Vec<(&String, Interface)> = called.iter().filter_map(|(name, document)| Some((name, Interface::parse(document).ok()?))).collect();
-    let on_box: BTreeMap<String, String> = (made.get("models").and_then(Value::as_object).into_iter().flatten())
-        .filter_map(|(param, slot)| Some((param.clone(), slot["ref"].as_str()?.to_owned())))
-        .collect();
-    // Every slot of the package, by its path: a function's own, and those of the functions it calls, another package's behind its name.
-    let mut slots: HashMap<String, &Slot> = (interface.callables.iter())
-        .flat_map(|callable| callable.models.iter().chain(interface.call_slots(callable)))
-        .map(|slot| (slot.path.clone(), slot))
-        .collect();
-    for (name, theirs) in &theirs {
-        slots.extend(theirs.callables.iter().flat_map(|callable| &callable.models).map(|slot| (format!("{name}/{}", slot.path), slot)));
-    }
+    let theirs = parsed(called);
+    let (slots, on_box) = (slots_of(&interface, &theirs), on_box(made));
     // What a function that has no model of its own is told to have another package's function read (`prompt-enhancer`'s `checkpoint`).
     let told = request.and_then(|request| request["checkpoint"].as_str()).map(str::trim).filter(|told| !told.is_empty() && interface.callables.iter().any(|callable| callable.name == function && callable.models.is_empty())).map(str::to_owned);
     // Each slot it may wait for, by its card's checkpoint, with the slot's choice and components: the cards read together, as are the
@@ -799,22 +822,22 @@ async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String,
             slot.or_else(lora).map(|(lane, written, picked)| (lane, written, components, picked))
         })
         .collect();
-    let headers = crate::stages::stage("headers", futures_util::future::join_all(lanes.iter().map(|(lane, _, components, _)| async move {
-        match &lane.header {
-            Some(header) => crate::hub::headers::wanted(api, hub, header, components).await,
-            None => None,
-        }
+    let headers = crate::stages::stage("headers", futures_util::future::join_all(lanes.iter().map(|(lane, _, components, picked)| async move {
+        let Some(header) = &lane.header else { return (None, vec![]) };
+        let chunks = crate::hub::headers::wanted(api, hub, header, components).await;
+        let lacks = if chunks.is_none() && *picked { crate::hub::headers::lacks(api, hub, header, components).await } else { vec![] };
+        (chunks, lacks)
     })))
     .await;
     let mut counted: HashSet<String> = HashSet::new();
     let mut models = vec![];
-    for ((lane, written, components, picked), chunks) in lanes.into_iter().zip(headers) {
+    for ((lane, written, components, picked), (chunks, lacks)) in lanes.into_iter().zip(headers) {
         let checkpoint = lane.checkpoint.clone();
         let bytes = match chunks {
             Some(chunks) => chunks.iter().filter(|chunk| counted.insert(chunk.sha256.clone())).map(|chunk| chunk.length).sum(),
             None => lane.bytes,
         };
-        models.push(api::machine::ModelRef { checkpoint, bytes, model: repository(written), reads: 0, components, lane: lane.name.clone(), picked });
+        models.push(api::machine::ModelRef { checkpoint, bytes, model: repository(written), reads: 0, components, lane: lane.name.clone(), picked, lacks });
     }
     models
 }
@@ -869,7 +892,7 @@ mod tests {
             }});
             let applied = crate::project::apply::apply(State(api.clone()), Path(film.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0;
             assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
-            let fit = judged(&api, &film, &FitAsk { names: vec!["line".into(), "picture".into()] }).await.map_err(|refused| refused.0.into_message()).unwrap();
+            let fit = judged(&api, &film, &FitAsk { names: vec!["line".into(), "picture".into()], with: None, draft: None }).await.map_err(|refused| refused.0.into_message()).unwrap();
             let said: Vec<_> = fit.estimates.iter().map(|one| (one.name.as_str(), one.machine.as_str(), one.run_ms)).collect();
             assert_eq!(said, [("picture", "card", None)]);
             api.down().await.unwrap();

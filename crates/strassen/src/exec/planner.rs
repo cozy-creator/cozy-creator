@@ -1426,7 +1426,7 @@ pub fn recommend_ffn_row_stripes(budget: &HardwareBudget, rows: usize, ffn_dim: 
 }
 
 /// Summary of the primary lookahead residency decision for a block sequence under `hw_budget`
-/// (shared single source of truth between [`plan_residency_ladder`] and `cozy-runtime` live
+/// (shared single source of truth between [`plan_residency_ladder`] and `gpu-worker` live
 /// admission).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LookaheadResidencyDecision {

@@ -11,6 +11,7 @@ use std::{
 };
 
 use api::{calcifer::project::VaultRenamed, error::{Error, Kind}};
+use project_mount::Zeroizing;
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params, types::Value as Sql};
 use sha2::{Digest as _, Sha256};
 
@@ -68,7 +69,7 @@ const SCHEMA: &str = "
         value TEXT NOT NULL,
         PRIMARY KEY (box, field)
     ) STRICT, WITHOUT ROWID;
-    CREATE TABLE canvas (key TEXT PRIMARY KEY, name TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL, seq INTEGER NOT NULL, by TEXT NOT NULL, attached_to TEXT, collapsed INTEGER NOT NULL DEFAULT 0) STRICT;
+    CREATE TABLE canvas (key TEXT PRIMARY KEY, name TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL, seq INTEGER NOT NULL, by TEXT NOT NULL, collapsed INTEGER NOT NULL DEFAULT 0) STRICT;
     CREATE TABLE lock_assets (key TEXT PRIMARY KEY, record TEXT NOT NULL) STRICT;
     CREATE TABLE versions (
         key TEXT NOT NULL,
@@ -78,38 +79,28 @@ const SCHEMA: &str = "
         PRIMARY KEY (key, number)
     ) STRICT, WITHOUT ROWID;
     CREATE TABLE lock_files (sha256 TEXT PRIMARY KEY, record TEXT NOT NULL) STRICT;
-    CREATE TABLE run_files (ord INTEGER PRIMARY KEY, run INTEGER NOT NULL, function TEXT NOT NULL, output TEXT NOT NULL, sha256 TEXT NOT NULL) STRICT;
     CREATE TABLE lock_runs (ord INTEGER PRIMARY KEY, record TEXT NOT NULL) STRICT;
     CREATE TABLE facts (kind TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (kind, name)) STRICT, WITHOUT ROWID;
     CREATE TABLE walk (id INTEGER PRIMARY KEY CHECK (id = 1), record TEXT NOT NULL) STRICT;
     CREATE TABLE asked (digest TEXT PRIMARY KEY, text TEXT NOT NULL) STRICT;
     CREATE TABLE measured (sha256 TEXT PRIMARY KEY, record TEXT NOT NULL) STRICT;
-    CREATE TABLE request_keys (key TEXT PRIMARY KEY, digest TEXT NOT NULL, status INTEGER, content_type TEXT, body BLOB, at_ms INTEGER NOT NULL) STRICT;
-    CREATE TABLE ops (
-        id INTEGER PRIMARY KEY,
-        seq INTEGER NOT NULL,
-        at_ms INTEGER NOT NULL,
-        by TEXT NOT NULL,
-        words TEXT NOT NULL,
-        edits TEXT NOT NULL,
-        changes TEXT NOT NULL,
-        undone TEXT,
-        scope TEXT NOT NULL DEFAULT ''
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS ops_scope_id ON ops(scope, id);";
+    CREATE TABLE request_keys (key TEXT PRIMARY KEY, digest TEXT NOT NULL, status INTEGER, content_type TEXT, body BLOB, at_ms INTEGER NOT NULL) STRICT;";
 const CRDT_SCHEMA: &str = "
     CREATE TABLE crdt_document (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         format INTEGER NOT NULL,
         snapshot BLOB NOT NULL,
         heads TEXT NOT NULL
-    ) STRICT;
-    CREATE TABLE crdt_changes (
-        hash TEXT PRIMARY KEY,
-        seq INTEGER NOT NULL,
-        actor TEXT NOT NULL,
-        bytes BLOB NOT NULL
     ) STRICT;";
+/// What each edit added to the document since it was last written whole (cl-1600): its stream is the snapshot and then these, in order.
+/// `heads` is where the document stands after the row, `length` how much all rows up to it hold.
+const TAIL: &str = "CREATE TABLE crdt_tail (n INTEGER PRIMARY KEY, bytes BLOB NOT NULL, heads TEXT NOT NULL, length INTEGER NOT NULL) STRICT;";
+/// How the document is stored (`crdt_document.format`): all in its snapshot, as Cozy did it before cl-1600, or with `crdt_tail`. The first
+/// edit takes a project from the one to the other, and a Cozy from before then says that it needs an update.
+const WHOLE: i64 = 1;
+pub(super) const TAILED: i64 = 2;
+/// A stream this much longer than its snapshot is written whole at the first edit after it was read: 1 MB. (A test's debug build takes minutes to write that.)
+const FOLD: i64 = if cfg!(test) { 1 << 16 } else { 1 << 20 };
 
 /// How long a request's answer is kept for its retries.
 const KEY_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
@@ -136,6 +127,8 @@ pub(crate) struct Stored {
     /// Whether project.db's rows are what this holds, their digest checked as they were read or kept as they were written: a write then
     /// writes only what it changed of them.
     pub(super) rows_held: bool,
+    /// Those rows are another build's, which reads the same (`ROWS_FORM`): what's written into the document never begins from them (`Folder::act`).
+    pub(super) borrowed: bool,
     /// The ids of the rows that were told apart as they were read (`crdt::second_rows`): the document has them otherwise, until the next write.
     pub(super) mended: Vec<String>,
     pub seq: u64,
@@ -273,7 +266,8 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
     if read_only && path.with_extension("db-journal").exists() {
         connect(path, false)?.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).map_err(|error| sql(path, error))?;
     }
-    platform::durable::sealed::open(path, flags, WAIT).map_err(|error| match error.sqlite_error_code() {
+    let agrees = |left: &Connection, pages: &[u32]| stands(left, pages, path).unwrap_or(false);
+    platform::durable::sealed::open_if(path, flags, WAIT, Some(&agrees)).map_err(|error| match error.sqlite_error_code() {
         Some(rusqlite::ErrorCode::SystemIoFailure) => shut(&error),
         _ => sql(path, error),
     })
@@ -291,7 +285,6 @@ fn current_reader(path: &Path, read_only: bool) -> Result<Connection, Error> {
     // Only a current one: a project.db not yet migrated is opened as the project's reader opens it, which migrates it.
     require_current(&conn, path)?;
     conn.pragma_update(None, "query_only", "ON").map_err(|error| sql(path, error))?;
-    conn.pragma_update(None, "temp_store", "MEMORY").map_err(|error| sql(path, error))?;
     crate::store::register_owner(&conn, path.parent().map(Path::to_owned)).map_err(|error| sql(path, error))?;
     Ok(conn)
 }
@@ -398,7 +391,7 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
         };
         match discarded {
             true => held.discarded.push(version),
-            false if version.of_shot.is_some() => held.films.push(version),
+            false if version.is_beside() => held.films.push(version),
             false => held.versions.push(version),
         }
     }
@@ -427,6 +420,7 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
     for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))).map_err(e)? {
         match row.map_err(e)? {
             (kind, name, value) if kind == "reserved" => lock.reserved.extend(unknown::read(&value).map(|tags| (name, tags))),
+            (kind, name, value) if kind == "workflows" => lock.workflows.extend(unknown::read(&value).map(|flows: api::workflow::Workflows| (name, flows.sound()))),
             (kind, name, value) if kind == "makes" => drop(lock.makes.insert(name, value)),
             (kind, name, value) if kind == "release" => drop(lock.releases.insert(name, value)),
             _ => {}
@@ -456,10 +450,10 @@ fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
         true => conn.query_row("SELECT format FROM crdt_document WHERE id = 1", [], |row| row.get(0)).optional().map_err(|error| sql(path, error))?,
         false => None,
     };
-    if format.is_some_and(|format| format > crdt::FORMAT) {
+    if format.is_some_and(|format| format > TAILED) {
         return Err(newer(path));
     }
-    let required_tables = ["meta", "boxes", "fields", "canvas", "lock_runs", "runs", "project_keys", "crdt_document", "crdt_changes"];
+    let required_tables = ["meta", "boxes", "fields", "canvas", "lock_runs", "runs", "project_keys", "crdt_document"];
     let mut valid_schema = true;
     for table in required_tables {
         if !has_table(conn, table).map_err(|error| sql(path, error))? {
@@ -469,7 +463,6 @@ fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
     }
     if valid_schema {
         valid_schema = has_column(conn, "boxes", "id").map_err(|error| sql(path, error))?
-            && has_column(conn, "canvas", "attached_to").map_err(|error| sql(path, error))?
             && has_column(conn, "canvas", "collapsed").map_err(|error| sql(path, error))?
             && has_column(conn, "crdt_document", "format").map_err(|error| sql(path, error))?;
     }
@@ -478,11 +471,11 @@ fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
             .remedy("Keep this database safe, and make a new project in a separate empty folder."));
     }
     match format {
-        Some(format) if format == crdt::FORMAT => Ok(()),
+        Some(WHOLE | TAILED) => Ok(()),
         Some(format) => Err(Error::new(
             Kind::Validation,
             "project_db_version",
-            format!("{} uses format {format}, and Cozy only opens format {}.", path.display(), crdt::FORMAT),
+            format!("{} uses format {format}, and Cozy only opens formats {WHOLE} and {TAILED}.", path.display()),
         )),
         None => Err(Error::new(
             Kind::Validation,
@@ -499,7 +492,6 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.pragma_update(None, "synchronous", synchronous).map_err(e)?;
     conn.pragma_update(None, "journal_mode", "WAL").map_err(e)?;
     conn.execute_batch(super::journal::UNSEEN_SCHEMA).map_err(e)?;
-    conn.execute_batch(super::journal::DRAFTS).map_err(e)?;
     conn.execute_batch(super::journal::PLACEMENTS).map_err(e)?;
     conn.execute_batch(super::journal::RETRIES).map_err(e)?;
     conn.execute_batch(super::journal::CAME_FROM).map_err(e)?;
@@ -507,16 +499,11 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.execute_batch(super::journal::ROUTES).map_err(e)?;
     conn.execute_batch(super::journal::RESPONSES).map_err(e)?;
     conn.execute_batch(super::journal::ELSEWHERE).map_err(e)?;
-    if has_table(conn, "ops").map_err(e)? {
-        if !has_column(conn, "ops", "scope").map_err(e)? {
-            conn.execute_batch("ALTER TABLE ops ADD COLUMN scope TEXT NOT NULL DEFAULT '';").map_err(e)?;
-        }
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS ops_scope_id ON ops(scope, id);").map_err(e)?;
-    }
     conn.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(e)?;
     conn.execute_batch(DIRECTOR_LOOP_SCHEMA).map_err(e)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
-    conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
+    // What's deleted is overwritten, not left in a free page.
+    conn.pragma_update(None, "secure_delete", "ON").map_err(e)?;
     crate::store::register_owner(conn, path.parent().map(Path::to_owned)).map_err(e)?;
     // Checkpoints run beside writes, never in a commit.
     conn.pragma_update(None, "wal_autocheckpoint", 0).map_err(e)
@@ -531,7 +518,7 @@ pub(crate) fn identity(conn: &Connection) -> Option<(String, String)> {
     {
         return Some(kept);
     }
-    let (bytes, heads): (Vec<u8>, String) = conn.query_row("SELECT snapshot, heads FROM crdt_document WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?))).ok()?;
+    let Stream { bytes, heads, .. } = stream(conn, Path::new(DB)).ok()?;
     crdt::identity_bytes(&bytes, &heads)
 }
 
@@ -541,9 +528,36 @@ pub(crate) fn address(conn: &Connection) -> Option<(String, Option<String>)> {
     Some((id, conn.query_row("SELECT value FROM meta WHERE key = 'code'", [], |row| row.get(0)).optional().ok()?))
 }
 
-/// Keeps the project's identity and optional public code in one transaction.
+const STORE_SECRET: &str = "store_secret";
+
+/// The secret of the project `id` for what it has on rentals (`hosted`). It's kept with the id, which a copy has another of, and loses it as
+/// it gets that one (`set_identity`). One that can't be read, or is another project's, is an error and never passes for none: what the
+/// project has there opens with nothing else.
+pub(crate) fn store_secret(conn: &Connection, id: &str) -> crate::store::Result<Option<Zeroizing<[u8; 32]>>> {
+    let Some(kept) = try_meta(conn, STORE_SECRET)?.map(Zeroizing::new) else { return Ok(None) };
+    let Some(spelled) = kept.strip_prefix(id).and_then(|rest| rest.strip_prefix(' ')) else {
+        return Err(crate::store::StoreError::ProjectKey("the secret that opens its files there is another project's".into()));
+    };
+    let raw = Zeroizing::new(hex::decode(spelled).unwrap_or_default());
+    raw.as_slice().try_into().map(|secret| Some(Zeroizing::new(secret))).map_err(|_| crate::store::StoreError::ProjectKey("the secret that opens its files there can't be read".into()))
+}
+
+/// [`store_secret`], made if there's none. In a write of its own, so of two that make it at once one does.
+pub(crate) fn make_store_secret(tx: &rusqlite::Transaction<'_>, id: &str) -> crate::store::Result<Zeroizing<[u8; 32]>> {
+    if let Some(kept) = store_secret(tx, id)? { return Ok(kept); }
+    let mut made = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *made).map_err(|error| crate::store::StoreError::ProjectKey(format!("the secret that opens its files there can't be made ({error})")))?;
+    let kept = Zeroizing::new(format!("{id} {}", *Zeroizing::new(hex::encode(&*made))));
+    tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", [STORE_SECRET, kept.as_str()])?;
+    Ok(made)
+}
+
+/// Keeps the project's identity and optional public code in one transaction. One that gets another id is a copy: its original's secret goes.
 pub(crate) fn set_identity(conn: &mut Connection, at: &Path, id: &str, name: &str, code: Option<&str>) -> Result<(), Error> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| sql(at, e))?;
+    if try_meta(&tx, "id").map_err(|e| sql(at, e))?.is_some_and(|was| was != id) {
+        tx.execute("DELETE FROM meta WHERE key = ?1", [STORE_SECRET]).map_err(|e| sql(at, e))?;
+    }
     identity_rows(&tx, id, name).map_err(|e| sql(at, e))?;
     if let Some(code) = code {
         tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('code', ?1)", [code]).map_err(|e| sql(at, e))?;
@@ -552,8 +566,7 @@ pub(crate) fn set_identity(conn: &mut Connection, at: &Path, id: &str, name: &st
     let mut doc = read_document(&tx, at)?;
     let old_heads = doc.doc.get_heads();
     doc.set_identity(id, name)?;
-    let seq = meta(&tx, "seq").and_then(|value| value.parse().ok()).unwrap_or(0);
-    save_document(&tx, at, &mut doc, seq, Some(&old_heads))?;
+    save_document(&tx, at, &mut doc, Some(&old_heads))?;
     // Its identity is no row of a box: rows that stood at the document stand at it still.
     if let Some(kept) = kept {
         keep_rows_at(&tx, at, kept)?;
@@ -641,10 +654,10 @@ fn made_at(at: &Path, mut rows: BTreeMap<String, Asset>) -> BTreeMap<String, Ass
     rows
 }
 
-/// `load` in one read transaction, and the `data_version` it's of.
-pub(crate) fn read(conn: &Connection, at: &Path) -> Result<(i64, Stored), Error> {
+/// `load` in one read transaction, all of it from `document` if that's as the document stands, and the `data_version` it's of.
+pub(crate) fn read(conn: &Connection, at: &Path, document: Option<&Arc<crdt::Document>>) -> Result<(i64, Stored), Error> {
     let tx = conn.unchecked_transaction().map_err(|e| sql(at, e))?;
-    let stored = load(&tx, at)?;
+    let stored = load_from(&tx, at, document)?;
     Ok((data_version(&tx), stored))
 }
 
@@ -652,9 +665,16 @@ pub(crate) fn read(conn: &Connection, at: &Path) -> Result<(i64, Stored), Error>
 /// left them (`rows_kept`); else the document, decoded, as when another writer set a document in its place or changed a row, or it holds
 /// what its rows can't (two boxes of one name).
 pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
-    let (mut stored, from_doc) = match rows_kept(conn, at)?.filter(Kept::is_ours) {
+    load_from(conn, at, None)
+}
+
+fn load_from(conn: &Connection, at: &Path, document: Option<&Arc<crdt::Document>>) -> Result<Stored, Error> {
+    let stands = document_at(conn, at)?.0;
+    let document = document.filter(|doc| doc.heads().into_iter().collect::<std::collections::BTreeSet<_>>() == stands);
+    let (mut stored, from_doc) = match rows_kept(conn, at)?.filter(Kept::reads_alike) {
+        _ if let Some(doc) = document => (from_document(doc.clone())?, true),
         Some(kept) => match read_rows(conn, at) {
-            Ok((rows, read)) if read == kept.digest => (rows, false),
+            Ok((rows, read)) if read == kept.digest => (Stored { borrowed: !kept.is_ours(), ..rows }, false),
             Ok(_) => {
                 tracing::warn!("a project: its rows aren't as its last commit left them; it's read from its document, and its next write writes them again");
                 (from_document(read_document(conn, at)?)?, true)
@@ -669,6 +689,8 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
     let mut lock = read_lock(conn, at)?;
     let others = crdt::second_rows(&lock.assets, &stored.written);
     if !others.is_empty() {
+        // Mended from the document alone, never from another build's rows.
+        if stored.borrowed { return load_from(conn, at, Some(&Arc::new(read_document(conn, at)?))); }
         // Rows of a Cozy before cl-1873: what the box made since it came back is in them, and not in the document.
         let rows = made_at(at, crdt::part_rows(&mut lock.assets, others));
         let mut doc = match &stored.crdt {
@@ -744,12 +766,17 @@ fn save_walk(tx: &Transaction<'_>, walk: &WalkFile) -> rusqlite::Result<()> {
 /// What a commit's rows say the document stood at as they were written (its heads, and the length of its stream), and their digest.
 const ROWS_AT: &str = "rows_at";
 
+/// What a build reads in a document, as a digest of what it reads in the one of `the_rows_form_is_what_a_document_reads_as`, which says what
+/// this has to be once that changed: builds that read the same take each other's rows (cl-1915).
+const ROWS_FORM: &str = "b968c7c9b4fd869d";
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RowsAt {
     heads: std::collections::BTreeSet<String>,
     bytes: i64,
     rows: String,
-    /// The Cozy that wrote them. Another may read more in the document than that one put into its rows (cl-1692).
+    /// The Cozy that wrote them: its `ROWS_FORM` and commit. One with another form may read more in the document than that one put into its
+    /// rows (cl-1692).
     #[serde(default)]
     by: String,
 }
@@ -762,11 +789,15 @@ struct Kept {
 
 impl Kept {
     fn ours(digest: Digest) -> Self {
-        Self { digest, by: api::COMMIT.to_owned() }
+        Self { digest, by: format!("{ROWS_FORM} {}", api::commit()) }
+    }
+
+    fn reads_alike(&self) -> bool {
+        self.by.split(' ').next() == Some(ROWS_FORM)
     }
 
     fn is_ours(&self) -> bool {
-        self.by == api::COMMIT
+        self.by == Self::ours(self.digest).by
     }
 }
 
@@ -777,7 +808,6 @@ struct Digest([u8; 32]);
 
 impl Digest {
     fn flip(&mut self, table: &str, row: &[Sql]) {
-        let row = digest_slice(table, row);
         let mut hash = Sha256::new();
         hash.update(table.as_bytes());
         for value in row {
@@ -811,15 +841,6 @@ impl Digest {
     }
 }
 
-/// Canvas rows with default attachment/collapse hash identically to 7-column legacy rows so existing schema-7 digests stay valid.
-fn digest_slice<'a>(table: &str, row: &'a [Sql]) -> &'a [Sql] {
-    if table == CANVAS && row.len() == 9 && matches!((&row[7], &row[8]), (Sql::Null, Sql::Integer(0))) {
-        &row[..7]
-    } else {
-        row
-    }
-}
-
 /// Each row in a read's order and a commit's alike.
 const HEAD: &str = "head";
 const BOXES: &str = "boxes";
@@ -845,9 +866,36 @@ fn put(tx: &Transaction, digest: &mut Digest, table: &str, statement: &str, row:
     Ok(())
 }
 
-/// The document as its row says it stands: its heads, and its stream's length (SQLite reads it from the row's header).
+/// `read` in one read transaction: the snapshot and its tail are of one state.
+fn at_once<R>(conn: &Connection, at: &Path, read: impl FnOnce(&Connection) -> rusqlite::Result<R>) -> Result<R, Error> {
+    match conn.is_autocommit() {
+        true => conn.unchecked_transaction().and_then(|tx| read(&tx)),
+        false => read(conn),
+    }
+    .map_err(|e| sql(at, e))
+}
+
+fn stored_as(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT format FROM crdt_document WHERE id = 1", [], |row| row.get(0))
+}
+
+/// The heads after the last row of its tail, and how much the tail holds. None: there's none.
+fn tail(conn: &Connection) -> rusqlite::Result<Option<(String, i64)>> {
+    match stored_as(conn)? {
+        TAILED => conn.query_row("SELECT heads, length FROM crdt_tail ORDER BY n DESC LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?))).optional(),
+        _ => Ok(None),
+    }
+}
+
+/// The document's heads as they're written, and its stream's length (SQLite reads a snapshot's from the row's header).
+fn ends_at(conn: &Connection) -> rusqlite::Result<(String, i64)> {
+    let (heads, whole): (String, i64) = conn.query_row("SELECT heads, length(snapshot) FROM crdt_document WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(tail(conn)?.map_or((heads, whole), |(heads, added)| (heads, whole + added)))
+}
+
+/// The document as it stands: its heads, and its stream's length.
 fn document_at(conn: &Connection, at: &Path) -> Result<(std::collections::BTreeSet<String>, i64), Error> {
-    let (heads, bytes): (String, i64) = conn.query_row("SELECT heads, length(snapshot) FROM crdt_document WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|e| sql(at, e))?;
+    let (heads, bytes) = at_once(conn, at, ends_at)?;
     let heads: Vec<String> = serde_json::from_str(&heads).map_err(|error| err(at, super::unparsed(&error)))?;
     Ok((heads.into_iter().collect(), bytes))
 }
@@ -879,7 +927,8 @@ fn rows_written(tx: &Transaction, at: &Path, written: &Written, digest: Digest) 
 }
 
 /// The project as its document says, decoded: what its rows say when they stand.
-fn from_document(doc: crdt::Document) -> Result<Stored, Error> {
+fn from_document(doc: impl Into<Arc<crdt::Document>>) -> Result<Stored, Error> {
+    let doc = doc.into();
     let (heads, conflicts) = (doc.heads(), doc.conflicts());
     let mut stored = doc.into_stored()?;
     (stored.heads, stored.conflicts) = (Arc::new(heads), Arc::new(conflicts));
@@ -900,9 +949,9 @@ fn all_rows(tx: &Transaction, at: &Path, stored: &Stored) -> Result<Digest, Erro
     Ok(digest)
 }
 
-const CANVAS_IN: &str = "INSERT INTO canvas (key, name, x, y, w, seq, by, attached_to, collapsed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+const CANVAS_IN: &str = "INSERT INTO canvas (key, name, x, y, w, seq, by, collapsed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 
-fn canvas_row(key: &str, row: &CardRow) -> [Sql; 9] {
+fn canvas_row(key: &str, row: &CardRow) -> [Sql; 8] {
     [
         Sql::Text(key.to_owned()),
         Sql::Text(row.name.clone()),
@@ -911,7 +960,6 @@ fn canvas_row(key: &str, row: &CardRow) -> [Sql; 9] {
         row.card.w.map_or(Sql::Null, Sql::Real),
         Sql::Integer(row.seq as i64),
         Sql::Text(row.by.clone()),
-        row.card.attached_to.clone().map_or(Sql::Null, Sql::Text),
         Sql::Integer(i64::from(row.card.collapsed)),
     ]
 }
@@ -970,15 +1018,11 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
         Sql::Real(x) => Ok(*x),
         other => Err(err(at, format!("a canvas row has {other:?} where a number belongs"))),
     };
-    for row in read(CANVAS, "SELECT key, name, x, y, w, seq, by, attached_to, collapsed FROM canvas")? {
+    for row in read(CANVAS, "SELECT key, name, x, y, w, seq, by, collapsed FROM canvas")? {
         let w = match &row[4] { Sql::Null => None, w => Some(number(w)?) };
         let seq = match row[5] { Sql::Integer(seq) => seq as u64, _ => 0 };
-        let attached_to = match row.get(7) {
-            None | Some(Sql::Null) => None,
-            Some(value) => Some(text(value)?),
-        };
-        let collapsed = matches!(row.get(8), Some(Sql::Integer(flag)) if *flag != 0);
-        let card = api::calcifer::project::Card { x: number(&row[2])?, y: number(&row[3])?, w, attached_to, collapsed };
+        let collapsed = matches!(row.get(7), Some(Sql::Integer(flag)) if *flag != 0);
+        let card = api::calcifer::project::Card { x: number(&row[2])?, y: number(&row[3])?, w, collapsed };
         canvas.insert(text(&row[0])?, CardRow { name: text(&row[1])?, card, seq, by: text(&row[6])? });
     }
     let kept = meta(conn, CONFLICTS);
@@ -990,6 +1034,12 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
     let heads: Vec<String> = document_at(conn, at)?.0.into_iter().collect();
     let stored = Stored { written: Arc::new(written), canvas: Arc::new(canvas), heads: Arc::new(heads), conflicts: Arc::new(conflicts), rows_held: true, ..Default::default() };
     Ok((stored, digest))
+}
+
+/// The canonical document of the project at `at`, decoded once its file is closed again: that takes seconds for a large one, and a lock waits for the file.
+pub(super) fn document_in(at: &Path) -> Result<crdt::Document, Error> {
+    let read = stream(&connect(at, true)?, at)?;
+    decoded(read, at)
 }
 
 /// The canonical document, decoded: what a write, a merge or history needs, and what `integrity` holds the rows to.
@@ -1046,10 +1096,10 @@ pub(crate) fn integrity(conn: &Connection, at: &Path) -> Result<Vec<String>, Err
             // A read takes the document: the rows aren't read.
             return Ok(found);
         }
+        // A read takes the document: another Cozy's rows aren't read, and may hold other columns.
+        Some(kept) if !kept.reads_alike() => return Ok(found),
         // A read takes the document, and the rows are said as they differ.
         Some(kept) if kept.digest != read => found.push(format!("rows changed past Calcifer: their digest is {}, their last commit's {}", read.hex(), kept.digest.hex())),
-        // Nor does a read take another Cozy's.
-        Some(kept) if !kept.is_ours() => return Ok(found),
         Some(_) => {}
     }
     found.extend(rows_differ(&rows, &projected));
@@ -1062,6 +1112,27 @@ pub(crate) fn integrity(conn: &Connection, at: &Path) -> Result<Vec<String>, Err
         found.push(format!("heads: rows {:?} | document {:?}", rows.heads, heads));
     }
     Ok(found)
+}
+
+/// Whether the project.db `left` without a lost save is as a whole save left it, though it has these `pages` as the lost one wrote them too
+/// (`torn::Agrees`). A part of a change to the tables that the rows' digest covers shows. Of a page of any other nothing would.
+fn stands(left: &Connection, pages: &[u32], at: &Path) -> Result<bool, Error> {
+    let e = |error| sql(at, error);
+    let mut table = left.prepare("SELECT coalesce(tbl_name, dbstat.name) FROM dbstat LEFT JOIN sqlite_schema ON sqlite_schema.name = dbstat.name WHERE pageno = ?1").map_err(e)?;
+    for page in pages {
+        // One that is in no table holds nothing.
+        let table: Option<String> = table.query_row([page], |row| row.get(0)).optional().map_err(e)?;
+        if table.is_some_and(|table| ![HEAD, BOXES, FIELDS, CANVAS].contains(&table.as_str())) {
+            return Ok(false);
+        }
+    }
+    agrees(left, at)
+}
+
+/// Whether SQLite finds it whole, and its rows, its document and what `meta` says of both agree.
+fn agrees(conn: &Connection, at: &Path) -> Result<bool, Error> {
+    let whole: String = conn.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0)).map_err(|error| sql(at, error))?;
+    Ok(whole == "ok" && integrity(conn, at)?.is_empty())
 }
 
 /// Where `rows` (as a read takes them) and `document` (as it projects, in stored order) say otherwise: boxes, head, canvas, alternatives.
@@ -1087,36 +1158,154 @@ fn rows_differ(rows: &Stored, document: &Stored) -> Vec<String> {
     found
 }
 
-fn read_document(conn: &Connection, at: &Path) -> Result<crdt::Document, Error> {
-    let (format, bytes, heads): (i64, Vec<u8>, String) = conn.query_row("SELECT format, snapshot, heads FROM crdt_document WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(|e| sql(at, e))?;
-    if format != crdt::FORMAT {
-        return Err(err(at, format!("it uses storage format {format}, which this version of Cozy doesn't know. Update Cozy")));
-    }
-    crdt::Document::load(&bytes, &heads, at)
+/// The document's whole stream, and how much of it was added since it was last written whole: all of it, as far as one all in its snapshot tells.
+struct Stream {
+    format: i64,
+    bytes: Vec<u8>,
+    heads: String,
+    added: i64,
 }
 
-fn save_document(tx: &Transaction<'_>, at: &Path, doc: &mut crdt::Document, seq: u64, base: Option<&[automerge::ChangeHash]>) -> Result<(), Error> {
-    if let Some(change) = doc.doc.get_last_local_change() {
-        tx.execute("INSERT OR IGNORE INTO crdt_changes (hash, seq, actor, bytes) VALUES (?1, ?2, ?3, ?4)", params![change.hash().to_string(), seq as i64, change.actor_id().to_hex_string(), change.raw_bytes()]).map_err(|e| sql(at, e))?;
+fn stream(conn: &Connection, at: &Path) -> Result<Stream, Error> {
+    at_once(conn, at, |conn| {
+        let (format, mut bytes, mut heads): (i64, Vec<u8>, String) = conn.query_row("SELECT format, snapshot, heads FROM crdt_document WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let snapshot = if format == TAILED { bytes.len() } else { 0 };
+        if format == TAILED {
+            let mut rows = conn.prepare("SELECT bytes, heads FROM crdt_tail ORDER BY n")?;
+            let mut rows = rows.query([])?;
+            while let Some(row) = rows.next()? {
+                bytes.extend_from_slice(row.get_ref(0)?.as_blob()?);
+                heads = row.get(1)?;
+            }
+        }
+        let added = (bytes.len() - snapshot) as i64;
+        Ok(Stream { format, bytes, heads, added })
+    })
+}
+
+fn read_document(conn: &Connection, at: &Path) -> Result<crdt::Document, Error> {
+    decoded(stream(conn, at)?, at)
+}
+
+/// Which projects' documents were decoded, one entry each time.
+#[cfg(test)]
+pub(super) static DECODED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(vec![]);
+
+fn decoded(Stream { format, bytes, heads, added }: Stream, at: &Path) -> Result<crdt::Document, Error> {
+    #[cfg(test)]
+    DECODED.lock().unwrap().push(at.to_owned());
+    if !matches!(format, WHOLE | TAILED) {
+        return Err(err(at, format!("it uses storage format {format}, which this version of Cozy doesn't know. Update Cozy")));
     }
+    let mut doc = crdt::Document::load(&bytes, &heads, at)?;
+    doc.added = added;
+    Ok(doc)
+}
+
+/// From now on each edit is a row. What nothing reads goes with it: the changes beside the document, unless one isn't in it, and the older form's other tables.
+fn tailed(tx: &Transaction<'_>, at: &Path, doc: &mut crdt::Document) -> Result<(), Error> {
+    let e = |error| sql(at, error);
+    if stored_as(tx).map_err(e)? == TAILED {
+        return Ok(());
+    }
+    let mut missing = 0;
+    if has_table(tx, "crdt_changes").map_err(e)? {
+        let mut hashes = tx.prepare("SELECT hash FROM crdt_changes").map_err(e)?;
+        for hash in hashes.query_map([], |row| row.get::<_, String>(0)).map_err(e)? {
+            missing += u32::from(!doc.has(&[hash.map_err(e)?]));
+        }
+    }
+    match missing {
+        0 => tx.execute_batch("DROP TABLE IF EXISTS crdt_changes;").map_err(e)?,
+        missing => {
+            tracing::warn!("a project: {missing} of the changes kept beside its document aren't in it; they stay in crdt_changes_apart");
+            // Not under its name: a Cozy from before that has the project open writes there first, and so writes nothing.
+            tx.execute_batch("ALTER TABLE crdt_changes RENAME TO crdt_changes_apart;").map_err(e)?;
+        }
+    }
+    tx.execute_batch("DROP TABLE IF EXISTS ops; DROP TABLE IF EXISTS run_files; DROP TABLE IF EXISTS project_diagnostics; DROP TABLE IF EXISTS project_headers; DROP TABLE IF EXISTS journal_migrations;").map_err(e)?;
+    tx.execute_batch(TAIL).map_err(e)?;
+    tx.execute("UPDATE crdt_document SET format = ?1", [TAILED]).map(drop).map_err(e)
+}
+
+/// The document's snapshot, `bytes` at `heads`, in the place of all there was.
+fn put_whole(tx: &Transaction<'_>, at: &Path, bytes: &[u8], heads: &[String]) -> Result<(), Error> {
+    tx.execute("INSERT OR REPLACE INTO crdt_document (id, format, snapshot, heads) VALUES (1, ?1, ?2, ?3)", params![TAILED, bytes, json(&heads)]).map_err(|e| sql(at, e))?;
+    tx.execute("DELETE FROM crdt_tail", []).map(drop).map_err(|e| sql(at, e))
+}
+
+/// `doc`, as it's stored now, written whole in the place of its snapshot and rows, once that's read back and is the same. It waits for nobody's lock,
+/// and what stops it leaves the project as it is.
+fn fold(conn: &Connection, at: &Path, doc: &crdt::Document) -> Result<(), Error> {
+    let e = |error| sql(at, error);
+    let long = at_once(conn, at, |conn| Ok(stored_as(conn)? == WHOLE || tail(conn)?.is_some_and(|(_, added)| added > FOLD)))?;
+    if !long {
+        return Ok(());
+    }
+    let mut doc = doc.clone();
+    let bytes = doc.doc.save();
+    let heads = doc.heads();
+    if !crdt::Document::load(&bytes, &json(&heads), at)?.says_the_same(&doc) {
+        return Err(err(at, "its document written whole doesn't read the same"));
+    }
+    let _guard = BusyTimeoutGuard::zero(conn).map_err(e)?;
+    let tx = Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(e)?;
+    if document_at(&tx, at)?.0 != heads.iter().cloned().collect() {
+        return Ok(());
+    }
+    let kept = rows_kept(&tx, at)?;
+    tailed(&tx, at, &mut doc)?;
+    put_whole(&tx, at, &bytes, &heads)?;
+    if let Some(kept) = kept {
+        keep_rows_at(&tx, at, kept)?;
+    }
+    tx.commit().map_err(e)
+}
+
+fn save_document(tx: &Transaction<'_>, at: &Path, doc: &mut crdt::Document, base: Option<&[automerge::ChangeHash]>) -> Result<(), Error> {
     let heads: Vec<String> = doc.doc.get_heads().iter().map(ToString::to_string).collect();
-    match base {
-        None => {
-            let bytes = doc.doc.save();
-            tx.execute("INSERT OR REPLACE INTO crdt_document (id, format, snapshot, heads) VALUES (1, ?1, ?2, ?3)", params![crdt::FORMAT, bytes, json(&heads)]).map_err(|e| sql(at, e))?;
-        }
-        Some(base) => {
-            let changed = || Error::new(Kind::Conflict, "project_changed", "The project changed while this edit was being committed. Reload it and try again.");
-            let token: String = tx.query_row("SELECT heads FROM crdt_document WHERE id = 1", [], |row| row.get(0)).map_err(|e| sql(at, e))?;
-            if crdt::head_set(&token)? != base.iter().copied().collect() { return Err(changed()); }
-            // Explicit heads avoid AutoCommit::load's empty save cursor. The result is
-            // supported native Change chunks, appended to the complete native stream.
-            let bytes = doc.doc.save_after(base);
-            let wrote = tx.execute("UPDATE crdt_document SET snapshot = CAST(snapshot || ?1 AS BLOB), heads = ?2 WHERE id = 1 AND heads = ?3", params![bytes, json(&heads), token]).map_err(|e| sql(at, e))?;
-            if wrote != 1 { return Err(changed()); }
-        }
+    if tx.query_row("SELECT EXISTS (SELECT 1 FROM crdt_document)", [], |row| row.get(0)).map_err(|e| sql(at, e))? {
+        tailed(tx, at, doc)?;
     }
-    Ok(())
+    let Some(base) = base else { return put_whole(tx, at, &doc.doc.save(), &heads) };
+    let e = |error| sql(at, error);
+    let added = tail(tx).map_err(e)?.map_or(0, |(_, added)| added);
+    let (token, _) = ends_at(tx).map_err(e)?;
+    if crdt::head_set(&token)? != base.iter().copied().collect() {
+        return Err(Error::new(Kind::Conflict, "project_changed", "The project changed while this edit was being committed. Reload it and try again."));
+    }
+    // Explicit heads avoid AutoCommit::load's empty save cursor. The result is
+    // supported native Change chunks, the next part of the complete native stream.
+    let bytes = doc.doc.save_after(base);
+    let added = added + bytes.len() as i64;
+    tx.execute("INSERT INTO crdt_tail (bytes, heads, length) VALUES (?1, ?2, ?3)", params![bytes, json(&heads), added]).map(drop).map_err(e)
+}
+
+/// `doc` in the document's place, past every check: what another Cozy's edit would leave.
+#[cfg(test)]
+pub(super) fn set_document(conn: &Connection, doc: &mut automerge::AutoCommit) {
+    let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
+    conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", params![doc.save(), json(&heads)]).unwrap();
+    conn.execute("DELETE FROM crdt_tail", []).unwrap();
+}
+
+/// The project as it's stored all in its snapshot (`WHOLE`), with that form's tables.
+#[cfg(test)]
+pub(super) fn as_whole(conn: &Connection, at: &Path) {
+    let Stream { bytes, heads, .. } = stream(conn, at).unwrap();
+    let mut doc = read_document(conn, at).unwrap();
+    conn.execute_batch("DROP TABLE crdt_tail;
+        CREATE TABLE crdt_changes (hash TEXT PRIMARY KEY, seq INTEGER NOT NULL, actor TEXT NOT NULL, bytes BLOB NOT NULL) STRICT;
+        CREATE TABLE ops (id INTEGER PRIMARY KEY, seq INTEGER NOT NULL, at_ms INTEGER NOT NULL, by TEXT NOT NULL, words TEXT NOT NULL, edits TEXT NOT NULL, changes TEXT NOT NULL, undone TEXT, scope TEXT NOT NULL DEFAULT '') STRICT;
+        CREATE INDEX ops_scope_id ON ops(scope, id);
+        CREATE TABLE run_files (ord INTEGER PRIMARY KEY, run INTEGER NOT NULL, function TEXT NOT NULL, output TEXT NOT NULL, sha256 TEXT NOT NULL) STRICT;
+        CREATE TABLE project_diagnostics (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, code TEXT NOT NULL, detail TEXT NOT NULL) STRICT;
+        CREATE TABLE journal_migrations (source TEXT PRIMARY KEY, digest TEXT NOT NULL, record TEXT NOT NULL) STRICT;
+        CREATE TABLE project_headers (hub TEXT NOT NULL, sha256 TEXT NOT NULL, families TEXT NOT NULL, lora INTEGER NOT NULL, family TEXT, PRIMARY KEY (hub, sha256)) STRICT, WITHOUT ROWID;").unwrap();
+    conn.execute("UPDATE crdt_document SET format = ?1, snapshot = ?2, heads = ?3", params![WHOLE, bytes, heads]).unwrap();
+    for change in doc.doc.get_changes(&[]) {
+        conn.execute("INSERT INTO crdt_changes (hash, seq, actor, bytes) VALUES (?1, 1, ?2, ?3)", params![change.hash().to_string(), change.actor_id().to_hex_string(), change.raw_bytes()]).unwrap();
+    }
 }
 
 /// The initial current-format schema and native baseline commit atomically for a newly reserved file.
@@ -1124,6 +1313,7 @@ fn initialize_current(conn: &mut Connection, at: &Path, key:Option<&(String,Stri
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|error| sql(at, error))?;
     tx.execute_batch(SCHEMA).map_err(|error| sql(at, error))?;
     tx.execute_batch(CRDT_SCHEMA).map_err(|error| sql(at, error))?;
+    tx.execute_batch(TAIL).map_err(|error| sql(at, error))?;
     tx.execute_batch(super::journal::SCHEMA).map_err(|error| sql(at, error))?;
     tx.execute_batch(KEYS).map_err(|error| sql(at, error))?;
     tx.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(|error| sql(at, error))?;
@@ -1132,7 +1322,7 @@ fn initialize_current(conn: &mut Connection, at: &Path, key:Option<&(String,Stri
     tx.execute("INSERT INTO meta VALUES ('seq', '0')", []).map_err(|error| sql(at, error))?;
     let mut doc = crdt::Document::new(at);
     doc.initialize(crdt::value(&Stored::default(), &[], &serde_json::Value::Null, None))?;
-    save_document(&tx, at, &mut doc, 0, None)?;
+    save_document(&tx, at, &mut doc, None)?;
     if let Some((id, name)) = doc.identity() {
         identity_rows(&tx, &id, &name).map_err(|error| sql(at, error))?;
     }
@@ -1158,22 +1348,11 @@ fn file_record(file: &File) -> String {
 /// A write to the project's run journal made in an act (`Folder::join_act`): it commits with the act, or not at all.
 pub(crate) type Joined = Box<dyn FnOnce(&Transaction<'_>) -> Result<(), Error>>;
 
-/// `after` written over `before`, row by row, with `extra` and the journal writes `joined`, as one transaction: the new revision, or
-/// none when nothing differed. `locked` runs once it holds the write lock. `before_commit` runs only at the final
-/// SQLite commit, allowing the caller to publish its held view without a reload gap.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &mut Stored, extra: &Extra, joined: Vec<Joined>, locked: impl FnOnce(), before_commit: impl FnOnce()) -> Result<Option<u64>, Error> {
-    let e = |error: rusqlite::Error| sql(at, error);
+/// Whether what `after` and `extra` change goes into the document. Host-local state (files, runs, walk, measured, tried, failed, local
+/// `Version.run`) stays outside: a change of that alone leaves it untouched and undecoded.
+pub(super) fn documented(before: &Stored, after: &mut Stored, extra: &Extra) -> bool {
     crdt::identify(before, after);
-    if !Arc::ptr_eq(&before.lock, &after.lock) {
-        Arc::make_mut(&mut after.lock).mark_rows();
-    }
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
-    locked();
-    let was = tx.total_changes();
-    // Host-local state (files, runs, walk, measured, tried, failed, local Version.run) stays outside
-    // Automerge: mutations to those alone leave the document untouched and undecoded.
-    let documented = !before.mended.is_empty()
+    !before.mended.is_empty()
         || !Arc::ptr_eq(&before.written, &after.written)
         || !Arc::ptr_eq(&before.canvas, &after.canvas)
         || !extra.ops.is_empty()
@@ -1181,7 +1360,29 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
         || !extra.director_turns.is_empty()
         || !extra.director_turns_gone.is_empty()
         || !extra.director_turn_ids_gone.is_empty()
-        || (!Arc::ptr_eq(&before.lock, &after.lock) && crdt::canonical_assets_changed(&before.lock, &after.lock));
+        || (!Arc::ptr_eq(&before.lock, &after.lock) && crdt::canonical_assets_changed(&before.lock, &after.lock))
+}
+
+/// `after` written over `before`, row by row, with `extra` and the journal writes `joined`, as one transaction: the new revision, or
+/// none when nothing differed. `locked` runs once it holds the write lock. `before_commit` runs only at the final
+/// SQLite commit, allowing the caller to publish its held view without a reload gap.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &mut Stored, extra: &Extra, joined: Vec<Joined>, locked: impl FnOnce(), before_commit: impl FnOnce()) -> Result<Option<u64>, Error> {
+    let e = |error: rusqlite::Error| sql(at, error);
+    let documented = documented(before, after, extra);
+    if !Arc::ptr_eq(&before.lock, &after.lock) {
+        Arc::make_mut(&mut after.lock).mark_rows();
+    }
+    // Read from the file just now, and long: written whole before the first edit on it. An edit that decodes it itself, below, leaves that to the next.
+    if documented
+        && let Some(doc) = before.crdt.as_deref().filter(|doc| doc.added > FOLD)
+        && let Err(why) = fold(conn, at, doc)
+    {
+        tracing::warn!("a project: its document stays as it is, and isn't written whole: {}", why.code);
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
+    locked();
+    let was = tx.total_changes();
     // What the rows a read takes moved by.
     let mut moved = Digest::default();
     write(&tx, before, after, extra, &mut moved).map_err(e)?;
@@ -1192,7 +1393,8 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     for write in joined {
         write(&tx)?;
     }
-    if tx.total_changes() == was && extra.answer.is_none() {
+    // History has no row of its own: it's written with the document, below.
+    if tx.total_changes() == was && extra.answer.is_none() && extra.ops.is_empty() && extra.ops_gone.is_empty() {
         tx.rollback().map_err(e)?;
         return Ok(None);
     }
@@ -1206,7 +1408,11 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
         return Ok(Some(seq));
     }
     let mut doc = match &before.crdt {
-        Some(doc) => (**doc).clone(),
+        Some(doc) => {
+            let mut doc = (**doc).clone();
+            doc.added = 0;
+            doc
+        }
         None => {
             // Read from its rows, its document is decoded now, as it stands in this transaction: at the heads `before` was read at, or
             // another commit came between and this one's view is stale.
@@ -1248,7 +1454,7 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
         // A fresh staged store's first populated document is its full baseline, not
         // a large change tail on the empty initializer. Normal edits stay incremental.
         let base = (before.crdt.is_some() || !before.heads.is_empty()).then_some(old_heads.as_slice());
-        save_document(&tx, at, &mut doc, seq, base)?;
+        save_document(&tx, at, &mut doc, base)?;
     }
     // What a read takes besides the rows `write` wrote: the heads they stand at, and the alternatives the document keeps.
     after.heads = Arc::new(doc.heads());
@@ -1274,12 +1480,11 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
 }
 
 fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, digest: &mut Digest) -> rusqlite::Result<()> {
-    let seq = before.seq + 1;
     if !Arc::ptr_eq(&before.written, &after.written) {
         written_rows(tx, &before.written, &after.written, digest)?;
     }
     if !Arc::ptr_eq(&before.canvas, &after.canvas) {
-        const OUT: &str = "DELETE FROM canvas WHERE key = ?1 RETURNING key, name, x, y, w, seq, by, attached_to, collapsed";
+        const OUT: &str = "DELETE FROM canvas WHERE key = ?1 RETURNING key, name, x, y, w, seq, by, collapsed";
         for key in before.canvas.keys().filter(|key| !after.canvas.contains_key(*key)) {
             gone(tx, digest, CANVAS, OUT, params![key])?;
         }
@@ -1312,15 +1517,6 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
             Some(text) => drop(tx.execute("INSERT OR REPLACE INTO asked (digest, text) VALUES (?1, ?2)", params![digest, text])?),
             None => drop(tx.execute("DELETE FROM asked WHERE digest = ?1 AND instr(?2, digest) = 0", params![digest, unread])?),
         }
-    }
-    for (_, id) in &extra.ops_gone {
-        tx.execute("DELETE FROM ops WHERE id = ?1", [*id as i64])?;
-    }
-    for op in &extra.ops {
-        tx.execute(
-            "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone, scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![op.id as i64, seq as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone, op.scope],
-        )?;
     }
     for box_id in &extra.director_turns_gone {
         tx.execute("DELETE FROM director_turns WHERE box_id = ?1", [box_id])?;
@@ -1401,20 +1597,16 @@ fn written_rows(tx: &Transaction, before: &Written, after: &Written, digest: &mu
     }
     for (key, (old, new)) in &rows {
         let Some((ord, held)) = new else { continue };
-        match old {
-            Some((was_ord, was_held)) if was_held == held && was_held.id == held.id => {
-                if was_ord != ord {
-                    gone(tx, digest, BOXES, BOX_OUT, params![key])?;
-                    put(tx, digest, BOXES, BOX_IN, &boxed(key, held, *ord))?;
-                }
-            }
-            _ => {
-                gone(tx, digest, BOXES, BOX_OUT, params![key])?;
-                put(tx, digest, BOXES, BOX_IN, &boxed(key, held, *ord))?;
-                gone(tx, digest, FIELDS, FIELDS_OUT, params![key])?;
-                for (n, (field, value)) in held.fields.iter().enumerate() {
-                    put(tx, digest, FIELDS, "INSERT INTO fields (box, ord, field, value) VALUES (?1, ?2, ?3, ?4)", &[Sql::Text(key.clone()), Sql::Integer(n as i64), Sql::Text(field.clone()), Sql::Text(json(value))])?;
-                }
+        // Only a row that changed: one written as it was looks like a copied one after a power loss (`torn::Agrees`).
+        let row = boxed(key, held, *ord);
+        if old.is_none_or(|(ord, was)| boxed(key, was, ord) != row) {
+            gone(tx, digest, BOXES, BOX_OUT, params![key])?;
+            put(tx, digest, BOXES, BOX_IN, &row)?;
+        }
+        if old.is_none_or(|(_, was)| was != *held || was.id != held.id) {
+            gone(tx, digest, FIELDS, FIELDS_OUT, params![key])?;
+            for (n, (field, value)) in held.fields.iter().enumerate() {
+                put(tx, digest, FIELDS, "INSERT INTO fields (box, ord, field, value) VALUES (?1, ?2, ?3, ?4)", &[Sql::Text(key.clone()), Sql::Integer(n as i64), Sql::Text(field.clone()), Sql::Text(json(value))])?;
             }
         }
     }
@@ -1525,23 +1717,24 @@ fn lock_written(tx: &Transaction, before: &Lock, after: &Lock) -> rusqlite::Resu
         }
     }
     if before.runs != after.runs {
-        tx.execute("DELETE FROM run_files", [])?;
         tx.execute("DELETE FROM lock_runs", [])?;
         for (ord, row) in after.runs.iter().enumerate() {
-            tx.execute("INSERT INTO run_files (ord, run, function, output, sha256) VALUES (?1, ?2, ?3, ?4, ?5)", params![ord as i64, row.run as i64, row.function, row.output, row.sha256])?;
             tx.execute("INSERT INTO lock_runs (ord, record) VALUES (?1, ?2)", params![ord as i64, unknown::over(stored.runs.get(&row.id).map(String::as_str), row)])?;
         }
         for (at, record) in stored.unread_runs.iter().enumerate() {
             tx.execute("INSERT INTO lock_runs (ord, record) VALUES (?1, ?2)", params![(after.runs.len() + at) as i64, record])?;
         }
     }
-    if before.reserved != after.reserved || before.makes != after.makes || before.releases != after.releases {
-        tx.execute("DELETE FROM facts WHERE kind IN ('reserved', 'makes', 'release')", [])?;
+    if before.reserved != after.reserved || before.makes != after.makes || before.workflows != after.workflows || before.releases != after.releases {
+        tx.execute("DELETE FROM facts WHERE kind IN ('reserved', 'makes', 'workflows', 'release')", [])?;
         for (name, tags) in &after.reserved {
             tx.execute("INSERT INTO facts (kind, name, value) VALUES ('reserved', ?1, ?2)", params![name, json(tags)])?;
         }
         for (tool, kind) in &after.makes {
             tx.execute("INSERT INTO facts (kind, name, value) VALUES ('makes', ?1, ?2)", params![tool, kind])?;
+        }
+        for (package, flows) in &after.workflows {
+            tx.execute("INSERT INTO facts (kind, name, value) VALUES ('workflows', ?1, ?2)", params![package, json(flows)])?;
         }
         for (release, digest) in &after.releases {
             tx.execute("INSERT INTO facts (kind, name, value) VALUES ('release', ?1, ?2)", params![release, digest])?;
@@ -1570,6 +1763,16 @@ pub(super) fn read_director_turns(conn: &Connection, at: &Path, box_id: &str) ->
         })
         .map_err(|e| sql(at, e))?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| sql(at, e))
+}
+
+/// The boxes with a Director Chat.
+pub(super) fn director_boxes(conn: &Connection, at: &Path) -> Result<BTreeSet<String>, Error> {
+    if !has_table(conn, "director_turns").map_err(|e| sql(at, e))? {
+        return Ok(BTreeSet::new());
+    }
+    let mut stmt = conn.prepare("SELECT DISTINCT box_id FROM director_turns").map_err(|e| sql(at, e))?;
+    let boxes = stmt.query_map([], |row| row.get(0)).map_err(|e| sql(at, e))?;
+    boxes.collect::<rusqlite::Result<_>>().map_err(|e| sql(at, e))
 }
 
 /// Read persisted Autonomous Director Loop state JSON for `box_id` (`cl-1848`).
@@ -1761,7 +1964,7 @@ pub(super) fn migrate_assets_if_needed(path: &Path) -> Result<Option<SyncDbSnaps
     let mut after_lock = before_lock.clone();
     after_lock.assets = doc.project_assets(&before_lock.assets)?;
     let next_seq = seq + 1;
-    save_document(&tx, path, &mut doc, next_seq, Some(&old_heads))?;
+    save_document(&tx, path, &mut doc, Some(&old_heads))?;
     match kept {
         Some(kept) => keep_rows_at(&tx, path, kept)?,
         None => {
@@ -1970,7 +2173,7 @@ pub(super) fn apply_synced_merge(
 
     if crdt_changed || settled || assets_migrated || coalesced || moved_pin {
         let next_seq = seq + 1;
-        save_document(&tx, path, &mut doc, next_seq, None)?;
+        save_document(&tx, path, &mut doc, None)?;
         if let Some((id, name)) = doc.identity() {
             identity_rows(&tx, &id, &name).map_err(e)?;
         }
@@ -1978,13 +2181,6 @@ pub(super) fn apply_synced_merge(
         Arc::make_mut(&mut projected.written).in_stored_order();
         let digest = all_rows(&tx, path, &projected)?;
         rows_written(&tx, path, &projected.written, digest)?;
-        for op in doc.ops()? {
-            tx.execute(
-                "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone, scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![op.id as i64, next_seq as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone, op.scope],
-            )
-            .map_err(e)?;
-        }
         tx.execute("DELETE FROM director_turns", []).map_err(e)?;
         for turn in doc.director_turns()? {
             tx.execute(
@@ -2126,13 +2322,14 @@ pub(super) fn create_from_synced(
         .map_err(e)?;
     tx.execute_batch(SCHEMA).map_err(e)?;
     tx.execute_batch(CRDT_SCHEMA).map_err(e)?;
+    tx.execute_batch(TAIL).map_err(e)?;
     tx.execute_batch(super::journal::SCHEMA).map_err(e)?;
     tx.execute_batch(KEYS).map_err(e)?;
     tx.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(e)?;
     tx.execute_batch(DIRECTOR_LOOP_SCHEMA).map_err(e)?;
     tx.execute("INSERT INTO meta VALUES ('seq', '1')", [])
         .map_err(e)?;
-    save_document(&tx, path, &mut doc, 1, None)?;
+    save_document(&tx, path, &mut doc, None)?;
     if let Some((id, name)) = doc.identity() {
         identity_rows(&tx, &id, &name).map_err(e)?;
     }
@@ -2143,13 +2340,6 @@ pub(super) fn create_from_synced(
     let mut cleaned_lock = lock.clone();
     cleaned_lock.mark_rows();
     lock_written(&tx, &Lock::default(), &cleaned_lock).map_err(e)?;
-    for op in doc.ops()? {
-        tx.execute(
-            "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone, scope) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![op.id as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone, op.scope],
-        )
-        .map_err(e)?;
-    }
     for turn in doc.director_turns()? {
         tx.execute(
             "INSERT OR REPLACE INTO director_turns (box_id, turn_id, ord, after_id, record) VALUES (?1, ?2, ?3, ?4, ?5)",

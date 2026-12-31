@@ -1,6 +1,6 @@
 import { type QueryClient, skipToken, useQuery, useQueryClient } from "@tanstack/react-query"
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useRef } from "react"
-import { useLocation, useMatch, useNavigate } from "react-router-dom"
+import { Link, useLocation, useMatch, useNavigate } from "react-router-dom"
 import { ApiError, type Client } from "../api/client"
 import type { ProjectAddress } from "../api/calcifer"
 import { noHash } from "../canvas/text"
@@ -110,6 +110,8 @@ export function rememberProject(queries: QueryClient, project: Pick<ProjectAddre
   if (project.code) queries.setQueryData(referenceKey(project.code), project)
 }
 
+const AllProjects = () => <Link className="tb" to="/projects">All projects</Link>
+
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
 /** Why a project can't be opened, and what to do, in its words: in place of it, wherever the page is (cl-980). Its folder `gone`, where it
@@ -117,19 +119,21 @@ const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 export function Unopened({ error, gone }: { error?: unknown; gone?: string }) {
   if (gone) return (
     <div>
-      <h2>This project's folder is gone: {gone}</h2>
-      <p>Open it where it is now, or move the folder back.</p>
+      <h2>This project isn't there now: {gone}</h2>
+      <p>If its drive is away, connect it. Otherwise put its folder back, or open it where it is now.</p>
+      <AllProjects />
     </div>
   )
   const body = error instanceof ApiError ? error.body : undefined
   const message = error instanceof Error ? error.message : String(error)
-  // Its folder gone, that's the whole story: "This project's folder is gone: <path>".
-  const folderGone = body?.code === "project_folder_gone"
+  // Its folder out of reach, that's the whole story, and says where it was.
+  const away = body?.code === "project_out_of_reach"
   return (
     <div>
-      <h2>{folderGone ? sentence(message) : "Couldn't open this project"}</h2>
-      {!folderGone && <p>{noHash(sentence(message))}</p>}
+      <h2>{away ? sentence(message) : "Couldn't open this project"}</h2>
+      {!away && <p>{noHash(sentence(message))}</p>}
       {body?.remedy && <p>{noHash(sentence(body.remedy))}</p>}
+      <AllProjects />
     </div>
   )
 }

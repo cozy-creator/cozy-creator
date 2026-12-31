@@ -1,4 +1,5 @@
 name: ci
+run-name: ${{ inputs.ref && format('ci {0}', inputs.ref) || '' }}
 # Clean-slate fast compile, route-contract & correctness CI (xs-275, xs-279; $0/day on free ubuntu-24.04).
 # Verifies web/app build, web/journeys typecheck, route contracts (hub/machine/web),
 # memory/CUDA/PTX/actions safety invariants, ts-rs web type parity, default + `--features cuda`
@@ -13,10 +14,18 @@ on:
     branches:
       - master
       - 'rc/*'
+  # A branch's whole suite: `gh workflow run ci.yaml --ref rc/<x.y.z> -f ref=<branch>`. It runs on the RC, so it reads the RC's caches, which a run
+  # on the branch can't, and is through 5 minutes sooner or so. With a change to this file itself: `--ref <branch>` and no `ref`.
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "A branch of this repository to test instead of the one it runs on"
+        type: string
+        required: false
+        default: ""
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.merge_group.head_ref || github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event.merge_group.head_ref || github.event.pull_request.number || inputs.ref || github.ref }}
   # A push to an RC or master lets the running tests end; the newest push waits behind them.
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
@@ -24,6 +33,24 @@ permissions:
   contents: read
 
 jobs:
+  # The commit at which `ref` stands now: a push while the suite runs would leave its jobs with one commit each.
+  tested:
+    name: The branch's commit
+    if: inputs.ref
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.branch.outputs.sha }}
+    steps:
+      - id: branch
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          sha=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/heads/$REF" | cut -f1)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "$REF at $sha" >> "$GITHUB_STEP_SUMMARY"
+
   source-branch:
     name: Source branch
     # Owner decision (2026-12-20): "What should have happened is that each RC was merged into master,
@@ -51,10 +78,14 @@ jobs:
   # On its own, as it reads a private repository: without its key this fails, and hides none of the checks below.
   hub-routes:
     name: TensorHub's route contract
+    needs: tested
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.tested.outputs.sha }}
       - id: hub_contract
         name: Select the source cohort's Hub contract
         run: |
@@ -74,10 +105,14 @@ jobs:
 
   check:
     name: Web build, machine & web routes, invariants & Rust workspace (default + cuda)
+    needs: tested
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.tested.outputs.sha }}
       - name: Verify Machine & Web route contracts
         run: |
           set -euo pipefail
@@ -131,7 +166,7 @@ jobs:
           pnpm --dir web/journeys typecheck
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - name: Verify web/app API types match crates/api
         run: scripts/web-types.sh
       - name: Verify typed SDK codegen stubs
@@ -152,7 +187,8 @@ jobs:
     name: Deterministic Rust invariant unit & integration tests (D5 — ${{ matrix.shard }})
     # Fast build + lint only on feature -> rc/* PRs; deterministic D5 suites stay in ci.yaml and
     # run on pushes to rc/* and master, RC/hotfix -> master PRs, merge_group, and workflow_dispatch.
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/'))) || (github.event_name == 'pull_request' && github.base_ref == 'master')
+    needs: tested
+    if: ${{ !failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/'))) || (github.event_name == 'pull_request' && github.base_ref == 'master')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -170,7 +206,7 @@ jobs:
             # All that no other shard names, so that a new package is never left out.
             packages: >-
               --workspace --exclude strassen --exclude strassen-components --exclude strassen-media
-              --exclude strassen-model --exclude cozy-eval --exclude calcifer --exclude cozy-runtime
+              --exclude strassen-model --exclude cozy-eval --exclude calcifer --exclude gpu-worker
               --exclude birefnet --exclude flux-3-klein --exclude prompt-enhancer --exclude qwen-image-2
               --exclude qwen-lm --exclude minimax-h3 --exclude relayvsr --exclude seedvr2
           - shard: strassen
@@ -189,18 +225,20 @@ jobs:
               -p calcifer
           - shard: runtime-image
             description: image & utility model crates
-            lib_only_label: cozy-runtime
-            lib_only_packages: "-p cozy-runtime"
+            lib_only_label: gpu-worker
+            lib_only_packages: "-p gpu-worker"
             packages: >-
               -p birefnet -p flux-3-klein -p prompt-enhancer -p qwen-image-2 -p qwen-lm -p minimax-h3
               -p relayvsr -p seedvr2
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.tested.outputs.sha }}
       - uses: ./.github/actions/ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: unit-tests-${{ matrix.shard }}
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - name: Stage securefs for project-mount's tests
         if: matrix.shard == 'core'
         run: bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
@@ -251,7 +289,7 @@ jobs:
               exit 1
             }
           done
-      - name: Run cozy-runtime Linux+CUDA feature unit tests (cc/mock VMM only, no nvcc/GPU)
+      - name: Run gpu-worker Linux+CUDA feature unit tests (cc/mock VMM only, no nvcc/GPU)
         if: matrix.shard == 'runtime-image'
         run: |
           set -euo pipefail
@@ -260,29 +298,35 @@ jobs:
             "server::tests::hello_reports_real_on_disk_sidecar_sha256_and_tracks_modifications"
             "gpu_residency::tests::cuda_manager_local_headroom_and_reclaim_error_propagation"
           )
-          out=$(cargo test --locked -p cozy-runtime --features cuda --lib -- --exact "${tests[@]}")
+          out=$(cargo test --locked -p gpu-worker --features cuda --lib -- --exact "${tests[@]}")
           printf '%s\n' "$out"
           for t in "${tests[@]}"; do
             grep -Fq "test ${t} ... ok" <<< "$out" || {
-              echo "::error::expected CUDA-gated cozy-runtime unit test did not execute: ${t}"
+              echo "::error::expected CUDA-gated gpu-worker unit test did not execute: ${t}"
               exit 1
             }
           done
 
   check-macos:
+    needs: tested
+    if: ${{ !failure() && !cancelled() }}
     name: Cross-OS Rust workspace check (macOS arm64)
     runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.tested.outputs.sha }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: check-macos
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - name: Check Rust workspace on macOS (default features)
         run: cargo check --workspace --locked
 
   check-windows:
+    needs: tested
+    if: ${{ !failure() && !cancelled() }}
     name: Cross-OS Rust workspace check (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 30
@@ -290,9 +334,11 @@ jobs:
       - name: Enable Windows longpaths
         run: git config --global core.longpaths true
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.tested.outputs.sha }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: check-windows
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
+          save-if: ${{ !inputs.ref && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/')) }}
       - name: Check Rust workspace on Windows (default features)
         run: cargo check --workspace --locked

@@ -3,36 +3,45 @@ import { type HTMLAttributes, useEffect, useLayoutEffect, useRef, useState } fro
 import { useConnection } from "../app/Connection"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { FocusedCard } from "./Card"
+import { FocusWays, type Ways } from "./FocusWays"
+import { UpscaleSign } from "./card/UpscaleSign"
 import { CompareButton } from "./CompareTakes"
+import { versionIn } from "./versions"
 import { Icon } from "../ui/Icon"
 import { ACCORDION_TRANSITION } from "../ui/motion"
 import { LET_GO, type LetGo } from "./carry"
 import type { CarriedFile } from "./CanvasStore"
+import { actionsOn } from "./finished"
 import { downloadable } from "./Media"
 import { lookupTool } from "./autoRoute"
-import { fieldsOf, optionWord } from "./controls"
+import { isEdit, fieldsOf, optionWord } from "./controls"
 import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
+import { characterOf } from "./character/model"
 import { NameField } from "./NameField"
+import { canDraftNewTake } from "./takeOrder"
+import { wantsModel } from "./cardViewModel"
 import { isDraftMode, makingRun, orbitOf, shownOf, takeScope, takingOf, valueIn, viewedFailedVersion, watched } from "./shown"
 import { RunDone, RunFace, useArriving } from "./RunFace"
 import { WhyItFailed } from "./FailedTakePanel"
 import { StateDot, viewState } from "./StateDot"
+import { isFramed } from "./cardViewModel"
 import { noHash } from "./text"
 import { hasTimeline, isNewVideo, isVideoTimelineNode, makesShots, onTimeline } from "./timeline/opens"
 import { OntoTimeline } from "./timeline/OntoTimeline"
 import { parseVideoPlan } from "./timeline/videoPlan"
 import { useSignal } from "../ui/signal"
 import "./FocusedViewport.css"
+import "./FocusLayout.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
-const OWN = ".character-main, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .plan-status-area, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .shot-inspector, .dep-arc-lane, .director-chat, .timeline-quick-prompt, .pin-frame-popover, .video-focus-tabs, .video-minimal-controls, button, input, textarea, select, [contenteditable]"
+const OWN = ".character-main, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .plan-status-area, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .focus-below, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .shot-inspector, .dep-arc-lane, .director-chat, .timeline-quick-prompt, .pin-frame-popover, .video-focus-tabs, .video-minimal-controls, button, input, textarea, select, [contenteditable]"
 const own = (element: Element) => Boolean(element.closest(OWN))
 
 type Dropping = Pick<HTMLAttributes<HTMLElement>, "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop">
 
 /** A workspace for one item. The Wander camera stays behind it, unchanged. Files dropped on it are for the item (`dropping`; `veil`, while they're held over it). */
-export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }: { name: string; dropping: Dropping; veil: boolean; onClose(): void; onCopyVersion(file: CarriedFile, x: number, y: number): void }) {
+export function FocusedViewport({ name, dropping, veil, ways, onClose, onCopyVersion }: { name: string; dropping: Dropping; veil: boolean; ways: Ways; onClose(): void; onCopyVersion(file: CarriedFile, x: number, y: number): void }) {
   const { client, status } = useConnection()
   const store = useCanvasStore()
   const view = useElement(name)
@@ -53,7 +62,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     })
     return () => cancelAnimationFrame(frame)
   }, [entering, shown, name, store])
-  // While it's open the canvas stops below its title row (app.css): no box or name of it beside Back to canvas, Render or ×.
+  // While it's open the canvas stops below its title row (app.css): no box or name of it beside the ways out, Render or ×.
   useLayoutEffect(() => {
     const heading = element.current?.querySelector<HTMLElement>(".focus-heading")
     if (!heading) return
@@ -110,7 +119,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     if (!held) return
     const drop = (event: Event) => {
       const { load, x, y } = (event as LetGo).detail
-      const onAsset = (event.target as Element).closest(".media, .here-under, .image-controls, .character-main, .character-focus > .focus-references")
+      const onAsset = (event.target as Element).closest(".media, .here-under, .focus-below, .framed .focus-references, .image-controls, .character-main, .character-focus > .focus-references")
       const target = store.get(name)?.asset
       const acceptsDrop = Boolean(target?.kind === "image" && (target.tool || target.fields?.character))
       if (onAsset && acceptsDrop && load.name) { event.stopPropagation(); store.takeInto(name, [load.name]) }
@@ -119,7 +128,6 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
       // (Paul, 11-12). Over its background, Wander behind, it's copied there.
       else if (load.take && own(event.target as Element)) event.stopPropagation()
       else if (load.take) { event.stopPropagation(); onCopyVersion(load.take, x, y) }
-      else if (load.tool) { event.stopPropagation(); store.putTool(name, load.tool) }
     }
     held.addEventListener(LET_GO, drop)
     return () => held.removeEventListener(LET_GO, drop)
@@ -130,6 +138,8 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   const going = view?.asset && (view.asset.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)) ? makingRun(view) : arriving
   // On the timeline no words of the box itself are written. As Undo or another model takes the timeline away, the box's own page is back as it opens.
   const timeline = onTimeline(view)
+  const edits = isEdit(view?.asset)
+  const framed = ((isFramed(view?.asset) && !timeline) || edits) && !store.chatOf(name)
   const planned = hasTimeline(view)
   const before = useRef({ name, timeline })
   useLayoutEffect(() => {
@@ -139,16 +149,32 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     if (planned && view.ui.newTimeline) store.patchUi(name, { newTimeline: undefined })
     if (was.name !== name || was.timeline === timeline) return
     if (timeline) return store.patchUi(name, { hereWords: undefined, focusTab: view.ui.focusTab ?? "video" })
-    if (isNewVideo(view)) return store.patchUi(name, { newTimeline: true })
+    if (view.ui.newTimeline === undefined && isNewVideo(view)) return store.patchUi(name, { newTimeline: true })
     const words = !view.asset?.sha256 && !view.asset?.prefixes?.some((take) => !take.failure)
     if (words) store.ensureDraftForLive(name)
     store.patchUi(name, { focusTab: undefined, newTimeline: undefined, hereWords: words || undefined })
   }, [name, timeline, planned, view, store])
+  // One that makes something and has nothing to show has its words up, however it came to that: a model picked, an Undo, its last take deleted.
+  const nothingYet = Boolean(
+    view?.ui.here && canDraftNewTake(view.asset) && !timeline && !store.chatOf(name) && !view.asset?.fields?.character &&
+      !view.asset?.sha256 && !view.asset?.prefixes?.some((take) => !take.failure) && !viewedFailedVersion(view) && going === undefined && view.asset?.standing !== "making" && !view.ui.queued && !isRenderAsked(view) && !watched(view),
+  )
+  const lacksWords = nothingYet && !(hereWords && draftState.drafts.length)
+  useEffect(() => {
+    if (lacksWords && !entering) store.openDraft(name)
+  }, [lacksWords, entering, name, store])
+  // Its model undone, there's nothing to write for: a file shows again, and an empty box asks for a model.
+  const wordsForNothing = Boolean(hereWords && view?.asset && !view.asset.tool && view.asset.kind !== "text" && !timeline)
+  useEffect(() => {
+    if (wordsForNothing) store.patchUi(name, { hereWords: undefined })
+  }, [wordsForNothing, name, store])
   const [spoke, setSpoke] = useState<{ name: string; run: number } | null>(null)
   useEffect(() => {
     if (going !== undefined) setSpoke({ name, run: going })
   }, [going, name])
   if (!view?.asset && !view?.entity) return null
+  // On a Timeline already, it's offered none of its own.
+  const fromTimeline = isEdit(store.get(ways.before()?.name ?? "")?.asset)
   const viewedFile = shownOf(view)
   const failedTake = viewedFailedVersion(view)
   const video = isVideoTimelineNode(view) && !orbitOf(viewedFile)
@@ -159,11 +185,12 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   const qualityValue = qualityField ? (valueIn(view, "quality") ?? qualityField.default ?? "") : ""
   const turboValue = turboField ? Boolean(valueIn(view, "turbo") ?? turboField.default) : false
   const videoBadge = focusTab === "chat" ? (view.ui.tabBadge?.video ?? (view.asset?.standing === "making" || view.ui.queued ? "working" : undefined)) : undefined
-  const chatBadge = focusTab === "video" ? view.ui.tabBadge?.chat : undefined
+  const chatBadge = focusTab === "video" ? (view.ui.tabBadge?.chat ?? (view.asset?.director === "asks" ? "asks" : undefined)) : undefined
   const version = viewedFile?.number ?? failedTake?.number
+  const viewedTake = version === undefined ? undefined : versionIn(view.asset, version)
   // An Edit is never written as a take: what it shows is its cut, its versions joined from it (cl-957).
   const writing = isDraftMode(view) && !watched(view) && !view.asset?.timeline
-  const canDownload = Boolean(!writing && !failedTake && viewedFile && downloadable(viewedFile) && store.projectId)
+  const canDownload = Boolean(!writing && !store.chatOf(name) && !failedTake && viewedFile && downloadable(viewedFile) && store.projectId)
   const downloadFilename = version !== undefined ? `${view.localName}.${version}` : view.localName
   // A render on its way says how between its name and its picture, large, and covers none of it (Paul, 11-12).
   const onItsWay = view.asset?.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)
@@ -171,7 +198,8 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   // What the run of the take in view said is a line of its own under it, but not in a chat, whose answers have a place of their own.
   const said = writing || failedTake || store.chatOf(name) ? [] : view.asset?.prefixes?.find((held) => held.number === version)?.said ?? []
   const lacks = lookupTool(tools, view.asset?.tool, view.asset?.kind)?.lacks_cozy
-  const warnings = (view.ui.warnings ?? []).filter((warning) => !said.some((line) => warning.endsWith(line)))
+  // A box without a model says so by asking for one.
+  const warnings = (view.asset && !view.asset.tool && wantsModel(view.asset) ? [] : view.ui.warnings ?? []).filter((warning) => !said.some((line) => warning.endsWith(line)))
   const missingCount = view.asset?.missing?.length ?? 0
   const warningLabel = missingCount > 0 && warnings.length <= missingCount
     ? `${missingCount} missing ${missingCount === 1 ? "ref" : "refs"}`
@@ -180,15 +208,17 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     store.cancelName(name)
     requestAnimationFrame(() => nameButton.current?.focus({ preventScroll: true }))
   }
+  const runFace = !store.chatOf(name) && (view.asset?.rendering == null || (framed && view.asset.kind === "video")) && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)
   return (
-    <section ref={element} {...dropping} className="focus-viewport" aria-label="Focused asset" data-focused-asset={name} data-entering={entering || undefined}
+    <section ref={element} {...dropping} className={`focus-viewport ${framed ? "framed" : ""}`} aria-label="Focused asset" data-focused-asset={name} data-entering={entering || undefined}
       onContextMenu={(event) => {
         if ((event.target as Element).closest("input, textarea, [contenteditable]")) return
         event.preventDefault()
-        store.menu.set({ name, x: event.clientX, y: event.clientY })
+        // On a finished take it's the take's menu; what's done with the box is on the canvas.
+        store.menu.set({ name, number: framed && !edits && !writing && !failedTake ? version : undefined, x: event.clientX, y: event.clientY })
       }}>
       <header className="focus-heading">
-        <button type="button" className="tb" aria-label="Back to canvas" onClick={onClose}><Icon name="back" />Back to canvas</button>
+        <FocusWays before={ways.before} goBack={ways.goBack} onClose={onClose} />
         <div className="focus-title">
           {view.ui.draftName === undefined && <StateDot state={viewState(view)} unseen={view.asset?.unseen?.length ?? 0} noun={view.asset?.noun ?? "take"} />}
           {view.ui.draftName !== undefined ? (
@@ -200,7 +230,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             </button>
           )}
           {/* Which take it is, a picture's or a video's: being written, unified `vN · Draft` matching the rail (Owner decision 2026-12-18). */}
-          {(view.asset?.kind === "image" || view.asset?.kind === "video") && (() => {
+          {!framed && (view.asset?.kind === "image" || view.asset?.kind === "video") && (() => {
             const scope = view.asset.fields?.character ? takeScope(view) : null
             const activeLook = scope?.look
             const activeDraft = !activeLook && writing && draftState.activeDraftId
@@ -230,13 +260,15 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
                       ? "Waiting"
                       : "Rendering"
                     : null
-            const labelText = activeLook ? (statusText ? `${activeLook.name} · ${statusText}` : activeLook.name) : statusText
+            const oneLook = Boolean(scope) && (characterOf(valueIn(view, "character"))?.looks.length ?? 0) < 2
+            const labelText = activeLook && !oneLook ? (statusText ? `${activeLook.name} · ${statusText}` : activeLook.name) : statusText
             return labelText ? (
               <span className={`focus-version-label ${writing ? "writing" : failedTake ? "failed" : ""}`} aria-label="Take">
                 {labelText}
               </span>
             ) : null
           })()}
+          {!framed && !writing && !failedTake && viewedTake && <UpscaleSign name={name} take={viewedTake} />}
           {warnings.length > 0 && (
             <span className="focus-warning-wrap">
               <button
@@ -260,8 +292,11 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             </span>
           )}
         </div>
-        {!timeline && makesShots(view.asset) && !failedTake && !watched(view) && !onItsWay && (
+        {!timeline && !fromTimeline && makesShots(view.asset) && !failedTake && !watched(view) && !onItsWay && (
           <OntoTimeline name={name} view={view} />
+        )}
+        {timeline && !planned && isNewVideo(view) && (
+          <button type="button" className="tb onto-timeline" title="Writes this video as one prompt" onClick={() => store.patchUi(name, { newTimeline: false })}>Back to the prompt</button>
         )}
         {video && (
           <>
@@ -357,7 +392,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             )}
           </>
         )}
-        {canDownload && viewedFile && store.projectId && (
+        {!framed && canDownload && viewedFile && store.projectId && (
           <button
             type="button"
             className="tb"
@@ -368,10 +403,26 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             {video && valueIn(view, "video_timeline") ? "Download take" : "Download"}
           </button>
         )}
-        {!writing && !failedTake && version !== undefined && view.asset && !view.asset.timeline && <CompareButton view={view} asset={view.asset} number={version} />}
+        {!framed && !writing && !failedTake && actionsOn(view, tools).length > 0 && (
+          <button
+            type="button"
+            className="tb focus-more"
+            aria-label="What can be done with this take"
+            title="What can be done with it"
+            aria-haspopup="menu"
+            onClick={(event) => {
+              const at = event.currentTarget.getBoundingClientRect()
+              store.menu.set({ name, x: at.left, y: at.bottom + 6 })
+            }}
+          >
+            <Icon name="more" />
+          </button>
+        )}
+        {!framed && !writing && !failedTake && version !== undefined && view.asset && !view.asset.timeline && <CompareButton view={view} number={version} />}
+        {framed && <div className="focus-run">{runFace}</div>}
         <div className="focus-heading-actions" ref={setActionsSlot} />
       </header>
-      {!store.chatOf(name) && view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)}
+      {!framed && runFace}
       <AnimatePresence initial={false}>
         {view.ui.warned && warnings.length > 0 && (
           <m.div

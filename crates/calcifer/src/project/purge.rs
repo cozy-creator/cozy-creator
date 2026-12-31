@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use super::{
-    Doc, copies::{self, Left}, cut_name, draft_takes,
+    Doc, copies::{self, Left}, cut_name,
     folder::{Folder, Lock, RunFile, TOMBSTONE},
     graph, history, media_refs, now_ms, vault,
 };
@@ -89,12 +89,12 @@ pub(crate) fn forget(store: &crate::store::Store, id: &str) {
 /// deleted asks for no purge (cl-1010: each open asked for one, and a project a run list opens closes again after it, so each ask
 /// loaded it again for a purge).
 pub(crate) fn opened(id: &str, folder: &Folder) {
+    if let Err(e) = super::upscales::follow(id, folder) {
+        warn!(code = %e.code, "upscales whose take is gone stay for now");
+    }
     let set_aside = folder.reading_lock(|lock| lock.assets.keys().any(|key| key.contains(TOMBSTONE)));
     if !matches!(set_aside, Ok(false)) || !matches!(folder.copies(), Ok(copies::Copies::Gone)) {
         due(id, now_ms());
-    }
-    if let Ok(Some(at)) = draft_takes::settle(folder, now_ms()) {
-        due(id, at);
     }
 }
 
@@ -234,12 +234,7 @@ fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> (Option<i64
     let Ok(dir) = vault::resolve_path(path) else { return (again(), Left::Nothing) };
     let folder = Folder::at(&dir);
     let next = purge(&folder, now_ms());
-    // After it: its writer makes the table of a project no earlier one opened.
-    let drafts = draft_takes::settle(&folder, now_ms());
-    if let Some(project) = api.projects.open_now(id) {
-        draft_takes::forget(&project);
-    }
-    match next.and_then(|next| Ok((next.into_iter().chain(drafts?).min(), copies::clear(api, &folder)?))) {
+    match next.and_then(|next| Ok((next, copies::clear(api, &folder)?))) {
         Ok(done) => done,
         Err(error) => {
             warn!(code = %error.code, "a project's deleted boxes' files stay for now");
@@ -274,6 +269,12 @@ pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
     let set_aside = |key: &str| key.contains(TOMBSTONE);
     let ended = |held: &super::folder::Asset| held.holds() && held.lapsed(now);
     let emptied = |held: &super::folder::Asset| !held.holds() && held.deleted_ms.is_some();
+
+    // Mostly nothing is over yet, as at each opening: then it's a look alone, and no act, which may have to read the whole document (cl-1915).
+    let lock = folder.lock()?;
+    if !lock.assets.iter().any(|(key, held)| set_aside(key) && (ended(held) || emptied(held))) {
+        return Ok(next_due(&lock, window, now));
+    }
 
     // Compute live set and commit lock mutations atomically inside `folder.act()`.
     // All disk unlinks happen strictly *after* SQLite commits.

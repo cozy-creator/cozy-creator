@@ -12,7 +12,7 @@
 //! - **Model separation**: Flagship model topologies & GPU runners live under `crates/models/*`
 //!   and depend only on `strassen` (plus `strassen-components` / `strassen-media`).
 //! - **Worker separation**: The persistent `executor-api` GPU worker process lives in
-//!   `crates/cozy-runtime` (`cozy-runtime`).
+//!   `crates/gpu-worker` (`gpu-worker`).
 //! - **Localized FFI**: Crate root denies `unsafe_code`; all dynamic CUDA Driver / cuBLASLt /
 //!   NCCL / Metal / sidecar C-ABI FFI is confined strictly to `cuda_ffi`, `metal_ffi`, `nccl_ffi`,
 //!   and `kernels::abi`.

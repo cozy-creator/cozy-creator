@@ -917,21 +917,13 @@ impl Binder<'_> {
                 let sniffed = sniff(&path)?;
                 (path, digest, sniffed, None)
             };
-            // A file of a modality the field can't use is left out, said once: never refused (cl-944).
             let held = sniffed.media_type.split('/').next().unwrap_or_default();
             let takes = self.modalities(&parts);
             if MEDIA.contains(&held) && !takes.is_empty() && !takes.iter().any(|kind| kind == held || kind == "file") {
-                let collection = self.callable.assets.as_ref().map(|assets| assets.parameter.clone()).filter(|_| positional);
-                if let Some(list) = collection.and_then(|parameter| self.document.get_mut(&parameter)).and_then(Value::as_array_mut) {
-                    list.pop();
-                }
-                let kinds = match held {
-                    "image" => "images",
-                    "video" => "videos",
-                    other => other,
-                };
-                self.notes.push(Note { level: NoteLevel::Info, message: format!("{field}: Cozy left out {}, because {} can't use {kinds} there.", spec.source, self.target) });
-                continue;
+                let said = |kind: &str| match kind { "image" => "pictures", "video" => "videos", "audio" => "sounds", _ => "files" }.to_owned();
+                let takes = takes.iter().map(|kind| said(kind)).collect::<Vec<_>>().join(" and ");
+                let why = format!("{field}: {} takes only {takes} there, and {} is one of the {}.", self.target, spec.source, said(held));
+                return Err(invalid("reference_broken", why).remedy("Leave it out, or choose another model."));
             }
             let (kind_max, kinds) = accepts;
             let max = kinds
@@ -2236,7 +2228,7 @@ const MEDIA_OBJECT_KEYS: &[&str] = &["type", "file", "description", "metadata"];
 const PROMPT_OBJECT_KEYS: &[&str] = &["text", "references"];
 
 /// Standard keys permitted inside a `Type::Prompt` reference item object (matching
-/// `cozy-plugin-spec::PromptInput` and `engine::runs::inputs`).
+/// `cozy-plugin-spec::PromptInput` and `cozy_runtime::runs::inputs`).
 const PROMPT_REF_KEYS: &[&str] = &[
     "key",
     "name",
@@ -2260,7 +2252,7 @@ const PROMPT_REF_KEYS: &[&str] = &[
 ];
 
 /// Disallowed inline / raw-path locator keys that must never smuggle unstaged paths or payloads
-/// inside `Media` or `Prompt` reference objects (mirrors `engine::runs::inputs`).
+/// inside `Media` or `Prompt` reference objects (mirrors `cozy_runtime::runs::inputs`).
 const DISALLOWED_LOCATOR_KEYS: &[&str] = &[
     "path",
     "url",

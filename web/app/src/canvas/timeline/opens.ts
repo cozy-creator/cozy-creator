@@ -1,16 +1,17 @@
-// Which video boxes open with the timeline (cl-1847): one that has a timeline, and a new, empty H3 box. Every other keeps its own page.
+// Which video boxes open with the timeline: only one that has a timeline. Every other opens on its words and takes, a new one too (cl-1913).
 import type { Asset } from "../../api/calcifer"
 import { canonicalToolId } from "../autoRoute"
 import { onlyHere } from "../pageFiles"
-import { orbitOf, shownOf, valueIn, valuesOf, viewedFailedVersion } from "../shown"
+import { orbitOf, selectedOf, shownOf, valueIn, valuesOf, viewedFailedVersion } from "../shown"
 import type { NodeRecord } from "../state"
 import { addShotAndClip, initialPlanV2, MAX_SHOT_FRAMES, maxKeyframeSeconds, rateOf, type ShotKeyframe, type VideoPlanV2 } from "./videoPlan"
 
 export const FIELD = "video_timeline"
-const TOOL = "minimax-h3/generate"
+/** The model, and its function where a box names that: from a file or `cozy apply`. */
+const TOOLS = ["minimax-h3", "minimax-h3/generate"]
 
 /** Whether `tool` makes shots of a timeline out of words. */
-export const timelineTool = (tool: string | null | undefined): boolean => typeof tool === "string" && canonicalToolId(tool) === TOOL
+export const timelineTool = (tool: string | null | undefined): boolean => typeof tool === "string" && TOOLS.includes(canonicalToolId(tool))
 export const makesShots = (asset: Asset | null | undefined): boolean => asset?.kind === "video" && !asset.timeline && timelineTool(asset.tool)
 
 /** What the timeline's page shows of the box itself, and what kind of box it is: set, nothing is lost there. */
@@ -26,8 +27,11 @@ export function isNewVideo(view: NodeRecord): boolean {
 
 export const hasTimeline = (view: NodeRecord | undefined): boolean => view?.asset?.kind === "video" && !view.asset.timeline && valueIn(view, FIELD) != null
 
-/** `ui.newTimeline`: it shows, empty. So does a new box's as it's opened, and one whose last shot was taken out; a box whose words are only cleared
- * to be written anew stays on its page. */
+/** An empty box somebody has written to Qwen4 in: as it's opened it shows that chat, or nobody would see what Qwen4 asks. */
+export const opensOnChat = (view: NodeRecord): boolean => Boolean(view.asset?.director) && !hasTimeline(view) && isNewVideo(view)
+
+/** `ui.newTimeline`: it shows, empty, until Focus leaves: asked for in an empty box, or its last shot was taken out, or it opened on its chat. false:
+ * its person goes back to the words. */
 export const onTimeline = (view: NodeRecord | undefined): boolean => hasTimeline(view) || Boolean(view?.ui.newTimeline && makesShots(view.asset))
 
 /** Whether Focus shows `view`'s timeline or its chat, and not a failed take or an orbit of it. */
@@ -74,3 +78,6 @@ function planFromWords(view: NodeRecord, chosen: Readonly<Record<string, unknown
     clips: made.clips.map((clip) => ({ ...clip, out: frames })),
   }
 }
+
+/** The file that a box let go on a timeline puts into its plan: the take itself, as its mention reads it. A picked upscale is only what it plays. */
+export const droppedFile = (dropped: NodeRecord) => selectedOf(dropped)

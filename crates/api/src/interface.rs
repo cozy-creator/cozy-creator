@@ -48,12 +48,12 @@ pub fn cozy_req(document: &Value) -> Option<&str> {
 
 /// What `document`'s package says it needs of cozy that this one isn't, in words (`package_manifest::lacked_cozy`).
 pub fn lacked_cozy(document: &Value) -> Option<String> {
-    crate::package_manifest::lacked_cozy(cozy_req(document)?, crate::RELEASE)
+    crate::package_manifest::lacked_cozy(cozy_req(document)?, crate::release())
 }
 
 /// Why `package`'s `release`, which lacks `cozy` in words, isn't installed here.
 pub fn uninstallable(package: &str, release: &str, cozy: &str) -> String {
-    format!("{} {release} needs {cozy}, and this is Cozy {}, so it isn't installed", package.trim_start_matches("_/"), crate::RELEASE)
+    format!("{} {release} needs {cozy}, and this is Cozy {}, so it isn't installed", package.trim_start_matches("_/"), crate::release())
 }
 
 /// The application label for an already selected executor. A package can use another
@@ -743,6 +743,43 @@ pub struct Callable {
     /// How it goes on from its own take, so that several goes make any length. None: a take is what one go makes.
     #[serde(default, deserialize_with = "or_default")]
     pub goes_on: Option<GoesOn>,
+    /// Runs for a box of this model whose words ask for nothing else (`crate::workflow`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub ordinary: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    pub workflows: Vec<Workflow>,
+}
+
+/// A word before a mention that asks for a function (`cozy_plugin_spec::WorkflowSpec`): `<Motion:Video1>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Workflow {
+    pub keyword: String,
+    #[serde(default)]
+    pub does: String,
+    /// The field that the mentioned file goes into.
+    pub field: String,
+    /// What may be mentioned with it: `video`, `image`, `character`.
+    pub kinds: Vec<String>,
+    /// The words have to mention one of these beside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<String>,
+    /// The settings that come with it.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, JsonValue>"))]
+    pub sets: serde_json::Map<String, Value>,
+    /// What the function is told where no language model writes it (`WorkflowSpec::text`). Empty: the person's words as they are.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// The mentioned file in the words, where the function has it in a field and not by name: `the guide video`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub called: String,
+    /// The words of a file of `kinds` begin with it as this model is put on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
+    /// Works on something finished: a button there too, and a keyword in any model's box.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_take: bool,
 }
 
 /// What a function makes in one go, and how the next goes on from it (`cozy_plugin_spec::GoesOnSpec`).
@@ -771,8 +808,17 @@ pub struct GoesOn {
 impl GoesOn {
     /// The most seconds a run makes, which has at most 64 goes; None: its numbers don't work.
     pub fn longest(&self) -> Option<f64> {
-        let adds = self.most.saturating_sub(self.carries).checked_div(self.every)? * self.every;
+        let adds = self.adds_frames()?;
         (self.fps > 0).then(|| ((f64::from(self.most) + 63.0 * f64::from(adds)) / f64::from(self.fps)).floor())
+    }
+
+    /// The most seconds a go adds to the one before.
+    pub fn adds(&self) -> Option<f64> {
+        (self.fps > 0).then(|| Some(f64::from(self.adds_frames()?) / f64::from(self.fps)))?
+    }
+
+    fn adds_frames(&self) -> Option<u32> {
+        Some(self.most.saturating_sub(self.carries).checked_div(self.every)? * self.every)
     }
 }
 
@@ -809,7 +855,7 @@ pub struct Call {
     pub release: Option<String>,
     /// Optional pinned release digest (`sha256:<64-hex>`) from `cozy.lock`.
     #[serde(default, deserialize_with = "or_default")]
-    pub digest: Option<String>,
+    pub release_digest: Option<String>,
     /// Written only as false: it never opens a GPU.
     #[serde(default, deserialize_with = "or_default")]
     pub accelerator: Option<bool>,
@@ -1005,6 +1051,12 @@ impl Field {
     /// Whether this field opts into LLM invocation-parameter inference (`extra.inferable == true`).
     pub fn is_inferable(&self) -> bool {
         self.extra.get("inferable").and_then(Value::as_bool) == Some(true)
+    }
+
+    /// Whether an expansion of a box's words may hold a value for it, used while nobody has set it: all that a person could set, and what the model
+    /// lets a rewriter choose. No seed, since each take draws its own.
+    pub fn is_expandable(&self) -> bool {
+        self.is_inferable() || !self.is_hidden() && *self.ty.plain() != Type::Seed
     }
 }
 

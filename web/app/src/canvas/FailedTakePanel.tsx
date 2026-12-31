@@ -3,9 +3,10 @@ import type { Asset, ErrorBody, VersionPrefix } from "../api/calcifer"
 import { bodyDiagnostics } from "../ui/CopyError"
 import { AS_WRITTEN, UNWRITTEN, formatRenderFailure } from "../ui/errorCopy"
 import { Icon } from "../ui/Icon"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
+import { isEdit } from "./controls"
 import { whyFailed } from "./shown"
 import { took } from "./text"
 import { videoButton } from "./timeline/renderButtons"
@@ -48,7 +49,8 @@ const OF_MACHINES = new Set(["machine_unreachable", "machine_ended", "machine_na
 export function WhyItFailed({ view, name }: { view: NodeRecord; name: string }) {
   const failure = whyFailed(view)
   const { asset } = view
-  if (!failure || !asset || asset.prefixes?.at(-1)?.failure?.message === failure.message) return null
+  // A failed take says it itself where the takes stand. A Timeline shows none, so it's said here.
+  if (!failure || !asset || (!isEdit(asset) && asset.prefixes?.at(-1)?.failure?.message === failure.message)) return null
   return (
     <div className="failed-take-panel of-box canvas-control" role="region" aria-label={`Why ${name} didn't render`}>
       <FailureCard name={name} asset={asset} failure={failure} />
@@ -77,7 +79,9 @@ function FailureCard({
   const formatted = formatRenderFailure(name, failure)
   // On a timeline that's made shot by shot, its own button: how many shots it makes, and those alone.
   const plan = parseVideoPlan(asset.fields?.video_timeline)
-  const whole = asset.will_make && !plan.invalid ? videoButton(plan.plan, asset.will_make) : undefined
+  // Another tool's take is asked again as itself.
+  const apart = Boolean(version?.with)
+  const whole = !apart && asset.will_make && !plan.invalid ? videoButton(plan.plan, asset.will_make) : undefined
   const again = { videoMakes: whole?.makes }
   const meta = bodyDiagnostics(failure.metadata)
   const runLabel = version?.run != null ? store.runName(version.run) : meta.run !== undefined ? String(meta.run) : undefined
@@ -90,7 +94,7 @@ function FailureCard({
         setCopied(true)
         setTimeout(() => setCopied(false), 1600)
       },
-      () => say("Couldn't copy error details"),
+      () => here("Couldn't copy error details"),
     )
   }
 
@@ -112,7 +116,7 @@ function FailureCard({
       {formatted.remedy && <p className="failed-take-remedy">{formatted.remedy}</p>}
 
       <div className="failed-take-actions">
-        {Boolean(asset.tool || asset.fields?.character) && formatted.retryable && (
+        {Boolean(apart || asset.tool || asset.fields?.character) && formatted.retryable && (
           <button type="button" className="tb primary" disabled={Boolean(whole?.refused)} title={whole?.title} onClick={() => store.retry(name, again)}>
             {whole?.label ?? "Retry"}
           </button>
@@ -122,7 +126,18 @@ function FailureCard({
             {AS_WRITTEN}
           </button>
         )}
-        {onEditDraft && (
+        {apart ? (
+          <button
+            type="button"
+            className="tb"
+            onClick={(event) => {
+              const at = event.currentTarget.getBoundingClientRect()
+              void store.askAnew(name, version!, { x: at.left, y: at.bottom + 6 })
+            }}
+          >
+            Edit prompt
+          </button>
+        ) : onEditDraft && (
           <button type="button" className="tb" onClick={onEditDraft}>
             {editLabel}
           </button>

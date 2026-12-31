@@ -184,7 +184,7 @@ async fn execution_link_inner(
                 .ok_or_else(crate::project::vault::reauth_required_for_remote)?;
             return Ok(base.with_project_scope(Some(worker_scope)));
         }
-        return Ok(base.clone());
+        return Ok(base.with_store(project.store.clone().unwrap_or_else(|| Err("the project isn't open on this computer".into()))));
     }
     // Proved once for this worker and this proof, not before each call: every protected request is checked there anyway, and an export
     // that waited on two more round trips landed after its take was listed.

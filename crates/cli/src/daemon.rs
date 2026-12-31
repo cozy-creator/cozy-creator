@@ -113,7 +113,7 @@ pub(crate) async fn status(ctx: &Context, args: Status) -> Result<ExitCode, Erro
         document["counts"]["errors"] = json!(project.unsent.len());
         document["errors"] = json!(project.unsent.iter().take(if ctx.full { usize::MAX } else { 5 }).collect::<Vec<_>>());
     }
-    // What a box's text mentions that its tool can't use: left out of its render, said once each, nothing to act on (cl-944).
+    // What a box's text mentions that its tool can't use (cl-944).
     if !project.notes.is_empty() {
         document["notes"] = json!(project.notes.iter().map(|note| &note.message).collect::<Vec<_>>());
     }

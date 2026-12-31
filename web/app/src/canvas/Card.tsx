@@ -1,8 +1,8 @@
 import { type CSSProperties, type MouseEvent, type ReactNode, memo, useEffect, useState } from "react"
 import { useRewriterSetting } from "../panels/common"
-import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { AssetEdit, InFrame, TextAsset } from "./AssetEdit"
+import type { GoesOnFrom } from "./CanvasStore"
 import { CornerResize } from "./card/CornerResize"
 import { EditTargetBackdrop } from "./card/EditTargetBackdrop"
 import { FocusActions } from "./card/FocusActions"
@@ -17,15 +17,19 @@ import {
   HERE_THUMB,
   resolveInspectedVersion,
   type SavedFramePill,
+  type EditTargetImage,
 } from "./cardViewModel"
 import { ChatCard } from "./ChatCard"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { CharacterFocus } from "./character/CharacterFocus"
-import { type CropRect, isOutpaintRect } from "./cropMath"
+import type { CropRect } from "./cropMath"
 import { CropOverlay } from "./CropOverlay"
 import { FailedTakePanel } from "./FailedTakePanel"
 import { FocusFrame } from "./FocusFrame"
+import { SeamPicture } from "./FocusLine"
+import { FocusColumn, useChatBeside } from "./FocusColumn"
 import { FocusReferences } from "./FocusReferences"
+import { FocusSettings } from "./FocusSettings"
 import { Media, Thumb } from "./Media"
 import { buildApplyEditFramePatch, collectFocusReferences } from "./referenceColumn"
 import { SlowNotice } from "./RenderTime"
@@ -33,6 +37,7 @@ import { VideoTransport } from "./Segments"
 import { bodyWidth, shownOf, valuesOf, widthFor } from "./shown"
 import type { NodeRecord } from "./state"
 import { useNodeTake } from "./TakeDetails"
+import { TakeSigns } from "./TakeSigns"
 import { canHaveTakeDetails } from "./takeDetailsData"
 import { VideoDirectorChat } from "./timeline/VideoDirectorChat"
 import { onTimeline } from "./timeline/opens"
@@ -56,6 +61,13 @@ interface CardSurfaceRenderContext {
   readonly closeCrop: () => void
   readonly applyEditFrame: (frame: CropRect, srcW: number, srcH: number, targetVersion?: number) => void
   readonly clearEditFrame: () => void
+  /** At the title's right end. */
+  readonly actionsSlot?: HTMLElement | null
+  readonly edited?: EditTargetImage | null
+  /** What it goes on from. */
+  readonly from?: GoesOnFrom
+  /** The panel below the frame (cl-1927). */
+  readonly below?: ReactNode
 }
 
 type CardSurfaceRendererMap = {
@@ -85,20 +97,24 @@ function renderMediaInFrame(
 ): ReactNode {
   const { view, name, width, vm, renderInFrame, toggleCrop, clearEditFrame } = ctx
   const pill = options.savedFramePill ?? null
+  const file = shownOf(view)
   return (
     <FocusFrame
       aspect={vm.frameAspect}
       pixels={vm.framePixels}
       fitted={options.fitted ?? true}
-      zooms
+      zooms={Boolean(file && !file.absent && (file.field === "image" || file.field === "video")) || Boolean(vm.editing && view.asset?.tool)}
       full={options.full ?? false}
       cropping={options.cropping ?? false}
       under={options.under}
+      below={ctx.below}
+      sheet={ctx.vm.editing}
     >
       <>
         <Media view={view} name={name} cardWidth={vm.here ? HERE_THUMB : bodyWidth(view, width)} restWidth={width}>
           {options.backdrop ?? null}
           {renderInFrame()}
+          {vm.framed && !vm.isCropping && !vm.isEditingWords && <TakeSigns name={name} view={view} crop={vm.canCrop && !vm.saving ? toggleCrop : undefined} />}
           {options.showCorner ? <CornerResize name={name} view={view} width={width} /> : null}
           {pill ? (
             <div className="focus-edit-frame-pill canvas-control" data-edit-frame-active="true">
@@ -129,10 +145,11 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
     <VideoEditor
       name={ctx.name}
       settings={mode.showSettings && <AssetEdit name={ctx.name} view={ctx.view} editing />}
+      actions={ctx.actionsSlot}
     />
   ),
   failed_take: (mode, ctx) => (
-    <FocusFrame aspect={ctx.vm.frameAspect} pixels={undefined} fitted={false} zooms={false} full={false} cropping={false}>
+    <FocusFrame aspect={ctx.vm.frameAspect} pixels={undefined} fitted={false} zooms={false} full={false} cropping={false} below={ctx.below}>
       <FailedTakePanel
         name={ctx.name}
         asset={mode.asset}
@@ -202,6 +219,7 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
   image_viewing: (_mode, ctx) => renderMediaInFrame(ctx),
   video_editing: (_mode, ctx) =>
     renderMediaInFrame(ctx, {
+      backdrop: ctx.edited ? <EditTargetBackdrop target={ctx.edited} savedFrame={null} /> : ctx.from ? <SeamPicture from={ctx.from} /> : null,
       showCorner: ctx.vm.showCorner,
       savedFramePill: ctx.vm.savedFramePill,
     }),
@@ -261,6 +279,7 @@ const CardBody = memo(function CardBody({
 }) {
   const store = useCanvasStore()
   const view = useElement(name)
+  const beside = useChatBeside()
   const drawn = useSignal(store.drawn)
   const tools = useSignal(store.tools)
   useSignal(store.names)
@@ -318,7 +337,6 @@ const CardBody = memo(function CardBody({
               tool: inspectedTake.data.routed?.tool ?? inspectedTake.data.tool,
               fields: inspectedTake.data.fields ?? null,
               omittedReferences: inspectedTake.data.omitted_references ?? null,
-              includeEditTargets: true,
             }
       : undefined
   const focusRefs =
@@ -334,7 +352,6 @@ const CardBody = memo(function CardBody({
     cropping,
     editTargetImg,
     pictureInFrame: store.pictureInFrame(name),
-    draftCount: cardDrafts.length,
     hasRefs: focusRefs.length > 0,
   })
 
@@ -358,14 +375,6 @@ const CardBody = memo(function CardBody({
     if (!view.ui.hereWords && view.asset?.tool) {
       store.openDraft(name)
     }
-    const savedFrame = nextFields.edit_frame as CropRect | undefined
-    say(
-      isOutpaintRect(frame)
-        ? savedFrame?.preserve_interior
-          ? "Outpaint frame saved (interior locked) — click Render to generate"
-          : "Edit frame saved — click Render to generate"
-        : "Crop frame saved — click Render to generate",
-    )
   }
   const clearEditFrame = () => {
     void store.setField(name, "edit_frame", null)
@@ -392,6 +401,10 @@ const CardBody = memo(function CardBody({
     closeCrop: () => setCropping(false),
     applyEditFrame,
     clearEditFrame,
+    actionsSlot,
+    edited: vm.surface.kind === "video_editing" && vm.framed ? store.editedVideo(name) : null,
+    from: vm.surface.kind === "video_editing" && vm.framed ? store.goesOnFrom(name)?.film : undefined,
+    below: vm.framed && !vm.isCropping ? <FocusSettings name={name} view={view} vm={vm} onToggleCrop={toggleCrop} /> : undefined,
   }
 
   const standaloneStatus = !vm.showUnder && !vm.isCropping && Boolean(view.asset) && hasStatusNotice(view, store.nameWillBe(name))
@@ -411,22 +424,21 @@ const CardBody = memo(function CardBody({
 
   return (
     <div
-      className={vm.cardClassName}
+      className={`${vm.cardClassName}${!beside ? "" : vm.framed ? " has-refs has-chat" : vm.edits ? " has-chat" : ""}`}
       data-asset={view.localName}
       data-kind={vm.kind}
-      data-attached={view.ui.attachedTo ? "true" : undefined}
       style={style}
       onClick={buttonsOnly}
     >
-      <FocusReferences refs={focusRefs} />
+      {vm.edits && beside && <FocusColumn />}
+      {vm.framed && (beside || focusRefs.length > 0) ? <FocusColumn><FocusReferences refs={focusRefs} signs /></FocusColumn> : <FocusReferences refs={focusRefs} signs={vm.framed} />}
       {!timeline && !isDirectorChat && vm.showFocusActions && (
         <FocusActions
           view={view}
           name={name}
-          canCrop={vm.canCrop}
+          canCrop={vm.canCrop && !vm.framed}
           saving={vm.saving}
           cropping={vm.isCropping}
-          editMode={vm.editMode}
           onToggleCrop={toggleCrop}
           actionsSlot={actionsSlot}
         />
@@ -459,7 +471,7 @@ const CardBody = memo(function CardBody({
       ) : (
         <>
           {renderCardSurface(vm.surface, surfaceCtx)}
-          <FocusControlsRow name={name} view={view} width={width} vm={vm} />
+          {!vm.framed && <FocusControlsRow name={name} view={view} width={width} vm={vm} />}
         </>
       )}
       {vm.showTakesRail && <TakesRail view={view} name={name} width={width} />}
@@ -469,7 +481,7 @@ const CardBody = memo(function CardBody({
           <Status view={view} name={name} />
         </div>
       ) : (
-        <FocusFooter name={name} view={view} vm={vm} />
+        !vm.framed && <FocusFooter name={name} view={view} vm={vm} />
       )}
     </div>
   )

@@ -80,11 +80,11 @@ describe("Audit #4 — unified video frame counts and fractional-rate labels", (
     assert.deepEqual(frameParts(1000, ntsc), { rate: 30, totalSeconds: 33, hours: 0, minutes: 0, seconds: 33, frames: 10 })
     assert.equal(compactTimecode(1000, ntsc), "0:33.10")
     assert.equal(fullTimecode(1000, ntsc), "00:00:33:10")
-    assert.equal(rulerLabel(1000, ntsc), "0:33:10")
+    assert.equal(rulerLabel(1000, ntsc), "0:33.33")
 
     assert.equal(compactTimecode(2997, ntsc), "1:39.27")
     assert.equal(fullTimecode(2997, ntsc), "00:01:39:27")
-    assert.equal(rulerLabel(2997, ntsc), "1:39:27")
+    assert.equal(rulerLabel(2997, ntsc), "1:39.9")
     assert.equal(rulerLabel(30, ntsc), "0:01")
   })
 

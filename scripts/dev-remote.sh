@@ -47,7 +47,7 @@ is_ssh_host() {
 }
 
 # Resolve the checkout's full git commit SHA so remote SSH/source builds without `.git`
-# still stamp `api::COMMIT` (`engine_commit`, `status.commit`, `+g<sha8>`) and `STRASSEN_GIT_SHA`.
+# still know their commit (`engine_commit`, `status.commit`, `+g<sha8>`).
 resolve_local_commit() {
     local candidate
     for candidate in "${COZY_COMMIT:-}" "${COZY_GIT_SHA:-}"; do
@@ -277,7 +277,7 @@ run_remote_test_subcommand() {
         if [[ $cargo_subcmd == clippy ]]; then
             cargo_args=(--workspace --all-targets)
         else
-            cargo_args=(-p api -p platform -p engine --lib --tests)
+            cargo_args=(-p api -p platform -p cozy-runtime --lib --tests)
         fi
     fi
 
@@ -440,6 +440,7 @@ if [[ $mode == watch ]]; then
         --watch Cargo.toml
         --watch Cargo.lock
         --watch rust-toolchain.toml
+        --watch .cargo
         --watch crates
     )
     replay=("$root/scripts/dev-remote.sh" "$machine" --once --cozy "$cozy_bin")

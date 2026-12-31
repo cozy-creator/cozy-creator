@@ -113,6 +113,8 @@ pub(crate) struct Machines {
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
     /// What rewrites prompts (`calcifer.prompt_enhancer`).
     pub(crate) prompt_enhancer: Mutex<api::canonical_prompt::EnhancerMode>,
+    /// The assistant's model (`calcifer.assistant`).
+    pub(crate) assistant: Mutex<Option<String>>,
     /// `machine.models_budget`.
     pub(crate) models_budget: Mutex<Option<u64>>,
     /// `(dev, use_ssh)` from `config.toml`: updated atomically by `PATCH /v1/settings` and read on every rental.
@@ -125,7 +127,7 @@ pub(crate) struct Machines {
 }
 
 /// How long a rental may say nothing after an update restarted it before this computer calls it broken (cl-977). Its own
-/// restart past an engine before it that can't exit takes about 6 minutes at most (`engine::machine::stuck`: 10 s to exit, up
+/// restart past an engine before it that can't exit takes about 6 minutes at most (`cozy_runtime::machine::stuck`: 10 s to exit, up
 /// to 5 × 60 s killed while it still moves, then 60 s for a fresh process to open the GPUs).
 const UPDATE_RETURN_MS: i64 = 10 * 60_000;
 
@@ -221,7 +223,7 @@ impl Drop for LocalStart {
 impl Machines {
     /// Starts the primary serving Calcifer daemon's machine controller: defers ask resumption
     /// until unlocked projects have claimed their boot orders (`serve.rs`), and publishes its
-    /// local in-process Engine's [`engine::in_process::SharedStoreWriter`] into the
+    /// local in-process Engine's [`cozy_runtime::in_process::SharedStoreWriter`] into the
     /// process-global file store (`runs::files::store`) while live.
     pub(crate) fn start_serving(
         calcifer: Arc<Calcifer>,
@@ -320,6 +322,7 @@ impl Machines {
             forgetting: Mutex::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             prompt_enhancer: Mutex::new(config.calcifer.prompt_enhancer.clone().unwrap_or_default()),
+            assistant: Mutex::new(config.calcifer.assistant.clone()),
             models_budget: Mutex::new(config.machine.models_budget),
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
             securefs: config.machine.securefs.clone(),
@@ -398,11 +401,6 @@ impl Machines {
         }
     }
 
-    /// What `name` costs an hour, as its Hub last said.
-    pub(crate) fn hourly(&self, name: &str) -> Option<i64> {
-        self.hubs.hourly(&self.store().machine(name).ok()??)
-    }
-
     /// The machine's latest Status, once one has arrived.
     pub(crate) fn frame(&self, name: &str) -> Option<v1::StatusFrame> {
         lock(&self.seen)
@@ -445,8 +443,11 @@ impl Machines {
     /// `record_test_frame` of a machine whose Status stream is open. What this computer says itself is no longer followed.
     #[cfg(test)]
     pub(crate) fn stream_test_frame(&self, name: &str, frame: v1::StatusFrame) {
-        if name == "local" && let Some((_, _, task)) = lock(&self.watching).remove(name) {
+        let followed = (name == "local").then(|| lock(&self.watching).remove(name)).flatten();
+        if let Some((_, _, task)) = followed {
             task.abort();
+            // It ends at its next pause only: what it's just writing down would come after this frame.
+            tokio::task::block_in_place(|| while !task.is_finished() { std::thread::sleep(Duration::from_millis(1)) });
         }
         self.record_test_frame(name, frame);
         let mut seen = lock(&self.seen);
@@ -1081,7 +1082,7 @@ impl Machines {
     fn put_local_in_process(
         self: &Arc<Self>,
         endpoint: Endpoint,
-        machine: engine::in_process::InProcessMachine,
+        machine: cozy_runtime::in_process::InProcessMachine,
     ) -> Result<(), Error> {
         let row = MachineRow {
             name: "local".into(),
@@ -1191,10 +1192,10 @@ impl Machines {
     }
 
     /// Takes what this computer's machine downloads for its graphics card: a row in the queue, as any download has (cl-1761), and its words.
-    pub(crate) fn for_the_card(self: &Arc<Self>) -> Arc<dyn Fn(Option<engine::ForTheCard>) + Send + Sync> {
+    pub(crate) fn for_the_card(self: &Arc<Self>) -> Arc<dyn Fn(Option<cozy_runtime::ForTheCard>) + Send + Sync> {
         let machines = Arc::downgrade(self);
         let row = Mutex::new(None);
-        Arc::new(move |files: Option<engine::ForTheCard>| {
+        Arc::new(move |files: Option<cozy_runtime::ForTheCard>| {
             let Some(me) = machines.upgrade() else { return };
             let mut row = lock(&row);
             let Some(now) = &files else {
@@ -1254,7 +1255,7 @@ impl Machines {
                 let _runtime = runtime.enter();
                 let task = me.clone();
                 me.spawn(async move {
-                    if code == engine::in_process::EXEC_EXIT {
+                    if code == cozy_runtime::in_process::EXEC_EXIT {
                         tracing::info!(
                             code,
                             generation,
@@ -1448,7 +1449,7 @@ impl Machines {
         })
     }
 
-    /// Pauses speculative prewarm and evicts idle GPU residency (idle `cozy-runtime`
+    /// Pauses speculative prewarm and evicts idle GPU residency (idle `gpu-worker`
     /// executors/daemons) on `text` without restarting the machine, or resumes
     /// speculative prewarm when `resume_prewarm` is true (`ev-025`).
     pub(crate) async fn evict(
@@ -3037,7 +3038,7 @@ impl Machines {
         if let Some(Word::Up) = word {
             message += ". The Hub says its provider hasn't stopped it";
         }
-        Err(Error::new(Kind::Unavailable, "machine_unreachable", format!("{message}."))
+        Err(Error::new(Kind::Unavailable, UNREACHABLE, format!("{message}."))
             .remedy("Run it on another machine, or rent a new one.")
             .next(format!("cozy machine show {name}")))
     }
@@ -3996,7 +3997,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
             .collect(),
         others: vec![],
         kept_alive_ms: (frame.kept_alive_unix_ms > 0).then_some(frame.kept_alive_unix_ms),
-        locked_projects: frame.vault_scopes.iter().filter(|scope| scope.locked && scope.scope.starts_with("project:")).count() as u32,
+        locked_projects: frame.vault_scopes.iter().filter(|scope| scope.locked && scope.scope.starts_with("project:") && !scope.scope.starts_with(project_vault::wrap::NO_PROJECT)).count() as u32,
         takes_no_encrypted: String::new(),
     }
 }
@@ -4255,6 +4256,9 @@ fn broken_in(name: &str, seen: &Seen) -> Option<v1::Broken> {
     let said = seen.frame.as_ref().filter(|_| !(seen.stopped && name == "local")).and_then(|frame| frame.broken.clone());
     said.or_else(|| seen.silent.clone())
 }
+
+/// A machine that answers nothing, though nobody says that it ended.
+pub(crate) const UNREACHABLE: &str = "machine_unreachable";
 
 pub(crate) fn broken_refusal(name: &str, reason: &str) -> Error {
     Error::new(Kind::Unavailable, "machine_broken", format!("{name} isn't working ({reason})."))
@@ -4579,7 +4583,7 @@ mod fitting_tests {
     async fn join_uses_dedicated_link_key_and_end_removes_it_without_touching_owner() {
         use api::machine::capability::MlDsa65Keypair;
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use engine::in_process::{InProcessMachine, LocalBootOptions};
+        use cozy_runtime::in_process::{InProcessMachine, LocalBootOptions};
 
         let dir = tempfile::tempdir().unwrap();
 

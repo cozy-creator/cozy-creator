@@ -36,7 +36,7 @@ pub(crate) fn rental(api: &Api, name: &str, n: u8, room: Option<u64>) {
     }).unwrap();
     let Some(room) = room else { return api.machines.stream_test_frame(name, v1::StatusFrame::default()) };
     api.machines.stream_test_frame(name, v1::StatusFrame {
-        node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::RELEASE.into(), ..Default::default() },
+        node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::release().into(), ..Default::default() },
         gpus: vec![v1::Gpu { name: "NVIDIA H100".into(), memory_bytes: 80 << 30, ..Default::default() }],
         serving_gpus: 1,
         files_memory_bytes: Some(room), swap: Some(api::machine::Swap::Off),

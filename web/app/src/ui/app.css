@@ -80,12 +80,7 @@ html.carrying * {
   cursor: grabbing !important;
 }
 
-/* At `/` with no project open, what to do, over the empty canvas; and a new project made in place, the + 's or a first drop's (cl-980). */
-.home-line {
-  margin: 0;
-  color: var(--mute);
-  font-size: var(--title);
-}
+/* A new project made in place, the +'s or a first drop's (cl-980). */
 .home {
   position: fixed;
   inset: var(--top) 0 0;
@@ -112,6 +107,19 @@ html.carrying * {
   margin: 0 0 4px;
   font-size: var(--title);
   font-weight: var(--w-title);
+}
+.recovery {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+  margin: 0;
+}
+.recovery > * {
+  margin: 0;
+}
+.new-project .recovery h3 {
+  color: var(--ink);
+  font-size: var(--title);
 }
 /* What's wrong with a field, one line, under it in its column. */
 .said-beside > .beside {
@@ -202,6 +210,9 @@ code {
 .gate p {
   margin: 0;
 }
+.gate > div > .tb {
+  margin-top: 12px;
+}
 .copyable {
   display: inline-flex;
   align-items: center;
@@ -239,15 +250,54 @@ code {
 }
 /* The official Cozy Creator mark, top left on every page. */
 .top > .brand {
+  position: relative;
   display: flex;
   flex: none;
-  width: calc(30px * var(--ui));
+  align-items: center;
   height: calc(30px * var(--ui));
 }
 .top > .brand img {
-  width: 100%;
-  height: 100%;
+  flex: none;
+  width: calc(30px * var(--ui));
+  height: calc(30px * var(--ui));
   object-fit: contain;
+}
+/* In a project the cat stands beside the assistant's symbol, in one frame. */
+.top > .brand[data-assistant] {
+  gap: calc(4px * var(--ui));
+  padding: 0 calc(9px * var(--ui)) 0 calc(3px * var(--ui));
+  border: 1px solid var(--line);
+  border-radius: calc(var(--round) * var(--ui));
+  background: var(--card);
+}
+.top > .brand[data-assistant] > :is(img, .icon) {
+  position: relative;
+}
+.top > .brand > .icon {
+  width: calc(18px * var(--ui));
+  height: calc(18px * var(--ui));
+}
+/* The yellow of the chosen project's tab (frame-chosen.svg), and ink that reads on it in either theme. */
+.top > .brand[data-assistant]::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  background: #eece84;
+  opacity: 0;
+  transition: opacity 150ms ease-out;
+}
+:root:not([data-theme="dark"]) .top > .brand[data-assistant]::before {
+  inset: 3px;
+}
+.top > .brand:has(> .assistant-button:hover)::before {
+  opacity: 0.3;
+}
+.top > .brand:has(> .assistant-button[aria-expanded="true"])::before {
+  opacity: 1;
+}
+.top > .brand:has(> .assistant-button[aria-expanded="true"]) {
+  color: #3f2f24;
 }
 .top > .ptabs-room,
 .ptabs-said {
@@ -467,6 +517,12 @@ code {
   pointer-events: auto;
   transition: transform 120ms cubic-bezier(0.2, 1.4, 0.4, 1);
 }
+.empty-canvas button.home-line {
+  border-style: solid;
+  background: var(--float);
+  color: var(--ink);
+  font-size: var(--title);
+}
 .empty-canvas button:hover {
   color: var(--ink);
   border-color: var(--ember);
@@ -557,13 +613,6 @@ code {
   white-space: nowrap;
 }
 /* Something's being dragged over it: it's ready to take it. */
-.card.hot .media,
-.card.hot .tl {
-  outline: 2px solid var(--ember);
-  outline-offset: 2px;
-  box-shadow: 0 0 0 6px color-mix(in srgb, var(--ember) 22%, transparent);
-  transition: box-shadow 90ms ease-out;
-}
 .dot {
   width: 7px;
   height: 7px;
@@ -705,9 +754,6 @@ code {
 .card:hover > .media.blank {
   --box-mark: var(--mark2);
   outline: none;
-}
-.stage[data-carrying] .media.blank {
-  --mark: var(--ember);
 }
 .blank-glyph {
   color: var(--faint);
@@ -1216,8 +1262,9 @@ code {
   flex: none;
   font-variant-numeric: tabular-nums;
 }
+/* As wide as its frames (`ROW_FRAMES`). */
 .media img.strip {
-  width: 800%;
+  width: 1600%;
   max-width: none;
   object-fit: fill;
 }
@@ -1398,9 +1445,6 @@ video.preview.on {
   border: 1px solid var(--note-edge);
   border-radius: var(--round);
 }
-.card.here[data-kind="text"][data-attached="true"] .in-frame {
-  border-left: 3px solid var(--note-latch);
-}
 .card.here .media {
   user-select: text;
 }
@@ -1484,8 +1528,7 @@ video.preview.on {
 .here-side,
 .tool-groups,
 .browse,
-.here-under .takes,
-.take-name .chip {
+.here-under .takes {
   touch-action: none;
 }
 /* A press on a row that may be dragged selects no words. */
@@ -1547,18 +1590,6 @@ video.preview.on {
   border: 1px solid var(--ember);
   color: var(--ink);
   font-size: var(--title);
-}
-/* The take shown, as words mention it. */
-.take-name {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s2, 6px);
-  margin-bottom: var(--s3, 8px);
-}
-.take-name .chip {
-  border: 0;
-  font: inherit;
-  cursor: copy;
 }
 .block-label {
   font-size: var(--heading);
@@ -1866,24 +1897,31 @@ video.preview.on {
   line-height: 1.45;
 }
 .status.new-notice {
+  max-width: 860px;
   border-color: var(--line2);
 }
-.status.slow-notice p {
+.status.new-notice > p {
+  padding-right: 34px;
+}
+.status.slow-notice p,
+.status.new-notice p {
   margin: 0;
 }
-/* What changes a clip that this box only makes a new video from: quiet, on one line where there's room. */
-.status.clip-line {
+/* What a box's words are taken for: quiet, on one line where there's room. */
+.status.runs-line {
   position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
   margin: 6px 0;
-  padding-right: 40px;
   color: var(--mute);
 }
-.status.clip-line p {
+.status.runs-line p {
   margin: 0;
+}
+.status.runs-line p[role="alert"] {
+  color: var(--bad);
 }
 .status.slow-notice > p:first-child {
   padding-right: 34px;
@@ -1924,6 +1962,12 @@ input.budget {
   color: var(--ink);
   font: inherit;
   text-align: right;
+}
+input.budget::placeholder {
+  font-style: normal;
+}
+.budget-gb {
+  white-space: nowrap;
 }
 .status.no-room .ways {
   display: flex;
@@ -1984,12 +2028,12 @@ input.budget {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   padding-top: 2px;
 }
 .on-new .row .field {
-  flex: 1 1 180px;
-  min-width: 0;
-  max-width: 260px;
+  flex: 0 1 auto;
+  max-width: 100%;
 }
 .on-new .tb {
   height: auto;
@@ -1997,6 +2041,7 @@ input.budget {
   padding: 4px 14px;
   white-space: normal;
   text-align: left;
+  max-width: 100%;
 }
 .on-new .quoted {
   margin: 0;
@@ -2232,18 +2277,13 @@ input.budget {
   height: 18px;
 }
 
-/* Drawers, and what floats over the canvas keeps clear of the rest by: the tools' width, the zoom's height, an open drawer's width as drawn,
-   and where what sits beside the tools starts. */
+/* Drawers, and what floats over the canvas keeps clear of the rest by: the tools' width, the zoom's height, an open drawer's width as drawn. */
 .shell {
   --drawer: 0px;
   --drawn: var(--drawer);
   --tools-w: calc(188px * var(--ui));
   --zoom-h: calc(28px * var(--ui));
-  --beside-tools: calc(24px + var(--tools-w));
   height: 100%;
-}
-.shell:has(> .tools.shut) {
-  --beside-tools: 8px;
 }
 .shell[data-drawer="normal"] {
   --drawer: 470px;
@@ -2351,6 +2391,16 @@ input.budget {
 .list b {
   display: block;
   font: var(--w-heading) var(--heading) var(--mono);
+}
+.list .away {
+  padding: 7px 8px;
+}
+.list .away > b {
+  color: var(--faint);
+}
+.list .away > small {
+  display: block;
+  margin-bottom: 6px;
 }
 .list small {
   color: var(--faint);
@@ -2470,6 +2520,9 @@ button:disabled {
 }
 .runrow b {
   font: var(--w-heading) var(--heading) var(--mono);
+}
+.runrow .line b {
+  white-space: nowrap;
 }
 .runrow small,
 .outputs small {
@@ -2736,17 +2789,26 @@ button:disabled {
 }
 .sku {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 5px 8px;
   border-radius: 5px;
 }
 .sku:hover {
   background: var(--tint);
 }
+.sku-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
 .sku b {
   font: var(--w-heading) var(--heading) var(--mono);
-  white-space: nowrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .sku small {
   color: var(--mute);
@@ -2756,10 +2818,22 @@ button:disabled {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sku .field {
+.sku-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex: none;
-  width: 54px;
-  height: 24px;
+  margin-left: auto;
+}
+.sku .field,
+.sku .price,
+.sku button {
+  flex: none;
+}
+.sku .field {
+  width: auto;
+  min-width: 64px;
+  height: 28px;
 }
 .price {
   color: var(--mute);
@@ -2776,10 +2850,28 @@ button:disabled {
 .order p {
   margin: 0 0 8px;
 }
+.order .row {
+  flex-wrap: wrap;
+  align-items: center;
+}
+.order .tb {
+  height: auto;
+  min-height: 28px;
+  padding: 4px 10px;
+  white-space: normal;
+  text-align: left;
+  max-width: 100%;
+}
 .stack {
   display: grid;
   gap: 6px;
   margin-top: 6px;
+}
+.stack > p {
+  margin: 4px 0;
+}
+.stack > .tb {
+  justify-self: start;
 }
 .stack label {
   display: grid;
@@ -2795,6 +2887,9 @@ button:disabled {
   gap: 8px;
   padding-left: calc(10em + 8px);
   color: var(--ink);
+}
+.stack .recovery label:has(> input[type="checkbox"]) {
+  padding-left: 0;
 }
 .stack label > input[type="checkbox"] {
   width: 18px;
@@ -3059,10 +3154,10 @@ a.tab:hover {
   margin-top: 4px;
 }
 
-/* The tools, floating on the left: what you can make. */
+/* The tools, floating on the right, over the zoom: what you can make. */
 .tools {
   position: fixed;
-  left: 8px;
+  right: calc(8px * var(--ui));
   top: var(--top);
   max-height: calc(100vh - var(--top) - var(--zoom-h) - 20px);
   padding: 8px;
@@ -3074,6 +3169,7 @@ a.tab:hover {
   border-radius: var(--round2);
   overflow: hidden;
   z-index: 20;
+  transition: right 210ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .tools.shut {
   width: auto;
@@ -3274,18 +3370,6 @@ a.tab:hover {
   align-self: start;
   justify-self: center;
   margin-top: 3px;
-}
-.image-edit-action {
-  position: absolute;
-  right: 14px;
-  bottom: 12px;
-  z-index: 9;
-  padding: 6px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--round);
-  background: var(--panel);
-  color: var(--ink);
-  font-size: 18px;
 }
 .tool:active {
   cursor: grabbing;
@@ -3522,21 +3606,6 @@ a.tab:hover {
   background-color: color-mix(in srgb, var(--ember) 14%, transparent);
 }
 /* What's dragged over a box that can't take it, and why. */
-.card.hot:has(> .refused-line) .media {
-  outline-color: var(--bad);
-}
-.refused-line {
-  position: absolute;
-  inset: auto 0 calc(100% + 4px) auto;
-  max-width: 100%;
-  padding: 0.2em 0.5em;
-  border-radius: 0.3em;
-  background: var(--bad);
-  color: #fff;
-  font-size: calc(var(--t-small) * var(--ui));
-  pointer-events: none;
-  z-index: 6;
-}
 .chip.missing {
   background: color-mix(in srgb, var(--bad) 13%, transparent);
   color: var(--bad);
@@ -3751,9 +3820,6 @@ input[type="checkbox"][role="switch"]:focus-visible {
 }
 .slot-control .slot-type::placeholder {
   color: var(--hint);
-}
-.card.here [data-drop-target]:hover {
-  border-color: var(--ember);
 }
 .slot-control.refuses {
   border-color: var(--bad);
@@ -4762,6 +4828,10 @@ p.warn.slow {
 @media (min-width: 760px) {
   .shell:not([data-drawer="none"]) .zoom {
     right: calc(var(--drawn) + 16px);
+  }
+  /* Never out of the window: where there's no room beside it, the drawer lies over it. */
+  .shell:not([data-drawer="none"]) .tools {
+    right: min(calc(var(--drawn) + 16px), calc(100vw - var(--tools-w) - 8px));
   }
   .shell:not([data-drawer="none"]) .back-to-content {
     left: calc(50% - var(--drawn) / 2);

@@ -3,7 +3,7 @@ name: magi2-branch
 # compare it with the original, built off the dev box on a free runner.
 on:
   push:
-    branches: [fix/magi-2-against-the-original]
+    branches: [fix/magi-2-against-the-original, fix/cr-805-magi2-read-ahead]
 permissions:
   contents: read
 concurrency:
@@ -23,7 +23,7 @@ jobs:
         with:
           name: one_step
           path: target/rc-dev/examples/one_step
-      - run: mkdir -p web/app/dist && cargo build --locked --profile rc-dev -p cozy-runtime --features cuda --bin magi2_run
+      - run: mkdir -p web/app/dist && cargo build --locked --profile rc-dev -p gpu-worker --features cuda --bin magi2_run
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: magi2_run

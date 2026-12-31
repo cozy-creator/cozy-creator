@@ -1,98 +1,71 @@
 [package]
 name = "cozy-runtime"
-description = "Persistent zero-Python Rust executor-api GPU worker process dispatching Cozy's flagship models over crates/strassen"
 version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
+edition = "2021"
 license.workspace = true
 publish.workspace = true
 
-[lib]
-name = "cozy_runtime"
-path = "src/lib.rs"
-
-[[bin]]
-name = "cozy-runtime"
-path = "src/main.rs"
-
-[[bin]]
-name = "bench_ulysses"
-path = "src/bin/bench_ulysses.rs"
-
-[[bin]]
-name = "magi2_run"
-path = "src/bin/magi2_run.rs"
-
 [features]
 default = ["wasm"]
-# Sandboxed WebAssembly Component Model plugin execution via `cozy-wasm-host` (zero `unsafe`, zero WASI).
+# In-process sandboxed `.wasm` package execution (`cozy:package@0.3.0`) via `cozy-wasm-host`.
 wasm = ["cozy-wasm-host/wasm"]
-# Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution.
-cuda = [
-    "varena/cuda",
-    "strassen/cuda",
-    "strassen-model/cuda",
-    "birefnet/cuda",
-    "flux-3-klein/cuda",
-    "gemma-lm/cuda",
-    "ideogram-4-6/cuda",
-    "ltx-2-5/cuda",
-    "magi-2/cuda",
-    "minimax-h3/cuda",
-    "qwen-image-2/cuda",
-    "qwen-lm/cuda",
-    "relayvsr/cuda",
-    "seedvr2/cuda",
-]
-# Real Apple Silicon Metal / MPS GPU execution.
-metal = [
-    "varena/metal",
-    "strassen/metal",
-    "strassen-model/metal",
-    "gemma-lm/metal",
-    "qwen-lm/metal",
-]
 
 [dependencies]
-api = { workspace = true, default-features = false }
-base64.workspace = true
 clap.workspace = true
-cozy-model-catalog.workspace = true
-cozy-plugin-spec.workspace = true
 cozy-wasm-host = { workspace = true }
-platform = { workspace = true, features = ["allocator"] }
-strassen = { path = "../strassen" }
-strassen-media.workspace = true
-strassen-model.workspace = true
+platform = { workspace = true, features = ["fetch", "gpu", "sqlite"] }
+getrandom.workspace = true
+api = { workspace = true, features = ["hub", "tools"] }
 executor-api.workspace = true
-birefnet = { path = "../models/birefnet" }
-character-workflow = { path = "../workflows/character" }
-flux-3-klein = { path = "../models/flux-3-klein" }
-gemma-lm = { path = "../models/gemma-lm" }
-ideogram-4-6 = { path = "../models/ideogram-4-6" }
-ltx-2-5 = { path = "../models/ltx-2.5" }
-magi-2 = { path = "../models/magi-2" }
-minimax-h3 = { path = "../models/minimax-h3" }
-prompt-enhancer = { path = "../models/prompt-enhancer" }
-qwen-image-2 = { path = "../models/qwen-image-2" }
-qwen-lm = { path = "../models/qwen-lm" }
-relayvsr = { path = "../models/relayvsr" }
-seedvr2 = { path = "../models/seedvr2" }
-serde.workspace = true
-serde_json.workspace = true
+needs.workspace = true
+str0m = { version = "0.24", default-features = false, features = ["aws-lc-rs"] }
+reqwest.workspace = true
 tensorfs = { workspace = true, features = ["net"] }
-tensorfs-tools.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
+tensorfs-tools = { workspace = true, features = ["import"] }
+tempfile.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+serde_json_canonicalizer.workspace = true
+serde_path_to_error.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+libc.workspace = true
+rusqlite = { workspace = true, features = ["fallible_uint", "serialize"] }
+tokio = { workspace = true, features = ["signal"] }
+tower-service.workspace = true
+futures-util.workspace = true
+tokio-rustls.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["server-auto", "service"] }
+http-body-util.workspace = true
+bytes.workspace = true
+webpki-roots.workspace = true
+zip.workspace = true
+axum.workspace = true
+base64.workspace = true
+sha2.workspace = true
+rustls.workspace = true
+aws-lc-rs.workspace = true
+project-vault = { workspace = true, features = ["wrap"] }
+zeroize = { version = "1.8", features = ["derive"] }
+jiff.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 varena.workspace = true
+strassen-kernels.workspace = true
+strassen-media.workspace = true
 
 [dev-dependencies]
-strassen = { path = "../strassen", features = ["test-hooks"] }
-tempfile.workspace = true
-tensorfs-tools = { workspace = true, features = ["import"] }
+platform = { workspace = true, features = ["refusing"] }
+rusqlite = { workspace = true, features = ["hooks"] }
 wat = "1.264.0"
+
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "net", "process"] }
 
 [lints]
 workspace = true

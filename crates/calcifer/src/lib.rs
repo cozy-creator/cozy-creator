@@ -24,6 +24,7 @@ mod enhance;
 mod eta;
 mod events;
 mod files;
+mod hosted;
 mod hub;
 mod health;
 mod kept;
@@ -122,8 +123,8 @@ pub(crate) struct Calcifer {
     /// The runs whose asker waits for their answer here, as a prompt's rewrite, each with the machine it was placed on last (empty: none yet).
     /// One that no machine can run any more is refused, for its asker to go on, and doesn't wait where nobody sees it (cl-1799).
     pub(crate) awaited: Mutex<HashMap<RunId, String>>,
-    /// The searches whose pictures a plan's shot is about to take over (`Taking`).
-    taken: Mutex<HashSet<RunId>>,
+    /// Whose pictures a plan's shot is about to take over (`Taking`).
+    taken: Mutex<Taken>,
     /// While a test holds it, a run is recorded and whoever asked for it hasn't noted that yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) unnoted: Unnoted,
@@ -724,27 +725,44 @@ macro_rules! cancel_unanswered {
     }};
 }
 
-/// Pictures a plan's shot has looked for: they stay until it has them, and go then, whatever became of the search.
-pub(crate) struct Taking(Arc<Calcifer>, std::sync::OnceLock<RunId>);
+/// The searches under way for a plan's shot, and the films of those whose run it doesn't know yet: one may have found somebody by then.
+#[derive(Default)]
+struct Taken {
+    searches: HashSet<RunId>,
+    films: Vec<String>,
+}
+
+impl Taken {
+    fn known(&mut self, film: &str) {
+        if let Some(at) = self.films.iter().position(|one| one == film) { self.films.swap_remove(at); }
+    }
+}
+
+/// Pictures a plan's shot has looked for in `film`: they stay until it has them, and go then, whatever became of the search.
+pub(crate) struct Taking { calcifer: Arc<Calcifer>, film: String, search: std::sync::OnceLock<RunId> }
 
 impl Taking {
-    pub(crate) fn new(calcifer: &Arc<Calcifer>) -> Arc<Self> {
-        Arc::new(Self(calcifer.clone(), Default::default()))
+    /// Before the search is asked for.
+    pub(crate) fn new(calcifer: &Arc<Calcifer>, film: &str) -> Arc<Self> {
+        lock(&calcifer.taken).films.push(film.to_owned());
+        Arc::new(Self { calcifer: calcifer.clone(), film: film.to_owned(), search: Default::default() })
     }
 
     pub(crate) fn began(&self, search: &RunId) {
-        lock(&self.0.taken).insert(search.clone());
-        let _ = self.1.set(search.clone());
+        if self.search.set(search.clone()).is_err() { return }
+        let mut taken = lock(&self.calcifer.taken);
+        taken.searches.insert(search.clone());
+        taken.known(&self.film);
     }
 }
 
 impl Drop for Taking {
     fn drop(&mut self) {
-        let Some(search) = self.1.get() else { return };
-        lock(&self.0.taken).remove(search);
+        let Some(search) = self.search.get() else { return lock(&self.calcifer.taken).known(&self.film) };
+        lock(&self.calcifer.taken).searches.remove(search);
         // What lands later goes as it lands (`found_late`).
-        let found = self.0.with_run_store(search.as_str(), |store| store.run(search.as_str())).ok().flatten();
-        found.filter(|run| run.state == State::Settled).iter().for_each(|run| self.0.forget_pictures(run));
+        let found = self.calcifer.with_run_store(search.as_str(), |store| store.run(search.as_str())).ok().flatten();
+        found.filter(|run| run.state == State::Settled).iter().for_each(|run| self.calcifer.forget_pictures(run));
     }
 }
 
@@ -1935,20 +1953,24 @@ impl Calcifer {
                 return Ok(None);
             }
         }
-        let past = lock(&self.past_cancel);
-        if past.contains(id) {
+        // Only a run of Calcifer's own is ever in it. A project's save can take long, and its stop holds up nobody else's.
+        let own = matches!(self.run_store(id.as_str())?, store::RunStore::Maintenance(_));
+        let past = own.then(|| lock(&self.past_cancel));
+        if past.as_ref().is_some_and(|past| past.contains(id)) {
             return Err(Error::Refused(::api::error::Error::conflict("operation_goes_on", "This can't be stopped once it began.")));
         }
+        // Its machine hears it before it's written down: that write may wait for a disk that this very run keeps busy (cl-1906), or for another
+        // program that has the project's file.
+        let there = |row: &Option<RunRow>| row.as_ref().filter(|row| should_stop_at_machine(row.state)).map(|row| row.attempt);
+        let told = there(&self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?);
+        if told.is_some() { self.stop_at_machine(id); }
         let events = self.with_run_store(id.as_str(), |store| store.request_cancel(id.as_str()))?;
         drop(past);
         self.publish(id, events);
         self.wake(id);
         let row = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
-        // Tell the machine immediately in parallel with waking the driver, so a run whose driver is
-        // blocked on attach/send/retry (or a repeated cancel request) still delivers cancel promptly.
-        if row.as_ref().is_some_and(|row| should_stop_at_machine(row.state)) {
-            self.stop_at_machine(id);
-        }
+        // One that was sent meanwhile: its driver may be blocked on attach/send/retry.
+        if there(&row).is_some_and(|attempt| told != Some(attempt)) { self.stop_at_machine(id); }
         Ok(match row {
             Some(row) => Some(self.record(&row)?),
             None => None,
@@ -2048,8 +2070,8 @@ impl Calcifer {
         let here = || self.packages()?.cached_package(&package)?.2.cozy.clone();
         // One that its machine installed from a Hub.
         let kept = || ::api::hub::cards::kept(self.machines()?.hubs.home().root(), row.hub.as_ref()?.as_str(), &package, release)?.interface.cozy;
-        let Some(cozy) = here().or_else(kept).and_then(|req| ::api::package_manifest::lacked_cozy(&req, ::api::RELEASE)) else { return };
-        let lacks = format!("{package} says it needs {cozy}, and this is Cozy {}", ::api::RELEASE);
+        let Some(cozy) = here().or_else(kept).and_then(|req| ::api::package_manifest::lacked_cozy(&req, ::api::release())) else { return };
+        let lacks = format!("{package} says it needs {cozy}, and this is Cozy {}", ::api::release());
         let why = std::mem::take(&mut reason.message);
         // The host's own words are for the package's author, and a page shows nothing of a message they are in: they go to the details.
         reason.message = match reason.code.as_str() {
@@ -2134,7 +2156,6 @@ impl Calcifer {
             .and_then(|r| r.liveness.as_ref())?;
         report.is_stalled().then(|| Stalled {
             since_ms: report.since_ms,
-            usd_micros_per_hour: self.machines().and_then(|machines| machines.hourly(&machine)),
             machine,
         })
     }
@@ -2157,7 +2178,7 @@ impl Calcifer {
         self.opened_ms.store(store::now_ms(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Says once, on its record, that a run stopped moving: where, and what that costs. The run
+    /// Says once, on its record, that a run stopped moving, and where. The run
     /// goes on: only its owner ends it. False when no run is unsettled, Calcifer's own or an open project's, so none can stall.
     pub(crate) fn notice_stalled(&self) -> bool {
         let Ok(unsettled) = self.each_store(|store| store.unsettled()).map(|lists| lists.into_iter().flatten().collect::<Vec<_>>()) else { return true };
@@ -2169,16 +2190,15 @@ impl Calcifer {
             if run.warnings.iter().any(|warning| warning.code == "no_progress") {
                 continue;
             }
-            let rate = stalled.usd_micros_per_hour.map_or(String::new(), |micros| format!(", which costs {}/h", ::api::calcifer::usd_an_hour(micros)));
             let minutes = (store::now_ms() - stalled.since_ms) / 60_000;
             let warning = Warning {
                 code: "no_progress".into(),
                 message: format!(
-                    "Run {} hasn't made progress for {minutes}m on {}{rate}. It keeps running until you cancel it.",
+                    "Run {} hasn't made progress for {minutes}m on {}. It keeps running until you cancel it.",
                     run.name, stalled.machine
                 ),
             };
-            warn!(run = %id, "no progress for {minutes}m on {}{rate}", stalled.machine);
+            warn!(run = %id, "no progress for {minutes}m on {}", stalled.machine);
             if let Err(e) = self.warn(&id, &warning) {
                 warn!(run = %id, "{e}");
             }
@@ -2560,6 +2580,14 @@ impl Calcifer {
             Ok(events) => self.publish(id, events),
             Err(e) => warn!(run = %id, "{e}"),
         }
+    }
+
+    /// Whether unsent `run` stays with its machine, which can't be reached (`error`, `Machines::reach`'s): it's a call asked on that rental
+    /// (`--on`), and the Hub doesn't say that it ended. Not one that Cozy asked for itself and waits for (`awaited`): that goes on without it.
+    fn stays_there(&self, run: &RunRow, error: &::api::error::Error) -> bool {
+        let rental = |name: &str| self.store.machine(name).ok().flatten().is_some_and(|row| row.kind == ::api::calcifer::MachineKind::Rental);
+        let asked = run.pinned && run.kind == ::api::calcifer::Kind::Call && !lock(&self.awaited).contains_key(&run.id);
+        asked && error.code == machines::UNREACHABLE && run.machine.as_deref().is_some_and(rental)
     }
 
     /// An unsent run whose machine can't take it now (`why`): a call returns to Calcifer's queue (cl-1132); a machine's own job fails
@@ -3267,7 +3295,10 @@ impl Calcifer {
             // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
             Ok(EnhanceOutcome::Skipped { note, .. }) => {
                 let leaves = match api.machines.gone(machine) {
-                    None => Box::pin(api.machines.reach(machine)).await.err().map(|e| format!("{machine} didn't answer ({})", e.message.trim_end_matches('.'))),
+                    None => match Box::pin(api.machines.reach(machine)).await {
+                        Err(e) if self.stays_there(run, &e) => return Ok(true),
+                        reached => reached.err().map(|e| format!("{machine} didn't answer ({})", e.message.trim_end_matches('.'))),
+                    },
                     gone => gone,
                 };
                 if let Some(why) = leaves {
@@ -3526,6 +3557,8 @@ impl Calcifer {
     }
 
     async fn follow_to_end(self: &Arc<Self>, id: &RunId, wake: &Notify) {
+        // Whether the Hub was asked about its rental since that stopped answering.
+        let mut looked = false;
         let mut pause = Pause::default();
         // When its machine began failing it, and how often it has been asked since; an attach that answers doesn't reset it.
         let mut broken: Option<(Instant, u32)> = None;
@@ -3750,6 +3783,21 @@ impl Calcifer {
                 self.left_unsent(&run, &format!("{name} isn't working ({})", broken.message), "machine_broken");
                 continue;
             }
+            // Asked on a rental that doesn't answer, it waits: that may be starting again (cl-1921). The Hub is asked once here; the rental's
+            // own follower goes on asking, and says when it answers or has ended.
+            let silent = self.machines().filter(|machines| run.state == State::Queued && run.pinned && machines.no_answer(&name));
+            looked &= silent.is_some();
+            if let Some(machines) = silent {
+                looked = looked || Box::pin(machines.reach(&name)).await.is_err_and(|e| self.stays_there(&run, &e));
+                if looked {
+                    self.waiting(id, format!("waiting for {name}, which doesn't answer. It may be starting again"));
+                    tokio::select! {
+                        _ = changed.changed() => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
+            }
             let Some(link) = link else {
                 self.waiting(id, format!("waiting for {name} to start up"));
                 tokio::select! {
@@ -3850,7 +3898,9 @@ impl Calcifer {
                         && let Some(machines) = self.machines()
                         && let Err(e) = Box::pin(machines.reach(&name)).await
                     {
-                        self.left_unsent(&run, &format!("{name} didn't answer ({})", e.message.trim_end_matches('.')), "machine_unreachable");
+                        if !self.stays_there(&run, &e) {
+                            self.left_unsent(&run, &format!("{name} didn't answer ({})", e.message.trim_end_matches('.')), "machine_unreachable");
+                        }
                         continue;
                     }
                     let reason = match self.machines() {
@@ -4053,6 +4103,10 @@ impl Calcifer {
                         scratch_secret,
                     )
                     .map_err(|e| e.to_string())?;
+                    let link = match (&row.rental_id, self.machines()) {
+                        (Some(id), Some(machines)) => link.rented(hosted::Rented { id: id.clone(), home: machines.hubs.home().clone() }),
+                        _ => link,
+                    };
                     entry.link = Some((endpoint.clone(), link.clone()));
                     Some(link)
                 }
@@ -4993,13 +5047,6 @@ impl Calcifer {
         Carrying(&self.ahead.runs)
     }
 
-    /// Whether `machine` holds object `digest`, `length` bytes, whole: what a guess would carry, there already (a run of it carried it).
-    pub(crate) async fn holds(&self, machine: &str, digest: &Digest, length: u64) -> bool {
-        let Some(machines) = self.machines() else { return false };
-        let Ok((_, link)) = machines.linked(machine) else { return false };
-        length > 0 && link.held(digest, length).await.is_ok_and(|held| held >= length)
-    }
-
     /// Local code carried to the machine a box's guess goes to, as a run of it carries it (cl-1104), so a fresh rental installs it too:
     /// what `machine` lacks of it, landed as a guess's files are (`ahead_to`), behind every run's carry (`behind_runs`). `project`: the
     /// encrypted project whose own code it is, which goes through that project's check as its files do (Paul, 11-18). Tagged as
@@ -5378,7 +5425,10 @@ impl Calcifer {
 
     /// Something of `run` has landed. A picture that was found for a shot goes at once if the shot has ended meanwhile: nobody else lets it go.
     pub(crate) fn found_late(&self, run: &RunRow) {
-        let Some(film) = self.searched_film(run).filter(|_| !lock(&self.taken).contains(&run.id)) else { return };
+        let Some(film) = self.searched_film(run) else { return };
+        let taken = lock(&self.taken);
+        if taken.searches.contains(&run.id) || taken.films.contains(&film) { return }
+        drop(taken);
         let Ok(unsettled) = self.with_run_store(run.id.as_str(), |store| store.unsettled()) else { return };
         let its = |id: &RunId| {
             let shot = self.with_run_store(id.as_str(), |store| store.run(id.as_str())).ok().flatten();

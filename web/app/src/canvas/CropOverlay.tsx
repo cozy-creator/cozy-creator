@@ -495,8 +495,8 @@ export function CropOverlay({
     ? "Adjust the frame first"
     : outpainting
       ? preserveInterior
-        ? "Save outpaint frame with interior locked for Render (Enter)"
-        : "Save edit frame for Render (Enter)"
+        ? "Render then makes what's around the picture (Enter)"
+        : "Render then makes the whole frame (Enter)"
       : unchanged && hasSavedFrame
         ? "Clear saved frame (Enter)"
         : "Apply crop (Enter)"
@@ -570,7 +570,7 @@ export function CropOverlay({
           role="button"
           tabIndex={-1}
           aria-label="Drag original image inside output canvas"
-          title="Drag original image to reposition inside output canvas"
+          title="Drag the picture to where it should be"
           style={{
             left: pct(box1Stage.x),
             top: pct(box1Stage.y),
@@ -647,7 +647,7 @@ export function CropOverlay({
             title={
               canOutpaint && item.id !== "free"
                 ? framingMode === "outpaint"
-                  ? `Expand symmetrically to ${item.label}`
+                  ? `Expand to ${item.label}`
                   : `Crop to ${item.label}`
                 : undefined
             }
@@ -660,14 +660,13 @@ export function CropOverlay({
 
       {canOutpaint && (
         <>
-          <span className="crop-sep" aria-hidden="true" />
           <div className="crop-mode-group" role="group" aria-label="Framing mode">
             <button
               type="button"
               className={`crop-preset ${framingMode === "crop" ? "on" : ""}`}
               data-crop-mode-toggle="crop"
               aria-pressed={framingMode === "crop"}
-              title="Crop inside original image"
+              title="A part of the picture"
               onClick={() => selectFramingMode("crop")}
             >
               Crop
@@ -677,7 +676,7 @@ export function CropOverlay({
               className={`crop-preset ${framingMode === "outpaint" ? "on" : ""}`}
               data-crop-mode-toggle="outpaint"
               aria-pressed={framingMode === "outpaint"}
-              title="Expand canvas symmetrically around original image"
+              title="More around the picture"
               onClick={() => selectFramingMode("outpaint")}
             >
               Expand
@@ -694,7 +693,7 @@ export function CropOverlay({
                     className={`crop-preset crop-scale-btn ${active ? "on" : ""}`}
                     data-crop-expand={String(factor)}
                     aria-pressed={active}
-                    title={`Expand canvas ${factor}× symmetrically around original image`}
+                    title={`${factor}× as wide and as high, the picture in the middle`}
                     onClick={() => applyExpandScale(factor)}
                   >
                     {factor}×
@@ -706,7 +705,7 @@ export function CropOverlay({
                   type="button"
                   className="crop-preset crop-center-btn"
                   data-crop-center="true"
-                  title="Center original image inside output canvas"
+                  title="Put the picture in the middle"
                   onClick={centerSource}
                 >
                   Center
@@ -719,29 +718,24 @@ export function CropOverlay({
 
       {outpainting && (
         <>
-          <span className="crop-sep" aria-hidden="true" />
           <label
             className={`crop-lock-interior ${preserveInterior ? "on" : ""}`}
             data-crop-lock-interior={preserveInterior ? "true" : "false"}
-            title="Keep original image pixels untouched inside the frame (pure outpainting). Uncheck to edit the whole scene."
+            title="Only what's around it is made. Unchecked, the picture may change too."
           >
             <input
               type="checkbox"
               checked={preserveInterior}
               onChange={(event) => setPreserveInterior(event.target.checked)}
             />
-            <span>Lock interior</span>
+            <span>Keep the picture as it is</span>
           </label>
         </>
       )}
 
-      <span className="crop-sep" aria-hidden="true" />
-
       <span className="crop-pixels" data-crop-pixels={`${pxW}x${pxH}`} aria-live="polite">
         {pxW} × {pxH} px
       </span>
-
-      <span className="crop-sep" aria-hidden="true" />
 
       <div className="crop-actions">
         {!unchanged && (

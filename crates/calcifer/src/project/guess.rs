@@ -229,7 +229,7 @@ fn guessed(folder: &str, name: &str) {
 /// Why box `i` has no model to prefetch regardless of focus: it has no tool, or Cozy runs it itself.
 fn no_model_tool(asking: &Asking, i: usize) -> Option<&'static str> {
     let doc = &asking.doc;
-    if !doc.makes(i) {
+    if !doc.makes(i) || doc.assets[i].refused.is_some() {
         return Some("it has no tool");
     }
     if doc.tool(i).is_some() {

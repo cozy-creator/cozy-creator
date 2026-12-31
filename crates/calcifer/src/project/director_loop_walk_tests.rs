@@ -69,7 +69,7 @@ impl DirectorModel for Qwen4 {
 
 fn calls(name: &str, args: Value) -> (Option<(Method, String, Value)>, DirectorModelReply) {
     let id = args.to_string();
-    let call = Called { id: format!("{name}-{id}"), name: name.into(), arguments: id, own: true, did: String::new(), failed: false };
+    let call = Called { id: format!("{name}-{id}"), name: name.into(), arguments: id, own: true, did: String::new(), failed: false, made: vec![] };
     (None, DirectorModelReply { calls: vec![call], ..Default::default() })
 }
 
@@ -85,10 +85,9 @@ fn stands(api: &Arc<crate::api::Api>, name: &str, state: api::calcifer::MachineS
     store.put_machine(&crate::store::MachineRow { state, ..store.machine(name).unwrap().unwrap() }).unwrap();
 }
 
-/// "second", a rental at $2 an hour.
+/// "second", another rental.
 async fn second(film: &Film, root: &std::path::Path) {
     let _ = silent_machine(&film.api, "second", root.join("second.key")).await;
-    director_loop::costs("second", None, 2_000_000);
 }
 
 async fn goes_on(film: &Film, asked: DirectorLoopResume, qwen4: Arc<Qwen4>) -> Result<(DirectorLoopView, Option<Ends>), Error> {
@@ -98,7 +97,6 @@ async fn goes_on(film: &Film, asked: DirectorLoopResume, qwen4: Arc<Qwen4>) -> R
 const GOOD: &str = "The ferry leaves as it should.";
 
 async fn proposes(film: &Film, shots: &[&str]) {
-    director_loop::costs("rental", None, 3_600_000);
     director_loop::toggle_loop(&film.api, &film.project, "Movie", true).await.unwrap();
     let (id, name, _) = director_chat::resolve_video_box(&film.project, "Movie").unwrap();
     let asked = json!({"shot_ids": shots, "max_renders": 6, "max_retries_per_shot": 1, "rationale": "A test."});
@@ -109,7 +107,7 @@ async fn proposes(film: &Film, shots: &[&str]) {
 type Ends = tokio::sync::oneshot::Receiver<Result<DirectorLoopView, Error>>;
 
 async fn starts(film: &Film, qwen4: Arc<Qwen4>) -> Ends {
-    let asked = DirectorLoopStart { max_usd_micros: Some(5_000_000), ..Default::default() };
+    let asked = DirectorLoopStart::default();
     director_loop::spawn_start_with(&film.api, &film.project, "Movie", asked, move |_, _, _, _, _| qwen4, Arc::new(CalciferLoopExecutor)).await.unwrap().1.unwrap()
 }
 
@@ -189,7 +187,7 @@ fn an_accepted_shot_that_somebody_is_taken_over_into_is_made_again() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let film = Film::of(root.path()).await;
-        film.changes(|plan| plan["shots"][1]["prompt"] = json!("<Mara> feeds the gulls over the bay.")).await;
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara feeds the gulls over the bay.")).await;
         proposes(&film, &[S1, "s2"]).await;
         let mara = calls("extract_subject_anchor", json!({"shot_id": S1, "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": ["s2"]}));
         let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), render("s2"), watch("s2"), accept("s2"), and(accept(S1), mara), render("s2"), watch("s2"), accept("s2")]);
@@ -294,6 +292,95 @@ fn a_film_of_other_words_is_nothing_to_watch_first() {
         let done = ends(&film, end.unwrap()).await;
         assert!(qwen4.was_told("to be watched first: none") && !qwen4.was_told("before you now"), "{}", qwen4.told.lock().unwrap());
         assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A second try of the same words: without a seed of the person's it's another film.
+#[test]
+fn a_second_try_of_the_same_words_draws_another_seed() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let end = starts(&film, Qwen4::says(&film, [render(S1), watch(S1), render(S1), watch(S1), accept(S1)])).await;
+        let first = film.sent(1).await["seed"].clone();
+        film.makes(1).await;
+        let seeds = [first, film.sent(2).await["seed"].clone()];
+        assert!(seeds[0].is_u64() && seeds[1].is_u64() && seeds[0] != seeds[1], "{seeds:?}");
+        film.makes(2).await;
+        assert_eq!(ends(&film, end).await.status, DirectorLoopStatus::Completed);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// The person has set the shot's seed: the same film isn't paid again. Qwen4 has to change something first.
+#[test]
+fn a_set_seed_isnt_paid_twice_for_the_same_film() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][0]["seed"] = json!(41)).await;
+        proposes(&film, &[S1]).await;
+        let night = calls("edit_video_timeline", json!({"summary": "At night.", "ops": [{"op": "upsert_shot", "id": S1, "prompt": "A ferry leaves the quay at night."}]}));
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), render(S1), night, render(S1), watch(S1), accept(S1)]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        let second = film.sent(2).await;
+        assert!(second["seed"] == 41 && second["prompt"]["text"].as_str().unwrap().contains("at night"), "the same film was asked for again: {second}");
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("the very same film would come out"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await, done.renders_used, done.attempts_by_shot[S1]), (DirectorLoopStatus::Completed, 2, 2, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// With the same seed and words, a shorter shot is another film: it's made.
+#[test]
+fn a_shortened_shot_is_another_film_with_a_set_seed_too() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let long = root.path().join("long.mp4");
+        filmed(&long, "testsrc2=", 7);
+        film.changes(|plan| {
+            (plan["shots"][1]["seed"], plan["shots"][1]["frames"]) = (json!(41), json!(168));
+            (plan["clips"][1]["out"], plan["frames"]) = (json!(168), json!(288));
+        }).await;
+        proposes(&film, &["s2"]).await;
+        let shorter = calls("edit_video_timeline", json!({"summary": "Shorter.", "ops": [{"op": "upsert_shot", "id": "s2", "duration_s": 5.0}]}));
+        let qwen4 = Qwen4::says(&film, [render("s2"), watch("s2"), shorter, render("s2"), watch("s2"), accept("s2")]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes_a(1, &long).await;
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert!(!qwen4.was_told("the very same film would come out"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await, done.renders_used), (DirectorLoopStatus::Completed, 2, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// This computer's machine couldn't start: the proposal says why instead of that it's starting, and nothing else it says is written over.
+#[test]
+fn a_machine_that_didnt_start_is_told_of() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let (id, _, _) = director_chat::resolve_video_box(&film.project, "Movie").unwrap();
+        let says = |words: &str| {
+            let mut state = director_loop::load_and_reconcile(&film.api, &film.project, &id).unwrap().unwrap();
+            state.status_message = words.to_owned();
+            director_loop::save_state(&film.project, &state).unwrap();
+        };
+        let said = || director_loop::load_and_reconcile(&film.api, &film.project, &id).unwrap().unwrap();
+        says(director_loop::IS_STARTING);
+        director_loop::didnt_start(&film.project, &id, "the disk is full").await.unwrap();
+        assert_eq!((said().status, said().status_message.as_str()), (DirectorLoopStatus::Proposed, "This computer's machine couldn't start: the disk is full"));
+        says("Something else.");
+        director_loop::didnt_start(&film.project, &id, "the disk is full").await.unwrap();
+        assert_eq!(said().status_message, "Something else.");
         film.api.down().await.unwrap();
     });
 }
@@ -528,7 +615,7 @@ fn a_shot_changed_while_it_was_paused_isnt_accepted_any_more() {
     });
 }
 
-/// The loop's machine goes while it's paused. Go on names the one that's ready and its price, and begins there only by the person's click on just that.
+/// The loop's machine goes while it's paused. Go on names the one that's ready, and begins there only by the person's click on it.
 #[test]
 fn go_on_offers_another_machine_and_waits_for_the_click() {
     deep(async {
@@ -547,16 +634,13 @@ fn go_on_offers_another_machine_and_waits_for_the_click() {
         let (offered, began) = asks(DirectorLoopResume::default(), Qwen4::says(&film, [])).await;
         let other = offered.other_machine.clone().unwrap();
         assert!(began.is_none() && offered.status == DirectorLoopStatus::Paused, "it began by itself: {offered:?}");
-        assert_eq!((other.name.as_str(), other.usd_micros_per_hour, view(&film).await.other_machine), ("second", Some(2_000_000), Some(other.clone())));
+        assert_eq!((other.name.as_str(), view(&film).await.other_machine), ("second", Some(other.clone())));
 
-        let there = |price| DirectorLoopResume { on: vec![api::calcifer::On::Machine("second".into())], usd_micros_per_hour: Some(price), ..Default::default() };
-        let (anew, began) = asks(there(1_000_000), Qwen4::says(&film, [])).await;
-        assert!(began.is_none() && anew.other_machine == Some(other), "another price than the one that was shown is taken for agreed: {anew:?}");
-
-        let old = DirectorLoopResume { proposal_id: Some("another".into()), ..there(2_000_000) };
+        let there = || DirectorLoopResume { on: vec![api::calcifer::On::Machine("second".into())], ..Default::default() };
+        let old = DirectorLoopResume { proposal_id: Some("another".into()), ..there() };
         assert_eq!(goes_on(&film, old, Qwen4::says(&film, [])).await.err().unwrap().code, "director_loop_replaced");
-        let (goes, began) = asks(there(2_000_000), Qwen4::says(&film, [render(S1), watch(S1), accept(S1)])).await;
-        assert_eq!((goes.status, goes.target_machine.as_deref(), goes.max_usd_micros, goes.other_machine), (DirectorLoopStatus::Running, Some("second"), 5_000_000, None));
+        let (goes, began) = asks(there(), Qwen4::says(&film, [render(S1), watch(S1), accept(S1)])).await;
+        assert_eq!((goes.status, goes.target_machine.as_deref(), goes.other_machine), (DirectorLoopStatus::Running, Some("second"), None));
         film.accepted(1).await;
         let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
         assert_eq!(store.run_by_number(1).unwrap().unwrap().machine.as_deref(), Some("second"));
@@ -577,41 +661,109 @@ fn a_loop_whose_machine_goes_is_paused_and_counts_once() {
         let end = starts(&film, Qwen4::says(&film, [render(S1), watch(S1), accept(S1), gone])).await;
         film.makes(1).await;
         let paused = ends(&film, end).await;
-        let after_one = paused.spent_usd_micros;
-        assert_eq!((paused.status, paused.renders_used, paused.in_flight_reserved_usd_micros, film.runs().await), (DirectorLoopStatus::Paused, 1, 0, 1), "{}", paused.status_message);
-        assert!(after_one > 0, "the shot that was made cost nothing: {paused:?}");
+        assert_eq!((paused.status, paused.renders_used, film.runs().await), (DirectorLoopStatus::Paused, 1, 1), "{}", paused.status_message);
         second(&film, root.path()).await;
         let (offered, began) = goes_on(&film, DirectorLoopResume::default(), Qwen4::says(&film, [])).await.unwrap();
-        assert_eq!((began.is_none(), offered.spent_usd_micros, offered.other_machine.map(|other| other.name)), (true, after_one, Some("second".into())));
+        assert_eq!((began.is_none(), offered.renders_used, offered.other_machine.map(|other| other.name)), (true, 1, Some("second".into())));
         film.api.down().await.unwrap();
     });
 }
 
-/// From a computer of one's own, where it cost nothing, to a rental: nothing is sent before the person has set a sum, and that sum holds.
+/// A loop from when it had a sum opens, its sum passed over, and what ended by it reads as ended by its limit. It says how long the renders take that are left.
 #[test]
-fn a_loop_that_cost_nothing_needs_a_sum_on_a_rental() {
+fn an_older_loop_with_a_sum_opens_and_says_what_is_left() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let film = Film::of(root.path()).await;
-        let store = film.api.calcifer.store();
-        store.put_machine(&crate::store::MachineRow { kind: api::calcifer::MachineKind::Peer, ..store.machine("rental").unwrap().unwrap() }).unwrap();
+        proposes(&film, &[S1, "s2"]).await;
+        let (id, _, _) = director_chat::resolve_video_box(&film.project, "Movie").unwrap();
+        let mut old: Value = serde_json::from_str(&film.project.folder.director_loop(&id).unwrap().unwrap()).unwrap();
+        for new in ["searches_used", "times"] { old.as_object_mut().unwrap().remove(new); }
+        let sum = json!({"status": "budget_reached", "max_usd_micros": 600_000, "spent_usd_micros": 580_000, "hourly_usd_micros": 2_000_000, "estimated_per_render_usd_micros": 30_000,
+            "in_flight_reserved_usd_micros": 10, "uncounted_runs": ["run-1"], "is_local_machine": false, "target_rental": "rental-1", "other_machine": {"name": "second", "usd_micros_per_hour": 2_000_000}});
+        old.as_object_mut().unwrap().extend(sum.as_object().unwrap().clone());
+        film.project.folder.save_director_loop(&id, &old.to_string()).unwrap();
+        let opened = view(&film).await;
+        assert_eq!((opened.status, opened.max_renders, opened.left_ms), (DirectorLoopStatus::LimitReached, 6, None));
+
+        let mut state = director_loop::load_and_reconcile(&film.api, &film.project, &id).unwrap().unwrap();
+        let left = |state: &director_loop::DirectorLoopState| state.to_view().left_ms;
+        state.times.shot_ms = [(S1.to_owned(), 60_000)].into();
+        assert_eq!(left(&state), None, "a shot's time is made up");
+        state.times.shot_ms.insert("s2".into(), 90_000);
+        assert_eq!(left(&state), Some(150_000));
+        state.latest_film_by_shot.insert(S1.into(), "film-1".into());
+        assert_eq!(left(&state), Some(90_000), "a shot that has a film counts still");
+        state.current_shot_id = Some(S1.into());
+        assert_eq!(left(&state), Some(150_000), "a second try isn't counted");
+        state.current_shot_id = None;
+        state.times.answer_ms = Some(10_000);
+        assert_eq!((left(&state), state.to_view().answers_counted), (Some(20_000 + 90_000 + 30_000), true), "Qwen4's answers aren't counted");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// The person approved it for a machine that's gone by their click: it doesn't begin on another, but names it, and begins there by a click of its own.
+#[test]
+fn start_never_goes_to_another_machine_than_the_one_that_was_named() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
         proposes(&film, &[S1]).await;
-        let end = director_loop::spawn_start_with(&film.api, &film.project, "Movie", DirectorLoopStart::default(), {
-            let qwen4 = Qwen4::says(&film, []);
-            move |_, _, _, _, _| qwen4
-        }, Arc::new(CalciferLoopExecutor)).await.unwrap().1.unwrap();
-        let paused = ends(&film, end).await;
-        assert_eq!((paused.status, paused.max_usd_micros, paused.is_local_machine), (DirectorLoopStatus::Paused, 0, true));
+        assert_eq!(view(&film).await.target_machine.as_deref(), Some("rental"));
         stands(&film.api, "rental", api::calcifer::MachineState::Ended);
         second(&film, root.path()).await;
-        let there = |sum| DirectorLoopResume { on: vec![api::calcifer::On::Machine("second".into())], usd_micros_per_hour: Some(2_000_000), max_usd_micros: sum, ..Default::default() };
-        for no_sum in [None, Some(0)] {
-            assert_eq!(goes_on(&film, there(no_sum), Qwen4::says(&film, [render(S1)])).await.err().unwrap().code, "director_loop_sum_missing");
-        }
-        assert_eq!((film.runs().await, view(&film).await.status), (0, DirectorLoopStatus::Paused));
-        let (goes, began) = goes_on(&film, there(Some(400_000)), Qwen4::says(&film, [])).await.unwrap();
-        assert_eq!((goes.status, goes.max_usd_micros, goes.is_local_machine), (DirectorLoopStatus::Running, 400_000, false));
-        ends(&film, began.unwrap()).await;
+        let on = |name: &str| DirectorLoopStart { on: vec![api::calcifer::On::Machine(name.into())], ..Default::default() };
+        let (named, began) = director_loop::prepare_start(&film.api, &film.project, "Movie", on("rental")).await.unwrap();
+        assert!(began.is_none(), "it began on another machine: {named:?}");
+        let shown = view(&film).await;
+        assert_eq!((shown.status, shown.target_machine.as_deref(), shown.status_message.as_str()), (DirectorLoopStatus::Proposed, Some("second"), "rental isn't ready any more, second is."));
+        let (goes, began) = director_loop::prepare_start(&film.api, &film.project, "Movie", on("second")).await.unwrap();
+        assert_eq!((began.is_some(), goes.status, goes.target_machine.as_deref()), (true, DirectorLoopStatus::Running, Some("second")));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Whom a shot takes over is looked for before it's sent. That search fails: the machine has worked, so the render and the try count.
+#[test]
+fn a_render_whose_search_failed_counts() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| {
+            plan["shots"][1]["prompt"] = json!("<Mara> walks back onto the quay.");
+            plan["shots"][1]["refs"] = json!([{"kind": "shot_frame", "shot_id": S1, "selector": {"by": "seconds", "at_s": 1.0}, "label": "Mara", "subject": "a woman in a red coat"}]);
+        }).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let end = starts(&film, Qwen4::says(&film, [render(S1), watch(S1), accept(S1), render("s2")])).await;
+        film.makes(1).await;
+        film.searched(2, Err(())).await;
+        let done = ends(&film, end).await;
+        assert_eq!((film.runs().await, done.renders_used, done.attempts_by_shot.get("s2")), (2, 2, Some(&1)), "it can be tried again and again: {}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Searches cost no render, so they have a bound of their own: two for each render that was approved.
+#[test]
+fn searches_have_a_bound_of_their_own() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara, Odile and Tomasz feed the gulls.")).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let takes = |name: &str| calls("extract_subject_anchor", json!({"shot_id": S1, "label": name, "subject": "somebody in a coat", "target_shot_ids": ["s2"]}));
+        let qwen4 = Qwen4::says(&film, [render(S1), and(takes("Mara"), and(takes("Odile"), takes("Tomasz")))]);
+        let asked = DirectorLoopStart { max_renders: Some(1), ..Default::default() };
+        let (told, tells) = (qwen4.clone(), qwen4);
+        let end = director_loop::spawn_start_with(&film.api, &film.project, "Movie", asked, move |_, _, _, _, _| tells, Arc::new(CalciferLoopExecutor)).await.unwrap().1.unwrap();
+        film.makes(1).await;
+        let still = still_at(root.path());
+        film.searched(2, Ok(Some(&still))).await;
+        film.searched(3, Ok(Some(&still))).await;
+        let done = ends(&film, end).await;
+        assert!(told.was_told("All 2 searches of this loop are used"), "{}", told.told.lock().unwrap());
+        assert_eq!(film.runs().await, 3, "a third search was sent: {}", done.status_message);
         film.api.down().await.unwrap();
     });
 }
@@ -624,7 +776,7 @@ fn what_is_watched_reaches_qwen4() {
         let film = Film::of(root.path()).await;
         proposes(&film, &[S1]).await;
         let (api, project) = (film.api.clone(), film.project.clone());
-        let asked = DirectorLoopStart { max_usd_micros: Some(5_000_000), ..Default::default() };
+        let asked = DirectorLoopStart::default();
         let end = director_loop::spawn_start_with(&film.api, &film.project, "Movie", asked, move |cancel, on, hub, active, began| director_loop::qwen4_loop_model(api, project, on, hub, cancel, active, began), Arc::new(CalciferLoopExecutor)).await.unwrap().1.unwrap();
         let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
         let answers = async |number: u64, name: &str, args: Value| {
@@ -651,9 +803,9 @@ fn what_is_watched_reaches_qwen4() {
     });
 }
 
-/// Cozy closes while the loop's shot is made. It's made once, Go on waits for it and takes it over, and all it cost is in the sum.
+/// Cozy closes while the loop's shot is made. It's made once, Go on waits for it and takes it over.
 #[test]
-fn a_restart_loses_neither_the_shot_nor_what_it_cost() {
+fn a_restart_doesnt_lose_the_shot() {
     let root = tempfile::tempdir().unwrap();
     let at = root.path().to_owned();
     deep(async move {
@@ -675,7 +827,7 @@ fn a_restart_loses_neither_the_shot_nor_what_it_cost() {
         super::take_up(&api, &store).unwrap();
         let film = Film { at: served(&api, &project).await, api, project, told, clip: at.join("clip.mp4") };
         let paused = view(&film).await;
-        assert_eq!((paused.status, paused.spent_usd_micros), (DirectorLoopStatus::Paused, 0), "{}", paused.status_message);
+        assert_eq!(paused.status, DirectorLoopStatus::Paused, "{}", paused.status_message);
         assert!(paused.status_message.contains("still being made"), "{}", paused.status_message);
 
         let qwen4 = Qwen4::says(&film, [calls("watch_shot", json!({"shot_id": S1})), calls("accept_shot", json!({"shot_id": S1, "reason": GOOD}))]);
@@ -683,7 +835,6 @@ fn a_restart_loses_neither_the_shot_nor_what_it_cost() {
         film.makes(1).await;
         let done = ends(&film, end).await;
         assert_eq!((done.status, film.runs().await, film.films(S1).len(), done.renders_used), (DirectorLoopStatus::Completed, 1, 1, 1), "{}", done.status_message);
-        assert!(done.spent_usd_micros > 0 && done.in_flight_reserved_usd_micros == 0, "the shot's cost is lost: {done:?}");
         film.api.down().await.unwrap();
     });
 }
@@ -727,21 +878,6 @@ fn a_loop_in_the_plan_is_refused_before_anybody_is_cut_out() {
         let done = ends(&film, end).await;
         assert!(qwen4.was_told("would wait for each other"), "{}", qwen4.told.lock().unwrap());
         assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Paused, 2), "somebody was looked for, and paid: {}", done.status_message);
-        film.api.down().await.unwrap();
-    });
-}
-
-/// A rental whose price nobody here knows isn't started on: no sum could be kept to.
-#[test]
-fn a_rental_without_a_known_price_isnt_started_on() {
-    deep(async {
-        let root = tempfile::tempdir().unwrap();
-        let film = Film::of(root.path()).await;
-        let _other = silent_machine(&film.api, "unpriced", root.path().join("unpriced.key")).await;
-        proposes(&film, &[S1]).await;
-        let asked = DirectorLoopStart { max_usd_micros: Some(5_000_000), on: vec![api::calcifer::On::Machine("unpriced".into())], ..Default::default() };
-        let refused = director_loop::prepare_start(&film.api, &film.project, "Movie", asked).await.err().unwrap();
-        assert_eq!((refused.code.as_str(), view(&film).await.status), ("director_loop_price_unknown", DirectorLoopStatus::Proposed));
         film.api.down().await.unwrap();
     });
 }

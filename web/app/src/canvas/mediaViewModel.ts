@@ -1,3 +1,5 @@
+import { isFramed, partsMade } from "./cardViewModel"
+import { playsOf } from "./versions"
 import type { MainFile, Tool } from "../api/calcifer"
 import type { IconName } from "../ui/Icon"
 import { fieldsOf } from "./controls"
@@ -5,6 +7,7 @@ import { onlyHere, type PageFiles } from "./pageFiles"
 import { faceOf, makes, makingRun, orbitOf, shownOf, valuesOf, watched, type Orbit, type Shown } from "./shown"
 import { clearWatchOverlay, glimpseOf, isOnItsWay, type GlimpseFrame, type NodeRecord } from "./state"
 import { lineOf } from "./text"
+import { allClips, rowsOf } from "./timeline/model"
 
 export { orbitOf as readOrbitMeta, type Orbit as OrbitMeta }
 
@@ -113,7 +116,6 @@ export interface MediaViewModel {
   readonly showFullShimmer: boolean
   readonly showLatentPreview: boolean
   readonly renderProgress?: number
-  readonly showImageEditAction: boolean
   readonly showOrbitBadge: boolean
   readonly hasImageReference: boolean
   readonly slid: boolean
@@ -154,10 +156,10 @@ function imageBufferFor(asset: NodeRecord["asset"], nearImage: Shown | null, dra
 /** The videos of the takes beside `here`, the likeliest stepped to first. */
 function besideOf(asset: NodeRecord["asset"], here: Shown | null, pathOf: (main: MainFile) => string | undefined): string[] {
   const takes = (asset?.prefixes ?? []).filter((take) => take.main?.field === "video" && !take.main.absent)
-  const at = takes.findIndex((take) => take.main?.sha256 === here?.sha256)
+  const at = takes.findIndex((take) => (here?.number === undefined ? take.main?.sha256 === here?.sha256 : take.number === here.number))
   if (at < 0) return []
   return [1, -1, 2, -2].flatMap((by) => {
-    const main = takes[at + by]?.main
+    const main = playsOf(takes[at + by])
     return (main && pathOf(main)) || []
   })
 }
@@ -221,31 +223,32 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
 
   const words = lineOf(valuesOf(view), asset ? fieldsOf(asset, tools) : [])
   // An Edit with no film yet is its first clip, and with no clip, what it's for.
-  const clips = asset?.timeline?.tracks[0]?.clips
-  const firstClip = clips?.find((clip) => clip.sha256 && !clip.missing)?.sha256 ?? undefined
+  const firstClip = allClips(rowsOf(asset?.timeline)).find((clip) => clip.sha256 && !clip.missing)?.sha256 ?? undefined
   const hasTimeline = Boolean(asset?.timeline)
   const canMake = makes(view)
   const blank = !shown && !firstClip
   const slid = view.ui.slid !== undefined && view.ui.slid === shown?.number
   const imageBuffer = field === "image" ? imageBufferFor(asset, nearImage, drawnImage) : undefined
 
+  // In its frame in Focus the preview has the place of the words, and plays by itself until there's a part to watch.
+  const sheet = isFocused && asset?.kind === "video" && isFramed(asset)
+  const previewed = sheet && Boolean(activeGlimpse)
   // An image or video being made at rest says what it's made from (cl-940, cl-947);
   // open on a take of it being made too (cl-945).
   const makingMedia =
-    isVisual && !hasTimeline && onItsWay && asset?.rendering == null && canMake && (!isFocused || (watchingPending && !isEditingWords))
+    isVisual && !hasTimeline && onItsWay && !previewed && (asset?.rendering == null || sheet) && canMake && (!isFocused || (watchingPending && !isEditingWords))
   const madeFrom =
     blank && busy && canMake && !hasTimeline && !isEditingWords && unviewed && !glimpse && !makingMedia && !isWriting
   const makingBackdrop: MakingBackdropKind = makingMedia ? "making_media" : madeFrom ? "made_from" : "none"
 
-  const showFullShimmer = (busy || arriving !== undefined) && unviewed && !glimpse && !writingInFocus && !isWriting
+  const showFullShimmer = !sheet && (busy || arriving !== undefined) && unviewed && !glimpse && !writingInFocus && !isWriting
   const showLatentPreview =
     (busy || (!isFocused && making && (!asset?.pinned || makingMedia))) &&
     run !== undefined &&
     unviewed &&
     !glimpse &&
     field !== "text"
-  const renderProgress = busy && asset?.rendering != null ? asset.rendering : undefined
-  const showImageEditAction = Boolean(isFocused && isImage && asset?.tool && !isEditingWords && !pendingImage && shown)
+  const renderProgress = !sheet && busy && asset?.rendering != null ? asset.rendering : undefined
   const showOrbitBadge = Boolean(orbit && here && !open && !busy)
   const hasImageReference = Boolean(isImage && shown && !isEditingWords)
 
@@ -280,7 +283,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
       kind: "glimpse",
       glimpse: activeGlimpse,
       failed: Boolean(asset?.failure) && !making && arriving === undefined,
-      open: isFocused,
+      open: isFocused && !(previewed && making && !partsMade(view)),
       ...(player ? { player } : {}),
       ...(imageBuffer ? { imageBuffer } : {}),
     }
@@ -311,8 +314,8 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
       primary = { kind: "blank_words", words }
     } else {
       const emptyBlank = blank && !words
-      const note = emptyBlank ? (clips ? "Drag videos and images here" : field === "file" ? "A file" : undefined) : undefined
-      const glyph = emptyBlank && !clips && faceOf(view) === "edit" && !making && field ? GLYPHS[field] : undefined
+      const note = emptyBlank ? (hasTimeline ? "Drag videos and images here" : field === "file" ? "A file" : undefined) : undefined
+      const glyph = emptyBlank && !hasTimeline && faceOf(view) === "edit" && !making && field ? GLYPHS[field] : undefined
       primary = { kind: "blank_empty", note, glyph }
     }
   }
@@ -322,7 +325,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
     activeGlimpse && "glimpsed",
     isImage && "image-asset",
     pendingImage && "pending-image",
-    isImage && isEditingWords && "image-editing",
+    (isImage || (view.ui.here && isFramed(asset))) && isEditingWords && "image-editing",
     writingInFocus && "writing",
     shown?.alpha && "alpha",
     slid && "slid",
@@ -337,7 +340,6 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
     showFullShimmer,
     showLatentPreview,
     renderProgress,
-    showImageEditAction,
     showOrbitBadge,
     hasImageReference,
     slid,

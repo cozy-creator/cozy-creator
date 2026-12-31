@@ -26,6 +26,7 @@ use tensorfs::{
 use tensorfs_tools::family::Facts;
 
 use super::{checkpoints, origin, quantize::distribution, reader, refusal};
+use ::api::config::Origin;
 use crate::api::{Api, Refusal};
 
 /// Header metadata that says where a checkpoint came from.
@@ -147,19 +148,31 @@ pub(crate) async fn wanted(api: &Api, hub: &str, header: &types::ObjectRef, comp
     if let Some(held) = WANTED.lock().expect("wanted lock").get(&key) {
         return Some(held.clone());
     }
-    let read = match api.machines.local.model_object(&header.sha256).and_then(|bytes| Header::from_cbor(&bytes).ok()) {
-        Some(here) => here,
-        None => {
-            let endpoint = distribution(&reader(api, &hub).ok()?, &hub).await.ok()?;
-            self::header(&endpoint, header).await.inspect_err(|why| tracing::debug!("{}", why.message)).ok()?
-        }
-    };
+    let read = opened(api, &hub, header).await?;
     let chunks = tensorfs::fetch::wanted(&read, (!components.is_empty()).then_some(components))
         .inspect_err(|why| tracing::debug!("header {}: {}", header.sha256, why.detail))
         .ok()?;
     let chunks = Arc::new(chunks);
     WANTED.lock().expect("wanted lock").insert(key, chunks.clone());
     Some(chunks)
+}
+
+/// Those of `components` that the checkpoint `header` doesn't have. Empty where it can't be read.
+pub(crate) async fn lacks(api: &Api, hub: &str, header: &types::ObjectRef, components: &[String]) -> Vec<String> {
+    let Ok(hub) = origin(api, Some(hub)) else { return vec![] };
+    let Some(read) = opened(api, &hub, header).await else { return vec![] };
+    components.iter().filter(|name| read.component(name).is_none()).cloned().collect()
+}
+
+async fn opened(api: &Api, hub: &Origin, header: &types::ObjectRef) -> Option<Header> {
+    let read = match api.machines.local.model_object(&header.sha256).and_then(|bytes| Header::from_cbor(&bytes).ok()) {
+        Some(here) => here,
+        None => {
+            let endpoint = distribution(&reader(api, hub).ok()?, hub).await.ok()?;
+            self::header(&endpoint, header).await.inspect_err(|why| tracing::debug!("{}", why.message)).ok()?
+        }
+    };
+    Some(read)
 }
 
 fn class(class: &ClassRef) -> [String; 3] {

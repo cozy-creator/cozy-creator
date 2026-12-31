@@ -162,7 +162,16 @@
 }
 
 /* "+ New Take" action button right above the takes list (cl-1406). */
+/* New Take stands over the row as it scrolls: only the row's end fades. */
+.here-side:has(.take-new-btn) {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - var(--fade-bottom)), transparent 100%);
+}
 .here-side .take-new-btn {
+  /* In reach however far down the row is. */
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -573,6 +582,8 @@
   align-self: center;
   justify-self: start;
   z-index: 6;
+}
+.focus-viewport .focus-card > .takes-toggle:not(.tb) {
   padding: 0;
   width: 20px;
   height: 44px;
@@ -588,7 +599,7 @@
   .focus-card > .takes-toggle[aria-expanded=true] { margin-inline-start: -6px; }
 }
 .focus-card > .takes-toggle:hover { color: var(--ink); }
-.focus-viewport .card.focus-card:has(> .takes-toggle[aria-expanded=false]) {
+.focus-viewport .card.focus-card:has(> .takes-toggle:not([data-room])) {
   --takes-rail-w: 22px;
 }
 .focus-card > .takes-toggle[aria-expanded=false] + .here-side { display: none; }

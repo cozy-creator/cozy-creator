@@ -77,14 +77,14 @@ const {
   collectHiddenInferableOverrides,
   formatInferredParamChips,
   isHiddenInferableField,
-  lengthNotChosen,
+  lengthAsked, lengthNotChosen,
   madeAsWritten,
 } = await import("../src/canvas/inferredParams.ts")
 const { selectActiveEnhancedEntry } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
 const { goingOn } = await import("../src/canvas/toolchange.ts")
 
 const H3_GENERATE = {
-  id: "_/minimax-h3/generate",
+  id: "_/minimax-h3",
   package: "_/minimax-h3",
   package_title: "MiniMax H3",
   function: "generate",
@@ -194,7 +194,7 @@ describe("cl-1844: inferred_params chip formatting and EnhancedPromptDrawer pres
   it("preserves inferred_params on the active EnhancedPromptDrawer entry", () => {
     const entry = selectActiveEnhancedEntry(
       {
-        "minimax-h3/generate": {
+        "minimax-h3": {
           prompt: "[Shot 1] Falling snow in quiet moonlight.",
           active: true,
           basis: "abc123",
@@ -203,7 +203,7 @@ describe("cl-1844: inferred_params chip formatting and EnhancedPromptDrawer pres
           inferred_params: { duration_s: 12, generate_audio: false, hear_source_audio: false },
         },
       },
-      "minimax-h3/generate",
+      "minimax-h3",
       "abc123",
       "qwen4",
     )
@@ -663,43 +663,71 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     assert.deepEqual(collectHiddenInferableOverrides(H3_GENERATE.fields, store.get(nodeName)?.asset?.fields), [])
   })
 
-  it("says a tool put on a closed box, and a star, with an Undo of its own", async () => {
-    const { notes } = await vite.ssrLoadModule("/src/ui/notes.ts")
-    const said = () => notes.get().at(-1)
+  it("what's done to a box from the canvas is undone there, then done again, and makes no notice", async () => {
+    const { past } = await vite.ssrLoadModule("/src/ui/notes.ts")
+    const before = past.get()
     const { store, queue, undone } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat", duration_s: 12 })
     store.focusedName.set(null)
-
     store.putTool("shot", H3_GENERATE)
     assert.equal(store.get("shot").asset.tool, H3_GENERATE.id)
-    assert.match(said().message, /^shot now uses /)
     const { edit } = queue.shift()
-    assert.equal(store.history.nextUndo(), undefined, "the canvas has nothing to undo")
-    said().action.run()
+    assert.match(store.history.nextUndo().words, /^Switched shot to /)
+    store.undo()
     assert.equal(store.get("shot").asset.tool, LTX_GENERATE.id)
     assert.equal(store.valueOf("shot", "duration_s"), 12)
     await queue.shift().send("u1", "a2", 2)
-    assert.deepEqual(undone[0].target, { edit })
+    assert.deepEqual(undone[0].target.edit, edit)
+    assert.equal(store.history.nextUndo(), undefined)
+    store.redo()
+    assert.equal(store.get("shot").asset.tool, H3_GENERATE.id)
+    queue.shift()
 
     store.star("shot", true)
-    assert.equal(said().message, "Starred shot")
     const star = queue.shift()
-    said().action.run()
+    store.undo()
     await queue.shift().send("u2", "a3", 3)
-    assert.deepEqual(undone[1].target, { edit: star.edit })
+    assert.deepEqual(undone[1].target.edit, star.edit)
+    assert.equal(past.get(), before)
   })
 
-  it("a refused Undo says only that it was refused, and the box's edit is still there to undo", async () => {
-    const { notes, past, unread } = await vite.ssrLoadModule("/src/ui/notes.ts")
+  it("what was done to a box from the canvas never stands in the way of what was done before it there", async () => {
     const { ApiError } = await vite.ssrLoadModule("/src/api/client.ts")
     const { store, queue } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat" })
-    const switched = () => (store.setTool("shot", H3_GENERATE.id), queue.shift())
-    const { edit } = switched()
-    const [listed, count] = [past.get().length, unread.get()]
+    store.focusedName.set(null)
+    store.newStep("Deleted harbor")
+    const next = () => store.history.nextUndo("canvas")?.words
+    store.star("shot", true)
+    assert.equal(next(), "Starred shot")
+    // Something else was done in the box since: the star is its own history's, after that.
+    store.focusedName.set("shot")
+    store.setTool("shot", H3_GENERATE.id)
+    assert.equal(next(), "Deleted harbor")
     store.undo()
-    assert.match(notes.get().at(-1).message, /^Undone: /)
+    assert.equal(next(), "Starred shot")
+    // Refused, it's let go.
+    store.focusedName.set(null)
+    store.undo()
+    queue.at(-1).refused(new ApiError(409, { kind: "conflict", code: "history_conflict", message: "No.", next: [] }))
+    assert.equal(next(), "Deleted harbor")
+    // Its box gone for good, too.
+    store.star("shot", true)
+    assert.equal(next(), "Starred shot")
+    store.history.holds = () => false
+    assert.equal(next(), "Deleted harbor")
+  })
+
+  it("a refused Undo is said where it was asked for, and the box's edit is still there to undo", async () => {
+    const { past } = await vite.ssrLoadModule("/src/ui/notes.ts")
+    const { answers } = await vite.ssrLoadModule("/src/ui/inPlace.ts")
+    const { ApiError } = await vite.ssrLoadModule("/src/api/client.ts")
+    const { store, queue } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat" })
+    store.setTool("shot", H3_GENERATE.id)
+    const { edit } = queue.shift()
+    const before = past.get()
+    store.undo()
     queue.shift().refused(new ApiError(409, { kind: "conflict", code: "history_conflict", message: "shot has changed since. Delete it instead.", next: [] }))
-    assert.deepEqual(past.get().slice(listed).map((note) => note.message), ["shot has changed since. Delete it instead."])
-    assert.equal(unread.get(), count + 1)
+    assert.equal(answers.get().at(-1).words, "shot has changed since. Delete it instead.")
+    assert.equal(past.get(), before)
     assert.equal(store.get("shot").asset.tool, H3_GENERATE.id)
     assert.equal(store.history.nextUndo().target.edit, edit)
   })
@@ -732,5 +760,17 @@ describe("cl-1844: a prompt sent as it's written, and the time before a length i
     assert.equal(lengthNotChosen(H3_EDIT.fields, {}, undefined), undefined)
     assert.equal(lengthNotChosen(LTX_GENERATE.fields, {}, undefined), undefined)
     assert.equal(lengthNotChosen(H3_GENERATE.fields, { video_timeline: { version: 1 } }, undefined), undefined)
+  })
+  it("says how long a video is asked to be: as it was set, else as its words were read, else as its tool has it where nobody reads them", () => {
+    const asked = (values, chosen, asWritten = false, fields = H3_GENERATE.fields) => {
+      const { seconds, by } = lengthAsked(fields, values, chosen, asWritten) ?? {}
+      return [seconds, by]
+    }
+    assert.deepEqual(asked({}, undefined), [undefined, undefined])
+    assert.deepEqual(asked({}, { duration_s: 12 }), [12, "words"])
+    assert.deepEqual(asked({ duration_s: 8 }, { duration_s: 12 }), [8, "set"])
+    assert.deepEqual(asked({}, { duration_s: 12 }, true), [5, "tool"])
+    assert.deepEqual(asked({}, undefined, false, H3_EDIT.fields), [undefined, undefined])
+    assert.equal(lengthAsked(H3_EDIT.fields, {}, undefined, true), undefined)
   })
 })

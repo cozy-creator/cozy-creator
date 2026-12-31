@@ -1,0 +1,38 @@
+;; Shows a preview, a picture of one pixel with its request written behind it, and works on until it is stopped.
+(component
+  (import "cozy:package/host@0.3.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+    (export "report-preview" (func (param "mime" string) (param "bytes" (list u8)) (result (result (error $err)))))))
+  (alias export $host "error" (type $error))
+  (alias export $host "report-preview" (func $show))
+  (core module $memory
+    (memory (export "memory") 4)
+    (global $next (mut i32) (i32.const 131072))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $at i32)
+      (local.set $at (global.get $next))
+      (global.set $next (i32.and (i32.add (i32.add (local.get $at) (local.get 3)) (i32.const 7)) (i32.const -8)))
+      (local.get $at)))
+  (core instance $mem (instantiate $memory))
+  (alias core export $mem "memory" (core memory $m))
+  (alias core export $mem "realloc" (core func $realloc))
+  (core func $show_core (canon lower (func $show) (memory $m) (realloc $realloc)))
+  (core module $code
+    (import "mem" "memory" (memory 1))
+    (import "host" "show" (func $show (param i32 i32 i32 i32 i32)))
+    (data (i32.const 1040) "image/png")
+    (data (i32.const 65536) "\89\50\4e\47\0d\0a\1a\0a\00\00\00\0d\49\48\44\52\00\00\00\01\00\00\00\01\08\02\00\00\00\90\77\53\de\00\00\00\0c\49\44\41\54\78\9c\63\38\91\62\04\00\03\56\01\5f\e8\17\84\52\00\00\00\00\49\45\4e\44\ae\42\60\82")
+    (func (export "invoke") (param $name i32) (param $name_len i32) (param $request i32) (param $request_len i32) (result i32)
+      (local $x f64)
+      (memory.copy (i32.const 65605) (local.get $request) (local.get $request_len))
+      (call $show (i32.const 1040) (i32.const 9) (i32.const 65536) (i32.add (i32.const 69) (local.get $request_len)) (i32.const 80))
+      (local.set $x (f64.const 2))
+      (loop $on
+        (local.set $x (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (local.get $x))))))
+        (br_if $on (f64.gt (local.get $x) (f64.const 0))))
+      (i32.const 0)))
+  (core instance $host_core (export "show" (func $show_core)))
+  (core instance $run (instantiate $code (with "mem" (instance $mem)) (with "host" (instance $host_core))))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $error)))
+    (canon lift (core func $run "invoke") (memory $m) (realloc $realloc))))

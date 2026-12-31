@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use api::{
-    calcifer::{Run, Status, project::{Called, Question, Returned, SummaryNow, Unseen}, tool::{FieldType, ToolField}},
+    calcifer::{Run, Status, project::{Called, LookedAt, Made, Question, Returned, SummaryNow, Unseen}, tool::{FieldType, ToolField}},
     error::{Error, Kind},
     interface::{Struct, Type},
 };
@@ -50,6 +50,9 @@ pub(crate) struct Turn {
     /// What the calls of the answer it goes on from returned, said before its prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,
+    /// What its person was looking at as they wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<LookedAt>,
     /// The functions its own answer calls, and what the model thought before them, which it reads again with what they return.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Called>,
@@ -113,6 +116,9 @@ pub(crate) struct Did {
     /// The boxes a person said no to a render of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<String>,
+    /// The boxes it made, changed or rendered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made: Vec<Made>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -132,12 +138,6 @@ pub(crate) struct Saw {
     /// The revision it was read at. None: the call wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
-    /// Only this field of it was read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub only: Option<String>,
-    /// The fields the model wasn't shown as they are.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub left: Vec<String>,
 }
 
 impl Did {
@@ -176,6 +176,8 @@ pub(crate) struct Next {
     pub waited: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<LookedAt>,
     /// A person let it go on (`Turn::again`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
@@ -232,7 +234,7 @@ impl Turn {
         let Some(item) = run.result.as_ref().and_then(|result| result.pointer("/items/0")) else { return };
         let calls: Vec<Call> = item.get("calls").and_then(|calls| serde_json::from_value(calls.clone()).ok()).unwrap_or_default();
         self.calls = (calls.into_iter())
-            .map(|Call { id, name, arguments }| Called { own: self.functions.contains(&name), id, name, arguments, did: String::new(), failed: false })
+            .map(|Call { id, name, arguments }| Called { own: self.functions.contains(&name), id, name, arguments, did: String::new(), failed: false, made: vec![] })
             .collect();
         if !self.calls.is_empty() {
             self.thinking = item["thinking"].as_str().unwrap_or_default().to_owned();
@@ -260,7 +262,7 @@ impl Turn {
     /// Its answer's calls as a read of the project says them.
     pub(crate) fn called(&self) -> Vec<Called> {
         self.calls.iter().map(|call| match self.did.get(&call.id) {
-            Some(did) => Called { did: did.said.clone(), failed: did.failed, ..call.clone() },
+            Some(did) => Called { did: did.said.clone(), failed: did.failed, made: did.made.clone(), ..call.clone() },
             None => call.clone(),
         }).collect()
     }
@@ -280,7 +282,7 @@ fn written(version: &folder::Version) -> Option<&str> {
 /// The question `version` answers, as its box said it, else as it was sent. None: no chat's.
 pub(crate) fn asked(version: &folder::Version) -> Option<Question> {
     let turn = version.turn.as_ref()?;
-    Some(Question { text: written(version).unwrap_or_else(|| turn.words()).to_owned(), cut: false, files: turn.files().cloned().collect(), pasted: turn.pasted.clone(), returned: turn.returned.clone() })
+    Some(Question { text: written(version).unwrap_or_else(|| turn.words()).to_owned(), cut: false, files: turn.files().cloned().collect(), pasted: turn.pasted.clone(), returned: turn.returned.clone(), at: turn.at.clone() })
 }
 
 /// `written`, a question, in pieces, each with whether its person wrote it: `pasted` says what they didn't.
@@ -289,24 +291,6 @@ pub(crate) fn pieces(written: &str, pasted: &[(u32, u32)]) -> Vec<(bool, String)
     let theirs = |at: &usize| !pasted.iter().any(|(from, to)| (*from as usize..*to as usize).contains(at));
     let places: Vec<usize> = (0..parts.len()).collect();
     places.chunk_by(|a, b| theirs(a) == theirs(b)).map(|run| (theirs(&run[0]), run.iter().map(|&at| parts[at]).collect())).collect()
-}
-
-/// In place of what they pasted, where only a person's own words are told.
-pub(crate) const PASTED: &str = "[pasted]";
-
-/// What the person wrote themselves of `written`, on one line, with [`PASTED`] for `pasted` spans.
-pub(crate) fn own_words_of(written: &str, pasted: &[(u32, u32)]) -> String {
-    let own = |(theirs, words): (bool, String)| if theirs { words } else { format!(" {PASTED} ") };
-    let words: String = pieces(written, pasted).into_iter().map(own).collect();
-    words.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// What the person wrote themselves of the question `version` answers, on one line, with [`PASTED`] for the rest: all of it if its box doesn't
-/// say what they wrote, as what was sent has the rest in it. None: nobody asked it.
-pub(crate) fn own_words(version: &folder::Version) -> Option<String> {
-    let turn = version.turn.as_ref().filter(|turn| turn.asks())?;
-    let words = written(version).map_or_else(|| PASTED.to_owned(), |written| own_words_of(written, &turn.pasted));
-    Some(words)
 }
 
 /// The summary `version`'s question goes on from in place of its conversation's older messages, as a person reads it.
@@ -372,7 +356,7 @@ pub(crate) struct Marked {
 /// are their words.
 pub(crate) fn marked(project: &str, doc: &Doc, i: usize, prompt: &str, pasted: &[(u32, u32)], tags: &[String]) -> Option<Marked> {
     let asset = &doc.assets[i];
-    let written = asset.written.as_ref().unwrap_or(&asset.inputs).get(prompt)?.as_str()?;
+    let written = asset.typed().get(prompt)?.as_str()?;
     let key = super::new_key();
     let borders = ["(", ")"].map(|side| format!("\u{E0F1}{key}{side}"));
     let around = |words: &str| format!("{}{words}{}", borders[0], borders[1]);
@@ -424,7 +408,7 @@ impl Marked {
 }
 
 /// The question `text` asks as `doc` is read: the files it will be sent, as far as they stand now.
-pub(crate) fn question(doc: &Doc, lock: &Lock, text: String, pasted: Vec<(u32, u32)>, returned: Vec<Returned>) -> Question {
+pub(crate) fn question(doc: &Doc, lock: &Lock, text: String, asked: &Next) -> Question {
     let mentions: Vec<_> = graph::mentions(&text).into_iter().filter_map(graph::mention).collect();
     let stand = if mentions.is_empty() { vec![] } else { doc.stand(lock) };
     let mut files = vec![];
@@ -432,7 +416,7 @@ pub(crate) fn question(doc: &Doc, lock: &Lock, text: String, pasted: Vec<(u32, u
         let held = version.map_or_else(|| stand[i].files.clone(), |number| doc.version_files(i, number, lock)).unwrap_or_default();
         files.extend(["video", "image", "audio"].iter().find_map(|kind| held.get(*kind)).filter(|file| !files.contains(*file)).cloned());
     }
-    Question { text, cut: false, files, pasted, returned }
+    Question { text, cut: false, files, pasted: asked.pasted.clone(), returned: asked.returned.clone(), at: asked.at.clone() }
 }
 
 /// The prompt a function with `request` answers in a conversation. None: it holds none.
@@ -552,11 +536,15 @@ pub(crate) fn view(folder: &Folder, lock: &Lock, name: &str, after: &str, return
     Ok(view)
 }
 
-/// `turn` of box `name`, told `told` before its question unless the conversation says that already.
-pub(crate) fn tells(lock: &Lock, name: &str, prompt: &str, payload: &mut Map<String, Value>, turn: &mut Turn, told: String) {
+/// `turn` of box `name`, told before its question what boxes there are (`told`), unless the conversation says that already, and `now`, which is of
+/// this question alone.
+pub(crate) fn tells(lock: &Lock, name: &str, prompt: &str, payload: &mut Map<String, Value>, turn: &mut Turn, told: String, now: String) {
     let held = lock.asset(name);
     let before = held.zip(turn.after.as_ref()).and_then(|(held, after)| Some(line(held, held.by_id(after)?).0)).unwrap_or_default();
-    if before.iter().find(|(_, turn)| !turn.told.is_empty()).is_none_or(|(_, turn)| turn.told != told) {
+    let last = before.iter().find(|(_, turn)| turn.told.starts_with(super::functions::BOXES_NOW));
+    let told = if last.is_some_and(|(_, turn)| turn.told.starts_with(&told)) { String::new() } else { told };
+    let told = [told, now].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+    if !told.is_empty() {
         turn.told = told;
         payload.insert(prompt.to_owned(), turn.question());
     }

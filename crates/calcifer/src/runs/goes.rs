@@ -112,7 +112,7 @@ pub(crate) fn heard_on_in(calcifer: &crate::Calcifer, project: Option<&str>, cal
 #[cfg(test)]
 mod tests {
     use super::*;
-    use api::calcifer::goes::{Divided, FILM, LATENTS, REVISIONS, Same, Segment, Still};
+    use api::calcifer::{VideoSegmentStatus, goes::{Divided, FILM, LATENTS, REVISIONS, Same, Segment, Still}};
     use serde_json::json;
 
     fn asked(payload: Value, divide: bool) -> Option<Goes> {
@@ -163,6 +163,7 @@ mod tests {
         assert!(!goes.divided(Divided { same: same.clone(), segments: vec![segment(1)], ..Default::default() }));
         assert!(goes.divided(Divided { same, segments: (1..=5).map(segment).collect(), ..Default::default() }));
 
+        let status = |goes: &Goes| -> String { goes.progress().segments.iter().map(|part| match part.status { VideoSegmentStatus::Completed => 'x', VideoSegmentStatus::InProgress => '>', _ => '.' }).collect() };
         let mut start = 0;
         let mut seen_seeds = std::collections::BTreeSet::new();
         for (n, end) in [294, 583, 872, 1161, 1450].into_iter().enumerate() {
@@ -189,6 +190,7 @@ mod tests {
                     assert_eq!(goes.go(false).0["pickup"]["take"]["latents"], Value::Null);
                 }
             }
+            assert_eq!((status(&goes), goes.progress().completed_frames), (format!("{}>{}", "x".repeat(n), ".".repeat(4 - n)), u64::from(start)));
             let more = goes.goes_on();
             let mut done = outcome(&format!("film-{end}"), end);
             goes.done(&done, n as u32 + 1).unwrap();

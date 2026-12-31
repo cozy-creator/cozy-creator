@@ -17,7 +17,9 @@ path = "src/main.rs"
 
 [dependencies]
 api.workspace = true
+axum.workspace = true
 base64.workspace = true
+build-stamp.workspace = true
 clap.workspace = true
 cozy-model-catalog.workspace = true
 flate2 = { workspace = true, default-features = false, features = ["zlib-rs"] }

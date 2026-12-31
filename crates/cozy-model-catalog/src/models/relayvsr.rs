@@ -3,7 +3,7 @@
 use cozy_plugin_spec::{
     AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec,
     QuantizePlanSpec, RecipeSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole,
-    entrypoint_spec,
+    WorkflowSpec, entrypoint_spec,
 };
 
 use crate::shared::{FP8_INT8_WEIGHTS_OUTPUTS, quantize_entrypoint};
@@ -49,7 +49,9 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("relayvsr")
         .with_memoize(true, &[])
         .with_tool("Upscale", "video")
+        .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Upscale", "video", &["video"], "Makes this clip larger and sharper") }])
         .with_role(ToolRole::Upscale)
+        .with_router_priority(10)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":34359738368,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"},\"wire\":\"optional\"}]}"),
     quantize_entrypoint(FP8_INT8_WEIGHTS_OUTPUTS),
 ];

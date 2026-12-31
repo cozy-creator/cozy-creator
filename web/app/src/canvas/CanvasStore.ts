@@ -1,3 +1,4 @@
+import type { Step } from "../app/trail"
 import { onTimeline } from "./timeline/opens"
 import type { Board, CanvasNode } from "./board/Board"
 import type { CropRect } from "./cropMath"
@@ -17,6 +18,8 @@ import type {
   BoxEstimate,
   Card,
   Draft,
+  DraftPatch,
+  DraftPatched,
   Drafts,
   ErrorBody,
   HistoryStep,
@@ -36,46 +39,45 @@ import type {
   ToolField as BoxField,
   VersionMoved,
   VersionPrefix,
+  With,
+  Pickup,
   MessageNow,
   WorkNow,
   WorkSay,
 } from "../api/calcifer"
 import type { Entity, Project } from "../types"
 import { bodyDiagnostics } from "../ui/CopyError"
-import { AS_WRITTEN, UNWRITTEN, formatRenderFailure } from "../ui/errorCopy"
-import { dismiss, removePast, say, type SayOffer } from "../ui/notes"
+import { formatErrorNotice, formatRenderFailure } from "../ui/errorCopy"
+import { here } from "../ui/inPlace"
+import { happened, type Place } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
-import { signal } from "../ui/signal"
+import { type Signal, signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
-import { modelLabel } from "./palette"
-import {
-  DETACH_NUDGE_X,
-  canAttachNode,
-  canHostNode,
-  computeAttachedLayouts,
-  findAttachTarget,
-  shouldDetachOnDrag,
-  type HostCandidate,
-} from "./attach"
+import { type Acting, type TakeAction, takeActions, takeIn } from "./finished"
+import { asKind, modelFor, paletteEntries, toolFitsNode } from "./palette"
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
+import { seen as clearNow } from "./room"
 import { counted, pastedAfter, type Pasted, pastedOf } from "./pasted"
-import { branch, chatField, endOf, type Turn, turnsOf, wentOn } from "./chat"
-import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
+import { type At, heard, isAssistant, madeByAssistant, tellAssistant, type Telling } from "./assistant"
+import { chatField, type Turn, turnsOf, wentOn } from "./chat"
+import { fieldsOf, fullRows, heldTo, isEdit, mainText, startingFields } from "./controls"
 import {
   angleOf,
   baseOf,
   FPS,
+  framePointOf,
+  framesIn,
   isEditMention,
   mentionRoleOf,
-  rangeOf,
   rolePrefixOf,
   slotFieldKey,
   splitRolePrefix,
   stripRolePrefix,
 } from "./ranges"
+import { isLength } from "./inferredParams"
 import { addPhotos, editLook, update as updateCharacter } from "./character/edit"
 import { characterOf, resolveLook } from "./character/model"
 import { asName, freeName, nameKey } from "./names"
@@ -83,7 +85,6 @@ import {
   bodyBox,
   bodyWidth,
   canvasBox,
-  faceOf,
   heightFor,
   hexOf,
   latestSucceededVersion,
@@ -100,7 +101,6 @@ import {
   shownOf,
   takeScope,
   toolName,
-  isTakeId,
   newTakeId,
   type Taking,
   takingOf,
@@ -115,52 +115,41 @@ import {
 import {
   asksSame,
   BOX_LEVEL_FIELDS,
-  buildDraftFieldPatch,
+  asDraft,
   createDraftTake,
-  deepEqualDraftValue,
+  draftOfSaid,
   type DraftSeed,
   type DraftTake,
   EMPTY_NODE_DRAFTS,
   ensureActiveDraft,
-  followBox,
   forgetProjectDraftTakes,
   loadProjectDraftTakes,
-  newDraftId,
   type NodeDraftState,
   removeDraftTake,
   resolveInheritedVersionState,
   selectDraftTake as selectDraftInState,
-  settleSent,
   snapshotDraftFields,
   saysSame,
   updateDraftTake,
 } from "./draftTakes"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
 import { indefiniteArticle, isEditPlate, mentionsIn, mentionsMoved, mentionsSaid, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
-import { clipOf, wire } from "./timeline/model"
+import { clipOf, cutFields, cutShape, ownClips, ownOf, rowsOf } from "./timeline/model"
 import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
   addOnsOn,
-  type Clips,
-  clipEditor,
-  clipsIn,
-  comingOff,
   goingOn,
   hiddenFieldsClearedOnSwitch,
   holdsPictures,
   migratePromptField,
-  readsBox,
   readsFrom,
-  startsFrom,
   type ToolStep,
-  wontGoOn,
-  wordsMoved,
 } from "./toolchange"
-import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
+import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf, pickedUpscale } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
-import { plainProject, saveViewed } from "../app/view"
+import { loadAssistantShut, loadAssistantWidth, loadRetaken, loadTakesShut, plainProject, saveAssistantShut, saveRetaken, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
 import {
   EMPTY_SET,
@@ -219,6 +208,7 @@ import {
   type NodeOverlay,
   type NodeRecord,
   type NodeUiState,
+  type TimelinePlace,
   type OptimisticTake,
   type OverlayEffect,
   type OverlayEvent,
@@ -258,12 +248,6 @@ export {
 export type ElementNode = CanvasNode
 
 /** A box that takes elements dragged onto it, at a point: a text at its caret, a slot. */
-export interface DropTarget {
-  over(names: string[], x: number, y: number): void
-  drop(names: string[], x: number, y: number): void
-  whyNot?(names: string[]): string | null
-}
-
 /** A take or version carried out of its box. */
 export interface CarriedFile {
   sha256: string
@@ -396,15 +380,6 @@ const alone = ({ after, made_on, ...body }: AssetPatch): AssetPatch => {
   const heads = Object.fromEntries(Object.entries(made_on ?? {}).filter(([field]) => !after || !(field in after.fields)))
   return { ...body, ...(Object.keys(heads).length ? { made_on: heads } : {}) }
 }
-const LANDED_MS = 1200
-/** A take that has just come, to be said. */
-interface Landed {
-  id: NodeId
-  name: string
-  takeId?: string
-  number: number
-  sha256?: string
-}
 const CLEAR_OF_FRAME = 24
 
 /** A picture its words mention, faded behind them. */
@@ -441,8 +416,6 @@ const UPLOADS_AGAIN = 3
 /** What was held of a file went since it was looked for: moved by another import, or dropped after a day. */
 const notHeld = (error: unknown) => error instanceof ApiError && error.body.code === "file_not_held"
 
-const lostSaid = (lost: string[]) => lost.map((said) => `${said}.`).join(" ")
-
 function linksOf(entity: Entity): string[] {
   return [...Object.values(entity.links ?? {}), ...(entity.subs ?? []).flatMap(linksOf)]
 }
@@ -459,6 +432,9 @@ function failedTakeKeys(version: VersionPrefix): string[] {
   return keys
 }
 
+/** An upscale that failed is its take's to say, and no failed take. */
+const failedUpscaleKey = (version: VersionPrefix) => (version.upscale_failed ? `upscale:${version.upscale_failed.id}` : undefined)
+
 function assetFailureKey(failure: ErrorBody): string {
   const meta = bodyDiagnostics(failure.metadata)
   if (meta.run !== undefined) return `run:${meta.run}`
@@ -469,14 +445,38 @@ function assetFailureKey(failure: ErrorBody): string {
  *  what Calcifer has once those are answered. */
 interface HeldDrafts {
   rev: number
+  /** As Calcifer said them last. */
   heard: Draft[]
-  kept: Draft[]
-  owed: { id: string; draft: Draft | null }[]
-  /** When the box refused a draft's words: which draft it says is known once it's read after that. */
-  refusedAt?: MutationSeq
+  /** How many changes of each aren't answered yet: until then it says here what was written here. */
+  owed: Map<string, number>
+  /** Those a take was asked of, in any window: they go once it's there. */
+  rendered: Set<string>
+  /** Deleted here, whatever Calcifer still says. */
+  deleted: Set<string>
+  /** Left since the box's row was read: here they say more than that row, until one of this revision comes. */
+  ahead: Map<string, MutationSeq>
 }
 
+/** What a write to a box or to one of its drafts answers. */
+type Patched = Omit<AssetPatched, "name"> & Partial<Pick<DraftPatched, "drafts">>
+
+const isDraftUnknown = (error: unknown) => error instanceof ApiError && error.body.code === "draft_unknown"
+/** What was typed, to copy where it can't be saved. */
+const copyOf = (fields: Readonly<Record<string, unknown>>) => Object.entries(fields).map(([field, value]) => `${field}: ${typeof value === "string" ? value : JSON.stringify(value)}`).join("\n")
+const snapshotOf = ({ tool, fields }: DraftSeed): DraftSeed => ({ tool, fields: snapshotDraftFields(fields) })
 const asKept = ({ id, number, createdAt, tool, fields }: DraftTake, active: boolean): Draft => ({ id, number, at_ms: createdAt, active, tool, fields: fields as Draft["fields"] })
+
+/** The number of a box's newest take. */
+const newestOf = (rec: NodeRecord) => Math.max(0, ...(rec.asset?.prefixes ?? []).map(({ number }) => number))
+
+/** A film that's gone on from at `out_frame`; no `path` where another machine keeps it. */
+export interface GoesOnFrom {
+  sha256: string
+  path?: string
+  fps: number
+  frames: number
+  out_frame: number
+}
 
 /**
  * Single `NodeId`-keyed project card store backed by pure `NodeOverlay`, `PoseOverlay`, and `RenderOverlay` FSMs.
@@ -505,15 +505,46 @@ export class CanvasStore {
   readonly names = signal(0)
   readonly ahead = signal<Map<number, Ahead>>(new Map())
   readonly menu = signal<{ name: string; x: number; y: number; number?: number } | null>(null)
+  /** What's being asked for of one finished take, before it's rendered. */
+  readonly acting = signal<Acting | null>(null)
+  /** What's typed for a finished take's action, by box, take and tool, till Calcifer has it: here alone, as the project may be encrypted. */
+  readonly asking = signal<ReadonlyMap<string, Saying>>(new Map())
   readonly focusedName = signal<string | null>(null)
-  readonly snapPreview = signal<{ note: string; host: string; slot: Box } | null>(null)
   readonly servedRevision = signal(0)
   readonly focusEntering = signal(false)
   readonly drawn = signal(false)
   readonly estimates = signal<ReadonlyMap<string, BoxEstimate>>(new Map())
   readonly machineSet = signal("")
-  readonly refusing = signal<{ el: Element; why: string } | null>(null)
-  readonly dropTargets = new Map<Element, DropTarget>()
+  /** What the project's assistant is called among its boxes: "" until somebody has written to it. */
+  readonly assistantName = signal("")
+  /** What's typed to it and not sent. */
+  readonly toAssistant = signal<{ readonly text: string; readonly pasted: Pasted }>({ text: "", pasted: [] })
+  readonly telling = signal<readonly Telling[]>([])
+  /** The box of the clip that's picked on the Timeline in Focus. */
+  readonly clipPicked = signal<string | null>(null)
+  /** Whether the chat with it is open: on the canvas and in Focus alike. */
+  readonly assistantOpen: Signal<boolean>
+  /** Takes of the assistant's that were stopped, each with the one its card asked for instead and now shows. */
+  readonly retaken: Signal<ReadonlyMap<string, string>>
+  /** The caret goes to its field as that's shown next. */
+  readonly assistantCaret = signal(false)
+  /** In Focus: the room that its left column has for the chat, on the screen. */
+  readonly chatRoom = signal<{ readonly top: number; readonly height: number; readonly width: number } | null>(null)
+  /** How wide somebody has pulled the chat. */
+  readonly chatWidth = signal<number | undefined>(loadAssistantWidth())
+  /** How high somebody pulls the chat there, as they do. */
+  readonly chatPulled = signal<number | undefined>(undefined)
+  /** Whether the takes beside a box in Focus are folded away. */
+  readonly takesShut = signal(loadTakesShut())
+  /** In Focus: how many things hold the picture still, a film that plays, a clip that's dragged. */
+  readonly still = signal(0)
+  /** Until what it returns is called. */
+  holdStill(): () => void {
+    this.still.set(this.still.get() + 1)
+    return () => this.still.set(this.still.get() - 1)
+  }
+  /** "In full" is open below the frame, whichever box or take is in it. */
+  readonly callOpen = signal(false)
 
   readonly outbox: OutboxPort
   readonly history: PageHistory<Snap[]>
@@ -534,17 +565,29 @@ export class CanvasStore {
   /** What each field was typed or changed from. `sent`, by the save of that key: on its way. */
   private typedFrom = new Map<NodeId, Map<string, { value: unknown; heads: string[]; sent?: unknown; by?: string; whole?: boolean }>>()
   private lastWords = new Map<NodeId, LastWord>()
+  /** The same of drafts that were left meanwhile. */
+  private leftWords = new Set<LastWord>()
   /** What was typed in a box and is on its way: the ask as it went, and what the fields said then. */
   private going = new Map<NodeId, { name: string; body: AssetPatch; action: string; said: Record<string, unknown> }>()
   /** Each field's newest write that isn't answered yet, by what reads it: a refused one gives back only the fields no later one carries. */
   private newest = new Map<NodeId, Record<string, object>>()
   private aims = new Map<NodeId, string>()
+  /** The takes this page asked for. */
+  private askedHere = new Set<string>()
   private draftTakes = new Map<NodeId, NodeDraftState>()
-  /** Each box's drafts whose takes are on their way (`settleSent`). */
-  private sentDrafts = new Map<NodeId, readonly DraftTake[]>()
+  /** What each take on its way was asked with, by its id. */
+  private askedWith = new Map<string, { box: NodeId; draft: DraftTake }>()
   /** Each box's drafts at Calcifer. */
   private draftsHeld = new Map<NodeId, HeldDrafts>()
-  private applyingDraftSnapshot = new Set<NodeId>()
+  /** A box's row as one of its drafts says it, and which row that was made of. */
+  private asDrafts = new WeakMap<DraftTake | Draft, { raw: Asset; asset: Asset }>()
+  private rawOf = new WeakMap<Asset, Asset>()
+  /** How often another draft came to show in a box: what's answered for an earlier one says nothing of what's typed now. */
+  private visits = new Map<NodeId, number>()
+  /** Writes that aren't answered yet, each told by a call that its draft is left: it stays as it is now, and is kept till it's answered. */
+  private unanswered = new Map<NodeId, Set<() => void>>()
+  /** Which draft was written in before and after a step that opened one. */
+  private switched = new Map<string, { id: NodeId; from: string | null; to: string }>()
   private versionInputsCache = new Map<
     NodeId,
     { versionsCount: number; byNumber: Map<number, { made_by?: string | null; fields?: Record<string, unknown> | null }> }
@@ -557,7 +600,6 @@ export class CanvasStore {
   private initialSelection: Set<string>
   /** The takes that cards showed as the project was left. */
   private initialViewed: Set<string>
-  private hotId: NodeId | null = null
   private typing: { id: NodeId; fields: string; edit: string } | null = null
   private pulling: { id: NodeId; was?: Box; field?: Field; shown: Set<NodeId> } | null = null
 
@@ -571,7 +613,6 @@ export class CanvasStore {
   private stoodSaid = new Set<string>()
   private landings = new Set<string>()
   private early = new Map<string, Snap[]>()
-  private offers = new Map<string, number>()
   private carets = new Map<string, (name: string) => void>()
   private hearing = new Set<() => void>()
   /** The files this page has itself. */
@@ -594,7 +635,6 @@ export class CanvasStore {
   private silent = new Set<string>()
   /** The boxes whose first name is still being typed, each with who waits for it. */
   private naming = new Map<NodeId, (name: string) => void>()
-  private stepped = 0
   private gesture: string | null = null
   private nextId = 0
   private nextPatchId = 0
@@ -606,9 +646,6 @@ export class CanvasStore {
   private movesOwed = false
   private seen = false
   private gone = false
-  private overPart: Element | null = null
-  private landedNow: Landed[] = []
-  private landedTimer = 0
   private readonly lifecycle = new AbortController()
   /** What each answer of its chats was thought from, by turn, as this page heard it: it's only ever live, so nothing else keeps it. */
   private thoughts = new Map<string, string>()
@@ -624,8 +661,10 @@ export class CanvasStore {
     this.client = client
     this.outbox = outbox
     this.projectId = projectId
+    this.assistantOpen = signal(!loadAssistantShut(projectId))
+    this.retaken = signal<ReadonlyMap<string, string>>(loadRetaken(projectId))
     this.ports = { ...DEFAULT_PORTS, ...ports }
-    this.history = new PageHistory(client, () => this.projectId, () => outbox.edits())
+    this.history = new PageHistory(client, () => this.projectId, () => outbox.edits(), (id) => Boolean(this.getById(id as NodeId)))
     this.focusedName.subscribe(() => {
       if (!this.retired) this.history.setScope(this.activeHistoryScope())
     })
@@ -678,7 +717,7 @@ export class CanvasStore {
   get evictable(): boolean {
     if (this.retired) return true
     if (this.viewport !== null) return false
-    for (const held of this.draftsHeld.values()) if (held.owed.length) return false
+    for (const held of this.draftsHeld.values()) if (held.owed.size) return false
     for (const rec of this.activeRecords()) {
       if (rec.overlay.kind !== "idle") return false
     }
@@ -689,14 +728,46 @@ export class CanvasStore {
     return this.seen
   }
 
-  /** Emits a notification tagged with this store's project, suppressed once the project view is retired. */
-  private note(message: string, error?: unknown, offer?: SayOffer): number {
-    if (this.retired || isProjectRetired(error)) return 0
-    return say(message, error, { ...offer, project: offer?.project ?? this.projectId ?? undefined })
+  /** What a person asked of a box and can't be, said at that box; with none, where they asked. */
+  private here(message: string, error?: unknown, box?: string, copy?: string): void {
+    if (this.retired || isProjectRetired(error)) return
+    here(message, error, { box: this.focusedName.get() === box ? undefined : box, project: this.projectId ?? undefined, copy })
+  }
+
+  private warn(box: string | undefined, lines: string[] | null | undefined): void {
+    if (lines?.length) this.here(lines.join(" "), undefined, box)
+  }
+
+  private isAssistants(id: NodeId, take: string): boolean {
+    if ([...this.retaken.get().values()].includes(take)) return true
+    if (this.askedHere.has(take)) return false
+    const rec = this.getById(id)
+    return Boolean(rec?.asset?.id && madeByAssistant(this.state?.assets.find(isAssistant), rec.asset.id, rec.localName, take))
+  }
+
+  /** Box `id`, as a notice points at it: open while it's in Focus. Opened, it shows take `number`. */
+  private placeOf(id: NodeId, number?: number, take?: string): Place {
+    const name = this.getById(id)?.localName ?? ""
+    const now = () => this.getById(id)?.localName ?? name
+    return {
+      project: this.projectId ?? undefined,
+      name: now,
+      // In the open chat a take the assistant makes shows by itself, done or failed: `take` is given where it's the take that is.
+      isOpen: () => this.focusedName.get() === now() || Boolean(take && this.assistantOpen.get() && this.isAssistants(id, take)),
+      open: () => {
+        const rec = this.getById(id)
+        if (!rec) return
+        this.ports.openHere(rec.localName)
+        const take = rec.asset?.prefixes?.find((held) => held.number === number)
+        if (!take) return
+        if (this.chatOf(rec.localName)) this.patchUi(rec.localName, { chat: { ...rec.ui.chat, fresh: undefined, end: take.id } })
+        else this.pickTake(rec.localName, take.number)
+      },
+    }
   }
 
   get empty() {
-    return !this.byLocalName.size && !this.state?.assets.length && !this.state?.entities?.length
+    return this.activeRecords().next().done === true && !this.state?.assets.some((asset) => !isAssistant(asset)) && !this.state?.entities?.length
   }
 
   /** Node ids whose inline rename overlay (`ui.draftName`) is active. */
@@ -739,8 +810,9 @@ export class CanvasStore {
     }
   }
 
-  private commitRecord(record: NodeRecord) {
-    const prev = this.records.get(record.id)
+  private commitRecord(next: NodeRecord) {
+    const prev = this.records.get(next.id)
+    const record = this.inItsDraft(prev, next)
     if (prev) {
       if (this.byLocalName.get(prev.localName) === record.id) this.byLocalName.delete(prev.localName)
       if (prev.serverName && this.byServerName.get(prev.serverName) === record.id) {
@@ -770,13 +842,13 @@ export class CanvasStore {
         this.history.rekeyScope(`node_name:${nameKey(prev.localName)}`, `node:${nextBoxId}`, record.id)
       }
     }
-    if (prev && (prev.ui.viewed !== record.ui.viewed || prev.asset !== record.asset) && viewedTake(prev) !== viewedTake(record)) this.keepViewed()
+    if (prev && (prev.ui.viewed !== record.ui.viewed || prev.asset !== record.asset) && viewedTake(prev)?.id !== viewedTake(record)?.id) this.keepViewed()
   }
 
   /** A reload finds each card as it was looked at last (cl-1711). */
   private keepViewed() {
     const project = this.projectId
-    const viewed = [...this.records.values()].flatMap((rec) => viewedTake(rec) ?? [])
+    const viewed = [...this.records.values()].flatMap((rec) => viewedTake(rec)?.id ?? [])
     if (!project || !saveViewed(project, viewed)) return
     this.outbox.add({ view: `${project} viewed`, send: (once, action) => this.client.patchProjectView(project, { viewed }, { once, action }) })
   }
@@ -831,13 +903,19 @@ export class CanvasStore {
     return res.effects
   }
 
+  /** The boxes of the canvas: the assistant is none. */
   private activeRecords(): IterableIterator<NodeRecord> {
     const out: NodeRecord[] = []
     for (const id of this.byLocalName.values()) {
       const rec = this.records.get(id)
-      if (rec && rec.overlay.kind !== "deleting") out.push(rec)
+      if (rec && rec.overlay.kind !== "deleting" && !isAssistant(rec.asset)) out.push(rec)
     }
     return out[Symbol.iterator]()
+  }
+
+  /** The project's boxes, the newest last. */
+  boxes(): Asset[] {
+    return [...this.records.values()].flatMap((rec) => (rec.overlay.kind !== "deleting" && !isAssistant(rec.asset) && rec.asset) || [])
   }
 
   private activeRecordByName(name: string): NodeRecord | undefined {
@@ -904,8 +982,6 @@ export class CanvasStore {
     this.pulling = null
     for (const timer of this.gliding.values()) clearTimeout(timer)
     this.gliding.clear()
-    this.snapPreview.set(null)
-    this.setHot(null)
     this.menu.set(null)
     for (const told of [...this.hearing]) told()
   }
@@ -931,9 +1007,6 @@ export class CanvasStore {
     this.pauses.clear()
     for (const timer of this.gliding.values()) clearTimeout(timer)
     this.gliding.clear()
-    clearTimeout(this.landedTimer)
-    this.landedTimer = 0
-    this.landedNow = []
     for (const playback of this.playbacks.values()) playback.attach(null)
     this.playbacks.clear()
     this.ahead.set(new Map())
@@ -946,7 +1019,6 @@ export class CanvasStore {
     this.typing = null
     this.gesture = null
     this.pulling = null
-    this.hotId = null
     this.history.retire()
     // Single canonical map teardown!
     this.records.clear()
@@ -960,13 +1032,13 @@ export class CanvasStore {
     this.runs.clear()
     this.byRun.clear()
     this.early.clear()
-    this.offers.clear()
-    this.dropTargets.clear()
     this.carets.clear()
     this.owners.clear()
     this.landings.clear()
     this.unsettled.clear()
     this.notifiedFailedTakes.clear()
+    this.acting.set(null)
+    this.asking.set(new Map())
     this.estimating.clear()
     this.estimates.set(new Map())
     this.typedFrom.clear()
@@ -976,14 +1048,19 @@ export class CanvasStore {
     this.thoughts.clear()
     this.aims.clear()
     this.draftTakes.clear()
-    this.sentDrafts.clear()
+    this.askedWith.clear()
+    this.visits.clear()
+    this.unanswered.clear()
+    this.switched.clear()
     this.draftsHeld.clear()
-    this.applyingDraftSnapshot.clear()
     this.versionInputsCache.clear()
     this.versionFetchInFlight.clear()
     this.selectedIds.clear()
     this.initialSelection.clear()
     this.initialViewed.clear()
+    this.assistantName.set("")
+    this.toAssistant.set({ text: "", pasted: [] })
+    this.telling.set([])
     this.tools.set(new Map())
     for (const listeners of this.subscribers.values()) for (const listener of listeners) listener()
     for (const told of [...this.hearing]) told()
@@ -999,7 +1076,6 @@ export class CanvasStore {
     this.files.clear()
     this.hearing.clear()
     this.menu.set(null)
-    this.snapPreview.set(null)
     this.inPlace = null
     this.restZoom = null
     this.focusEntering.set(false)
@@ -1023,6 +1099,12 @@ export class CanvasStore {
 
   idOf(name: string): NodeId | undefined {
     return this.byLocalName.get(name)
+  }
+
+  /** What the box with Calcifer's id `box` is called by now. None: it's gone. */
+  nameOfBox(box: string): string | undefined {
+    for (const rec of this.activeRecords()) if (rec.asset?.id === box) return rec.localName
+    return undefined
   }
 
   nameOfId(id: string): string | undefined {
@@ -1133,12 +1215,17 @@ export class CanvasStore {
   /** The shape a render makes while none is set: the one the words ask for, else its own. */
   private autoOf(rec: NodeRecord): { ratio?: number; from?: string; unread?: boolean } {
     const usual = this.usualShapeOf(rec)
-    const control = rec.asset && fieldsOf(rec.asset, this.tools.get()).find((held) => held.type === "shape")
+    const fields = rec.asset ? fieldsOf(rec.asset, this.tools.get()) : []
+    const control = fields.find((held) => held.type === "shape")
     const mode = resolveEnhancerMode(valueIn(rec, "rewriter"), this.rewriter)
     if (!usual.ratio || !control?.inferable || mode === "off") return usual
     const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
     const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
-    if (!rewrite) return { ...usual, unread: true }
+    if (!rewrite) {
+      // While what's typed is unread, the frame stays as the words before it had it, and the prompt where it is.
+      const typing = !usual.from && rec.ui.autoFrom === "your words" && textsIn(valueIn(rec, mainText(fields)?.field ?? "")).some((text) => text.trim())
+      return typing && rec.ui.auto ? { ratio: heldTo(control, rec.ui.auto), from: rec.ui.autoFrom, unread: true } : { ...usual, unread: true }
+    }
     const read = ratioOf(rewrite.inferred_params?.[control.field])
     return read ? { ratio: heldTo(control, read), from: "your words" } : usual
   }
@@ -1149,6 +1236,7 @@ export class CanvasStore {
     const fields = asset && makes(rec) ? fieldsOf(asset, tools) : []
     const control = fields.find((held) => held.type === "shape")
     if (!asset || !control) return {}
+    if (isEdit(asset)) return { ratio: ratioOf(cutShape(ownClips(rowsOf(asset.timeline)))) }
     if (!control.auto) return { ratio: heldTo(control, ratioOf(control.default) ?? 1) }
     const kind = lookupTool(tools, asset.tool, asset.kind)?.makes ?? asset.kind
     const shapeOf = (mention: string, media: string[]) => {
@@ -1256,145 +1344,346 @@ export class CanvasStore {
   }
 
   private heldDrafts(id: NodeId): HeldDrafts {
-    const held = this.draftsHeld.get(id) ?? { rev: 0, heard: [], kept: [], owed: [] }
+    const held = this.draftsHeld.get(id) ?? { rev: 0, heard: [], owed: new Map(), rendered: new Set(), deleted: new Set(), ahead: new Map() }
     this.draftsHeld.set(id, held)
     return held
   }
 
-  /** A box's drafts as Calcifer says them: the later of two answers stands. */
-  private hearDrafts(id: NodeId, drafts: Drafts | undefined) {
-    const held = this.heldDrafts(id)
-    if (!drafts || drafts.rev <= held.rev) return
-    held.rev = drafts.rev
-    held.heard = drafts.takes
-    if (!held.owed.length) this.takeDrafts(id)
+  /** The draft of `rec` that's written in here, whichever one the box says. None: nobody writes, or Calcifer doesn't have it, as a box's only one. */
+  private openIn(rec: NodeRecord | undefined): string | null {
+    if (!rec?.ui.hereWords || rec.asset?.timeline || watched(rec)) return null
+    const open = this.draftTakes.get(rec.id)?.activeDraftId
+    const held = this.draftsHeld.get(rec.id)
+    return open && held && (held.owed.has(open) || held.heard.some((draft) => draft.id === open)) ? open : null
   }
 
-  /** The box's drafts are what Calcifer said last. Not while a change made here is on its way to it. */
+  /** Box `raw`, as Calcifer has it, saying the draft that's `open` here: another window may have the box say another one. `own`: by the page's own
+   *  words of it, which are ahead of Calcifer's. */
+  private shownRow(raw: Asset, id: NodeId, open: string | null): { asset: Asset; own: boolean } {
+    const said = raw.drafts?.takes
+    const ahead = open !== null && this.isAhead(id, open)
+    if (open === null || (!ahead && said?.some((draft) => draft.active && draft.id === open))) return { asset: raw, own: false }
+    const there = ahead ? undefined : said?.find((draft) => draft.id === open)
+    const draft = there ?? this.draftTakes.get(id)?.drafts.find((draft) => draft.id === open)
+    if (!draft) return { asset: raw, own: false }
+    const was = this.asDrafts.get(draft)
+    if (was?.raw === raw) return { asset: was.asset, own: !there }
+    const asset = asDraft(raw, there ? draftOfSaid(there) : draft)
+    this.asDrafts.set(draft, { raw, asset })
+    this.rawOf.set(asset, raw)
+    return { asset, own: !there }
+  }
+
+  /** Whether draft `draft` says more here than the box's row has. */
+  private isAhead(id: NodeId, draft: string): boolean {
+    const rec = this.records.get(id)
+    return seqAt(this.state, rec?.serverName ?? rec?.localName ?? "") < (this.draftsHeld.get(id)?.ahead.get(draft) ?? -1)
+  }
+
+  /** `next` with its box's row as the draft shows that's written in here. As another one comes to show, what was typed goes to the one before. */
+  private inItsDraft(prev: NodeRecord | undefined, next: NodeRecord): NodeRecord {
+    const raw = next.serverAsset && (this.rawOf.get(next.serverAsset) ?? next.serverAsset)
+    if (!raw) return next
+    const open = this.openIn(next)
+    const says = open ?? raw.drafts?.takes.find((draft) => draft.active)?.id
+    const { asset } = this.shownRow(raw, next.id, open)
+    const left = prev && prev.says !== says
+    const draft = open ?? undefined
+    if (!left && asset === next.serverAsset && next.says === says && next.draft === draft) return next
+    const overlay = left && next.overlay.kind !== "deleting" ? transitionOverlay(next.id, next.overlay, { type: "user_leave_draft" }).overlay : next.overlay
+    if (left) this.leaveDraft(prev)
+    return { ...next, says, draft, serverAsset: asset, overlay, asset: deriveEffectiveAsset(asset, overlay, next.localName) }
+  }
+
+  /** What was changed in the draft that `rec` says goes to that one, as it is now. */
+  private leaveDraft(rec: NodeRecord) {
+    const { id, says } = rec
+    clearTimeout(this.pauses.get(id))
+    this.pauses.delete(id)
+    for (const leave of this.unanswered.get(id) ?? []) leave()
+    this.unanswered.delete(id)
+    const to = rec.draft ?? says ?? null
+    const held = this.draftsHeld.get(id)
+    const written = held?.owed.has(says ?? "") ? Infinity : (writeStateOf(rec.overlay)?.seq ?? -1)
+    if (says && held && written >= 0) held.ahead.set(says, Math.max(written, held.ahead.get(says) ?? -1))
+    const typed = draftsOf(rec)
+    // One that's deleted takes its words with it, or they are in a new one.
+    if (typed && (to === null || this.draftTakes.get(id)?.drafts.some((draft) => draft.id === to))) this.sendLeft(rec, to, typed)
+    const late = [...(this.unsaid.get(id) ?? [])].flatMap(([field, { full, sent }]) => (same(full, sent) ? [] : [field]))
+    if (says && late.length) this.sayLater(id, says, late)
+    for (const kept of [this.typedFrom, this.unsaid, this.newest, this.going]) kept.delete(id)
+    if (this.typing?.id === id) this.typing = null
+    this.visits.set(id, (this.visits.get(id) ?? 0) + 1)
+  }
+
+  /** Words that weren't on their way yet as another draft came to show. */
+  private sendLeft(rec: NodeRecord, to: string | null, typed: Readonly<Record<string, unknown>>) {
+    const { id, localName } = rec
+    const fields = Object.fromEntries(Object.entries(typed).map(([field, value]) => [field, this.sayable(id, value)])) as AssetPatch["fields"]
+    this.owe(id, to)
+    this.act<Patched>(id, {
+      send: (served, write) => this.sendWords(served, to, { fields }, write),
+      done: (answer, at) => this.answered(id, to, answer, at),
+      refused: (error) => {
+        this.answered(id, to)
+        if (!this.isGone(id, to, error)) this.here(`Couldn't save what you typed in ${localName}`, error, localName, copyOf(typed))
+      },
+      gone: () => this.answered(id, to),
+    })
+  }
+
+  /** `body` to what box `served` says, or to its draft `to`. */
+  private sendWords(served: string, to: string | null, body: AssetPatch, write: Write): Promise<Patched> {
+    return to === null ? this.client.patchAsset(this.projectId!, served, body, write) : this.client.patchDraft(this.projectId!, served, to, body, write)
+  }
+
+  private owe(id: NodeId, to: string | null) {
+    if (to === null) return
+    const { owed } = this.heldDrafts(id)
+    owed.set(to, (owed.get(to) ?? 0) + 1)
+  }
+
+  /** A change of draft `to` was answered. With none left on its way, the draft says here what Calcifer says of it. */
+  private answered(id: NodeId, to: string | null, answer?: Partial<Pick<DraftPatched, "drafts">> | null, at?: number) {
+    if (to === null) return
+    const held = this.heldDrafts(id)
+    const left = (held.owed.get(to) ?? 1) - 1
+    if (left > 0) held.owed.set(to, left)
+    else {
+      held.owed.delete(to)
+      if (held.ahead.has(to)) held.ahead.set(to, this.since(id, at))
+      held.deleted.delete(to)
+    }
+    this.hearDrafts(id, answer?.drafts)
+  }
+
+  /** A box's drafts as Calcifer says them: the later of two answers stands. */
+  private hearDrafts(id: NodeId, said: Drafts | undefined) {
+    const held = this.heldDrafts(id)
+    if (said && said.rev > held.rev) {
+      held.rev = said.rev
+      held.heard = said.takes
+    }
+    this.takeDrafts(id)
+  }
+
+  /** The box's drafts are what Calcifer said last, but for what's on its way to it from here. The one that shows says what's shown. */
   private takeDrafts(id: NodeId) {
     const rec = this.getById(id)
+    if (!rec?.asset) return
     const held = this.heldDrafts(id)
-    held.kept = held.heard
-    if (!rec?.asset || (!held.heard.length && !this.hasTakes(rec))) return
     const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
-    const drafts = held.heard.map((take): DraftTake => ({ id: take.id, number: take.number, createdAt: take.at_ms, tool: take.tool ?? null, fields: snapshotDraftFields(take.fields) }))
-    const active = held.heard.find((take) => take.active)?.id ?? null
-    const nextNumber = drafts.reduce((max, draft) => Math.max(max, draft.number), 0) + 1
-    const settled = settleSent({ drafts, activeDraftId: active, nextNumber }, [], ...this.takesOf(rec))
-    const next = followBox(settled.state, this.liveSeedFor(rec))
-    this.setDrafts(id, next, settled.sent)
-    if (next.activeDraftId !== active || next.drafts.length + settled.sent.length < drafts.length) void this.keepDrafts(id)
-    if (!deepEqualDraftValue(cur, next)) this.notify(rec.localName)
+    const writes = Boolean(rec.ui.hereWords) && !watched(rec) && !rec.asset.timeline
+    if (!held.heard.length && !held.owed.size) {
+      if (!this.hasTakes(rec)) return
+      // Its only draft was what the box says: with a take there, it's one of its own.
+      const only = writes && canDraftNewTake(rec.asset) && cur.drafts.find((draft) => draft.id === cur.activeDraftId)
+      if (only) return void this.putDraft(id, { ...only, ...snapshotOf(this.liveSeedFor(rec)) }, true)
+    }
+    const open = writes ? cur.activeDraftId : null
+    const going = new Set([...takingOf(rec).flatMap((take) => take.draft ?? []), ...[...this.askedWith].flatMap(([take, asked]) => (asked.box === id && this.isGoing(rec, take) ? [asked.draft.id] : []))])
+    for (const draft of going) held.rendered.add(draft)
+    const own = new Map(cur.drafts.map((draft) => [draft.id, draft]))
+    const shown = rec.says
+    const row = rec.serverAsset && (this.rawOf.get(rec.serverAsset) ?? rec.serverAsset)
+    const said = held.heard.filter((draft) => !held.deleted.has(draft.id) && (draft.id === open || !(draft.made || going.has(draft.id))))
+    const drafts = said.map((draft): DraftTake => {
+      const mine = held.owed.has(draft.id) ? own.get(draft.id) : undefined
+      // What the box says is in its row; the draft's own words are from when it was last left.
+      const ahead = this.isAhead(id, draft.id) && own.get(draft.id)
+      const box = row?.drafts?.takes.some((one) => one.active && one.id === draft.id) ? { ...draftOfSaid(draft), ...snapshotOf({ tool: row.tool ?? null, fields: row.fields ?? {} }) } : undefined
+      const took = mine ?? (ahead || box) ?? draftOfSaid(draft)
+      const now = draft.id === shown ? { ...took, ...snapshotOf(this.liveSeedFor(rec)) } : took
+      const was = own.get(draft.id)
+      return was && was.number === now.number && saysSame(was, now) ? was : now
+    })
+    drafts.push(...cur.drafts.filter((draft) => held.owed.has(draft.id) && !held.deleted.has(draft.id) && !going.has(draft.id) && !held.heard.some(({ id }) => id === draft.id)))
+    drafts.sort((a, b) => b.createdAt - a.createdAt || b.number - a.number)
+    if (open && own.has(open) && !drafts.some((draft) => draft.id === open)) return this.goneHere(id, open, drafts)
+    const active = open ?? held.heard.find((draft) => draft.active)?.id ?? null
+    this.showDrafts(id, { drafts, activeDraftId: drafts.some((draft) => draft.id === active) ? active : null, nextNumber: drafts.reduce((max, draft) => Math.max(max, draft.number), 0) + 1 })
   }
 
-  private setDrafts(id: NodeId, state: NodeDraftState, sent: readonly DraftTake[]) {
-    if (state.drafts.length) this.draftTakes.set(id, state)
+  private showDrafts(id: NodeId, next: NodeDraftState) {
+    const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
+    const same = cur.activeDraftId === next.activeDraftId && cur.drafts.length === next.drafts.length && cur.drafts.every((draft, at) => draft === next.drafts[at])
+    if (same) return
+    if (next.drafts.length) this.draftTakes.set(id, next)
     else this.draftTakes.delete(id)
-    if (sent.length) this.sentDrafts.set(id, sent)
-    else this.sentDrafts.delete(id)
+    // Its record says what the one that's open does.
+    this.updateRecord(id, (rec) => ({ ...rec }))
   }
 
-  /** The ids of its takes on their way, and of those that are there. */
-  private takesOf(rec: NodeRecord): [going: Set<string>, landed: Set<string>] {
-    const ids = (all: readonly { id?: string | null }[]) => new Set(all.flatMap(({ id }) => id ?? []))
-    return [ids(takingOf(rec)), ids(rec.asset?.prefixes ?? [])]
+  private isGoing(rec: NodeRecord, take: string): boolean {
+    return takingOf(rec).some((held) => held.id === take)
+  }
+
+  /** Draft `open`, written in here, isn't at Calcifer any more. Its take has landed, or another window deleted it: then what's typed here stays. */
+  private goneHere(id: NodeId, open: string, drafts: DraftTake[]) {
+    const rec = this.getById(id)!
+    const was = this.draftTakes.get(id)!.drafts.find((draft) => draft.id === open)!
+    if (draftsOf(rec) || writingCountOf(rec)) return this.keepAsNew(id, open)
+    const { heard, rendered } = this.heldDrafts(id)
+    const active = heard.find((draft) => draft.active)?.id
+    const next = drafts.find((draft) => draft.id === active) ?? drafts.find((draft) => draft.number < was.number) ?? drafts[0]
+    this.draftTakes.set(id, { drafts, activeDraftId: null, nextNumber: was.number + 1 })
+    if (next) this.switchTo(id, { drafts, activeDraftId: next.id, nextNumber: was.number + 1 })
+    else {
+      this.showDrafts(id, { ...EMPTY_NODE_DRAFTS, drafts })
+      if (this.hasTakes(rec)) this.updateRecord(id, (cur) => ({ ...cur, render: clearWatchOverlay(cur.render), ui: { ...cur.ui, hereWords: undefined, viewed: undefined } }))
+      else this.ensureDraftForId(id)
+    }
+    if (!rendered.has(open)) this.here(`${rec.localName} v${was.number} was deleted in another window.`, undefined, rec.localName)
+  }
+
+  /** What's typed in draft `was`, deleted in another window meanwhile, is a draft of its own from now. `asked`: as a take was asked of it here. */
+  private keepAsNew(id: NodeId, was: string, asked?: DraftTake) {
+    if (this.activeDraftIdOf(this.getById(id)?.localName ?? "") === was) this.syncActiveDraftFromLive(id)
+    const rec = this.getById(id)
+    const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
+    const own = cur.drafts.find((draft) => draft.id === was) ?? asked
+    // An earlier answer said so already.
+    if (!rec?.asset || !own) return
+    const held = this.heldDrafts(id)
+    held.heard = held.heard.filter((draft) => draft.id !== was)
+    const { state, draft } = createDraftTake({ ...cur, drafts: cur.drafts.filter((draft) => draft.id !== was) }, own, undefined, undefined, this.highestTakeNumberOf(rec))
+    // Who writes in another one by now stays there.
+    const writes = this.isEditingDraft(rec.localName) ? cur.activeDraftId === was : rec.says === was
+    this.putDraft(id, draft)
+    this.draftTakes.set(id, writes ? state : { ...state, activeDraftId: cur.activeDraftId })
+    if (writes) this.openThere(id, draft.id)
+    this.updateRecord(id, (rec) => ({ ...rec }))
+    this.here(`${rec.localName} v${own.number} was ${held.rendered.has(was) && !asked ? "rendered" : "deleted"} in another window. What you typed is in a new draft, v${draft.number}.`, undefined, rec.localName)
+  }
+
+  /** Whether `error` says that draft `to` isn't there: then what was meant for it is a new one. */
+  private isGone(id: NodeId, to: string | null, error: unknown, asked?: DraftTake | null): boolean {
+    if (to === null || !isDraftUnknown(error)) return false
+    this.keepAsNew(id, to, asked ?? undefined)
+    return true
+  }
+
+  /** What take `take` of box `name` was asked with, model and all, as it was typed, while it's on its way. */
+  sentTake(name: string, take: string): DraftTake | undefined {
+    const rec = this.get(name)
+    if (!rec) return undefined
+    const of = takingOf(rec).find((held) => held.id === take)?.draft
+    const said = of ? this.draftsHeld.get(rec.id)?.heard.find((draft) => draft.id === of) : undefined
+    return this.askedWith.get(take)?.draft ?? (said && draftOfSaid(said))
   }
 
   /** A draft whose take was canceled or never came is there again; where the box still says its words, it's open again as it was. */
   private settleDrafts(id: NodeId) {
     const rec = this.getById(id)
     if (!rec?.asset) return
-    const sent = this.sentDrafts.get(id) ?? []
-    const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
-    const next = settleSent(cur, sent, ...this.takesOf(rec))
-    if (next.state === cur) return
-    const open = next.state.activeDraftId ? undefined : next.back.find((draft) => asksSame(draft, this.liveSeedFor(rec)))
-    this.setDrafts(id, open ? { ...next.state, activeDraftId: open.id } : next.state, next.sent)
-    void this.keepDrafts(id)
-    if (open && this.inPlace?.name === rec.localName && !watched(rec) && rec.ui.viewed === undefined) this.openDraft(rec.localName)
-    else this.notify(rec.localName)
+    let back: DraftTake | undefined
+    for (const [take, asked] of this.askedWith) {
+      if (asked.box !== id || this.isGoing(rec, take)) continue
+      this.askedWith.delete(take)
+      if (!rec.asset.prefixes?.some((version) => version.id === take)) back = asked.draft
+    }
+    if (this.draftsHeld.has(id) || rec.asset.drafts) this.takeDrafts(id)
+    if (back && this.inPlace?.name === rec.localName && !watched(rec) && rec.ui.viewed === undefined && !rec.ui.hereWords && asksSame(back, this.liveSeedFor(rec))) this.openDraft(rec.localName)
   }
 
-  private keptDrafts(id: NodeId): readonly DraftTake[] {
-    return [...(this.draftTakes.get(id)?.drafts ?? []), ...(this.sentDrafts.get(id) ?? [])]
-  }
-
-  /** Sends Calcifer what it doesn't have of a box's drafts. The words of the active one are the box's own, and go as its edits. */
-  private keepDrafts(id: NodeId, active = this.draftTakes.get(id)?.activeDraftId ?? null): Promise<boolean[]> {
-    const rec = this.getById(id)
-    if (!this.projectId || !rec?.asset) return Promise.resolve([])
-    const drafts = this.keptDrafts(id)
-    const activeDraftId = this.draftTakes.get(id)?.activeDraftId ?? null
+  /** A draft as it's here, whole, to Calcifer: one that's new, or that a rename changed. By its id alone: it's deleted. */
+  private putDraft(id: NodeId, draft: DraftTake | string, active = false): Promise<boolean> {
+    const to = typeof draft === "string" ? draft : draft.id
     const held = this.heldDrafts(id)
-    if (!held.kept.length && drafts.length === 1 && drafts[0].id === activeDraftId && !this.hasTakes(rec)) return Promise.resolve([])
-    const now = drafts.map((draft) => asKept(draft, draft.id === active))
-    // Calcifer makes a box's others inactive with the one it's told is active.
-    const others = now.some((draft) => draft.active)
-    const has = (draft: Draft) => held.kept.some((was) => was.id === draft.id && was.number === draft.number &&
-      (was.active && (draft.active || !others)) === draft.active &&
-      (draft.id === activeDraftId || (was.tool === draft.tool && deepEqualDraftValue(was.fields, draft.fields))))
-    const sends = [
-      ...now.filter((draft) => !has(draft)).map((draft) => ({ id: draft.id, draft: draft as Draft | null })),
-      ...held.kept.filter((was) => !now.some((draft) => draft.id === was.id)).map((was) => ({ id: was.id, draft: null })),
-    ]
-    held.kept = now
-    const later = sends.flatMap(({ id: draft }) => [...new Set(this.comingIn(now.find((one) => one.id === draft)?.fields, id))].map((thing) => ({ id: draft, draft: null, thing })))
-    held.owed.push(...sends, ...later)
-    // Said again once what it names is there, as it is by then: unless it's the active one, whose words are the box's.
-    for (const sent of later) {
-      const settle = (answer: Drafts | null) => {
-        held.owed.splice(held.owed.indexOf(sent), 1)
-        this.hearDrafts(id, answer ?? undefined)
-        if (!held.owed.length) this.takeDrafts(id)
-      }
-      this.act<Drafts | null>(id, {
-        changes: [],
-        after: [id, sent.thing],
-        send: async (served, { once }) => {
-          const active = this.draftTakes.get(id)?.activeDraftId
-          const draft = this.keptDrafts(id).find((one) => one.id === sent.id && one.id !== active)
-          return draft ? this.client.putDraft(this.projectId!, served, sent.id, this.sayableDraft(id, asKept(draft, false)), { once }) : null
+    this.owe(id, to)
+    if (typeof draft === "string") held.deleted.add(to)
+    const name = () => this.getById(id)?.localName ?? ""
+    const sent = new Promise<boolean>((ended) => {
+      this.act<Drafts>(id, {
+        send: (served, { once }) => this.client.putDraft(this.projectId!, served, to, typeof draft === "string" ? null : this.sayableDraft(id, asKept(draft, active)), { once }),
+        done: (drafts, at) => {
+          this.answered(id, to, { drafts }, at)
+          ended(true)
         },
-        done: settle,
-        refused: () => settle(null),
-        gone: () => settle(null),
+        refused: (error) => {
+          this.answered(id, to)
+          if (this.getById(id)) this.here(typeof draft === "string" ? `Couldn't delete a draft of ${name()}` : `Couldn't save a draft of ${name()}`, error, name(), typeof draft === "string" ? undefined : copyOf(draft.fields))
+          ended(false)
+        },
+        gone: () => {
+          this.answered(id, to)
+          ended(true)
+        },
+      })
+    })
+    const late = typeof draft === "string" ? [] : Object.keys(draft.fields).filter((field) => this.comingIn(draft.fields[field], id).length)
+    if (late.length) this.sayLater(id, to, late)
+    return sent
+  }
+
+  /** What draft `to` says in `fields`, said again once each box or take it names there is at Calcifer. */
+  private sayLater(id: NodeId, to: string, fields: string[]) {
+    const saysNow = () => this.draftTakes.get(id)?.drafts.find((draft) => draft.id === to)?.fields
+    for (const thing of new Set(this.comingIn(fields.map((field) => saysNow()?.[field]), id))) {
+      this.owe(id, to)
+      this.act<DraftPatched | null>(id, {
+        changes: [],
+        after: [id, thing],
+        send: async (served, write) => {
+          const now = saysNow()
+          if (!now) return null
+          return this.client.patchDraft(this.projectId!, served, to, { fields: Object.fromEntries(fields.map((field) => [field, this.sayable(id, now[field] ?? null)])) as DraftPatch["fields"] }, write)
+        },
+        done: (answer, at) => this.answered(id, to, answer, at),
+        refused: () => this.answered(id, to),
+        gone: () => this.answered(id, to),
       })
     }
-    return Promise.all(sends.map((sent) => new Promise<boolean>((ended) => {
-      const settle = (answer?: Drafts) => {
-        held.owed.splice(held.owed.indexOf(sent), 1)
-        this.hearDrafts(id, answer)
-        if (answer && !held.owed.length) this.takeDrafts(id)
-        if (held.refusedAt !== undefined && !held.owed.length) this.readAfter([id])
-        ended(Boolean(answer))
-      }
-      this.act(id, {
-        send: (served, { once }) => this.client.putDraft(this.projectId!, served, sent.id, sent.draft && this.sayableDraft(id, sent.draft), { once }),
-        done: settle,
-        refused: (error) => {
-          held.kept = held.kept.filter((was) => was.id !== sent.id)
-          settle()
-          if (this.getById(id)) this.note(`Couldn't save a draft of ${this.getById(id)!.localName}`, error)
-        },
-        gone: () => settle(),
-      })
-    })))
   }
 
-  /**
-   * Makes the box say what its draft `to` does. What's left goes first, none active, then the box's words, then which draft those are of:
-   * stopped anywhere, each draft keeps its words. If the box doesn't take them, none is kept as the one it says until it's read again.
-   */
-  private switchTo(id: NodeId, to: DraftTake) {
-    void this.keepDrafts(id, null)
-    this.applyDraftSnapshot(id, to, (at) => {
-      const held = this.heldDrafts(id)
-      held.refusedAt = this.since(id, at)
-      for (const sent of held.owed) if (sent.draft) sent.draft = { ...sent.draft, active: false }
-      const cur = this.draftTakes.get(id)
-      if (cur) this.draftTakes.set(id, { ...cur, activeDraftId: null })
+  /** The box says draft `to` from now, in every window that nobody writes another one in. */
+  private openThere(id: NodeId, to: string, edit?: string) {
+    this.owe(id, to)
+    this.act<DraftPatched>(id, {
+      send: (served, write) => this.client.patchDraft(this.projectId!, served, to, { active: true }, write),
+      edit,
+      done: (answer, at) => {
+        if (edit && answer.etag === answer.was) this.history.unmade(edit)
+        this.answered(id, to, answer, at)
+        this.readAfter([id])
+      },
+      refused: (error) => {
+        this.answered(id, to)
+        if (edit) this.history.unmade(edit)
+        const rec = this.getById(id)
+        if (rec && !this.isGone(id, to, error)) this.here(`Couldn't open v${this.draftTakes.get(id)?.drafts.find((draft) => draft.id === to)?.number ?? ""} of ${rec.localName}`, error, rec.localName)
+      },
+      gone: () => this.answered(id, to),
     })
-    void this.keepDrafts(id)
+  }
+
+  /** Draft `next.activeDraftId` is written in here from now. What was typed in the one before goes to that one. */
+  private switchTo(id: NodeId, next: NodeDraftState, { write = true } = {}) {
+    const rec = this.getById(id)
+    const to = next.drafts.find((draft) => draft.id === next.activeDraftId)
+    if (!rec || !to) return
+    const key = rec.localName
+    this.syncActiveDraftFromLive(id)
+    void this.save(key)
+    const was = this.draftTakes.get(id)?.activeDraftId
+    const own = new Map((this.draftTakes.get(id)?.drafts ?? []).map((draft) => [draft.id, draft]))
+    const edit = this.stepNode(key, `Switched ${key} draft`)
+    this.switched.set(edit, { id, from: rec.says ?? null, to: to.id })
+    // Its own words are the ones just typed, not those of when the list was read.
+    this.draftTakes.set(id, { ...next, drafts: next.drafts.map((draft) => own.get(draft.id) ?? draft) })
+    const held = this.heldDrafts(id)
+    const known = (draft: string) => held.owed.has(draft) || held.heard.some(({ id }) => id === draft)
+    // The one before may have been the box's only one: Calcifer has its words as the box's alone, and is told that they're this draft's.
+    const before = own.get(was ?? "")
+    if (before && !known(before.id)) void this.putDraft(id, before, true)
+    // Words of the box that no draft has are this one's, if it says the same: they'd become another one as it's opened.
+    const boxs = !before && !rec.says && saysSame(to, { ...to, ...snapshotOf(this.liveSeedFor(rec)) })
+    if (!known(to.id)) void this.putDraft(id, to, boxs)
+    this.openThere(id, to.id, edit)
+    if (write && this.inPlace?.name === key) this.ports.focusFit?.()
+    if (write) this.focusing = key
+    this.updateRecord(id, (cur) => (write ? { ...cur, render: clearWatchOverlay(cur.render), ui: { ...cur.ui, hereWords: true } } : { ...cur }))
+    this.reshape(key)
   }
 
   /** What an earlier build kept of this project's drafts in the browser goes into the project, and out of the browser once it's there. */
@@ -1407,35 +1696,23 @@ export class CanvasStore {
       // Its card isn't laid out yet: the next time, then.
       if (!rec && this.state?.assets.some((asset) => asset.name === name)) return [false]
       if (!rec?.asset || !canDraftNewTake(rec.asset)) {
-        left.push(...state.drafts.map(({ number, fields }) => ({
-          name,
-          words: [`${name} v${number}`, ...Object.entries(fields).map(([field, value]) => `${field}: ${typeof value === "string" ? value : JSON.stringify(value)}`)].join("\n"),
-        })))
+        left.push(...state.drafts.map(({ number, fields }) => ({ name, words: [`${name} v${number}`, copyOf(fields)].join("\n") })))
         return []
       }
       const cur = this.draftTakes.get(rec.id) ?? EMPTY_NODE_DRAFTS
-      const live = this.liveSeedFor(rec)
-      const active = cur.activeDraftId ?? state.drafts.find((draft) => draft.id === state.activeDraftId && saysSame(draft, live))?.id ?? null
       const more = state.drafts.filter((draft) => !cur.drafts.some((has) => has.id === draft.id))
-      const merged = [...cur.drafts, ...more].sort((a, b) => (b.createdAt - a.createdAt) || (b.number - a.number))
-      this.draftTakes.set(rec.id, {
-        drafts: merged,
-        activeDraftId: active,
-        nextNumber: merged.reduce((max, draft) => Math.max(max, draft.number), 0) + 1,
-      })
-      // The box was changed elsewhere since: what it says now is a draft of its own.
-      if (state.activeDraftId && !active) this.ensureDraftForId(rec.id, false)
+      const drafts = [...cur.drafts, ...more].sort((a, b) => b.createdAt - a.createdAt || b.number - a.number)
+      this.draftTakes.set(rec.id, { ...cur, drafts, nextNumber: drafts.reduce((max, draft) => Math.max(max, draft.number), 0) + 1 })
+      const sent = more.map((draft) => this.putDraft(rec.id, draft))
       this.notify(rec.localName)
-      return this.keepDrafts(rec.id)
+      return Promise.all(sent)
     })
     if (!(await Promise.all(kept)).flat().every(Boolean)) return
     forgetProjectDraftTakes(project)
     if (!left.length) return
     const [drafts, it, are] = left.length === 1 ? ["1 draft", "it", "is"] : [`${left.length} drafts`, "them", "are"]
     const boxes = [...new Set(left.map(({ name }) => name))].join(", ")
-    this.note(`${drafts} kept in this browser couldn't move into the project, as no box there can hold ${it}, and ${are} gone: ${boxes}. Details has the words to copy, until this page is reloaded.`, undefined, {
-      technical: left.map(({ words }) => words).join("\n\n"),
-    })
+    this.here(`${drafts} kept in this browser couldn't move into the project, as no box there can hold ${it}, and ${are} gone: ${boxes}. Their words can be copied here.`, undefined, undefined, left.map(({ words }) => words).join("\n\n"))
   }
 
   draftStateOf(name: string): NodeDraftState {
@@ -1469,6 +1746,13 @@ export class CanvasStore {
     return Boolean(rec?.ui.hereWords && !watched(rec) && !rec.asset?.timeline)
   }
 
+  /** Whether box `name` shows another draft here than the one it says: what Calcifer does with the box's words isn't for these. */
+  writesAside(name: string): boolean {
+    const rec = this.get(name)
+    const open = this.openIn(rec)
+    return open !== null && !this.draftsHeld.get(rec!.id)?.heard.some((draft) => draft.id === open && draft.active)
+  }
+
   private liveSeedFor(rec: NodeRecord): DraftSeed {
     return {
       tool: rec.asset?.tool ?? null,
@@ -1482,46 +1766,39 @@ export class CanvasStore {
 
   /** A sent draft's number too: it's that draft's again if its take is canceled. */
   private highestTakeNumberOf(rec: NodeRecord): number {
-    return Math.max(projectNodeTakes(rec).highestNumber, ...(this.sentDrafts.get(rec.id) ?? []).map((draft) => draft.number))
+    const asked = [...this.askedWith.values()].flatMap(({ box, draft }) => (box === rec.id ? [draft.number] : []))
+    return Math.max(projectNodeTakes(rec).highestNumber, ...asked)
   }
 
-  /** Unless a switch is next (`keep` false), a box that refused a draft's words is read again first. */
-  private ensureDraftForId(id: NodeId, keep = true): DraftTake | null {
+  /** The draft that its words are written in from now: the one the box says, or one that says the same. With none, what it says is a new one. */
+  private ensureDraftForId(id: NodeId): DraftTake | null {
     const rec = this.getById(id)
     if (!rec?.asset || !canDraftNewTake(rec.asset)) return null
     const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
-    if (keep && !cur.activeDraftId && this.heldDrafts(id).refusedAt !== undefined) return null
     const ensured = ensureActiveDraft(cur, this.liveSeedFor(rec), undefined, undefined, this.highestTakeNumberOf(rec))
-    if (ensured.state !== cur) {
-      this.draftTakes.set(id, ensured.state)
-      if (keep) void this.keepDrafts(id)
-      this.notify(rec.localName)
-    }
+    if (ensured.state === cur) return ensured.draft
+    if (!ensured.created) this.openThere(id, ensured.draft.id)
+    // Active as it's put: the box says these words already.
+    else if (this.hasTakes(rec)) void this.putDraft(id, ensured.draft, true)
+    this.draftTakes.set(id, ensured.state)
+    this.updateRecord(id, (cur) => ({ ...cur }))
     return ensured.draft
   }
 
   ensureDraftForLive(name: string): DraftTake | null {
     const id = this.byLocalName.get(name)
-    return id ? this.ensureDraftForId(id, true) : null
+    return id ? this.ensureDraftForId(id) : null
   }
 
+  /** The draft that's written in here says what's shown. */
   private syncActiveDraftFromLive(id: NodeId): DraftTake | null {
-    if (this.applyingDraftSnapshot.has(id)) return null
     const rec = this.getById(id)
     if (!rec?.asset || !canDraftNewTake(rec.asset)) return null
     if (!rec.ui.hereWords || watched(rec)) return null
     const cur = this.draftTakes.get(id)
     if (!cur?.activeDraftId) return null
-    let updated = updateDraftTake(cur, cur.activeDraftId, this.liveSeedFor(rec))
-    const was = cur.drafts.find((draft) => draft.id === cur.activeDraftId) ?? null
-    if (updated === cur) return was
-    // Changed after its take was canceled, it's that take's no more, should that one still land.
-    if (was && isTakeId(was.id) && !asksSame(was, this.liveSeedFor(rec))) {
-      const own = newDraftId()
-      updated = { ...updated, drafts: updated.drafts.map((draft) => (draft.id === was.id ? { ...draft, id: own } : draft)), activeDraftId: own }
-    }
-    this.draftTakes.set(id, updated)
-    if (updated.activeDraftId !== cur.activeDraftId) void this.keepDrafts(id)
+    const updated = updateDraftTake(cur, cur.activeDraftId, this.liveSeedFor(rec))
+    if (updated !== cur) this.draftTakes.set(id, updated)
     return updated.drafts.find((draft) => draft.id === updated.activeDraftId) ?? null
   }
 
@@ -1549,8 +1826,10 @@ export class CanvasStore {
       .asset(projectId, served)
       .then((detail) => {
         const byNumber = new Map<number, { made_by?: string | null; fields?: Record<string, unknown> | null }>()
+        // Another tool's take says nothing of what the box makes.
+        const apart = new Set(asset.prefixes?.filter((take) => take.with).map((take) => take.number))
         for (const version of detail.versions ?? []) {
-          byNumber.set(version.number, { made_by: version.made_by, fields: version.fields })
+          if (!apart.has(version.number)) byNumber.set(version.number, { made_by: version.made_by, fields: version.fields })
         }
         if (this.active && this.getById(id)) {
           this.versionInputsCache.set(id, { versionsCount, byNumber })
@@ -1572,88 +1851,6 @@ export class CanvasStore {
   }
 
   /**
-   * Syncs the live Calcifer box's tool and fields to match `target` without leaving stale
-   * overrides from the previous draft or touching box-level metadata (`BOX_LEVEL_FIELDS`).
-   */
-  private applyDraftSnapshot(id: NodeId, target: DraftSeed, refused: (at?: number) => void) {
-    const rec = this.getById(id)
-    const asset = rec?.asset
-    if (!rec || !asset) return
-    const key = rec.localName
-    clearTimeout(this.pauses.get(id))
-    this.pauses.delete(id)
-
-    this.applyingDraftSnapshot.add(id)
-    try {
-      // Discard unsaved per-draft typing buffers (already snapshotted into the outgoing draft)
-      // so we diff cleanly against what Calcifer actually holds.
-      const pendingDrafts = draftsOf(rec)
-      if (pendingDrafts) {
-        for (const field of Object.keys(pendingDrafts)) {
-          if (!BOX_LEVEL_FIELDS.has(field)) {
-            this.applyOverlayEvent(id, { type: "user_discard_draft", field })
-          }
-        }
-        this.keepWords(id)
-      }
-
-      const fresh = this.getById(id)
-      const freshAsset = fresh?.asset
-      if (!fresh || !freshAsset) return
-      const committed = valuesOf(fresh)
-      const targetFields = snapshotDraftFields(target.fields)
-      const diff = buildDraftFieldPatch(committed, targetFields)
-      const nextTool = target.tool ?? freshAsset.tool ?? null
-      const toolChanged = Boolean(
-        nextTool &&
-          nextTool !== freshAsset.tool &&
-          !(isAutoTool(nextTool) && isAutoTool(freshAsset.tool)),
-      )
-
-      if (toolChanged && nextTool) {
-        const sendFields: Record<string, JsonValue> = {}
-        for (const [field, value] of Object.entries(diff)) {
-          sendFields[field] = value as JsonValue
-        }
-        const nextAssetFields: Record<string, JsonValue> = {}
-        for (const [field, value] of Object.entries(committed)) {
-          if (BOX_LEVEL_FIELDS.has(field) && value !== undefined && value !== null) {
-            nextAssetFields[field] = value as JsonValue
-          }
-        }
-        for (const [field, value] of Object.entries(targetFields)) {
-          nextAssetFields[field] = value as JsonValue
-        }
-        const pruneTyped = this.pruneTouchedFields(id, new Set(Object.keys(sendFields)))
-        const edit = this.stepNode(key, `Switched ${key} draft`)
-        this.patch(
-          key,
-          { tool: nextTool, fields: nextAssetFields },
-          { tool: nextTool, ...(Object.keys(sendFields).length ? { fields: sendFields } : {}) },
-          "switch draft on",
-          edit,
-          {
-            done: (answer) => {
-              pruneTyped()
-              answer.warnings?.forEach((line) => this.note(line))
-            },
-            refused,
-          },
-        )
-        this.reshape(key)
-        return
-      }
-
-      if (Object.keys(diff).length > 0) {
-        void this.write(key, diff, `switch draft on ${key}`, { refused })
-        this.reshape(key)
-      }
-    } finally {
-      this.applyingDraftSnapshot.delete(id)
-    }
-  }
-
-  /**
    * Creates a new independent draft take slot (`+ New Take`, cl-1406 / Owner decision 2026-12-18)
    * assigned the next unified `vN` take number and cloning the newest / top-most take directly
    * beneath `+ New Take` in the takes rail (never whichever older take the user happened to inspect),
@@ -1664,13 +1861,11 @@ export class CanvasStore {
     const asset = rec?.asset
     if (!rec || !asset || !canDraftNewTake(asset)) return null
     const id = rec.id
-    const key = rec.localName
     const watch = watched(rec)
     const onDraft = Boolean(rec.ui.hereWords) && !watch
 
-    // Always snapshot any active draft edits first so nothing is lost when switching to the new take.
     if (onDraft) {
-      this.ensureDraftForId(id, false)
+      this.ensureDraftForId(id)
       this.syncActiveDraftFromLive(id)
     }
 
@@ -1683,29 +1878,8 @@ export class CanvasStore {
     if (topItem?.kind === "draft") {
       const topDraft = topItem.draft
       const source: DraftSeed = { tool: topDraft.tool, fields: topDraft.fields }
-      const alreadyLive = onDraft && curStateBefore.activeDraftId === topDraft.id
-      const created = createDraftTake(
-        curStateBefore,
-        source,
-        undefined,
-        undefined,
-        this.highestTakeNumberOf(refreshed),
-      )
-      this.draftTakes.set(id, created.state)
-      if (alreadyLive) {
-        void this.keepDrafts(id, null)
-        void this.save(key)
-        void this.keepDrafts(id)
-      } else {
-        this.switchTo(id, created.draft)
-      }
-      if (this.inPlace?.name === key) this.ports.focusFit?.()
-      this.focusing = key
-      this.updateRecord(id, (cur) => ({
-        ...cur,
-        render: clearWatchOverlay(cur.render),
-        ui: { ...cur.ui, hereWords: true },
-      }))
+      const created = createDraftTake(curStateBefore, source, undefined, undefined, this.highestTakeNumberOf(refreshed))
+      this.switchTo(id, created.state)
       return created.draft
     }
 
@@ -1724,24 +1898,8 @@ export class CanvasStore {
 
     const latest = this.getById(id)
     if (!latest?.asset || !canDraftNewTake(latest.asset)) return null
-    const latestKey = latest.localName
-    const curState = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
-    const created = createDraftTake(
-      curState,
-      source,
-      undefined,
-      undefined,
-      this.highestTakeNumberOf(latest),
-    )
-    this.draftTakes.set(id, created.state)
-    this.switchTo(id, created.draft)
-    if (this.inPlace?.name === latestKey) this.ports.focusFit?.()
-    this.focusing = latestKey
-    this.updateRecord(id, (cur) => ({
-      ...cur,
-      render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true },
-    }))
+    const created = createDraftTake(this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS, source, undefined, undefined, this.highestTakeNumberOf(latest))
+    this.switchTo(id, created.state)
     return created.draft
   }
 
@@ -1761,22 +1919,7 @@ export class CanvasStore {
       this.focusing = key
       return
     }
-    if (onDraft) {
-      this.ensureDraftForId(id, false)
-      this.syncActiveDraftFromLive(id)
-    }
-    const afterSnap = this.draftTakes.get(id) ?? curState
-    const nextState = selectDraftInState(afterSnap, draftId)
-    const freshTarget = nextState.drafts.find((draft) => draft.id === draftId) ?? target
-    this.draftTakes.set(id, nextState)
-    this.switchTo(id, freshTarget)
-    if (this.inPlace?.name === key) this.ports.focusFit?.()
-    this.focusing = key
-    this.updateRecord(id, (cur) => ({
-      ...cur,
-      render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true },
-    }))
+    this.switchTo(id, selectDraftInState(curState, draftId))
   }
 
   /** Discards a draft take slot cleanly, switching to the next draft or newest rendered take if active. */
@@ -1793,46 +1936,17 @@ export class CanvasStore {
 
     const onDraft = Boolean(rec.ui.hereWords) && !watched(rec)
     const result = removeDraftTake(curState, draftId)
-    if (result.state.drafts.length > 0) this.draftTakes.set(id, result.state)
-    else this.draftTakes.delete(id)
-    if (result.nextDraft) this.switchTo(id, result.nextDraft)
-    else void this.keepDrafts(id)
-
-    if (result.wasActive) {
-      if (result.nextDraft) {
-        if (onDraft) {
-          this.focusing = key
-          this.updateRecord(id, (cur) => ({
-            ...cur,
-            render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: true },
-          }))
-        } else {
-          this.notify(key)
-        }
-      } else {
-        // No drafts remain: discard unsaved per-draft typing buffers and show the newest rendered take.
-        const pendingDrafts = draftsOf(rec)
-        if (pendingDrafts) {
-          for (const field of Object.keys(pendingDrafts)) {
-            if (!BOX_LEVEL_FIELDS.has(field)) {
-              this.applyOverlayEvent(id, { type: "user_discard_draft", field })
-            }
-          }
-          this.keepWords(id)
-        }
-        if (onDraft) {
-          this.updateRecord(id, (cur) => ({
-            ...cur,
-            render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: undefined, viewed: undefined },
-          }))
-        } else {
-          this.notify(key)
-        }
-      }
-      return
+    // What's typed in it goes with it.
+    if (result.wasActive && onDraft) for (const field of Object.keys(draftsOf(rec) ?? {})) if (!BOX_LEVEL_FIELDS.has(field)) this.applyOverlayEvent(id, { type: "user_discard_draft", field })
+    if (result.nextDraft) this.switchTo(id, result.state, { write: onDraft })
+    else {
+      if (result.state.drafts.length) this.draftTakes.set(id, result.state)
+      else this.draftTakes.delete(id)
+      // None is left: the newest take shows.
+      this.updateRecord(id, (cur) => (result.wasActive && onDraft ? { ...cur, render: clearWatchOverlay(cur.render), ui: { ...cur.ui, hereWords: undefined, viewed: undefined } } : { ...cur }))
+      this.keepWords(id)
     }
+    void this.putDraft(id, draftId)
     this.notify(key)
   }
 
@@ -1840,7 +1954,7 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec?.asset?.tool) return
     if (canDraftNewTake(rec.asset)) {
-      this.ensureDraftForId(rec.id, true)
+      this.ensureDraftForId(rec.id)
     }
     if (this.inPlace?.name === rec.localName) this.ports.focusFit?.()
     this.focusing = rec.localName
@@ -1859,28 +1973,33 @@ export class CanvasStore {
     const asset = rec?.asset
     if (!rec || !asset?.tool) return
     const { field, slot } = this.selfOf(asset)
-    const said = this.valueOf(rec.localName, field)
-    const words = typeof said === "string" ? said : ""
+    const held = this.valueOf(rec.localName, field)
+    const words = typeof held === "string" ? held : ""
     let next: string
     if (slot) {
       next = `<${SELF}.${number}>`
     } else {
       const hasEditTarget = this.editTargetOf(rec.localName) != null
       const editMention = `<edit:${SELF}.${number}>`
+      // Typed by its own name it's the box itself too, whichever way that's spelled.
+      const own = mentionsIn(words).filter((mention) => [SELF, nameKey(rec.localName)].includes(nameKey(baseOf(mention).replace(/\.\d+$/, ""))))
+      const edits = own.find(isEditMention)
+      const plain = own.find((mention) => mentionRoleOf(mention).kind === "reference")
+      const said = (mention: string, now: string) => (words.trim() === `<${mention}>` ? `${now} ` : words.replace(`<${mention}>`, now))
       const freshSelf = hasEditTarget ? `<${SELF}.${number}>` : editMention
       if (!words.trim()) {
         next = `${freshSelf} `
-      } else if (/<edit:self\.\d+>/i.test(words)) {
-        const replaced = words.replace(/<edit:self\.\d+>/i, editMention)
-        next = /^\s*<edit:self\.\d+>\s*$/i.test(words) ? `${replaced.trim()} ` : replaced
-      } else if (/<self\.\d+>/i.test(words)) {
-        const replaced = words.replace(/<self\.\d+>/i, freshSelf)
-        next = /^\s*<self\.\d+>\s*$/i.test(words) ? `${replaced.trim()} ` : replaced
+      } else if (edits) {
+        next = said(edits, editMention)
+      } else if (plain) {
+        next = said(plain, freshSelf)
       } else {
         next = `${freshSelf} ${words}`
       }
     }
     if (next !== words) this.setDraft(rec.localName, field, next)
+    // It's changed itself, and not gone on from.
+    if (this.valueOf(rec.localName, "pickup") != null) this.setDraft(rec.localName, "pickup", null)
     this.openDraft(rec.localName)
     this.syncActiveDraftFromLive(rec.id)
   }
@@ -1914,17 +2033,22 @@ export class CanvasStore {
     return typeof said === "string" ? this.pictureOf(name, mentionsIn(said)[0] ?? null) : null
   }
 
-  private pictureOf(name: string, mention: string | null) {
+  /** What a video's words edit: its first frame lies pale behind them. */
+  editedVideo(name: string) {
+    return this.get(name)?.asset?.tool ? this.pictureOf(name, this.editTargetOf(name), "video") : null
+  }
+
+  private pictureOf(name: string, mention: string | null, kind: "image" | "video" = "image") {
     const rec = this.get(name)
     if (!rec || !mention) return null
     const read = this.mentionOf(mention, rec.localName)
     const of = read ? this.get(read.name) : undefined
-    if (!of?.asset || of.asset.kind !== "image") return null
+    if (!of?.asset || of.asset.kind !== kind) return null
     const file =
       read?.number !== undefined
         ? of.asset.prefixes?.find((held) => held.number === read.number)?.main
         : selectedOf(of)
-    if (!file || file.absent || file.field !== "image" || !file.width || !file.height) return null
+    if (!file || file.absent || file.field !== kind || !file.width || !file.height) return null
     const version = read?.number ?? of.asset.prefixes?.find((held) => held.main?.sha256 === file.sha256)?.number
     return { targetName: of.localName, version, sha256: file.sha256, width: file.width, height: file.height }
   }
@@ -1980,7 +2104,7 @@ export class CanvasStore {
   }
 
   takenBesides(name: string): string[] {
-    const out: string[] = []
+    const out: string[] = [this.assistantName.get()]
     for (const rec of this.activeRecords()) {
       if (rec.localName !== name) out.push(rec.localName)
     }
@@ -2004,32 +2128,15 @@ export class CanvasStore {
 
   private withMeta(
     base: { x: number; y: number; w?: number | null },
-    meta?: Partial<Pick<Card, "attached_to" | "collapsed">> | null,
+    meta?: Partial<Pick<Card, "collapsed">> | null,
   ): Card {
-    const attached_to = meta?.attached_to?.trim() || undefined
     const collapsed = Boolean(meta?.collapsed)
     return {
       x: base.x,
       y: base.y,
       ...(base.w != null ? { w: base.w } : {}),
-      ...(attached_to ? { attached_to } : {}),
       ...(collapsed ? { collapsed: true } : {}),
     }
-  }
-
-  private remapIncomingRow(row: Card): Card {
-    const target = row.attached_to?.trim()
-    if (!target) return row
-    const targetKey = nameKey(target)
-    // If an active renaming node's old server name matches `target` and no fresh node owns `target`, remap to its localName.
-    if (!this.byLocalName.has(target)) {
-      for (const rec of this.activeRecords()) {
-        if (rec.overlay.kind === "renaming" && nameKey(rec.overlay.fromServerName) === targetKey) {
-          return { ...row, attached_to: rec.localName }
-        }
-      }
-    }
-    return row
   }
 
   private syncPoseCard(id: NodeId, row: Card, updateSyncedOnly = false): Card | null {
@@ -2037,14 +2144,11 @@ export class CanvasStore {
     if (!rec) return null
     const cur = cardOfPose(rec.pose)
     const w = row.w ?? cur.w ?? widthFor(rec)
-    const attached_to = row.attached_to?.trim() || undefined
     const collapsed = Boolean(row.collapsed && (!rec.asset || rec.asset.kind === "text"))
-    const hostId = attached_to ? this.findHostIdByName(attached_to) : undefined
     const canonical: Card = {
       x: row.x,
       y: row.y,
       w,
-      ...(attached_to ? { attached_to } : {}),
       ...(collapsed ? { collapsed: true } : {}),
     }
     const nextPose: PoseOverlay =
@@ -2056,30 +2160,17 @@ export class CanvasStore {
             ? { ...rec.pose, target: canonical }
             : { kind: "synced", card: canonical }
 
-    const uiChanged =
-      rec.ui.attachedTo !== attached_to ||
-      rec.ui.attachedHostId !== hostId ||
-      Boolean(rec.ui.collapsed) !== collapsed
+    const uiChanged = Boolean(rec.ui.collapsed) !== collapsed
     const nextRecord: NodeRecord = {
       ...rec,
       pose: nextPose,
       ui: uiChanged
-        ? { ...rec.ui, attachedTo: attached_to, attachedHostId: hostId, collapsed: collapsed || undefined }
+        ? { ...rec.ui, collapsed: collapsed || undefined }
         : rec.ui,
     }
     this.commitRecord(nextRecord)
     if (uiChanged) this.notify(nextRecord.localName)
     return canonical
-  }
-
-  private findHostIdByName(hostName: string): NodeId | undefined {
-    const exact = this.byLocalName.get(hostName)
-    if (exact) return exact
-    const key = nameKey(hostName)
-    for (const rec of this.activeRecords()) {
-      if (nameKey(rec.localName) === key) return rec.id
-    }
-    return undefined
   }
 
   poseOf(name: string): Box | null {
@@ -2134,7 +2225,7 @@ export class CanvasStore {
     if (cards === this.cardsRead) return
     this.cardsRead = cards
     const first = !this.serverRows
-    const rows = new Map(Object.entries(cards).map(([name, card]) => [name, this.remapIncomingRow(card)]))
+    const rows = new Map(Object.entries(cards).map(([name, card]) => [name, card]))
     this.serverRows = rows
     if (first) {
       if (this.state && this.viewport) this.reconcile()
@@ -2172,18 +2263,17 @@ export class CanvasStore {
     for (const [served, row] of Object.entries(cards)) {
       const target = this.recordForCanvasRowEvent(served)
       if (!target) {
-        if (row) this.serverRows.set(served, this.remapIncomingRow(row))
+        if (row) this.serverRows.set(served, row)
         else this.serverRows.delete(served)
         continue
       }
       if (row) {
-        const mapped = this.remapIncomingRow(row)
-        this.serverRows.set(target.localName, mapped)
-        const { pose, applyCard, masked } = reconcilePoseFromRow(target.pose, mapped, seq)
-        this.commitRecord({ ...target, serverCard: mapped, pose })
+        this.serverRows.set(target.localName, row)
+        const { pose, applyCard, masked } = reconcilePoseFromRow(target.pose, row, seq)
+        this.commitRecord({ ...target, serverCard: row, pose })
         if (applyCard) {
           this.applyRowById(target.id, applyCard)
-          if (!mapped.attached_to) this.unsettle(target.id, "placed")
+          this.unsettle(target.id, "placed")
         } else if (!masked && pose !== target.pose) {
           this.paintPose(target.id)
         }
@@ -2218,19 +2308,9 @@ export class CanvasStore {
     const rec = this.getById(id)
     if (!rec || isPoseDragging(rec.pose)) return
     const wasCollapsed = Boolean(rec.ui.collapsed)
-    const wasAttachedHost = rec.ui.attachedHostId
-    const wasAttachedName = rec.ui.attachedTo
     this.syncPoseCard(id, row)
     this.paintPose(id)
     if (row.w || wasCollapsed !== Boolean(row.collapsed)) this.reshape(rec.localName, true)
-    if (this.attachedTo(rec.localName).length) this.syncAttached(rec.localName, { auto: true })
-    if (row.attached_to) this.syncAttached(row.attached_to, { auto: true })
-    else if (wasAttachedHost) {
-      const host = this.getById(wasAttachedHost)
-      if (host) this.syncAttached(host.localName, { auto: true })
-    } else if (wasAttachedName) {
-      this.syncAttached(wasAttachedName, { auto: true })
-    }
   }
 
   fellBehind() {
@@ -2380,7 +2460,10 @@ export class CanvasStore {
       if (was && was.overlay.kind !== "deleting") {
         const unsaved: Record<string, unknown> = { ...sentFieldsOf(was), ...draftsOf(was) }
         const typed = [...(this.typedFrom.get(id) ?? [])].some(([field, { value }]) => field in unsaved && !same(endTrimmed(value), endTrimmed(unsaved[field])))
-        if (typed) this.note(`${was.localName} was deleted, and what you typed in it is lost`)
+        if (typed && !this.retired) {
+          const { localName } = was
+          happened({ what: "deleted", why: `${localName} was deleted, and what you typed in it is lost`, at: { project: this.projectId ?? undefined, name: () => localName, isOpen: () => false, open: () => {} } })
+        }
         this.removeRecord(id, was)
       } else this.purgeRecord(id)
     }
@@ -2421,14 +2504,14 @@ export class CanvasStore {
       })),
     ]
     if (this.seen) for (const item of freshItems) this.landings.add(item.name)
-    this.addNodes(freshItems.filter((item) => rows.has(item.name)).map((item) => ({ item, row: rows.get(item.name)! })))
-    const homeless = freshItems.filter((item) => !rows.has(item.name))
+    this.addNodes(freshItems.filter((item) => rows.has(item.name) || isAssistant(item.asset)).map((item) => ({ item, row: rows.get(item.name) ?? { x: 0, y: 0 } })))
+    const homeless = freshItems.filter((item) => !rows.has(item.name) && !isAssistant(item.asset))
     if (homeless.length) void this.findHomes(homeless)
 
     if ([...beforeIds].some((id) => !this.getById(id))) this.followAll()
     if (!this.seen) {
       this.seen = true
-      this.ports.onFirstRead?.(snapshot.presentNames.size > 0)
+      this.ports.onFirstRead?.(!this.empty)
       this.separate()
       this.sendLastWords()
       void this.takeOverDrafts()
@@ -2456,6 +2539,10 @@ export class CanvasStore {
     if (namesChanged && this.names.get() === namesRevisionBefore) {
       this.names.set(this.names.get() + 1)
     }
+    const assistant = state.assets.find(isAssistant)
+    this.assistantName.set(assistant?.name ?? "")
+    const telling = this.telling.get()
+    if (assistant && telling.some(({ take }) => heard(assistant, take))) this.telling.set(telling.filter(({ take }) => !heard(assistant, take)))
     for (const told of [...this.hearing]) told()
   }
 
@@ -2464,26 +2551,27 @@ export class CanvasStore {
     for (const failure of state.unsent ?? []) {
       if (this.unsentSaid.has(failure.message)) continue
       this.unsentSaid.add(failure.message)
-      this.note(failure.message, new ApiError(0, failure))
+      if (!this.retired) happened({ what: "unsent", why: [failure.message, failure.remedy].filter(Boolean).join(" "), at: { project: this.projectId ?? undefined, name: () => "", isOpen: () => false, open: this.ports.askMachine } })
     }
     for (const job of state.board?.jobs ?? []) {
       const said = stands(job)
       if (!said || this.stoodSaid.has(job.id)) continue
       this.stoodSaid.add(job.id)
-      if (this.seen) this.note(said)
+      if (this.seen) this.here(said, undefined, job.asset)
     }
   }
 
   private applyReconciledAsset(
     id: NodeId,
     prev: NodeRecord | undefined,
-    asset: Asset,
+    row: Asset,
     mine: boolean,
     runTypedOver: boolean,
     snapshot: ProjectSnapshot,
   ) {
     const cur = this.getById(id)
     if (!cur || !prev) return
+    const { asset } = this.shownRow(row, id, this.openIn(cur))
     for (const sha256 of [asset.sha256, ...(asset.prefixes ?? []).map((held) => held.main?.sha256)]) {
       if (sha256 && this.files.onlyInMemory(sha256)) queueMicrotask(() => this.lostFile(sha256))
     }
@@ -2510,7 +2598,8 @@ export class CanvasStore {
       makingRun: asset.making?.length ? this.runs.get(Math.min(...asset.making)) : undefined,
     })
 
-    if (!this.hasRead) {
+    // What the assistant couldn't do stands in its thread.
+    if (!this.hasRead || isAssistant(asset)) {
       this.seedNotifiedFailures(id, asset)
     } else {
       let seen = this.notifiedFailedTakes.get(id)
@@ -2526,8 +2615,22 @@ export class CanvasStore {
         if (!alreadyNotified) {
           seen.add(assetFailureKey(version.failure))
           notifiedPrefixFailure = true
-          this.failed(id, cur.localName, version.failure, version.number)
+          this.failed(id, cur.localName, version.failure, version)
         }
+      }
+      for (const version of asset.prefixes ?? []) {
+        const upscale = failedUpscaleKey(version)
+        if (!upscale || seen?.has(upscale)) continue
+        if (!seen) this.notifiedFailedTakes.set(id, (seen = new Set()))
+        seen.add(upscale)
+        const { headline } = formatErrorNotice(`Couldn't upscale ${cur.localName} v${version.number}`, new ApiError(0, version.upscale_failed!.error))
+        happened({ what: "failed", why: headline, at: this.placeOf(id, version.number) })
+      }
+      // An upscale that was on its way beside its take and is there now.
+      for (const { number, upscales } of asset.prefixes ?? []) {
+        const going = prevAsset?.prefixes?.find((held) => held.number === number)?.upscaling?.map((take) => take.id)
+        const made = !this.retired && upscales?.find((one) => going?.includes(one.id))
+        if (made) happened({ what: "done", kind: asset.kind, sha256: asset.kind === "audio" ? undefined : made.main?.sha256, at: this.placeOf(id, number) })
       }
       if (asset.failure) {
         const key = assetFailureKey(asset.failure)
@@ -2540,7 +2643,7 @@ export class CanvasStore {
         if (!alreadyNotified && !matchedJustNotified) {
           const matchingVersion = [...failedPrefixes]
             .reverse()
-            .find((version) => version.failure.message === asset.failure!.message)?.number
+            .find((version) => version.failure.message === asset.failure!.message)
           this.failed(id, cur.localName, asset.failure, matchingVersion)
         }
       } else {
@@ -2570,6 +2673,12 @@ export class CanvasStore {
         ? cur.asset
         : deriveEffectiveAsset(asset, nextOverlay, cur.localName)
     let nextViewed = renderRes.viewedChange ? renderRes.viewedChange.value : cur.ui.viewed
+    // A take made since it was looked at is the newer thing to see: at once on the canvas, and in Focus once it's left.
+    let nextNewer = nextViewed === cur.ui.viewed && cur.ui.newer
+    if (nextViewed !== undefined && nextViewed < (latest?.number ?? 0) && (prevLatest?.number ?? 0) < (latest?.number ?? 0)) {
+      if (cur.ui.here) nextNewer = true
+      else nextViewed = undefined
+    }
     if (
       nextViewed !== undefined &&
       ((!asset.fields?.character && nextViewed === asset.version) ||
@@ -2643,6 +2752,7 @@ export class CanvasStore {
       cur.ui.fetching !== nextFetching ||
       warningsChanged ||
       cur.ui.viewed !== nextViewed ||
+      Boolean(cur.ui.newer) !== Boolean(nextNewer) ||
       cur.ui.hereWords !== nextHereWords ||
       cur.ui.slid !== nextSlid ||
       cur.ui.tabBadge !== nextTabBadge
@@ -2666,6 +2776,7 @@ export class CanvasStore {
             fetching: nextFetching,
             ...(warningsChanged ? { warnings: nextWarnings } : {}),
             viewed: nextViewed,
+            newer: nextNewer || undefined,
             hereWords: nextHereWords,
             slid: nextSlid,
             tabBadge: nextTabBadge,
@@ -2691,34 +2802,18 @@ export class CanvasStore {
       this.reshape(cur.localName)
     }
 
-    this.hearDrafts(id, asset.drafts ?? undefined)
+    if (row.drafts) this.hearDrafts(id, row.drafts)
     this.settleDrafts(id)
-    const held = this.heldDrafts(id)
-    if (held.refusedAt !== undefined && !held.owed.length && snapshot.seqAt(asset.name) >= held.refusedAt) {
-      held.refusedAt = undefined
-      if (this.getById(id)?.ui.hereWords) this.ensureDraftForId(id)
-    }
-    const drafts = this.draftTakes.get(id)
-    const now = this.getById(id)
-    if (drafts?.activeDraftId && now) {
-      const followed = followBox(drafts, this.liveSeedFor(now), held.kept.find((draft) => draft.id === drafts.activeDraftId))
-      if (followed !== drafts) {
-        this.draftTakes.set(id, followed)
-        if (followed.activeDraftId !== drafts.activeDraftId) void this.keepDrafts(id)
-        this.notify(now.localName)
-      }
-    }
 
     // Landing notification for newly produced successful take (failed takes notify via `this.failed`).
-    if (assetChanged && this.hasRead && latest && newest !== prevLatest?.number) {
+    if (assetChanged && this.hasRead && !isAssistant(asset) && latest && newest !== prevLatest?.number) {
       const wasMaking = Boolean(
         (latest.id && takingOf(prev).some((t) => t.id === latest.id)) ||
           (latest.run != null && prevAsset?.making?.includes(latest.run)),
       )
-      if (wasMaking && !this.lookedAt(cur.localName, latest.number)) {
-        const pictured =
-          latest.main && ["image", "video"].includes(latest.main.field) ? latest.main.sha256 : undefined
-        this.sayLater(id, cur.localName, latest.id || undefined, latest.number, pictured)
+      if (wasMaking && !this.retired) {
+        const pictured = latest.main && ["image", "video"].includes(latest.main.field) ? latest.main.sha256 : undefined
+        happened({ what: "done", kind: asset.kind, sha256: pictured, at: this.placeOf(id, latest.number, latest.id) })
       }
     }
   }
@@ -2759,7 +2854,7 @@ export class CanvasStore {
       readSeq = read.seq
       cards = read.cards
     } catch (error) {
-      if (!this.retired && !lost(error) && !isProjectRetired(error)) this.note("Couldn't load where the boxes are", error)
+      if (!this.retired && !lost(error) && !isProjectRetired(error)) this.here("Couldn't load where the boxes are", error)
     }
     const rows = this.serverRows
     const state = this.state
@@ -2771,7 +2866,7 @@ export class CanvasStore {
     this.addNodes(found.map((item) => ({ item, row: cards[item.name] })))
     const left = wanted.filter(({ name }) => !cards[name])
     if (!left.length) return
-    const nothingYet = !this.byLocalName.size
+    const nothingYet = this.activeRecords().next().done === true
     const homes = this.homes(left)
     for (const [name, row] of homes) rows.set(name, row)
     this.addNodes(left.map((item) => ({ item, row: homes.get(item.name)! })))
@@ -2817,7 +2912,7 @@ export class CanvasStore {
       boxes,
       (name) => sizes.get(name)!,
       (name) => readsOf(this.state!, name),
-      boxes.size ? this.onScreen() : undefined,
+      this.onScreen(),
     )
     return new Map(
       [...placed].map(([name, row]) => {
@@ -2832,12 +2927,12 @@ export class CanvasStore {
   private onScreen(): Box | undefined {
     const seen = this.viewport?.getViewport()
     if (!seen || typeof document === "undefined") return undefined
-    const left = (document.querySelector(".tools")?.getBoundingClientRect().right ?? 0) + CLEAR_OF_FRAME
-    const top = (document.querySelector(".top")?.getBoundingClientRect().bottom ?? 0) + CLEAR_OF_FRAME
+    const clear = clearNow()
+    const [left, top] = [clear.left + CLEAR_OF_FRAME, clear.top + CLEAR_OF_FRAME]
     return {
       x: (left - seen.x) / seen.zoom,
       y: (top - seen.y) / seen.zoom,
-      w: (innerWidth - left) / seen.zoom,
+      w: (clear.right - left) / seen.zoom,
       h: (innerHeight - top) / seen.zoom,
     }
   }
@@ -2873,7 +2968,6 @@ export class CanvasStore {
       }
       forgetTriggers(this, item.name)
 
-      const attachedTo = row.attached_to?.trim() || undefined
       const collapsed = Boolean(row.collapsed && item.asset?.kind === "text") || undefined
       const looked = item.asset?.prefixes?.find((take) => take.id && this.initialViewed.delete(take.id))?.number
       const render: RenderOverlay = making.length
@@ -2910,8 +3004,6 @@ export class CanvasStore {
           warnings: item.warnings,
           landing: this.landings.delete(item.name) || undefined,
           viewed: looked === item.asset?.version ? undefined : looked,
-          attachedTo,
-          attachedHostId: attachedTo ? this.findHostIdByName(attachedTo) : undefined,
           collapsed,
         },
       }
@@ -2923,34 +3015,13 @@ export class CanvasStore {
         this.owners.set(num, id)
         this.askRun(num)
       }
+      if (isAssistant(item.asset)) continue
       nodes.push(this.buildBoardNode(record, row, this.selectedIds.has(id)))
       addedIds.push(id)
     }
 
-    // Resolve any attachedHostId pointers now that all nodes in this batch exist.
-    for (const id of addedIds) {
-      const rec = this.getById(id)
-      if (rec?.ui.attachedTo && !rec.ui.attachedHostId) {
-        const hostId = this.findHostIdByName(rec.ui.attachedTo)
-        if (hostId) this.commitRecord({ ...rec, ui: { ...rec.ui, attachedHostId: hostId } })
-      }
-    }
-
     this.viewport?.upsertNodes(nodes)
     this.followAll()
-    const hostsById = new Set<NodeId>()
-    const hostsByKey = new Set<string>()
-    for (const rec of this.activeRecords()) {
-      if (rec.ui.attachedHostId) hostsById.add(rec.ui.attachedHostId)
-      else if (rec.ui.attachedTo) hostsByKey.add(nameKey(rec.ui.attachedTo))
-    }
-    const hostsToSync = new Set<string>()
-    for (const { item, row } of items) {
-      const id = this.byLocalName.get(item.name)
-      if ((id && hostsById.has(id)) || hostsByKey.has(nameKey(item.name))) hostsToSync.add(item.name)
-      if (row.attached_to && this.byLocalName.has(row.attached_to)) hostsToSync.add(row.attached_to)
-    }
-    for (const host of hostsToSync) this.syncAttached(host, { auto: true })
     this.notifyMany(items.map(({ item }) => item.name))
     this.names.set(this.names.get() + 1)
   }
@@ -2993,8 +3064,6 @@ export class CanvasStore {
     if (before === shape) return
     this.shapes.set(rec.id, shape)
     this.paintPose(rec.id)
-    if (this.attachedTo(rec.localName).length) this.syncAttached(rec.localName, { auto: true })
-    if (rec.ui.attachedTo) this.syncAttached(rec.ui.attachedTo, { auto: true })
     if (quiet) return
     const picture = rec.asset?.kind === "image" && !rec.ui.hereWords && shownOf(rec)
     const resized = before?.slice(before.indexOf(":")) !== shape.slice(shape.indexOf(":"))
@@ -3057,24 +3126,19 @@ export class CanvasStore {
         !isPoseDragging(rec.pose) &&
         rec.id !== this.pulling?.id &&
         name !== this.inPlace?.name &&
-        !isCreatingUnacked(rec) &&
-        !rec.ui.attachedTo
+        !isCreatingUnacked(rec)
       )
     }
   }
 
   private glide(
     name: string,
-    at: { x: number; y: number; w?: number | null; attached_to?: string | null; collapsed?: boolean },
+    at: { x: number; y: number; w?: number | null; collapsed?: boolean },
   ) {
     const rec = this.get(name)
     if (!rec) return
     const was = cardOfPose(rec.pose)
-    const meta = {
-      attached_to: "attached_to" in at ? at.attached_to : was.attached_to,
-      collapsed: "collapsed" in at ? at.collapsed : was.collapsed,
-    }
-    const next: Card = this.withMeta({ x: at.x, y: at.y, w: at.w ?? was.w }, meta)
+    const next: Card = this.withMeta({ x: at.x, y: at.y, w: at.w ?? was.w }, "collapsed" in at ? at : was)
     const nodePos = this.viewport?.getNode(rec.id)?.position
     if (sameCard(was, next) && (!nodePos || samePlace(nodePos, next))) return
     this.syncPoseCard(rec.id, next)
@@ -3098,7 +3162,6 @@ export class CanvasStore {
     this.glide(name, resized ? row : { x: row.x, y: row.y })
     if (resized) this.reshape(name, true)
     this.move(name, row, this.serverRows?.get(name) ?? null)
-    if (this.attachedTo(name).length) this.syncAttached(name, { auto: true })
   }
 
   private push(field: Field, pushed: Map<string, Box>, bare?: Field) {
@@ -3132,7 +3195,7 @@ export class CanvasStore {
     const batch = [...this.unsettled]
       .flatMap(([id, why]) => {
         const rec = this.getById(id)
-        if (!rec || isPoseDragging(rec.pose) || id === this.pulling?.id || rec.ui.attachedTo) return []
+        if (!rec || isPoseDragging(rec.pose) || id === this.pulling?.id) return []
         return [[rec.localName, why] as const]
       })
       .sort(([a, why], [b, other]) => (why === other ? (a < b ? -1 : 1) : why === "placed" ? -1 : 1))
@@ -3143,54 +3206,31 @@ export class CanvasStore {
     for (const name of batch) {
       const box = this.boxOf(name)
       if (!box) continue
-      const followers = this.attachedTo(name)
       field.remove(name)
       bare.remove(name)
-      for (const note of followers) {
-        field.remove(note)
-        bare.remove(note)
-      }
-      const placed = this.giveWay(name, field, box, { pushes: this.pushable(new Set([name, ...followers])) }, bare)
+      const placed = this.giveWay(name, field, box, { pushes: this.pushable(new Set([name])) }, bare)
       field.add(name, placed)
       const itself = this.boxOf(name, true)
       if (itself) bare.add(name, itself)
-      if (followers.length) {
-        this.syncAttached(name, { auto: true })
-        for (const note of followers) {
-          const noteBox = this.boxOf(note)
-          if (noteBox) field.add(note, noteBox)
-          const noteBare = this.boxOf(note, true)
-          if (noteBare) bare.add(note, noteBare)
-        }
-      }
     }
   }
 
   private separate() {
     const field = this.field(undefined, true)
-    const syncedHosts = new Set<string>()
-    for (const name of [...this.byLocalName.keys()].sort()) {
+    for (const name of [...this.activeRecords()].map((rec) => rec.localName).sort()) {
       const rec = this.get(name)
       if (!rec) continue
-      if (rec.ui.attachedTo) {
-        syncedHosts.add(rec.ui.attachedTo)
-        continue
-      }
       const box = this.boxOf(name, true)
       if (!box) continue
       const pose = this.poseOf(name)
-      const followers = this.attachedTo(name)
       field.remove(name)
-      for (const note of followers) field.remove(note)
       const widerImage = Boolean(
         rec.asset?.kind === "image" && !rec.ui.hereWords && shownOf(rec) && pose && box.w > pose.w + 0.5,
       )
       const probe = widerImage && pose ? pose : box
       if ([...field.under(probe).keys()].some((other) => other < name)) field.add(name, this.giveWay(name, field, box, {}))
       else field.add(name, box)
-      if (followers.length) syncedHosts.add(name)
     }
-    for (const host of syncedHosts) this.syncAttached(host, { auto: true })
   }
 
   select(names: string[]) {
@@ -3211,7 +3251,7 @@ export class CanvasStore {
   }
 
   view(name: string, number?: number) {
-    this.patchUi(name, { viewed: number })
+    this.patchUi(name, { viewed: number, newer: undefined })
     this.reshape(name)
   }
 
@@ -3270,7 +3310,10 @@ export class CanvasStore {
     const rec = this.get(name)
     const asset = rec?.asset
     if (!rec || !asset) return
-    const from = asset.prefixes?.find((held) => held.number === number)?.main ?? shownOf(rec)
+    // What's cut is what's shown: its take's picked upscale, but while a prompt is written the take itself, which that changes.
+    const take = versionIn(asset, number ?? shownOf(rec)?.number ?? -1)
+    const larger = rec.ui.hereWords ? undefined : pickedUpscale(take)
+    const from = larger?.main ?? take?.main ?? shownOf(rec)
     if (!from) return
     const key = rec.localName
     const { viewed } = rec.ui
@@ -3282,7 +3325,7 @@ export class CanvasStore {
     this.over<CropAssetResponse>(
       key,
       (now) => ({ ...row(now), version: next, approved: next, pinned: true }),
-      (served, write) => this.client.cropAsset(this.projectId!, served, { ...(version && { version: version() }), ...rect }, write),
+      (served, write) => this.client.cropAsset(this.projectId!, served, { ...(version && { version: version() }), ...(larger && { version: take!.number, upscale: larger.id }), ...rect }, write),
       "crop",
       edit,
       {
@@ -3411,11 +3454,6 @@ export class CanvasStore {
     this.updateRecord(rec.id, (cur) => ({ ...cur, render: clearWatchOverlay(cur.render) }))
   }
 
-  private sayLeftOut(name: string, asset: Asset) {
-    const lines = new Set((asset.unused ?? []).map((one) => one.why))
-    if (lines.size) this.note(`${name}: ${[...lines].join("; ")}`)
-  }
-
   seek(name: string, at: number) {
     const rec = this.get(name)
     if (rec) this.patchUiById(rec.id, { seek: { at, ask: (rec.ui.seek?.ask ?? 0) + 1 } })
@@ -3440,6 +3478,65 @@ export class CanvasStore {
       if (this.thoughts.size <= KEPT_THOUGHTS) break
       this.thoughts.delete(old)
     }
+  }
+
+  openAssistant(open: boolean) {
+    this.assistantOpen.set(open)
+    const project = this.projectId
+    if (!project || !saveAssistantShut(project, !open)) return
+    this.outbox.add({ view: `${project} assistant`, send: (once, action) => this.client.patchProjectView(project, { assistant_shut: !open }, { once, action }) })
+  }
+
+  /** Says to the project's assistant what's typed to it, and where its person is. */
+  tellAssistant(at?: At) {
+    const project = this.projectId
+    const { text, pasted } = this.toAssistant.get()
+    if (!project || !text.trim()) return
+    this.acceptNames()
+    this.toAssistant.set({ text: "", pasted: [] })
+    this.tells(project, { take: newTakeId(), text, pasted: counted(pasted, text), at })
+  }
+
+  /** Tells the assistant what `turn` said once more: it had no answer. */
+  async tellAgain(turn: Turn) {
+    const project = this.projectId
+    const text = await this.wordsOf(this.assistantName.get(), turn)
+    if (!project || !text?.trim() || this.projectId !== project) return
+    const { box, take, selected } = turn.asked?.at ?? {}
+    const at = turn.asked?.at ? { box: box ?? undefined, take: take ?? undefined, selected } : undefined
+    this.tells(project, { take: newTakeId(), text, pasted: turn.asked?.pasted ?? [], at })
+  }
+
+  private tells(project: string, said: Telling) {
+    this.telling.set([...this.telling.get(), said])
+    const saved = Promise.all([...this.activeRecords()].map((rec) => this.ready(rec.localName)))
+    this.outbox.add<MessageNow[]>({
+      uses: [said.take],
+      // It reads the boxes: what's typed in them goes first.
+      send: (once: WriteInTurn["once"], action: string) => saved.then(() => tellAssistant(this.client, project, said, { once, action })),
+      refused: (error) => {
+        this.telling.set(this.telling.get().filter((one) => one !== said))
+        this.backToAssistant(said.text, pastedOf(said))
+        this.here("Couldn't send that", error)
+      },
+    })
+  }
+
+  /** `words` go back where they were typed to the assistant, before what was typed since. */
+  private backToAssistant(words: string, pasted: Pasted) {
+    const since = this.toAssistant.get()
+    if (!since.text.trim()) return this.toAssistant.set({ text: words, pasted })
+    const before = words.length + 2
+    this.toAssistant.set({ text: `${words}\n\n${since.text}`, pasted: [...pasted, ...since.pasted.map(([from, to]) => [from + before, to + before] as const)] })
+  }
+
+  /** Takes a message in line out of it, back to where it was typed. */
+  async takeBackFromAssistant(message: MessageNow) {
+    const name = this.assistantName.get()
+    const whole = await this.messageOf(name, message)
+    if (!whole) return
+    this.backToAssistant(whole.text, pastedOf(whole))
+    await this.unline(name, message.take)
   }
 
   /** Asks chat `name` `words` after `answer`, or, with none, as a conversation of its own. `instead`: the unanswered turn it asks again.
@@ -3471,9 +3568,9 @@ export class CanvasStore {
       const { versions } = await this.client.asset(this.projectId, this.servedName(name))
       const fields = versions.find((version) => version.number === turn.number)?.fields as Record<string, unknown> | null | undefined
       if (typeof fields?.[field] === "string") return fields[field]
-      this.note("That question isn't kept any more")
+      this.here("That question isn't kept any more")
     } catch (error) {
-      this.note("Couldn't read the whole question", error)
+      this.here("Couldn't read the whole question", error)
     }
   }
 
@@ -3512,7 +3609,7 @@ export class CanvasStore {
         gone()
         if (error === CANCELED) return
         this.writeAgain(id, words, pasted)
-        this.note(`Couldn't send that to ${name}`, error)
+        this.here(`Couldn't send that to ${name}`, error, name)
       },
     })
   }
@@ -3535,7 +3632,7 @@ export class CanvasStore {
       refused: (error) => {
         if (error === CANCELED) return
         if (change.text) this.writeAgain(id, change.text, change.pasted)
-        this.note(change.text ? "Couldn't change that message" : "Couldn't send that message", error)
+        this.here(change.text ? "Couldn't change that message" : "Couldn't send that message", error)
       },
     })
   }
@@ -3558,7 +3655,7 @@ export class CanvasStore {
     try {
       return await this.client.message(this.projectId, this.servedName(name), message.take)
     } catch (error) {
-      this.note("Couldn't read the whole message", error)
+      this.here("Couldn't read the whole message", error)
     }
   }
 
@@ -3592,7 +3689,7 @@ export class CanvasStore {
         this.start<WorkNow[]>(id, [id, said.answer], { send: (served, write) => this.client.chatWork(project, served, said, write), done, gone: () => done([]), refused }))
       if (said.say === "agree" && now.some((work) => work.answer === said.answer && work.asks?.call === said.asked.call)) this.patchUiById(id, { asksAgain: said.asked.call })
     } catch (error) {
-      if (error !== CANCELED) this.note(said.say === "agree" ? "Couldn't do it" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
+      if (error !== CANCELED) this.here(said.say === "agree" ? "Couldn't do it" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
     } finally {
       if (this.records.get(id)?.ui.saying === said.answer) this.patchUiById(id, { saying: undefined })
     }
@@ -3606,7 +3703,7 @@ export class CanvasStore {
     // After what's being sent, or a yes on its way would go on past this.
     return new Promise<unknown>((done, refused) => this.outbox.add({ atOnce: true, send: (once) => this.client.cancelTakes(project, [turn], once), done, refused }))
       .then(() => true, (error) => {
-        this.note("Couldn't stop it", error)
+        this.here("Couldn't stop it", error)
         return false
       })
   }
@@ -3619,7 +3716,7 @@ export class CanvasStore {
     const asked = chat?.sent?.find((one) => one.take === take)
     this.patchUiById(id, { chat: { ...chat, sent: chat?.sent?.filter((one) => one !== asked), ...(chat?.end === take && { end: asked?.after }) } })
     this.writeAgain(id, question, asked && pastedOf({ ...asked.asked, text: question }))
-    this.note(`Couldn't ask ${rec.localName}`, error)
+    this.here(`Couldn't ask ${rec.localName}`, error, rec.localName)
   }
 
   /** Keeps why the question `take` asked wasn't sent, with it. */
@@ -3636,6 +3733,49 @@ export class CanvasStore {
     return Promise.all([flush, ...inflight, ...this.owed.values()]).then((all) => all.every(Boolean))
   }
 
+  /** Where what's typed for take `number` of box `name` with `tool` is kept. */
+  askingOf(name: string, number: number, tool: string): string {
+    return `${this.get(name)?.id} ${number} ${tool}`
+  }
+
+  /** Keeps `fields` as what's typed there; none: it's done with. */
+  setAsking(key: string, name: string, fields?: Record<string, unknown>) {
+    const id = this.get(name)?.id
+    const next = new Map(this.asking.get())
+    const held = next.get(key)
+    if (held) this.sayings.delete(held)
+    if (fields && id) next.set(key, this.saying(id, fields))
+    else next.delete(key)
+    this.asking.set(next)
+  }
+
+  /** The panel that take `version`, made by another tool than its box's, was asked for in, with what was typed there. */
+  async askAnew(name: string, version: VersionPrefix, at: { x: number; y: number }) {
+    const rec = this.get(name)
+    if (!rec?.asset || !rec.serverName || !this.projectId || !version.with) return
+    const detail = await this.client.asset(this.projectId, rec.serverName).catch(() => null)
+    const asked = this.typeAgain(rec, version.with, detail?.versions?.find((held) => held.number === version.number)?.fields)
+    if (!asked) return this.here(`${name}'s take isn't here any more, so this can't be asked again`, undefined, name)
+    this.acting.set({ name: rec.localName, ...asked, ...at })
+  }
+
+  /** What `tool` was asked with, `made`, stands typed in its panel again, for the take that it was asked of. */
+  private typeAgain(rec: NodeRecord, toolId: string, made: Record<string, unknown> | null | undefined): Pick<Acting, "number" | "action"> | undefined {
+    const tool = this.tools.get().get(toolId)
+    const action = tool && rec.asset ? takeActions(rec.asset.kind, [tool])[0] : undefined
+    const of = action && mentionsIn(String(made?.[action.field] ?? ""))[0]
+    const number = of && versionOf(of)?.number
+    if (!action || !made || !number || !versionIn(rec.asset, number)) return
+    const key = this.askingOf(rec.localName, number, action.tool.id)
+    // What was typed for that take since is newer than what failed.
+    if (!Object.keys(this.asking.get().get(key)?.fields ?? {}).length) {
+      const own = new Set(action.tool.fields.map((field) => field.field).filter((field) => field !== action.field && field !== "seed"))
+      const words = String(made[action.field]).replace(`<${of}>`, "").trim()
+      this.setAsking(key, rec.localName, { ...Object.fromEntries(Object.entries(made).filter(([field]) => own.has(field))), ...(words && { [action.field]: words }) })
+    }
+    return { number, action }
+  }
+
   /** What a person pressed Render for. */
   run(name: string, also: Also = {}) {
     this.acceptNames()
@@ -3646,16 +3786,17 @@ export class CanvasStore {
     const rec = this.get(name)
     const asset = rec?.asset
     if (!rec || !asset) return
+    if (also.with?.of) return this.upscale(rec, { ...also, with: also.with })
     const key = rec.localName
     const id = rec.id
-    // A timeline render owns the selected shot/interval, independently of a draft prompt or pickup.
-    const targetedTimeline = Boolean(also.videoShot || also.videoSpan)
-    if (!targetedTimeline && !also.take) this.sayLeftOut(key, asset)
+    // A timeline render owns the selected shot/interval, and another tool's take its own fields, independently of a draft prompt or pickup.
+    const targetedTimeline = Boolean(also.videoShot || also.videoSpan || also.with)
     const wasEditingDraft = !targetedTimeline && Boolean(rec.ui.hereWords) && !watched(rec)
     if (wasEditingDraft) this.syncActiveDraftFromLive(id)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
 
     const take = also.take ?? newTakeId()
+    this.askedHere.add(take)
     if (!targetedTimeline && !also.take) this.aims.set(id, take)
     also = { ...also, take }
 
@@ -3672,28 +3813,24 @@ export class CanvasStore {
       return
     }
 
-    // Remove the promoted draft BEFORE adding the optimistic take, stamp its creation time so it
-    // sits at the exact chronological position it will hold once Calcifer replies (`cl-1854`), and
-    // immediately exit editable prompt mode (`words = false`) for every asset kind. Its words are kept as the take's (`settleSent`).
-    if (submittingDraftId) {
-      const curDrafts = this.draftTakes.get(id)
-      if (curDrafts) {
-        const promoted = removeDraftTake(curDrafts, submittingDraftId, { clearActiveOnRemove: true })
-        this.setDrafts(id, promoted.state, [...(this.sentDrafts.get(id) ?? []), ...(promoted.removed ? [{ ...promoted.removed, id: take }] : [])])
-        void this.keepDrafts(id)
-      }
+    // Its take is made of this draft, whichever the box says by then. Out of the drafts before the take shows in its place (`cl-1854`).
+    const own = submittingDraftId ? this.activeDraftOf(key) : null
+    if (own) {
+      if (!this.openIn(rec)) void this.putDraft(id, own, true)
+      also = { ...also, draft: own.id }
+      this.askedWith.set(take, { box: id, draft: own })
     }
 
     const askedAt = Date.now()
     this.updateRecord(id, (cur) => ({
       ...cur,
-      render: addOptimisticTake(cur.render, take, also.characterLook, askedAt),
+      render: addOptimisticTake(cur.render, take, also.characterLook, askedAt, also.with),
     }))
 
     const aimed = this.aims.get(id) === take
     if (aimed) this.aims.delete(id)
-    if (aimed || wasEditingDraft || Boolean(also.characterLook)) {
-      this.watchTake(key, take, false, true)
+    if (aimed || wasEditingDraft || Boolean(also.characterLook) || also.with) {
+      this.watchTake(key, take, false, !also.with)
     }
     this.clearAssetLevelFailures(id, asset)
     this.updateRecord(id, (cur) => ({
@@ -3708,6 +3845,8 @@ export class CanvasStore {
       },
     }))
 
+    if (own) this.takeDrafts(id)
+
     const settle = (ackSeq?: MutationSeq) => {
       this.updateRecord(id, (cur) => ({
         ...cur,
@@ -3716,8 +3855,9 @@ export class CanvasStore {
       this.settleDrafts(id)
     }
     const once = `take-${crypto.randomUUID()}`
-    const saying = this.saying(id, { pickup: also.pickup, question: also.question })
-    let asks: Pick<Also, "pickup" | "question"> | undefined
+    const saying = this.saying(id, { pickup: also.pickup, question: also.question, with: also.with })
+    const typed = also.asking === undefined ? undefined : this.asking.get().get(also.asking)
+    let asks: Pick<Also, "pickup" | "question" | "with"> | undefined
     this.start(id, [id, take], {
       send: (served, write) => {
         asks ??= this.goingOut(saying)
@@ -3733,12 +3873,14 @@ export class CanvasStore {
             video_shot: also.videoShot,
             video_span: also.videoSpan,
             video_makes: also.videoMakes,
+            with: asks.with,
             gpus: also.gpus,
             ...(also.asWritten ? { no_enhance: true } : {}),
             ...(also.agreed ? { agreed: also.agreed } : {}),
             question: asks.question,
             ...(asks.question && also.pasted?.length ? { pasted: counted(pastedAfter(also.pasted, also.question!, asks.question), asks.question) } : {}),
             returned: also.returned,
+            ...(also.draft ? { draft: also.draft } : {}),
           },
           write,
         )
@@ -3746,31 +3888,42 @@ export class CanvasStore {
       done: (_, at) => {
         settle(this.since(id, at))
         this.readAfter([id])
+        if (typed && this.asking.get().get(also.asking!) === typed) this.setAsking(also.asking!, name)
       },
       refused: (error) => {
         settle()
         if (this.getById(id)?.ui.characterPreview === take) this.patchUiById(id, { characterPreview: undefined })
         asks ??= this.goingOut(saying)
-        if (error === CANCELED) return
-        if (also.question === undefined) return this.note(`Couldn't render ${name}`, error)
+        if (error === CANCELED || this.isGone(id, also.draft ?? null, error, own)) return
+        if (also.question === undefined) return this.here(`Couldn't render ${name}`, error, name)
         if (asks.question && error instanceof ApiError && error.body.code === FILE_NOT_SAVED) return this.unasked(id, take, asks.question, error)
         this.notAsked(id, take, error instanceof ApiError ? error.body : { kind: "unavailable", code: "not_sent", message: "Cozy couldn't be reached, so the question wasn't sent." })
       },
     }, saved)
   }
 
+  /** What of `name` Calcifer holds till a machine can run it: another tool's take or an upscale is made with its own, not the box's. */
+  held(name: string): Also {
+    const { takes, prefixes } = this.get(name)?.asset ?? {}
+    const going = [...(takes ?? []), ...(prefixes ?? []).flatMap((take) => take.upscaling ?? [])].filter((take) => !take.run)
+    return { with: (going.find((take) => take.why) ?? going[0])?.with ?? undefined }
+  }
+
   async renderQuote(name: string, { on, gpus }: { on: string; gpus?: number }, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.ready(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_shot: also.videoShot, video_span: also.videoSpan, video_makes: also.videoMakes, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_shot: also.videoShot, video_span: also.videoSpan, video_makes: also.videoMakes, with: also.with, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {
     if (!asset) return
     let seen = this.notifiedFailedTakes.get(id)
     for (const version of asset.prefixes ?? []) {
-      if (!version.failure) continue
+      const upscale = failedUpscaleKey(version)
+      if (!version.failure && !upscale) continue
       if (!seen) this.notifiedFailedTakes.set(id, (seen = new Set()))
+      if (upscale) seen.add(upscale)
+      if (!version.failure) continue
       for (const key of failedTakeKeys(version)) seen.add(key)
     }
     if (asset.failure) {
@@ -3790,46 +3943,30 @@ export class CanvasStore {
     }
   }
 
-  private failed(id: NodeId, name: string, failure: ErrorBody, versionNumber?: number) {
-    const formatted = formatRenderFailure(name, failure)
-    const jump = () => {
-      const rec = this.getById(id)
-      if (!rec) return
-      this.ports.openHere(rec.localName)
-      if (versionNumber !== undefined && rec.asset?.prefixes?.some((held) => held.number === versionNumber)) {
-        if (this.chatOf(rec.localName)) this.patchUi(rec.localName, { chat: { ...rec.ui.chat, fresh: undefined, end: rec.asset.prefixes.find((held) => held.number === versionNumber)?.id } })
-        else this.pickTake(rec.localName, versionNumber)
-      }
-    }
-    const retryTarget = () => {
-      const rec = this.getById(id)
-      if (rec) this.retry(rec.localName)
-    }
-    const timeline = Boolean(this.getById(id)?.asset?.will_make)
-    const action =
-      versionNumber !== undefined
-        ? { label: `View v${versionNumber}`, run: jump }
-        : formatted.retryable && !timeline
-          ? { label: "Retry", run: retryTarget }
-          : { label: "View", run: jump }
-    this.note(formatted.headline, undefined, {
-      action,
-      other: failure.code === UNWRITTEN && versionNumber === undefined && !timeline ? { label: AS_WRITTEN, run: () => this.retryAsWritten(id) } : undefined,
-      remedy: formatted.remedy,
-      technical: formatted.technical,
-      copy: formatted.copy,
-    })
+  private failed(id: NodeId, name: string, failure: ErrorBody, version?: VersionPrefix) {
+    if (this.retired) return
+    const { headline } = formatRenderFailure(name, failure)
+    const why = this.chatOf(name) ? headline.replace(`${name} didn't render`, `${name} didn't answer`) : headline
+    happened({ what: "failed", why, at: this.placeOf(id, version?.number, version?.id) })
   }
 
-  /** Its next render alone sends the prompt as it was written (cl-1819). */
-  private retryAsWritten(id: NodeId) {
-    const rec = this.getById(id)
-    if (rec) this.retry(rec.localName, { asWritten: true })
+  /** Makes the assistant's take `stopped` of box `name` after all. */
+  retake(name: string, stopped: string) {
+    const take = newTakeId()
+    const retaken = new Map(this.retaken.get()).set(stopped, take)
+    this.retaken.set(retaken)
+    const project = this.projectId
+    const patch = { retaken: Object.fromEntries(retaken) }
+    if (project && saveRetaken(project, patch.retaken)) this.outbox.add({ view: `${project} retaken`, send: (once, action) => this.client.patchProjectView(project, patch, { once, action }) })
+    this.run(name, { take })
   }
 
   retry(name: string, how: Pick<Also, "asWritten" | "videoMakes"> = {}) {
     const rec = this.get(name)
     if (!rec?.asset) return
+    const failed = viewedFailedVersion(rec)
+    // Asked again by its run, which holds what it was made with.
+    if (failed?.with && failed.run != null) return this.retryRun(rec.id, name, failed.run)
     // Nothing says whether its timeline failed, one shot of it, or the box's own render: what's made next is the timeline's button to say.
     if (rec.asset.will_make && !how.videoMakes) return this.ports.openHere(rec.localName)
     if (this.chatOf(name)) {
@@ -3844,15 +3981,81 @@ export class CanvasStore {
       : how
     if (!this.ports.machines().length) {
       this.patchUiById(rec.id, { waiting: also })
-      this.note(`No machine is up to render ${name} on: rent one, and it renders there`, undefined, {
-        action: { label: "Rent", run: () => this.ports.rent() },
-      })
-      return
+      return this.ports.askMachine()
     }
     this.run(rec.localName, also)
   }
 
-  join(name: string) {
+  /** An upscale of the take `made.of`, a new run each time: beside that take, and no take of its own. */
+  private upscale(rec: NodeRecord, also: Also & { with: With }) {
+    const waits = !also.on && !this.ports.machines().length
+    this.patchUiById(rec.id, { waiting: waits ? also : undefined })
+    if (waits) return this.ports.askMachine()
+    const [key, take] = [`take-${crypto.randomUUID()}`, newTakeId()]
+    const typed = also.asking === undefined ? undefined : this.asking.get().get(also.asking)
+    const saying = this.saying(rec.id, { with: also.with })
+    let made: With | undefined
+    this.start(rec.id, [rec.id], {
+      send: (served, write) => this.client.render(this.projectId!, [served], also.on ? [also.on] : [], key, { takes: [take], with: (made ??= this.goingOut(saying).with as With), gpus: also.gpus, ...(also.agreed && { agreed: also.agreed }) }, write),
+      done: () => {
+        this.readAfter([rec.id])
+        if (typed && this.asking.get().get(also.asking!) === typed) this.setAsking(also.asking!, this.getById(rec.id)?.localName ?? rec.localName)
+      },
+      refused: (error) => {
+        this.sayings.delete(saying)
+        this.here(`Couldn't upscale ${this.getById(rec.id)?.localName ?? rec.localName}`, error, this.getById(rec.id)?.localName)
+      },
+    })
+  }
+
+  /** Shows take `number` as `upscale` has it, which stands for it from now on; null: as it was made. */
+  pickUpscale(name: string, number: number, upscale: string | null) {
+    this.pickTake(name, number)
+    this.onUpscale(name, "Couldn't choose that size", (served) => this.client.pickUpscale(this.projectId!, served, number, upscale))
+  }
+
+  dropUpscale(name: string, upscale: string, called: string) {
+    this.onUpscale(name, `Couldn't delete ${called}`, (served) => this.client.moveUpscale(this.projectId!, served, upscale))
+  }
+
+  /** One that failed, asked for again as it was. */
+  retryUpscale(name: string, run: number) {
+    const id = this.get(name)?.id
+    if (id) this.retryRun(id, name, run)
+  }
+
+  cancelUpscale(name: string, take: string) {
+    this.onUpscale(name, "Couldn't cancel the upscale", () => this.client.cancelTakes(this.projectId!, [take]))
+  }
+
+  private onUpscale(name: string, failed: string, send: (served: string) => Promise<unknown>, then?: () => void) {
+    const rec = this.get(name)
+    if (!rec) return
+    this.act(rec.id, {
+      changes: [],
+      atOnce: true,
+      send,
+      done: () => {
+        this.readAfter([rec.id])
+        then?.()
+      },
+      refused: (error) => this.here(failed, error, name),
+    })
+  }
+
+  private retryRun(id: NodeId, name: string, run: number) {
+    const key = `retry-${crypto.randomUUID()}`
+    this.act(id, {
+      changes: [],
+      atOnce: true,
+      send: () => this.client.retryRun(this.projectId!, run, key),
+      done: () => this.readAfter([id]),
+      refused: (error) => this.here(`Couldn't render ${name}`, error, name),
+    })
+  }
+
+  /** Puts the film of Timeline `name` together, or joins what does that already. `refused`: who is told why it wasn't begun, instead of the person here. */
+  join(name: string, refused?: (error: unknown) => void) {
     const rec = this.get(name)
     if (!rec?.asset?.timeline || !this.projectId) return
     const id = rec.id
@@ -3862,14 +4065,15 @@ export class CanvasStore {
       this.updateRecord(id, (cur) => ({ ...cur, render: ackRenderOverlay(cur.render, { ackSeq }) }))
     const once = `join-${crypto.randomUUID()}`
     this.start(id, [id], {
-      send: (served, write) => this.client.render(this.projectId!, [served], ["local"], once, {}, write),
+      send: (served, write) => this.client.render(this.projectId!, [served], ["local"], once, { join: true }, write),
       done: (_, at) => {
         settle(this.since(id, at))
         this.readAfter([id])
       },
       refused: (error) => {
         settle()
-        if (error !== CANCELED) this.note(`Couldn't put ${name}'s video together`, error)
+        if (refused) refused(error)
+        else if (error !== CANCELED) this.here(`Couldn't put ${name}'s video together`, error, name)
       },
     })
   }
@@ -3881,7 +4085,10 @@ export class CanvasStore {
     const id = rec.id
     const asked = (this.estimating.get(id) ?? 0) + 1
     this.estimating.set(id, asked)
-    const fit = await this.client.fit(project, [rec.serverName ?? rec.localName]).catch(() => null)
+    // One that's still on its way there is asked of as the box, whose words it was made of.
+    const open = this.openIn(rec)
+    const draft = this.draftsHeld.get(id)?.heard.find((one) => one.id === open && !one.active)?.id
+    const fit = await this.client.fit(project, [rec.serverName ?? rec.localName], undefined, draft).catch(() => null)
     const current = this.getById(id)
     if (!current || this.estimating.get(id) !== asked || this.projectId !== project) return
     const found = fit?.estimates?.[0]
@@ -3947,29 +4154,36 @@ export class CanvasStore {
     body: AssetPatch,
     what: string,
     edit: string,
-    then?: { done?(answer: AssetPatched): void; refused?(at?: number): void },
+    then?: { done?(answer: Patched): void; refused?(at?: number): void },
   ) {
     const id = this.get(name)?.id
     if (!id) return
     const saying = this.saying(id, body.fields ?? {})
     let asked: AssetPatch | undefined
-    this.over<AssetPatched>(
+    // A star is the box's, whichever draft it says.
+    const to = body.tool === undefined && Object.keys(body.fields ?? {}).every((field) => BOX_LEVEL_FIELDS.has(field)) ? null : this.openIn(this.getById(id))
+    this.owe(id, to)
+    this.over<Patched>(
       name,
       row,
-      (served, write) => this.client.patchAsset(this.projectId!, served, (asked ??= body.fields ? { ...body, fields: this.goAll(id, this.goingOut(saying)) } : body), write),
+      (served, write) => this.sendWords(served, to, (asked ??= body.fields ? { ...body, fields: this.goAll(id, this.goingOut(saying)) } : body), write),
       what,
       edit,
       {
         ...then,
         changes: [id],
         done: (answer) => {
+          this.answered(id, to, answer)
           this.went(id, saying.fields)
           then?.done?.(answer)
         },
-        refused: (_, at) => {
+        refused: (error, at) => {
+          this.isGone(id, to, error)
+          this.answered(id, to)
           this.disown(id, this.goingOut(saying))
           then?.refused?.(at)
         },
+        gone: () => this.answered(id, to),
       },
     )
     this.oweNames(id, saying.fields, edit)
@@ -4009,7 +4223,7 @@ export class CanvasStore {
       refused: (error, at) => {
         shown?.drop()
         if (edit) this.history.forget(edit)
-        if (!tookBack(error)) this.note(`Couldn't ${what} ${name}`, error)
+        if (!tookBack(error) && !isDraftUnknown(error)) this.here(`Couldn't ${what} ${name}`, error, name)
         then?.refused?.(error, at)
       },
       gone: () => {
@@ -4048,28 +4262,10 @@ export class CanvasStore {
       return
     }
     const edit = this.stepNode(key, `Discarded ${asset.noun} ${number} of ${key}`)
-    let note = 0
-    this.dropTake(key, number, edit, () => removePast(note))
-    const charApproved = Boolean(
-      asset.fields?.character &&
-        targetVersion?.id &&
-        characterOf(valueIn(rec, "character"))?.looks.some((look) => look.approved === targetVersion.id),
-    )
-    const stands = charApproved
-      ? " It was the approved take for this Look; approve another take to use it downstream."
-      : asset.approved === number
-        ? ` It was the approved one, so ${name} now shows its newest.`
-        : ""
-    const readers = (this.state?.assets ?? [])
-      .filter((other) => other.name !== key && other.reads?.some((read) => read.name === key && read.version === number))
-      .map((other) => other.name)
-    const read = readers.length
-      ? ` ${readers.join(", ")} ${readers.length === 1 ? "uses" : "use"} it and can't render until it's back.`
-      : ""
-    note = this.offer(edit, `Discarded ${asset.noun} ${number} of ${name}.${stands}${read}`)
+    this.dropTake(key, number, edit)
   }
 
-  private dropTake(key: string, number: number, edit: string, refused?: () => void) {
+  private dropTake(key: string, number: number, edit: string) {
     const rec = this.get(key)
     const asset = rec?.asset
     const targetVersion = asset?.prefixes?.find((held) => held.number === number)
@@ -4114,7 +4310,7 @@ export class CanvasStore {
       ...(backToDraft && !onTimeline(rec) ? { hereWords: true } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {
-      this.ensureDraftForId(rec.id, true)
+      this.ensureDraftForId(rec.id)
     }
     const saved = this.numberOf(rec, number)
     this.over(
@@ -4123,7 +4319,6 @@ export class CanvasStore {
       (served, write) => this.client.discardVersion(this.projectId!, served, saved(), write),
       `discard ${asset.noun} ${number} of`,
       edit,
-      { refused },
     )
   }
 
@@ -4160,15 +4355,8 @@ export class CanvasStore {
       if (Object.keys(next).length) readers.push({ name: cur.localName, next })
     }
     this.joinStep(edit, [key, ...readers.map((one) => one.name)])
-    let note = 0
-    this.dropTake(key, number, edit, () => removePast(note))
+    this.dropTake(key, number, edit)
     for (const one of readers) void this.write(one.name, one.next, `update the prompt in ${one.name}`, { edit })
-    const stands =
-      asset.pinned && asset.approved === number ? ` It was the approved one, so ${from} now follows its inputs.` : ""
-    const read = readers.length
-      ? ` ${readers.map((one) => one.name).join(", ")} now ${readers.length === 1 ? "uses" : "use"} ${to}.`
-      : ""
-    note = this.offer(edit, `Moved ${asset.noun} ${number} of ${from} into its own box, ${to}.${stands}${read}`)
   }
 
   joins(name: string): boolean {
@@ -4182,12 +4370,11 @@ export class CanvasStore {
     if (!rec || !asset) return false
     const key = rec.localName
     if ([asset.sha256, ...(asset.prefixes ?? []).map((held) => held.main?.sha256)].includes(main.sha256)) {
-      this.note(`${name} already has that ${main.field}`)
+      this.here(`${name} already has that ${main.field}`, undefined, name)
       return false
     }
     const { number, row } = nextTake({ ...rec, asset }, main)
     const edit = merged ?? this.stepNode(key, `Added ${what} to ${key}`)
-    let note = 0
     this.over<VersionMoved>(
       key,
       row,
@@ -4197,15 +4384,12 @@ export class CanvasStore {
       {
         done: (answer) => {
           const cur = this.getById(rec.id)
-          if (answer.already) removePast(note)
-          else if (cur) this.view(cur.localName, answer.number)
+          if (!answer.already && cur) this.view(cur.localName, answer.number)
         },
-        refused: () => removePast(note),
         adds: number,
       },
     )
     this.view(key, number)
-    if (merged === undefined) note = this.offer(edit, `Added ${what} to ${name}`)
     return true
   }
 
@@ -4219,9 +4403,7 @@ export class CanvasStore {
     const { number, row } = nextTake({ ...rec, asset: rec.asset }, { ...main, sha256: here, path: "" })
     const edit = this.stepNode(key, `Added ${what} to ${key}`)
     let source = ""
-    let note = 0
     const undo = () => {
-      removePast(note)
       this.takeLost(id, number, here)
       const now = this.getById(id)
       if (now?.ui.viewed === number) this.view(now.localName, viewed)
@@ -4242,16 +4424,14 @@ export class CanvasStore {
           const now = this.getById(id)
           if (now?.ui.viewed === number) this.view(now.localName, answer.number)
           if (!answer.already) return
-          removePast(note)
           this.history.forget(edit)
-          this.note(`${now?.localName ?? key} already has that ${main.field}`)
+          this.here(`${now?.localName ?? key} already has that ${main.field}`, undefined, now?.localName ?? key)
         },
         refused: undo,
         gone: undo,
       },
     )
     this.pickTake(key, number)
-    note = this.offer(edit, `Added ${what} to ${key}`)
     void read.picturing?.then(() => this.redraw([here, source]))
   }
 
@@ -4327,11 +4507,11 @@ export class CanvasStore {
           : source.asset?.prefixes?.find((held) => !held.failure && held.main?.sha256 === file.sha256)
         : undefined
       if (source && version?.main && version.main.sha256 === file.sha256) addPhotos(this, rec.id, [`${source.localName}.${version.number}`])
-      else this.note("Choose a saved photo.")
+      else this.here("Choose a saved photo.")
       return true
     }
     if (!asset.tool && asset.kind !== file.field) {
-      this.note(`${key} is ${indefiniteArticle(asset.kind)} ${asset.kind} box, so it can't take ${indefiniteArticle(file.field)} ${file.field}`)
+      this.here(`${key} is ${indefiniteArticle(asset.kind)} ${asset.kind} box, so it can't take ${indefiniteArticle(file.field)} ${file.field}`)
       return true
     }
     const own = file.from !== undefined && nameKey(file.from) === nameKey(key)
@@ -4345,79 +4525,230 @@ export class CanvasStore {
 
   // ─── Tools, Pinning, & Starring ───────────────────────────────────────────
 
-  putTool(name: string, tool: Tool) {
-    const rec = this.get(name)
-    if (!rec?.asset) return
-    const key = rec.localName
-    if (rec.asset.tool === tool.id) return
-    const wont = wontGoOn(tool, rec.asset, key)
-    if (wont) return void this.note(wont)
-    if (readsBox(tool, rec.asset)) return void this.madeFrom(key, rec.asset, tool)
-    void this.save(key)
-    const clips = this.clipsFor(rec, tool)
-    const editor = !rec.asset.tool && rec.asset.kind === "video" && holdsPictures(rec.asset) ? clips.editor : undefined
-    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed, clips)
-    const note = this.retool(
-      rec.id,
-      key,
-      step,
-      `${name} now uses ${toolName(tool)}${step.lost.length ? `, which doesn't take ${step.lost.join(" or ")}` : ""}`,
-    )
-    this.syncActiveDraftFromLive(rec.id)
-    if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
-    if (editor) this.changesClip(rec.id, editor, note)
+  /** Whether a take of box `name` can be begun: it has a model, or it's a file and there's one for it. */
+  startsTakes(name: string): boolean {
+    const asset = this.get(name)?.asset
+    return canDraftNewTake(asset) || Boolean(asset && !asset.tool && !asset.fields?.character && holdsPictures(asset) && this.modelOf(asset.kind))
   }
 
-  private clipsFor(rec: NodeRecord, tool: Tool | undefined): Clips {
-    return {
-      isVideo: (mention) => this.kindOf(mention, rec.localName) === "video",
-      // One with shots of its own makes those.
-      editor: rec.asset?.timeline || valuesOf(rec).video_timeline != null ? undefined : clipEditor(this.tools.get().values(), tool),
+  /** A new take of box `name`. A file gets the model that the project's newest box of its kind has, and its words begin with it as the one to change. */
+  startTake(name: string) {
+    const asset = this.get(name)?.asset
+    const model = asset && !asset.tool ? this.modelOf(asset.kind) : undefined
+    if (model) this.putTool(name, model)
+    void this.newDraftTake(name)
+  }
+
+  private modelOf(kind: string): Tool | undefined {
+    const entry = paletteEntries([...this.tools.get().values()]).find((held) => held.key === kind)
+    return entry && modelFor(entry, this.boxes())
+  }
+
+  /** `model` on box `name`, as what makes a box of its kind. */
+  putTool(name: string, model: Tool) {
+    const rec = this.get(name)
+    if (!rec?.asset || rec.asset.tool === model.id || !toolFitsNode(model, rec.asset)) return
+    const key = rec.localName
+    const tool = asKind(model, rec.asset.kind)
+    void this.save(key)
+    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed)
+    this.retool(rec.id, key, step, `Switched ${key} to ${toolName(tool)}`)
+    if (step.lost.length) this.here(`${toolName(tool)} doesn't take ${step.lost.join(" or ")}`, undefined, key)
+    this.syncActiveDraftFromLive(rec.id)
+    if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
+  }
+
+  /** One more of take `number`: its own words, model and settings, whatever the box says by now, with a new seed. A file nobody rendered has
+   *  none, so its next take is written first. */
+  async again(name: string, number: number) {
+    const id = this.idOf(name)
+    if (!id) return
+    const inputs = (await this.fetchVersionInputs(id)).get(number)
+    const rec = this.getById(id)
+    if (!this.active || !rec?.asset || !canDraftNewTake(rec.asset)) return
+    // Somebody has begun to write meanwhile: that's what they want now.
+    if (rec.ui.hereWords) return
+    if (!inputs?.fields) return void this.newDraftTake(rec.localName)
+    const { seed: _, ...fields } = inputs.fields
+    const source = resolveInheritedVersionState({ ...inputs, fields }, this.liveSeedFor(rec), this.tools.get())
+    const created = createDraftTake(this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS, source, undefined, undefined, this.highestTakeNumberOf(rec))
+    this.switchTo(id, created.state)
+    this.run(rec.localName)
+  }
+
+  /** A draft that goes on from the end of take `number`, with its model and settings: what happens next is still to be written. */
+  async goOn(name: string, number: number) {
+    const id = this.idOf(name)
+    if (!id) return
+    const writing = Boolean(this.getById(id)?.ui.hereWords)
+    const inputs = (await this.fetchVersionInputs(id)).get(number)
+    const rec = this.getById(id)
+    const film = versionIn(rec?.asset, number)?.main
+    if (!this.active || !rec?.asset || !film || !canDraftNewTake(rec.asset) || (rec.ui.hereWords && !writing)) return
+    if (writing && !watched(rec)) this.ensureDraftForId(id)
+    // Made by what can't go on from a take, it's gone on from by the box's own model.
+    const made = resolveInheritedVersionState(inputs, this.liveSeedFor(rec), this.tools.get())
+    const { tool, fields } = lookupTool(this.tools.get(), made.tool, rec.asset.kind)?.pickup ? made : this.liveSeedFor(rec)
+    const settings = Object.entries(fields).filter(([field, value]) => field !== "seed" && field !== "enhanced" && !isLength(field) && !textsIn(value).some((text) => mentionsIn(text).length))
+    const said = mainText(lookupTool(this.tools.get(), tool, rec.asset.kind)?.fields ?? [])?.field ?? "prompt"
+    const pickup = { take: `<${rec.localName}.${number}>`, out_frame: framesIn(film, FPS) }
+    const created = createDraftTake(this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS, { tool, fields: { ...Object.fromEntries(settings), [said]: "", pickup } }, undefined, undefined, this.highestTakeNumberOf(rec))
+    this.switchTo(id, created.state)
+  }
+
+  /** What the draft of box `name` goes on from, and at which of its frames; only what it's `called` where that isn't there any more. */
+  goesOnFrom(name: string, takes?: unknown): { called: string; film?: GoesOnFrom } | null {
+    const rec = this.get(name)
+    const goes = rec?.asset?.tool && lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind)?.pickup
+    const pickup = takes ?? (goes ? this.valueOf(name, "pickup") : undefined)
+    if (!rec || !pickup || typeof pickup !== "object") return null
+    const { take, out_frame } = pickup as Partial<Pickup>
+    const mention = mentionsIn(String(take ?? ""))[0]
+    const file = mention && this.fileOf(mention, name)
+    const from = mention && this.mentionOf(mention, name)
+    if (!from || !file || file.field !== "video" || typeof out_frame !== "number") {
+      const [of, number] = String(take ?? "").replace(/^<|>$/g, "").split(/\.(?=\d+$)/)
+      return { called: nameKey(of) === nameKey(rec!.localName) ? `v${number}` : of }
+    }
+    const fps = file.fps ?? FPS
+    const frames = framesIn(file, fps)
+    const called = from.name === rec!.localName ? `v${from.number}` : from.name
+    return { called, film: { sha256: file.sha256, path: file.absent ? undefined : file.path, fps, frames, out_frame: Math.min(out_frame, frames) } }
+  }
+
+  /** At another of its frames, or not at all. */
+  goOnAt(name: string, out_frame: number | null) {
+    if (out_frame === null) return void this.setFields(name, { pickup: null })
+    const pickup = this.valueOf(name, "pickup")
+    if (pickup && typeof pickup === "object") void this.setFields(name, { pickup: { ...pickup, out_frame } })
+  }
+
+  /** The words before a mention that box `name` can say: its model's, and what works on something finished, of any package, each once. */
+  keywordsOf(name: string): NonNullable<Tool["workflows"]> {
+    const asset = this.get(name)?.asset
+    const own = asset?.tool ? lookupTool(this.tools.get(), asset.tool, asset.kind) : undefined
+    if (!asset || !own || own.function || isAutoTool(own.id) || valuesOf(this.get(name)!).video_timeline != null) return []
+    const finishing = [...this.tools.get().values()].flatMap((tool) => {
+      // One that asks for more than the file is a button's: Retake needs its seconds.
+      const asksMore = (flow: { field: string }) => tool.fields.some((field) => field.required && field.field !== flow.field)
+      return tool.function ? (tool.workflows ?? []).filter((flow) => flow.on_take && !asksMore(flow)) : []
+    })
+    const all = [...(own.workflows ?? []), ...finishing].filter((flow) => flow.makes === asset.kind)
+    return all.filter((flow, i) => all.findIndex((other) => other.keyword === flow.keyword && other.kinds.join() === flow.kinds.join()) === i)
+  }
+
+  /** What a box's mention is to a keyword (`Workflow.kinds`). */
+  private wordKindOf(mention: string, name: string): string | undefined {
+    const said = this.mentionOf(mention, name)
+    return said && characterOf(this.valueOf(said.name, "character")) ? "character" : this.kindOf(mention, name)
+  }
+
+  /** The clips that the words of box `name` only mention, which a new video is made with, and the word that has the one clip itself changed. */
+  wordsTakenFor(name: string): { clips: string[]; change?: string } | null {
+    const rec = this.get(name)
+    const flows = this.keywordsOf(name)
+    if (!rec?.asset?.tool || !flows.length) return null
+    const said = mentionsIn(String(textsIn(valuesOf(rec)[this.promptOf(rec.asset.tool, rec.asset.kind)]).join(" ")))
+    if (rec.asset.runs?.by === "keyword") return null
+    const reads = mainText(this.toolFieldsOf(name))
+    if (rec.asset.kind !== "video" || (reads?.takes && !reads.takes.includes("video"))) return null
+    const clips = said.filter((mention) => mentionRoleOf(mention).kind === "reference" && !framePointOf(mention) && this.wordKindOf(mention, name) === "video")
+    const names = new Set(clips.map(baseOf))
+    const change = names.size === 1 ? flows.find((flow) => flow.bare && flow.kinds.includes("video"))?.keyword : undefined
+    return clips.length ? { clips: [...names], change } : null
+  }
+
+  /** The word that box `name` runs another package by, and whose it is, as Calcifer says it. */
+  runsElsewhere(name: string): { keyword: string; by: string } | null {
+    const asset = this.get(name)?.asset
+    const { tool, keyword } = asset?.runs ?? {}
+    if (!asset?.tool || !tool || !keyword) return null
+    const runs = lookupTool(this.tools.get(), tool, asset.kind)
+    const by = runs?.package || tool.split("/").slice(0, -1).join("/")
+    return by === (lookupTool(this.tools.get(), asset.tool, asset.kind)?.package ?? asset.tool) ? null : { keyword, by: runs?.package_title || by }
+  }
+
+  /** The one clip that box `name` mentions is what it changes from now on, trim and all: `<Edit:Clip>`. */
+  changeClip(name: string) {
+    const taken = this.wordsTakenFor(name)
+    const rec = this.get(name)
+    if (!taken?.change || !rec?.asset?.tool) return
+    const field = this.promptOf(rec.asset.tool, rec.asset.kind)
+    let first: string | undefined
+    const words = mentionsSaid(valuesOf(rec)[field], (mention) => {
+      const its = mentionRoleOf(mention).kind === "reference" && baseOf(mention) === taken.clips[0] && !framePointOf(mention)
+      return its && (first ??= mention) === mention ? `${taken.change}:${mention}` : mention
+    })
+    void this.save(rec.localName)
+    this.setFields(rec.localName, { [field]: words })
+  }
+
+  /** A box of `action`'s tool beside `name`, on its take `number` alone: filled in, nothing rendered, one step to undo. It opens, as it's what comes next. */
+  makeFromTake(name: string, number: number | undefined, action: TakeAction) {
+    const rec = this.get(name)
+    if (!rec?.asset) return
+    const from = rec.localName
+    // A Character is meant by its name, whichever of its sheets is shown.
+    const take = number === undefined || rec.asset.fields?.character ? `<${from}>` : `<${from}.${number}>`
+    const made = this.placeBeside(from, action.tool, asName(`${from} ${action.label.toLowerCase()}`), takeIn(action.tool, action.field, take, action.sets))
+    if (made) this.ports.openHere(made)
+  }
+
+  /** A new video beside the Timeline `name`, with the model the newest video has, `seconds` long. Its name. */
+  addShot(name: string, seconds?: number): string | undefined {
+    const model = this.modelOf("video")
+    if (!model) return void this.here("No model for videos is installed")
+    const tool = asKind(model, "video")
+    const lasts = tool.fields.find((field) => field.role === "duration")
+    return this.placeBeside(name, tool, "Shot", seconds && lasts ? { [lasts.field]: seconds } : {})
+  }
+
+  /** What the box of a step back is called now; none if it's gone. */
+  nameAt({ path, box }: Step): string | undefined {
+    const known = box && this.getById(box as NodeId)?.localName
+    if (known && this.idOf(known) === box) return known
+    const called = decodeURIComponent(path.split("/nodes/")[1] ?? "")
+    return called && this.get(called) ? called : undefined
+  }
+
+  /** Where the Timeline that's open is now. */
+  timelineAt: (() => TimelinePlace) | undefined
+  /** How each box was as Focus left it: gone back to, it's so again. */
+  private leftIn = new Map<NodeId, { ui: Partial<NodeUiState>; viewed?: number; newer?: boolean; draft?: string; newest: number }>()
+
+  /** Focus leaves box `name`: how it is, for whoever comes back. */
+  leaves(name: string) {
+    const rec = this.get(name)
+    if (!rec) return
+    const { viewed, newer, hereWords, focusTab, characterLook, characterDraft, characterPreview, characterSheet } = rec.ui
+    const writing = Boolean(hereWords) && !watched(rec)
+    this.leftIn.set(rec.id, { ui: { focusTab, characterLook, characterDraft, characterPreview, characterSheet }, viewed, newer, newest: newestOf(rec), draft: writing ? (this.draftTakes.get(rec.id)?.activeDraftId ?? "") : undefined })
+    if (isEdit(rec.asset) && this.timelineAt) this.patchUiById(rec.id, { leftAt: this.timelineAt() })
+  }
+
+  /** Box `name`, just opened, is as it was left: the take that was looked at, or the draft that was written. A take made since is the newer thing to see. */
+  asLeft(name: string) {
+    const rec = this.get(name)
+    const left = rec && this.leftIn.get(rec.id)
+    if (!rec || !left) return
+    const since = newestOf(rec) > left.newest
+    const { focusTab, characterLook } = left.ui
+    this.patchUiById(rec.id, since ? { focusTab, characterLook } : left.ui)
+    if (since) return
+    if (left.draft !== undefined) {
+      if (left.draft && this.draftTakes.get(rec.id)?.drafts.some(({ id }) => id === left.draft)) this.selectDraftTake(rec.localName, left.draft)
+      else this.openDraft(rec.localName)
+    } else if (left.viewed !== undefined && rec.asset?.prefixes?.some(({ number }) => number === left.viewed)) {
+      this.view(rec.localName, left.viewed)
+      if (left.newer) this.patchUiById(rec.id, { newer: true })
     }
   }
 
-  /** `editor` goes on clip `id` right after the tool that was picked, which only makes new videos: a step of its own, so Undo gives back the one picked.
-   *  Not where the words mention another clip too: that one may be what's meant, or a reference for something new. `picked`: the first step's note. */
-  private changesClip(id: NodeId, editor: Tool, picked: number) {
-    const name = this.nameOfId(id)
-    const own = name && this.clipEditorOf(name)
-    if (!own) return
-    let note = 0
-    const edit = this.setTool(name, editor.id, () => removePast(note))
-    if (!edit) return
-    dismiss(picked)
-    const [label, first] = [modelLabel(editor), own.first]
-    note = this.offer(edit, first ? `${label} changes your clip's first ${first} s` : `This changes your clip, so it's ${label}`)
-  }
-
-  /** What changes the one clip that `name` mentions, where its own tool only makes a new video from it, and how much of the clip that takes if not all of
-   *  it. Null: it mentions none, or several. */
-  clipEditorOf(name: string): { tool: Tool; first?: number } | null {
-    const rec = this.get(name)
-    if (!rec?.asset?.tool) return null
-    const { isVideo, editor: tool } = this.clipsFor(rec, lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind))
-    if (!tool) return null
-    const words = valuesOf(rec)[this.promptOf(rec.asset.tool, rec.asset.kind)]
-    const clips = (["edit", "reference"] as const).flatMap((role) => clipsIn(words, role, isVideo))
-    return new Set(clips.map(baseOf)).size === 1 ? { tool, first: this.firstOf(tool, clips[0], name) } : null
-  }
-
-  /** How many seconds `editor` takes of `clip`, mentioned in box `name`, where that's not all of it. */
-  private firstOf(editor: Tool, clip: string, name: string): number | undefined {
-    const most = editor.fields.find((field) => field.field === "duration_s")?.max
-    const range = rangeOf(clip)
-    const whole = this.fileOf(clip, name)?.duration_ms
-    const to = range?.to !== undefined ? range.to / FPS : whole && whole / 1000
-    return most && to && to - (range?.from ?? 0) / FPS > most + 0.5 ? most : undefined
-  }
-
-  private madeFrom(from: string, asset: Asset, tool: Tool) {
+  /** A box of `tool` beside box `from`, called `called` or near it: its name. */
+  private placeBeside(from: string, tool: Tool, called: string, fields: Record<string, unknown> = {}): string | undefined {
     const pose = this.poseOf(from)
     const project = this.projectId
     if (!pose || !project) return
-    const starting = { ...startingFields(tool), node_kind: tool.makes }
-    const linked = startsFrom(tool, asset.kind, starting, `<${from}>`, true)
-    const fields = { ...starting, ...linked }
     const row: Asset = {
       name: "",
       standing: "missing",
@@ -4427,66 +4758,25 @@ export class CanvasStore {
       versions: 0,
       last_number: 0,
       status: "",
-      fields,
+      fields: { ...startingFields(tool), ...fields, node_kind: tool.makes },
       chosen: [],
     }
-    const tempRec = { asset: row } as NodeRecord
-    const bounded = clampCardBox({
-      x: Math.round(pose.x + pose.w + GAP_BESIDE),
-      y: Math.round(pose.y),
-      w: widthFor(tempRec),
-    })
-    const at = { x: bounded.x, y: bounded.y }
+    const bounded = clampCardBox({ x: Math.round(pose.x + pose.w + GAP_BESIDE), y: Math.round(pose.y), w: widthFor({ asset: row } as NodeRecord) })
     const once = `asset-${crypto.randomUUID()}`
-    const source = this.idOf(from)!
-    let reads: { name?: string } | undefined
-    const name = this.place(
-      asName(tool.name || tool.label),
+    return this.place(
+      called,
       { asset: row },
-      at,
+      { x: bounded.x, y: bounded.y },
       (clear, write, pushes, fields) =>
-        this.client.newAsset(
-          project,
-          once,
-          {
-            tool: tool.id,
-            name: asName(tool.name || tool.label),
-            fields,
-            kind: tool.makes,
-            reads: (reads ??= { name: this.getById(source)?.serverName ?? undefined }).name,
-            at: clear,
-            moves: pushes.moves,
-            placed: pushes.placed,
-          },
-          write,
-        ),
-      (error) => this.note(`Couldn't make a box from ${from}`, error),
+        this.client.newAsset(project, once, { tool: tool.id, name: called, fields, kind: tool.makes, at: clear, moves: pushes.moves, placed: pushes.placed }, write),
+      (error) => this.here(`Couldn't make a box from ${from}`, error, from),
     )
-    if (this.focusedName.get()) this.note(`Made ${name} from ${from}`)
-    else this.ports.openHere(name)
   }
 
-  takeToolOff(name: string) {
-    const rec = this.get(name)
-    if (!rec?.asset) return
-    const key = rec.localName
-    this.setDrafts(rec.id, EMPTY_NODE_DRAFTS, [])
-    void this.keepDrafts(rec.id)
-    void this.save(key)
-    const before = rec.asset.tool ?? ""
-    const known = lookupTool(this.tools.get(), before, rec.asset.kind)
-    const word = known ? toolName(known) : isAutoTool(before) ? "Auto" : "the tool"
-    const words = holdsPictures(rec.asset)
-      ? "Its images stay."
-      : `It's still ${indefiniteArticle(rec.asset.kind)} ${rec.asset.kind} box.`
-    this.retool(rec.id, key, comingOff(rec.asset, valuesOf(rec), known), `Took ${word} off ${name}. ${words}`)
-  }
-
-  private retool(id: NodeId, key: string, step: ToolStep, said: string): number {
-    const edit = this.stepNode(key, said)
+  private retool(id: NodeId, key: string, step: ToolStep, words: string): void {
+    const edit = this.stepNode(key, words)
     const touched = new Set([...Object.keys(step.fields), ...Object.keys(step.row.fields ?? {})])
     const pruneTyped = this.pruneTouchedFields(id, touched)
-    let note = 0
     this.patch(
       key,
       step.row,
@@ -4496,15 +4786,11 @@ export class CanvasStore {
       {
         done: (answer) => {
           pruneTyped()
-          answer.warnings?.forEach((line) => this.note(line))
+          this.warn(key, answer.warnings)
         },
-        refused: () => removePast(note),
       },
     )
-    if (!step.row.tool) this.patchUiById(id, { hereWords: undefined })
     this.reshape(key)
-    note = this.offer(edit, said)
-    return note
   }
 
   pin(name: string, number: number, edit?: string) {
@@ -4528,16 +4814,13 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec) return
     const key = rec.localName
-    const words = `${on ? "Starred" : "Unstarred"} ${key}`
-    const edit = this.stepNode(key, words)
-    const note = this.offer(edit, words)
+    const edit = this.stepNode(key, `${on ? "Starred" : "Unstarred"} ${key}`)
     this.patch(
       key,
       { starred: on },
       { fields: { starred: on || null } },
       on ? "star" : "unstar",
       edit,
-      { refused: () => removePast(note) },
     )
   }
 
@@ -4588,71 +4871,6 @@ export class CanvasStore {
       `mark ${asset.noun} ${number} as seen on`,
       undefined,
     )
-  }
-
-  private sayLater(id: NodeId, name: string, takeId: string | undefined, number: number, sha256?: string) {
-    this.landedNow.push({ id, name, takeId, number, sha256 })
-    clearTimeout(this.landedTimer)
-    this.landedTimer = (typeof window !== "undefined" ? window.setTimeout : setTimeout)(
-      () => void this.sayLanded(),
-      LANDED_MS,
-    ) as unknown as number
-  }
-
-  private lookedAt(name: string, number: number): boolean {
-    const rec = this.get(name)
-    if (!rec || this.focusedName.get() !== rec.localName) return false
-    if (!this.chatOf(name)) return shownOf(rec)?.number === number
-    const turns = turnsOf(rec)
-    return branch(turns, endOf(turns, rec.ui.chat)).turns.some((turn) => turn.number === number)
-  }
-
-  private async sayLanded() {
-    const landed = this.landedNow.splice(0)
-    const read = await Promise.all(landed.map(async (one) => ({ one, remarks: await this.remarksOn(one) })))
-    // As it is once they're read: a box can be gone by then, or its take looked at.
-    const told = read.filter(({ one: { id, number } }) => {
-      const rec = this.getById(id)
-      return Boolean(rec && !this.lookedAt(rec.localName, number))
-    })
-    for (const { one, remarks } of told) if (remarks.length) this.sayReady(one, remarks)
-    const plain = told.filter(({ remarks }) => !remarks.length).map(({ one }) => one)
-    if (plain.length === 1) return this.sayReady(plain[0])
-    if (!plain.length) return
-    this.note(`${plain.length} renders are ready: ${[...new Set(plain.map((one) => this.landedIn(one)))].join(", ")}`, undefined, { action: this.viewOf(plain[0]) })
-  }
-
-  private landedIn({ id, name }: Landed): string {
-    return this.getById(id)?.localName ?? name
-  }
-
-  /** What the take's tool told the person (`req.warn`). What its run says for developers stays with the run. */
-  private async remarksOn({ id, takeId, number }: Landed): Promise<string[]> {
-    const take = this.getById(id)?.asset?.prefixes?.find((held) => (takeId ? held.id === takeId : held.number === number))
-    if (!this.projectId || !take?.said?.length || !take.run) return []
-    const run = await this.client.run({ project: this.projectId, run: take.run }).catch(() => undefined)
-    return (run?.adjustments ?? []).filter((said) => said.kind === "warn" && said.source === "handler").map((said) => said.reason)
-  }
-
-  private viewOf(one: Landed) {
-    return {
-      label: "View",
-      run: () => {
-        const target = this.landedIn(one)
-        this.ports.openHere(target)
-        this.pickTake(target, this.get(target)?.asset?.prefixes?.find((held) => one.takeId && held.id === one.takeId)?.number ?? one.number)
-      },
-    }
-  }
-
-  private sayReady(one: Landed, remarks: string[] = []) {
-    const target = this.landedIn(one)
-    const noun = this.get(target)?.asset?.noun ?? "take"
-    const offer = { action: this.viewOf(one), picture: one.sha256 && this.projectId ? { project: this.projectId, sha256: one.sha256 } : undefined }
-    if (!remarks.length) return void this.note(`${noun.charAt(0).toUpperCase()}${noun.slice(1)} ${one.number} of ${target} is ready`, undefined, offer)
-    // A note is one line, cut short at its end: what was said comes first. Opened, it says all.
-    const [first, ...rest] = remarks
-    this.note(`${first} (${target}, ${noun} ${one.number}${rest.length ? `, and ${rest.length} more` : ""})`, undefined, { ...offer, remedy: rest.join(" ") || undefined })
   }
 
   /** Cancels are never held up by an upload, and a render that waits for one is never sent. */
@@ -4752,7 +4970,7 @@ export class CanvasStore {
       changes: [],
       atOnce: true,
       send: (served, write) => this.client.asWritten(this.projectId!, served, write.once),
-      refused: (error) => this.note(`Couldn't render ${name}`, error),
+      refused: (error) => this.here(`Couldn't render ${name}`, error, name),
     })
   }
 
@@ -4765,7 +4983,7 @@ export class CanvasStore {
       changes: [],
       atOnce: true,
       send: (served, write) => this.client.agreeToDownloads(this.projectId!, served, shown, budget, write.once),
-      refused: (error) => this.note(`Couldn't go on with ${name}`, error),
+      refused: (error) => this.here(`Couldn't go on with ${name}`, error, name),
     })
   }
 
@@ -4781,10 +4999,7 @@ export class CanvasStore {
         isRenderAsked(rec) ||
         (rec.run && !settled(rec.run)),
     )
-    const asked = this.chatOf(name) ? turnsOf(rec).filter((turn) => turn.live).at(-1) : undefined
-    const canceledLook = rec.asset?.fields?.character
-      ? (takingOf(rec)[0]?.characterLook ?? takeScope(rec).look?.id ?? "default")
-      : undefined
+    const going = [...takingOf(rec), ...(rec.asset?.prefixes ?? []).flatMap((take) => take.upscaling ?? [])]
     const priorRun = rec.run && !settled(rec.run) && !rec.run.cancel_requested ? rec.run : undefined
     const optimisticRun = priorRun ? { ...priorRun, cancel_requested: true } : undefined
     if (optimisticRun) this.runs.set(optimisticRun.number, optimisticRun)
@@ -4820,16 +5035,9 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({ ...cur, render: clearCancelingOverlay(cur.render) }))
         }
         this.readAfter([id])
-        const currentName = this.getById(id)?.localName ?? name
-        this.note(`Canceled ${name}'s render`, undefined, {
-          action: {
-            label: "Undo",
-            run: () =>
-              asked
-                ? this.askAgain(currentName, asked)
-                : this.run(currentName, canceledLook ? { characterLook: canceledLook, take: newTakeId() } : undefined),
-          },
-        })
+        // The box's own render is asked for again by its button, another tool's in its panel, as it was typed.
+        const now = this.getById(id)
+        if (now) for (const { with: made } of going) if (made) this.typeAgain(now, made.tool, made.fields)
       },
       refused: (error) => {
         const current = this.getById(id)
@@ -4843,7 +5051,7 @@ export class CanvasStore {
           render: clearCancelingOverlay(cur.render),
           ...(restoreRun && priorRun ? { run: priorRun } : {}),
         }))
-        this.note(`Couldn't cancel ${name}`, error)
+        this.here(`Couldn't cancel ${name}`, error, name)
       },
     })
   }
@@ -4890,10 +5098,13 @@ export class CanvasStore {
     this.typedFrom.delete(id)
     this.unsaid.delete(id)
     for (const saying of this.sayings) if (saying.id === id) this.sayings.delete(saying)
+    this.asking.set(new Map([...this.asking.get()].filter(([, saying]) => saying.id !== id)))
     for (const key of this.owed.keys()) if (key.startsWith(`${id} `)) this.owed.delete(key)
     this.aims.delete(id)
-    this.setDrafts(id, EMPTY_NODE_DRAFTS, [])
-    this.applyingDraftSnapshot.delete(id)
+    this.draftTakes.delete(id)
+    for (const [take, asked] of this.askedWith) if (asked.box === id) this.askedWith.delete(take)
+    this.visits.delete(id)
+    this.unanswered.delete(id)
     this.versionInputsCache.delete(id)
     this.versionFetchInFlight.delete(id)
     this.draftsHeld.delete(id)
@@ -4903,7 +5114,6 @@ export class CanvasStore {
     this.pulling?.shown.delete(id)
     if (this.pulling?.id === id) this.pulling = null
     if (this.typing?.id === id) this.typing = null
-    if (this.hotId === id) this.hotId = null
     clearTimeout(this.gliding.get(id))
     this.gliding.delete(id)
     clearTimeout(this.pauses.get(id))
@@ -4926,7 +5136,6 @@ export class CanvasStore {
     forgetTriggers(this, localName)
     this.landings.delete(localName)
     if (this.menu.get()?.name === localName) this.menu.set(null)
-    if (this.landedNow.length) this.landedNow = this.landedNow.filter((item) => item.id !== id)
     if (this.focusing === localName) this.focusing = null
     if (this.writeOnOpen === localName) this.writeOnOpen = null
   }
@@ -4986,7 +5195,6 @@ export class CanvasStore {
     renameTriggers(this, from, to)
     const menu = this.menu.get()
     if (menu?.name === from) this.menu.set({ ...menu, name: to })
-    for (const item of this.landedNow) if (item.id === id) item.name = to
     if (this.focusing === from) this.focusing = to
     if (this.writeOnOpen === from) this.writeOnOpen = to
     if (this.landings.delete(from)) this.landings.add(to)
@@ -4997,28 +5205,6 @@ export class CanvasStore {
       this.serverRows!.set(to, row)
     }
 
-    // Retarget attached child notes via stable `attachedHostId` (zero stale name leakage!)
-    const fromKey = nameKey(from)
-    for (const child of this.activeRecords()) {
-      if (child.ui.attachedHostId === id || (child.ui.attachedTo && nameKey(child.ui.attachedTo) === fromKey && !child.ui.attachedHostId)) {
-        const retargetCard = (c: Card): Card =>
-          c.attached_to && nameKey(c.attached_to) === fromKey ? { ...c, attached_to: to } : c
-        const nextPose: PoseOverlay =
-          child.pose.kind === "synced"
-            ? { kind: "synced", card: retargetCard(child.pose.card) }
-            : child.pose.kind === "dragging"
-              ? { kind: "dragging", origin: retargetCard(child.pose.origin), current: retargetCard(child.pose.current) }
-              : { ...child.pose, target: retargetCard(child.pose.target) }
-        this.commitRecord({
-          ...child,
-          pose: nextPose,
-          ui: { ...child.ui, attachedHostId: id, attachedTo: to },
-        })
-        const childRow = this.serverRows?.get(child.localName)
-        if (childRow) this.serverRows!.set(child.localName, retargetCard(childRow))
-        this.notify(child.localName)
-      }
-    }
 
     if (this.inPlace?.name === from) {
       this.inPlace.name = to
@@ -5050,6 +5236,8 @@ export class CanvasStore {
       if (field in { ...draftsOf(rec), ...sent } || !same(rec.asset?.fields?.[field], rec.serverAsset?.fields?.[field])) return
     }
     if (rec.overlay.kind === "creating" || (sent && field in sent)) return
+    const raw = rec.serverAsset && (this.rawOf.get(rec.serverAsset) ?? rec.serverAsset)
+    if (raw && this.shownRow(raw, id, this.openIn(rec)).own) return
     // Those of the row that's shown: newer ones may have come with a row that's held back, as during a rename.
     const heads = rec.serverHeads
     if (!heads?.length) return
@@ -5246,16 +5434,17 @@ export class CanvasStore {
           this.reshape(this.getById(id)!.localName)
         })
       }
-      if (this.keptDrafts(id).some(({ fields }) => !same(all(fields), fields))) {
-        const takes = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
-        const said = (draft: DraftTake) => ({ ...draft, fields: all(draft.fields) })
-        this.setDrafts(id, { ...takes, drafts: takes.drafts.map(said) }, (this.sentDrafts.get(id) ?? []).map(said))
-        for (const sent of this.heldDrafts(id).owed) if (sent.draft) sent.draft = { ...sent.draft, fields: all(sent.draft.fields) as Draft["fields"] }
+      const drafts = this.draftTakes.get(id)
+      const changed = drafts?.drafts.filter(({ fields }) => !same(all(fields), fields)).map((draft) => ({ ...draft, fields: all(draft.fields) }))
+      if (drafts && changed?.length) {
+        this.draftTakes.set(id, { ...drafts, drafts: drafts.drafts.map((draft) => changed.find((one) => one.id === draft.id) ?? draft) })
         then.push(() => {
-          void this.keepDrafts(id)
-          this.notify(this.getById(id)!.localName)
+          // The one that shows is said with its box's words.
+          for (const draft of changed) if (draft.id !== this.getById(id)?.says) void this.putDraft(id, draft)
+          this.updateRecord(id, (cur) => ({ ...cur }))
         })
       }
+      for (const [take, asked] of this.askedWith) if (asked.box === id) this.askedWith.set(take, { ...asked, draft: { ...asked.draft, fields: all(asked.draft.fields) } })
       const { waiting, chat } = this.getById(id)!.ui
       const asked = chat?.sent?.map((one) => ({ ...one, asked: { ...one.asked, text: one.asked.text && String(change(one.asked.text) ?? "") } }))
       const line = chat?.line?.map((one) => ({ ...one, text: String(change(one.text) ?? "") }))
@@ -5269,6 +5458,7 @@ export class CanvasStore {
       }
       for (const left of this.unsaid.get(id)?.values() ?? []) left.full = change(left.full)
       for (const saying of this.sayings) if (saying.id === id) Object.assign(saying, { fields: all(saying.fields), drawn: all(saying.drawn) })
+      if ([...this.asking.get().values()].some((saying) => saying.id === id)) this.asking.set(new Map(this.asking.get()))
     }
     renamed()
     for (const keep of then) keep()
@@ -5283,9 +5473,9 @@ export class CanvasStore {
   }
 
   /** `fields` of box `id` are on their way as `body`: a page that closes names that save. */
-  private sentAs(id: NodeId, served: string, body: AssetPatch, fields: AssetPatch["fields"], action?: string) {
+  private sentAs(id: NodeId, served: string, to: string | null, body: AssetPatch, fields: AssetPatch["fields"], action?: string) {
     const from = this.typedFrom.get(id)
-    const by = action && saveKey(this.projectId!, served, body, action)
+    const by = action && saveKey(this.projectId!, served, to, body, action)
     for (const field of Object.keys(fields ?? {})) if (from?.has(field)) from.get(field)!.by = by
   }
 
@@ -5404,8 +5594,9 @@ export class CanvasStore {
     const body = again?.body ?? (words?.after && !lasts(words) ? alone(words) : words)
     const was = this.lastWords.get(id)
     const name = again?.name ?? rec?.serverName ?? rec?.localName
-    if (body && name && was?.name === name && (!again || was.action === again.action) && JSON.stringify(was.body) === JSON.stringify(body)) return
-    const word = body && name ? { box: id, name, body, action: again?.action ?? crypto.randomUUID(), at: Date.now() } : null
+    if (body && name && was?.name === name && (was.draft ?? null) === this.openIn(rec) && (!again || was.action === again.action) && JSON.stringify(was.body) === JSON.stringify(body)) return
+    const draft = this.openIn(rec)
+    const word: LastWord | null = body && name ? { box: id, name, ...(draft !== null && { draft }), body, action: again?.action ?? crypto.randomUUID(), at: Date.now() } : null
     if (word) this.lastWords.set(id, word)
     else this.lastWords.delete(id)
     if (word || was) keepLastWord(project, word && plainProject(project) ? word : null, was?.action)
@@ -5416,19 +5607,27 @@ export class CanvasStore {
     if (!project || this.gone) return
     this.gone = true
     for (const id of new Set([...this.lastWords.keys(), ...this.byLocalName.values()])) this.keepWords(id)
-    for (const word of this.lastWords.values()) {
-      void this.client.patchAsset(project, word.name, word.body, { keepalive: lasts(word.body), action: word.action }).catch(() => {})
+    for (const word of [...this.leftWords, ...this.lastWords.values()]) {
+      void this.sendWords(word.name, word.draft ?? null, word.body, { keepalive: lasts(word.body), action: word.action }).catch(() => {})
     }
     for (const [id, held] of this.draftsHeld) {
       const name = this.getById(id)?.serverName
       if (!name) continue
-      // Each as it is by now, once, and none as the active one: the box may never get that one's words. Its words show which one it is.
-      for (const owed of new Set(held.owed.map((sent) => sent.id))) {
-        const draft = this.keptDrafts(id).find((one) => one.id === owed)
-        const body = draft ? this.sayableDraft(id, asKept(draft, false)) : null
-        void this.client.putDraft(project, name, owed, body, { keepalive: lasts(body) }).catch(() => {})
+      // One that Calcifer hasn't heard of goes whole, as it is by now.
+      for (const draft of this.draftTakes.get(id)?.drafts ?? []) {
+        if (!held.owed.has(draft.id) || held.heard.some((said) => said.id === draft.id)) continue
+        const body = this.sayableDraft(id, asKept(draft, false))
+        void this.client.putDraft(project, name, draft.id, body, { keepalive: lasts(body) }).catch(() => {})
       }
+      for (const draft of held.deleted) void this.client.putDraft(project, name, draft, null, { keepalive: true }).catch(() => {})
     }
+  }
+
+  /** What was typed in a draft that was left goes on being kept until it's answered. */
+  private keepLeft(word: LastWord, on: boolean) {
+    if (on) this.leftWords.add(word)
+    else if (!this.leftWords.delete(word)) return
+    if (this.projectId) keepLastWord(this.projectId, on && plainProject(this.projectId) ? word : null, word.action)
   }
 
   private sendLastWords() {
@@ -5436,12 +5635,12 @@ export class CanvasStore {
     if (!project) return
     for (const word of lastWordsOf(project)) {
       this.outbox.add({
-        send: (once) => this.client.patchAsset(project, word.name, word.body, { once, action: word.action }),
+        send: (once) => this.sendWords(word.name, word.draft ?? null, word.body, { once, action: word.action }),
         done: () => keepLastWord(project, null, word.action),
         refused: (error) => {
           keepLastWord(project, null, word.action)
           // Its Copy has the words: nothing else does any more.
-          this.note(`Couldn't save what you typed in ${word.name}`, error, { copy: Object.values(word.body.typed?.to ?? {}).join("\n") || undefined })
+          this.here(`Couldn't save what you typed in ${word.name}`, error, word.name, Object.values(word.body.typed?.to ?? {}).join("\n") || undefined)
         },
       })
     }
@@ -5468,7 +5667,7 @@ export class CanvasStore {
     if (typed && this.typing?.id === id && this.typing.fields === said && this.history.latest(scope)?.edit === this.typing.edit) {
       return this.typing.edit
     }
-    const edit = this.stepNode(key, `Set ${this.fieldLabels(fields)} on ${key}`)
+    const edit = this.stepNode(key, `Set ${this.fieldLabels(fields)} on ${key}`, undefined, typed)
     this.typing = typed ? { id, fields: said, edit } : null
     return edit
   }
@@ -5490,7 +5689,7 @@ export class CanvasStore {
       fields,
       baseRev: rec.serverAsset?.etag ?? null,
     })
-    if (!this.applyingDraftSnapshot.has(id) && Object.keys(fields).some((field) => !BOX_LEVEL_FIELDS.has(field))) {
+    if (Object.keys(fields).some((field) => !BOX_LEVEL_FIELDS.has(field))) {
       this.syncActiveDraftFromLive(id)
     }
     this.keepWords(id)
@@ -5515,46 +5714,73 @@ export class CanvasStore {
     let fields: Record<string, unknown> | undefined
     let asked: AssetPatch
     let sent: Record<string, unknown>
+    let went = false
     let now: Pick<AssetPatched, "fields" | "heads"> | undefined
-    const answered = () => {
+    // Where it was typed: another draft may show by the time it goes, or is answered.
+    const to = this.openIn(this.getById(id))
+    const visit = this.visits.get(id)
+    const left = () => this.visits.get(id) !== visit
+    const make = () => {
+      if (fields) return
+      const cur = this.getById(id)
+      fields = read()
+      asked = this.body(id, fields, what === undefined ? undefined : cur)
+      const unsaid = this.unsaid.get(id)
+      sent = Object.fromEntries(Object.entries(fields).map(([field, value]) => [field, unsaid?.has(field) ? unsaid.get(field)!.sent : value]))
+    }
+    let word: LastWord | undefined
+    const leave = () => {
+      make()
+      const rec = this.getById(id)
+      if (!opts.typed || !rec || !saysAny(asked)) return
+      word ??= { box: id, name: rec.serverName ?? rec.localName, ...(to !== null && { draft: to }), body: asked, action: crypto.randomUUID(), at: Date.now() }
+      this.keepLeft(word, true)
+    }
+    const open = this.unanswered.get(id) ?? new Set()
+    this.unanswered.set(id, open.add(leave))
+    this.owe(id, to)
+    const answered = (answer?: Patched | null, at?: number) => {
+      open.delete(leave)
+      this.answered(id, to, answer, at)
+      if (word) this.keepLeft(word, false)
+      if (left()) return
       this.going.delete(id)
       this.newest.set(id, Object.fromEntries(Object.entries(this.newest.get(id) ?? {}).filter(([, by]) => by !== read)))
     }
     const promise = new Promise<boolean>((settledPromise) => {
-      this.act<AssetPatched | null>(id, {
+      this.act<Patched | null>(id, {
         ...turn,
         send: async (served, write) => {
-          if (!fields) {
-            const cur = this.getById(id)
-            fields = read()
-            asked = this.body(id, fields, what === undefined ? undefined : cur)
-            const left = this.unsaid.get(id)
-            sent = Object.fromEntries(Object.entries(fields).map(([field, value]) => [field, left?.has(field) ? left.get(field)!.sent : value]))
-            this.sentAs(id, served, asked, sent, write.action)
+          const cur = this.getById(id)
+          make()
+          if (!left() && !went) {
+            this.sentAs(id, served, to, asked, sent, write.action)
             if (opts.typed && write.action && saysAny(asked)) this.going.set(id, { name: served, body: asked, action: write.action, said: { ...fields, ...sentFieldsOf(cur) } })
             this.keepWords(id)
           }
+          went = true
           if (!saysAny(asked)) return null
+          if (opts.typed && write.action) word = { box: id, name: served, ...(to !== null && { draft: to }), body: asked, action: write.action, at: Date.now() }
           try {
-            return await this.client.patchAsset(
-              this.projectId!,
-              served,
-              asked,
-              opts.going ? { ...write, keepalive: lasts(asked) } : write,
-            )
+            return await this.sendWords(served, to, asked, opts.going ? { ...write, keepalive: lasts(asked) } : write)
           } catch (error) {
             // One write goes at a time, so the box as it is now has all that was saved. What's typed goes onto that: what it was typed on may be gone.
-            if (asked.typed && error instanceof ApiError && error.status === 409) {
-              now = await this.client.readAssets(this.projectId!, [served], write.once).then(({ found, heads }) => found[0] && { fields: found[0].fields, heads }, () => undefined)
+            if (asked.typed && error instanceof ApiError && error.status === 409 && !left()) {
+              now = await this.client.readAssets(this.projectId!, [served], write.once).then(({ found, heads }) => found[0] && { fields: this.shownRow(found[0], id, to).asset.fields, heads }, () => undefined)
             }
             throw error
           }
         },
         edit,
         done: (answer, at) => {
-          answered()
-          const left = this.unsaid.get(id)
-          const leaves = Object.keys(sent).some((field) => left?.has(field))
+          answered(answer, at)
+          if (left()) {
+            if (!answer || answer.etag === answer.was) this.history.unmade(edit)
+            this.readAfter([id])
+            return settledPromise(true)
+          }
+          const unsaid = this.unsaid.get(id)
+          const leaves = Object.keys(sent).some((field) => unsaid?.has(field))
           if (answer) this.typedAnswered(id, answer, sent, Boolean(opts.typed) || leaves)
           else for (const field of Object.keys(sent)) delete this.typedFrom.get(id)?.get(field)?.sent
           this.went(id, sent)
@@ -5564,14 +5790,21 @@ export class CanvasStore {
           } else this.silent.delete(edit)
           // With nothing to say nothing was sent: only the writes before it are to be read back.
           this.applyOverlayEvent(id, { type: "server_ack", op: "write", ackSeq: answer ? this.since(id, at) : -1, etag: answer?.etag })
-          for (const warning of answer?.warnings ?? []) this.note(warning)
+          this.warn(this.getById(id)?.localName, answer?.warnings)
           this.readAfter([id])
           this.keepWords(id)
           settledPromise(true)
         },
         refused: (error, at) => {
-          answered()
           const failed = fields ?? read()
+          const gone = this.isGone(id, to, error)
+          answered()
+          if (gone || left()) {
+            const cur = this.getById(id)
+            if (!gone && cur) this.here(`Couldn't ${what ?? `save ${cur.localName}`}`, error, cur.localName, copyOf(failed))
+            this.history.unmade(edit)
+            return settledPromise(gone)
+          }
           for (const field of Object.keys(failed)) this.unsaid.get(id)?.delete(field)
           const from = this.typedFrom.get(id)
           const cur = this.getById(id)
@@ -5588,7 +5821,7 @@ export class CanvasStore {
               fallbackSeq: this.since(id, at),
             })
             if (now) this.typedAnswered(id, now, Object.fromEntries(from ?? []))
-            this.note(`Couldn't ${what ?? `save ${cur.localName}`}`, error)
+            this.here(`Couldn't ${what ?? `save ${cur.localName}`}`, error, cur.localName)
           }
           this.keepWords(id)
           this.history.unmade(edit)
@@ -5596,6 +5829,7 @@ export class CanvasStore {
           settledPromise(false)
         },
         gone: () => {
+          answered()
           this.history.forget(edit)
           settledPromise(true)
         },
@@ -5626,12 +5860,12 @@ export class CanvasStore {
   }
 
   /** Saves `fields` of box `name`, in its turn. What each was `drawn` from is what this changed: that goes onto the newest there is of it here by
-   *  then, a save of what it names (`oweNames`) included. One without goes whole. */
-  patchInTurn(name: string, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}): Promise<AssetPatched> {
+   *  then, a save of what it names (`oweNames`) included. One without goes whole. It's part of `step`, if that's given. */
+  patchInTurn(name: string, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}, step?: string): Promise<AssetPatched> {
     const rec = this.get(name)
     if (!rec) return Promise.reject(new Error(`Unknown box ${name}`))
     const { id } = rec
-    const edit = this.stepNode(rec.localName, `Set ${this.fieldLabels(fields)} on ${rec.localName}`)
+    const edit = step ?? this.stepNode(rec.localName, `Set ${this.fieldLabels(fields)} on ${rec.localName}`)
     const saying = this.saying(id, fields, drawn)
     let asked: AssetPatch | undefined
     const drawnOn = (field: string) => {
@@ -5656,13 +5890,19 @@ export class CanvasStore {
       this.act(id, {
         send: (served, write) => {
           asked ??= body()
-          this.sentAs(id, served, asked, asked.fields, write.action)
+          this.sentAs(id, served, null, asked, asked.fields, write.action)
           return this.client.patchAsset(this.projectId!, served, asked, write)
         },
         edit,
-        done: (answer) => {
+        done: (answer, at) => {
           this.typedAnswered(id, answer, asked!.fields, true)
           this.went(id, saying.fields)
+          if (sentFieldsOf(this.getById(id))) {
+            // They're shown until a row that has this save too.
+            const has = this.since(id, at)
+            this.changeWords(id, ({ seq, acked }) => ({ seq: Math.max(seq, has), acked: Math.max(acked ?? -1, has) }))
+            this.readAfter([id])
+          }
           done(answer)
         },
         refused: (error) => {
@@ -5701,8 +5941,8 @@ export class CanvasStore {
     return pruneTyped
   }
 
-  /** Puts `tool` on box `name`: the step it is, none if it has it already. `refused` runs if Calcifer doesn't take it. */
-  setTool(name: string, tool: string, refused?: () => void): string | undefined {
+  /** Puts `tool` on box `name`: the step it is, none if it has it already. */
+  setTool(name: string, tool: string): string | undefined {
     const rec = this.get(name)
     if (!rec?.asset) return
     const key = rec.localName
@@ -5720,7 +5960,7 @@ export class CanvasStore {
       for (const [field, value] of Object.entries(startingFields(toTool))) {
         if (currentFields[field] == null) sendFields[field] = value as JsonValue
       }
-      const moved = isAutoTool(tool) ? migratePromptField(currentFields, fromTool, toTool) : wordsMoved(currentFields, fromTool, toTool, this.clipsFor(rec, toTool))
+      const moved = migratePromptField(currentFields, fromTool, toTool)
       for (const [field, value] of Object.entries(moved)) {
         sendFields[field] = value as JsonValue
       }
@@ -5749,9 +5989,8 @@ export class CanvasStore {
       {
         done: (answer) => {
           pruneTyped()
-          answer.warnings?.forEach((line) => this.note(line))
+          this.warn(key, answer.warnings)
         },
-        refused,
       },
     )
     this.syncActiveDraftFromLive(rec.id)
@@ -5796,8 +6035,7 @@ export class CanvasStore {
       {
         done: (answer) => {
           pruneTyped()
-          answer.warnings?.forEach((line) => this.note(line))
-          this.note(`Pinned ${label} setup`)
+          this.warn(key, answer.warnings)
         },
       },
     )
@@ -5807,12 +6045,13 @@ export class CanvasStore {
 
   // ─── Names & Mentions ─────────────────────────────────────────────────────
 
-  namesLike(typed: string, besides: string): string[] {
-    return this.mentionable(typed, besides)
+  /** `tool`: the field is this one's, and not the box's model's. */
+  namesLike(typed: string, besides: string, tool?: Tool): string[] {
+    return this.mentionable(typed, besides, tool)
   }
 
-  private mentionable(typed: string, besides: string): string[] {
-    const slots = toolSlotsOf(this.toolFieldsOf(besides))
+  private mentionable(typed: string, besides: string, tool?: Tool): string[] {
+    const slots = toolSlotsOf(tool?.fields ?? this.toolFieldsOf(besides))
     const { role, rest } = splitRolePrefix(typed)
     const editMode = role.kind === "edit"
     const plate = slots.find(isEditPlate)
@@ -5826,6 +6065,17 @@ export class CanvasStore {
         const file = this.fileOf(role.raw, besides)
         return Boolean(file?.field === "video" && orbitOf(file))
       })()
+    const keywords = tool ? [] : this.keywordsOf(besides)
+    const asked = role.kind === "reference" || slotMode ? [] : keywords.filter((flow) => flow.keyword.toLowerCase() === (role.kind === "edit" ? "edit" : role.raw.toLowerCase()))
+    // `<Motion:last>` is a frame of a box called Motion.
+    const takes = (flow: (typeof keywords)[number], name: string) => flow.kinds.includes(this.wordKindOf(name, besides) ?? "") && mentionRoleOf(`${flow.keyword}:${name}`).kind !== "reference"
+    if (asked.length && !rest.includes(".") && !rest.includes(":")) {
+      const boxes = this.boxesLike(nameKey(rest), besides)
+      const own = !rest || SELF.startsWith(nameKey(rest)) ? numbersOf(this.get(besides)?.asset).slice(-1).map((number) => `${SELF}.${number}`) : []
+      const fit = asked.flatMap((flow) => [...boxes, ...own].filter((name) => takes(flow, name)).map((name) => `${flow.keyword}:${name}`))
+      // A picture marked to edit is no keyword, but any model reads it.
+      if (role.kind !== "edit" || fit.length) return fit
+    }
     if (role.kind === "slot" && !slotMode && !faceMode && !plainOrbit) return []
     const query = role.kind === "reference" || plainOrbit ? typed : rest
     const prefix = slotMode ? `${slotMentionPrefix(slotMode)}:` : editMode ? "Edit:" : ""
@@ -5943,7 +6193,13 @@ export class CanvasStore {
       if (slotPrefixMatch) prefixMatched.push(...matched, ...ownMatched)
       else secondary.push(...matched, ...ownMatched)
     }
-    return [...plain, ...prefixMatched, ...secondary]
+    for (const flow of keywords) {
+      const typed = Boolean(lowered && `${flow.keyword.toLowerCase()}:`.startsWith(lowered))
+      const fit = (typed ? allBoxes : boxes).filter((name) => takes(flow, name)).map((name) => `${flow.keyword}:${name}`)
+      if (typed) prefixMatched.unshift(...fit)
+      else secondary.unshift(...fit)
+    }
+    return [...new Set([...plain, ...prefixMatched, ...secondary])]
   }
 
   private boxesLike(key: string, besides: string): string[] {
@@ -6023,72 +6279,16 @@ export class CanvasStore {
     return () => void this.carets.delete(key)
   }
 
+  /** Names each of `names` in text `place` of `node`, where its caret last was. */
+  nameIn(node: string, place: string, names: string[]) {
+    for (const name of names) this.carets.get(`${node}:${place}`)?.(name)
+  }
+
   // ─── Drag Drop Targets ────────────────────────────────────────────────────
 
-  dropTargetAt(x: number, y: number, dragged: Element[]): DropTarget | null {
-    for (const el of document.elementsFromPoint(x, y)) {
-      if (dragged.some((held) => held.contains(el))) continue
-      const card = el.closest<HTMLElement>(".card[data-asset]")
-      if (!card) continue
-      const name = card.dataset.asset ?? ""
-      const rec = this.get(name)
-      const at = rec?.ui.here && el.closest("[data-drop-target]")
-      const part = at && this.dropTargets.get(at)
-      if (part) {
-        this.setHot(name)
-        this.overPart = at
-        return part
-      }
-      return this.targetFor(name)
-    }
-    const name = this.ports.canvasAt(x, y)
-    return name ? this.targetFor(name) : (this.setHot(null), null)
-  }
-
-  private targetFor(name: string): DropTarget | null {
-    const rec = this.get(name)
-    if (rec?.asset?.kind === "image" && (rec.asset.tool || rec.asset.fields?.character)) {
-      this.setHot(name)
-      return { over: () => {}, drop: (names) => this.takeInto(name, names) }
-    }
-    if (rec?.asset && holdsPictures(rec.asset) && !rec.asset.timeline && !madeHere(rec.asset.tool)) {
-      this.setHot(name)
-      return { over: () => {}, drop: (names) => this.mergeBoxes(name, names) }
-    }
-    if (rec && makes(rec) && faceOf(rec) === "edit") {
-      this.setHot(name)
-      return { over: () => {}, drop: (names) => this.takeInto(name, names) }
-    }
-    this.setHot(null)
-    return null
-  }
-
-  offered(x: number, y: number, names: string[], dragged: Element[]): { target: DropTarget | null; why: string | null } {
-    this.overPart = null
-    const target = this.dropTargetAt(x, y, dragged)
-    const why = target?.whyNot?.(names) ?? null
-    const el = why ? this.overPart : null
-    const now = this.refusing.get()
-    if (now?.el !== el || now?.why !== why) this.refusing.set(el && why ? { el, why } : null)
-    if (why) this.setHot(null)
-    return { target, why }
-  }
-
-  private mergeBoxes(target: string, names: string[]) {
-    const kind = this.get(target)?.asset?.kind
-    const merging = names.filter((one) => one !== target)
-    const edit = this.step(`Merged ${merging.join(", ")} into ${target}`, [target, ...merging], undefined, SCOPE_CANVAS, undefined, true)
-    const merged: string[] = []
-    const rest: string[] = []
-    for (const name of merging) {
-      const rec = this.get(name)
-      const file = rec?.asset && rec.asset.kind === kind && !rec.asset.timeline && !rec.asset.fields?.character ? shownOf(rec) : undefined
-      if (file && !onlyHere(file.sha256) && this.joinVersion(target, file, file.sha256, name, edit)) merged.push(name)
-      else rest.push(name)
-    }
-    if (merged.length) this.remove(merged, { into: target, edit })
-    else this.history.forget(edit)
-    if (rest.length && this.get(target)?.asset?.tool) this.takeInto(target, rest)
+  /** The boxes that show a picture, by name. */
+  pictures(): string[] {
+    return [...this.activeRecords()].filter((rec) => rec.asset?.kind === "image" && !rec.asset.fields?.character && shownOf(rec)?.field === "image").map((rec) => rec.localName).sort()
   }
 
   takeInto(target: string, names: string[]) {
@@ -6101,11 +6301,11 @@ export class CanvasStore {
     const asText = (held: unknown) => [typeof held === "string" ? held.trimEnd() : "", ...tags].filter(Boolean).join(" ")
     const fields = fieldsOf(asset, this.tools.get())
     if (asset.timeline) {
-      const clips = asset.timeline.tracks[0]?.clips ?? []
+      const rows = rowsOf(asset.timeline)
       const taken = given.flatMap((name) => clipOf(this, name, asset.timeline?.fps ?? 24) ?? [])
-      if (taken.length < given.length) this.note("Only videos and images can go in an Edit for now")
+      if (taken.length < given.length) this.here("Only videos and images can go on a Timeline")
       if (!taken.length) return
-      void this.setFields(target, { timeline: wire([...clips, ...taken]) })
+      void this.setFields(target, cutFields(rows, rows.map((row, n) => (n === ownOf(rows) ? { ...row, clips: [...row.clips, ...taken] } : row)), this.valueOf(target, "aspect_ratio")))
       this.join(target)
       return
     }
@@ -6124,7 +6324,7 @@ export class CanvasStore {
     if (!slot) return
     const wrong = given.find((name) => slot.accept && this.kindOf(name, target) !== slot.accept)
     if (wrong) {
-      return void this.note(
+      return void this.here(
         `${slot.label} takes ${slot.accept === "image" ? "an image" : slot.accept === "video" ? "a video" : "audio"}, and ${wrong} isn't ${slot.accept === "audio" ? "audio" : "one"}`,
       )
     }
@@ -6134,17 +6334,9 @@ export class CanvasStore {
     })
   }
 
-  setHot(name: string | null, refused?: string) {
-    const nextId = name ? (this.byLocalName.get(name) ?? null) : null
-    if (this.hotId === nextId && (nextId ? this.getById(nextId)?.ui.refused === refused : true)) return
-    if (this.hotId) this.patchUiById(this.hotId, { hot: undefined, refused: undefined })
-    if (nextId) this.patchUiById(nextId, { hot: true, refused })
-    this.hotId = nextId
-  }
-
   // ─── Deleting ─────────────────────────────────────────────────────────────
 
-  remove(names: string[], merged?: { into: string; edit: string }) {
+  remove(names: string[]) {
     const going = names
       .flatMap((name) => {
         const rec = this.get(name)
@@ -6154,50 +6346,9 @@ export class CanvasStore {
       })
     if (!going.length) return
     const goingNames = going.map((r) => r.localName)
-    const readers = this.readers(goingNames)
-    const goingKeys = new Set(goingNames.map(nameKey))
-    const detachedByHost = new Map<NodeId, Array<{ noteId: NodeId; prevCard: Card }>>()
-    const detachedNoteNames: string[] = []
-    for (const host of going) {
-      const notes = this.attachedTo(host.localName).filter((note) => !goingKeys.has(nameKey(note)))
-      if (!notes.length) continue
-      const saved: Array<{ noteId: NodeId; prevCard: Card }> = []
-      for (const noteName of notes) {
-        const noteRec = this.get(noteName)
-        if (!noteRec) continue
-        saved.push({ noteId: noteRec.id, prevCard: { ...cardOfPose(noteRec.pose) } })
-        detachedNoteNames.push(noteName)
-      }
-      if (saved.length) detachedByHost.set(host.id, saved)
-    }
     const what = going.length === 1 ? goingNames[0] : `${going.length} boxes`
-    const edit = merged?.edit ?? this.step(`Deleted ${what}`, [...goingNames, ...detachedNoteNames])
+    const edit = this.step(`Deleted ${what}`, goingNames)
 
-    // Detach notes attached to deleted hosts cleanly in place (never deleting the note).
-    for (const saved of detachedByHost.values()) {
-      for (const { noteId, prevCard } of saved) {
-        const noteRec = this.getById(noteId)
-        if (!noteRec) continue
-        const detached = this.withMeta(prevCard, { attached_to: null, collapsed: prevCard.collapsed })
-        this.serverRows?.set(noteRec.localName, detached)
-        this.commitRecord({
-          ...noteRec,
-          pose: {
-            kind: "moving",
-            target: detached,
-            from: undefined,
-            baseCanvasSeq: this.canvasSeq,
-            edits: EMPTY_SET,
-            stage: "acked",
-            ackAt: performance.now(),
-          },
-          ui: { ...noteRec.ui, attachedHostId: undefined, attachedTo: undefined },
-        })
-        this.notify(noteRec.localName)
-      }
-    }
-
-    let note = 0
     for (const rec of going) {
       const id = rec.id
       const name = rec.localName
@@ -6206,7 +6357,6 @@ export class CanvasStore {
         localName: name,
         serverName,
         record: rec,
-        detachedNotes: detachedByHost.get(id) ?? [],
       }
       this.applyOverlayEvent(id, {
         type: "user_delete",
@@ -6245,19 +6395,14 @@ export class CanvasStore {
           }
           this.ports.readAgain([targetName], true)
           this.history.forget(edit)
-          removePast(note)
-          this.note(`Couldn't delete ${name}`, error)
+          this.here(`Couldn't delete ${name}`, error, name)
         },
       })
     }
-    const said = readers.length
-      ? ` ${readers.join(", ")} ${readers.length === 1 ? "uses" : "use"} it and ${readers.length === 1 ? "isn't" : "aren't"} approved yet.`
-      : ""
-    note = this.offer(edit, merged ? `${what} merged into ${merged.into}.${said}` : `Deleted ${what}.${said}`)
   }
 
   private restoreSnapshot(snapshot: GoneSnapshot, asCreating = false) {
-    const { record, localName, serverName, detachedNotes } = snapshot
+    const { record, localName, serverName } = snapshot
     const row = cardOfPose(record.pose)
     const collidingId = this.byLocalName.get(localName)
     if (collidingId && collidingId !== record.id) {
@@ -6283,29 +6428,6 @@ export class CanvasStore {
     this.commitRecord(restored)
     this.viewport?.upsertNodes(this.buildBoardNode(restored, row))
     this.notify(localName)
-    for (const { noteId, prevCard } of detachedNotes) {
-      const noteRec = this.getById(noteId)
-      if (!noteRec) continue
-      this.serverRows?.set(noteRec.localName, prevCard)
-      this.commitRecord({
-        ...noteRec,
-        pose: { kind: "synced", card: prevCard },
-        ui: {
-          ...noteRec.ui,
-          attachedTo: prevCard.attached_to ?? undefined,
-          attachedHostId: prevCard.attached_to ? this.findHostIdByName(prevCard.attached_to) : undefined,
-        },
-      })
-      this.notify(noteRec.localName)
-    }
-  }
-
-  private readers(names: string[]): string[] {
-    const gone = names.map(nameKey)
-    const reads = (mention: string) => gone.some((key) => nameKey(mention) === key || nameKey(mention).startsWith(`${key}.`))
-    return (this.state?.assets ?? [])
-      .filter((asset) => !names.includes(asset.name) && !asset.pinned && asset.reads?.some((read) => reads(read.name)))
-      .map((asset) => asset.name)
   }
 
   // ─── Undo & Redo ──────────────────────────────────────────────────────────
@@ -6331,6 +6453,7 @@ export class CanvasStore {
     scope: string = SCOPE_CANVAS,
     nodeId?: NodeId,
     touchesAsset: boolean = scope !== SCOPE_CANVAS,
+    onCanvas = scope !== SCOPE_CANVAS && !this.focusedName.get(),
   ): string {
     const before = this.early.get(edit) ?? []
     this.early.delete(edit)
@@ -6338,6 +6461,7 @@ export class CanvasStore {
       edit,
       scope,
       nodeId,
+      onCanvas,
       touchesAsset,
       words,
       before: [
@@ -6348,18 +6472,20 @@ export class CanvasStore {
     return edit
   }
 
-  private stepNode(name: string, words: string, edit?: string): string {
-    return this.step(words, [name], edit, this.nodeScopeFor(name), this.idOf(name), true)
+  /** A step inside box `name`. What was typed in Focus may be saved only once that's shut: it's no step of the canvas. */
+  private stepNode(name: string, words: string, edit?: string, typed?: boolean): string {
+    return this.step(words, [name], edit, this.nodeScopeFor(name), this.idOf(name), true, !typed && !this.focusedName.get())
   }
 
   newStep(words: string, names: string[] = [], edit?: string, scope: string = SCOPE_CANVAS, nodeId?: NodeId, touchesAsset: boolean = scope !== SCOPE_CANVAS): string {
     return this.step(words, names, edit, scope, nodeId, touchesAsset)
   }
 
-  private offer(edit: string, message: string): number {
-    const note = this.note(message, undefined, { action: { label: "Undo", run: () => this.undo({ edit }) } })
-    this.offers.set(edit, note)
-    return note
+  /** A step of box `name`'s page that changes `others` too, or them alone: Undo there takes it back. */
+  stepOn(name: string, others: string[], words: string): string {
+    const edit = this.step(words, [name, ...others], undefined, this.nodeScopeFor(name), this.idOf(name), true)
+    this.history.stepOf({ edit })!.apart = true
+    return edit
   }
 
   joinStep(edit: string, names: string[]) {
@@ -6395,9 +6521,8 @@ export class CanvasStore {
     if (!id) return
     const words = this.history.wordsOf(target)
     this.typing = null
-    for (const edit of this.history.editsOf(target)) dismiss(this.offers.get(edit) ?? 0)
-    dismiss(this.stepped)
-    if (back && (this.takeAllBack(target) || this.unsay(target))) return void (this.stepped = this.note(`Undone: ${words}`))
+    if (back && (this.takeAllBack(target) || this.unsay(target))) return
+    for (const edit of this.history.editsOf(target)) this.showSwitched(edit, back)
     const shown = this.showStep(target, back)
     this.history.mark(target, back)
     const verb = back ? "undo" : "redo"
@@ -6407,37 +6532,38 @@ export class CanvasStore {
       ...(target.scope !== undefined ? { scope: target.scope } : {}),
     }
     const refreshScope = target.scope ?? this.history.scopeOf(target)
-    const note = this.note(`${back ? "Undone" : "Redone"}: ${words}`, undefined, {
-      action: { label: back ? "Redo" : "Undo", run: () => (back ? this.redo(target) : this.undo(target)) },
-    })
-    this.stepped = note
     this.outbox.add<HistoryStepped>({
       changes: this.changedBy(target),
       send: (once, action, heard) => this.client[verb](id, body, { once, action, heard }),
       done: (answer, at) => {
         shown.settle(at)
-        if (answer.lost?.length) {
-          removePast(note)
-          this.stepped = this.note(`${back ? "Undone" : "Redone"}: ${words}. ${lostSaid(answer.lost)}`, undefined, {
-            action: { label: back ? "Redo" : "Undo", run: () => (back ? this.redo(target) : this.undo(target)) },
-          })
-        }
+        if (answer.lost?.length) this.here(answer.lost.map((said) => `${said}.`).join(" "))
         this.history.read(refreshScope)
       },
       refused: (error) => {
         shown.release()
         this.history.unmark(target)
-        removePast(note)
         if (error instanceof ApiError && error.body.code === "history_unknown" && target.edit) {
           this.history.forget(target.edit)
         } else if (error instanceof ApiError && error.body.code === "history_conflict") {
-          this.note(error.message, error)
+          this.here(error.message, error)
         } else {
-          this.note(`Couldn't ${verb} ${words}`, error)
+          this.here(`Couldn't ${verb} ${words}`, error)
         }
         this.history.read(refreshScope)
       },
     })
+  }
+
+  /** A step that opened a draft, undone or done again: the one before shows, or that one, where somebody writes. */
+  private showSwitched(edit: string, back: boolean) {
+    const step = this.switched.get(edit)
+    const to = step && (back ? step.from : step.to)
+    const cur = step && this.draftTakes.get(step.id)
+    if (!to || !cur?.drafts.some((draft) => draft.id === to)) return
+    void this.save(this.getById(step.id)!.localName)
+    this.draftTakes.set(step.id, { ...cur, activeDraftId: to })
+    this.updateRecord(step.id, (rec) => ({ ...rec }))
   }
 
   /** What `target` changed: its boxes. */
@@ -6497,7 +6623,7 @@ export class CanvasStore {
         this.applyOverlayEvent(existing.id, {
           type: "user_delete",
           serverName,
-          snapshot: { localName: existing.localName, serverName, record: existing, detachedNotes: [] },
+          snapshot: { localName: existing.localName, serverName, record: existing },
           baseRev: existing.serverAsset?.etag ?? null,
         })
         this.serverRows?.delete(existing.localName)
@@ -6515,7 +6641,6 @@ export class CanvasStore {
             localName: snap.name,
             serverName: snap.name,
             record: { ...snap.record, id: restoreId, pose: { kind: "synced", card: restoreRow } },
-            detachedNotes: [],
           },
           true,
         )
@@ -6550,7 +6675,6 @@ export class CanvasStore {
       if (touchesCanvas && snap.row && !sameCard(snap.row, cardOfPose(cur.pose))) {
         this.serverRows?.set(cur.localName, snap.row)
         const latest = this.getById(cur.id)!
-        const attached_to = snap.row.attached_to?.trim() || undefined
         const collapsed = Boolean(snap.row.collapsed && (!latest.asset || latest.asset.kind === "text"))
         this.commitRecord({
           ...latest,
@@ -6565,8 +6689,6 @@ export class CanvasStore {
           },
           ui: {
             ...latest.ui,
-            attachedTo: attached_to,
-            attachedHostId: attached_to ? this.findHostIdByName(attached_to) : undefined,
             collapsed: collapsed || undefined,
           },
         })
@@ -6667,227 +6789,23 @@ export class CanvasStore {
     this.reshape(rec.localName)
   }
 
-  // ─── Attachments ──────────────────────────────────────────────────────────
-
-  attachedTo(hostName: string): string[] {
-    const hostId = this.byLocalName.get(hostName)
-    const hostKey = nameKey(hostName)
-    const found: { name: string; y: number }[] = []
-    for (const rec of this.activeRecords()) {
-      const matches =
-        (hostId && rec.ui.attachedHostId === hostId) ||
-        (!rec.ui.attachedHostId && rec.ui.attachedTo && nameKey(rec.ui.attachedTo) === hostKey)
-      if (!matches) continue
-      found.push({ name: rec.localName, y: cardOfPose(rec.pose).y })
-    }
-    found.sort((a, b) => a.y - b.y || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    return found.map((entry) => entry.name)
-  }
-
-  attachedNodesOf(picked: readonly ElementNode[]): ElementNode[] {
-    if (!this.viewport) return []
-    const pickedKeys = new Set(picked.map((node) => nameKey(node.data.name)))
-    const followers: ElementNode[] = []
-    const seen = new Set<string>()
-    for (const node of picked) {
-      for (const noteName of this.attachedTo(node.data.name)) {
-        const key = nameKey(noteName)
-        if (pickedKeys.has(key) || seen.has(key)) continue
-        seen.add(key)
-        const id = this.byLocalName.get(noteName)
-        const follower = id ? this.viewport.getNode(id) : undefined
-        if (follower) followers.push(follower)
-      }
-    }
-    return followers
-  }
-
-  attachedHostOf(noteName: string): string | null {
-    const rec = this.get(noteName)
-    if (!rec) return null
-    if (rec.ui.attachedHostId) return this.getById(rec.ui.attachedHostId)?.localName ?? null
-    if (!rec.ui.attachedTo) return null
-    return this.byLocalName.has(rec.ui.attachedTo) ? rec.ui.attachedTo : null
-  }
-
-  private hostCandidates(noteName: string, exclude = new Set<string>()): HostCandidate[] {
-    const candidates: HostCandidate[] = []
-    for (const hostRec of this.activeRecords()) {
-      const hostName = hostRec.localName
-      if (exclude.has(hostName)) continue
-      if (!canHostNode(hostName, noteName, { attachedTo: hostRec.ui.attachedTo })) {
-        continue
-      }
-      const hostBox = this.boxOf(hostName, true)
-      if (!hostBox) continue
-      const existing = this.attachedTo(hostName)
-        .filter((other) => nameKey(other) !== nameKey(noteName))
-        .flatMap((other) => {
-          const pose = this.poseOf(other)
-          return pose ? [{ name: other, w: pose.w, h: pose.h, y: pose.y }] : []
-        })
-      const slots = computeAttachedLayouts(hostBox, existing)
-      let stackBottom = hostBox.y + hostBox.h
-      let nextY = hostBox.y
-      for (const slot of slots.values()) {
-        stackBottom = Math.max(stackBottom, slot.y + slot.h)
-        nextY = Math.max(nextY, slot.y + slot.h + 12)
-      }
-      candidates.push({ name: hostName, box: hostBox, stackBottom, nextY })
-    }
-    return candidates
-  }
-
-  private latchedSlotOf(noteName: string, hostName: string) {
-    const hostBox = this.boxOf(hostName, true)
-    if (!hostBox) return undefined
-    const inputs = this.attachedTo(hostName).flatMap((other) => {
-      const otherRec = this.get(other)
-      const pose = this.poseOf(other)
-      const saved = this.serverRows?.get(other) ?? (otherRec ? cardOfPose(otherRec.pose) : undefined)
-      return otherRec && pose ? [{ name: other, w: pose.w, h: heightFor(otherRec, pose.w), y: saved?.y ?? pose.y }] : []
-    })
-    return computeAttachedLayouts(hostBox, inputs).get(noteName)
-  }
-
-  updateDragSnap(nodes: readonly ElementNode[], copying: boolean) {
-    if (copying || nodes.length !== 1) {
-      if (this.snapPreview.get()) this.snapPreview.set(null)
-      return
-    }
-    const node = nodes[0]
-    const name = node.data.name
-    const rec = this.get(name)
-    if (!rec || !canAttachNode({ kind: rec.asset?.kind, hasChildren: this.attachedTo(name).length > 0 })) {
-      if (this.snapPreview.get()) this.snapPreview.set(null)
-      return
-    }
-    const width = node.data.width || this.poseOf(name)?.w || CARD_WIDTH
-    const noteBox: Box = { x: node.position.x, y: node.position.y, w: width, h: heightFor(rec, width) }
-    const currentHost = this.attachedHostOf(name)
-    if (currentHost) {
-      const latched = this.latchedSlotOf(name, currentHost)
-      if (latched && !shouldDetachOnDrag(node.position, latched)) {
-        if (this.snapPreview.get()) this.snapPreview.set(null)
-        return
-      }
-    }
-    const target = findAttachTarget(name, noteBox, this.hostCandidates(name, new Set([name])))
-    const prev = this.snapPreview.get()
-    if (!target) {
-      if (prev) this.snapPreview.set(null)
-      return
-    }
-    if (!prev || prev.host !== target.host || prev.note !== name || !samePlace(prev.slot, target.slot)) {
-      this.snapPreview.set({ note: name, host: target.host, slot: target.slot })
-    }
-  }
-
-  private syncAttached(hostName: string, options: { liveOnly?: boolean; auto?: boolean; edit?: string | null } = {}) {
-    const hostBox = this.boxOf(hostName, true)
-    const attached = this.attachedTo(hostName)
-    if (!hostBox || !attached.length) return
-    const inputs = attached.flatMap((noteName) => {
-      const noteRec = this.get(noteName)
-      const pose = this.poseOf(noteName)
-      return noteRec && pose ? [{ name: noteName, w: pose.w, h: heightFor(noteRec, pose.w), y: pose.y }] : []
-    })
-    const slots = computeAttachedLayouts(hostBox, inputs)
-    for (const [noteName, slot] of slots) {
-      const noteRec = this.get(noteName)
-      if (!noteRec || isPoseDragging(noteRec.pose)) continue
-      const before = cardOfPose(noteRec.pose)
-      const committed = this.serverRows?.get(noteName)
-      const nextRow = this.withMeta({ x: slot.x, y: slot.y, w: slot.w }, { attached_to: hostName, collapsed: before.collapsed })
-      if (options.liveOnly) {
-        this.syncPoseCard(noteRec.id, nextRow)
-        this.paintPose(noteRec.id)
-        continue
-      }
-      if (sameCard(before, nextRow) && committed && sameCard(committed, nextRow)) continue
-      if (!sameCard(before, nextRow)) this.glide(noteName, nextRow)
-      if (options.auto) this.move(noteName, nextRow, committed ?? null, null)
-      else this.move(noteName, nextRow, undefined, options.edit ?? this.gesture)
-    }
-  }
-
-  attachNote(noteName: string, hostName: string, edit?: string) {
-    const noteRec = this.get(noteName)
-    const hostRec = this.get(hostName)
-    if (!noteRec || !hostRec) return
-    if (!canAttachNode({ kind: noteRec.asset?.kind, hasChildren: this.attachedTo(noteName).length > 0 })) {
-      return
-    }
-    if (!canHostNode(hostName, noteName, { attachedTo: hostRec.ui.attachedTo })) {
-      return
-    }
-    const oldHost = this.attachedHostOf(noteName)
-    const affected = [...new Set([noteName, ...this.attachedTo(hostName), ...(oldHost ? this.attachedTo(oldHost) : [])])]
-    const stepEdit = edit ?? this.step(`Attached ${noteName} to ${hostName}`, affected)
-    const hostBox = this.boxOf(hostName, true)
-    const before = cardOfPose(noteRec.pose)
-    const w = before.w ?? widthFor(noteRec)
-    const h = heightFor(noteRec, w)
-    const existing = this.attachedTo(hostName)
-      .filter((other) => other !== noteName)
-      .flatMap((other) => {
-        const r = this.get(other)
-        const p = this.poseOf(other)
-        return r && p ? [{ name: other, w: p.w, h: heightFor(r, p.w), y: p.y }] : []
-      })
-    const appendedY = existing.reduce((max, item) => Math.max(max, item.y + item.h + 12), hostBox ? hostBox.y : before.y)
-    const slot = hostBox
-      ? computeAttachedLayouts(hostBox, [...existing, { name: noteName, w, h, y: appendedY }]).get(noteName)
-      : undefined
-    const nextRow = this.withMeta(
-      { x: slot?.x ?? before.x, y: slot?.y ?? before.y, w },
-      { attached_to: hostName, collapsed: before.collapsed },
-    )
-    this.glide(noteName, nextRow)
-    this.move(noteName, nextRow, undefined, stepEdit)
-    if (hostBox) this.syncAttached(hostName, { edit: stepEdit })
-    if (oldHost && oldHost !== hostName) this.syncAttached(oldHost, { edit: stepEdit })
-  }
-
-  detachNote(noteName: string) {
-    const rec = this.get(noteName)
-    if (!rec?.ui.attachedTo) return
-    const oldHost = this.attachedHostOf(noteName)
-    const before = cardOfPose(rec.pose)
-    const affected = [...new Set([noteName, ...(oldHost ? this.attachedTo(oldHost) : [])])]
-    const edit = this.step(`Detached ${noteName}`, affected)
-    const bounded = clampCardBox(
-      { x: Math.round(before.x + DETACH_NUDGE_X), y: Math.round(before.y), w: before.w },
-      heightFor(rec, before.w ?? widthFor(rec)),
-    )
-    const nextRow = this.withMeta(bounded, { attached_to: null, collapsed: before.collapsed })
-    this.glide(noteName, nextRow)
-    this.move(noteName, nextRow, undefined, edit)
-    if (oldHost) this.syncAttached(oldHost, { edit })
-  }
-
   toggleCollapsed(noteName: string) {
     const rec = this.get(noteName)
     if (!rec || rec.asset?.kind !== "text") return
     const before = cardOfPose(rec.pose)
     const nextCollapsed = !rec.ui.collapsed
-    const host = this.attachedHostOf(noteName)
-    const affected = [...new Set([noteName, ...(host ? this.attachedTo(host) : [])])]
-    const edit = this.step(`${nextCollapsed ? "Collapsed" : "Expanded"} ${noteName}`, affected)
-    const nextRow = this.withMeta(before, { attached_to: before.attached_to, collapsed: nextCollapsed })
+    const edit = this.step(`${nextCollapsed ? "Collapsed" : "Expanded"} ${noteName}`, [noteName])
+    const nextRow = this.withMeta(before, { collapsed: nextCollapsed })
     this.syncPoseCard(rec.id, nextRow)
     this.paintPose(rec.id)
     this.move(noteName, nextRow, undefined, edit)
     this.reshape(noteName, true)
-    if (host) this.syncAttached(host, { edit })
   }
 
   // ─── Dragging & Resizing ──────────────────────────────────────────────────
 
   dragStarted(nodes: ElementNode[]) {
-    this.snapPreview.set(null)
-    const all = [...nodes, ...this.attachedNodesOf(nodes)]
-    for (const node of all) {
+    for (const node of nodes) {
       const rec = this.get(node.data.name)
       if (!rec) continue
       const cur = cardOfPose(rec.pose)
@@ -6902,94 +6820,27 @@ export class CanvasStore {
   }
 
   dragStopped(nodes: ElementNode[]) {
-    this.snapPreview.set(null)
     const ordered = [...nodes].sort((a, b) => (a.data.name < b.data.name ? -1 : 1))
     const names = ordered.map((node) => node.data.name)
-    const followers = this.attachedNodesOf(ordered)
-    const followerNames = followers.map((node) => node.data.name)
-    const held = new Set([...names, ...followerNames])
     const moved = new Map(ordered.map((node) => [node.data.name, this.draggedRow(node)]))
 
-    for (const name of [...names, ...followerNames]) {
+    for (const name of names) {
       const rec = this.get(name)
       if (rec?.pose.kind === "dragging") {
         this.commitRecord({ ...rec, pose: { kind: "synced", card: rec.pose.origin } })
       }
     }
 
-    // Single attachable Text node drag
-    if (ordered.length === 1) {
-      const name = ordered[0].data.name
-      const rec = this.get(name)
-      if (rec && canAttachNode({ kind: rec.asset?.kind, hasChildren: this.attachedTo(name).length > 0 })) {
-        const row = moved.get(name)!
-        const w = row.w ?? widthFor(rec)
-        const noteBox: Box = { x: row.x, y: row.y, w, h: heightFor(rec, w) }
-        const currentHost = this.attachedHostOf(name)
-        if (currentHost) {
-          const latched = this.latchedSlotOf(name, currentHost)
-          if (latched && !shouldDetachOnDrag(row, latched)) {
-            this.glide(name, this.withMeta({ x: latched.x, y: latched.y, w }, { attached_to: currentHost, collapsed: row.collapsed }))
-            return
-          }
-        }
-        const target = findAttachTarget(name, noteBox, this.hostCandidates(name, new Set([name])))
-        if (target) {
-          this.attachNote(name, target.host)
-          return
-        }
-        if (currentHost) {
-          const oldSiblings = this.attachedTo(currentHost)
-          const edit = this.step(`Detached ${name}`, [...new Set([name, ...oldSiblings])])
-          this.gesture = edit
-          const detached = this.withMeta({ x: row.x, y: row.y, w }, { attached_to: null, collapsed: row.collapsed })
-          const field = this.field(new Set([name]))
-          const box = this.laid(name, { x: detached.x, y: detached.y, w, h: heightFor(rec, w) })
-          this.syncPoseCard(rec.id, detached)
-          this.paintPose(rec.id)
-          this.move(name, detached)
-          field.add(name, this.giveWay(name, field, box, { tall: this.tallOf(name), pushes: this.pushable(new Set([name])) }))
-          this.syncAttached(currentHost, { edit })
-          this.gesture = null
-          return
-        }
-      }
-    }
-
-    // Multi-select drag of attached notes without their host
-    const snappedBack = new Set<string>()
-    const detachedHosts = new Set<string>()
-    if (ordered.length > 1) {
-      const draggedKeys = new Set(names.map(nameKey))
-      for (const name of names) {
-        const rec = this.get(name)
-        if (!rec) continue
-        const currentHost = this.attachedHostOf(name)
-        if (!currentHost || draggedKeys.has(nameKey(currentHost))) continue
-        const row = moved.get(name)!
-        const latched = this.latchedSlotOf(name, currentHost)
-        if (latched && !shouldDetachOnDrag(row, latched)) {
-          snappedBack.add(name)
-          this.glide(name, this.withMeta({ x: latched.x, y: latched.y, w: row.w }, { attached_to: currentHost, collapsed: row.collapsed }))
-        } else {
-          moved.set(name, this.withMeta({ x: row.x, y: row.y, w: row.w }, { attached_to: null, collapsed: row.collapsed }))
-          detachedHosts.add(currentHost)
-        }
-      }
-    }
-
-    const activeNames = names.filter((name) => !snappedBack.has(name))
-    const field = this.field(new Set([...activeNames, ...followerNames]))
-    const boxes = activeNames.filter((name) => {
+    const held = new Set(names)
+    const field = this.field(held)
+    const boxes = names.filter((name) => {
       const rec = this.get(name)
       const next = moved.get(name)!
       const prev = this.serverRows?.get(name)
       return Boolean(rec && (!prev || !sameCard(next, prev)))
     })
-    const detachedSiblings = [...detachedHosts].flatMap((host) => this.attachedTo(host))
-    const stepNames = boxes.length ? [...new Set([...boxes, ...followerNames, ...detachedSiblings])] : []
     this.gesture = boxes.length
-      ? this.step(`Moved ${boxes.length > 3 ? `${boxes.length} boxes` : boxes.join(", ")}`, stepNames)
+      ? this.step(`Moved ${boxes.length > 3 ? `${boxes.length} boxes` : boxes.join(", ")}`, boxes)
       : null
 
     if (ordered.length === 1) {
@@ -7002,18 +6853,17 @@ export class CanvasStore {
         this.paintPose(rec.id)
         this.move(name, row)
         field.add(name, this.giveWay(name, field, box, { tall: this.tallOf(name), pushes: this.pushable(held) }))
-        if (this.attachedTo(name).length) this.syncAttached(name, { edit: this.gesture })
       }
     } else if (ordered.length > 1) {
       const anchors = new Map<string, Box>()
-      for (const name of activeNames) {
+      for (const name of names) {
         const rec = this.get(name)
         if (!rec) continue
         const row = moved.get(name)!
         anchors.set(name, this.laid(name, { x: row.x, y: row.y, w: row.w ?? CARD_WIDTH, h: heightFor(rec, row.w ?? CARD_WIDTH) }))
       }
       if (anchors.size) {
-        const fitted = fitGroup(anchors, field, this.pushable(new Set([...activeNames, ...followerNames])))
+        const fitted = fitGroup(anchors, field, this.pushable(held))
         this.push(field, fitted.pushed)
         for (const [name, box] of fitted.anchors) {
           const rec = this.get(name)
@@ -7031,18 +6881,12 @@ export class CanvasStore {
           field.add(name, this.boxOf(name) ?? box)
         }
       }
-      for (const name of activeNames) {
-        if (this.attachedTo(name).length) this.syncAttached(name, { edit: this.gesture })
-      }
-      for (const host of detachedHosts) this.syncAttached(host, { edit: this.gesture })
     }
     this.gesture = null
   }
 
   dragDropped(nodes: ElementNode[]) {
-    this.snapPreview.set(null)
-    const all = [...nodes, ...this.attachedNodesOf(nodes)]
-    for (const node of all) {
+    for (const node of nodes) {
       const rec = this.get(node.data.name)
       if (!rec) continue
       const { pose, origin } = cancelDragPose(rec.pose)
@@ -7065,8 +6909,7 @@ export class CanvasStore {
     const row = this.withMeta({ x: Math.round(before.x), y: Math.round(before.y), w: Math.round(width) }, before)
     const latest = this.getById(id)!
     const box = this.laid(name, { x: row.x, y: row.y, w: row.w!, h: heightFor(latest, row.w!) })
-    const followers = this.attachedTo(name)
-    const beside = new Set([name, ...followers])
+    const beside = new Set([name])
     const may = this.pushable(beside)
     if (!keep) {
       pulling.field ??= this.field(beside)
@@ -7081,8 +6924,6 @@ export class CanvasStore {
         this.glide(other, { x: Math.round(canonical.x), y: Math.round(canonical.y) })
       }
       pulling.shown = nextShown
-      if (followers.length) this.syncAttached(name, { liveOnly: true })
-      if (latest.ui.attachedTo) this.syncAttached(latest.ui.attachedTo, { liveOnly: true })
       return
     }
     this.letBack(new Map())
@@ -7090,13 +6931,10 @@ export class CanvasStore {
     const fitted = fit(box, field, { pushes: may, was: pulling.was })
     this.letBack(fitted.pushed)
     this.pulling = null
-    this.gesture =
-      edit ?? this.step(`Resized ${name}`, [name, ...followers, ...(latest.ui.attachedTo ? this.attachedTo(latest.ui.attachedTo) : [])])
+    this.gesture = edit ?? this.step(`Resized ${name}`, [name])
     this.move(name, row)
     this.push(field, fitted.pushed)
     if (fitted.x !== box.x || fitted.y !== box.y || fitted.w !== box.w) this.slide(name, fitted)
-    if (followers.length) this.syncAttached(name, { edit: this.gesture })
-    if (latest.ui.attachedTo) this.syncAttached(latest.ui.attachedTo, { edit: this.gesture })
     this.gesture = null
     this.reshape(name, true)
   }
@@ -7110,9 +6948,6 @@ export class CanvasStore {
     this.paintPose(rec.id)
     this.letBack(new Map())
     if (this.pulling?.id === rec.id) this.pulling = null
-    if (this.attachedTo(name).length) this.syncAttached(name, { liveOnly: true })
-    const host = this.attachedHostOf(name)
-    if (host) this.syncAttached(host, { liveOnly: true })
     this.reshape(name)
   }
 
@@ -7133,6 +6968,11 @@ export class CanvasStore {
 
   setShape(name: string, control: BoxField, width: number | undefined, shape: string) {
     const held = this.valueOf(name, control.field)
+    if (held === shape && width === undefined) {
+      this.patchUi(name, { shape: undefined })
+      this.reshape(name)
+      return
+    }
     const edit = width !== undefined ? this.step(`Reshaped ${name}`, [name], undefined, SCOPE_CANVAS, undefined, true) : this.stepNode(name, `Reshaped ${name}`)
     if (held !== shape) void this.setField(name, control.field, shape, edit)
     this.patchUi(name, { shape: undefined })
@@ -7240,7 +7080,7 @@ export class CanvasStore {
   // ─── Creating & Placing Boxes ─────────────────────────────────────────────
 
   private nameFor(wanted: string): string {
-    const taken: string[] = []
+    const taken: string[] = [this.assistantName.get()]
     for (const rec of this.activeRecords()) {
       taken.push(rec.localName)
       if (rec.overlay.kind === "renaming") taken.push(rec.overlay.draftName)
@@ -7422,7 +7262,6 @@ export class CanvasStore {
           const cur = this.getById(id)
           this.sayOtherwise((mention, said) => (said?.id === id ? null : mention))
           if (!cur) continue
-          for (const note of this.attachedTo(cur.localName)) this.detachNote(note)
           this.serverRows?.delete(cur.localName)
           this.removeRecord(id, cur)
         }
@@ -7451,16 +7290,12 @@ export class CanvasStore {
       baseCanvasSeq: since ?? this.canvasSeq,
       edit,
     })
-    const attached_to = row.attached_to?.trim() || undefined
     const collapsed = Boolean(row.collapsed && (!rec.asset || rec.asset.kind === "text"))
-    const hostId = attached_to ? this.findHostIdByName(attached_to) : undefined
     this.commitRecord({
       ...rec,
       pose: nextPose,
       ui: {
         ...rec.ui,
-        attachedTo: attached_to,
-        attachedHostId: hostId,
         collapsed: collapsed || undefined,
       },
     })
@@ -7549,7 +7384,6 @@ export class CanvasStore {
     this.movesOwed = true
     const ready = (rec: NodeRecord) =>
       !isCreatingUnacked(rec) &&
-      !(rec.ui.attachedHostId && isCreatingUnacked(this.getById(rec.ui.attachedHostId))) &&
       // What a box pushed aside as it came goes with it. Moved by its person since, it goes now.
       !(rec.pose.kind === "moving" && rec.pose.from !== undefined && [...rec.pose.edits].some((edit) => this.coming(edit)))
     let sent = new Map<NodeId, { target: Card; edits: ReadonlySet<string> }>()
@@ -7613,7 +7447,7 @@ export class CanvasStore {
       },
       refused: (error) => {
         this.movesOwed = false
-        this.note("Couldn't save that move", error)
+        this.here("Couldn't save that move", error)
         for (const [id, { target }] of sent) {
           const rec = this.getById(id)
           if (!rec) continue
@@ -7700,7 +7534,7 @@ export class CanvasStore {
       landed: (error) => (error.status === 404 ? { from, to: free, versions: 0 } : undefined),
       refused: (error, at) => {
         this.history.forget(edit)
-        this.note(`Couldn't rename ${from}`, error)
+        this.here(`Couldn't rename ${from}`, error, from)
         const cur = this.getById(id)
         const revertTo = cur?.serverName ?? from
         const effects = this.applyOverlayEvent(id, {

@@ -138,11 +138,14 @@ async fn project_of(api: &Arc<Api>, parts: &mut axum::http::request::Parts) -> R
 
 /// How such a request holds its project unlocked. One that may wait for its run's turn on a machine, behind others' films even, is no work
 /// that holds its maximum; and a rewrite says itself whether somebody asked for it (`enhance_asset`).
-fn holds(api: &Arc<Api>, method: &Method, path: &str, root: &std::path::Path) -> Option<super::RequestActivity> {
+fn holds(api: &Arc<Api>, method: &Method, path: &str, root: &std::path::Path, project: Arc<super::Project>) -> Option<super::RequestActivity> {
     let posts = |last: &str| method == Method::POST && path.ends_with(last);
     if posts("/enhance") { return None; }
     let waits = path.ends_with("/runs/submit") || path.ends_with("/caption") || posts("/director");
-    Some(if waits { api.projects.track_submit(api, root) } else { api.projects.track_request(api, root) })
+    if waits { return Some(api.projects.track_submit(api, root)); }
+    let mut held = api.projects.track_request(api, root);
+    held.project = Some(project);
+    Some(held)
 }
 
 /// Around every project route: a write with an `Idempotency-Key` is answered once, and again as it was. It goes on in a task of its own to
@@ -151,7 +154,7 @@ fn holds(api: &Arc<Api>, method: &Method, path: &str, root: &std::path::Path) ->
 pub(super) async fn answered(State(api): State<Arc<Api>>, mut request: Request, next: Next) -> Response {
     let mut activity=None;
     // Opening a project attaches only its admitted journal, using a bounded lease.
-    // The middleware releases it before a handler waits for a worker or a stream.
+    // One that may wait for a worker lets go of it here (`holds`).
     if request.uri().path()!="/v1/projects" {
         let (mut parts,body)=request.into_parts();
         let project=match project_of(&api,&mut parts).await { Ok(project)=>project,Err(refusal)=>return refusal.into_response() };
@@ -159,7 +162,7 @@ pub(super) async fn answered(State(api): State<Arc<Api>>, mut request: Request, 
             let store=match api.projects.store(&api,&project.id).await {Ok(store)=>store,Err(error)=>return Refusal(error).into_response()};
             let root=store.execution_scope().1;
             let path = parts.uri.path();
-            activity = holds(&api, &parts.method, path, root);
+            activity = holds(&api, &parts.method, path, root, project);
         }
         request=Request::from_parts(parts,body);
     }

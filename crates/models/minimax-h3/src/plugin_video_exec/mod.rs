@@ -2281,7 +2281,7 @@ async fn decode_and_mux_h3_video_audio(
     let raw_mp4_path = work_dir.join("minimax-h3-out.mp4");
     let mut mp4_cfg = Mp4StreamWriterConfig::new(&raw_mp4_path, eff_req.width, eff_req.height)
         .with_color_range(VideoColorRange::Limited)
-        .with_metadata_tag("title", "cozy-runtime minimax-h3");
+        .with_metadata_tag("title", "gpu-worker minimax-h3");
     mp4_cfg.fps = H3_FPS;
     mp4_cfg = if post_meta.splice.is_some() { mp4_cfg.for_splicing() } else { mp4_cfg.for_keeping() };
 

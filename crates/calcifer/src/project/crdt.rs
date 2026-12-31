@@ -26,6 +26,8 @@ use super::{
     written::{Boxed, Written, rename_field_mentions},
 };
 
+#[path = "two_drafts.rs"]
+mod two_drafts;
 #[path = "two_texts.rs"]
 mod two_texts;
 #[path = "two_tools.rs"]
@@ -43,6 +45,8 @@ pub(super) struct Document {
     heads: Arc<Vec<ChangeHash>>,
     /// The installed packages, whose tools say which of their fields are prose; none where only Cozy's own are known.
     pub(super) packages: Option<Arc<PackagesStore>>,
+    /// How much was added to it since it was written whole, as it was read from its file; 0 once an edit had the chance to (`db::commit`).
+    pub(super) added: i64,
 }
 
 /// A single value that a merge took, and what the others were: where, what stands, and those that say something else.
@@ -256,6 +260,10 @@ fn conflict_at(doc: &AutoCommit, object: &ObjId, property: Prop, path: &str, chi
     }
 }
 
+fn head_ids(heads: &[ChangeHash]) -> BTreeSet<ChangeHash> {
+    heads.iter().copied().collect()
+}
+
 pub(super) fn head_set(heads: &str) -> Result<BTreeSet<ChangeHash>, Error> {
     let heads: Vec<String> = serde_json::from_str(heads).map_err(invalid)?;
     heads.into_iter().map(|head| head.parse().map_err(invalid)).collect()
@@ -301,6 +309,7 @@ impl Document {
             beside: Arc::new(OnceLock::from(found)),
             heads,
             packages: None,
+            added: 0,
         })
     }
 
@@ -311,6 +320,7 @@ impl Document {
             beside: Arc::new(OnceLock::new()),
             heads: Arc::default(),
             packages: None,
+            added: 0,
         }
     }
 
@@ -331,6 +341,7 @@ impl Document {
             beside: Arc::new(OnceLock::from(found)),
             heads,
             packages: None,
+            added: 0,
         })
     }
 
@@ -452,7 +463,7 @@ impl Document {
     /// the document holds once: as two, each would put its `_2` into the same words. So its writer is named by the build, where it starts from
     /// and what it `leaves`.
     fn alike(&mut self, leaves: &str, write: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
-        let mut writer = Sha256::new_with_prefix(api::COMMIT);
+        let mut writer = Sha256::new_with_prefix(api::commit());
         let mut heads = self.doc.get_heads();
         heads.sort_unstable();
         heads.iter().for_each(|head| writer.update(head));
@@ -845,6 +856,11 @@ impl Document {
         Ok(())
     }
 
+    /// Whether `other` stands where it does and says the same, alternatives included.
+    pub(super) fn says_the_same(&self, other: &Self) -> bool {
+        head_ids(&self.heads) == head_ids(&other.heads) && self.projection == other.projection && self.conflicts() == other.conflicts()
+    }
+
     /// Whether it has all that was written up to `heads`.
     pub(super) fn has(&mut self, heads: &[String]) -> bool {
         heads.iter().all(|head| head.parse().is_ok_and(|head| self.doc.get_change_meta_by_hash(&head).is_some()))
@@ -954,6 +970,8 @@ impl Document {
         let name = |id: &str| root_records(&self.projection, "boxes")?.get(id).filter(|held| present(held)).map(|held| text(held, "name"));
         match path.split('/').collect::<Vec<_>>()[..] {
             ["boxes", id, "name"] => Some(format!("More than one computer renamed {} before they synced. Another called it {was}.", name(id)?)),
+            // Which draft is open and how one was set: nothing there for a person to do.
+            ["boxes", _, "fields", format::DRAFTS, ..] => None,
             ["boxes", id, "fields", field] => Some(format!("More than one computer set `{field}` of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", name(id)?)),
             ["boxes", id, "fields", field, .., part] => Some(format!("More than one computer set {} of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", if part.parse::<usize>().is_ok() { format!("`{field}`") } else { format!("`{part}` in `{field}`") }, name(id)?)),
             _ => None,
@@ -986,7 +1004,8 @@ impl Document {
                             purged.extend(object(version, "file_exts").into_iter().flat_map(Map::keys).cloned());
                             purged.extend(object(version, "files").into_iter().flat_map(Map::values).filter_map(Value::as_str).map(str::to_owned));
                         }
-                        _ => used.push_str(&version.to_string()),
+                        // What it was asked with (`request`) needs no file to be there.
+                        _ => version.as_object().into_iter().flatten().filter(|(field, _)| *field != "request").for_each(|(_, value)| used.push_str(&value.to_string())),
                     }
                 }
             }
@@ -1080,7 +1099,7 @@ impl Document {
         written_of(&self.projection)
     }
 
-    pub(super) fn into_stored(self) -> Result<Stored, Error> {
+    pub(super) fn into_stored(self: Arc<Self>) -> Result<Stored, Error> {
         let written = written_of(&self.projection);
         let mut canvas = BTreeMap::new();
         for (_, record) in record_entries(&self.projection, "canvas").filter(|(_, record)| present(record)) {
@@ -1090,7 +1109,7 @@ impl Document {
         Ok(Stored {
             written: Arc::new(written),
             canvas: Arc::new(canvas),
-            crdt: Some(Arc::new(self)),
+            crdt: Some(self),
             ..Default::default()
         })
     }
@@ -1197,8 +1216,6 @@ fn settled(merged: &Projection, sides: &[Side], names: &Names) -> Projection {
                     }
                 }
                 "canvas" => {
-                    let host = ["record", "card", "attached_to"];
-                    bare(row.pointer_mut("/record/card/attached_to"), &|side| side.at("canvas", id, &host).and_then(Value::as_str).map(str::to_owned).into_iter().collect());
                     if let Some(name) = names.get(id).filter(|name| text(&row, "key") != name_key(name)) {
                         row["key"] = name_key(name).into();
                         row["record"]["name"] = name.clone().into();
@@ -2100,7 +2117,7 @@ pub(super) fn spliced(text: &str, splices: &[Splice]) -> String {
 }
 
 /// `theirs` and `splices`, both made on `base`, as one.
-fn merged_words(base: &str, theirs: &str, splices: &[Splice]) -> Result<String, Error> {
+pub(super) fn merged_words(base: &str, theirs: &str, splices: &[Splice]) -> Result<String, Error> {
     let mut ours = AutoCommit::new();
     let text = ours.put_object(ROOT, "words", ObjType::Text).map_err(invalid)?;
     ours.splice_text(&text, 0, 0, base).map_err(invalid)?;
@@ -2362,6 +2379,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "seams": version.seams,
         "shot": version.shot,
         "of_shot": version.of_shot,
+        "upscale_of": version.upscale_of,
         "run_id": version.run_id,
         "execution_ms": version.execution_ms,
         "tool": version.tool,
@@ -2373,10 +2391,12 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "warnings": version.warnings,
         "text": asset.text_of(version.number),
         "fields": version.fields,
+        "with": version.with,
         "routed": version.routed,
         "inferred_params": version.inferred_params,
         "selected_references": version.selected_references,
         "omitted_references": version.omitted_references,
+        "request": version.request,
         "failure": version.failure,
     })
 }
@@ -2536,6 +2556,9 @@ fn known_version(
     if version.of_shot.is_some() {
         map.insert("of_shot".into(), encoded(&version.of_shot));
     }
+    if version.upscale_of.is_some() {
+        map.insert("upscale_of".into(), encoded(&version.upscale_of));
+    }
     map.insert("run_id".into(), encoded(&version.run_id));
     map.insert("execution_ms".into(), json!(version.execution_ms));
     map.insert("tool".into(), encoded(&version.tool));
@@ -2549,6 +2572,9 @@ fn known_version(
     map.insert("warnings".into(), encoded(&version.warnings));
     map.insert("text".into(), encoded(&full_text));
     map.insert("fields".into(), encoded(&version.fields));
+    if version.with.is_some() {
+        map.insert("with".into(), encoded(&version.with));
+    }
     map.insert("routed".into(), encoded(&version.routed));
     if !version.inferred_params.is_empty() {
         map.insert("inferred_params".into(), encoded(&version.inferred_params));
@@ -2558,6 +2584,9 @@ fn known_version(
     }
     if !version.omitted_references.is_empty() {
         map.insert("omitted_references".into(), encoded(&version.omitted_references));
+    }
+    if version.request.is_some() {
+        map.insert("request".into(), encoded(&version.request));
     }
     map.insert("failure".into(), encoded(&version.failure));
     map.insert("discarded".into(), Value::Bool(discarded));
@@ -3106,7 +3135,7 @@ fn project_asset_numbers(
                 .ok_or_else(|| Error::conflict("vault_take_number", "No free take number."))?,
         );
         prev = assigned;
-        // The films of a box's shots count on their own.
+        // The films of a box's shots and its takes' upscales count on their own.
         if assigned <= folder::FILMS { own = assigned; }
         if entry.purged {
             continue;
@@ -3118,7 +3147,7 @@ fn project_asset_numbers(
         };
         take.number = assigned;
         take.original_number = (claimed != assigned).then_some(claimed);
-        let full_text = take.text.take().filter(|_| take.of_shot.is_none());
+        let full_text = take.text.take().filter(|_| !take.is_beside());
         take.text = full_text.clone().filter(|t| Some(t) != last_text.as_ref());
         last_text = full_text.or(last_text);
         if entry.discarded {
@@ -3163,7 +3192,7 @@ fn project_assets_from_doc(
         let entries: Vec<RawVersionDoc> = raw.versions.into_values().collect();
         let (versions, discarded, numbered, unread) = project_asset_numbers(entries, &local_runs)?;
 
-        let (films, versions) = versions.into_iter().partition(|version| version.of_shot.is_some());
+        let (films, versions) = versions.into_iter().partition(|version| version.is_beside());
         let mut asset = Asset {
             id: asset_id.clone(),
             name: raw.name,
@@ -3174,6 +3203,7 @@ fn project_assets_from_doc(
             films,
             tried: local.and_then(|l| l.tried.clone()),
             failed: local.and_then(|l| l.failed.clone()),
+            upscales_failed: local.map(|l| l.upscales_failed.clone()).unwrap_or_default(),
             deleted_ms: raw.deleted_ms,
             held: raw.held,
             held_media: raw.held_media,

@@ -3,7 +3,7 @@ import type { Asks, DirectorLoopView } from "../../api/calcifer"
 import { useConnection } from "../../app/Connection"
 import { Icon } from "../../ui/Icon"
 import { Markdown } from "../../ui/Markdown"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 import { MentionText, type ExtraMentionOption } from "../MentionText"
@@ -489,7 +489,7 @@ export function VideoDirectorChat({
         flight.done = true
         if (inFlightSends.get(key) === flight) inFlightSends.delete(key)
         if (flight.listeners.size === 0) {
-          if (!acceptedThread) say("Couldn't send Director message", error)
+          if (!acceptedThread) here("Couldn't send Director message", error)
         } else {
           notify()
         }
@@ -506,7 +506,7 @@ export function VideoDirectorChat({
       const res = await director.stopRun(projectId, store.servedName(name))
       if (!res) {
         if (activeFlight) activeFlight.stopRequested = false
-        say("Couldn't stop Director right now.")
+        here("Couldn't stop Director right now.")
         setStopping(false)
         return
       }
@@ -516,7 +516,7 @@ export function VideoDirectorChat({
     } catch (error) {
       if (activeFlight) activeFlight.stopRequested = false
       setStopping(false)
-      say("Couldn't stop Director run", error)
+      here("Couldn't stop Director run", error)
     }
   }
 
@@ -524,13 +524,12 @@ export function VideoDirectorChat({
     if (!projectId || clearing || isBusy) return
     setClearing(true)
     try {
-      const res = await director.clearThread(projectId, store.servedName(name))
+      await director.clearThread(projectId, store.servedName(name))
       setTurns([])
       setLoopState(null)
       setSendError(null)
-      if (res) say("Director thread cleared")
     } catch (error) {
-      say("Couldn't clear Director thread", error)
+      here("Couldn't clear Director thread", error)
     } finally {
       setClearing(false)
     }
@@ -550,7 +549,7 @@ export function VideoDirectorChat({
         if (refreshed) applyThreadSnapshot(refreshed)
       }
     } catch (error) {
-      say("Couldn't update Auto-direct setting", error)
+      here("Couldn't update Auto-direct setting", error)
     } finally {
       setTogglingLoop(false)
     }
@@ -597,7 +596,7 @@ export function VideoDirectorChat({
             data-testid="director-loop-toggle"
             className={`tb director-loop-switch${loopEnabled ? " on" : ""}`}
             disabled={!projectId || togglingLoop}
-            title="Opt-in per video: lets the Director propose an autonomous render, watch, and revise loop after you approve shots and a USD cap."
+            title="Opt-in per video: lets the Director propose an autonomous render, watch, and revise loop after you approve its shots and how often it may render."
             onClick={() => void toggleAutoDirect()}
           >
             Auto-direct: {loopEnabled ? "On" : "Off"}

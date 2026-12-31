@@ -1,5 +1,5 @@
 import type { Progress, Retry, Run, Stalled } from "../../api/calcifer"
-import { ordinal, percentOf, shown, span, usd, usdAnHour } from "../format"
+import { ordinal, percentOf, shown, span } from "../format"
 import stages from "./stages.json"
 
 export const settled = (run: Run) => run.status === "completed" || run.status === "failed" || run.status === "canceled"
@@ -7,8 +7,9 @@ export const settled = (run: Run) => run.status === "completed" || run.status ==
 /** What names it anywhere (cl-987): `SE-5`, its project's key and its number there. */
 export const runName = (run: Run) => run.name || String(run.number)
 
-/** A job's target says what it does (`install …`, `remove …`, a download's `file → model`), but an update's names only its parts. */
-export const target = (run: Run) => (run.kind === "update" ? `update ${shown(run.target)}` : shown(run.target))
+/** A job's target says what it does (`install …`, `remove …`, a download's `file → model`), but an update's names only its parts. A run
+ *  goes without its release, which its title says. */
+export const target = (run: Run) => (run.kind === "update" ? `update ${shown(run.target)}` : run.kind === "call" ? shown(run.target).replace(/@[^/\s]+$/, "") : shown(run.target))
 
 /** Sent again, its machine lost or its GPU failed (cl-1173): `attempt 2 of 3: stand-r shut down`. */
 export const attemptWords = (retry: Retry) => `attempt ${retry.attempt} of ${retry.attempts}${retry.why ? `: ${retry.why}` : ""}`
@@ -24,12 +25,10 @@ export function statusWord(run: Run): string {
 export const statusClass = (run: Run) =>
   run.status === "completed" ? "s-current" : run.status === "failed" ? "s-bad" : run.status === "canceled" ? "s-missing" : run.status === "in_progress" ? "s-making" : "s-queued"
 
-/** How long it stopped, where, and what that has cost: by the minute. */
+/** How long it stopped, and where: by the minute. */
 export function stalledWords(stalled: Stalled, now: number): string {
   const minutes = Math.floor(Math.max(0, now - stalled.since_ms) / 60_000)
-  const hourly = stalled.usd_micros_per_hour
-  const cost = hourly == null ? "" : ` (${usd((hourly * minutes) / 60)} so far at ${usdAnHour(hourly)}/h)`
-  return `No progress for ${span(minutes * 60)} on ${stalled.machine}${cost}`
+  return `No progress for ${span(minutes * 60)} on ${stalled.machine}`
 }
 
 /** The positive seconds the run has left, as Calcifer estimates them for every client. */
@@ -242,6 +241,13 @@ export function stageLine(progress: Progress, model?: string): string {
   return count ? `${words} ${count}` : words
 }
 
+/** Which part of a long video is being made: `Part 2 of 3`. */
+export function partOf(run: Run): string | undefined {
+  const parts = run.video_progress?.segments ?? []
+  const at = parts.findIndex((part) => part.status === "in_progress")
+  return parts.length > 1 && at >= 0 ? `Part ${at + 1} of ${parts.length}` : undefined
+}
+
 /** `stageLine`'s two halves: its words, `Segment 2 of 2: Decoding the video,`, which give way to a narrow box, and how far within it,
  *  `frame 3 of 12`, which never does (cl-953). A scope of one (`Segment 1 of 1`) says nothing. */
 export function stageParts(progress: Progress, model?: string): { words: string; count?: string } {
@@ -279,14 +285,6 @@ export const waitFor = (waiting: string | null | undefined) => sentence(waitReas
  *  download's to show (Paul: the jobs waiting "don't need to independently report the progress"), so a download wait reads one way. */
 export const downloadWait = (run: Run) => Boolean(run.progress?.waiting_on?.length)
 
-/** What a waiting run waits for, whole, as a row says it: a download wait its stage (`downloadWait`), any other its reason
- *  (`waitWords`). None while it waits for nothing. */
-export function waitLine(run: Run): string {
-  if (!downloadWait(run)) return waitWords(run.waiting)
-  const own = run.progress?.stage.split(/\s+\/\s+/).at(-1)?.trim()
-  return own ? stageName(own) : "Waiting for download"
-}
-
 /** What it's doing, as a person reads it: what it waits for while it waits (cl-1197; Paul read a 96 s wait for GPUs, shown as its stage
  *  "Preparing, time left unknown", as stuck), else its stage and what it counts, `Rendering, step 6 of 8, 3s left`, `Rewriting the
  *  prompt, 65 tokens`. When no time left is known yet (e.g. a first run before its first step), show first-run context and live
@@ -323,32 +321,13 @@ export function long(run: Run, now: number): boolean {
 }
 
 /** Its stage, how far, and how fast bytes move; what it waits on says first, a download wait by its stage alone (`downloadWait`). */
-export function progressWords(run: Run, options?: { includeEta?: boolean; now?: number }): string {
+export function progressWords(run: Run, options?: { includeEta?: boolean }): string {
   if (run.status === "canceled") return run.reason?.message || "Canceled"
   if (run.cancel_requested && !settled(run)) return "Canceling…"
-  const includeEta = options?.includeEta ?? true
-  const now = options?.now
   const progress = run.progress
   const wait = downloadWait(run) ? "" : waitWords(run.waiting)
-  const began = run.started_at_ms ?? run.accepted_at_ms ?? run.created_at_ms
-  const elapsed = now !== undefined && began != null && !settled(run) ? span(Math.max(0, now - began) / 1000) : ""
-  if (!progress) {
-    const base = wait || sentence(run.machine_state ?? "")
-    return [base, elapsed].filter(Boolean).join(" · ")
-  }
-  const parts = [stageWords(progress, run.display_label || undefined)]
-  parts.push(countWords(progress))
-  if (progress.bytes_per_s) parts.push(rateWords(progress.bytes_per_s))
-  if (includeEta) {
-    const left = secondsLeft(run) !== undefined ? eta(run) : null
-    if (left) parts.push(left)
-    else if (elapsed && firstRun(run)) parts.push(`${elapsed} (first run)`)
-    else if (elapsed) parts.push(elapsed)
-    else {
-      const fallback = eta(run)
-      if (fallback) parts.push(fallback)
-    }
-  }
+  if (!progress) return wait || sentence(run.machine_state ?? "")
+  const parts = [stageWords(progress, run.display_label || undefined), countWords(progress), progress.bytes_per_s ? rateWords(progress.bytes_per_s) : "", options?.includeEta === false ? "" : eta(run)]
   const line = parts.filter(Boolean).join(" · ")
   return wait ? `${wait} · ${line}` : line
 }

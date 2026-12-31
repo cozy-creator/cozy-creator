@@ -1,6 +1,6 @@
 package cozy:%package@0.3.0;
 
-/// Unified host imports provided by Cozy Engine and `cozy-runtime` to sandboxed `.wasm` packages
+/// Unified host imports provided by Cozy Engine and `gpu-worker` to sandboxed `.wasm` packages
 /// (`cozy:package@0.3.0`).
 ///
 /// Sandboxed packages run with zero WASI filesystem, network, process, or environment

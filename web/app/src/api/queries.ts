@@ -341,6 +341,14 @@ export function applyRunsToLists(
   }
 }
 
+/** Who is signed in. Not over a channel, which has no account. */
+export const accountQuery = (client: Client) =>
+  queryOptions({
+    queryKey: ["account"],
+    queryFn: ({ signal }) => client.account(signal),
+    enabled: !client.transport.channel,
+  })
+
 /** Whether this computer is signed in moves when a person signs in or out, and with each `hello`. */
 export const statusQuery = (client: Client, initial: CalciferStatus) =>
   queryOptions({

@@ -20,21 +20,9 @@ test("UI-2: Human Board Authoring (ToolPanel drag, prompt, <mention>, collision 
     await expect(page.locator("aside.tools")).toBeVisible()
     await shots.snap(page, "initial_board")
 
-    // Helper: drag a reference-capable image tool implementation from ToolPanel onto canvas
+    // Helper: drag an Image box from ToolPanel onto canvas
     const dragImageToolTo = async (targetX: number, targetY: number) => {
-      const cat = page.locator('aside.tools button.tool-category[data-kind="image"]').first()
-      if ((await cat.count()) > 0 && (await cat.getAttribute("aria-expanded")) !== "true") {
-        await cat.click()
-        await page.waitForTimeout(300)
-      }
-      let toolItem = page
-        .locator(
-          'aside.tools li.tool-implementation[data-tool="cozy/auto"], aside.tools li.tool-implementation[data-tool="qwen-image-2/image"], aside.tools li.tool-implementation[data-tool="flux.3-klein/image"]',
-        )
-        .first()
-      if ((await toolItem.count()) === 0) {
-        toolItem = page.locator('aside.tools li.tool-implementation[data-kind="image"]').first()
-      }
+      const toolItem = page.locator('aside.tools li[data-entry="image"]')
       await expect(toolItem).toBeVisible()
       await toolItem.evaluate((el) => el.scrollIntoView({ block: "nearest" }))
       await page.waitForTimeout(150)
@@ -103,7 +91,7 @@ test("UI-2: Human Board Authoring (ToolPanel drag, prompt, <mention>, collision 
     await shots.snap(page, "mention_wired_in_focus")
 
     // Exit Focus cleanly
-    await focusView.getByRole("button", { name: "Back to canvas" }).click()
+    await focusView.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(focusView).toBeHidden({ timeout: 15_000 })
     await waitForCanvasReady(page)
 
@@ -179,7 +167,7 @@ test("UI-2: Human Board Authoring (ToolPanel drag, prompt, <mention>, collision 
     await page.keyboard.press("Enter")
 
     await expect(focusView.locator(".focus-name-text")).toHaveText(renamedA, { timeout: 15_000 })
-    await focusView.getByRole("button", { name: "Back to canvas" }).click()
+    await focusView.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(focusView).toBeHidden({ timeout: 15_000 })
     await expect
       .poll(() => readInspection(page, (insp) => insp.names().includes("hero_renamed")), {
@@ -204,7 +192,7 @@ test("UI-2: Human Board Authoring (ToolPanel drag, prompt, <mention>, collision 
     await expect(updatedChip).toHaveAttribute("data-mention", renamedA)
     await expect(updatedChip).toContainText(/hero_renamed/i)
     await expect(updatedChip).not.toHaveClass(/\bmissing\b/)
-    await focusView.getByRole("button", { name: "Back to canvas" }).click()
+    await focusView.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(focusView).toBeHidden({ timeout: 15_000 })
     await waitForCanvasReady(page)
     await shots.snap(page, "renamed_via_f2")

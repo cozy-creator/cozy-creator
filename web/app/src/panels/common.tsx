@@ -35,13 +35,15 @@ export function KV({ rows }: { rows: [string, ReactNode][] }) {
   )
 }
 
-export function Section({ title, children, actions }: { title: string; children: ReactNode; actions?: ReactNode }) {
+export function Section({ title, children, actions }: { title?: string; children: ReactNode; actions?: ReactNode }) {
   return (
     <section className="sect">
-      <h3>
-        <span>{title}</span>
-        {actions}
-      </h3>
+      {title && (
+        <h3>
+          <span>{title}</span>
+          {actions}
+        </h3>
+      )}
       {children}
     </section>
   )
@@ -90,6 +92,9 @@ export const useDevMode = () => Boolean(useSettings()?.dev)
 
 /** What rewrites a prompt that names no rewriter of its own: `off` for nothing. */
 export const useRewriterSetting = () => useSettings()?.prompt_enhancer || "qwen4"
+
+/** Which model the assistant is, in every project. */
+export const useAssistantSetting = () => useSettings()?.assistant || "qwen4"
 
 /** Whether a prompt is sent as written. `fixed`: it is, by Settings, which only they can change. */
 export function AsWritten({ checked, fixed, onChange }: { checked: boolean; fixed: boolean; onChange: (checked: boolean) => void }) {
@@ -154,6 +159,7 @@ export function Confirm({
   onYes: () => void
 }) {
   const [asking, setAsking] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
   return (
     <>
       <button type="button" className={`tb ${danger ? "danger" : ""}`} disabled={disabled} aria-expanded={asking} onClick={() => setAsking(!asking)}>
@@ -163,7 +169,10 @@ export function Confirm({
         {asking && (
           <m.div
             key="confirm"
+            ref={box}
             className="confirm-wrap"
+            // At a drawer's end it opens below what's shown.
+            onAnimationComplete={() => box.current?.scrollIntoView({ block: "nearest" })}
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}

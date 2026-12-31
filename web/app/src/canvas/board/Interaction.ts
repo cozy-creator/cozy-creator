@@ -3,11 +3,11 @@
 import type { Container, FederatedPointerEvent } from "pixi.js"
 import type { Viewport as PixiViewport } from "pixi-viewport"
 import { takesKeys } from "../../ui/press"
-import type { CanvasStore, ElementNode } from "../CanvasStore"
+import type { CanvasStore } from "../CanvasStore"
 import type { Box } from "../graph"
 import { aspectOf, bodyBox, bodyWidth, NARROWEST, watched, WIDEST } from "../shown"
 import type { Board } from "./Board"
-import type { Camera } from "./Camera"
+import type { Camera, Point } from "./Camera"
 import type { Hit, Part } from "./CardView"
 import {
   activePointerId, INITIAL_GESTURE_STATE, isCameraHeld, PART_TAP_HANDLERS, readingOrder, stepGesture,
@@ -93,13 +93,12 @@ export function createInteraction(o: InteractionOptions): Interaction {
     if (owner) owner.pulled = false
   }
 
-  const tapContextFor = (name: string, modified: boolean): TapContext => ({
+  const tapContextFor = (name: string, modified: boolean, at: Point): TapContext => ({
     name,
     modified,
     remove: (names) => store.remove(names),
-    takeToolOff: (id) => store.takeToolOff(id),
     toggleCollapsed: (id) => store.toggleCollapsed(id),
-    detachNote: (id) => store.detachNote(id),
+    openMenu: (id) => store.menu.set({ name: id, ...at }),
     showWaited: (id) => { const leads = scene.leadsOf(id); if (leads) store.ports.showWaited(leads.machine, leads.on) },
     cancelNode: (id) => {
       const view = store.get(id), take = view && watched(view)
@@ -121,7 +120,6 @@ export function createInteraction(o: InteractionOptions): Interaction {
       lastPaneTap,
       selectedIds: () => new Set(board.getNodes().filter((node) => node.selected).map((node) => node.id)),
       nodesForIds: (ids) => board.getNodes().filter((node) => ids.has(node.id)),
-      followersOf: (nodes) => store.attachedNodesOf([...nodes]),
       nodeById: (id) => board.getNode(id),
       getViewport: () => camera.getViewport(),
       screenToWorld: (point) => camera.screenToWorld(point),
@@ -151,12 +149,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
     commit_resize: (cmd) => { if (cmd.width !== undefined) store.setWidth(cmd.name, cmd.width); scene.setResize(null); refit() },
     cancel_resize: (cmd) => { store.cancelPull(cmd.name, cmd.restoreWidth); scene.setResize(null); refit() },
     drag_start: (cmd, io) => { if (io.pointer) o.props().onDragStart(io.pointer, cmd.nodes[0], [...cmd.nodes]) },
-    drag_move: (cmd, io) => {
-      board.upsertNodes(cmd.all)
-      if (!io.pointer) return
-      const now = cmd.nodes.map((node) => board.getNode(node.id)).filter((node): node is ElementNode => Boolean(node))
-      o.props().onDrag(io.pointer, now[0], now)
-    },
+    drag_move: (cmd) => board.upsertNodes(cmd.all),
     drag_stop: (cmd, io) => {
       if (!io.federated) return
       const live = cmd.nodes.map((one) => board.getNode(one.id) ?? one)
@@ -168,7 +161,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
       if (!node || !io.federated) return
       const event = native(io.federated), props = o.props()
       props.onNodeClick(event, node)
-      const consumed = PART_TAP_HANDLERS[cmd.part](tapContextFor(cmd.name, cmd.modified))
+      const consumed = PART_TAP_HANDLERS[cmd.part](tapContextFor(cmd.name, cmd.modified, client(event)))
       if (!consumed && cmd.doubleTap) props.onNodeDoubleClick(event, node)
     },
     pane_click: () => o.props().onPaneClick(),
