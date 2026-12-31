@@ -4139,6 +4139,60 @@ mod tests {
         assert_eq!(direct_ladder.primary().unwrap().graph_fingerprint, graph.fingerprint);
     }
 
+    /// The thread that launches the card's work also copies weights, and waits in a copy until the block before has left the slot.
+    /// So whatever else the card can compute meanwhile has to be launched by then.
+    #[test]
+    fn the_next_streamed_block_is_launched_before_the_one_after_it_is_copied() {
+        const MIB: u64 = 1024 * 1024;
+        let mut gb = GraphBuilder::new();
+        let mut cur = gb.input("x", TensorDesc::contiguous(vec![2, 16], DType::F32));
+        for at in 0..8 {
+            let block = gb.block_enter(format!("blk_{at}"));
+            let w = WeightRef::new("model", format!("blk.{at}.weight"), 2 * MIB, WeightEncoding::F32);
+            cur = gb.linear(format!("lin_{at}"), cur, 16, 16, w, None, PrecisionReq::strict_f32());
+            gb.block_exit(block);
+        }
+        gb.mark_output(cur);
+        let graph = gb.finish().unwrap();
+        let choices = select_kernels_for_graph(&graph, ExecTarget::CpuRef).unwrap();
+        let arena = allocate_arena(&graph, &choices).unwrap();
+
+        // Room for one slot, for two, and for two beside three blocks that stay.
+        for (weights_mib, slots, streamed) in [(2, 1, 8), (4, 2, 8), (10, 2, 5)] {
+            let budget = HardwareBudget {
+                usable_vram_bytes: arena.vmm_window_bytes + weights_mib * MIB,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 4,
+                block_compute_ms_hint: 5.0,
+            };
+            let ladder = plan_residency_ladder(&graph, &arena, &budget).unwrap();
+            let plan = ladder.primary().unwrap();
+            assert_eq!((plan.ring_slots, plan.streamed_blocks.len()), (slots, streamed), "{:?}", plan.residency_mode);
+            verify_schedule(&graph, plan).unwrap();
+
+            let runs = |block: crate::exec::graph::BlockId, enter: bool| {
+                plan.schedule.iter().position(|op| match op {
+                    ScheduleOp::ComputeNode { node_id, .. } => match graph.node(*node_id).unwrap().op {
+                        OpKind::BlockEnter(at) => enter && at == block,
+                        OpKind::BlockExit(at) => !enter && at == block,
+                        _ => false,
+                    },
+                    _ => false,
+                })
+            };
+            let copied = |block: crate::exec::graph::BlockId| {
+                plan.schedule.iter().position(|op| matches!(op, ScheduleOp::WeightH2D { block: Some(at), .. } if *at == block))
+            };
+            let streamed: Vec<_> = plan.streamed_blocks.iter().map(|&at| graph.blocks[at].id).collect();
+            for (at, &block) in streamed.iter().enumerate().skip(slots) {
+                let copied = copied(block);
+                assert!(copied > runs(streamed[at - 1], false), "block {at} is copied before the last one is launched");
+                assert!(copied < runs(block, true), "block {at} runs before it is copied");
+            }
+        }
+    }
+
     /// Codex Counterexample #1 (`design/strassen-model-cutover.md`):
     /// - Nonmonotonic aligned blocks `[2, 16, 2, 2, 2]` MiB in a `22 MiB` weight window MUST
     ///   discover `PartialResidentPin { resident_blocks: 2, ring_slots: 2 }`
