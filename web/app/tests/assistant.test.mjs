@@ -110,3 +110,11 @@ it("is no box: it moves none out of its way", async () => {
   const { x, y } = store.poseOf("shore")
   assert.deepEqual([x, y], [0, 0])
 })
+
+it("says what it's writing from its name on, and its box once that's written", () => {
+  const says = (name, args) => assistant.writingNow({ name, arguments: args })
+  assert.deepEqual([says("write_box", "{}"), says("write_box", '{"name": "Shot_3"}'), says("edit", '{"name": "Shot_3"}')], ["Writing a box…", "Writing Shot_3…", "Writing Shot_3…"])
+  assert.deepEqual([says("plan_timeline", "{}"), says("read_box", '{"name": "Pier"}'), says("list_boxes", "{}")], ["Planning a film…", "Looking at Pier…", "Looking around…"])
+  // A render that's asked for hasn't begun: its takes say so themselves.
+  assert.deepEqual([says("render", '{"names": ["Shot_3"]}'), assistant.writingNow(undefined)], [undefined, undefined])
+})
