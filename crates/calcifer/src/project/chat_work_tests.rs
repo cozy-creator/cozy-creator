@@ -2282,7 +2282,7 @@ fn a_plan_that_is_too_long_hears_of_the_gaps() {
             Ok(())
         }).unwrap();
         let did = chat.does("Twelve seconds", &[("plan_timeline", json!({"name": "Storm", "length_s": 12, "film": film}))]).await;
-        assert!(did[0].failed && did[0].output.contains("would last 16.0 seconds and not 12: Quay 6.0, a gap of 4.0, Crane 6.0."), "{}", did[0].output);
+        assert!(!did[0].failed && did[0].output.contains("The film lasts 16.0 seconds and not 12: Quay 6.0, a gap of 4.0, Crane 6.0."), "{}", did[0].output);
         chat.api.down().await.unwrap();
     });
 }
