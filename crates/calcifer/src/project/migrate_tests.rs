@@ -273,9 +273,14 @@ async fn a_new_project_is_whole_when_it_is_named() {
     assert_eq!(files(), [""; 0]);
     // Nor when it can't be named; one that was there before stays.
     std::fs::create_dir(dir.join(db::DB)).unwrap();
-    assert_eq!(new_database_with(&dir, format::starter(), |_, _| Ok(())).unwrap_err().code, "project_io");
+    assert_eq!(new_database_with(&dir, format::starter(), |_, _| Ok(())).unwrap_err().code, "project_exists");
     assert_eq!(files(), [db::DB]);
     std::fs::remove_dir(dir.join(db::DB)).unwrap();
+    // One that's there only once this one is made, as its drive comes back, stays too.
+    let appears = |_: &mut rusqlite::Connection, _: &std::path::Path| { std::fs::write(dir.join(db::DB), "another").unwrap(); Ok(()) };
+    assert_eq!(new_database_with(&dir, format::starter(), appears).unwrap_err().code, "project_exists");
+    assert_eq!((files(), std::fs::read(dir.join(db::DB)).unwrap()), (vec![db::DB.to_owned()], b"another".to_vec()));
+    std::fs::remove_file(dir.join(db::DB)).unwrap();
     let left = dir.join("project.db.new");
     std::fs::write(&left, "left").unwrap();
     assert_eq!(new_database_with(&dir, format::starter(), |_, _| Ok(())).unwrap_err().code, "project_db_exists");
@@ -293,8 +298,39 @@ async fn a_new_project_is_whole_when_it_is_named() {
     let known = api.calcifer.store().known_project(&id).unwrap().unwrap();
     assert_eq!((name.as_str(), code.as_deref(), keys.as_slice()), ("night_film", Some(known.code.as_str()), &["NF".to_owned()][..]));
     let opened = identify(&api, &made).unwrap();
-    assert_eq!((opened.id, Some(opened.code), vec![opened.key]), (id, code.clone(), keys.clone()));
-    assert_eq!(held(), (identity, code, keys));
+    assert_eq!((opened.id, Some(opened.code), vec![opened.key]), (id.clone(), code.clone(), keys.clone()));
+    assert_eq!(held(), (identity.clone(), code.clone(), keys.clone()));
+    // Another is never made over it, and the index has the one that's there: also when that can't be read just then.
+    assert_eq!(made_new(&api, &dir, "night_film", false).unwrap_err().code, "project_exists");
+    assert_eq!(held(), (identity.clone(), code.clone(), keys.clone()));
+    let before = api.calcifer.store().known_projects().unwrap();
+    std::fs::rename(dir.join(db::DB), dir.join("aside")).unwrap();
+    std::fs::write(dir.join(db::DB), "unreadable").unwrap();
+    assert_eq!(made_new(&api, &dir, "night_film", false).unwrap_err().code, "project_exists");
+    std::fs::rename(dir.join("aside"), dir.join(db::DB)).unwrap();
+    assert_eq!((held(), api.calcifer.store().known_projects().unwrap()), ((identity, code, keys), before));
+    let known = || api.calcifer.store().known_projects().unwrap().into_iter().map(|known| known.id).collect::<Vec<_>>();
+    assert_eq!(known(), [id.clone()]);
+    // One that's there after all, whatever failed as it was made, stays in the index.
+    super::not_made(&api, &made, &id, None);
+    assert_eq!(known(), [id.clone()]);
+    // Nor where it can't be told whether one is there: it says so by the folder's name.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let shut = tmp.path().join("holiday film");
+        std::fs::create_dir(&shut).unwrap();
+        let mode = |mode| std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        // Root looks into it all the same.
+        if std::fs::read_dir(&shut).is_err() {
+            let asked = json!({ "path": shut, "unencrypted": true }).to_string();
+            let refused = super::open(axum::extract::State(api.clone()), Default::default(), None, Ok(asked.into())).await.map(drop).map_err(|refused| refused.0).unwrap_err();
+            assert!(refused.code == "project_io" && refused.message.contains("the folder holiday film, so it made no project there"), "{refused:?}");
+        }
+        mode(0o700);
+        assert!(std::fs::read_dir(&shut).unwrap().next().is_none() && known() == [id]);
+    }
     api.calcifer.close();
 }
 
