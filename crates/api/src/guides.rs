@@ -427,10 +427,7 @@ const BOXES: &str = "- **Pictures:** Write a box's name where its picture is mea
 /// `guide` without what only the rewriter is asked: the request it gets, the object it answers with, which pictures it picks and what it sets.
 fn for_the_assistant(guide: &str) -> String {
     let (intro, _) = guide.split_once("\n## ").unwrap_or((guide, ""));
-    let form = intro.lines().find(|line| line.starts_with("Output **ONLY**")).and_then(|line| match line.split_once("`prompt` is ") {
-        Some((_, form)) => Some(format!("The full prompt is {form}")),
-        None => line.split_once("}`. ").map(|(_, form)| format!("The full prompt is plain text. {form}")),
-    });
+    let form = intro.lines().find(|line| line.starts_with("Output **ONLY**")).and_then(|line| Some(format!("The full prompt is {}", line.split_once("`prompt` is ")?.1)));
     let mut kept = vec![form.unwrap_or_default()];
     // Sheets of a Character that no box has by these names, with the lines below it.
     let mut views = false;
@@ -455,7 +452,7 @@ fn for_the_assistant(guide: &str) -> String {
         (" (`role: \"edit\"`)", ""),
         ("When an asset has `role: \"edit\"`", "When a picture is changed in place"),
         ("<edit_asset>", "<Kitchen>"),
-        ("cite their semantic `<group>` tag (e.g., `<ashlyn>`)", "cite them by name (`<Mara>`)"),
+        ("Cite a character by one tag (`<ashlyn>`)", "Cite a character by name (`<Mara>`)"),
         ("Cite multi-sheet characters by their semantic `<group>` tag (e.g., `<ashlyn>`)", "Cite characters by name (`<Mara>`)"),
         ("Cite multi-sheet characters by their `<group>` tag (e.g., `<ashlyn>`) or specific sheet (`<ashlyn.body>`, `<ashlyn.face>`)", "Cite characters by name (`<Mara>`)"),
         ("Cite each selected character by its semantic `<group>` or chosen single-view `<id>` tag (e.g., `<ashlyn>` or `<ashlyn.front>`, never pairing two separate reference images for the same person)", "Cite each character by name (`<Mara>`)"),
