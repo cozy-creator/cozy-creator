@@ -442,6 +442,8 @@ mod tests {
             );
             if builtin.spec.slots.is_empty() && builtin.spec.canvas.is_none() {
                 assert!(builtin.interface().callables.iter().any(|c| !c.internal && !c.calls.is_empty()));
+            } else if pkg_id == "_/sam3" {
+                assert!(builtin.tools().is_empty(), "no box is made by it");
             } else {
                 assert!(!builtin.tools().is_empty(), "{pkg_id} must declare tools");
             }

@@ -1382,8 +1382,9 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
 
     for builtin in api::builtins::all() {
         // The suite measures individual models. An orchestration package delegates
-        // to its children and may return several artifacts with different roles.
-        if builtin.servable().is_err() || builtin.spec.slots.is_empty() {
+        // to its children and may return several artifacts with different roles. One
+        // without a canvas tool (`sam3`) makes no picture, film or text to judge.
+        if builtin.servable().is_err() || builtin.spec.slots.is_empty() || builtin.tools().is_empty() {
             continue;
         }
         let iface = builtin.interface();
