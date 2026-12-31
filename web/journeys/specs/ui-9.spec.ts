@@ -81,7 +81,7 @@ test("UI-9: the menu shows kinds of boxes, and a finished take has its own butto
     await expect.poll(() => said(scratch, made)).toContain("lamp.1")
     await shots.snap(page, "orbit_beside")
     // The page goes to the new box, a moment later.
-    await page.getByRole("button", { name: "Back to canvas" }).click()
+    await page.getByRole("button", { name: "Up to the canvas" }).click()
     await waitForCanvasReady(page)
     await shots.snap(page, "orbit_on_the_canvas")
     await undo(page).click()

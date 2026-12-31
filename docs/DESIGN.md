@@ -210,6 +210,10 @@ A notice says that something happened by itself, later, and could be missed. Pau
 
 A box on the canvas is its picture and its name, with the number of its take, a video's length and what it's doing. Which model makes it is in Focus. Paul, 2026-12-30: "We can drop the concept of tools attaching to nodes, for now. Instead you just have nodes, and then you focus on nodes inside of them, for different views." So a box let go on another one is only moved, a file let go on the canvas is a box of its own wherever it lands, and a note is a Text box that hangs on nothing. What a box is made from goes in where it's open: named in its prompt, chosen for a Character, put on a Timeline.
 
+### Back, and up to the canvas
+
+Paul, 2026-12-30: "there is now a 'back' button (previous view) as well as an 'up' (return to canvas) button". Each box in Focus has an address of its own, so Back is the browser's own Back: the button, Alt and Left, and a mouse's back button go the same way, step by step. With each entry of the browser's history the page keeps which views stood before it (`app/trail.ts`), so the button can say where it leads and pass over a box that's been deleted. It never leaves the project; opened by its address, a box leads back to the canvas. Gone back to, a box is as it was left (`CanvasStore.leaves` and `asLeft`): the take that was looked at, the draft that was open, a Timeline's clip, playhead, zoom and scroll. Up, and Esc, go to the canvas from anywhere.
+
 ### Undo and what was deleted
 
 Undo has nothing to do with notices (Paul, 2026-12-30: "the undo history thing has nothing to do with notifications; COMPLETELY separate stack"). A step records what a person did, under words of its own, which only the buttons' hover text shows. Each box has its own history, used while it's open in Focus, and the canvas has one. What's done to a box from the canvas, a star for one, is taken back there too. An Undo that's refused, or can't bring everything back, says so at the button.

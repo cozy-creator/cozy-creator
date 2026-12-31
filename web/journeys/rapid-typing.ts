@@ -24,7 +24,7 @@ test("rapid keyboard edits survive focus and save without React errors", async (
     await shots.snap(page, "rapid_edit")
     health.assertClean("immediately after rapid typing")
     await expect(field).toHaveText(WORDS)
-    await focus.getByRole("button", { name: "Back to canvas" }).click()
+    await focus.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(focus).toBeHidden()
     await expect.poll(() => runCozy(["get", "note", "--json"], scratch.projectDir)).toContain(WORDS)
     health.assertClean("after saving")
@@ -57,7 +57,7 @@ test("rapid keyboard edits on a video card survive focus and save without React 
     health.assertClean("immediately after rapid typing on video card")
     await expect(prompt).toHaveText(VIDEO_WORDS)
 
-    await focus.getByRole("button", { name: "Back to canvas" }).click()
+    await focus.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(focus).toBeHidden()
     await expect.poll(() => runCozy(["get", "shot", "--json"], scratch.projectDir)).toContain(VIDEO_WORDS)
     health.assertClean("after saving video card")

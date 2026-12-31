@@ -2,6 +2,7 @@
 import { hasTimeline, opensOnChat } from "../timeline/opens"
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import type { NavigateFunction } from "react-router-dom"
+import { boxHere, cameBack, showsBox, trail, viewBefore, visit } from "../../app/trail"
 import { saveViewport } from "../../app/view"
 import type { Board } from "../board/Board"
 import type { Viewport } from "../board/Camera"
@@ -80,6 +81,9 @@ export interface FocusCameraController {
   openHere: (name: string) => void
   stopWriting: () => void
   leaveHere: () => void
+  before: () => { by: number; name?: string } | null
+  goBack: () => void
+  missing: () => void
   hereRenamed: (name: string) => void
   enterFocus: (room: FocusRoom | null) => void
   enterAddressed: (name: string) => void
@@ -107,7 +111,8 @@ export function useFocusCameraController({
   const travelRef = useRef<PendingTravel | null>(null)
   const fallbackRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const unmountedRef = useRef(false)
-  const closingAddress = useRef<string | null>(null)
+  /** The visit that Focus has just left, while the address still says so. */
+  const closing = useRef<number | null>(null)
   const pendingRenameTo = useRef<string | null>(null)
   const openedNow = useRef(opened)
   openedNow.current = opened
@@ -157,6 +162,7 @@ export function useFocusCameraController({
 
   /** Focus is off box `name`: on the canvas again, or on another box. */
   const closed = useCallback((name: string) => {
+    store.leaves(name)
     store.snapshotActiveDraft(name)
     void store.save(name)
     store.patchUi(name, {
@@ -166,7 +172,6 @@ export function useFocusCameraController({
       newTimeline: undefined,
       tabBadge: undefined,
       focusedShotId: undefined,
-      backTo: undefined,
       characterLook: undefined,
       characterDraft: undefined,
       characterPreview: undefined,
@@ -369,7 +374,7 @@ export function useFocusCameraController({
   /** Focus one asset while preserving Wander's camera and palette state. */
   const writeHere = useCallback(
     (name: string, options?: { immediate?: boolean }) => {
-      closingAddress.current = null
+      closing.current = null
       if (store.inPlace?.name === name) return
       const view = store.get(name)
       if (!view?.asset || view.ui.draftName !== undefined) return
@@ -413,14 +418,33 @@ export function useFocusCameraController({
     flow.fade.show(0)
   }, [store, flow, dispatch, clearFallback, releaseStoreFocus])
 
+  /** The view before this one in the project, and how far back in the browser's history. */
+  const before = useCallback(() => viewBefore(trail.get(), location.pathname, to(), (step) => store.nameAt(step)), [store, to])
+
   const leaveHere = useCallback(() => {
     const name = store.inPlace?.name ?? store.focusedName.get()
     if (!name) return
-    closingAddress.current = name
+    closing.current = visit()
     pendingRenameTo.current = null
     stopWriting()
     navigate(to())
   }, [store, navigate, stopWriting, to])
+
+  /** To the view this one was opened from, as the browser's own Back goes. With none in this project, to the canvas. */
+  const goBack = useCallback(() => {
+    const at = before()
+    if (at) navigate(-at.by)
+    else if (store.inPlace || store.focusedName.get()) leaveHere()
+    else navigate(to(), { replace: true })
+  }, [before, navigate, store, leaveHere, to])
+
+  /** The address names a box that isn't there: renamed since, its address is put right; gone back to, it's passed over. */
+  const missing = useCallback(() => {
+    const now = store.nameAt({ path: "", box: boxHere() })
+    if (now !== undefined) navigate(to(focusedAssetPath(now)), { replace: true })
+    else if (cameBack()) goBack()
+    else leaveHere()
+  }, [store, navigate, to, goBack, leaveHere])
 
   const hereRenamed = useCallback(
     (name: string) => {
@@ -434,10 +458,14 @@ export function useFocusCameraController({
   const enterAddressed = useCallback(
     (name: string) => {
       const current = openedNow.current
-      if (!current || current !== name || closingAddress.current === name) return
+      if (!current || current !== name || closing.current === visit()) return
+      const opens = store.inPlace?.name !== name
       writeHere(name)
+      const id = store.idOf(name)
+      if (id) showsBox(id)
+      if (opens && cameBack()) store.asLeft(name)
     },
-    [writeHere],
+    [store, writeHere],
   )
 
   // If the store clears focus externally (e.g. deleted card or detach), reconcile the FSM and restore tools/camera.
@@ -448,7 +476,6 @@ export function useFocusCameraController({
   // The address says which box is being worked on, so a reload or Back finds it, and anything else leaves it.
   useEffect(() => {
     const current = openedNow.current
-    if (!current || current !== closingAddress.current) closingAddress.current = null
     if (!current) stopWriting()
   }, [opened, stopWriting])
 
@@ -459,7 +486,7 @@ export function useFocusCameraController({
     prevProjectId.current = projectId
     if (previous !== null && projectId !== previous) {
       tokenRef.current += 1
-      closingAddress.current = null
+      closing.current = null
       pendingRenameTo.current = null
       aim.current = null
       travelRef.current = null
@@ -597,6 +624,9 @@ export function useFocusCameraController({
     openHere,
     stopWriting,
     leaveHere,
+    before,
+    goBack,
+    missing,
     hereRenamed,
     enterFocus,
     enterAddressed,

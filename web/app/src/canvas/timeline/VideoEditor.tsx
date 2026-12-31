@@ -209,7 +209,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   const clips = useMemo(() => withPlans(store, draft ?? written, fps), [store, draft, written, fps, plans])
   const [leftAt] = useState(view?.ui.leftAt)
   const [selected, setSelected] = useState<number | null>(leftAt?.clip ?? null)
-  const [zoom, setZoom] = useState(1)
+  const [zoom, setZoom] = useState(leftAt?.zoom ?? 1)
   const [room, setRoom] = useState(0)
   const [seen, setSeen] = useState({ from: 0, to: 0 })
   const [caret, setCaret] = useState<number | null>(null)
@@ -403,6 +403,25 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     const held = track.current?.getBoundingClientRect()
     return held && held.width ? ((clientX - held.left) / held.width) * track.current!.offsetWidth : 0
   }, [])
+
+  // How it is as Focus leaves it, and there again.
+  const picks = useRef(selected)
+  picks.current = selected
+  const zoomed = useRef(zoom)
+  zoomed.current = zoom
+  useEffect(() => {
+    const at = () => ({ clip: picks.current, frame: preview.frame.get(), zoom: zoomed.current, left: scroller.current?.scrollLeft ?? 0 })
+    store.timelineAt = at
+    return () => {
+      if (store.timelineAt === at) store.timelineAt = undefined
+    }
+  }, [preview, store])
+  const scrolled = useRef(!leftAt)
+  useLayoutEffect(() => {
+    if (scrolled.current || !room || !layout.frames || !scroller.current) return
+    scrolled.current = true
+    scroller.current.scrollLeft = leftAt?.left ?? 0
+  }, [layout, room, leftAt])
 
   /** Zoomed to `next` times the fit, around `anchor` (a client x), else the playhead. */
   const zoomTo = useCallback(
@@ -600,7 +619,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     (index: number) => {
       const targetName = resolveName()
       const clip = current.current[index]
-      if (targetName && clip && store.get(boxOf(clip))) store.openShot(targetName, boxOf(clip), { clip: index, frame: preview.frame.get() })
+      if (targetName && clip && store.get(boxOf(clip))) store.ports.openHere(boxOf(clip))
     },
     [preview, resolveName, store],
   )
@@ -704,7 +723,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     if (event.key === " ") {
       held()
       preview.toggle()
-    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    } else if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && !event.altKey && !event.metaKey) {
       held()
       const by = event.key === "ArrowLeft" ? -1 : 1
       // The end just pulled, a frame at a time. Otherwise the playhead.
