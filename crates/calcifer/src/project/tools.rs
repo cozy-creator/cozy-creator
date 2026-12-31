@@ -1002,7 +1002,7 @@ fn cut(
                 let part = work.path().join(format!("{k}-black.ts"));
                 let mut black = quiet(ffmpeg);
                 black.made(&format!("color=c=black:s={width}x{height}:r={}", probe.rate_text), (stretch.frames() + 1) as f64 / fps);
-                black.args(["-frames:v", &stretch.frames().to_string(), "-c:v", "libx264", "-preset", "veryfast"]).args(bit_rate(probe.video_bit_rate));
+                black.args(["-frames:v", &stretch.frames().to_string(), "-c:v", "libx264", "-preset", "veryfast"]).args(bit_rate(probe.video_bit_rate, (width, height)));
                 black.args(strassen_media::mux::key_frame_args(probe.rate));
                 run(black.args(["-pix_fmt", &probe.pix_fmt, "-r", &probe.rate_text, "-f", "mpegts"]).arg(&part))?;
                 let _ = writeln!(list, "file '{}'", part.display().to_string().replace('\'', r"'\''"));
@@ -1012,7 +1012,7 @@ fn cut(
             for (n, (from, to, copy)) in spans(stretch.from, stretch.to, probe.frames, &probe.keys).into_iter().enumerate() {
                 let count = (to - from).to_string();
                 // An edge piece is the same file for the same take, frames and encoding, whatever cuts it.
-                let encoding = format!("libx264 veryfast {} {} {}", bit_rate(probe.video_bit_rate).join(" "), probe.pix_fmt, probe.rate_text);
+                let encoding = format!("libx264 veryfast {} {} {}", bit_rate(probe.video_bit_rate, (width, height)).join(" "), probe.pix_fmt, probe.rate_text);
                 let encoding = &hex::encode(Sha256::digest(encoding.as_bytes()))[..8];
                 let take = &piece.digest.trim_start_matches("sha256:")[..16];
                 let part = match copy {
@@ -1036,7 +1036,7 @@ fn cut(
                     let mut encoding = quiet(ffmpeg);
                     encoding.args(["-noaccurate_seek", "-ss", &at]).input(&piece.path);
                     encoding.args(["-map", "0:v:0", "-vf", &trim, "-frames:v", &count, "-c:v", "libx264", "-preset", "veryfast"]);
-                    encoding.args(bit_rate(probe.video_bit_rate)).args(strassen_media::mux::key_frame_args(probe.rate));
+                    encoding.args(bit_rate(probe.video_bit_rate, (width, height))).args(strassen_media::mux::key_frame_args(probe.rate));
                     encoding.args(["-pix_fmt", &probe.pix_fmt, "-r", &probe.rate_text, "-f", "mpegts"]).arg(&staged);
                     run(&mut encoding)?;
                     std::fs::rename(&staged, &part).map_err(io)?;
@@ -1083,7 +1083,7 @@ fn cut(
             inputs += 1;
         }
         let _ = write!(filter, "{joined}concat=n={}:v=1:a=0[v]", seen.len());
-        whole.args(["-filter_complex", &filter, "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast"]).args(bit_rate(highest)).args(strassen_media::mux::key_frame_args(fps));
+        whole.args(["-filter_complex", &filter, "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast"]).args(bit_rate(highest, (width, height))).args(strassen_media::mux::key_frame_args(fps));
         whole.args(["-pix_fmt", "yuv420p", "-r", &rate, "-f", "mp4"]).arg(&video);
         run_counting(&mut whole, &|frame| told(share(frame)))?;
     }
@@ -1294,9 +1294,10 @@ struct Sound {
 }
 
 /// The encoder's bitrate flags for a source's `bit_rate`: the same average, capped at it over a
-/// two-second buffer; without one, the encoder's own quality.
-fn bit_rate(bit_rate: Option<u64>) -> Vec<String> {
-    match bit_rate {
+/// two-second buffer; without one, the encoder's own quality. A picture that hardly changes has next to none: held to
+/// that, its first frame comes out grey, so it's at least a quarter of a bit a second for each pixel.
+fn bit_rate(bit_rate: Option<u64>, (width, height): (u64, u64)) -> Vec<String> {
+    match bit_rate.map(|rate| rate.max(width * height / 4)) {
         Some(rate) => ["-b:v", &rate.to_string(), "-maxrate", &rate.to_string(), "-bufsize", &(2 * rate).to_string()]
             .map(str::to_owned)
             .into(),
@@ -2057,6 +2058,28 @@ mod tests {
         near(seen[0].1, 101);
         near(seen[0].2, 101);
         assert_eq!(otio["tracks"]["children"][0]["children"][0]["metadata"]["cozy"]["framing"], json!("fit"));
+    }
+
+    /// A title card saved as a video has next to no bitrate. Cut from it, joined by copying or encoded whole, it keeps its colour.
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe on PATH"]
+    fn a_flat_clip_keeps_its_colour() {
+        let root = tempfile::tempdir().unwrap();
+        let (ffmpeg, ffprobe, folder) = (Path::new("ffmpeg"), Path::new("ffprobe"), Folder::at(root.path()));
+        std::fs::create_dir_all(root.path().join("files")).unwrap();
+        let path = root.path().join("files/card.mp4");
+        run(quiet(ffmpeg).args(["-f", "lavfi", "-i", "color=c=orange:s=640x360:r=24:d=5", "-c:v", "libx264", "-pix_fmt", "yuv420p"]).arg(&path)).unwrap();
+        assert!(probe(ffprobe, &path, false).unwrap().video_bit_rate.is_some_and(|rate| rate < 20_000));
+        let card = Piece { asset: "card".into(), path, digest: format!("sha256:{:x<64}", "card"), file: "files/card.mp4".into(), shape: Some(Shape { width: 640, height: 360, fps: 24.0, frames: 120 }), still: false, start: 10, end: 34, framing: Framing::Fill, at: None, row: 0 };
+        for fast in [true, false] {
+            let canvas = Canvas::of(json!({}).as_object().unwrap(), &mut vec![]);
+            let (_, film) = cut(ffmpeg, ffprobe, &folder, std::slice::from_ref(&card), &canvas, "card.mp4", &root.path().join("cache"), &|_| true, fast).unwrap();
+            for n in [0, 12, 23] {
+                let pick = format!("select=eq(n\\,{n}),scale=1:1,format=rgb24");
+                let is = Media::new(ffmpeg).args(["-v", "error"]).input(&film).args(["-vf", &pick, "-frames:v", "1", "-f", "rawvideo", "-"]).output().unwrap().stdout;
+                assert!(is.iter().zip([255u8, 165, 0]).all(|(is, was)| is.abs_diff(was) < 10), "frame {n}, fast: {fast}: {is:?}");
+            }
+        }
     }
 
     /// A light clip over a dark film: it's seen there and past the film's end, joined by copying or encoded whole, and isn't heard.
