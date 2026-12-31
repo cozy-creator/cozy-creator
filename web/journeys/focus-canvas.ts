@@ -443,7 +443,7 @@ test("a Timeline opens its shots' boxes and leads back, and a shot that isn't ma
   }
 })
 
-test("a clip's frames, zoomed in and straight out again, are never drawn from an address that's given up", async ({ page }) => {
+test("a clip's frames keep their shape, and a zoom asks for no others", async ({ page }) => {
   test.setTimeout(180_000)
   const health = new PageHealthGuard(page)
   const scratch = createScratchProject("timeline_zoomed")
@@ -451,23 +451,22 @@ test("a clip's frames, zoomed in and straight out again, are never drawn from an
     runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Harbor", "video", "testsrc2=size=832x480:rate=24")}film:\n  kind: edit\n  cozy/edit:\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<Harbor>"\n`)
     await page.goto(`${scratch.url}/nodes/film`)
     const frames = page.locator(".tl-frames img")
-    const drawn = () => frames.evaluateAll((all) => all.map((one) => (one as HTMLImageElement).naturalWidth > 0))
+    const drawn = () => frames.evaluateAll((all) => all.length > 0 && all.every((one) => (one as HTMLImageElement).naturalWidth > 0))
     // Calcifer makes them first, and on a busy computer that takes a while.
-    await expect.poll(drawn, { timeout: 90_000 }).toEqual([true])
+    await expect.poll(drawn, { timeout: 90_000 }).toBe(true)
+    const shape = await page.locator(".tl-frames .tl-tile").first().evaluate((one) => one.getBoundingClientRect().width / one.getBoundingClientRect().height)
+    expect(shape, "a frame keeps its shape").toBeCloseTo(832 / 480, 1)
     const zoom = async (way: "in" | "out") => {
       for (let i = 0; i < 6; i++) await page.getByRole("button", { name: `Zoom ${way} timeline` }).click()
     }
-    // The other frames are asked for, and on their way for longer than they're wanted.
-    await page.route(/strip=/, async (route) => {
-      await new Promise((done) => setTimeout(done, 2000))
-      await route.continue().catch(() => {})
-    })
-    const others = page.waitForRequest(/strip=/)
+    let asked = 0
+    page.on("request", (request) => void (/strip=/.test(request.url()) && asked++))
     await zoom("in")
-    await others
+    expect(await drawn(), "never empty while it's zoomed").toBe(true)
     await zoom("out")
-    await page.waitForTimeout(3000)
-    await expect.poll(drawn).toEqual([true])
+    await zoom("out")
+    expect(asked).toBe(0)
+    await expect.poll(drawn).toBe(true)
     health.assertClean("at the end")
   } finally {
     await page.close()
@@ -490,15 +489,20 @@ test("a Timeline takes the project's assets by a drag and by a click, and its fi
     await page.goto(`${scratch.url}/nodes/film`)
     await expect(assets.locator(".tl-one")).toHaveCount(3)
     await expect(film.locator(".tl-slot")).toHaveCount(3)
-    await expect(film.locator(".tl-ruler")).toContainText("0:14")
+    await expect(film.locator(".tl-ruler")).toContainText("0:25")
     await shots.snap(page, "empty")
 
-    // A slot says both ways to fill it, and the first leads to the assets by the keys alone.
+    // It zooms out from there, with nothing on it too.
+    await film.getByRole("button", { name: "Zoom out timeline" }).click()
+    await expect(film.locator(".tl-ruler")).toContainText("0:40")
+    await shots.snap(page, "zoomed_out")
+    await film.getByRole("button", { name: "Zoom in timeline" }).click()
+    // A slot is a new shot at once.
     await film.locator(".tl-slot").first().click()
-    await expect(page.getByRole("menuitem", { name: "Make a new shot, 5 s" })).toBeVisible()
-    await shots.snap(page, "slot")
-    await page.getByRole("menuitem", { name: "Choose an asset" }).click()
-    await expect(assets.locator(".tl-one").first()).toBeFocused()
+    await expect.poll(clips).toHaveLength(1)
+    await shots.snap(page, "new_shot")
+    await page.keyboard.press("Delete")
+    await expect.poll(clips).toEqual([])
 
     const drag = async (name: string, x: number) => {
       const from = (await one(name).boundingBox())!
@@ -682,14 +686,20 @@ test("a Timeline in an empty project takes a file from the computer", async ({ p
     runCozy(["apply", "-f", "-"], scratch.projectDir, `film:\n  kind: edit\n  cozy/edit:\n    timeline:\n      tracks: []\n`)
     await page.goto(`${scratch.url}/nodes/film`)
     const film = page.locator('section.focus-viewport[data-focused-asset="film"]')
-    await film.locator(".tl-slot").first().click()
-    await expect(page.getByRole("menuitem", { name: "Choose an asset" })).toHaveCount(0)
-    await shots.snap(page, "slot")
     const chooser = page.waitForEvent("filechooser")
-    await page.getByRole("menuitem", { name: "Files from this computer" }).click()
+    await film.getByRole("region", { name: "Assets" }).getByRole("button", { name: "Files" }).click()
     await (await chooser).setFiles(file)
+    // It lies among the assets then, and a click puts it on the line.
+    await film.getByRole("region", { name: "Assets" }).locator(".tl-one").click()
     await expect(film.locator(".tl-clip")).toHaveCount(1)
     await shots.snap(page, "placed")
+    // Past what the line shows, it goes along with the clips.
+    for (let n = 2; n < 7; n++) {
+      await film.locator(".tl-slot").click()
+      await expect(film.locator(".tl-clip")).toHaveCount(n)
+      await expect(film.locator(".tl-slot")).toBeInViewport({ ratio: 0.9 })
+    }
+    await shots.snap(page, "six_shots")
     health.assertClean("at the end")
   } finally {
     await page.close()
