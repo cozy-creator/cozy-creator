@@ -71,7 +71,7 @@ async fn settled(api: &Arc<Api>, hub: &str, on: &[On], ranked: Ranked, boxed: Op
     }
     let at = first(&all);
     let better = match at > 0 && judged {
-        true => Some(AutoBetter { tool: plans[0].tool.clone(), line: better(&plans[0].title, lacks(api, &hub, on, &all[0]).await), rationale: plans[0].provenance.rationale.take() }),
+        true => Some(AutoBetter { tool: plans[0].tool.clone(), line: better(&plans[0].title, lacks(api, &hub, &all[0]).await), rationale: plans[0].provenance.rationale.take() }),
         false => None,
     };
     let mut plan = plans.swap_remove(at);
@@ -86,10 +86,11 @@ fn better(title: &str, bytes: u64) -> String {
     }
 }
 
-/// How much of `found` the first of its machines would download, as that one gets it; 0: nobody says.
-async fn lacks(api: &Arc<Api>, hub: &str, on: &[On], found: &Found) -> u64 {
+/// How much of `found` would be downloaded where it had no room, else where it has, as that machine gets it; 0: nobody says.
+async fn lacks(api: &Arc<Api>, hub: &str, found: &Found) -> u64 {
     let Some((package, function, made, request)) = &found.asked else { return 0 };
-    let Some(frame) = on.iter().find_map(|on| api.machines.frame(&on.to_string())) else { return 0 };
+    let Some(offer) = placement::unable(&found.offers).filter(|offer| !offer.no_gpu()).or(found.offers.iter().find(|offer| offer.fits)) else { return 0 };
+    let Some(frame) = api.machines.frame(&offer.machine.to_string()) else { return 0 };
     let models = fit::checkpoints(api, hub, package, function, made, Some(request), Some(&frame)).await;
     models.iter().map(|model| model.bytes).sum()
 }

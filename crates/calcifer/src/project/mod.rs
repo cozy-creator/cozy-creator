@@ -7597,7 +7597,17 @@ impl Walk {
                 }
                 continue;
             };
-            walker.waiting.remove(&unsent.key);
+            let silent = walker.waiting.remove(&unsent.key);
+            // It waited with a model that was chosen without Qwen4. Now that something can run, Qwen4 is asked first, at its turn.
+            if (silent || walker.unable.get(&unsent.key).is_some_and(|held| held.asks.is_none())) && walker.routes.get(&unsent.key).is_some_and(|plan| plan.unasked) {
+                walker.routes.remove(&unsent.key);
+                walker.quotables.remove(&unsent.key);
+                walker.unable.remove(&unsent.key);
+                walker.placed.remove(&unsent.key);
+                walker.starts.remove(&unsent.key);
+                rooms = true;
+                continue;
+            }
             let goes_here = well_placed(&api, &placement.offers, &chosen, None, "", now).machine.is_local();
             if goes_here {
                 let ask = walk.walk.asks.iter().find(|ask| ask.id == unsent.ask);

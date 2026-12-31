@@ -25,6 +25,19 @@ async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
     (api, project)
 }
 
+/// `machine` holds all of `models` and nothing else, and is as `too` makes it.
+fn holds(api: &Api, machine: &str, models: &[(&str, u64)], too: impl Fn(&mut v1::StatusFrame)) {
+    let mut frame = api.machines.frame(machine).unwrap();
+    frame.models = models.iter().map(|(model, gb)| {
+        let (model, release) = model.split_once('@').unwrap();
+        let held = v1::Checkpoint { tree: format!("sha256:{model}@{release}"), manifest: "sha256:header".into(), release: release.into(), role: "model".into(), bytes: gb * GB, held_bytes: gb * GB, complete: Some(true), ..Default::default() };
+        v1::Model { model: model.into(), checkpoints: vec![held], ..Default::default() }
+    }).collect();
+    too(&mut frame);
+    api.machines.stream_test_frame(machine, frame);
+    api.calcifer.machine_changed();
+}
+
 async fn makes_auto(api: &Arc<Api>, project: &Project, on: &[&str]) {
     makes(api, project, "Box", "cozy/auto").await;
     project.folder.edit(|written| written.set("Box", json!({"node_kind": "image"}).as_object().unwrap())).unwrap();
@@ -160,13 +173,7 @@ fn what_is_on_ones_own_computer_goes_first() {
             let root = tempfile::tempdir().unwrap();
             let (api, project) = stage(root.path()).await;
             let _runs = here(&api, 800, 100);
-            let mut frame = api.machines.frame("local").unwrap();
-            frame.models = there.iter().chain([&(crate::vlm::default_qwen4_checkpoint(), 37)]).map(|(model, gb)| {
-                let (model, release) = model.split_once('@').unwrap();
-                let held = v1::Checkpoint { tree: format!("sha256:{model}@{release}"), manifest: "sha256:header".into(), release: release.into(), role: "model".into(), bytes: gb * GB, held_bytes: gb * GB, complete: Some(true), ..Default::default() };
-                v1::Model { model: model.into(), checkpoints: vec![held], ..Default::default() }
-            }).collect();
-            api.machines.stream_test_frame("local", frame);
+            holds(&api, "local", &[there, &[(crate::vlm::default_qwen4_checkpoint(), 37)]].concat(), |_| {});
             up(&api, root.path(), "local");
             makes_auto(&api, &project, &["local"]).await;
             let asked = answers(&api, &project, BOTH).await;
@@ -178,5 +185,69 @@ fn what_is_on_ones_own_computer_goes_first() {
             assert_eq!(routed.better.is_some(), there.len() == 2);
             api.down().await.unwrap();
         }
+    });
+}
+
+/// Where Qwen4 can't be asked and nothing else has room either, the box waits; once there's room Qwen4 is asked, and what it says counts.
+#[test]
+fn qwen4_is_asked_once_a_waiting_box_has_room() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = stage(root.path()).await;
+        free(&api, 50);
+        makes_auto(&api, &project, &["rental"]).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert!(runs(&api, &project).await.is_empty());
+        free(&api, 300);
+        answers(&api, &project, r#"{"tool":"flux.3-klein/image","rationale":"It suits."}"#).await;
+        let (run, routed) = made(&api, &project, 1).await;
+        assert!(run.target.contains("flux.3-klein/image"), "{}", run.target);
+        assert_eq!((routed.rationale.as_deref(), routed.warnings), (Some("It suits."), vec![]));
+        api.down().await.unwrap();
+    });
+}
+
+/// What a machine without a GPU holds doesn't count: a box on Auto goes to the one that has one.
+#[test]
+fn what_lies_on_a_machine_without_a_gpu_isnt_there_for_auto() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = stage(root.path()).await;
+        let hub = api.machines.hubs.default_origin();
+        for lora in ["here", "both"] {
+            let card = json!({"model": {"org": "acme", "name": lora, "created_at": "2026-12-01T00:00:00Z", "kind": "lora", "family": "flux-3-klein", "triggers": [], "strength": 0.8, "tags": ["ink"]}, "releases": [], "checkpoints": []});
+            api.machines.hubs.model_tags.record_card(&hub, &serde_json::from_value(card).unwrap());
+        }
+        let _runs = here(&api, 800, 100);
+        let bare = |frame: &mut v1::StatusFrame| frame.gpus.clear();
+        holds(&api, "local", &[("acme/here@1.0.0", 1), ("acme/both@1.0.0", 1), WEIGHTS[0], WEIGHTS[1]], bare);
+        holds(&api, "rental", &[("acme/both@1.0.0", 1)], |_| {});
+        let on = ["local", "rental"].map(|name| api::calcifer::On::Machine(name.into())).to_vec();
+        let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "an ink drawing".into(), mentions: vec![], user_params: Default::default(), images: vec![], on };
+        let prepared = crate::router::prepare_route_with_api(&api, Some(&project.id), "", input, false).await.unwrap();
+        assert_eq!(prepared.catalog.loras.iter().map(|lora| lora.model.as_str()).collect::<Vec<_>>(), ["acme/both"]);
+        assert!(!prepared.known["flux.3-klein/image"].here);
+        api.down().await.unwrap();
+    });
+}
+
+/// How much the better model takes is said for the machine that had no room for it, not for one that couldn't make the box at all.
+#[test]
+fn the_better_model_is_measured_where_it_had_no_room() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = stage(root.path()).await;
+        let _runs = here(&api, 800, 100);
+        holds(&api, "local", &WEIGHTS[2..], |frame| frame.gpus.clear());
+        up(&api, root.path(), "local");
+        free(&api, 300);
+        makes_auto(&api, &project, &["local", "rental"]).await;
+        nth(&api, &project, 0).await;
+        free(&api, 60);
+        answers(&api, &project, BOTH).await;
+        let (run, routed) = made(&api, &project, 1).await;
+        assert_eq!((run.machine.as_deref(), run.target.contains("flux.3-klein/image")), (Some("rental"), true));
+        assert_eq!(routed.better.unwrap().line, "Qwen Image 2.1 would suit this better and takes 69 GB.");
+        api.down().await.unwrap();
     });
 }

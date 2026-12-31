@@ -279,6 +279,7 @@ mod tests {
             prompt: "Lighthouse".into(),
             negative_prompt: None,
             provenance: Default::default(),
+            unasked: false,
         };
         let response = |execution| {
             serde_json::to_value(PromptRouteResponse::new(plan.clone(), execution)).unwrap()

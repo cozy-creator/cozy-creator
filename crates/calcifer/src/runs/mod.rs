@@ -2627,6 +2627,7 @@ pub(crate) mod tests {
                 better: None,
                 warnings: Vec::new(),
             },
+            unasked: false,
         };
 
         // As the CLI sends them, every spelling of one prompt reads the same, and only what the routing read is kept from the tool.
@@ -4578,6 +4579,7 @@ pub(crate) mod tests {
                 router_model: None, tool: "flux-3-klein/image".into(), checkpoint: None, loras: vec![], params: BTreeMap::new(),
                 prompt: "a cat".into(), negative_prompt: None, rationale: None, better: None, warnings: vec![],
             },
+            unasked: false,
         }
     }
 
@@ -4781,6 +4783,7 @@ pub(crate) mod tests {
                 better: None,
                 warnings: vec![],
             },
+            unasked: false,
         };
         save_bound_auto_plan(&api, None, "key-standalone-1", "sha256:abc", &plan).await.unwrap();
         let loaded = load_bound_auto_plan(&api, None, "key-standalone-1", "sha256:abc")

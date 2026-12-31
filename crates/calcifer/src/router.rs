@@ -307,6 +307,9 @@ pub(crate) struct AutoRoutePlan {
     pub(crate) negative_prompt: Option<String>,
     /// Full take provenance persisted onto `Version.routed`.
     pub(crate) provenance: AutoRouteProvenance,
+    /// Qwen4 couldn't be asked: a box that has to wait with it is asked about anew once there's room.
+    #[serde(default)]
+    pub(crate) unasked: bool,
 }
 
 impl AutoRoutePlan {
@@ -1178,7 +1181,7 @@ pub(crate) fn validate_and_finalize_plans(
 pub(crate) fn unasked(prepared: &PreparedAutoRoute, why: &Error) -> Ranked {
     let warning = format!("Qwen4 couldn't be asked which model suits: {}", why.message);
     let plans = fixed_order(&prepared.candidates).into_iter()
-        .map(|chosen| finalized(RawRouteDecision::default(), vec![warning.clone()], None, &prepared.input, chosen, &prepared.catalog, &prepared.full_tools))
+        .map(|chosen| AutoRoutePlan { unasked: true, ..finalized(RawRouteDecision::default(), vec![warning.clone()], None, &prepared.input, chosen, &prepared.catalog, &prepared.full_tools) })
         .collect();
     Ranked { plans, judged: false }
 }
@@ -1438,6 +1441,7 @@ fn finalized(
         prompt,
         negative_prompt,
         provenance,
+        unasked: false,
     }
 }
 
@@ -1530,14 +1534,18 @@ async fn prepared_route(
     let full_tools = runnable_tools(api, project_id, &resolved_hub).await?;
     let entries = api.machines.hubs.model_tags.entries_for_hub(&resolved_hub);
     let mut catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(&input.node_kind));
-    // A checkpoint or LoRA that Auto chooses is never downloaded for that.
-    let frames: Vec<_> = input.on.iter().filter_map(|on| api.machines.frame(&on.to_string())).collect();
-    let held: HashSet<String> = (frames.iter().flat_map(|frame| &frame.models))
-        .filter(|model| model.checkpoints.iter().any(|held| held.complete == Some(true) || held.bytes > 0 && held.held_bytes >= held.bytes))
-        .map(|model| canonical_model_slug(&model.model))
+    // The machines that can make it: what lies on one without a GPU isn't there for it.
+    let frames: Vec<_> = (input.on.iter().filter_map(|on| api.machines.frame(&on.to_string())))
+        .filter(|frame| !frame.gpus.is_empty() && frame.node.gpu_problems.is_empty())
         .collect();
-    catalog.checkpoints.retain(|checkpoint| held.contains(&canonical_model_slug(&checkpoint.model)));
-    catalog.loras.retain(|lora| held.contains(&canonical_model_slug(&lora.model)));
+    // A checkpoint or LoRA that Auto chooses is never downloaded for that, whichever of them makes it.
+    let whole = |frame: &::api::machine::StatusFrame, slug: &str| {
+        (frame.models.iter().filter(|model| canonical_model_slug(&model.model) == slug).flat_map(|model| &model.checkpoints))
+            .any(|held| held.complete == Some(true) || held.bytes > 0 && held.held_bytes >= held.bytes)
+    };
+    let held = |model: &str| !frames.is_empty() && frames.iter().all(|frame| whole(frame, &canonical_model_slug(model)));
+    catalog.checkpoints.retain(|checkpoint| held(&checkpoint.model));
+    catalog.loras.retain(|lora| held(&lora.model));
 
     let candidates = filter_candidate_tools(
         &catalog,
