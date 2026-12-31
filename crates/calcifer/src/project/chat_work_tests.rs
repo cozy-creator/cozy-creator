@@ -2322,34 +2322,49 @@ fn a_film_changed_in_part_keeps_the_rest() {
 }
 
 
-/// A prompt written in full goes to a model as it's written, with every picture it names: it gets the model it's for as it's written, and the short
-/// prompt names all that it names. `cozy/auto` that's there already stays, and then no full prompt is kept.
+/// A prompt written in full goes to its model as it's written, with every picture it names, in the take it names: the short prompt names all of them too.
+/// Without a model named it's kept for none, and the answer says so.
 #[test]
 fn a_full_prompt_reaches_its_model_with_every_picture_it_names() {
     deep(async {
         let mut chat = Chat::new().await;
-        let mut files = vec![];
-        for (n, name) in ["shot_1", "shot_2"].into_iter().enumerate() {
-            let file = chat.root.path().join(format!("{name}.png"));
-            std::fs::write(&file, [super::link_tests::picture(), vec![n as u8]].concat()).unwrap();
-            files.push(chat.project.folder.keep(&file).unwrap());
-            chat.project.folder.update_lock(|lock| lock.asset_mut(name, "image").versions.push(Version { number: 1, files: [("image".to_owned(), files[n].clone())].into(), ..Default::default() })).unwrap();
-        }
+        let takes = |name: &str, number: u32, byte: u8| {
+            let file = chat.root.path().join(format!("{name}.{number}.png"));
+            std::fs::write(&file, [super::link_tests::picture(), vec![byte]].concat()).unwrap();
+            let kept = chat.project.folder.keep(&file).unwrap();
+            chat.project.folder.update_lock(|lock| lock.asset_mut(name, "image").versions.push(Version { number, files: [("image".to_owned(), kept.clone())].into(), ..Default::default() })).unwrap();
+            kept
+        };
+        let files = [takes("shot_1", 1, 1), takes("shot_2", 1, 2)];
+        takes("shot_2", 2, 3);
         make(&chat.api, &chat.project, json!({"name": "sky", "exact": true, "kind": "image", "tool": "cozy/auto", "fields": {"prompt": "A sky."}})).await;
-        let full = "A photograph of the woman in <shot_1> on the left and the man in <shot_2> on the right. <Nobody> waits. <shot_2> laughs.";
+        let full = "A photograph of the woman in <shot_1> on the left and the man in <shot_2.1> on the right. <Nobody> waits. <shot_2.1> laughs.";
+        let walk = "summary:\n[reference generation] <Subject 1> walks.\n\nsubject_definitions:\n<Subject 1> is the woman in <shot_1>.";
+        let table = |more: Value| {
+            let mut table = json!({"name": "Table", "kind": "image", "prompt": "<shot_1> at a table.", "expanded": full});
+            table.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap());
+            ("write_box", table)
+        };
         let did = chat.does("A picture of both", &[
-            ("write_box", json!({"name": "Table", "kind": "image", "prompt": "<shot_1> at a table.", "expanded": full})),
+            table(json!({"tool": IMAGE})),
             ("write_box", json!({"name": "sky", "prompt": "A red sky.", "expanded": "A photograph of a red sky."})),
-            ("plan_timeline", json!({"name": "Film", "shots": [{"shot": "Walk", "prompt": "She walks.", "seconds": 6, "expanded": "summary:\n[reference generation] <Subject 1> walks.\n\nsubject_definitions:\n<Subject 1> is the woman in <shot_1>."}]})),
+            table(json!({"name": "New"})),
+            table(json!({"name": "Both", "tool": IMAGE, "prompt": "<shot_1> and <shot_2>."})),
+            ("plan_timeline", json!({"name": "Film", "shots": [{"shot": "Walk", "prompt": "She walks.", "seconds": 6, "expanded": walk}]})),
         ]).await;
         assert!(did.iter().all(|did| !did.failed), "{did:?}");
-        for said in ["Its model is qwen-image-2, as none was named.", "Only the full prompt named <shot_2>", "<Nobody> in the full prompt names no box"] {
+        for said in ["Only the full prompt named <shot_2.1>", "<Nobody> in the full prompt names no box"] {
             assert!(did[0].output.contains(said), "{said}: {}", did[0].output);
         }
-        assert_eq!((chat.field("Table", "tool"), chat.field("Table", "prompt")), (json!("qwen-image-2"), json!("<shot_1> at a table. <shot_2>")));
-        assert!(did[1].output.contains("so yours isn't kept"), "{}", did[1].output);
-        assert_eq!((chat.field("sky", "tool"), chat.field("sky", "enhanced")), (json!("cozy/auto"), Value::Null));
-        assert_eq!(chat.field("Walk", "prompt"), "She walks. <shot_1>", "{}", did[2].output);
+        assert!(!did[0].output.contains("isn't kept"), "{}", did[0].output);
+        assert_eq!(chat.field("Table", "prompt"), "<shot_1> at a table. <shot_2.1>");
+        for (n, name) in [(1, "sky"), (2, "New")] {
+            assert!(did[n].output.contains("The full prompt isn't kept"), "{}", did[n].output);
+            assert_eq!((chat.field(name, "tool"), chat.field(name, "enhanced")), (json!("cozy/auto"), Value::Null), "{name}");
+        }
+        assert!(did[3].output.contains("The short prompt says <shot_2> and the full one <shot_2.1>"), "{}", did[3].output);
+        assert_eq!(chat.field("Both", "prompt"), "<shot_1> and <shot_2>. <shot_2.1>");
+        assert_eq!(chat.field("Walk", "prompt"), "She walks. <shot_1>", "{}", did[4].output);
 
         super::render(&chat.api, &chat.project.id, serde_json::from_value(json!({"names": ["Table"], "on": ["rental"]})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
         let payload = tokio::time::timeout(Duration::from_secs(60), async {

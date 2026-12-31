@@ -375,12 +375,12 @@ fn makes_shots(tool: &Tool) -> bool {
     tool.makes == "video" && field_of(tool, FieldRole::Prompt).is_some() && length_of(tool).is_some()
 }
 
-/// The model a new box gets, of those that `fits`: that of the newest such box, else the built-in one ranked first.
-pub(super) fn maker(api: &Api, written: &Written, fits: impl Fn(&Tool) -> bool) -> Option<Tool> {
+/// The model a new shot gets: that of the newest video, else the built-in one ranked first.
+fn maker(api: &Api, written: &Written) -> Option<Tool> {
     let newest = written.boxes.iter().rev().filter_map(|held| held.get("tool")?.as_str()).filter(|tool| !tool.trim().is_empty());
-    let newest = newest.filter_map(|tool| toolbox::installed_tool(api, tool)).find(|tool| tool.function.is_empty() && fits(tool));
+    let newest = newest.filter_map(|tool| toolbox::installed_tool(api, tool)).find(|tool| tool.function.is_empty() && makes_shots(tool));
     newest.or_else(|| {
-        let mut models: Vec<Tool> = api::builtins::tools().into_iter().filter(|tool| tool.function.is_empty() && !tool.hidden_in_palette && fits(tool)).collect();
+        let mut models: Vec<Tool> = api::builtins::tools().into_iter().filter(|tool| tool.function.is_empty() && !tool.hidden_in_palette && makes_shots(tool)).collect();
         // The first of those ranked alike, as they're listed.
         models.sort_by_key(|tool| std::cmp::Reverse(tool.router_priority));
         models.into_iter().next()
@@ -488,7 +488,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             wrongs.push(wrong(at("shot"), format!("{:?} can't be a name: only letters, digits, _ and -.", shot.shot)));
             continue;
         }
-        let tool = there.map_or_else(|| maker(api, written, makes_shots), |held| toolbox::installed_tool(api, held.get("tool")?.as_str()?));
+        let tool = there.map_or_else(|| maker(api, written), |held| toolbox::installed_tool(api, held.get("tool")?.as_str()?));
         let Some((tool, words, length)) = tool.as_ref().and_then(|tool| Some((tool, field_of(tool, FieldRole::Prompt)?, length_of(tool)?))) else {
             wrongs.push(wrong(at("shot"), if there.is_some() { format!("What makes {name} isn't on this computer.") } else { "There's no model here that makes videos.".into() }));
             continue;
@@ -731,7 +731,10 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             short = named;
         }
         notes.extend(said.into_iter().map(|said| format!("{name}: {said}")));
-        kept.push((name, short, full));
+        match nodes.get(&name).and_then(Value::as_object).is_some_and(|node| node.keys().any(|id| ::api::calcifer::tool::is_auto(id))) {
+            true => notes.push(format!("{name}: {}", functions::NOT_KEPT)),
+            false => kept.push((name, short, full)),
+        }
     }
     let expanded = kept;
     Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })

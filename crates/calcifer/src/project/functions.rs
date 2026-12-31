@@ -34,7 +34,7 @@ use tracing::warn;
 use super::{
     Project, Terms,
     apply::{self, Worked},
-    assets, assistant,
+    assets, assistant, binder,
     chat::{Did, Looked, Saw},
     folder::{self, Ask, NodeSnapshot},
     format::{self, TEXT},
@@ -177,7 +177,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
                 json!({
                     "name": name,
                     "prompt": {"type": "string", "description": "What a new box shows, in a few sentences that hold all that matters, or a text's own words"},
-                    "expanded": {"type": "string", "description": "The same in full, in the model's own form, as its guide says. Every box it names is named in prompt too. Left out, it's written from prompt before the render"},
+                    "expanded": {"type": "string", "description": "The same in full, in the model's own form, as its guide says. Every box it names is named in prompt too, and tool names that model, or it isn't kept. Left out, it's written from prompt before the render"},
                     "kind": kinds,
                     "tool": {"type": "string", "description": "The model: the one the person names, or the one whose guide expanded follows"},
                     "fields": {"type": "object", "description": "Other settings by name, such as aspect_ratio"},
@@ -1143,75 +1143,63 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     Ok(doing)
 }
 
+/// Said of a full prompt for a box whose model is chosen as it's rendered.
+pub(super) const NOT_KEPT: &str = "The full prompt isn't kept: it's in one model's own form, and no model is named for this box. To keep it, write it again with that model as tool.";
+
 /// The short prompt of box `own`, naming every one of `boxes` that `full` names, and what there is to say of that. Only what the short one names is given
-/// to the model, and waited for: a name in the full one alone would be sent to it as it's typed.
+/// to the model, and waited for: a name in the full one alone would be sent to it as it's typed. `<Ines.1>` isn't `<Ines>`.
 pub(super) fn named_in_both(short: &str, full: &str, own: &str, boxes: &[String]) -> (String, Vec<String>) {
-    let read = |inner: &str| graph::mention(inner).map_or_else(String::new, |read| name_key(read.name));
-    let mut told: BTreeSet<String> = graph::mentions(short).into_iter().map(read).chain([name_key(own), graph::SELF.to_owned()]).collect();
+    let mut told: BTreeSet<String> = graph::mentions(short).into_iter().chain([own, graph::SELF]).map(binder::canonical_media_key).collect();
+    let its_box = |inner: &str| graph::mention(inner).map(|read| name_key(read.name));
     let (mut missing, mut said) = (vec![], vec![]);
     for inner in graph::mentions(full) {
-        let key = read(inner);
-        if told.contains(&key) {
+        if !told.insert(binder::canonical_media_key(inner)) {
             continue;
         }
-        match boxes.iter().find(|name| name_key(name) == key) {
-            Some(name) => missing.push(format!("<{name}>")),
+        let key = its_box(inner);
+        if !boxes.iter().any(|name| Some(name_key(name)) == key) {
             // A model's own marks are written small (`<d>`, `<image1>`).
-            None if inner.starts_with(char::is_uppercase) => said.push(format!("<{inner}> in the full prompt names no box, so its model reads it as it stands.")),
-            None => {}
+            if inner.starts_with(char::is_uppercase) {
+                said.push(format!("<{inner}> in the full prompt names no box, so its model reads it as it stands."));
+            }
+            continue;
         }
-        told.insert(key);
+        said.push(match graph::mentions(short).into_iter().find(|other| its_box(other) == key) {
+            Some(other) => format!("The short prompt says <{other}> and the full one <{inner}>, which are two references. The short one names both now: write the same in both if you mean one."),
+            None => format!("Only the full prompt named <{inner}>, so the short one names it now too, at its end."),
+        });
+        missing.push(format!("<{inner}>"));
     }
-    if missing.is_empty() {
-        return (short.to_owned(), said);
-    }
-    let names = missing.join(" ");
-    said.push(format!("Only the full prompt named {names}, so the short one names it now too, at its end."));
-    (format!("{} {names}", short.trim_end()), said)
+    (if missing.is_empty() { short.to_owned() } else { format!("{} {}", short.trim_end(), missing.join(" ")) }, said)
 }
 
-/// A call that gives `full` beside its short prompt, with all that `full` names in that one too, and the model it's written for: a full prompt is in one
-/// model's form, so it's none for whichever `cozy/auto` finds as it renders. What was missing there, and whether `full` can be kept.
+/// A call that gives `full` beside its short prompt, with all that `full` names in that one too. What was missing there, and whether `full` is kept: it's in
+/// one model's form, so it's none for whichever `cozy/auto` finds as it renders.
 async fn for_full<'a>(at: &At<'_>, args: &Args<'a>, full: &str) -> Result<(Args<'a>, String, bool), Error> {
     let mut given = args.given.clone();
-    let mut fields = given.remove("fields").and_then(|fields| fields.as_object().cloned()).unwrap_or_default();
+    let mut fields = given.get("fields").and_then(Value::as_object).cloned().unwrap_or_default();
     let read = at.project.folder.node_snapshot()?;
     let named = args.name("name")?;
     let held = read.written.get(named).or_else(|| read.written.get(graph::mention(named)?.name));
     let own = |field: &str| held.and_then(|held| held.get(field)?.as_str()).map(str::trim).filter(|said| !said.is_empty());
+    let model = match given.get("tool").or_else(|| fields.get("tool")).and_then(Value::as_str) {
+        Some(asked) => Some(tool(at, asked).await?.id),
+        None => own("tool").map(str::to_owned),
+    };
+    let keeps = model.is_some_and(|model| !::api::calcifer::tool::is_auto(&model));
     let mut notes = vec![];
     if let Some(short) = given.get("prompt").or_else(|| fields.get("prompt")).and_then(Value::as_str).or(own("prompt")) {
         let boxes: Vec<String> = read.written.boxes.iter().map(|held| held.name.clone()).collect();
         let (both, said) = named_in_both(short, full, held.map_or(named, |held| &held.name), &boxes);
         if both != short {
-            given.remove("prompt");
             fields.insert("prompt".into(), both.into());
+            given.remove("prompt");
+            given.insert("fields".into(), fields.into());
         }
         notes = said;
     }
-    let kind = held.map(|held| nodes::view(held, &read.lock, &at.project.folder).kind.to_string()).or_else(|| given.get("kind")?.as_str().map(str::to_owned)).unwrap_or_else(|| "image".into());
-    let auto = |id: &str| ::api::calcifer::tool::is_auto(id);
-    let mut keeps = true;
-    let asked = match given.get("tool").or_else(|| fields.get("tool")).and_then(Value::as_str) {
-        Some(asked) => Some(tool(at, asked).await?.id),
-        None => own("tool").map(str::to_owned),
-    };
-    if asked.as_deref().is_none_or(auto) && kind != TEXT {
-        // One that's there with Auto may have it from its person.
-        match timeline_plan::maker(at.api, &read.written, |tool| tool.makes == kind && tool.fields.iter().any(|field| field.role == Some(FieldRole::Prompt))).filter(|_| !own("tool").is_some_and(auto)) {
-            Some(tool) => {
-                fields.remove("tool");
-                notes.push(format!("Its model is {}, as none was named.", tool.id));
-                given.insert("tool".into(), tool.id.into());
-            }
-            None => {
-                keeps = false;
-                notes.push("Its model is chosen as it's rendered, and its full prompt written then, so yours isn't kept. Name a model to keep it.".into());
-            }
-        }
-    }
-    if !fields.is_empty() {
-        given.insert("fields".into(), fields.into());
+    if !keeps {
+        notes.push(NOT_KEPT.into());
     }
     Ok((Args { of: args.of, given }, notes.iter().map(|note| format!("\n{note}")).collect(), keeps))
 }
