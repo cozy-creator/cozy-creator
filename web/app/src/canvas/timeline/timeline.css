@@ -978,6 +978,8 @@
   position: relative;
   flex: none;
   height: 100%;
+  /* A narrow clip lets its handles stand out, not its picture. */
+  max-width: 100%;
   overflow: hidden;
   background: var(--card2);
 }

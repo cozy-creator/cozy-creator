@@ -31,6 +31,12 @@ test("UI-13: a shot that isn't made yet shows the picture it begins on, and ever
     await expect(page.locator('.tl-clip[data-name="Shot_1"] .tl-begins')).toHaveCount(0)
     await expect(page.locator('.tl-clip[data-name="Shot_1"]')).toContainText(words.Shot_1)
     await shots.snap(page, "begins")
+    // Zoomed out till its clip is narrow, the picture stays within it.
+    const wide = async (what: string) => (await page.locator(`.tl-clip[data-name="Door"]${what}`).boundingBox())!.width
+    for (let n = 0; n < 8 && (await wide("")) >= 56; n++) await page.getByRole("button", { name: "Zoom out timeline" }).click()
+    await expect.poll(() => wide("")).toBeLessThan(56)
+    expect(await wide(" .tl-begins")).toBeLessThanOrEqual(await wide(""))
+    await shots.snap(page, "begins_narrow")
     health.assertClean("at the end")
   } finally {
     await page.close()
