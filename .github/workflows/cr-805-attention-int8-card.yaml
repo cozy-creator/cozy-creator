@@ -6,12 +6,11 @@ on:
 permissions:
   contents: read
 jobs:
-  program:
+  tests:
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build --locked --release -p strassen --features cuda,strassen-kernels/dev-unpinned-kernels --example attention_card
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: attention-card, path: target/release/examples/attention_card }
+      - run: cargo check --locked -p strassen --features cuda --lib --examples
+      - run: cargo test --locked -p strassen-kernels -p strassen --lib

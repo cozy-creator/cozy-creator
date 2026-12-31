@@ -68,7 +68,7 @@ fn values(bytes: &[u8]) -> Vec<f32> {
 
 fn budget() -> HardwareBudget {
     let room = 28 << 30;
-    HardwareBudget { usable_vram_bytes: room, vram_cap_bytes: Some(room), pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 }
+    HardwareBudget { usable_vram_bytes: room, vram_cap_bytes: Some(room), steps: 8 }
 }
 
 fn run(engine: &Arc<Engine>, g: &OpGraph, x: &BTreeMap<strassen::exec::graph::ValId, Vec<u8>>, times: usize) -> (Vec<Vec<u8>>, Vec<f64>, u64) {
