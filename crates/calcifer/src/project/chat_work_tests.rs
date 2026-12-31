@@ -13,7 +13,7 @@ const IMAGE: &str = "qwen-image-2/image";
 
 /// All of Cozy's functions by name.
 fn all() -> Vec<&'static str> {
-    vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "plan_timeline", "delete_box", "undo", "render"]
+    vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "plan_timeline", "delete_box", "undo", "render", "find"]
 }
 
 /// A project open over its own routes, whose runs wait for a rental, with a chat, and two shots.

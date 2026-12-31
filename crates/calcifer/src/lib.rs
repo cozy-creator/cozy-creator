@@ -758,6 +758,8 @@ impl Taken {
 pub(crate) struct Taking { calcifer: Arc<Calcifer>, film: String, search: std::sync::OnceLock<RunId> }
 
 impl Taking {
+    pub(crate) fn film(&self) -> &str { &self.film }
+
     /// Before the search is asked for.
     pub(crate) fn new(calcifer: &Arc<Calcifer>, film: &str) -> Arc<Self> {
         lock(&calcifer.taken).films.push(film.to_owned());
@@ -5426,7 +5428,8 @@ impl Calcifer {
     /// The film that a shot had searched by `finder`. None: it's another run, or a person's own search.
     fn searched_film(&self, finder: &RunRow) -> Option<String> {
         let key = || self.with_run_store(finder.id.as_str(), |store| store.key(finder.id.as_str())).ok().flatten();
-        if !finder.target.starts_with(::api::calcifer::goes::FINDER) || !key()?.starts_with(vlm::OWN_KEY) { return None }
+        let finds = [::api::calcifer::goes::FINDER, ::api::calcifer::goes::FRAME_FINDER].iter().any(|finds| finder.target.starts_with(finds));
+        if !finds || !key()?.starts_with(vlm::OWN_KEY) { return None }
         let asked: serde_json::Value = serde_json::from_str(finder.spec.payload.as_ref()?.get()).ok()?;
         asked["video"].as_str().map(str::to_owned)
     }

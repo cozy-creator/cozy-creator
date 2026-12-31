@@ -39,7 +39,7 @@ use super::{
     folder::{self, Ask, NodeSnapshot},
     format::{self, TEXT},
     graph::{self, name_key},
-    history, keyed,
+    history, kept, keyed,
     nodes::{self, Shown},
     planned, render_scoped, timeline_plan, vault,
     written::Boxed,
@@ -204,6 +204,24 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             tells: None,
             run: |at, args| Box::pin(render(at, args)),
         },
+        Function {
+            name: "find",
+            description: "Finds a moment in what a video box made and shows you that whole frame, or tells you that nothing shows it. Say keep, and the frame stays with that take: other boxes then show the same by writing <box.name>, such as <Quay.robot>, and it's found again when the box is rendered anew.",
+            parameters: takes(
+                json!({
+                    "name": name,
+                    "query": {"type": "string", "description": "What the frame is to show, in plain words: the last moment where everybody can be seen; she laughs; the robot, seen best"},
+                    "from_s": {"type": "number", "description": "Look only from this second on. -2: in the last two seconds, to see how a shot ends"},
+                    "keep": {"type": "string", "description": "The name to keep it by"},
+                    "take": {"type": "integer", "minimum": 1, "description": "Left out: the approved one, else the newest"},
+                }),
+                &["name", "query"],
+            ),
+            asks: false,
+            does: "look for something in {}",
+            tells: None,
+            run: |at, args| Box::pin(find(at, args)),
+        },
     ]
 });
 
@@ -326,6 +344,8 @@ enum Then {
     Undo { chat: String, edit: String },
     /// A film planned on a Timeline, with its shots.
     Plan(Box<timeline_plan::Work>),
+    /// What was found in take `number` of box `name`, kept there as `called`.
+    Keep { name: String, number: u32, called: String, found: kept::Found, sought: kept::Sought },
     /// This box gone, while it's still what was read.
     Delete { name: String, id: String, etag: String },
     /// New takes of `names`, `n` each: `takes` in all, of `boxes`, and `said` of them.
@@ -464,6 +484,7 @@ impl Doing {
                     let id = folder.reading_boxes(|written| written.get(&work.name).map(|held| held.id.clone()))?;
                     did.made = id.into_iter().map(|box_id| Made { box_id, name: work.name.clone(), takes: vec![] }).collect();
                 }
+                Then::Keep { name, number, called, found, sought } => kept::keep(folder, name, *number, called, found, sought)?,
                 Then::Delete { name, id, etag } => {
                     let still = folder.reading_boxes(|written| written.get(name).is_some_and(|held| held.id == *id && held.etag() == *etag))?;
                     if !still {
@@ -854,6 +875,10 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     if let Some(takes) = held.get("takes").and_then(Value::as_array).filter(|takes| !takes.is_empty()) {
         said.insert("takes".into(), takes.iter().map(take_said).collect());
     }
+    let kept = at.project.folder.reading_lock(|lock| lock.asset(&name).map(kept::names).unwrap_or_default())?;
+    if !kept.is_empty() {
+        said.insert("kept".into(), kept.iter().map(|called| format!("<{name}.{called}>")).collect());
+    }
     if !read.warnings.is_empty() {
         said.insert("warnings".into(), json!(read.warnings));
     }
@@ -887,6 +912,42 @@ fn take_said(take: &Value) -> Value {
         said.insert("chosen_by_auto".into(), format!("{tool}.{better}").into());
     }
     Value::Object(said)
+}
+
+/// Something in the film of a take, looked for on a machine as a render is, and kept with it if it's to have a name.
+async fn find(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let called = args.named("keep").map(str::to_owned);
+    if let Some(called) = called.as_deref().filter(|called| !kept::can_name(called)) {
+        return Err(wrong(format!("Nothing can be kept as {called}. Take a word, such as robot.")));
+    }
+    let query = args.words("query").map(str::trim).filter(|query| !query.is_empty()).ok_or_else(|| wrong("find: say `query`, what the frame is to show."))?;
+    let sought = kept::Sought { query: query.to_owned(), from_s: args.given.get("from_s").and_then(Value::as_f64) };
+    let folder = &at.project.folder;
+    let read = folder.node_snapshot()?;
+    let (name, number) = nodes::named(&read.written, args.name("name")?)?;
+    let boxed = read.written.get(&name).expect("a box just named");
+    let held = read.lock.asset(&name);
+    let approved = nodes::view(boxed, &read.lock, folder).approved;
+    let stands = approved.or_else(|| held.and_then(folder::Asset::latest_succeeded).map(|version| version.number));
+    let number = args.count("take").or(number).or(approved);
+    let version = number.map_or_else(|| held.and_then(folder::Asset::latest_succeeded), |number| held.and_then(|held| held.version(number)).filter(|version| !version.is_failed()));
+    let version = version.ok_or_else(|| wrong(number.map_or_else(|| format!("{name} has no take yet."), |number| format!("{name} has no take {number}."))))?;
+    let film = version.files.get("video").ok_or_else(|| wrong(format!("{name} is no video: use look_at.")))?;
+    let run = kept::look(at.api, at.project, film, &sought).await?;
+    let access = vault::admit_work(at.project).await?;
+    let found = tokio::task::block_in_place(|| { let _read = access.here(); kept::found(folder, &run) })?;
+    let what = format!("{name} take {}", version.number);
+    let best = match found {
+        Ok(best) => best,
+        Err(why) => return Ok(Doing::read(format!("Nothing in {what} shows that. {why}"), format!("Found nothing in {name} for \"{query}\""))),
+    };
+    // Without a number it's the picture of the take that stands.
+    let of = if stands == Some(version.number) { name.clone() } else { format!("{name}.{}", version.number) };
+    let stays = called.as_deref().map_or_else(|| " It isn't kept.".to_owned(), |called| format!(" It's kept: write <{of}.{called}> in another box to show the same there."));
+    let output = format!("{what}, at {:.1} s: {}{stays}", best.at_s, best.why);
+    let file = Some(Looked { name: name.clone(), kind: "image".into(), sha256: best.sha256.clone() });
+    let then = called.map_or(Then::Read, |called| Then::Keep { name: name.clone(), number: version.number, called, found: best, sought });
+    Ok(Doing { did: Did { output, said: format!("Found \"{query}\" in {name}"), file, ..Did::default() }, asks: None, then })
 }
 
 fn look_at(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
