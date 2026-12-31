@@ -1776,14 +1776,27 @@ fn a_draft_goes_on_from_the_take_it_names() {
 }
 
 /// R3: Rendering a box that has a v2 timeline with `"Pick up from here"` (`take.pickup`) bypasses
-/// the timeline executor and dispatches the pickup continuation request directly (zero shot runs).
+/// the timeline executor and dispatches the pickup continuation request directly (zero shot runs),
+/// with the box's own words and length, whether the render says it or the draft does.
 #[test]
 fn pickup_on_box_with_v2_timeline_bypasses_timeline_executor() {
     if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
         eprintln!("Skipping timeline pickup bypass test, requires ffmpeg and ffprobe.");
         return;
     }
-    deep(async {
+    let shot = |id: &str, frames: u32| json!({ "id": id, "frames": frames, "prompt": "Timeline shot one." });
+    let clip = |id: &str, at: u32, frames: u32| json!({ "id": format!("c-{id}"), "shot_id": id, "track": "V1", "at": at, "in": 0, "out": frames });
+    let plan = |frames: u32, shots: Vec<Value>, clips: Vec<Value>| json!({ "version": 2, "fps": { "num": 24, "den": 1 }, "frames": frames, "shots": shots, "clips": clips });
+    let several = plan(240, vec![shot("s1", 120), shot("s2", 120)], vec![clip("s1", 0, 120), clip("s2", 120, 120)]);
+    let long = plan(480, vec![shot("s1", 480)], vec![clip("s1", 0, 480)]);
+    assert!(super::video_timeline::is_plain(Some(&long)) && !super::video_timeline::is_plain(Some(&several)));
+    for (plan, in_draft) in [(&several, false), (&several, true), (&long, false), (&long, true)] {
+        goes_on_beside_its_plan(plan.clone(), in_draft);
+    }
+}
+
+fn goes_on_beside_its_plan(v2_timeline: Value, in_draft: bool) {
+    deep(async move {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = plain_tests::stage(root.path()).await;
         let clip_mp4 = root.path().join("take1.mp4");
@@ -1794,19 +1807,7 @@ fn pickup_on_box_with_v2_timeline_bypasses_timeline_executor() {
             project.folder.measure(&mut lock).unwrap();
         }
 
-        let v2_timeline = json!({
-            "version": 2,
-            "fps": { "num": 24, "den": 1 },
-            "frames": 240,
-            "shots": [
-                { "id": "s1", "frames": 120, "prompt": "Timeline shot one." },
-                { "id": "s2", "frames": 120, "prompt": "Timeline shot two." }
-            ],
-            "clips": [
-                { "id": "c1", "shot_id": "s1", "track": "V1", "at": 0, "in": 0, "out": 120 },
-                { "id": "c2", "shot_id": "s2", "track": "V1", "at": 120, "in": 0, "out": 120 }
-            ]
-        });
+        let pickup = json!({ "take": "<Film.1>", "out_frame": 120 });
         let box_def = json!({
             "name": "Film",
             "exact": true,
@@ -1814,7 +1815,8 @@ fn pickup_on_box_with_v2_timeline_bypasses_timeline_executor() {
             "fields": {
                 "prompt": "The ferry sails on into the fog.",
                 "duration_s": 5,
-                "video_timeline": v2_timeline
+                "video_timeline": v2_timeline,
+                "pickup": in_draft.then_some(&pickup)
             }
         });
         let _ = assets::create(
@@ -1838,8 +1840,8 @@ fn pickup_on_box_with_v2_timeline_bypasses_timeline_executor() {
         let ask = json!({
             "names": ["Film"],
             "on": ["rental"],
-            "no_enhance": true,
-            "pickup": { "take": "<Film.1>", "out_frame": 120 }
+            "pickup": (!in_draft).then_some(&pickup),
+            "rewriter": "off"
         });
         super::render(&api, &project.id, serde_json::from_value(ask).unwrap())
             .await
@@ -1860,6 +1862,9 @@ fn pickup_on_box_with_v2_timeline_bypasses_timeline_executor() {
             prompt_text.contains("The ferry sails on into the fog."),
             "pickup must send the box's prompt directly, not timeline shots: {payload}"
         );
+        assert_eq!(payload["duration_s"].as_f64(), Some(5.0), "{payload}");
+        let asked = project.folder.walk_now().unwrap().pending.values().filter_map(|pending| pending.take.clone()).collect::<Vec<_>>();
+        assert!(asked.len() == 1 && !asked[0].no_enhance && asked[0].pickup.is_some(), "its own words are rewritten as any: {asked:?}");
         assert!(
             project
                 .folder

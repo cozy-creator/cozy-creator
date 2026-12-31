@@ -808,13 +808,17 @@ pub struct GoesOn {
 impl GoesOn {
     /// The most seconds a run makes, which has at most 64 goes; None: its numbers don't work.
     pub fn longest(&self) -> Option<f64> {
-        Some((f64::from(self.most) / f64::from(self.fps) + 63.0 * self.adds()?).floor())
+        let adds = self.adds_frames()?;
+        (self.fps > 0).then(|| ((f64::from(self.most) + 63.0 * f64::from(adds)) / f64::from(self.fps)).floor())
     }
 
     /// The most seconds a go adds to the one before.
     pub fn adds(&self) -> Option<f64> {
-        let adds = self.most.saturating_sub(self.carries).checked_div(self.every)? * self.every;
-        (self.fps > 0).then(|| f64::from(adds) / f64::from(self.fps))
+        (self.fps > 0).then(|| Some(f64::from(self.adds_frames()?) / f64::from(self.fps)))?
+    }
+
+    fn adds_frames(&self) -> Option<u32> {
+        Some(self.most.saturating_sub(self.carries).checked_div(self.every)? * self.every)
     }
 }
 
