@@ -1,0 +1,21 @@
+name: cr-805-films-walk
+# Lives on this check branch only: the script of a measurement, line by line, on a machine without a card.
+on:
+  push:
+    branches: [check/cr-805-films-walk]
+permissions:
+  contents: read
+jobs:
+  walk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq aria2 ffmpeg > /dev/null
+          df -h / /mnt | cat; mkdir -p walk/films
+          for n in lighthouse; do ffmpeg -v error -y -f lavfi -i testsrc2=s=896x512:r=25:d=2 -f lavfi -i sine=440:d=2 -pix_fmt yuv420p -shortest walk/films/$n.mp4; done
+          WALK=1 bash walk/there.sh 2400
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: walk, path: walk/out }
