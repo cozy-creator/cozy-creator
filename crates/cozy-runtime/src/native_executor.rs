@@ -26,7 +26,7 @@ static MULTI_CALL_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Opt this process into the unified multi-call `cozy __gpu_worker` dispatch (`#4429`).
 ///
 /// Called exclusively by the `cozy` binary entrypoint (`crates/cozy/src/main.rs`) after handling
-/// hidden subcommands, so `cargo test -p runtime` or other non-`cozy` binaries never accidentally
+/// hidden subcommands, so `cargo test -p cozy-runtime` or other non-`cozy` binaries never accidentally
 /// spawn themselves with `__gpu_worker`.
 pub fn enable_multi_call_runtime() {
     MULTI_CALL_RUNTIME_ENABLED.store(true, Ordering::Release);
@@ -1196,7 +1196,7 @@ mod tests {
 
     /// End-to-end test spawning the REAL `gpu-worker` binary via `DeviceExecutor::spawn_owned`.
     /// Run explicitly after building `gpu-worker`:
-    /// `cargo build --locked -p gpu-worker-program --bin gpu-worker && cargo test --locked -p runtime -- --ignored real_gpu_worker`
+    /// `cargo build --locked -p gpu-worker-program --bin gpu-worker && cargo test --locked -p cozy-runtime -- --ignored real_gpu_worker`
     #[test]
     #[ignore = "requires pre-built gpu-worker binary; run with --ignored after `cargo build -p gpu-worker-program --bin gpu-worker`"]
     fn real_gpu_worker_zero_uv_ipc_lifecycle_and_native_catalog() {

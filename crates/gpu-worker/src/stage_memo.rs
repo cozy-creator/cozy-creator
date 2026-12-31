@@ -1,6 +1,6 @@
 //! Cross-run & in-process stage memoization client (`stage/1`) for `gpu-worker`.
 //!
-//! Wires `crates/runtime/src/memo.rs` (`Request::StageMemoLookup` / `Request::StageMemoStore` over
+//! Wires `crates/cozy-runtime/src/memo.rs` (`Request::StageMemoLookup` / `Request::StageMemoStore` over
 //! `executor-api`) alongside a bounded process-wide host-RAM LRU (Tier 0):
 //!
 //! - **Tier 0 (in-process host-RAM LRU):** Shared across all lanes on [`crate::node_daemon::NodeDaemonState`],
@@ -89,7 +89,7 @@ const IPC_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 /// Deterministic 256-bit SHA-256 key identifying a memoizable stage invocation.
 ///
-/// Formatted as 64 lowercase hex characters (`0-9a-f`), satisfying `crates/runtime/src/memo.rs`'s
+/// Formatted as 64 lowercase hex characters (`0-9a-f`), satisfying `crates/cozy-runtime/src/memo.rs`'s
 /// `16..=128` ASCII alphanumeric key rule.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StageMemoKey([u8; 32]);

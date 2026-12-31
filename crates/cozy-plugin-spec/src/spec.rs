@@ -133,7 +133,7 @@ fn canonical_backends_slice(cuda: bool, metal: bool, cpu: bool) -> &'static [Acc
 ///
 /// Consolidates concurrency multiplexing, ephemeral output
 /// lifecycle, host-RAM weight demotion, cooperative step-boundary yield, and supported backends
-/// into one declarative contract shared across `cozy-plugin-spec`, `api`, `runtime`, and
+/// into one declarative contract shared across `cozy-plugin-spec`, `api`, `cozy-runtime`, and
 /// `gpu-worker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EntrypointCapabilities {

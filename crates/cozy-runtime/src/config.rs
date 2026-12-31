@@ -301,7 +301,7 @@ pub(crate) fn init_logs(dir: Option<&Path>) {
 }
 
 /// Tracing layer for an in-process engine hosted inside another daemon (e.g. Calcifer): routes
-/// `runtime::*` and [`MACHINE`] events (INFO and above) into `<dir>/engine.<UTC date>.log` (rolled
+/// `cozy_runtime::*` and [`MACHINE`] events (INFO and above) into `<dir>/engine.<UTC date>.log` (rolled
 /// daily, seven kept) and [`MACHINE`] events into `<dir>/machine.log`, matching standalone
 /// `cozy machine serve`.
 pub fn log_layer<S>(dir: &Path) -> io::Result<Box<dyn tracing_subscriber::Layer<S> + Send + Sync>>
@@ -319,8 +319,8 @@ where
         .with_writer(file)
         .with_filter(filter_fn(|meta| {
             *meta.level() <= LevelFilter::INFO
-                && (meta.target() == "runtime"
-                    || meta.target().starts_with("runtime::")
+                && (meta.target() == "cozy_runtime"
+                    || meta.target().starts_with("cozy_runtime::")
                     || meta.target() == MACHINE)
         }));
     let machine = tracing_subscriber::fmt::layer()

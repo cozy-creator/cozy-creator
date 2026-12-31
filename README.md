@@ -184,7 +184,7 @@ cargo build --release -p cozy --features dev-unpinned-kernels
 
 ### Workspace Layout
 
-- **Product & Control Plane:** `crates/cozy`, `crates/cli`, `crates/calcifer`, `crates/runtime`, `crates/api`, `crates/executor-api`, `crates/needs`, `crates/platform`
+- **Product & Control Plane:** `crates/cozy`, `crates/cli`, `crates/calcifer`, `crates/cozy-runtime`, `crates/api`, `crates/executor-api`, `crates/needs`, `crates/platform`
 - **Encrypted Projects:** `crates/project-vault`, `crates/project-mount`
 - **Storage:** `crates/cozytensors`, `crates/tensorfs`, `crates/tensorfs-tools` (`tfs` CLI & offline converters)
 - **Native Inference (Strassen):** `crates/varena`, `crates/strassen-kernels` (+ `codegen/`), `crates/strassen`, `crates/strassen-components`, `crates/strassen-media`, `crates/strassen-model`, `crates/gpu-worker`

@@ -140,6 +140,72 @@ crates/cozy-journeys/src/journeys/j10_kept_projects.rs | User::previewed | elaps
 crates/cozy-journeys/src/journeys/j10_kept_projects.rs | records | busy_timeout | 10s | a | the journey's write to a Calcifer's records waits for that one's own
 crates/cozy-journeys/src/journeys/j10_kept_projects.rs | within | elapsed_cmp | 300ms | e | how long the journey waits for a state it needs, given by its caller, before it fails
 crates/cozy-journeys/src/journeys/j8_rental_disk.rs | until | instant_deadline | 90s | e | how long the journey waits for a state it needs before it fails
+crates/cozy-runtime/src/activity.rs | listed | elapsed_cmp | UNSEEN | n | prune inactive client activity entries from UI listing
+crates/cozy-runtime/src/ahead.rs | make_way | wait_timeout_while | LET_GO | e | post-cancel drain grace for speculative prepare tasks to release holds
+crates/cozy-runtime/src/ahead.rs | unlisted | elapsed_cmp | ADOPTABLE | n | speculative prepare entry adoptability cache window
+crates/cozy-runtime/src/api/cozy1.rs | session | tokio::sleep_until | dyn | c | session heartbeat / keepalive wake deadline
+crates/cozy-runtime/src/api/server.rs | booting | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
+crates/cozy-runtime/src/api/server.rs | serve_http | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
+crates/cozy-runtime/src/arbiter_client.rs | imp::ArbiterClient::acquire_lease | instant_deadline | delay | n | bounded backoff deadline after external arbiter Denied { retry_after_ms } reply
+crates/cozy-runtime/src/arbiter_client.rs | imp::ArbiterClient::acquire_lease | wait_timeout | rem | n | wakeable condvar sleep during Denied backoff (interrupts immediately on cancel/park/stop)
+crates/cozy-runtime/src/arbiter_client.rs | imp::ClientShared::clear_park_if_idle_exit_aborted | instant_deadline | 50ms | n | retry backoff target after deferring idle_exit because non-GPU work became active
+crates/cozy-runtime/src/arbiter_client.rs | imp::ClientShared::sleep_interruptible_for_reconnect | instant_deadline | delay | n | bounded exponential backoff deadline (200ms..5s) before reconnecting to external GPU arbiter
+crates/cozy-runtime/src/arbiter_client.rs | imp::ClientShared::sleep_interruptible_for_reconnect | wait_timeout | rem | n | wakeable condvar sleep during external GPU arbiter reconnect backoff (wakes on stop/park)
+crates/cozy-runtime/src/arbiter_client.rs | imp::connect_and_handshake | set_read_timeout | dyn | a | single-call Welcome handshake read bound on external GPU arbiter Unix socket
+crates/cozy-runtime/src/arbiter_client.rs | imp::connect_and_handshake | set_write_timeout | dyn | a | single-call Hello handshake write bound on external GPU arbiter Unix socket
+crates/cozy-runtime/src/arbiter_client.rs | imp::connect_and_handshake#2 | set_read_timeout | None | n | restore blocking socket read for arbiter reader loop after handshake completes
+crates/cozy-runtime/src/arbiter_client.rs | imp::connect_and_handshake#2 | set_write_timeout | DEFAULT_WRITE_TIMEOUT | a | single-call write silence bound preventing stalled arbiter socket from blocking sender
+crates/cozy-runtime/src/arbiter_client.rs | imp::run_heartbeat_loop | instant_deadline | init_hb_interval | c | next scheduled external GPU arbiter Heartbeat lease cadence
+crates/cozy-runtime/src/arbiter_client.rs | imp::run_heartbeat_loop | wait_timeout | 200ms | n | wakeable condvar wait while detached shutdown thread evaluates deferred idle_exit
+crates/cozy-runtime/src/arbiter_client.rs | imp::run_heartbeat_loop#2 | instant_deadline | hb_interval | c | next scheduled external GPU arbiter Heartbeat lease cadence
+crates/cozy-runtime/src/arbiter_client.rs | imp::run_heartbeat_loop#2 | wait_timeout | wait | c | sleep until next external GPU arbiter Heartbeat or idle-release/idle-exit threshold
+crates/cozy-runtime/src/device_executor.rs | DeviceExecutor::connect | set_write_timeout | WORKER_WRITE_TIMEOUT | a | single-call worker IPC socket write silence bound preventing stalled worker deadlock
+crates/cozy-runtime/src/device_executor.rs | DeviceExecutor::exchange_inner | set_read_timeout | sample_interval | n | IPC read slice to wake and sample executor liveness meters (never kills on slice)
+crates/cozy-runtime/src/device_executor.rs | DeviceExecutor::exchange_observed | set_read_timeout | None | n | restore blocking socket read after observed exchange
+crates/cozy-runtime/src/execution.rs | Engine::accept_runs | elapsed_cmp | 100ms | n | status frame coalescing cadence on run acceptance
+crates/cozy-runtime/src/execution.rs | Engine::end_project | elapsed_cmp | 100ms | n | status frame coalescing cadence on project shutdown
+crates/cozy-runtime/src/execution.rs | Engine::finish | elapsed_cmp | 1s | n | periodic shutdown drain progress log cadence
+crates/cozy-runtime/src/execution.rs | Engine::wait_epoch | wait_timeout_while | wait | b | caller-specified long-poll wait on engine status epoch
+crates/cozy-runtime/src/gpu_service.rs | Pool::foreign_at_start | elapsed_cmp | STALL | e | driver stillness confirmation window for foreign GPU memory holders
+crates/cozy-runtime/src/gpu_service.rs | Pool::out_of_service | elapsed_cmp | STALL | e | driver stillness confirmation window before marking GPU out of service
+crates/cozy-runtime/src/hub.rs | Capability::current | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
+crates/cozy-runtime/src/hub.rs | Capability::current | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
+crates/cozy-runtime/src/hub.rs | Capability::granted | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
+crates/cozy-runtime/src/hub.rs | Capability::granted | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
+crates/cozy-runtime/src/hub.rs | Capability::renew | wait_timeout | wait | c | sleep until next Hub capability lease renewal window
+crates/cozy-runtime/src/journal.rs | Journal::accept_runs_kept | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
+crates/cozy-runtime/src/journal.rs | Journal::at_once | busy_timeout | ZERO | a | disable SQLite busy_timeout while a run's record is written, or asked whether it could be, without waiting
+crates/cozy-runtime/src/journal.rs | Journal::at_once#2 | busy_timeout | wait | a | restore SQLite busy_timeout afterwards
+crates/cozy-runtime/src/machine/local_sidecars.rs | SidecarHealer::ensure_ready_inner | elapsed_cmp | dyn | e | retry backoff window after failed sidecar download
+crates/cozy-runtime/src/machine/provider.rs | ProviderSelf::ask | tokio::timeout | CALL_BUDGET | a | single-call provider metadata API bound
+crates/cozy-runtime/src/machine/rc_autoupdate.rs | HttpTransport::client | read_timeout | read_silence | a | per-call RC binary download read silence bound (resets on every byte)
+crates/cozy-runtime/src/machine/receipt.rs | opened | recv_timeout | SAMPLE_INTERVAL | n | liveness sampling cadence while checking startup receipt
+crates/cozy-runtime/src/machine/receipt.rs | opened#2 | recv_timeout | 250ms | e | post-exit pipe drain grace for startup receipt
+crates/cozy-runtime/src/machine/speed.rs | first_download | tokio::timeout | GAP | d | link-speed floor observation window (owner ruling)
+crates/cozy-runtime/src/machine/ssh.rs | sessions | elapsed_cmp | 10s | n | SSH session status cache TTL
+crates/cozy-runtime/src/memory.rs | Host::asked_in_vain | elapsed_cmp | LEAST_BETWEEN | e | with less than 1 GiB left to other programs, runs pause, or end and go back in line, once a second passed and nothing came back
+crates/cozy-runtime/src/memory.rs | Running::wait_interval_or_stopped | wait_timeout_while | duration | n | interruptible sleep slice for memory monitor
+crates/cozy-runtime/src/private_io.rs | taken | elapsed_cmp | 20ms | e | a run gives its GPU back once the thread that takes its files from its project's folder hasn't moved for platform::contain::STALL; one that moves is waited for
+crates/cozy-runtime/src/private_io.rs | taken | wait_timeout | 20ms | n | how often that thread is looked at
+crates/cozy-runtime/src/private_io.rs | wait_out | elapsed_cmp | 20ms | e | a machine that stops leaves threads in projects' folders once none has moved for platform::contain::STALL; as long as one moves it waits
+crates/cozy-runtime/src/process.rs | reap | elapsed_cmp | 1s | e | TERM-to-KILL grace while reaping stopped child process
+crates/cozy-runtime/src/project_objects.rs | Records::open | busy_timeout | ZERO | a | a write to a project's records is one try: the machine's journal is locked meanwhile
+crates/cozy-runtime/src/published.rs | Publisher::resolve_by | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
+crates/cozy-runtime/src/published.rs | Publisher::structure | recv_timeout | SAY_AHEAD | n | progress cadence while resolving package structure
+crates/cozy-runtime/src/published.rs | forward | elapsed_cmp | 60s | n | progress log cadence during pull forwarding
+crates/cozy-runtime/src/published.rs | keep_answer | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
+crates/cozy-runtime/src/published.rs | release_strength | elapsed_cmp | 600s | n | cache TTL for release strength metadata
+crates/cozy-runtime/src/reclaim.rs | wait_asked_or_stopped | wait_timeout_while | most | n | interruptible wait slice for reclaim worker
+crates/cozy-runtime/src/runs.rs | Runs::prepare | elapsed_cmp | 250ms | n | progress frame throttle during run preparation
+crates/cozy-runtime/src/runs.rs | Runs::publish | elapsed_cmp | 250ms | n | progress frame throttle during output publish
+crates/cozy-runtime/src/runs/read.rs | Runs::log_page | instant_deadline | LOOK_AGAIN | n | how long a quiet run's log is waited on before its record is read again
+crates/cozy-runtime/src/scheduler/shell.rs | Reactor::on_worker_spawned | set_write_timeout | WORKER_WRITE_TIMEOUT | a | single-call worker IPC socket write silence bound preventing reactor deadlock on stalled worker
+crates/cozy-runtime/src/sealed_vault.rs | SealedVaultManager::open | wait_timeout_while | JOURNAL_COALESCE_INTERVAL | n | background coalescing window batching dirty sealed journal flushes
+crates/cozy-runtime/src/service.rs | Service::free_executor_holds | instant_deadline | RELEASE_WAIT | e | brief post-shutdown grace for stopped executors to release store holds
+crates/cozy-runtime/src/service.rs | Service::reclaim_loop | elapsed_cmp | SWEEP_EVERY | n | periodic reclaim loop cadence
+crates/cozy-runtime/src/stage.rs | Stage::resident | elapsed_cmp | dyn | n | staging status progress reporting cadence
+crates/cozy-runtime/src/stop.rs | Stop::sleep | wait_timeout_while | pause | n | interruptible sleep helper waking immediately on Stop
+crates/cozy-runtime/src/vault_store.rs | VaultStore::open | busy_timeout | 30s | a | per-statement SQLite busy_timeout for vault store
 crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn | wait_timeout | wait_dur | b | sleep until optional caller-supplied wasm execution deadline or cancel poll slice
 crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn#2 | wait_timeout | poll_interval | n | condvar wake slice polling external cancel flag during unbounded wasm run
 crates/gpu-worker/src/child_dispatch.rs | IpcChildDispatcher::submit_wire | recv_timeout | 50ms | n | wake backstop to observe external raw AtomicBool cancel flag while awaiting multiplexed child completion
@@ -196,72 +262,6 @@ crates/project-mount/src/sys/linux.rs | unmount | elapsed_cmp | LATE | a | singl
 crates/project-mount/src/sys/linux.rs | unmount#2 | elapsed_cmp | dyn | n | liveness sampling cadence while an unmount goes on
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired | elapsed_cmp | limit | b | user-configured vault idle session lock timeout
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired#2 | elapsed_cmp | limit | b | user-configured vault maximum session lock timeout
-crates/runtime/src/activity.rs | listed | elapsed_cmp | UNSEEN | n | prune inactive client activity entries from UI listing
-crates/runtime/src/ahead.rs | make_way | wait_timeout_while | LET_GO | e | post-cancel drain grace for speculative prepare tasks to release holds
-crates/runtime/src/ahead.rs | unlisted | elapsed_cmp | ADOPTABLE | n | speculative prepare entry adoptability cache window
-crates/runtime/src/api/cozy1.rs | session | tokio::sleep_until | dyn | c | session heartbeat / keepalive wake deadline
-crates/runtime/src/api/server.rs | booting | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
-crates/runtime/src/api/server.rs | serve_http | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
-crates/runtime/src/arbiter_client.rs | imp::ArbiterClient::acquire_lease | instant_deadline | delay | n | bounded backoff deadline after external arbiter Denied { retry_after_ms } reply
-crates/runtime/src/arbiter_client.rs | imp::ArbiterClient::acquire_lease | wait_timeout | rem | n | wakeable condvar sleep during Denied backoff (interrupts immediately on cancel/park/stop)
-crates/runtime/src/arbiter_client.rs | imp::ClientShared::clear_park_if_idle_exit_aborted | instant_deadline | 50ms | n | retry backoff target after deferring idle_exit because non-GPU work became active
-crates/runtime/src/arbiter_client.rs | imp::ClientShared::sleep_interruptible_for_reconnect | instant_deadline | delay | n | bounded exponential backoff deadline (200ms..5s) before reconnecting to external GPU arbiter
-crates/runtime/src/arbiter_client.rs | imp::ClientShared::sleep_interruptible_for_reconnect | wait_timeout | rem | n | wakeable condvar sleep during external GPU arbiter reconnect backoff (wakes on stop/park)
-crates/runtime/src/arbiter_client.rs | imp::connect_and_handshake | set_read_timeout | dyn | a | single-call Welcome handshake read bound on external GPU arbiter Unix socket
-crates/runtime/src/arbiter_client.rs | imp::connect_and_handshake | set_write_timeout | dyn | a | single-call Hello handshake write bound on external GPU arbiter Unix socket
-crates/runtime/src/arbiter_client.rs | imp::connect_and_handshake#2 | set_read_timeout | None | n | restore blocking socket read for arbiter reader loop after handshake completes
-crates/runtime/src/arbiter_client.rs | imp::connect_and_handshake#2 | set_write_timeout | DEFAULT_WRITE_TIMEOUT | a | single-call write silence bound preventing stalled arbiter socket from blocking sender
-crates/runtime/src/arbiter_client.rs | imp::run_heartbeat_loop | instant_deadline | init_hb_interval | c | next scheduled external GPU arbiter Heartbeat lease cadence
-crates/runtime/src/arbiter_client.rs | imp::run_heartbeat_loop | wait_timeout | 200ms | n | wakeable condvar wait while detached shutdown thread evaluates deferred idle_exit
-crates/runtime/src/arbiter_client.rs | imp::run_heartbeat_loop#2 | instant_deadline | hb_interval | c | next scheduled external GPU arbiter Heartbeat lease cadence
-crates/runtime/src/arbiter_client.rs | imp::run_heartbeat_loop#2 | wait_timeout | wait | c | sleep until next external GPU arbiter Heartbeat or idle-release/idle-exit threshold
-crates/runtime/src/device_executor.rs | DeviceExecutor::connect | set_write_timeout | WORKER_WRITE_TIMEOUT | a | single-call worker IPC socket write silence bound preventing stalled worker deadlock
-crates/runtime/src/device_executor.rs | DeviceExecutor::exchange_inner | set_read_timeout | sample_interval | n | IPC read slice to wake and sample executor liveness meters (never kills on slice)
-crates/runtime/src/device_executor.rs | DeviceExecutor::exchange_observed | set_read_timeout | None | n | restore blocking socket read after observed exchange
-crates/runtime/src/execution.rs | Engine::accept_runs | elapsed_cmp | 100ms | n | status frame coalescing cadence on run acceptance
-crates/runtime/src/execution.rs | Engine::end_project | elapsed_cmp | 100ms | n | status frame coalescing cadence on project shutdown
-crates/runtime/src/execution.rs | Engine::finish | elapsed_cmp | 1s | n | periodic shutdown drain progress log cadence
-crates/runtime/src/execution.rs | Engine::wait_epoch | wait_timeout_while | wait | b | caller-specified long-poll wait on engine status epoch
-crates/runtime/src/gpu_service.rs | Pool::foreign_at_start | elapsed_cmp | STALL | e | driver stillness confirmation window for foreign GPU memory holders
-crates/runtime/src/gpu_service.rs | Pool::out_of_service | elapsed_cmp | STALL | e | driver stillness confirmation window before marking GPU out of service
-crates/runtime/src/hub.rs | Capability::current | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
-crates/runtime/src/hub.rs | Capability::current | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
-crates/runtime/src/hub.rs | Capability::granted | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
-crates/runtime/src/hub.rs | Capability::granted | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
-crates/runtime/src/hub.rs | Capability::renew | wait_timeout | wait | c | sleep until next Hub capability lease renewal window
-crates/runtime/src/journal.rs | Journal::accept_runs_kept | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
-crates/runtime/src/journal.rs | Journal::at_once | busy_timeout | ZERO | a | disable SQLite busy_timeout while a run's record is written, or asked whether it could be, without waiting
-crates/runtime/src/journal.rs | Journal::at_once#2 | busy_timeout | wait | a | restore SQLite busy_timeout afterwards
-crates/runtime/src/machine/local_sidecars.rs | SidecarHealer::ensure_ready_inner | elapsed_cmp | dyn | e | retry backoff window after failed sidecar download
-crates/runtime/src/machine/provider.rs | ProviderSelf::ask | tokio::timeout | CALL_BUDGET | a | single-call provider metadata API bound
-crates/runtime/src/machine/rc_autoupdate.rs | HttpTransport::client | read_timeout | read_silence | a | per-call RC binary download read silence bound (resets on every byte)
-crates/runtime/src/machine/receipt.rs | opened | recv_timeout | SAMPLE_INTERVAL | n | liveness sampling cadence while checking startup receipt
-crates/runtime/src/machine/receipt.rs | opened#2 | recv_timeout | 250ms | e | post-exit pipe drain grace for startup receipt
-crates/runtime/src/machine/speed.rs | first_download | tokio::timeout | GAP | d | link-speed floor observation window (owner ruling)
-crates/runtime/src/machine/ssh.rs | sessions | elapsed_cmp | 10s | n | SSH session status cache TTL
-crates/runtime/src/memory.rs | Host::asked_in_vain | elapsed_cmp | LEAST_BETWEEN | e | with less than 1 GiB left to other programs, runs pause, or end and go back in line, once a second passed and nothing came back
-crates/runtime/src/memory.rs | Running::wait_interval_or_stopped | wait_timeout_while | duration | n | interruptible sleep slice for memory monitor
-crates/runtime/src/private_io.rs | taken | elapsed_cmp | 20ms | e | a run gives its GPU back once the thread that takes its files from its project's folder hasn't moved for platform::contain::STALL; one that moves is waited for
-crates/runtime/src/private_io.rs | taken | wait_timeout | 20ms | n | how often that thread is looked at
-crates/runtime/src/private_io.rs | wait_out | elapsed_cmp | 20ms | e | a machine that stops leaves threads in projects' folders once none has moved for platform::contain::STALL; as long as one moves it waits
-crates/runtime/src/process.rs | reap | elapsed_cmp | 1s | e | TERM-to-KILL grace while reaping stopped child process
-crates/runtime/src/project_objects.rs | Records::open | busy_timeout | ZERO | a | a write to a project's records is one try: the machine's journal is locked meanwhile
-crates/runtime/src/published.rs | Publisher::resolve_by | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
-crates/runtime/src/published.rs | Publisher::structure | recv_timeout | SAY_AHEAD | n | progress cadence while resolving package structure
-crates/runtime/src/published.rs | forward | elapsed_cmp | 60s | n | progress log cadence during pull forwarding
-crates/runtime/src/published.rs | keep_answer | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
-crates/runtime/src/published.rs | release_strength | elapsed_cmp | 600s | n | cache TTL for release strength metadata
-crates/runtime/src/reclaim.rs | wait_asked_or_stopped | wait_timeout_while | most | n | interruptible wait slice for reclaim worker
-crates/runtime/src/runs.rs | Runs::prepare | elapsed_cmp | 250ms | n | progress frame throttle during run preparation
-crates/runtime/src/runs.rs | Runs::publish | elapsed_cmp | 250ms | n | progress frame throttle during output publish
-crates/runtime/src/runs/read.rs | Runs::log_page | instant_deadline | LOOK_AGAIN | n | how long a quiet run's log is waited on before its record is read again
-crates/runtime/src/scheduler/shell.rs | Reactor::on_worker_spawned | set_write_timeout | WORKER_WRITE_TIMEOUT | a | single-call worker IPC socket write silence bound preventing reactor deadlock on stalled worker
-crates/runtime/src/sealed_vault.rs | SealedVaultManager::open | wait_timeout_while | JOURNAL_COALESCE_INTERVAL | n | background coalescing window batching dirty sealed journal flushes
-crates/runtime/src/service.rs | Service::free_executor_holds | instant_deadline | RELEASE_WAIT | e | brief post-shutdown grace for stopped executors to release store holds
-crates/runtime/src/service.rs | Service::reclaim_loop | elapsed_cmp | SWEEP_EVERY | n | periodic reclaim loop cadence
-crates/runtime/src/stage.rs | Stage::resident | elapsed_cmp | dyn | n | staging status progress reporting cadence
-crates/runtime/src/stop.rs | Stop::sleep | wait_timeout_while | pause | n | interruptible sleep helper waking immediately on Stop
-crates/runtime/src/vault_store.rs | VaultStore::open | busy_timeout | 30s | a | per-statement SQLite busy_timeout for vault store
 crates/strassen-media/src/signs.rs | watch | recv_timeout | SAMPLE_INTERVAL | n | how often a run looks whether the ffmpeg it waits for moves bytes
 crates/strassen-model/src/author_host.rs | VramHighWaterMonitor::start | wait_timeout | dur | n | periodic VRAM high-water sampling cadence (50 ms cuMemGetInfo) during active request execution
 crates/strassen-model/src/llm_worker.rs | WorkerLlmHost::submit_and_stream | recv_timeout | LOOK_EVERY | n | how often a chat without new words looks for signs from its card

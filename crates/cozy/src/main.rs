@@ -42,7 +42,7 @@ fn main() -> std::process::ExitCode {
     // Where this cozy started from, before an update can rename another build over it (cl-981); `machine serve` says a failure.
     let _ = platform::exe::record(api::version());
     // This binary embeds `gpu-worker` behind `__gpu_worker`, so Engine may fall back to it when no standalone override exists (#4429).
-    runtime::enable_multi_call_runtime();
+    cozy_runtime::enable_multi_call_runtime();
     // Built-in manifests and typed `Request::spawn` child calls share the one verified
     // `OperationDescriptor::schema_hash` the runtime's own registry generates.
     api::builtins::schema_hashes_from(gpu_worker::builtin_schema_hashes);
@@ -68,12 +68,12 @@ fn main() -> std::process::ExitCode {
             machine(std::iter::once(*role).chain(rest.iter().copied()).cloned())
         }
         // The machine's own process opening its GPUs (cl-977); not for people.
-        [noun, role, rest @ ..] if *noun == "machine" && *role == "probe-gpus" => runtime::serve::probe_gpus(rest.iter().copied().cloned()),
+        [noun, role, rest @ ..] if *noun == "machine" && *role == "probe-gpus" => cozy_runtime::serve::probe_gpus(rest.iter().copied().cloned()),
         _ => cli::main(calcifer::notices()),
     }
 }
 
 /// `machine serve`'s arguments, from `serve` on.
 fn machine(args: impl Iterator<Item = std::ffi::OsString>) -> std::process::ExitCode {
-    runtime::serve::main(args)
+    cozy_runtime::serve::main(args)
 }
