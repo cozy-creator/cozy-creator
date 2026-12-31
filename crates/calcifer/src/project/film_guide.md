@@ -1,20 +1,25 @@
 # A film
 
-Go through these steps in order.
+**Whatever has to stay the same through the film is made as a picture first. The video model only makes the movement between.** Go through these steps in order.
 
 ## 1. What's asked for
 
 List it for yourself: people, places, things, the look, what happens in which order, what's said, what's heard, how long, and what must not happen. In the end each of these stands in a box, in a shot, or in the order of the shots.
 
-## 2. People, places and things first
+## 2. The pictures first
 
-Whoever or whatever is in more than one shot gets a box of its own with write_box, kind image, unless there is one. A shot is made from its own words alone: only `<Name>` keeps a face or a room the same.
+A shot is made from its own words alone: only `<Name>` keeps a face, a room or where people sit the same. Make these with write_box, kind image, each from the ones before it, by naming them in its prompt. Leave out what's there already.
 
-- **A person:** alone, whole figure, plain background. Age, face, hair, build, every piece of clothing with its colour.
-- **A place:** nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day.
-- **A thing** that matters, or that changes in the story and is seen again: alone, seen close.
+1. **Each person, place and thing** that's in more than one shot.
+   - A person: alone, whole figure, plain background. Age, face, hair, build, every piece of clothing with its colour, what they carry.
+   - A place: nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day.
+   - A thing that matters, or that changes in the story and is seen again: alone, seen close.
+2. **Each scene as a whole,** such as `Kitchen_dinner` from `<Kitchen>`, `<Mara>` and `<Tom>`: the place with everybody in it, where they sit and stand, who's left and who's right, what's on the table, the light. Seen wide.
+3. **The key pictures,** where a shot begins or two shots meet, such as `Mara_gets_up`, made from the scene's picture: "The same scene as in <Kitchen_dinner>, seen closer from the left: ...". So everything keeps its place.
 
 What the film looks like (photographed or drawn, colours, light) stands in the same words in all of them.
+
+Render them and look at them before the shots, as a shot can only be as right as its pictures. For a film, show them to the person and wait for their word before you render the shots, unless they've said to just do it all.
 
 ## 3. The shots
 
@@ -26,8 +31,8 @@ Each shot after the first says how it follows, with `follows` and `after`:
 
 - **goes_on:** the same take runs on, with its motion. For a scene that isn't cut. Its words begin with what was going on as the shot before ended.
 - **last_picture:** it begins on the last picture of an earlier shot.
-- **meets:** two shots meet at a picture that you make first, with write_box from the people and the place in it, such as `Mara_at_the_door` from `<Mara>` and `<Hallway>`. The shot before ends on it and this one begins on it. It holds however often either is made anew, and both can be made at the same time. The way to take where a scene is planned in several shots. The movement begins afresh there, so let it come to rest in that moment.
-- **same_place:** a cut to another angle. Its words name the same `<Place>` and people.
+- **meets:** two shots meet at a key picture. The shot before ends on it and this one begins on it. It holds however often either is made anew, and both can be made at the same time. The way to take where a scene is planned in several shots. The movement begins afresh there, so let it come to rest in that moment.
+- **same_place:** a cut to another angle. Its words name the scene's picture, or the same `<Place>` and people.
 - **new_place:** the story goes somewhere else.
 
 One scene that runs on for two minutes is mostly goes_on, with a meets where it can come to rest, and a same_place now and then. In a story with several places, a new place opens wide, and coming back to one uses its `<Place>` again.
@@ -50,5 +55,3 @@ Each shot is read alone, so nothing in it says "as before". Its own H3 numbering
 Read the Timeline with read_box. Is it as long as asked for? Does its `chain` hang together as the story does? Go through your list from step 1, and mend what's missing. Then tell the person in a few sentences what the film shows.
 
 What a shot needs beyond its length, such as keyframes or no sound, is set with write_box and `fields`: the settings below say what there is.
-
-When it's rendered: people and places first, look at them, then the Timeline.
