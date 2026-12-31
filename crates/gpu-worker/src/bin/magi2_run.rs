@@ -180,7 +180,7 @@ struct ConvertArgs {
     #[arg(long, value_enum)]
     rest: Option<CliQuant>,
 
-    /// Delete each source safetensors shard immediately after its slabs are flushed (saves disk).
+    /// Delete the source safetensors shards once the finished output is on the disk.
     #[arg(long)]
     delete_source_shards: bool,
 
