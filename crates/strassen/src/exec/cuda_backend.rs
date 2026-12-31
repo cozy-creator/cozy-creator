@@ -51,9 +51,11 @@ use crate::exec::executor::{
 use crate::exec::graph::{
     AttentionMask, AttnBiasKind, AttnSegKind, CausalPadding, DType, ElementwiseOp, FfnAct,
     FramesBefore, GGML_WEIGHT_TAIL_BYTES, GateMode, GraphFingerprint, Layout, MoeExpertWeights,
-    NodeId, NormKind, Nvfp4ScaleOrder, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc,
+    NodeId, NormKind, Nvfp4ScaleOrder, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, SlotId, TensorDesc,
     ValId, WeightEncoding, WeightRef, causal_conv3d_shapes, nvfp4_scale_bytes, staged_bytes,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::graph::{Router, RouterScore};
 #[cfg(feature = "cuda")]
 use crate::exec::graphlets::{
     CapturedGraphlet, GraphletCache, GraphletKey, ScheduleSegment, digest_pinned_vas,
@@ -18428,14 +18430,13 @@ impl LiveExecBackend {
                 router,
                 router_weight,
                 router_bias,
+                pick_bias,
                 expert_weights,
                 packed_experts,
                 expert_slots,
                 shared_weights,
                 ..
             } => {
-                let router_score = &router.score;
-                let renormalize = &router.renorm;
                 let in_desc = input_descs[0];
                 let out_desc = output_descs[0];
                 let numel = in_desc.numel().map_err(|e| ExecError::Backend {
@@ -18466,10 +18467,10 @@ impl LiveExecBackend {
                         *in_features,
                         *hidden,
                         *act,
-                        *router_score,
-                        *renormalize,
+                        router,
                         router_weight,
                         router_bias.as_ref(),
+                        pick_bias.as_ref(),
                         pe,
                         expert_slots.as_ref(),
                         shared_weights,
@@ -18598,50 +18599,10 @@ impl LiveExecBackend {
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); *experts];
-                let mut scores = vec![0.0_f32; *experts];
                 for t in 0..tokens {
-                    let row = &logits_bytes_host[t * *experts * 4..(t + 1) * *experts * 4];
-                    let row_logits: Vec<f32> = row
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
-                    match router_score {
-                        RouterScore::Softmax => {
-                            let max_l =
-                                row_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                            let mut sum = 0.0_f32;
-                            for (e, &l) in row_logits.iter().enumerate() {
-                                let v = (l - max_l).exp();
-                                scores[e] = v;
-                                sum += v;
-                            }
-                            let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
-                            for s in &mut scores {
-                                *s *= inv;
-                            }
-                        }
-                        RouterScore::Sigmoid => {
-                            for (e, &l) in row_logits.iter().enumerate() {
-                                scores[e] = 1.0_f32 / (1.0_f32 + (-l).exp());
-                            }
-                        }
-                    }
-                    let mut order: Vec<usize> = (0..*experts).collect();
-                    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
-                    let mut chosen: Vec<(usize, f32)> = order
-                        .into_iter()
-                        .take(*top_k)
-                        .map(|e| (e, scores[e]))
-                        .collect();
-                    if *renormalize {
-                        let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
-                        if sum > 0.0 {
-                            for (_, w) in &mut chosen {
-                                *w /= sum;
-                            }
-                        }
-                    }
-                    for (e, w) in chosen {
+                    let row = logits_bytes_host[t * *experts * 4..][..*experts * 4].chunks_exact(4);
+                    let logits: Vec<f32> = row.map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    for (e, w) in router.picks(&logits, None, *top_k) {
                         by_expert[e].push((t, w));
                     }
                 }
@@ -22657,10 +22618,10 @@ fn launch_cuda_moe_packed_ggml(
     in_features: usize,
     hidden: usize,
     act: FfnAct,
-    router_score: RouterScore,
-    renormalize: bool,
+    router: &Router,
     router_weight: &WeightRef,
     router_bias: Option<&WeightRef>,
+    pick_bias: Option<&WeightRef>,
     pe: &MoeExpertWeights,
     expert_slots: Option<&ExpertSlots>,
     shared_weights: &[MoeExpertWeights],
@@ -22738,25 +22699,18 @@ fn launch_cuda_moe_packed_ggml(
             .linear_f32(x_f32, rw_f32, logits_f32, tokens, experts, in_features, cuda.cublas_workspace(), stream)
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
     }
-    if let Some(rb) = router_bias {
-        let rb_ptr = resolve_cuda_weight_ptr(state, rb, weight_slot)?;
-        let rb_dt = weight_dtype(rb)?;
-        let rb_f32 = if rb_dt == DType::F32 {
-            rb_ptr
-        } else {
-            cuda.ops()
-                .cast_dtype(
-                    rb_ptr,
-                    acc_f32,
-                    experts as i64,
-                    dtype_to_cast_code(rb_dt)?,
-                    0,
-                    stream,
-                )
-                .map_err(|e| map_strassen_err(node_name, 0, e))?;
-            acc_f32
-        };
-        add_bias_f32_any(cuda, logits_f32, rb_f32, tokens, experts, stream)
+    let bias_f32 = |bias: &WeightRef| -> Result<CuDevicePtr, ExecError> {
+        let (ptr, dtype) = (resolve_cuda_weight_ptr(state, bias, weight_slot)?, weight_dtype(bias)?);
+        if dtype == DType::F32 {
+            return Ok(ptr);
+        }
+        cuda.ops()
+            .cast_dtype(ptr, acc_f32, experts as i64, dtype_to_cast_code(dtype)?, 0, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        Ok(acc_f32)
+    };
+    if let Some(bias) = router_bias {
+        add_bias_f32_any(cuda, logits_f32, bias_f32(bias)?, tokens, experts, stream)
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
     }
 
@@ -22764,71 +22718,46 @@ fn launch_cuda_moe_packed_ggml(
     if is_supported_topk_moe_experts(experts) {
         let topk_launch = GgmlTopkMoeLaunch {
             logits: logits_f32,
-            bias: None,
+            bias: pick_bias.map(bias_f32).transpose()?,
             weights_out: topk_w_f32,
             ids_out: topk_ids_i32,
             n_rows: tokens as i32,
             n_experts: experts as i32,
             n_expert_used: top_k as i32,
-            use_sigmoid: router_score == RouterScore::Sigmoid,
+            use_sigmoid: router.score == RouterScore::Sigmoid,
             use_sqrt_softplus: false,
-            with_norm: renormalize,
+            with_norm: router.renorm,
             delayed_softmax: false,
             n_groups: 0,
             n_group_used: 0,
             clamp_val: 0.0,
             norm_bias: 0.0,
-            scale_val: 1.0,
+            scale_val: router.scale.to_f32(),
         };
         cuda.ops()
             .ggml_topk_moe(&topk_launch, stream)
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
     } else {
-        let mut logits_host = vec![0u8; tokens * experts * 4];
-        arena
-            .download_at_sync(ws.offset as usize + logits_off_rel, &mut logits_host, stream)
-            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        let read = |from: usize, numbers: usize| -> Result<Vec<f32>, ExecError> {
+            let mut bytes = vec![0u8; numbers * 4];
+            arena.download_at_sync(from, &mut bytes, stream).map_err(|e| map_strassen_err(node_name, 0, e))?;
+            Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let logits = read(ws.offset as usize + logits_off_rel, tokens * experts)?;
+        let pick_bias = match pick_bias {
+            Some(bias) => {
+                let bias = bias_f32(bias)?;
+                if bias != acc_f32 {
+                    cuda.dtod_async(acc_f32, bias, experts * 4).map_err(|e| map_strassen_err(node_name, 0, e))?;
+                }
+                Some(read((ws.offset + (acc_f32 - ws_base)) as usize, experts)?)
+            }
+            None => None,
+        };
         let mut w_host = Vec::with_capacity(tokens * top_k * 4);
         let mut id_host = vec![0u8; tokens * experts * 4];
-        let mut scores = vec![0.0_f32; experts];
-        for t in 0..tokens {
-            let row = &logits_host[t * experts * 4..(t + 1) * experts * 4];
-            let rl: Vec<f32> = row
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            match router_score {
-                RouterScore::Softmax => {
-                    let max_l = rl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let mut sum = 0.0_f32;
-                    for (e, &l) in rl.iter().enumerate() {
-                        let v = (l - max_l).exp();
-                        scores[e] = v;
-                        sum += v;
-                    }
-                    let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
-                    for s in &mut scores {
-                        *s *= inv;
-                    }
-                }
-                RouterScore::Sigmoid => {
-                    for (e, &l) in rl.iter().enumerate() {
-                        scores[e] = 1.0_f32 / (1.0_f32 + (-l).exp());
-                    }
-                }
-            }
-            let mut order: Vec<usize> = (0..experts).collect();
-            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
-            let mut chosen: Vec<(usize, f32)> =
-                order.into_iter().take(top_k).map(|e| (e, scores[e])).collect();
-            if renormalize {
-                let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
-                if sum > 0.0 {
-                    for (_, w) in &mut chosen {
-                        *w /= sum;
-                    }
-                }
-            }
+        for (t, logits) in logits.chunks_exact(experts).enumerate() {
+            let chosen = router.picks(logits, pick_bias.as_deref(), top_k);
             for (k, &(e, w)) in chosen.iter().enumerate() {
                 w_host.extend_from_slice(&w.to_le_bytes());
                 let off = (t * experts + k) * 4;
@@ -26625,13 +26554,12 @@ impl LiveExecBackend {
                 router,
                 router_weight,
                 router_bias,
+                pick_bias,
                 expert_weights,
                 packed_experts,
                 shared_weights,
                 ..
             } => {
-                let router_score = &router.score;
-                let renormalize = &router.renorm;
                 let in_desc = input_descs[0];
                 let out_desc = output_descs[0];
                 let in_off = input_slices[0].1.offset as usize;
@@ -26660,6 +26588,14 @@ impl LiveExecBackend {
                         .to_vec(),
                         weight_dtype(b)?,
                     )),
+                    None => None,
+                };
+                let pick_bias = match pick_bias {
+                    Some(b) => {
+                        let bytes = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, b, weight_slot)?;
+                        let dtype = weight_dtype(b)?;
+                        Some((0..*experts).map(|e| read_elem_f32(bytes, 0, e, dtype)).collect::<Result<Vec<_>, _>>()?)
+                    }
                     None => None,
                 };
                 let dot_row = |w_ref: &WeightRef,
@@ -26768,7 +26704,6 @@ impl LiveExecBackend {
 
                 let mut x_tok = vec![0.0_f32; *in_features];
                 let mut logits = vec![0.0_f32; *experts];
-                let mut scores = vec![0.0_f32; *experts];
                 let mut out_all = vec![0.0_f32; tokens * *in_features];
                 for t in 0..tokens {
                     let base = t * *in_features;
@@ -26786,41 +26721,7 @@ impl LiveExecBackend {
                         }
                         logits[e] = acc;
                     }
-                    match router_score {
-                        RouterScore::Softmax => {
-                            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                            let mut sum = 0.0_f32;
-                            for (e, &l) in logits.iter().enumerate() {
-                                let v = (l - max_l).exp();
-                                scores[e] = v;
-                                sum += v;
-                            }
-                            let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
-                            for s in &mut scores {
-                                *s *= inv;
-                            }
-                        }
-                        RouterScore::Sigmoid => {
-                            for (e, &l) in logits.iter().enumerate() {
-                                scores[e] = exec_sigmoid_f64(f64::from(l)) as f32;
-                            }
-                        }
-                    }
-                    let mut order: Vec<usize> = (0..*experts).collect();
-                    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
-                    let mut chosen: Vec<(usize, f32)> = order
-                        .into_iter()
-                        .take(*top_k)
-                        .map(|e| (e, scores[e]))
-                        .collect();
-                    if *renormalize {
-                        let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
-                        if sum > 0.0 {
-                            for (_, w) in &mut chosen {
-                                *w /= sum;
-                            }
-                        }
-                    }
+                    let chosen = router.picks(&logits, pick_bias.as_deref(), *top_k);
                     let acc_slice = &mut out_all[base..base + *in_features];
                     for &(e, w) in &chosen {
                         let e_out = match packed_experts {
@@ -35029,12 +34930,7 @@ mod qwen4_primitives_tests {
                     shared: 0,
                     hidden: hid,
                     act: FfnAct::SwiGlu,
-                    router: Router {
-                        dtype: DType::F32,
-                        score: RouterScore::Softmax,
-                        renorm: true,
-                        combine: DType::F32,
-                    },
+                    router: Router::default(),
                     keys: MoeKeys {
                         router: "ffn_gate_inp".to_owned(),
                         expert_prefix: "experts".to_owned(),
@@ -35043,6 +34939,7 @@ mod qwen4_primitives_tests {
                         up_proj: "ffn_up_exps".to_owned(),
                         down_proj: "ffn_down_exps".to_owned(),
                         packed_experts: true,
+                        pick_bias: None,
                     },
                 },
             )
