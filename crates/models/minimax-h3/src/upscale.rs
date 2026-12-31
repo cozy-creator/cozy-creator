@@ -684,7 +684,7 @@ mod tests {
                 ("scale", TensorDesc::contiguous(vec![1, 1], DType::Bf16)),
             ];
             let graph = Ops::record_multi(&inputs, &r, |ops, xs| Ok(vec![forward_latent_resizer_3d(ops, &cfg, xs[0], xs[1], to)?])).unwrap();
-            let budget = HardwareBudget { usable_vram_bytes: 60 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+            let budget = HardwareBudget { usable_vram_bytes: 60 << 30, vram_cap_bytes: None, steps: 1 };
             let value = (2 * cfg.channels * 37 * to.0 * to.1) as u64;
             let planned = |graph: &OpGraph, over_operands: bool| {
                 // cuDNN asked for 1,054 and 2,372 MiB of the whole: as much as the convolution along the frames makes in F32.

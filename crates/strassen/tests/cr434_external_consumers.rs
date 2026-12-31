@@ -886,9 +886,7 @@ fn cpu_spec(id: u64, pkg: &'static str, op: &'static str) -> RequestSpec {
     let budget = HardwareBudget {
         usable_vram_bytes: 64 * 1024 * 1024,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 4,
-        block_compute_ms_hint: 1.0,
     };
     RequestSpec::new(id, OperationId::new(pkg, op), budget)
 }

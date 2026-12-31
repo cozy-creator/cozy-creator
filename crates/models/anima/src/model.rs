@@ -1073,9 +1073,7 @@ pub(crate) fn default_hw_budget(
     HardwareBudget {
         usable_vram_bytes,
         vram_cap_bytes,
-        pcie_h2d_gbps: 25.0,
         steps: 30,
-        block_compute_ms_hint: 5.0,
     }
 }
 
@@ -1646,9 +1644,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 256 * MIB,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 4,
-            block_compute_ms_hint: 5.0,
         };
         let ladder = compile_plan_for(&graph, &be_full, &budget).unwrap();
         verify_schedule(&graph, ladder.primary().unwrap()).unwrap();

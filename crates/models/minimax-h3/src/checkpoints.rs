@@ -865,7 +865,7 @@ mod tests {
             let types = |of: fn(&OpKind) -> bool| graph.nodes.iter().filter(|n| of(&n.op)).map(|n| graph.value_desc(n.inputs[0]).unwrap().dtype).collect::<Vec<_>>();
             assert_eq!(types(|op| matches!(op, OpKind::Attention(_))), [DType::Fp16]);
             assert_eq!(types(|op| matches!(op, OpKind::GateResidual { .. })), [DType::F32; 2]);
-            let budget = HardwareBudget { usable_vram_bytes: 24 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+            let budget = HardwareBudget { usable_vram_bytes: 24 << 30, vram_cap_bytes: None, steps: 1 };
             for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
                 let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20)).unwrap_or_else(|e| panic!("plan on {target}: {e}"));
                 bind_cuda_plan(&graph, ladder.primary().expect("tier 0")).unwrap_or_else(|e| panic!("bind_cuda_plan on {target}: {e}"));

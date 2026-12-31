@@ -363,9 +363,7 @@ fn matching_the_colors_counts_each_frame() {
     let budget = HardwareBudget {
         usable_vram_bytes: 256 << 20,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 0.1,
     };
     let mut session = AuthorSession::new(
         Engine::cpu(SmArch::Sm120),
@@ -574,9 +572,7 @@ fn seedvr2_vae_decode_and_encode_fall_back_to_bf16_on_fp16_overflow_or_a_decline
     let budget = HardwareBudget {
         usable_vram_bytes: 256 << 20,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 0.1,
     };
     let pixels = vec![100.0_f32; 3 * 1 * 8 * 8];
     let latent = vec![100.0_f32; 1 * 1 * 1 * c_lat];
@@ -722,7 +718,7 @@ fn a_block_fits_wherever_it_is_let_in() {
         let tokens = most_tokens_at_once(frames, width, height);
         let counted = least_bytes_of_a_block(tokens);
         for usable in [counted + weights, 6 * GIB, 9 * GIB, 12 * GIB, 16 * GIB, 24 * GIB] {
-            let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 100.0 };
+            let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, steps: 1 };
             let parts = recommend_ffn_row_stripes(&budget, tokens, cfg.mlp_hidden_dim());
             let graph = block(&cfg, [tokens / in_a_frame, height.div_ceil(16), width.div_ceil(16)], parts, DType::Bf16, &ProbeWeightResolver);
             let plans = compile_plan_ladder_prepared(&graph, ExecTarget::Sm120, &HardwareBudget { usable_vram_bytes: 64 * GIB, ..budget }, |_, _| Ok(1 << 20)).unwrap();
@@ -768,7 +764,7 @@ fn windows_in_parts_give_what_they_give_together() {
     }
     let read = [noise.randn_f32(tokens * cfg.vid_dim), noise.randn_f32(cfg.text_tokens * cfg.vid_dim), noise.randn_f32(6 * cfg.vid_dim)];
     let made = |stripes: usize| {
-        let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, steps: 1 };
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), RequestSpec::new(1, OperationId::new("seedvr2", "parts"), budget));
         session.rebind_weights(std::sync::Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session).with_resolver(store.as_ref());

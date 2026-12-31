@@ -17,9 +17,7 @@ mod step_sync_tests {
             HardwareBudget {
                 usable_vram_bytes: 8 << 30,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
                 steps: 4,
-                block_compute_ms_hint: 1.0,
             },
         );
         AuthorSession::new(engine, spec)
@@ -429,9 +427,7 @@ mod distributed_tests {
             HardwareBudget {
                 usable_vram_bytes: 1 << 30,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
                 steps: 4,
-                block_compute_ms_hint: 1.0,
             },
         );
         let tok = spec.cancel_token();

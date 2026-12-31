@@ -125,8 +125,6 @@ fn budget_for(engine: &Engine, vram_cap_bytes: Option<u64>) -> HardwareBudget {
     HardwareBudget {
         usable_vram_bytes,
         vram_cap_bytes,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 5.0,
     }
 }

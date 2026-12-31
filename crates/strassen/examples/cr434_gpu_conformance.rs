@@ -669,9 +669,7 @@ fn default_budget(vram_bytes: u64) -> HardwareBudget {
     HardwareBudget {
         usable_vram_bytes: vram_bytes,
         vram_cap_bytes: Some(vram_bytes),
-        pcie_h2d_gbps: 25.0,
         steps: 4,
-        block_compute_ms_hint: 1.0,
     }
 }
 
@@ -9566,9 +9564,7 @@ fn case_16_fp8_nvfp4_lora(
         let exact_budget = HardwareBudget {
             usable_vram_bytes: exact_cap,
             vram_cap_bytes: Some(exact_cap),
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let mut run_exact = |enable_graphs: bool| -> Result<(NumericDiff, usize, u64, u64, u64), String> {
             let mut be = LiveExecBackend::with_config_cuda(
@@ -9742,9 +9738,7 @@ fn case_16_fp8_nvfp4_lora(
         let stream_budget = HardwareBudget {
             usable_vram_bytes: tight_stream_cap,
             vram_cap_bytes: Some(tight_stream_cap),
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let stream_plan = compile_plan_for(&g_st, &be_st, &stream_budget)
             .map_err(|e| format!("streamed tight plan: {e}"))?

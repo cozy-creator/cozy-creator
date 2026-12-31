@@ -819,7 +819,7 @@ impl Core {
             .map(|(gpu, r)| {
                 let tier2_yield_eta_ms = match &r.state {
                     GpuState::Busy { job_id, phase, yielding: false, .. }
-                        if phase.is_yieldable() =>
+                        if !phase.is_peak() =>
                     {
                         self.running.get(job_id).and_then(|run| {
                             if run.spec.priority == Priority::Interactive
@@ -3134,13 +3134,11 @@ impl Core {
             state: JobRunState::Running {
                 current_gpus: run.gang_gpus.clone(),
                 phase,
-                started_at: run.started_at,
                 yielding,
                 yielding_expand_target: run.yielding_expand_target.clone(),
                 step_ms: r0.and_then(|r| r.last_step_ms),
                 remaining_ms: r0.and_then(|r| r.remaining_ms),
                 completed_steps: run.completed_steps,
-                steps_in_current_attempt: run.steps_in_current_attempt,
                 yieldable,
             },
         }
@@ -3641,7 +3639,7 @@ mod tests {
             (c.pauses().contains(&(JobId(2), JobId(1))), c.is_job_yielding(JobId(1)))
         };
         use {Priority::{Interactive, Normal}, StagePhase::{Denoise, Encode, PeakDecode}};
-        assert_eq!(pauses(true, Encode, 30_000, Interactive), (true, false), "at a step to come");
+        assert_eq!(pauses(true, Encode, 30_000, Interactive), (true, true), "at a step to come");
         assert_eq!(pauses(true, Denoise, 27_000, Interactive), (true, true));
         assert_eq!(pauses(true, Denoise, 27_000, Normal), (false, false));
         assert_eq!(pauses(true, Denoise, 3_000, Interactive), (false, false));
@@ -3937,6 +3935,38 @@ mod tests {
     }
     fn paused(id: u64) -> Event {
         Event::JobPaused { job_id: JobId(id), state_bytes: 20 << 20, next_step: 2, total_steps: 20 }
+    }
+
+    /// A render that has told of no step yet, and one that just goes on again, are asked at once: each does a step before it looks, and the ask
+    /// waits for that one alone (cl-1950).
+    #[test]
+    fn a_render_is_asked_to_pause_before_it_tells_of_a_step() {
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 128);
+        let asked = |cmds: &[Command]| cmds.iter().any(|cmd| matches!(cmd, Command::YieldWorkerJob { job_id: JobId(1), .. }));
+        let ended = |id: u64| Event::JobFinished { job_id: JobId(id), ok: true, detail: String::new() };
+        let _ = c.apply(Tick(10), Event::SubmitJob(JobSpec { total_steps: Some(8), ..job(1, Priority::Normal, "minimax-h3", vec![1]) }));
+        assert!(asked(&c.apply(Tick(20), Event::SubmitJob(job(2, Priority::Interactive, "qwen4", vec![1])))));
+        assert_eq!(dispatched(&c.apply(Tick(49_000), paused(1))), vec![JobId(2)]);
+        assert_eq!(dispatched(&c.apply(Tick(50_000), ended(2))), vec![JobId(1)]);
+        assert!(asked(&c.apply(Tick(50_200), Event::SubmitJob(job(3, Priority::Interactive, "qwen4", vec![1])))));
+        // Its film is being made of the last step: that isn't stopped.
+        let _ = c.apply(Tick(99_000), paused(1));
+        let _ = c.apply(Tick(100_000), ended(3));
+        let _ = c.apply(Tick(100_100), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::PeakDecode, step_ms: None, remaining_ms: None });
+        assert!(!asked(&c.apply(Tick(100_200), Event::SubmitJob(job(4, Priority::Interactive, "qwen4", vec![1])))));
+    }
+
+    /// A picture of 12 s in all has maybe 7 s of steps: it's asked only once those are known to be more (cl-1950).
+    #[test]
+    fn a_short_render_is_asked_to_pause_only_once_its_steps_are_known() {
+        let asked = |cmds: &[Command]| cmds.iter().any(|cmd| matches!(cmd, Command::YieldWorkerJob { job_id: JobId(1), .. }));
+        for (whole_ms, steps_ms, at_once, later) in [(Some(12_000), 7_000, false, false), (Some(15_000), 11_000, false, true), (Some(16_000), 11_000, true, false), (None, 11_000, true, false)] {
+            let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 128);
+            let _ = c.apply(Tick(10), Event::SubmitJob(JobSpec { total_steps: Some(40), estimated_one_gpu_ms: whole_ms, ..job(1, Priority::Normal, "qwen-image-2", vec![1]) }));
+            assert_eq!(asked(&c.apply(Tick(20), Event::SubmitJob(job(2, Priority::Interactive, "qwen4", vec![1])))), at_once, "{whole_ms:?} in all");
+            let step = Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(steps_ms / 40), remaining_ms: Some(steps_ms) };
+            assert_eq!(asked(&c.apply(Tick(3_000), step)), later, "{whole_ms:?} in all, {steps_ms} ms of steps");
+        }
     }
 
     /// A job that needs both cards is sent before the render has spread, and after it a picture whose model no card holds: the render
@@ -4627,7 +4657,7 @@ mod tests {
             let prio = if i < 5 { Priority::Batch } else { Priority::Normal };
             assert!(c.apply(Tick(20 + i), Event::SubmitJob(job(10 + i, prio, "bg-img", vec![1]))).is_empty());
         }
-        assert!(c.apply(Tick(70), Event::SubmitJob(job(100, Priority::Interactive, "int", vec![1]))).is_empty());
+        assert_eq!(dispatched(&c.apply(Tick(70), Event::SubmitJob(job(100, Priority::Interactive, "int", vec![1])))), vec![]);
         assert_eq!(dispatched(&c.apply(Tick(80), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() })), vec![JobId(100)]);
 
         // Hang 1: oversized grandchild of parked parent fails cleanly.

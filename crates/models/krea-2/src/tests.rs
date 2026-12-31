@@ -845,9 +845,7 @@ fn author_forward_matches_independent_eager_reference_across_all_krea2_modes() {
         let budget = HardwareBudget {
             usable_vram_bytes: 256 * MIB,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 5.0,
         };
 
         let full_g = record_krea2_full_graph(&cfg, &spec, DType::F32, &resolver).unwrap();
@@ -948,9 +946,7 @@ fn author_residency_ladder_zero_allocs_and_oom_stepdown_bit_identical() {
     let open_budget = HardwareBudget {
         usable_vram_bytes: 256 * MIB,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 4,
-        block_compute_ms_hint: 5.0,
     };
     let ladder = compile_plan_ladder(&graph, backend_full.target(), &open_budget).unwrap();
     let (out_full, receipt_full) =

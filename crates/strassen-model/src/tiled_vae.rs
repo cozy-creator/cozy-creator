@@ -2042,7 +2042,7 @@ mod tests {
                 s.spawn(move || {
                     let resolver = MemoryWeightResolver::new();
                     let spec = RequestSpec::new(100 + rank as u64, OperationId::new("test", "tiled_vae"), HardwareBudget {
-                        usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
+                        usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1,
                     });
                     let mut session = AuthorSession::new(strassen::Engine::cpu(strassen::SmArch::Sm89), spec);
                     let mut host = SessionRequestHost::new(&mut session)

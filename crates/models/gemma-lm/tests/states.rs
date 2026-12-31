@@ -37,7 +37,7 @@ fn every_state_is_the_originals() {
 
     let words: Vec<String> = (0..config.vocab_size).map(|i| format!("w{i}")).collect();
     let tokenizer = Tokenizer::from_whitespace_vocab(&words.iter().map(String::as_str).collect::<Vec<_>>());
-    let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+    let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
     let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), RequestSpec::new(1, OperationId::new("gemma-lm", "states"), budget));
     session.rebind_weights(Arc::clone(&store));
     let mut host = SessionRequestHost::new(&mut session)

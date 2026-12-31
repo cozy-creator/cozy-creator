@@ -740,14 +740,12 @@ fn allocate_arena_from_byte_lens(
     })
 }
 
-/// Hardware VRAM, cap, bandwidth, and compute-overlap hints driving lookahead residency planning.
+/// The room on the card that residency planning goes by.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HardwareBudget {
     pub usable_vram_bytes: u64,
     pub vram_cap_bytes: Option<u64>,
-    pub pcie_h2d_gbps: f64,
     pub steps: usize,
-    pub block_compute_ms_hint: f64,
 }
 
 impl HardwareBudget {
@@ -758,14 +756,6 @@ impl HardwareBudget {
             Some(cap) => self.usable_vram_bytes.min(cap),
             None => self.usable_vram_bytes,
         }
-    }
-
-    fn transfer_ms(&self, bytes: u64) -> f64 {
-        if bytes == 0 || self.pcie_h2d_gbps <= 0.0 || !self.pcie_h2d_gbps.is_finite() {
-            return 0.0;
-        }
-        // 1 GB/s = 1e9 B/s = 1e6 B/ms.
-        (bytes as f64) / (self.pcie_h2d_gbps * 1_000_000.0)
     }
 }
 
@@ -937,7 +927,6 @@ pub struct CompiledPlan {
     pub vmm_reservations: Vec<VmmReservation>,
     pub bytes_moved_per_step: u64,
     pub warm_request_bytes_moved: u64,
-    pub estimated_transfer_stall_ms: f64,
     pub peak_total_vram_bytes: u64,
     /// The graph's blocks that are copied in every step, in the order they run.
     pub streamed_blocks: Vec<usize>,
@@ -2288,15 +2277,13 @@ fn build_compiled_plan(
     ulysses_plan: &UlyssesGraphPlan,
     tiles: Option<&[RowTile]>,
 ) -> Result<CompiledPlan, PlanError> {
-    let num_blocks = graph.blocks.len();
     let mut streamed_blocks = staying_order(blocks).split_off(resident_blocks);
     streamed_blocks.sort_unstable();
     let steps = hw_budget.steps.max(1) as u64;
     let tile_multiplier = tiles.map_or(1u64, |t| t.len().max(1) as u64);
 
-    // 1. Compute exact memory-movement and uncovered transfer stall metrics.
+    // 1. Count the bytes moved.
     let mut bytes_moved_per_step: u64 = 0;
-    let mut estimated_transfer_stall_ms: f64 = 0.0;
 
     for &idx in &streamed_blocks {
         let block_moved = checked_mul_u64(
@@ -2309,23 +2296,6 @@ fn build_compiled_plan(
             block_moved,
             "streamed block bytes per step",
         )?;
-        let xfer_ms = hw_budget.transfer_ms(block_moved);
-        let overlap_ms = match mode {
-            ResidencyMode::FullResident => xfer_ms,
-            ResidencyMode::PartialResidentPin { .. } => {
-                // The card computes the blocks between two streamed ones while the next is copied.
-                hw_budget.block_compute_ms_hint.max(0.0) * num_blocks as f64 / streamed_blocks.len() as f64
-            }
-            ResidencyMode::FullDoubleBuffered { .. } => {
-                if idx == 0 {
-                    0.0 // Cold start for block 0 on step 0.
-                } else {
-                    hw_budget.block_compute_ms_hint.max(0.0)
-                }
-            }
-            ResidencyMode::SingleSlot | ResidencyMode::ActivationStriped { .. } => 0.0,
-        };
-        estimated_transfer_stall_ms += (xfer_ms - overlap_ms).max(0.0);
     }
 
     // Account for any explicit WeightH2D ops declared directly in the graph.
@@ -2362,7 +2332,6 @@ fn build_compiled_plan(
             tile_io_bytes,
             "bytes moved per step + tiled IO",
         )?;
-        estimated_transfer_stall_ms += hw_budget.transfer_ms(tile_io_bytes);
     }
 
     let warm_request_bytes_moved = checked_mul_u64(
@@ -2514,7 +2483,6 @@ fn build_compiled_plan(
         vmm_reservations,
         bytes_moved_per_step,
         warm_request_bytes_moved,
-        estimated_transfer_stall_ms,
         peak_total_vram_bytes,
         streamed_blocks,
         ring_slots,
@@ -3335,9 +3303,7 @@ mod host_ram_tier_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
         let [arena, .., outputs] = resident_step_bytes(&g, &ladder).unwrap();
@@ -3352,9 +3318,7 @@ mod host_ram_tier_tests {
         let mk_budget = |usable: u64, cap: Option<u64>| HardwareBudget {
             usable_vram_bytes: usable,
             vram_cap_bytes: cap,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
 
         // Zero cap, zero FFN working set, or rows < 128 always return 1.

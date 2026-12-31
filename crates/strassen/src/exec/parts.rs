@@ -516,7 +516,7 @@ pub(crate) mod tests {
     fn a_network_in_parts_holds_two_whole_values() {
         let (graph, _) = graph(DType::Bf16, SMALL);
         let whole = (2 * SMALL.channels * SMALL.frames * SMALL.rows * SMALL.wide) as u64;
-        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
         let policy = PlanSearchPolicy { over_operands: true, ..PlanSearchPolicy::default() };
         let plan = |graph: &OpGraph| {
             let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(0)).unwrap();
@@ -580,7 +580,7 @@ pub(crate) mod tests {
             let planned = |graph: &OpGraph, over_operands: bool| {
                 let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig { enable_cuda_graphs: false, ..LiveBackendConfig::default() });
                 backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
-                let budget = HardwareBudget { usable_vram_bytes: 16 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+                let budget = HardwareBudget { usable_vram_bytes: 16 << 30, vram_cap_bytes: None, steps: 1 };
                 let ladder = compile_plan_for_with_policy(graph, &backend, &budget, PlanSearchPolicy { over_operands, ..PlanSearchPolicy::default() }).unwrap();
                 let plan = ladder.primary().unwrap().clone();
                 let over = graph.nodes.iter().filter(|node| node.op.may_write_over().first().is_some_and(|&at| plan.arena.value_slices[&node.inputs[at]].offset == plan.arena.value_slices[&node.outputs[0]].offset)).count();

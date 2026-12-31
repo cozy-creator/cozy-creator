@@ -103,9 +103,7 @@ fn budget() -> HardwareBudget {
     HardwareBudget {
         usable_vram_bytes: 1 << 42,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     }
 }
 
