@@ -256,6 +256,8 @@ fn c_type_to_canonical(raw: &str, struct_names: &BTreeSet<String>) -> Result<Str
         ["int8_t", "*"] => Some("*mut i8"),
         ["const", "uint8_t", "*"] => Some("*const u8"),
         ["uint8_t", "*"] => Some("*mut u8"),
+        ["const", "uint16_t", "*"] => Some("*const u16"),
+        ["uint16_t", "*"] => Some("*mut u16"),
         ["const", "int32_t", "*"] => Some("*const i32"),
         ["int32_t", "*"] => Some("*mut i32"),
         ["const", "int", "*"] => Some("*const c_int"),
