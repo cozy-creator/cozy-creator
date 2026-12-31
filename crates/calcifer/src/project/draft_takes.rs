@@ -307,6 +307,11 @@ pub(super) fn in_its_draft(prose: &Prose, held: &Boxed, fields: &mut BTreeMap<St
         let (was, would) = (bare(&found), bare(&wanted));
         let ids: Vec<String> = was.get(KEPT).and_then(Value::as_object).into_iter().flat_map(Map::keys).cloned().collect();
         for id in ids {
+            // The one that was open: its words were the box's own, and its copy here is older (`leave`).
+            if found.get(OPEN).and_then(Value::as_str) == Some(id.as_str()) {
+                if wanted[KEPT].get(&id).is_some() { wanted[KEPT][&id] = found[KEPT][&id].clone(); }
+                continue;
+            }
             let (Some(one), Some(other)) = (of(&was, &id), of(&would, &id)) else {
                 whole &= of(&was, &id) == of(&bare(&drafts), &id);
                 continue;

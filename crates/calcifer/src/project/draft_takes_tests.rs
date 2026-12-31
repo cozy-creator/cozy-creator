@@ -366,6 +366,29 @@ async fn several_drafts_are_one_step() {
     assert_eq!(says(&project, "Performer").1["prompt"], "Mine, half wr");
 }
 
+/// A chat writes a draft while the person has another one open and has typed on in it, or writes that one itself. Undo of its step takes back what it wrote,
+/// and leaves what they typed, also where they closed theirs meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_of_a_chats_draft_keeps_what_was_typed_in_the_open_one() {
+    for (writes, closes) in [("b", false), ("b", true), ("a", false), ("a", true)] {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let page = Page::of(&api, &project.id).await;
+        page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "a red fox" } })).await;
+        page.put("Performer", "a", 1, true, "a red fox").await;
+        let typed = "a red fox at dusk, in the rain";
+        page.patch("assets/Performer", json!({ "fields": { "prompt": typed } })).await;
+        let write_one = DraftWrite { name: "Performer".into(), id: Some(writes.into()), tool: Some("fixture/image".into()), fields: Map::from_iter([("prompt".into(), json!("a lighthouse"))]), ..Default::default() };
+        super::super::history::as_chat("Assistant", "chat:1".into(), async { write(&project, &[write_one]) }).await.unwrap();
+        let read: Value = page.http.get(format!("{}/history?limit=1", page.at)).send().await.unwrap().json().await.unwrap();
+        if closes { page.patch("assets/Performer/drafts/a", json!({ "active": false })).await; }
+        page.post("history/undo", json!({ "entry": read["entries"][0]["id"] })).await;
+        let drafts = page.drafts("Performer").await.1;
+        let words = if closes { drafts.iter().find(|(id, ..)| id == "a").unwrap().2.clone() } else { says(&project, "Performer").1["prompt"].as_str().unwrap().to_owned() };
+        assert_eq!((words.as_str(), drafts.len()), (typed, 1), "wrote {writes}, closed: {closes}: {drafts:?}");
+    }
+}
+
 /// Undo of what the assistant wrote takes its drafts whole: with what they were rewritten to since. One that a person wrote on in stays, whole too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undo_takes_a_draft_whole_or_leaves_it() {
