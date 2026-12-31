@@ -108,6 +108,7 @@ function renderMediaInFrame(
       cropping={options.cropping ?? false}
       under={options.under}
       below={ctx.below}
+      sheet={ctx.vm.editing}
     >
       <>
         <Media view={view} name={name} cardWidth={vm.here ? HERE_THUMB : bodyWidth(view, width)} restWidth={width}>

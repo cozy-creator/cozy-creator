@@ -190,6 +190,8 @@ export interface NodeTakeSnapshot {
   inferred_params?: Record<string, JsonValue> | null
   selected_references?: string[]
   omitted_references?: string[]
+  /** What it went on from, where that was asked beside its fields. */
+  pickup?: JsonValue
   error?: ErrorBody | null
   execution_ms?: number
   warnings?: string[]

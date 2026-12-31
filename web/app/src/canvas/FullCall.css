@@ -1,0 +1,365 @@
+/* The whole call below the frame. Shut it's as high as a take's words and settings; open it fills the panel, its two sides scrolling apart. */
+.fc-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 27px;
+}
+.fc-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0 auto 0 -4px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  white-space: nowrap;
+}
+.fc-toggle > .icon {
+  width: 14px;
+  height: 14px;
+  transition: rotate 0.15s;
+}
+.full-call[data-open] .fc-toggle > .icon {
+  rotate: 90deg;
+}
+.fc-state {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--mute);
+  font-size: 14.5px;
+  white-space: nowrap;
+}
+.fc-state::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 5px;
+  background: var(--mak);
+}
+.full-call[data-state="old"] .fc-state::before {
+  background: var(--ood);
+}
+.fc-head > .prompt-copy-btn {
+  flex: none;
+}
+.fc-rows {
+  margin: 0;
+}
+.fc-rows.two {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  column-gap: 36px;
+}
+.fc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  border-top: 1px solid var(--line);
+}
+.fc-rows:not(.two) > .fc-row:first-child,
+.fc-rows.two > .fc-row:nth-child(-n + 2) {
+  border-top: 0;
+}
+.fc-row > dt {
+  flex: none;
+  color: var(--mute);
+}
+.fc-row > dd {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-row > dd > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  user-select: text;
+}
+.fc-row .icon {
+  width: 13px;
+  height: 13px;
+  color: var(--ember);
+}
+.fc-keep {
+  padding: 2px 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+.fc-keep:is(:hover, :focus-visible) {
+  background: var(--tint2);
+}
+.focus-below[data-open] > div,
+.focus-below[data-open] .fs-panel {
+  box-sizing: border-box;
+  height: 100%;
+}
+.focus-below[data-open] .fs-panel {
+  display: flex;
+  flex-direction: column;
+}
+.focus-below[data-open] .full-call {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.fc-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 1.3fr 1fr;
+  gap: 20px;
+  min-height: 0;
+}
+.fc-read,
+.fc-side {
+  min-height: 0;
+  padding-right: 8px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.fc-body h4 {
+  margin: 13px 0 1px;
+  color: var(--mute);
+  font-size: 14.5px;
+  font-weight: 700;
+}
+/* Its copy button is no higher than its line. */
+.fc-body h4 > button {
+  height: 22px;
+  min-height: 0;
+  margin-left: 8px;
+  vertical-align: middle;
+}
+.fc-read > section:first-child > h4,
+.fc-side > h4 {
+  margin-top: 2px;
+}
+.fc-read p {
+  margin: 0;
+  font-size: 15.5px;
+  line-height: 1.52;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.fc-read .chip {
+  font-size: 0.9em;
+}
+.full-call[data-state="old"] .fc-read > section {
+  opacity: 0.5;
+}
+.fc-refs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px 12px;
+  margin: 2px 0 9px;
+  padding: 0;
+  list-style: none;
+}
+.fc-refs > li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.fc-refs > li > button:first-child {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink);
+  font: 14.5px / 1.2 var(--sans);
+  text-align: left;
+}
+/* The box itself, which is edited, leads nowhere: it isn't left out for that. */
+.fc-refs > li > button:first-child:disabled {
+  opacity: 1;
+}
+.fc-refs > li > button:first-child > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fc-refs small {
+  display: block;
+  color: var(--mute);
+  font-size: 13px;
+}
+.fc-pic {
+  flex: none;
+  width: 46px;
+  height: 40px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: var(--tint);
+}
+.fc-pic > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  /* Heads are at the top. */
+  object-position: top;
+}
+.fc-refs > li[data-out] .fc-pic {
+  opacity: 0.45;
+}
+@container (max-width: 640px) {
+  .fc-body {
+    grid-template-columns: 1fr;
+    grid-auto-rows: max-content;
+    overflow-y: auto;
+  }
+  .fc-read,
+  .fc-side {
+    overflow: visible;
+  }
+  .fc-refs {
+    grid-template-columns: 1fr;
+  }
+  .fc-rows.two {
+    column-gap: 20px;
+  }
+}
+/* On the sheet, below its words: what a person set. */
+.set-pills {
+  position: absolute;
+  left: 24px;
+  right: 44px;
+  bottom: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+.set-pills > * {
+  pointer-events: auto;
+}
+.set-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  border: 1.5px solid var(--line2);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--ink);
+  font: 16px / 1 var(--sans);
+  white-space: nowrap;
+}
+.set-pill button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 100%;
+  padding: 0 6px 0 11px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+.set-pill em {
+  color: var(--mute);
+  font-style: normal;
+}
+.set-pill > button:last-child:not(:first-child) {
+  padding: 0 9px 0 3px;
+}
+.set-pill > button:last-child:not(:first-child) .icon {
+  width: 13px;
+  height: 13px;
+}
+.set-pill.add {
+  gap: 7px;
+  padding: 0 11px;
+  border-style: dashed;
+  color: var(--mute);
+}
+.set-pill :is(button:hover, button:focus-visible),
+.set-pill.add:is(:hover, :focus-visible) {
+  background: var(--tint2);
+}
+.set-pills .fs-panel {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 30;
+  width: min(460px, 100%);
+  min-height: 0;
+  max-height: min(460px, var(--room, 460px));
+  overflow-y: auto;
+  box-shadow: 0 6px 24px var(--shadow);
+}
+.set-pills .fs-rows {
+  grid-template-columns: 1fr;
+}
+.set-pills .fs-rows :is(.fs-row, .edit-parameters > *):not(:first-child) {
+  border-top: 1px solid var(--line);
+}
+.set-pill.model .image-tool-name {
+  font-size: 16px;
+}
+.set-pill.model .image-tool {
+  min-height: 0;
+  height: 100%;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+.set-pill.model .image-tool > .tool-switcher-trigger {
+  min-height: 0;
+  padding: 0 11px;
+}
+.set-pill.model .fs-model {
+  position: relative;
+  display: inline-flex;
+  height: 100%;
+}
+.set-pill.model .tool-switcher-menu {
+  top: auto;
+  right: auto;
+  bottom: calc(100% + 6px);
+  left: 0;
+  min-width: 300px;
+  max-height: min(356px, var(--room, 356px));
+}
+.set-pill.model .tool-switcher-menu > .tool-switcher-option {
+  justify-content: space-between;
+}
+.set-pills .model-picker {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 30;
+  box-sizing: border-box;
+  width: min(640px, 70vw);
+  max-height: min(480px, var(--room, 480px));
+  margin: 0;
+  overflow-y: auto;
+}
+.set-pills[data-down] :is(.fs-panel, .model-picker, .tool-switcher-menu) {
+  top: calc(100% + 8px);
+  bottom: auto;
+}
+/* As high as its words, a sheet hasn't the picture's shape to pull at. */
+.focus-stack:has(> .focus-below[data-open]) .focus-frame .corner {
+  display: none;
+}

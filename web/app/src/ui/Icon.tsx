@@ -24,6 +24,8 @@ const STROKES = {
   last: "M15 5v10M5 5.8v8.4l6.5-4.2z",
   /** From its end on. */
   goOn: "M3 10h9.5M9 6l4 4-4 4M16.5 5v10",
+  /** Somebody set it. */
+  pin: "M7 3.5h6l-.8 5.2 2.800 2.800H5l2.800-2.800zM10 11.500V17",
   touch: "M10 3.5l1.5 4.9 5 1.6-5 1.6L10 16.5l-1.5-4.9-5-1.6 5-1.6z",
   download: "M10 3v10M5.5 8.8L10 13.3l4.5-4.5M4 16.5h12",
   upload: "M10 13V3M5.5 7.2L10 2.7l4.5 4.5M4 16.5h12",

@@ -543,6 +543,8 @@ export class CanvasStore {
     this.still.set(this.still.get() + 1)
     return () => this.still.set(this.still.get() - 1)
   }
+  /** "In full" is open below the frame, whichever box or take is in it. */
+  readonly callOpen = signal(false)
 
   readonly outbox: OutboxPort
   readonly history: PageHistory<Snap[]>
@@ -4595,10 +4597,11 @@ export class CanvasStore {
   }
 
   /** What the draft of box `name` goes on from, and at which of its frames; only what it's `called` where that isn't there any more. */
-  goesOnFrom(name: string): { called: string; film?: GoesOnFrom } | null {
+  goesOnFrom(name: string, takes?: unknown): { called: string; film?: GoesOnFrom } | null {
     const rec = this.get(name)
-    const pickup = rec?.asset?.tool ? this.valueOf(name, "pickup") : undefined
-    if (!pickup || typeof pickup !== "object" || !lookupTool(this.tools.get(), rec!.asset!.tool, rec!.asset!.kind)?.pickup) return null
+    const goes = rec?.asset?.tool && lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind)?.pickup
+    const pickup = takes ?? (goes ? this.valueOf(name, "pickup") : undefined)
+    if (!rec || !pickup || typeof pickup !== "object") return null
     const { take, out_frame } = pickup as Partial<Pickup>
     const mention = mentionsIn(String(take ?? ""))[0]
     const file = mention && this.fileOf(mention, name)
