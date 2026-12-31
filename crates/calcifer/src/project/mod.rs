@@ -9149,8 +9149,10 @@ impl Walk {
                     turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks(), doc.assets[i].id == assistant::ID);
                     if turn.asks() {
                         let looks = turn.at.as_ref().map(|at| assistant::looking(self.folder(), at)).transpose()?.unwrap_or_default();
-                        if !looks.is_empty() {
-                            turn.told = looks;
+                        let names = if turn.after.is_none() && doc.assets[i].id == assistant::ID { assistant::names(self.folder())? } else { String::new() };
+                        let told = [names, looks].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+                        if !told.is_empty() {
+                            turn.told = told;
                             input.insert(prompt.to_owned(), turn.question());
                         }
                     }
