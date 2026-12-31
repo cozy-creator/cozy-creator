@@ -23,12 +23,16 @@ pub(crate) struct Triangle {
     pub(crate) colour: Rgb,
 }
 
-pub(crate) struct Mesh(pub(crate) Vec<Triangle>);
+pub(crate) struct Mesh {
+    pub(crate) triangles: Vec<Triangle>,
+    /// Whose head has its middle where, and how they're turned.
+    pub(crate) heads: Vec<(usize, V, f64)>,
+}
 
 impl Mesh {
     /// As a camera at `eye` sees it: a wall it stands behind isn't there, as on a stage.
     pub(crate) fn of(scene: &Scene, now: &Now, room: usize, eye: V) -> Self {
-        let mut mesh = Self(Vec::new());
+        let mut mesh = Self { triangles: Vec::new(), heads: Vec::new() };
         let r = scene.rooms[room];
         let (x, y) = (r.width / 2., r.depth / 2.);
         let open = |side| match side {
@@ -62,8 +66,8 @@ impl Mesh {
     }
 
     fn quad(&mut self, [a, b, c, d]: [V; 4], what: What, colour: Rgb) {
-        self.0.push(Triangle { corners: [a, b, c], what, colour });
-        self.0.push(Triangle { corners: [a, c, d], what, colour });
+        self.triangles.push(Triangle { corners: [a, b, c], what, colour });
+        self.triangles.push(Triangle { corners: [a, c, d], what, colour });
     }
 
     fn block(&mut self, at: V, [w, d, h]: V, turn: f64, what: What, colour: Rgb) {
@@ -87,7 +91,7 @@ impl Mesh {
         };
         for i in 0..SIDES {
             self.quad([point(i, 0.), point(i + 1, 0.), point(i + 1, h), point(i, h)], what, colour);
-            self.0.push(Triangle { corners: [add(at, [0., 0., h], 1.), point(i, h), point(i + 1, h)], what, colour });
+            self.triangles.push(Triangle { corners: [add(at, [0., 0., h], 1.), point(i, h), point(i + 1, h)], what, colour });
         }
     }
 
@@ -112,7 +116,7 @@ impl Mesh {
         }
         for end in [rings[0], rings[rings.len() - 1]] {
             for i in 0..sides {
-                self.0.push(Triangle { corners: [end.0, point(end, i), point(end, i + 1)], what, colour });
+                self.triangles.push(Triangle { corners: [end.0, point(end, i), point(end, i + 1)], what, colour });
             }
         }
     }
@@ -134,6 +138,7 @@ impl Mesh {
                 limb((p(m * 0.1, 0.05, up), 0.085), (p(m * 0.11, 0.82, up - 0.05), 0.05));
                 limb((p(m * 0.22, -0.4, up), 0.055), (p(m * 0.24, 0.12, up - 0.04), 0.04));
             }
+            self.heads.push((i, p(0., -0.75, up + 0.02), turn));
             self.limb((p(0., -0.72, up + 0.02), 0.1), (p(0., -0.78, up + 0.02), 0.105), 12, head, colour);
             self.limb((p(0., -0.75, up + 0.1), 0.03), (p(0., -0.75, up + 0.16), 0.024), 6, head, colour);
             for m in [-1., 1.] {
@@ -173,6 +178,7 @@ impl Mesh {
             limb((shoulder, 0.055 * k), (elbow, 0.045 * k));
             limb((elbow, 0.043 * k), (hand, 0.04 * k));
         }
+        self.heads.push((i, p(0., 0.02, neck + 0.235 * k), turn));
         self.limb((p(0., 0.02, neck + 0.2 * k), 0.1 * k), (p(0., 0.02, neck + 0.27 * k), 0.105 * k), 12, head, colour);
         self.limb((p(0., 0.1, neck + 0.23 * k), 0.03), (p(0., 0.17, neck + 0.2 * k), 0.024), 6, head, colour);
         for m in [-1., 1.] {
@@ -185,6 +191,6 @@ impl Mesh {
     pub(crate) fn arrow(&mut self, person: usize, body: &Body, colour: Rgb) {
         let (at, (ahead, right)) = (body.stance.at, ways(body.stance.turn));
         let p = |side: f64, fwd: f64| add(add([at[0], at[1], 2.5], right, side), ahead, fwd);
-        self.0.push(Triangle { corners: [p(-0.17, 0.42), p(0.17, 0.42), p(0., 0.72)], what: What::Body(person), colour });
+        self.triangles.push(Triangle { corners: [p(-0.17, 0.42), p(0.17, 0.42), p(0., 0.72)], what: What::Body(person), colour });
     }
 }

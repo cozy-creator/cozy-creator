@@ -185,20 +185,20 @@ fn it_says_whose_head_is_seen_and_hidden_by_whom() {
         rooms: vec![ROOM],
         // Ada in the middle; one behind her; one half behind a cupboard, looking right; one outside the picture; one with a box over the head.
         people: vec![placed([0., 0.], 0.), placed([0., 3.], 180.), placed([1.5, 0.], 90.), placed([4.5, -3.], 0.), placed([-1.5, 0.], 270.)],
-        things: vec![block([1.9, -0.5], 0., [0.8, 0.1, 2.], [90, 90, 90]), block([-1.35, -0.5], 1.2, [0.6, 0.1, 0.8], [90, 90, 90])],
+        things: vec![block([1.75, -0.5], 0., [0.8, 0.1, 2.], [90, 90, 90]), block([-1.35, -0.5], 1.2, [0.6, 0.1, 0.8], [90, 90, 90])],
     };
     let heads = scene.heads(0, 0., &camera, 1600, 900);
     assert_eq!(heads.iter().map(|h| h.person).collect::<Vec<_>>(), [0, 1, 2, 4]);
     let [ada, behind, half, boxed] = heads[..] else { unreachable!() };
-    // The head is 0.275 m high, its middle 1.635 m above the ground.
-    close(ada.tall, 0.275 * 311.11 / 900., 0.004);
+    // The head is 0.263 m high, its middle 1.635 m above the ground.
+    close(ada.tall, 0.263 * 311.11 / 900., 0.003);
     close(ada.at[0], 0.5, 0.001);
-    close(ada.at[1], 0.5 - 0.035 * 311.11 / 900., 0.01);
+    close(ada.at[1], 0.5 - 0.035 * 311.11 / 900., 0.001);
     assert!(ada.seen > 0.97 && ada.hidden_by.is_none() && ada.turned.abs() < 1., "{ada:?}");
     assert!(behind.seen == 0. && behind.hidden_by == Some(Hider::Person(0)) && behind.turned.abs() > 179., "{behind:?}");
     assert!((0.2..0.8).contains(&half.seen) && half.hidden_by == Some(Hider::Thing(0)), "{half:?}");
-    // Looking right, 1.5 m right of the camera and 5 m away.
-    close(half.turned, 90. + (1.5_f64 / 5.).atan().to_degrees() * -1., 1.5);
+    // They look right, and stand 1.5 m to the right of the camera and 5 m away: further from us than in profile.
+    close(half.turned, 90. + (1.5_f64 / 5.).atan().to_degrees(), 0.1);
     assert!(boxed.seen == 0. && boxed.hidden_by == Some(Hider::Thing(1)) && boxed.turned < 0., "{boxed:?}");
 }
 

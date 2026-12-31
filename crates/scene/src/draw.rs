@@ -113,7 +113,7 @@ const NOTHING: u32 = u32::MAX;
 impl Drawing {
     pub(crate) fn of(mesh: &Mesh, camera: &Camera, width: usize, height: usize) -> Self {
         let mut drawing = Self { view: View::new(camera, width, height), near: vec![0.; width * height], shows: vec![NOTHING; width * height] };
-        for (i, triangle) in mesh.0.iter().enumerate() {
+        for (i, triangle) in mesh.triangles.iter().enumerate() {
             for flat in drawing.view.flat(triangle.corners) {
                 View::rows(flat, width, height, |first, many, start, grows| {
                     let (start, grows) = (start as f32, grows as f32);
@@ -131,12 +131,12 @@ impl Drawing {
     }
 
     pub(crate) fn shows<'a>(&self, point: usize, mesh: &'a Mesh) -> Option<&'a Triangle> {
-        mesh.0.get(self.shows[point] as usize)
+        mesh.triangles.get(self.shows[point] as usize)
     }
 
     pub(crate) fn picture(&self, mesh: &Mesh) -> RgbImage {
         let sun = unit([-0.45, -0.75, 1.1]);
-        let lit: Vec<Rgb> = (mesh.0.iter())
+        let lit: Vec<Rgb> = (mesh.triangles.iter())
             .map(|Triangle { corners: [a, b, c], colour, .. }| {
                 let n = unit(cross(sub(*b, *a), sub(*c, *a)));
                 let n = if dot(n, sub(self.view.pos, *a)) < 0. { n.map(|v| -v) } else { n };

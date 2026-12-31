@@ -4,7 +4,7 @@ use strassen_media::letters::glyph_5x7;
 use crate::draw::Drawing;
 use crate::figures::Mesh;
 use crate::vector::V;
-use crate::{Camera, Rgb, Scene};
+use crate::{Camera, Rgb, Scene, Stance};
 
 /// From so high up everything is seen straight from above.
 const UP: f64 = 200.;
@@ -44,6 +44,12 @@ impl Scene {
         let point = |p: V| drawing.view.point(drawing.view.seen(p));
         for (person, stance) in people() {
             labels.write(&person.name, point([stance.at[0], stance.at[1] - 0.45, 0.]));
+        }
+        // A thing's name leaves the people free.
+        let corner = |at: [f64; 2], out: f64| point([at[0] + out, at[1] - out, 0.]).map(|v| v.max(0.) as usize);
+        for (_, Stance { at, .. }) in people() {
+            let (from, to) = (corner(at, -0.3), corner(at, 0.3));
+            labels.taken.push([from[0], from[1], to[0], to[1]]);
         }
         for (thing, laid) in things() {
             labels.write(&thing.name, point(laid.at));
