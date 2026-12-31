@@ -17,6 +17,27 @@ async function opens(page: Page, scratch: ScratchProjectHandle, clips: string[])
   await expect(page.locator(".tl-clip")).toHaveCount(clips.length, { timeout: 20_000 })
 }
 
+test("UI-13: a shot that isn't made yet shows the picture it begins on, and every other one its words", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("ui-13-begins", info)
+  const scratch = createScratchProject("ui13_begins")
+  try {
+    const begins = `Door:\n  kind: video\n  minimax-h3:\n    prompt: "<first-frame:pier> She turns to the door."\n    duration_s: 10\n`
+    runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "pier", "image", "testsrc2=size=640x360") + begins + shot("Shot_1") + cut("film", ["Door", "Shot_1"]))
+    await page.goto(`${scratch.url}/nodes/film`)
+    const picture = page.locator('.tl-clip[data-name="Door"] .tl-begins img')
+    await expect.poll(() => picture.evaluate((img: HTMLImageElement) => img.naturalWidth), { timeout: 30_000 }).toBeGreaterThan(0)
+    await expect(page.locator('.tl-clip[data-name="Door"]')).toContainText("She turns to the door.")
+    await expect(page.locator('.tl-clip[data-name="Shot_1"] .tl-begins')).toHaveCount(0)
+    await expect(page.locator('.tl-clip[data-name="Shot_1"]')).toContainText(words.Shot_1)
+    await shots.snap(page, "begins")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 for (const [width, height] of [[1440, 900], [1280, 720]]) {
   test.describe(`at ${width} x ${height}`, () => {
     test.use({ viewport: { width, height } })

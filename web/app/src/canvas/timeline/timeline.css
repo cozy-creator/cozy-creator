@@ -966,6 +966,31 @@
   color: var(--ink);
   text-shadow: none;
 }
+/* The picture it begins on, and its words beside that. */
+.tl-clip.planned:has(.tl-begins) {
+  flex-direction: row;
+}
+.tl-clip.planned:has(.tl-begins) .tl-name {
+  color: #fff;
+  text-shadow: 0 0 3px #000c, 0 1px 2px #000c;
+}
+.tl-begins {
+  position: relative;
+  flex: none;
+  height: 100%;
+  overflow: hidden;
+  background: var(--card2);
+}
+.tl-begins img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.tl-begins + .tl-planned-words {
+  margin: 8px 18px 0 10px;
+  max-height: 84px;
+}
 .tl-clip.planned::after {
   box-shadow: none;
   border: 2px dashed var(--line2);

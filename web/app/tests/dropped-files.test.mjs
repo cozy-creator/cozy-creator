@@ -510,6 +510,14 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.deepEqual(said(cut(["<boat>", undefined, "no version yet"])), ["<boat>", "", "boat"])
   })
 
+  it("finds the picture a shot begins on, and only a picture that's there", async () => {
+    const { beginsOn } = await vite.ssrLoadModule("/src/canvas/timeline/ShotSheet.tsx")
+    const video = { ...hero, name: "clip", kind: "video", field: "video", prefixes: [{ number: 1, prefix: "v", main: { ...main, field: "video" } }] }
+    open(hero, video, card("on", "<first-frame:hero> She looks up."), card("pinned", "<first-frame:hero.1> She looks up."), card("beside", "<hero> looks up."), card("gone", "<first-frame:nobody> She looks up."), card("moving", "<first-frame:clip> She looks up."))
+    const picture = { sha256: main.sha256, aspect: 1 }
+    assert.deepEqual(["on", "pinned", "beside", "gone", "moving"].map((name) => beginsOn(store, name)), [picture, picture, undefined, undefined, undefined])
+  })
+
   it("tells a shot that waits for its person from one that's being made", async () => {
     const { shotIs } = await vite.ssrLoadModule("/src/canvas/timeline/ShotSheet.tsx")
     open(card("shot", "a cat"), card("bare", ""), { ...card("made", "a dog"), standing: "making" })
