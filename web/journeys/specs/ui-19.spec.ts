@@ -12,23 +12,31 @@ test("UI-19: a chat says that a picture it was shown was deleted for good, and s
     // No model answers here, so the question about both pictures is put on what Calcifer says of the chat, and that one is gone once the test says so.
     await page.addInitScript(() => {
       const own = window.fetch
+      const kept = (name: string) => sessionStorage.getItem(name) ?? ""
+      type Row = { name?: string; kind?: string; prefixes?: { main?: { sha256: string } }[]; assets?: unknown; seq?: number; deleted_files?: string[] }
+      const each = (value: unknown, look: (row: Row) => void): void => {
+        if (Array.isArray(value)) return value.forEach((one) => each(one, look))
+        if (!value || typeof value !== "object") return
+        look(value as Row)
+        Object.values(value).forEach((one) => each(one, look))
+      }
       window.fetch = async (...sent) => {
         const answer = await own(...sent)
-        if (!answer.ok || !/\/v1\/projects\/[^/?]+(\?|$)/.test(answer.url) || !answer.headers.get("Content-Type")?.includes("application/json")) return answer
+        if (!answer.ok || !answer.url.includes("/v1/projects/") || !answer.headers.get("Content-Type")?.includes("application/json")) return answer
         const body = await answer.text()
-        const state = body ? JSON.parse(body) : null
-        const rows = (state?.assets ?? []) as { name: string; prefixes?: { main?: { sha256: string } }[] }[]
-        const chat = rows.find((row) => row.name === "chat")
-        if (chat) {
-          for (const name of ["lamp", "pier"]) {
-            const sha256 = rows.find((row) => row.name === name)?.prefixes?.[0]?.main?.sha256
-            if (sha256) sessionStorage.setItem(name, sha256)
+        const said = body ? JSON.parse(body) : null
+        each(said, (row) => {
+          const sha256 = row.prefixes?.[0]?.main?.sha256
+          if (sha256 && (row.name === "lamp" || row.name === "pier")) sessionStorage.setItem(row.name, sha256)
+        })
+        each(said, (row) => {
+          if (row.name === "chat" && row.kind === "text" && kept("lamp")) {
+            const asked = { text: "Which is brighter, <lamp> or <pier>?", files: [kept("lamp"), kept("pier")] }
+            Object.assign(row, { prefixes: [{ number: 1, id: "project-0123456789abcdef0123456789abcdef", prefix: "", asked, failure: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory." } }] })
           }
-          const files = ["lamp", "pier"].flatMap((name) => sessionStorage.getItem(name) ?? [])
-          Object.assign(chat, { prefixes: [{ number: 1, id: "project-0123456789abcdef0123456789abcdef", prefix: "", asked: { text: "Which is brighter, <lamp> or <pier>?", files }, failure: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory." } }] })
-          if (sessionStorage.getItem("gone")) state.deleted_files = [sessionStorage.getItem("lamp")]
-        }
-        return new Response(JSON.stringify(state), answer)
+          if (kept("gone") && Array.isArray(row.assets) && "seq" in row) row.deleted_files = [kept("lamp")]
+        })
+        return new Response(body ? JSON.stringify(said) : null, answer)
       }
     })
     await page.goto(`${proj.url}/nodes/chat`)
