@@ -4,6 +4,8 @@ use crate::{Camera, Person, Pose, Rests, Scene, Shot, Stance};
 
 /// Who goes less far than this only turns or changes their pose.
 const ON_THE_SPOT: f64 = 0.05;
+/// A step this near to its end has ended, in seconds: one that begins there may do so a rounding earlier.
+const ROUNDING: f64 = 0.001;
 /// How fast the legs swing, in radians a second.
 const STRIDE: f64 = 5.;
 
@@ -62,17 +64,22 @@ impl Person {
 
     fn body(&self, t: f64) -> Option<Body> {
         let mut now: Option<Body> = None;
-        for step in self.steps.iter().take_while(|step| step.t <= t) {
+        for (i, step) in self.steps.iter().enumerate().take_while(|(_, step)| step.t <= t) {
+            // The next step takes them from where they are when it begins.
+            let t = self.steps.get(i + 1).map_or(t, |next| next.t.min(t));
             now = step.to.map(|to| {
                 let was = now.map(|b| b.stance).filter(|was| was.room == to.room);
                 let from = was.map(|was| was.at).or(step.by.first().copied()).unwrap_or(to.at);
                 let was = was.unwrap_or(Stance { at: from, ..to });
-                let k = if step.takes > 0. { ((t - step.t) / step.takes).min(1.) } else { 1. };
+                let done = t - step.t > step.takes - ROUNDING;
+                let k = (t - step.t) / step.takes;
                 let way: Vec<_> = [from].into_iter().chain(step.by.iter().copied()).chain([to.at]).collect();
-                if k >= 1. {
+                if done {
                     Body { stance: to, stride: None }
                 } else if let Some((at, turn)) = along(&way, ease(k)) {
-                    let on_foot = Stance { at, turn, z: was.z.min(to.z), pose: Pose::Stands, room: to.room };
+                    // A seat's height isn't the ground's.
+                    let ground = [was, to].iter().filter(|s| s.pose == Pose::Stands).map(|s| s.z).reduce(f64::min).unwrap_or(0.);
+                    let on_foot = Stance { at, turn, z: ground, pose: Pose::Stands, room: to.room };
                     Body { stance: on_foot, stride: Some((t - step.t) * STRIDE) }
                 } else {
                     let nearest = (to.turn - was.turn + 180.).rem_euclid(360.) - 180.;

@@ -25,8 +25,8 @@ pub(crate) struct Triangle {
 
 pub(crate) struct Mesh {
     pub(crate) triangles: Vec<Triangle>,
-    /// Whose head has its middle where, and how they're turned.
-    pub(crate) heads: Vec<(usize, V, f64)>,
+    /// Whose head has its middle where, and how the face is turned if it doesn't look up.
+    pub(crate) heads: Vec<(usize, V, Option<f64>)>,
 }
 
 impl Mesh {
@@ -138,7 +138,7 @@ impl Mesh {
                 limb((p(m * 0.1, 0.05, up), 0.085), (p(m * 0.11, 0.82, up - 0.05), 0.05));
                 limb((p(m * 0.22, -0.4, up), 0.055), (p(m * 0.24, 0.12, up - 0.04), 0.04));
             }
-            self.heads.push((i, p(0., -0.75, up + 0.02), turn));
+            self.heads.push((i, p(0., -0.75, up + 0.02), None));
             self.limb((p(0., -0.72, up + 0.02), 0.1), (p(0., -0.78, up + 0.02), 0.105), 12, head, colour);
             self.limb((p(0., -0.75, up + 0.1), 0.03), (p(0., -0.75, up + 0.16), 0.024), 6, head, colour);
             for m in [-1., 1.] {
@@ -178,7 +178,7 @@ impl Mesh {
             limb((shoulder, 0.055 * k), (elbow, 0.045 * k));
             limb((elbow, 0.043 * k), (hand, 0.04 * k));
         }
-        self.heads.push((i, p(0., 0.02, neck + 0.235 * k), turn));
+        self.heads.push((i, p(0., 0.02, neck + 0.235 * k), Some(turn)));
         self.limb((p(0., 0.02, neck + 0.2 * k), 0.1 * k), (p(0., 0.02, neck + 0.27 * k), 0.105 * k), 12, head, colour);
         self.limb((p(0., 0.1, neck + 0.23 * k), 0.03), (p(0., 0.17, neck + 0.2 * k), 0.024), 6, head, colour);
         for m in [-1., 1.] {

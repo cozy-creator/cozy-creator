@@ -202,12 +202,12 @@ fn it_says_whose_head_is_seen_and_hidden_by_whom() {
     close(ada.tall, 0.263 * 311.11 / 900., 0.003);
     close(ada.at[0], 0.5, 0.001);
     close(ada.at[1], 0.5 - 0.035 * 311.11 / 900., 0.001);
-    assert!(ada.seen > 0.97 && ada.hidden_by.is_none() && ada.turned.abs() < 1., "{ada:?}");
-    assert!(behind.seen == 0. && behind.hidden_by == Some(Hider::Person(0)) && behind.turned.abs() > 179., "{behind:?}");
+    assert!(ada.seen > 0.97 && ada.hidden_by.is_none() && ada.turned.unwrap().abs() < 1., "{ada:?}");
+    assert!(behind.seen == 0. && behind.hidden_by == Some(Hider::Person(0)) && behind.turned.unwrap().abs() > 179., "{behind:?}");
     assert!((0.2..0.8).contains(&half.seen) && half.hidden_by == Some(Hider::Thing(0)), "{half:?}");
     // They look right, with the head 1.52 m to the right of the camera and 5 m away: further from us than in profile.
-    close(half.turned, 90. + (1.52_f64 / 5.).atan().to_degrees(), 0.1);
-    assert!(boxed.seen == 0. && boxed.hidden_by == Some(Hider::Thing(1)) && boxed.turned < 0., "{boxed:?}");
+    close(half.turned.unwrap(), 90. + (1.52_f64 / 5.).atan().to_degrees(), 0.1);
+    assert!(boxed.seen == 0. && boxed.hidden_by == Some(Hider::Thing(1)) && boxed.turned.unwrap() < 0., "{boxed:?}");
 }
 
 /// Where somebody's head is on the floor, seen from high above.
@@ -242,6 +242,35 @@ fn people_come_by_the_door_walk_round_the_table_and_go() {
     near(5., [0., 2.75]);
     near(7., [0., 4.]);
     assert_eq!((at(8.), spots(&scene, 1, 8.5).len(), spots(&scene, 1, 9.).len()), (None, 1, 0));
+}
+
+#[test]
+fn who_turns_back_halfway_goes_back_from_there() {
+    let step = |t, takes, to| Step { t, takes, by: vec![], to: Some(stands(to, 0.)) };
+    let steps = vec![step(0., 0., [-4., 0.]), step(0., 10., [4., 0.]), step(5., 5., [-4., 0.])];
+    let scene = Scene { rooms: vec![ROOM], people: vec![person(steps)], things: vec![] };
+    let x = |t| spots(&scene, 0, t)[0].1[0];
+    close(x(4.999), 0., 0.05);
+    close(x(5.), 0., 0.05);
+    // A fifth of the time is 0.104 of the 4 m.
+    close(x(6.), -0.416, 0.05);
+    close(x(10.), -4., 0.05);
+}
+
+#[test]
+fn from_one_seat_to_another_they_walk_on_the_floor() {
+    let camera = Camera { pos: [0., -5., 1.6], aim: [0., 0., 1.6], lens: 35. };
+    let rests = |x, z, pose| Some(Stance { z, pose, ..stands([x, 0.], 0.) });
+    let step = |t, takes, to| Step { t, takes, by: vec![], to };
+    let steps = vec![step(0., 0., rests(-2., 0.45, Pose::Sits)), step(1., 4., rests(2., 0.45, Pose::Sits)), step(6., 4., rests(-2., 0.5, Pose::Lies))];
+    let scene = Scene { rooms: vec![ROOM], people: vec![person(steps)], things: vec![] };
+    let head = |t| scene.heads(0, t, &camera, 1600, 900)[0];
+    // Halfway they're in the middle and as high as somebody who stands there: 1.635 m.
+    for t in [3., 8.] {
+        close(head(t).at[0], 0.5, 0.01);
+        close(head(t).at[1], 0.5 - 0.035 * 311.11 / 900., 0.001);
+    }
+    assert!(head(5.5).turned.is_some() && head(10.).turned.is_none());
 }
 
 #[test]
