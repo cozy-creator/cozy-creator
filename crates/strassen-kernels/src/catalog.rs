@@ -10,8 +10,8 @@
 //! - Linear / GEMM (`csrc/adapted/`, `csrc/custom/`): `int8.convrot` (`quantize_activations.cu`,
 //!   `gemm_int8_mma.cu`, `gemm_int8_tma.cu`), `fp8.rowwise` (`gemm_fp8_tma.cu`,
 //!   `gemm_fp8_gated_residual_tma.cu`), `w4a8.convrot` (`w4a8_unpack.cu`, then INT8's), `svdq.nvfp4`
-//!   (`svdquant.cu`), `nvfp4` (`gemv_nvfp4.cu`; comfy-kitchen's quantizer and cuBLASLt for more than 8 rows), MoE grouped GEMM
-//!   (`moe.cu`), and fused activation-quantization prologues (`gemm_int8.h`).
+//!   (`svdquant.cu`), `nvfp4` (`gemv_nvfp4.cu`; comfy-kitchen's quantizer and cuBLASLt for more than 8 rows), the INT8 products
+//!   of many experts at once (`moe_gemm_int8_mma.cu`), and fused activation-quantization prologues (`gemm_int8.h`).
 //! - Attention (`csrc/shims/cudnn_fe.cpp`, `csrc/custom/`): lossless cuDNN 9 SDPA & FlashAttention-2
 //!   (`flash_attention.cu`, `flash_attention_fp16acc.cu`), `mma.sync` INT8 dense & block-sparse
 //!   (`attention_int8_mma.cu`), Hopper `sm_90a` WGMMA INT8+FP8 (`attention_int8_fp8_wgmma.cu`),

@@ -2,17 +2,17 @@ use strassen_media::RgbImage;
 
 use crate::figures::{Mesh, Triangle};
 use crate::vector::{V, cross, dot, mix3, sub, unit};
-use crate::{Camera, Rgb, Scene};
+use crate::{Camera, Checked, Rgb};
 
 const BACKGROUND: Rgb = [236, 233, 226];
 /// Nothing nearer than this is seen, in metres.
 const NEAR: f64 = 0.08;
 
-impl Scene {
-    /// A room at second `t`, as the camera sees it.
+impl Checked {
+    /// A room at second `t`, as the camera sees it. `room` is one of the Scene's, or this panics.
     pub fn draw(&self, room: usize, t: f64, camera: &Camera, width: usize, height: usize) -> RgbImage {
         let mesh = Mesh::of(self, &self.now(room, t), room, camera.pos);
-        Drawing::of(&mesh, camera, width, height).picture(&mesh)
+        Drawing::of(&mesh, View::new(camera, width, height)).picture(&mesh)
     }
 }
 
@@ -20,12 +20,14 @@ impl Scene {
 pub(crate) struct View {
     pub(crate) width: usize,
     pub(crate) height: usize,
-    pub(crate) pos: V,
+    pos: V,
     ahead: V,
     right: V,
     up: V,
-    /// Points of the picture for a metre, a metre away.
-    scale: f64,
+    /// The point straight ahead.
+    middle: [f64; 2],
+    /// Points of the picture for a metre a metre away, across and down.
+    scale: [f64; 2],
 }
 
 impl View {
@@ -34,7 +36,14 @@ impl View {
         let side = cross(ahead, [0., 0., 1.]);
         // Straight down, the top of the picture is away.
         let right = if dot(side, side) < 1e-12 { [1., 0., 0.] } else { unit(side) };
-        Self { width, height, pos: camera.pos, ahead, right, up: cross(right, ahead), scale: height as f64 / 2. / camera.half() }
+        let middle = [width as f64 / 2., height as f64 / 2.];
+        Self { width, height, pos: camera.pos, ahead, right, up: cross(right, ahead), middle, scale: [middle[1] / camera.half(); 2] }
+    }
+
+    /// The part of the picture between two of its points, drawn on that many points across and down.
+    pub(crate) fn closer(&self, from: [f64; 2], to: [f64; 2], points: usize) -> Self {
+        let k = [0, 1].map(|i| points as f64 / (to[i] - from[i]));
+        Self { width: points, height: points, middle: [0, 1].map(|i| (self.middle[i] - from[i]) * k[i]), scale: [0, 1].map(|i| self.scale[i] * k[i]), ..*self }
     }
 
     /// Right, up and away, from the camera.
@@ -45,7 +54,7 @@ impl View {
 
     /// Across and down the picture, and the inverse of how far away.
     pub(crate) fn point(&self, [x, y, z]: V) -> V {
-        [self.width as f64 / 2. + x / z * self.scale, self.height as f64 / 2. - y / z * self.scale, 1. / z]
+        [self.middle[0] + x / z * self.scale[0], self.middle[1] - y / z * self.scale[1], 1. / z]
     }
 
     /// The triangles on the picture that show this one: two, if it reaches behind the camera with one corner.
@@ -111,8 +120,9 @@ pub(crate) struct Drawing {
 const NOTHING: u32 = u32::MAX;
 
 impl Drawing {
-    pub(crate) fn of(mesh: &Mesh, camera: &Camera, width: usize, height: usize) -> Self {
-        let mut drawing = Self { view: View::new(camera, width, height), near: vec![0.; width * height], shows: vec![NOTHING; width * height] };
+    pub(crate) fn of(mesh: &Mesh, view: View) -> Self {
+        let (width, height) = (view.width, view.height);
+        let mut drawing = Self { view, near: vec![0.; width * height], shows: vec![NOTHING; width * height] };
         for (i, triangle) in mesh.triangles.iter().enumerate() {
             for flat in drawing.view.flat(triangle.corners) {
                 View::rows(flat, width, height, |first, many, start, grows| {

@@ -617,6 +617,22 @@ paths:
         '404':
           description: No such run
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+  /v1/runs/{id}/hold:
+    get:
+      summary: >-
+        Keeps the GPU of the run's project free for its next interactive run, as long as this stream is open: a less urgent run
+        that paused for one of them goes on only once it's closed, or the next one doesn't fit beside it. No events. For a run that
+        isn't interactive itself it keeps nothing, and ends at once.
+      operationId: hold
+      parameters:
+        - {name: id, in: path, description: The run id, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: 'SSE without events, only comments, until the client closes it or there is nothing to keep'
+          content: {text/event-stream: {schema: {type: string}}}
+        '404':
+          description: No such run
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/runs/{id}/outputs/{output}:
     get:
       summary: An output's current bytes, readable while it grows (each revision is a `product` event).

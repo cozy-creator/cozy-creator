@@ -289,8 +289,9 @@ pub(crate) async fn serve_http(
     }
 }
 
-/// TCP keepalive: a probe after this long without a packet, then again this often, three times.
+/// TCP keepalive: a probe after this long without a packet, then again this often, `PROBES` times.
 const LIVENESS: Duration = Duration::from_secs(20);
+const PROBES: u32 = 3;
 
 /// A starting machine's step, which `booting` answers until the API serves.
 pub(crate) struct Boot {
@@ -476,7 +477,11 @@ fn keepalive(stream: &tokio::net::TcpStream) {
     let _ = set_socket_keepalive(stream, true);
     let _ = set_tcp_keepidle(stream, LIVENESS);
     let _ = set_tcp_keepintvl(stream, LIVENESS);
-    let _ = set_tcp_keepcnt(stream, 3);
+    let _ = set_tcp_keepcnt(stream, PROBES);
+    // Nothing is probed while something sent waits to be acknowledged, as an open stream's comments do. Linux then goes on for 15 minutes.
+    // It also ends a connection whose other end is alive and reads nothing for that long.
+    #[cfg(target_os = "linux")]
+    let _ = rustix::net::sockopt::set_tcp_user_timeout(stream, (LIVENESS * (1 + PROBES)).as_millis() as u32);
 }
 
 struct MeasuredIdentity {

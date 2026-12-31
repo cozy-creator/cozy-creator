@@ -1101,6 +1101,12 @@ impl Machine {
         Ok(run_events(sse(resp, self.cut.clone())?))
     }
 
+    /// Keeps the GPU of run `id`'s project free for its next ask, until it's dropped (`path::HOLD`).
+    pub(crate) async fn hold(&self, id: &str) -> Result<impl Stream<Item = Result<(), Error>> + Send + 'static, Error> {
+        let resp = self.send(|| self.request(Method::GET, path::HOLD, &[id]).header(header::ACCEPT, "text/event-stream")).await?;
+        Ok(sse(resp, self.cut.clone())?.map(|event| event.map(drop)))
+    }
+
     /// The run's newest preview (`path::PREVIEW`); none while it has none. Asking keeps the machine
     /// making them for a while.
     pub(crate) async fn preview(&self, id: &str) -> Result<Option<Preview>, Error> {

@@ -1,18 +1,18 @@
 use strassen_media::RgbImage;
 use strassen_media::letters::glyph_5x7;
 
-use crate::draw::Drawing;
+use crate::draw::{Drawing, View};
 use crate::figures::Mesh;
 use crate::vector::V;
-use crate::{Camera, Rgb, Scene, Stance};
+use crate::{Camera, Checked, Rgb, Stance};
 
 /// From so high up everything is seen straight from above.
 const UP: f64 = 200.;
 const INK: Rgb = [24, 24, 24];
 const PAPER: Rgb = [250, 249, 246];
 
-impl Scene {
-    /// A room at second `t` from above, the front below, with everybody's name and an arrow where they look, and the things' names.
+impl Checked {
+    /// A room, one of the Scene's, at second `t` from above, the front below, with everybody's name and an arrow where they look, and the things' names.
     pub fn plan(&self, room: usize, t: f64, width: usize, height: usize) -> RgbImage {
         let now = self.now(room, t);
         let people = || self.people.iter().zip(&now.people).filter_map(|(p, body)| Some((p, (*body)?.stance)));
@@ -39,7 +39,7 @@ impl Scene {
                 mesh.arrow(i, body, person.colour);
             }
         }
-        let drawing = Drawing::of(&mesh, &camera, width, height);
+        let drawing = Drawing::of(&mesh, View::new(&camera, width, height));
         let mut labels = Labels { size: (height / 360).max(1), taken: Vec::new(), picture: drawing.picture(&mesh) };
         let point = |p: V| drawing.view.point(drawing.view.seen(p));
         for (person, stance) in people() {

@@ -5874,7 +5874,7 @@ impl<'p> Net<'p> {
             Some(key) => Some(scoped.resolve_weight_checked(key, Some(&[m.experts]))?),
             None => None,
         };
-        let needs_gate = matches!(m.act, FfnAct::SwiGlu | FfnAct::GeGlu);
+        let needs_gate = matches!(m.act, FfnAct::SwiGlu | FfnAct::GeGlu | FfnAct::SwiGlu7);
         let resolve_expert = |prefix: &str| -> AuthorResult<MoeExpertWeights> {
             let gate_proj = if needs_gate {
                 Some(scoped.resolve_weight_checked(

@@ -5067,6 +5067,12 @@ impl Pool {
         self.host_budget.scope_id_for(key.as_deref())
     }
 
+    /// The GPU of `record`'s project stays free for its next ask, as long as what this gives is held (`path::HOLD`). None: `record` isn't
+    /// interactive, and would be shut out itself.
+    pub(crate) fn keep_gpu(&self, engine: &Engine, record: &Execution) -> Option<crate::scheduler::shell::Hold> {
+        (record.invocation.priority() == Priority::Interactive).then(|| self.scheduler.hold(self.host_budget.alloc_job_id().0, self.job_scope_id(engine, record)))
+    }
+
     /// Build a [`JobSpec`] describing `record`/`plan` for submission into `NodeScheduler`.
     pub(crate) fn build_job_spec(
         &self,
@@ -11692,6 +11698,44 @@ mod option_b_pool_tests {
         let ended = |run: &str| engine.get(run).map(|run| (run.state, run.failure)).unwrap();
         assert_eq!(ended(&behind), (State::Queued, None));
         assert_ne!(ended(&computes).0, State::Queued, "it had begun to compute");
+    }
+
+    /// A chat's box that's rendered asks as any render does. Its caller holds on to it too, and another ask of the project ends meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_hold_never_shuts_out_the_run_it_is_on() {
+        use api::machine::Priority::{Interactive, Normal};
+        let machine = OneGpu::new();
+        let (engine, pool, answers) = (machine.service.engine.clone(), machine.service.pool().unwrap(), machine.answers.clone());
+        let hold = |run: &str| pool.keep_gpu(&engine, &engine.get(run).unwrap());
+        let in_line = |id: &str| {
+            let run = machine.asks_at(id, OneGpu::GENERATION, Normal);
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while !engine.owns_key(&engine.run_key(&run)) && engine.get(&run).unwrap().waiting.is_none() {
+                assert!(Instant::now() < until, "{:?}", engine.get(&run).unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            run
+        };
+        let answer = answers.lock().unwrap();
+        let message = machine.asks_at("message", OneGpu::GENERATION, Interactive);
+        machine.comes_to(&message, State::Running);
+        let rendered = in_line("rendered");
+        let held = hold(&rendered);
+        drop(answer);
+        machine.comes_to(&rendered, State::Completed);
+        assert!(held.is_none());
+
+        let answer = answers.lock().unwrap();
+        let message = machine.asks_at("another", OneGpu::GENERATION, Interactive);
+        machine.comes_to(&message, State::Running);
+        let (held, behind) = (hold(&message), in_line("behind"));
+        drop(answer);
+        machine.comes_to(&message, State::Completed);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(engine.get(&behind).unwrap().state, State::Queued, "it's kept for the message");
+        drop(held.unwrap());
+        machine.comes_to(&behind, State::Completed);
     }
 
     /// The scheduler's journal and the logs call what a run loads by its name here.

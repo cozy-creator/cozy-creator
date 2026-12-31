@@ -1954,7 +1954,7 @@ pub fn bake_dense_weight_bytes(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::*;
