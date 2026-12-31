@@ -44,7 +44,7 @@ A box is a name and its fields, as `POST /v1/projects/{id}/assets` writes them a
 | `starred` | `true`: a person starred it, and the page's Files lists it first. No input, and no approval |
 | `models`, `lora` | Go on its function's first call |
 
-Every other key is a **field** of its tool: the binder gives it to the function by its type, and it counts in the key. A tool's struct is its box. An unknown key warns at render. A pickup is never written: Pick up from here fills it for one render.
+Every other key is a **field** of its tool: the binder gives it to the function by its type, and it counts in the key. A tool's struct is its box. An unknown key warns at render. A pickup is one too, where a draft goes on from a take: `{take: "<shot_1.3>", out_frame: 240}`. A render's own goes before it.
 
 **Text assets.** `text:` with no `tool` is an asset of words alone. `<name>` of one, in any input, is replaced by its words where it stands, before a package sees it, so a function has no `style` input and nothing is prepended: a style goes only where it's mentioned. Its text may mention others, and what it mentions is read by whatever mentions it. A cycle stays plain text, with a warning. Editing it changes what reaches it at its next render, and what's approved stays approved. One deleted is no change to what was made with it. It can't go by a tag of a package the project uses.
 
@@ -182,7 +182,7 @@ A box is a call of its tool, by one binder, the same for the browser's Render an
 - **A range** of a video, `<take3:48-336>`, is cut here, frame-accurate, with cozy's ffmpeg, and sent as that clip.
 - **A group** (a struct of these, or a list of them with `Count`): its members the same way, as deep as it nests.
 - **A number, choice, shape or list** past what it takes is clamped to it, with a warning. A required field left empty, or one of a type this cozy can't fill, fails the box before anything is sent, free, naming the fix.
-- **A pickup** (`Pickup`) is filled only by Pick up from here: `{take, out_frame, …}`, on the frames its `Snap` allows. A sound that the take was made with is heard on from where it is: its reference says at which second of the take it began (`began_s`). Any other sound begins with the new part.
+- **A pickup** (`Pickup`), `{take, out_frame, …}`, is what a draft or one render goes on from, on the frames its `Snap` allows. A sound that the take was made with is heard on from where it is: its reference says at which second of the take it began (`began_s`). Any other sound begins with the new part.
 - **A length** past what its function makes in one go isn't clamped if the function says how it goes on (`goes_on`): one run makes it in as many segments as it takes.
 
 The declaration says the rest: its name in the tool list, what a box of it is called (`shot_1`), and its model's own tags. A box is always drawn from its declared fields. Markers on a field (`Range`, `Count`, `Total`, `Ratios`, `Snap`, `Spans`, `Label`, `Placeholder`, `Advanced`) tell the box how to draw it.
