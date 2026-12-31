@@ -252,15 +252,15 @@ pub(crate) struct RouteInput {
     pub(crate) user_params: Map<String, Value>,
     /// Optional reference image thumbnails attached as VLM vision context.
     pub(crate) images: Vec<VlmImage>,
-    /// The machines that may make it: what's on them already is told, and only checkpoints and LoRAs that one of them has may be chosen.
+    /// The machines that may make it.
     pub(crate) on: Vec<On>,
 }
 
 /// What's known of a tool's models without asking anyone.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Known {
-    /// All of them are on a machine that may make it.
-    pub(crate) here: bool,
+    /// Whether all of them are installed on the person's own computer. None: that doesn't make it, so what lies anywhere doesn't count.
+    pub(crate) here: Option<bool>,
     /// How much they are.
     pub(crate) bytes: Option<u64>,
 }
@@ -868,7 +868,8 @@ pub(crate) fn build_catalog_digest(
         let short_summary = truncate_clean(summary, 96);
         let known = known.get(&t.id).map_or_else(String::new, |known| {
             let size = known.bytes.map_or_else(String::new, |bytes| format!(" | size:{}", api::room::bytes(bytes)));
-            format!(" | here:{}{size}", if known.here { "y" } else { "n" })
+            let here = known.here.map_or("", |here| if here { " | here:y" } else { " | here:n" });
+            format!("{here}{size}")
         });
         out.push_str(&format!(
             "- {} | ckpt:{} | fam:{} | caps:{} | styles:{} | dialect:{} | neg:{}{known} | params:{} | {}\n",
@@ -983,7 +984,10 @@ pub(crate) fn build_catalog_digest(
 }
 
 /// Builds the `(system, user)` messages sent to Qwen4-35B for structured Auto routing.
+///
+/// Where it goes to a machine that isn't the person's own computer, common models go before a person's own.
 pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) -> (String, String) {
+    let remote = input.on.iter().any(|on| !on.is_local());
     let images = ordered_image_refs(&input.mentions);
     let draft = replace_cozy_mentions(&input.original_prompt, &input.mentions);
     let mut system = String::from(
@@ -1006,9 +1010,14 @@ pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) 
          - `loras` MUST only include entries copied verbatim from COMPATIBLE LORAS with the SAME `fam:` as `tool` (empty array [] if none needed).\n\
          - Do NOT rewrite, expand, or replace the user's prompt — their exact box text is sent verbatim at render time.\n\
          - Respect all USER-LOCKED PARAMETERS; never contradict them.\n\
-         - `tool` is the one that suits the intent best, whether it is here or not. `others` stand in where it can't run: leave out any that couldn't do what is asked.\n\
-         - `here:y`: its files are on the machine already. `size:`: how much they are. Neither says how good its results are.\n",
+         - `tool` is the one that suits the intent best, whatever its size. `others` stand in where it can't run: leave out any that couldn't do what is asked.\n",
     );
+    if digest.text.contains(" | here:") {
+        system.push_str("- `here:y`: installed on this computer. That says nothing of how good its results are, so it doesn't change which one suits best.\n");
+    }
+    if remote {
+        system.push_str("- Where several suit about equally, the common one goes first: a tool's own checkpoint before one from COMPATIBLE CHECKPOINTS, and a tool whose id names no organization (`flux.3-klein/image`) before one that has it (`org/package/function`). Use a checkpoint or LoRA from the lists only if the person asks for it by name or it plainly fits.\n");
+    }
     system.push('\n');
     system.push_str(&digest.text);
 
@@ -1534,18 +1543,20 @@ async fn prepared_route(
     let full_tools = runnable_tools(api, project_id, &resolved_hub).await?;
     let entries = api.machines.hubs.model_tags.entries_for_hub(&resolved_hub);
     let mut catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(&input.node_kind));
-    // The machines that can make it: what lies on one without a GPU isn't there for it.
+    // The machines that can make it: a checkpoint that lies on one without a GPU isn't there for it.
     let frames: Vec<_> = (input.on.iter().filter_map(|on| api.machines.frame(&on.to_string())))
         .filter(|frame| !frame.gpus.is_empty() && frame.node.gpu_problems.is_empty())
         .collect();
-    // Auto chooses a checkpoint or LoRA only if one of them has it. The quotes count its download elsewhere, as if a person had named it.
+    // Auto chooses a checkpoint only if one of them has it, and a LoRA, which is small, if this computer or one of them has it. The quotes
+    // count the download elsewhere, as if a person had named it.
     let whole = |frame: &::api::machine::StatusFrame, slug: &str| {
         (frame.models.iter().filter(|model| canonical_model_slug(&model.model) == slug).flat_map(|model| &model.checkpoints))
             .any(|held| held.complete == Some(true) || held.bytes > 0 && held.held_bytes >= held.bytes)
     };
     let held = |model: &str| frames.iter().any(|frame| whole(frame, &canonical_model_slug(model)));
+    let own = api.machines.frame("local");
     catalog.checkpoints.retain(|checkpoint| held(&checkpoint.model));
-    catalog.loras.retain(|lora| held(&lora.model));
+    catalog.loras.retain(|lora| held(&lora.model) || own.as_ref().is_some_and(|own| whole(own, &canonical_model_slug(&lora.model))));
 
     let candidates = filter_candidate_tools(
         &catalog,
@@ -1556,7 +1567,8 @@ async fn prepared_route(
     if candidates.is_empty() {
         return Err(no_candidates(&input.node_kind));
     }
-    let known = crate::project::auto::known(api, &resolved_hub, &candidates, &input.original_prompt, &frames).await;
+    let own = own.filter(|own| !own.gpus.is_empty() && own.node.gpu_problems.is_empty() && input.on.iter().any(On::is_local));
+    let known = crate::project::auto::known(api, &resolved_hub, &candidates, &input.original_prompt, own.as_ref()).await;
 
     let digest = build_catalog_digest(
         &candidates,
@@ -1612,7 +1624,7 @@ pub(crate) async fn route(
         answered = vlm::complete_chat_with_execution(backend, chat_req) => answered,
         () = async {
             let mut absent = prepared.candidates.clone();
-            absent.retain(|tool| !prepared.known.get(&tool.id).is_some_and(|known| known.here));
+            absent.retain(|tool| !prepared.known.get(&tool.id).is_some_and(|known| known.here == Some(true)));
             crate::project::auto::read_ahead(api, &prepared.hub, &absent, &prepared.input.original_prompt).await;
             std::future::pending().await
         } => unreachable!("it only reads beside the question"),

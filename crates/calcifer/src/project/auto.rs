@@ -1,5 +1,5 @@
-//! Which of the models that suit a box on Auto makes it: Qwen4 names up to three, best first (`router::Ranked`), and the first that can run
-//! does.
+//! Which of the models that suit a box on Auto makes it: Qwen4 names up to three, best first (`router::Ranked`). On a person's own computer
+//! what's installed goes before what would be downloaded; on any other machine the best that has room does, whatever lies there.
 use std::{collections::HashMap, sync::Arc};
 
 use api::{
@@ -15,17 +15,14 @@ use crate::{
     api::Api,
     placement::{self, Offer},
     router::{AutoRoutePlan, Known, Ranked},
+    store::now_ms,
 };
-
-/// On a person's own computer, one that's there goes before one that suits better but would be downloaded first. False: the best one that has
-/// room, however much of it that is.
-const HERE_FIRST: bool = true;
 
 /// A model that suits, as the machines have it that may make the box.
 #[derive(Default)]
 struct Found {
     offers: Vec<Offer>,
-    /// All of it is on this computer.
+    /// All of it is installed on this computer.
     here: bool,
     /// What it's asked with: its package, function, choices and request.
     asked: Option<(Package, String, Map<String, Value>, Value)>,
@@ -36,16 +33,16 @@ impl Found {
         self.offers.iter().any(|offer| offer.fits)
     }
 
-    /// What's downloaded to a rental isn't in anybody's way.
-    fn at_once(&self) -> bool {
-        self.offers.iter().any(|offer| offer.fits && (self.here || !offer.machine.is_local()))
+    /// The machine it would go to takes it as it comes: another machine always, a person's own computer if nothing is downloaded to it.
+    fn suits_its_machine(&self) -> bool {
+        placement::soonest(&self.offers, now_ms()).is_some_and(|offer| self.here || !offer.machine.is_local())
     }
 }
 
 /// Which of `found`, best first, makes it. The first if none can: it waits, and says why.
 fn first(found: &[Found]) -> usize {
-    let at_once = HERE_FIRST.then(|| found.iter().position(Found::at_once)).flatten();
-    at_once.or_else(|| found.iter().position(Found::has_room)).unwrap_or(0)
+    let suits = found.iter().position(Found::suits_its_machine);
+    suits.or_else(|| found.iter().position(Found::has_room)).unwrap_or(0)
 }
 
 /// The box that's made: its folder, its render and its name.
@@ -65,7 +62,7 @@ async fn settled(api: &Arc<Api>, hub: &str, on: &[On], ranked: Ranked, boxed: Op
     let Ranked { mut plans, judged } = ranked;
     let hub = crate::runs::hub(api, hub);
     let mut all = vec![found(api, &hub, on, &plans[0], boxed).await.unwrap_or_default()];
-    if !all[0].at_once() {
+    if !all[0].suits_its_machine() {
         let others = plans[1..].iter().map(|plan| found(api, &hub, on, plan, boxed));
         all.extend(futures_util::future::join_all(others).await.into_iter().map(Option::unwrap_or_default));
     }
@@ -134,12 +131,12 @@ async fn built_in<'a>(api: &Arc<Api>, hub: &str, tools: &'a [CatalogTool]) -> Ve
     found
 }
 
-/// What's known of `tools`, each asked for `prompt`, where `frames` are the machines that may make it. Asks no one.
-pub(crate) async fn known(api: &Arc<Api>, hub: &str, tools: &[CatalogTool], prompt: &str, frames: &[StatusFrame]) -> HashMap<String, Known> {
+/// What's known of `tools`, each asked for `prompt`, where `own` is the person's computer if it may make it. Asks no one.
+pub(crate) async fn known(api: &Arc<Api>, hub: &str, tools: &[CatalogTool], prompt: &str, own: Option<&StatusFrame>) -> HashMap<String, Known> {
     let request = json!({"prompt": prompt});
     let tools = built_in(api, hub, tools).await.into_iter();
     tools.map(|(tool, package, function)| {
-        let here = frames.iter().any(|frame| fit::all_on(&package, &function, &Map::new(), &request, frame));
+        let here = own.map(|frame| fit::all_on(&package, &function, &Map::new(), &request, frame));
         (tool.id.clone(), Known { here, bytes: fit::last_reads(hub, &package.name, &function) })
     }).collect()
 }

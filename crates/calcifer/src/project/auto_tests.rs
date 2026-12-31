@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 use api::{calcifer::project::AutoRouteProvenance, machine as v1};
 use serde_json::{Value, json};
 
-use super::{Project, called_models_tests::{free, held, here, makes, renders, room_for_10, soon}, files_room_tests::rental, fit, plain_tests::deep};
+use super::{Project, called_models_tests::{comes, free, held, here, makes, renders, room_for_10, soon}, files_room_tests::rental, fit, plain_tests::deep};
 use crate::{api::Api, runs::tests::up, store::{RunFilter, RunJournal as _, RunRow}};
 
 const GB: u64 = 1_000_000_000;
@@ -20,6 +20,13 @@ const QWEN_ALONE: &str = r#"{"tool":"qwen-image-2/image"}"#;
 async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
     let (api, project) = room_for_10(root).await;
     let hub = api.machines.hubs.default_origin();
+    // The others are too large for it. One whose size nobody says would count as if there were room.
+    for package in ["ideogram-4-6", "minimax-h3-image", "p-h3-image"] {
+        let interface = api::builtins::find(package).unwrap().interface();
+        for model in interface.callables.iter().flat_map(|callable| &callable.models).filter_map(|slot| slot.default.as_deref()) {
+            fit::weighs(&hub, api::model_ref::components(model).0, 30 * GB);
+        }
+    }
     WEIGHTS.iter().for_each(|(model, gb)| fit::weighs(&hub, model, gb * GB));
     up(&api, root, "rental");
     (api, project)
@@ -38,9 +45,9 @@ fn holds(api: &Api, machine: &str, models: &[(&str, u64)], too: impl Fn(&mut v1:
     api.calcifer.machine_changed();
 }
 
-/// A LoRA for Klein, as the Hub's list has it.
-fn on_the_hub(api: &Api, lora: &str) {
-    let card = json!({"model": {"org": "acme", "name": lora, "created_at": "2026-12-01T00:00:00Z", "kind": "lora", "family": "flux-3-klein", "triggers": [], "strength": 0.8, "tags": ["ink"]}, "releases": [], "checkpoints": []});
+/// A LoRA (`lora`) or checkpoint (`model`) for Klein, as the Hub's list has it.
+fn on_the_hub(api: &Api, name: &str, role: &str) {
+    let card = json!({"model": {"org": "acme", "name": name, "created_at": "2026-12-01T00:00:00Z", "role": role, "family": "flux-3-klein", "triggers": [], "strength": 0.8, "tags": ["ink"]}, "releases": [], "checkpoints": []});
     api.machines.hubs.model_tags.record_card(&api.machines.hubs.default_origin(), &serde_json::from_value(card).unwrap());
 }
 
@@ -69,7 +76,7 @@ async fn runs(api: &Arc<Api>, project: &Project) -> Vec<RunRow> {
 
 /// The project's `n`th run, once it's asked.
 async fn nth(api: &Arc<Api>, project: &Project, n: usize) -> RunRow {
-    soon(async { loop {
+    comes(project, "its run", async { loop {
         if let Some(run) = runs(api, project).await.into_iter().nth(n) { return run }
         assert!(project.jobs.board().ended.is_none(), "{:?}", project.jobs.board().ended);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -118,7 +125,7 @@ fn a_model_without_room_leaves_it_to_the_next() {
         assert_eq!(better.line, "Qwen Image 2.1 would suit this better and takes 69 GB.");
         assert_eq!((routed.tool.as_str(), routed.rationale, routed.warnings), ("flux.3-klein/image", None, vec![]));
         assert_eq!(runs(&api, &project).await.len(), 2);
-        assert!(asked.spec.payload.unwrap().get().contains("| here:n | params"));
+        assert!(!asked.spec.payload.unwrap().get().contains("| here:"), "what lies on a rental doesn't count");
         api.down().await.unwrap();
     });
 }
@@ -207,7 +214,7 @@ fn qwen4_is_asked_once_a_waiting_box_has_room() {
         let (api, project) = stage(root.path()).await;
         free(&api, 50);
         makes_auto(&api, &project, &["rental"]).await;
-        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        comes(&project, "the wait for room", async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
         assert!(runs(&api, &project).await.is_empty());
         free(&api, 300);
         answers(&api, &project, r#"{"tool":"flux.3-klein/image","rationale":"It suits."}"#).await;
@@ -218,22 +225,66 @@ fn qwen4_is_asked_once_a_waiting_box_has_room() {
     });
 }
 
-/// What a machine without a GPU holds doesn't count: a box on Auto goes to the one that has one.
+/// A checkpoint that lies on a machine without a GPU isn't there for Auto; a LoRA of the person's own is, wherever the box goes.
 #[test]
 fn what_lies_on_a_machine_without_a_gpu_isnt_there_for_auto() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project) = stage(root.path()).await;
-        ["here", "both"].iter().for_each(|lora| on_the_hub(&api, lora));
+        on_the_hub(&api, "ink", "lora");
+        ["bare", "there"].iter().for_each(|model| on_the_hub(&api, model, "model"));
         let _runs = here(&api, 800, 100);
-        let bare = |frame: &mut v1::StatusFrame| frame.gpus.clear();
-        holds(&api, "local", &[("acme/here@1.0.0", 1), ("acme/both@1.0.0", 1), WEIGHTS[0], WEIGHTS[1]], bare);
-        holds(&api, "rental", &[("acme/both@1.0.0", 1)], |_| {});
-        let on = ["local", "rental"].map(|name| api::calcifer::On::Machine(name.into())).to_vec();
-        let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "an ink drawing".into(), mentions: vec![], user_params: Default::default(), images: vec![], on };
-        let prepared = crate::router::prepare_route_with_api(&api, Some(&project.id), "", input, false).await.unwrap();
-        assert_eq!(prepared.catalog.loras.iter().map(|lora| lora.model.as_str()).collect::<Vec<_>>(), ["acme/both"]);
-        assert!(!prepared.known["flux.3-klein/image"].here);
+        holds(&api, "local", &[("acme/ink", 1), ("acme/bare", 1), WEIGHTS[0], WEIGHTS[1]], |frame| frame.gpus.clear());
+        holds(&api, "rental", &[("acme/there", 1)], |_| {});
+        for on in [vec!["local", "rental"], vec!["rental"]] {
+            let on = on.into_iter().map(|name| api::calcifer::On::Machine(name.into())).collect();
+            let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "an ink drawing".into(), mentions: vec![], user_params: Default::default(), images: vec![], on };
+            let prepared = crate::router::prepare_route_with_api(&api, Some(&project.id), "", input, false).await.unwrap();
+            assert_eq!(prepared.catalog.loras.iter().map(|lora| lora.model.as_str()).collect::<Vec<_>>(), ["acme/ink"]);
+            assert_eq!(prepared.catalog.checkpoints.iter().map(|model| model.model.as_str()).collect::<Vec<_>>(), ["acme/there"]);
+            assert!(!prepared.system.contains("here:") && prepared.system.contains("the common one goes first"), "{}", prepared.system);
+        }
+        api.down().await.unwrap();
+    });
+}
+
+/// On a rental the best model makes it, though another one lies there already. So it does where the person's own computer could make it as well:
+/// that has the other one installed, but the best would go to the rental.
+#[test]
+fn on_a_rental_the_best_goes_before_what_lies_there() {
+    deep(async {
+        for on in [vec!["rental"], vec!["local", "rental"]] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project) = stage(root.path()).await;
+            let _runs = here(&api, 800, 100);
+            up(&api, root.path(), "local");
+            free(&api, 300);
+            ["local", "rental"].iter().for_each(|machine| holds(&api, machine, &WEIGHTS[..2], |_| {}));
+            makes_auto(&api, &project, &on).await;
+            answers(&api, &project, BOTH).await;
+            let (run, routed) = made(&api, &project, 1).await;
+            assert_eq!((run.machine.as_deref(), run.target.contains("qwen-image-2/image"), routed.better), (Some("rental"), true, None), "{on:?}: {}", run.target);
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// Where the rental has no room for the best and it would be downloaded to the person's own computer, what's installed makes it.
+#[test]
+fn nothing_is_downloaded_to_ones_own_computer_for_a_better_model() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = stage(root.path()).await;
+        let _runs = here(&api, 800, 100);
+        up(&api, root.path(), "local");
+        free(&api, 300);
+        holds(&api, "local", &WEIGHTS[..2], |_| {});
+        makes_auto(&api, &project, &["local", "rental"]).await;
+        nth(&api, &project, 0).await;
+        free(&api, 60);
+        answers(&api, &project, BOTH).await;
+        let (run, routed) = made(&api, &project, 1).await;
+        assert!(run.target.contains("flux.3-klein/image") && routed.better.is_some(), "{}", run.target);
         api.down().await.unwrap();
     });
 }
@@ -269,7 +320,7 @@ fn a_lora_that_one_machine_has_is_used() {
             let (api, project) = stage(root.path()).await;
             second(&api, root.path());
             free(&api, 300);
-            on_the_hub(&api, "ink");
+            on_the_hub(&api, "ink", "lora");
             fit::weighs(&api.machines.hubs.default_origin(), "acme/ink", GB / 2);
             holds(&api, "rental", &WEIGHTS[..2], |_| {});
             holds(&api, "second", &[&WEIGHTS[..2], &[("acme/ink", 1)]].concat(), |_| {});

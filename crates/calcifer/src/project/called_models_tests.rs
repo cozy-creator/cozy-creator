@@ -283,7 +283,7 @@ fn stands(project: &Project) -> String {
     format!("{}\nsilent {:?}\nerrors {:?}", jobs.collect::<Vec<_>>().join("\n"), walker.silent, project.jobs.board().errors)
 }
 
-async fn comes<T>(project: &Project, what: &str, come: impl Future<Output = T>) -> T {
+pub(super) async fn comes<T>(project: &Project, what: &str, come: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(60), come).await.unwrap_or_else(|_| panic!("{what} didn't come\n{}", stands(project)))
 }
 
