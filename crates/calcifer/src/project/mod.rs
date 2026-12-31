@@ -8851,7 +8851,8 @@ impl Walk {
             let lock = measured.as_ref().unwrap_or(lock);
             let unknown = || Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {}.", package.name, maker.function));
             let callable = package.callable(&maker.function).ok_or_else(unknown)?;
-            // Its words may say what it goes on from: the end of that box's take.
+            // Its words may say what it goes on from: the end of that box's take. Then its expansion was written for that.
+            let picked_here = pickup.is_some();
             let pickup = pickup.or_else(|| {
                 let (j, version) = doc.picks_up(i, &callable)?;
                 let number = version.or_else(|| stand[j].version()).or_else(|| Some(lock.asset(&doc.assets[j].name)?.latest_succeeded()?.number))?;
@@ -8937,7 +8938,7 @@ impl Walk {
                     || take_rewriter.is_some();
                 divide = long;
                 if eligible && !long {
-                    let pickup_adds_inferable = pickup.is_some()
+                    let pickup_adds_inferable = picked_here
                         && callable.request.fields.iter().any(|f| {
                             f.is_inferable()
                                 && f.when().is_some_and(|w| w.field == "pickup")

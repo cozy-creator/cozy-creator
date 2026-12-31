@@ -151,6 +151,8 @@ impl EnhancedPrompt {
 
 /// `enhanced[model_key].active`: the box shows the draft, not Original.
 const ACTIVE: &str = "active";
+/// How the basis of an expansion written with a plan begins (`Doc::planned_basis`).
+const PLANNED: &str = "plan:";
 /// `enhanced[model_key].basis`: what the draft was written from (`Doc::basis`).
 const BASIS: &str = "basis";
 
@@ -1412,6 +1414,23 @@ impl Doc {
         Some(format!("{}+{}{sized}", &digest(&Value::Object(payload))[..BASIS_PART], heard.collect::<Vec<_>>().join(",")))
     }
 
+    /// The basis of an expansion that the assistant wrote as it planned, before the boxes named in it have takes: asset `i`'s own words and settings,
+    /// and the words of the boxes it shows. So it holds once those are made, and is out of date when any of these words change.
+    pub(crate) fn planned_basis(&self, i: usize) -> Option<String> {
+        let words = |asset: &Asset| {
+            let typed = asset.typed();
+            PRIMARY_PROMPT_FIELDS.iter().find_map(|field| typed.get(*field)?.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned))
+        };
+        let (asset, own) = (&self.assets[i], words(&self.assets[i])?);
+        let shown = graph::mentions(&own).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.slot_key().is_none()));
+        let shown: BTreeMap<String, Value> = shown.filter_map(|inner| self.mentioned(i, inner)).map(|(j, _)| {
+            let other = &self.assets[j];
+            (other.name.clone(), words(other).map_or_else(|| json!([other.description, other.text]), Value::from))
+        }).collect();
+        let set: Map<String, Value> = asset.typed().iter().filter(|(field, value)| ["duration_s", "aspect_ratio", "generate_audio", "hear_source_audio"].contains(&field.as_str()) && !value.is_null()).map(|(field, value)| (field.clone(), value.clone())).collect();
+        Some(format!("{PLANNED}{}", &digest(&json!([own, shown, set, asset.tool, asset.made, asset.rewriter]))[..BASIS_PART]))
+    }
+
     /// Editable inputs from this frozen document, before binding or text-asset expansion.
     pub(crate) fn authoring_fields(&self, i: usize) -> Map<String, Value> {
         let asset = &self.assets[i];
@@ -1769,7 +1788,11 @@ impl Doc {
         let enhanced = !asset.skips_rewrite()
             && asset
                 .shown_enhanced()
-                .is_some_and(|ep| ep.basis.is_some() && basis_holds(ep.basis.as_deref(), basis.as_deref()) && self.mentions_chosen(i, ep));
+                .is_some_and(|ep| match ep.basis.as_deref() {
+                    None => false,
+                    Some(held) if held.starts_with(PLANNED) => self.planned_basis(i).as_deref() == Some(held),
+                    held => basis_holds(held, basis.as_deref()) && self.mentions_chosen(i, ep),
+                });
         let inputs = reads.as_ref().map(|reads| self.key(i, reads, enhanced));
         let reads = reads.unwrap_or_default();
         let (state, files) = self.standing_state(i, lock);

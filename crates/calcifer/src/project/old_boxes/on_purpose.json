@@ -349,6 +349,10 @@
    "/write/0/spec/payload/tools/functions/6/parameters/properties/name/description": "film, or a model's id",
    "/write/0/spec/payload/tools/functions/7/description": "Replaces exact text in a box's words. Read the box before. Include enough context for one exact match.",
    "/write/0/spec/payload/tools/functions/7/name": "edit",
+   "/write/0/spec/payload/tools/functions/7/parameters/properties/expanded": {
+    "type": "string",
+    "description": "The changed prompt in full, in the model's own form. Left out, it's written anew before the render"
+   },
    "/write/0/spec/payload/tools/functions/7/parameters/properties/name": {
     "type": "string",
     "description": "The box's name"
@@ -382,7 +386,7 @@
       },
       "prompt": {
        "type": "string",
-       "description": "What a new box shows, or a text's own words"
+       "description": "What a new box shows, in a few sentences that hold all that matters, or a text's own words"
       },
       "kind": {
        "type": "string",
@@ -400,6 +404,10 @@
       "fields": {
        "type": "object",
        "description": "Other settings by name, such as aspect_ratio"
+      },
+      "expanded": {
+       "type": "string",
+       "description": "The same in full, in the model's own form, as its guide says. Left out, it's written from prompt before the render"
       }
      },
      "required": [
@@ -444,13 +452,9 @@
           "type": "string",
           "description": "Its name, a new one for a new shot"
          },
-         "about": {
-          "type": "string",
-          "description": "What happens in it, in one short sentence, for the person to see at a glance"
-         },
          "prompt": {
           "type": "string",
-          "description": "All that its model is told, in full, as the guide says. For a new shot"
+          "description": "The shot in a few sentences that hold all that matters, for a new shot"
          },
          "seconds": {
           "type": "number",
@@ -474,6 +478,10 @@
          "picture": {
           "type": "string",
           "description": "The picture it begins on, made before with write_box: that of its camera angle. With goes_on or last_picture it ends on it"
+         },
+         "expanded": {
+          "type": "string",
+          "description": "The same in full, in its model's own form, as the guide says"
          }
         }
        }

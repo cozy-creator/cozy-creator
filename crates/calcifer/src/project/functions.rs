@@ -164,6 +164,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
                 "old_string": {"type": "string", "description": "The exact text to replace"},
                 "new_string": {"type": "string", "description": "The exact text to replace it with"},
                 "replace_all": {"type": "boolean", "description": "Replace all occurrences of old_string (default false)"},
+                "expanded": {"type": "string", "description": "The changed prompt in full, in the model's own form. Left out, it's written anew before the render"},
             }), &["name", "old_string", "new_string"]),
             asks: false,
             does: "change {}",
@@ -175,7 +176,8 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(
                 json!({
                     "name": name,
-                    "prompt": {"type": "string", "description": "What a new box shows, or a text's own words"},
+                    "prompt": {"type": "string", "description": "What a new box shows, in a few sentences that hold all that matters, or a text's own words"},
+                    "expanded": {"type": "string", "description": "The same in full, in the model's own form, as its guide says. Left out, it's written from prompt before the render"},
                     "kind": kinds,
                     "tool": {"type": "string", "description": "The model, only if the person names one"},
                     "fields": {"type": "object", "description": "Other settings by name, such as aspect_ratio"},
@@ -335,7 +337,8 @@ enum Then {
     /// It read.
     Read,
     /// Box `name` as worked out.
-    Write { name: String, worked: Box<Worked> },
+    /// `expanded`: its prompt in full, kept once it's written.
+    Write { name: String, worked: Box<Worked>, expanded: Option<String> },
     /// What was done for an earlier message, whose edits this names, taken back.
     Undo { chat: String, edit: String },
     /// A film planned on a Timeline, with its shots.
@@ -466,7 +469,7 @@ impl Doing {
             (kept.wanted)()?;
             match &then {
                 Then::Read | Then::Render { .. } | Then::Undo { .. } => {}
-                Then::Write { name, worked } => {
+                Then::Write { name, worked, .. } => {
                     worked.write(project)?;
                     let (id, etag) = folder.reading_boxes(|written| written.get(name).map(|held| (held.id.clone(), held.etag())))?.unwrap_or_default();
                     did.made = vec![Made { box_id: id.clone(), name: name.clone(), takes: vec![] }];
@@ -489,7 +492,10 @@ impl Doing {
             (kept.came)(Came::Did(did.clone()))
         })?;
         let followed = match then {
-            Then::Write { worked, .. } => worked.done(api, project).await.map(drop),
+            Then::Write { name, worked, expanded } => match worked.done(api, project).await {
+                Ok(_) => expanded.map_or(Ok(()), |words| super::vlm_routes::keep_expansion(folder, &name, &words).map(drop)),
+                Err(error) => Err(error),
+            },
             Then::Plan(work) => work.done(api, project).await,
             _ => Ok(()),
         };
@@ -1121,7 +1127,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         n if n > 1 && args.given.get("replace_all") != Some(&Value::Bool(true)) => return Err(wrong(format!("Failed to edit. Found {n} occurrences for old_string in {name} but replace_all was not enabled."))),
         _ => now.replace(old, new),
     };
-    let given = if field == TEXT { json!({ "name": name, TEXT: words }) } else { json!({ "name": name, "fields": { "prompt": words } }) };
+    let given = if field == TEXT { json!({ "name": name, TEXT: words }) } else { json!({ "name": name, "fields": { "prompt": words }, "expanded": args.given.get("expanded") }) };
     let args = Args { of: "write_box", given: given.as_object().cloned().unwrap_or_default() };
     let doing = write_box(at, &args).await?;
     // Somebody was at it in the very moment: it's done again, on what stands there now.
@@ -1133,6 +1139,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
 
 async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
+    let full = args.words("expanded").filter(|words| !words.trim().is_empty()).map(str::to_owned);
     let usual;
     let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { (args, "") };
     let named = args.name("name")?;
@@ -1152,6 +1159,9 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         return Err(wrong("`text` is a box of words' own: write it without `tool` or `fields`."));
     }
     let mut doing = write_onto(at, args, folder.node_snapshot()?).await?;
+    if let Then::Write { expanded, .. } = &mut doing.then {
+        *expanded = full;
+    }
     doing.did.output += left_out;
     Ok(doing)
 }
@@ -1302,7 +1312,7 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
         true => (format!("Made {name}.{notes}"), format!("Made {name}")),
         false => (format!("Changed {name}: {changed}.{notes}"), format!("Changed {name}: {changed}")),
     };
-    Ok(Doing { did: Did { output, said, ..Did::default() }, asks: None, then: Then::Write { name, worked: Box::new(worked) } })
+    Ok(Doing { did: Did { output, said, ..Did::default() }, asks: None, then: Then::Write { name, worked: Box::new(worked), expanded: None } })
 }
 
 /// Makes and changes the shots of a film, and lays them on its Timeline (`timeline_plan`).

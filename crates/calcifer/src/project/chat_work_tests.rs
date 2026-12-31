@@ -4,7 +4,7 @@ use api::{calcifer::{Agreed, On, project::{By, History, JobState, WorkAsks, Work
 use serde_json::{Map, Value, json};
 
 use super::{
-    Project, RunStatus, Terms, Walk, begin, chat::{self, Did, Turn}, chat_line, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
+    Doc, Project, RunStatus, Terms, Walk, begin, chat::{self, Did, Turn}, chat_line, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
     folder::{Lock, Version, WalkFile}, functions, graph::parts, made_new, migrate_tests::build_test_api, plain_tests::{first_run, rental}, planned,
 };
 use crate::{api::Api, rentals::RenderOrder, store::RunJournal as _, vlm::{ChatRequest, VlmBackend, complete_chat}};
@@ -2333,7 +2333,7 @@ fn a_shot_says_how_it_follows() {
             shot
         };
         let shots = json!([
-            made("Quay", "<shot_1> stands on a quay. <d>[English] Hello.</d>", json!({"about": "She waits"})),
+            made("Quay", "<shot_1> stands on a quay. <d>[English] Hello.</d>", json!({"expanded": "summary:\n[reference generation] She waits on the quay."})),
             made("Walk", "summary:\nShe walks on.", json!({"follows": "goes_on", "seconds": 15})),
             made("Face", "Her face.", json!({"follows": "last_picture", "after": "Quay"})),
             made("Back", "<shot_1> from behind.", json!({"follows": "same_place", "after": "Quay"})),
@@ -2350,15 +2350,24 @@ fn a_shot_says_how_it_follows() {
             "Lost: a cut, nothing from the shots before", "Roof: a cut, nothing from the shots before",
         ]), "{read}");
         assert!(read["notes"].to_string().contains("Lost: it names no box that Quay names too") && read["notes"].to_string().contains("Walk is 14 s"), "{read}");
-        assert_eq!((chat.field("Face", "prompt"), chat.field("Quay", "description")), (json!("<first-frame:Quay:last>\nHer face."), json!("She waits")));
+        assert_eq!(chat.field("Face", "prompt"), "<first-frame:Quay:last> Her face.");
+        // What was written in full beside it is what a render sends, until the short words or those of a box in it change.
+        let full = |chat: &Chat| {
+            let (doc, lock) = (Doc::load(&chat.project.folder).unwrap(), chat.project.folder.lock().unwrap());
+            let (i, stand) = (doc.find("Quay").unwrap(), doc.stand(&lock));
+            doc.enhanced_in_force(i, &stand).and_then(|held| held.prompt.clone())
+        };
+        assert_eq!(full(&chat).as_deref(), Some("summary:\n[reference generation] She waits on the quay."));
+        chat.edits("shot_1", json!({"fields": {"prompt": "A woman with red hair."}})).await;
+        assert_eq!(full(&chat), None);
         let meets = |shots: Value| ("plan_timeline", json!({"name": "Storm", "shots": shots}));
         let met = chat.does("They meet", &[meets(json!([{"shot": "Back", "follows": "meets", "after": "Quay"}])), meets(json!([{"shot": "Back", "follows": "meets", "after": "Quay", "picture": "shot_2"}])), meets(json!([made("End", "The end.", json!({"follows": "meets", "picture": "shot_2"}))]))]).await;
         assert!(met[0].failed && met[0].output.contains("Make it with write_box first") && !met[1].failed && !met[2].failed, "{met:?}");
-        assert_eq!((chat.field("Quay", "prompt"), chat.field("Back", "prompt")), (json!("<last-frame:shot_2>\n<shot_1> stands on a quay. <d>[English] Hello.</d>"), json!("<first-frame:shot_2>\n<shot_1> from behind.")));
-        assert_eq!(chat.field("Roof", "prompt"), "<last-frame:shot_2>\nA roof.");
+        assert_eq!((chat.field("Quay", "prompt"), chat.field("Back", "prompt")), (json!("<last-frame:shot_2> <shot_1> stands on a quay. <d>[English] Hello.</d>"), json!("<first-frame:shot_2> <shot_1> from behind.")));
+        assert_eq!(chat.field("Roof", "prompt"), "<last-frame:shot_2> A roof.");
         assert!(met[1].output.contains("Back: begins on <shot_2>, where a shot before ends"), "{met:?}");
         assert!(did[1].failed && did[1].output.contains("no other shot called Nobody"), "{did:?}");
-        assert_eq!(chat.field("Walk", "prompt"), "<first-frame:Quay:last>\nsummary:\nShe walks on.");
+        assert_eq!(chat.field("Walk", "prompt"), "<first-frame:Quay:last> summary:\nShe walks on.");
         assert!(did[3].output.contains("Walk: begins on the last picture of Quay") && did[5].failed, "{did:?}");
         // One guide: planning a film, H3's own form, all that H3 can be set to, by its package's own description, and whole examples.
         for part in ["# A film", "## How its prompts are written", "`retention_analysis`", "`<first-frame:Name>`", "`<pickup:Name>`", "`<Motion:Name>`", "- `duration_s`: 5-", "- `end_s`", "at most 9 pictures, 3 videos", "## Whole examples"] {

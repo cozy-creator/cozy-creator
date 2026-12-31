@@ -20,7 +20,7 @@ use super::{
     folder::{Folder, Lock, NodeSnapshot},
     format,
     graph::{self, name_key},
-    history, nodes, tools,
+    history, nodes, tools, vlm_routes,
     written::{Boxed, Written},
 };
 use crate::{
@@ -54,8 +54,8 @@ fn wrong(path: impl Into<String>, message: impl Into<String>) -> Wrong {
 #[serde(deny_unknown_fields)]
 struct ShotAsked {
     shot: String,
-    about: Option<String>,
     prompt: Option<String>,
+    expanded: Option<String>,
     seconds: Option<f64>,
     follows: Option<Follows>,
     after: Option<String>,
@@ -110,8 +110,8 @@ pub(super) fn parameters() -> Value {
                     "additionalProperties": false,
                     "properties": {
                         "shot": {"type": "string", "description": "Its name, a new one for a new shot"},
-                        "about": {"type": "string", "description": "What happens in it, in one short sentence, for the person to see at a glance"},
-                        "prompt": {"type": "string", "description": "All that its model is told, in full, as the guide says. For a new shot"},
+                        "prompt": {"type": "string", "description": "The shot in a few sentences that hold all that matters, for a new shot"},
+                        "expanded": {"type": "string", "description": "The same in full, in its model's own form, as the guide says"},
                         "seconds": {"type": "number", "description": "How long it is"},
                         "follows": {"type": "string", "enum": ["goes_on", "last_picture", "meets", "same_place", "new_place"], "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. last_picture: begins on its last picture. meets: that one ends on this one's `picture`, so they meet there whichever is made anew. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"},
                         "after": {"type": "string", "description": "That other shot. Left out: the one before"},
@@ -258,8 +258,8 @@ fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str)>, tak
         Follows::LastPicture if !takes("first_frame") => return Err(format!("its model can't begin on a picture of {of}.")),
         // `draft` writes both of them.
         Follows::Meets => words.to_owned(),
-        Follows::GoesOn => format!("<pickup:{of}>\n{words}"),
-        Follows::LastPicture => format!("<first-frame:{of}:last>\n{words}"),
+        Follows::GoesOn => format!("<pickup:{of}> {words}"),
+        Follows::LastPicture => format!("<first-frame:{of}:last> {words}"),
         _ if shown_in(words, is_box).iter().any(|name| name_key(name) == name_key(of) || shown_in(theirs, is_box).iter().any(|other| name_key(other) == name_key(name))) => words.to_owned(),
         _ => return Err(format!("it names no box that {of} names too, so nothing keeps the place and the people the same. Name their boxes in both.")),
     })
@@ -396,6 +396,8 @@ struct Draft {
     notes: Vec<String>,
     /// What hangs together in the film (`chain`).
     chain: Vec<String>,
+    /// Shots' prompts in full, by name.
+    expanded: Vec<(String, String)>,
     /// Of the film. None: not all of it can be known yet.
     length_s: Option<f64>,
 }
@@ -433,7 +435,7 @@ fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<
             (Some(at), ..) => shots[at].seconds = Some(seconds),
             // A picture stands as long as it's told to.
             (None, _, Some((true, _))) => continue,
-            (None, Some(held), made) if version.is_none() && !no_shot(held) && made.is_none_or(|(_, most)| from + seconds > most + 0.05) => shots.push(ShotAsked { shot: held.name.clone(), about: None, prompt: None, seconds: Some(seconds), follows: None, after: None, picture: None }),
+            (None, Some(held), made) if version.is_none() && !no_shot(held) && made.is_none_or(|(_, most)| from + seconds > most + 0.05) => shots.push(ShotAsked { shot: held.name.clone(), prompt: None, expanded: None, seconds: Some(seconds), follows: None, after: None, picture: None }),
             (None, Some(held), Some((false, most))) => {
                 if from + seconds > most + 0.05 {
                     notes.push(format!("{} ends after {most:.1} s, as long as it is.", held.name));
@@ -463,6 +465,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
     let (shots, film, mut notes) = meant(api, read, asked, &timeline);
     let (mut nodes, mut wrongs) = (Map::new(), vec![]);
     let (mut made, mut changed): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    let mut expanded: Vec<(String, String)> = vec![];
     // The shots of this call: the name each has, and its frames in the film.
     let mut set: Vec<(String, Option<u64>)> = vec![];
 
@@ -536,7 +539,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             if let Some(before) = before_name.as_ref().filter(|_| meets) {
                 let held = written.get(before);
                 let now = nodes.get(before).and_then(|node| words_of(node, &words.field)).or_else(|| held?.get(&words.field)?.as_str()).unwrap_or_default();
-                let ends = format!("<last-frame:{}>\n{}", picture.name, without(now, &["last_frame"]));
+                let ends = format!("<last-frame:{}> {}", picture.name, without(now, &["last_frame"]));
                 let of = held.and_then(|held| held.get("tool")?.as_str()).unwrap_or(&tool.id).trim().to_owned();
                 let node = nodes.entry(before.clone()).or_insert_with(|| json!({ "rev": rev }));
                 if let Some(node) = node.as_object_mut() {
@@ -549,8 +552,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             // What goes on from a shot has its beginning from there, so it ends on the picture.
             let now = block.get(&words.field).and_then(Value::as_str).or(said).unwrap_or_default();
             let on = match shot.follows {
-                Some(Follows::GoesOn | Follows::LastPicture) => format!("<last-frame:{}>\n{}", picture.name, without(now, &["last_frame"])),
-                _ => format!("<first-frame:{}>\n{}", picture.name, without(now, &FOLLOWING)),
+                Some(Follows::GoesOn | Follows::LastPicture) => format!("<last-frame:{}> {}", picture.name, without(now, &["last_frame"])),
+                _ => format!("<first-frame:{}> {}", picture.name, without(now, &FOLLOWING)),
             };
             block.insert(words.field.clone(), on.into());
         }
@@ -580,8 +583,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             did.push(name.clone());
         }
         let mut node = Map::from_iter([(id, Value::Object(block))]);
-        if let Some(about) = shot.about.as_deref().map(str::trim).filter(|about| !about.is_empty()) {
-            node.insert("description".into(), about.into());
+        if let Some(full) = shot.expanded.as_deref().map(str::trim).filter(|full| !full.is_empty()) {
+            expanded.push((name.clone(), full.to_owned()));
         }
         if there.is_some() {
             node.insert("rev".into(), rev.clone().into());
@@ -703,7 +706,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         (name.as_str(), new.or_else(|| written.get(name)?.get("prompt")?.as_str()).unwrap_or_default())
     }), &is_box);
     nodes.insert(timeline.clone(), Value::Object(node));
-    Ok(Draft { name: timeline, nodes, made, changed, notes, chain, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
+    Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
 }
 
 /// What a call comes to, nothing of it written yet.
@@ -713,12 +716,13 @@ pub(super) struct Work {
     /// What its model reads once it's written, and its person.
     pub output: String,
     pub said: String,
+    expanded: Vec<(String, String)>,
 }
 
 pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<String, Value>) -> Result<Work, Error> {
     let read = project.folder.node_snapshot()?;
     let asked = parse(given).map_err(|wrongs| told(&wrongs))?;
-    let Draft { name, nodes, made, changed, notes: told_too, chain, length_s } = draft(api, &project.folder, &read, &asked).map_err(|wrongs| told(&wrongs))?;
+    let Draft { name, nodes, made, changed, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked).map_err(|wrongs| told(&wrongs))?;
     let new = read.written.get(&name).is_none();
     drop(read);
     let worked = apply::worked(api, project, &Apply { nodes, ..Apply::default() }).await?;
@@ -739,7 +743,7 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     let did = did.collect::<Vec<_>>().join(", ");
     let said = format!("{} {name}{}{did}", if new { "Made" } else { "Changed" }, if did.is_empty() { "" } else { ": " });
     let output = json!({ "timeline": name, "length_s": length_s, "made": made, "changed": changed, "chain": chain, "notes": notes }).to_string();
-    Ok(Work { worked, name, output, said })
+    Ok(Work { worked, name, output, said, expanded })
 }
 
 impl Work {
@@ -750,6 +754,7 @@ impl Work {
 
     /// What follows its write, once that has committed.
     pub(super) async fn done(self, api: &Arc<Api>, project: &Arc<Project>) -> Result<(), Error> {
-        self.worked.done(api, project).await.map(drop)
+        self.worked.done(api, project).await?;
+        self.expanded.iter().try_for_each(|(name, words)| vlm_routes::keep_expansion(&project.folder, name, words).map(drop))
     }
 }

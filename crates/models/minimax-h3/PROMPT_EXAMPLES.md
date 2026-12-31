@@ -29,7 +29,6 @@ N/A
 The shot that goes on from it with its motion, 8 seconds:
 
 ```
-<pickup:Cookie>
 subject_definitions:
 <Subject 1> is the coffee-shop environment in <Cafe>, featuring an exposed brick wall, an orange tufted sofa with patterned pillows, a neon sign, and a wooden coffee table.
 <Subject 2> is the young blonde woman in <Ella>, with long blonde hair and a light-pink button-down shirt with rolled-up sleeves.

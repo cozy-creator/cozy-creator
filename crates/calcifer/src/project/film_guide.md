@@ -41,16 +41,22 @@ One scene that runs on for two minutes is mostly goes_on, with a meets where it 
 
 ## 4. The words of a shot
 
-Don't copy what the person wrote to you: that's what they want, not what's seen and heard. Work each shot out into a scene and write it in full, in MiniMax H3's own form, by the guide below. It's sent to H3 as you write it. All of it is in English, but what's said and what's written in the picture stay in the film's language. `about` is a short sentence beside it, in the person's language.
+Each shot has two texts, and you write both.
 
-With people or places that have a box, or a shot it goes on from, that's all six sections, long and in detail:
+**`prompt`, the short one,** a few sentences in the person's language. It's what they read and change, and the full one can be written anew from it at any time. So it holds everything that would be wrong if it came out differently next time: who and where by `<Name>`, who stands where, what happens and in which order, the words that are said, what's heard, the look. Everything the full one refers to is named in it too: each person, place, thing and picture, the shot it goes on from, the clip it edits. What may come out differently stands only in the full one. Don't copy what the person wrote to you: that's what they want, not what's seen and heard.
+
+For example: "<Helga> stands left in the door of the <Boathouse>, <Grete> right at the boat with a plane in her hand. Helga says quietly: "We could just sell it." Grete stops planing, breathes out and says, without turning round: "Not this one." Then only wind and the creaking gate. Muted film picture, soft morning light, slow camera."
+
+**`expanded`, the full one,** the same scene worked out in MiniMax H3's own form, by the guide below. It's sent to H3 as you write it. All of it is in English, but what's said and what's written in the picture stay in the film's language. With people or places that have a box, or a shot it goes on from, that's all six sections, long and in detail:
 
 - `subject_definitions` and `retention_analysis`: in every shot a line for each person, place and thing in it, by `<Name>`, and what stays the same. This keeps them the same from shot to shot.
 - `summary`: the tasks in brackets, then one line. For goes_on, `[video continuation + reference generation]`.
 - `detailed_description`: first the look, word for word as in every shot. Then `[Shot 1]`: how the camera sees it and moves, the place and its light, who is where and holds what, what happens in its order, what's said and by whom. Where someone first appears, say what's seen of them, as their box shows it. 200 to 500 words. A shot that goes on begins with "The same take goes on without a cut." and with what was going on.
 - `overall_soundscape`, and `non_diegetic_music`, which is `N/A` unless music was asked for.
 
-Each shot is read alone, so nothing in it says "as before". Its own H3 numbering begins anew: always `[Shot 1]`, `<Subject 1>`, `(S1)`. A talk between two in one place can be one box with cuts inside it, `[Shot 2] At 00:06.000, the camera cuts to ...`: H3 keeps the place and the people by itself there.
+Each shot is read alone, so nothing in either text says "as before". H3's numbering begins anew in each: always `[Shot 1]`, `<Subject 1>`, `(S1)`. A talk between two in one place can be one box with cuts inside it, `[Shot 2] At 00:06.000, the camera cuts to ...`: H3 keeps the place and the people by itself there.
+
+If a shot changes, write both anew.
 
 ## 5. Before you say it's done
 

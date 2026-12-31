@@ -632,6 +632,16 @@ pub(super) fn persist_enhanced_prompt(
     })
 }
 
+/// Keeps `words`, box `name`'s prompt in its model's full form, as the assistant wrote it beside the short one: where a rewrite is kept, and sent as one
+/// until the box's own words change.
+pub(super) fn keep_expansion(folder: &folder::Folder, name: &str, words: &str) -> Result<bool, Error> {
+    let doc = Doc::load(folder)?;
+    let Some(i) = doc.find(name) else { return Ok(false) };
+    let (Some(key), Some(basis)) = (doc.assets[i].active_model_key(), doc.planned_basis(i)) else { return Ok(false) };
+    let entry = format::EnhancedPrompt { prompt: Some(words.trim().to_owned()), active: true, basis: Some(basis), rewriter: Some(EnhancerMode::Qwen4.to_string()), ..Default::default() };
+    persist_enhanced_prompt(folder, &doc.assets[i].name, &key, None, entry)
+}
+
 /// `POST /v1/projects/{id}/assets/{name}/enhance`: compiles Layer 1 canonical prompt JSON,
 /// runs memoized Layer 2 enhancement (`Qwen-4` + `PROMPT_GUIDE.md` or model's `Official`
 /// enhancer), persists the result + input fingerprint into project CRDT state, and returns it.
