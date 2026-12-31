@@ -61,6 +61,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/p-h3-image",
     "_/prompt-enhancer",
     "_/relayvsr",
+    "_/sam3",
     "_/seedvr2",
 ];
 
@@ -1375,7 +1376,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 16);
+        assert_eq!(actual_servable.len(), 17);
 
         for target in [
             "_/birefnet",
@@ -1384,6 +1385,8 @@ mod tests {
             "_/relayvsr",
             "relayvsr/upscale",
             "relay-vsr/upscale",
+            "_/sam3",
+            "sam3/segment",
             "_/seedvr2",
             "seedvr2/upscale",
             "seedvr2/upscale_image",

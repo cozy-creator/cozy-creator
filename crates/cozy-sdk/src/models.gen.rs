@@ -67,6 +67,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "qwen4/write",
     "relayvsr/quantize",
     "relayvsr/upscale",
+    "sam3/segment",
     "seedvr2/quantize",
     "seedvr2/upscale",
     "seedvr2/upscale_image",
@@ -183,6 +184,11 @@ pub mod targets {
         pub const PACKAGE: &str = "relayvsr";
         pub const QUANTIZE: &str = "relayvsr/quantize";
         pub const UPSCALE: &str = "relayvsr/upscale";
+    }
+    /// Canonical endpoint targets for `_/sam3`.
+    pub mod sam3 {
+        pub const PACKAGE: &str = "sam3";
+        pub const SEGMENT: &str = "sam3/segment";
     }
     /// Canonical endpoint targets for `_/seedvr2`.
     pub mod seedvr2 {
@@ -1942,6 +1948,21 @@ impl ModelRequest for RelayvsrUpscaleRequest {
     const TARGET: &'static str = "relayvsr/upscale";
 }
 
+/// Request payload for `sam3/segment`: Finds everything in pictures that a short name fits, such as "bottle" or "man in a striped apron": where it is, how sure that is, and its outline as a mask.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sam3SegmentRequest {
+    pub images: Vec<MediaInput>,
+    /// A thing with one or two of its features. Not where it is, what it does or how it stands to something else.
+    pub what: Vec<String>,
+    /// How sure it has to be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+}
+
+impl ModelRequest for Sam3SegmentRequest {
+    const TARGET: &'static str = "sam3/segment";
+}
+
 /// Request payload for `seedvr2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Seedvr2QuantizeRequest {
@@ -2090,6 +2111,11 @@ impl<'a> CozyModels<'a> {
     /// Typed entrypoints for `_/relayvsr`.
     pub fn relayvsr(&self) -> RelayvsrModels<'a> {
         RelayvsrModels { ctx: self.ctx }
+    }
+
+    /// Typed entrypoints for `_/sam3`.
+    pub fn sam3(&self) -> Sam3Models<'a> {
+        Sam3Models { ctx: self.ctx }
     }
 
     /// Typed entrypoints for `_/seedvr2`.
@@ -2679,6 +2705,24 @@ impl<'a> RelayvsrModels<'a> {
 
     /// Build a [`CallSpec`] for `relayvsr/upscale` (for `CozyCtx::join_all` or memoized calls).
     pub fn upscale_spec(&self, req: &RelayvsrUpscaleRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/sam3`.
+#[derive(Clone, Copy)]
+pub struct Sam3Models<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> Sam3Models<'a> {
+    /// Invoke `sam3/segment`.
+    pub async fn segment(&self, req: Sam3SegmentRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `sam3/segment` (for `CozyCtx::join_all` or memoized calls).
+    pub fn segment_spec(&self, req: &Sam3SegmentRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }

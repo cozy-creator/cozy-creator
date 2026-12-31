@@ -23,7 +23,7 @@ macro_rules! table {
 }
 
 /// The built-in tables.
-pub(crate) const TABLES: [&str; 9] = [
+pub(crate) const TABLES: [&str; 10] = [
     table!("qwenimage21.comfy"),
     table!("qwen3vl.comfy"),
     table!("h3.native"),
@@ -33,6 +33,7 @@ pub(crate) const TABLES: [&str; 9] = [
     table!("flux3klein.lora"),
     table!("h3.latent_upscaler"),
     table!("relayvsr"),
+    table!("sam3"),
 ];
 
 #[derive(Debug, Deserialize)]
@@ -2499,9 +2500,9 @@ mod tests {
     }
 
     #[test]
-    fn all_9_builtin_converters_expand_with_exact_counts_and_spot_checks() {
+    fn all_10_builtin_converters_expand_with_exact_counts_and_spot_checks() {
         let all = tables();
-        assert_eq!(all.len(), 9);
+        assert_eq!(all.len(), 10);
 
         let expected: &[(&str, usize, usize)] = &[
             ("flux3klein.lora", 6, 2672),
@@ -2513,6 +2514,7 @@ mod tests {
             ("qwenimage21.comfy", 1, 297),
             ("qwenimage21.lora", 6, 1680),
             ("relayvsr", 2, 1034),
+            ("sam3", 2, 1738),
         ];
         let mut total_rows = 0usize;
         for &(name, comp_count, row_count) in expected {
@@ -2525,7 +2527,7 @@ mod tests {
             assert_eq!(got, row_count, "{name} expanded row count");
             total_rows += got;
         }
-        assert_eq!(total_rows, 9_030);
+        assert_eq!(total_rows, 10_768);
 
         // Verify expect & optional loop expansion on h3 and qwenimage21.
         for h3_name in ["h3.comfy", "h3.native"] {

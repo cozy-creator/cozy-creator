@@ -31,6 +31,8 @@ packages! {
     prompt_enhancer,
     qwen_image_2,
     relayvsr,
+    #[path = "../packages/sam3.rs"]
+    sam3,
     seedvr2,
     qwen3,
     qwen3_5,

@@ -37,7 +37,7 @@ use strassen_model::{
 use tensorfs::format::{
     COZY_ARCH_BIREFNET, COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_IDEOGRAM_4_6_DIT,
     COZY_ARCH_LTX_2_5_DIT, COZY_ARCH_MINIMAX_H3_DIT, COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT,
-    COZY_ARCH_QWEN_IMAGE_2_DIT, COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_SEEDVR2_DIT, Component, Header,
+    COZY_ARCH_QWEN_IMAGE_2_DIT, COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_SAM3, COZY_ARCH_SEEDVR2_DIT, Component, Header,
     V2_REQUIRED_ERROR,
 };
 use thiserror::Error;
@@ -151,6 +151,8 @@ impl PluginRegistry {
             .expect("built-in qwen4 EntrypointPackage registration must never collide");
         reg.register_package(relayvsr::package())
             .expect("built-in relayvsr EntrypointPackage registration must never collide");
+        reg.register_package(sam3::package())
+            .expect("built-in sam3 EntrypointPackage registration must never collide");
         reg.register_package(seedvr2::package())
             .expect("built-in seedvr2 EntrypointPackage registration must never collide");
         reg
@@ -635,6 +637,10 @@ fn resolve_v2_component(header: &Header, comp: &Component) -> Result<Option<Reso
         COZY_ARCH_RELAYVSR_WAN => {
             let _ = relayvsr::WanVsrConfig::from_config(comp)?;
             ResolvedCheckpoint::new("relay-vsr", "relayvsr-wan5b-flash-s", comp.name.clone())
+        }
+        COZY_ARCH_SAM3 => {
+            sam3::Sam3Config::from_component(comp).map_err(Error::Config)?;
+            ResolvedCheckpoint::new("sam3", "sam3.1", comp.name.clone())
         }
         COZY_ARCH_SEEDVR2_DIT => {
             let _ = seedvr2::SeedVr2DitConfig::from_config(comp)?;

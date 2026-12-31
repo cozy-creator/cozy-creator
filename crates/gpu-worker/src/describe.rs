@@ -370,6 +370,7 @@ mod tests {
             ("_/ideogram-4-6", &["generate", "image"][..]),
             ("_/ltx-2.5", &["generate"][..]),
             ("_/qwen-image-2", &["generate", "generate_turbo", "image", "upscale"][..]),
+            ("_/sam3", &["segment"][..]),
             ("_/qwen3.5", &["ask", "caption", "write"][..]),
             ("_/qwen3", &["ask", "caption", "write"][..]),
             ("_/qwen4", &["ask", "caption", "write"][..]),

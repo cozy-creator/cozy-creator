@@ -102,6 +102,7 @@ export type ModelTarget =
   | "qwen4/write"
   | "relayvsr/quantize"
   | "relayvsr/upscale"
+  | "sam3/segment"
   | "seedvr2/quantize"
   | "seedvr2/upscale"
   | "seedvr2/upscale_image"
@@ -188,6 +189,9 @@ export const MODEL_TARGETS = {
   relayvsr: {
     quantize: "relayvsr/quantize",
     upscale: "relayvsr/upscale",
+  },
+  sam3: {
+    segment: "sam3/segment",
   },
   seedvr2: {
     quantize: "seedvr2/quantize",
@@ -747,6 +751,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "video",
     internal: false,
     aliases: ["relay-vsr"],
+  },
+  "sam3/segment": {
+    target: "sam3/segment",
+    package: "sam3",
+    function: "segment",
+    title: "SAM 3.1",
+    summary: "Finds everything in pictures that a short name fits, such as \"bottle\" or \"man in a striped apron\": where it is, how sure that is, and its outline as a mask.",
+    runtime: "strassen",
+    output: "multi",
+    internal: false,
+    aliases: [],
   },
   "seedvr2/quantize": {
     target: "seedvr2/quantize",
@@ -1454,6 +1469,15 @@ export interface RelayvsrUpscaleRequest {
   window_size?: number;
 }
 
+/** Request payload for `sam3/segment`: Finds everything in pictures that a short name fits, such as "bottle" or "man in a striped apron": where it is, how sure that is, and its outline as a mask. */
+export interface Sam3SegmentRequest {
+  images: ModelMediaInput[];
+  /** A thing with one or two of its features. Not where it is, what it does or how it stands to something else. */
+  what: string[];
+  /** How sure it has to be. */
+  threshold?: number;
+}
+
 /** Request payload for `seedvr2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
 export interface Seedvr2QuantizeRequest {
   lane: string;
@@ -1539,6 +1563,7 @@ export interface ModelRequestMap {
   "qwen4/write": Qwen4WriteRequest;
   "relayvsr/quantize": RelayvsrQuantizeRequest;
   "relayvsr/upscale": RelayvsrUpscaleRequest;
+  "sam3/segment": Sam3SegmentRequest;
   "seedvr2/quantize": Seedvr2QuantizeRequest;
   "seedvr2/upscale": Seedvr2UpscaleRequest;
   "seedvr2/upscale_image": Seedvr2UpscaleImageRequest;
@@ -1663,6 +1688,9 @@ export interface CozyModels {
     readonly quantize: <TJson = JsonValue>(input: RelayvsrQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
+  readonly sam3: {
+    readonly segment: <TJson = JsonValue>(input: Sam3SegmentRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
   readonly seedvr2: {
     readonly quantize: <TJson = JsonValue>(input: Seedvr2QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -1752,6 +1780,9 @@ export function createModels(client: CozyClient): CozyModels {
     relayvsr: {
       quantize: <TJson = JsonValue>(input: RelayvsrQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("relayvsr/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("relayvsr/upscale", { ...options, input: toRawInput(input) }),
+    },
+    sam3: {
+      segment: <TJson = JsonValue>(input: Sam3SegmentRequest, options?: ModelCallOptions) => client.run<TJson>("sam3/segment", { ...options, input: toRawInput(input) }),
     },
     seedvr2: {
       quantize: <TJson = JsonValue>(input: Seedvr2QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/quantize", { ...options, input: toRawInput(input) }),
