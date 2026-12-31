@@ -345,13 +345,13 @@ impl Seen {
         })
     }
 
-    /// The best picture of each one that fits, the best first. Where the language model chooses, it's shown some more of few: a measure
-    /// doesn't see that somebody looks down or blinks.
+    /// The best picture of each one that fits, the best first. Where the language model chooses, some more moments of whoever is seen well
+    /// come before those who are far away: a measure doesn't see that somebody looks down or blinks.
     fn each(&self, look: &Look) -> Vec<(f64, Hit)> {
         let hits = self.of(look);
         let all = appearances(&hits);
-        let of_each = if look.looks.is_some() { (SHOWN / all.len().max(1)).clamp(1, 6) } else { 1 };
-        let mut best: Vec<(f64, Hit)> = all.iter().flat_map(|one| {
+        let of_each = if look.looks.is_some() { 6 } else { 1 };
+        let mut best: Vec<(f64, (f64, Hit))> = all.iter().flat_map(|one| {
             // Somebody is known by their face, however little is seen of the rest.
             let large = |hit: &Hit| match look.give() {
                 Give::Head => self.face(hit).map_or(0.0, |face| area(face).sqrt() / FACE_SIDE).clamp(0.3, 1.0),
@@ -359,10 +359,10 @@ impl Seen {
             };
             let mut ranked: Vec<(f64, Hit)> = worth(one, &hits, &self.pictures, large).into_iter().zip(one).map(|(worth, hit)| (worth, *hit)).filter(|(worth, _)| *worth > 0.0).collect();
             ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-            apart(&ranked, of_each)
+            apart(&ranked, of_each).into_iter().enumerate().map(|(nth, one)| (one.0 * 0.7f64.powi(nth as i32), one))
         }).collect();
         best.sort_by(|a, b| b.0.total_cmp(&a.0));
-        best
+        best.into_iter().map(|(_, one)| one).collect()
     }
 
     /// The face of somebody: of those in their upper half the highest one. Whoever sits or stands before them has theirs lower.
