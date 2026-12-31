@@ -182,6 +182,22 @@ pub struct GroupDescriptor {
     pub total_bytes: u64,
 }
 
+/// One merged contiguous per-chunk byte span for a `cozytensors/2` logical `group_id` (e.g., a
+/// paired MoE expert slab `(W_gate_up, W_down, scales)`), suitable for `O_DIRECT` / `io_uring`
+/// slab streaming (`cr-805`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupSlabSpan {
+    pub chunk: usize,
+    pub start: u64,
+    /// Merged byte span length rounded up to [`ALIGN`] when within chunk bounds if the group
+    /// itself starts at an [`ALIGN`] boundary, otherwise the exact byte span length.
+    pub length: u64,
+    /// Exact payload span end minus start before any trailing 4 KiB direct-read pad.
+    pub payload_bytes: u64,
+    /// `true` iff `start % ALIGN == 0 && length % ALIGN == 0` (eligible for zero-copy `O_DIRECT`).
+    pub direct_aligned: bool,
+}
+
 /// The recipe that wrote a lane (`metadata.provenance`, spec §4): its package and release, its
 /// name and fingerprint, the source header it read and its plan. No reader needs it to load the
 /// lane, and a writer never carries it over from a base.
@@ -567,6 +583,16 @@ impl Encoding {
     pub fn int8_convrot(rotation_size: u64) -> Encoding {
         Self::of(
             "int8.convrot",
+            &[
+                ("rotation", "kron_regular_h4".into()),
+                ("rotation_size", rotation_size.into()),
+            ],
+        )
+    }
+
+    pub fn int4_convrot(rotation_size: u64) -> Encoding {
+        Self::of(
+            "int4.convrot",
             &[
                 ("rotation", "kron_regular_h4".into()),
                 ("rotation_size", rotation_size.into()),
@@ -1257,6 +1283,64 @@ impl Header {
             .collect()
     }
 
+    /// Resolve merged per-chunk slab spans for all tensors belonging to `(component, group_id)`,
+    /// coalescing contiguous parts (and `<= ALIGN` intra-slab padding gaps) so paired slabs
+    /// (`W_gate_up`, `W_down`, `scales` across `int4.convrot`, `w4a8.convrot`, `nvfp4`) stream in
+    /// one 4 KiB-aligned `O_DIRECT` transfer per chunk.
+    pub fn group_slab_spans(&self, component: &str, group_id: u32) -> Result<Vec<GroupSlabSpan>> {
+        let tensors = self.group_tensors(component, group_id);
+        if tensors.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut raw_spans: Vec<(usize, u64, u64)> = Vec::new();
+        for tensor in tensors {
+            let spans = self.tensor_reserved_spans(tensor)?;
+            for span in spans {
+                if span.length > 0 {
+                    raw_spans.push((span.chunk, span.start, span.start + span.length));
+                }
+            }
+        }
+        raw_spans.sort_unstable_by_key(|&(chunk, start, end)| (chunk, start, end));
+
+        let mut merged: Vec<(usize, u64, u64)> = Vec::new();
+        for (chunk, start, end) in raw_spans {
+            if let Some(last) = merged.last_mut()
+                && last.0 == chunk
+                && start <= last.2.saturating_add(ALIGN)
+            {
+                last.2 = last.2.max(end);
+            } else {
+                merged.push((chunk, start, end));
+            }
+        }
+
+        let mut out = Vec::with_capacity(merged.len());
+        for (chunk, start, end) in merged {
+            let payload_bytes = end.saturating_sub(start);
+            let chunk_len = self.chunks.get(chunk).map_or(0, |c| c.length);
+            let padded_len = if start.is_multiple_of(ALIGN) {
+                let aligned = payload_bytes.next_multiple_of(ALIGN);
+                if start.saturating_add(aligned) <= chunk_len {
+                    aligned
+                } else {
+                    payload_bytes
+                }
+            } else {
+                payload_bytes
+            };
+            let direct_aligned = start.is_multiple_of(ALIGN) && padded_len.is_multiple_of(ALIGN);
+            out.push(GroupSlabSpan {
+                chunk,
+                start,
+                length: padded_len,
+                payload_bytes,
+                direct_aligned,
+            });
+        }
+        Ok(out)
+    }
+
     /// Summarize all distinct pack-time logical groups present in `component`, sorted by `group_id`.
     pub fn logical_groups(&self, component: &str) -> Vec<GroupDescriptor> {
         let Some((ci, _)) = self.index.get(component) else {
@@ -1926,5 +2010,108 @@ mod tests {
             tensor_groups: vec![GROUP_ADAPTER_STAGE_BASE],
         };
         assert!(Header::new_v2(vec![chunk_unpadded], None, vec![ok_adapter_stage], Metadata::new()).is_ok());
+    }
+
+    #[test]
+    fn group_slab_spans_coalesces_paired_w4a8_and_nvfp4_expert_slabs_to_4k_direct_reads() {
+        let chunk = ObjectRef::new("1".repeat(64), 8192).unwrap();
+        // Paired expert slab in group 1: gate_up (`w4a8.convrot`) + down (`nvfp4`) packed
+        // contiguously at 256B intra-slab boundaries inside a 4 KiB-aligned chunk slice.
+        let gate_up = Tensor {
+            key: "layers.2.moe.head0.expert0.gate_up".into(),
+            dtype: Dtype::BF16,
+            shape: vec![16, 256],
+            body: Body::Encoded {
+                encoding: Encoding::w4a8_convrot(256),
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: Dtype::I8,
+                        shape: vec![16, 128],
+                        chunk: 0,
+                        offset: 0,
+                        length: 2048,
+                    },
+                    Part {
+                        role: "group_scale".into(),
+                        dtype: Dtype::F8_E4M3,
+                        shape: vec![16, 16],
+                        chunk: 0,
+                        offset: 2048,
+                        length: 256,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![16],
+                        chunk: 0,
+                        offset: 2304,
+                        length: 64,
+                    },
+                ],
+            },
+        };
+        let down = Tensor {
+            key: "layers.2.moe.head0.expert0.down".into(),
+            dtype: Dtype::BF16,
+            shape: vec![16, 256],
+            body: Body::Encoded {
+                encoding: Encoding::nvfp4(
+                    GlobalScale::Multiply,
+                    NibbleOrder::LowFirst,
+                    ScaleLayout::RowMajor,
+                ),
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: Dtype::F4,
+                        shape: vec![16, 256],
+                        chunk: 0,
+                        offset: 2560,
+                        length: 2048,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F8_E4M3,
+                        shape: vec![16, 16],
+                        chunk: 0,
+                        offset: 4608,
+                        length: 256,
+                    },
+                    Part {
+                        role: "scale_2".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![1],
+                        chunk: 0,
+                        offset: 4864,
+                        length: 4,
+                    },
+                ],
+            },
+        };
+        let comp = ComponentV2 {
+            component: Component {
+                name: "transformer".into(),
+                tensors: vec![gate_up, down],
+                ..Default::default()
+            },
+            arch: "cozy.magi2.preview/1".into(),
+            groups: BTreeMap::from([(
+                1,
+                GroupMeta {
+                    kind: GroupKind::StreamedBlock { index: 0 },
+                    aligned_bytes: 8192,
+                },
+            )]),
+            tensor_groups: vec![1, 1],
+        };
+        let header = Header::new_v2(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+        let spans = header.group_slab_spans("transformer", 1).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].chunk, 0);
+        assert_eq!(spans[0].start, 0);
+        assert_eq!(spans[0].payload_bytes, 4868);
+        assert_eq!(spans[0].length, 8192);
+        assert!(spans[0].direct_aligned);
     }
 }

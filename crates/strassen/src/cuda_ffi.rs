@@ -9860,6 +9860,234 @@ impl StrassenKernelOps {
         })
     }
 
+    /// MAGI-2 / DiT MoE sigmoid + bias top-K router (`moe_topk_sigmoid_biased`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_sigmoid_biased(
+        &self,
+        logits: CuDevicePtr,
+        expert_bias: Option<CuDevicePtr>,
+        topk_indices: CuDevicePtr,
+        topk_weights: CuDevicePtr,
+        expert_counts: Option<CuDevicePtr>,
+        num_tokens: i32,
+        num_experts: i32,
+        top_k: i32,
+        route_scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().moe_topk_sigmoid_biased.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing moe_topk_sigmoid_biased; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid device buffers matching `(num_tokens, num_experts, top_k)`.
+        check_cu("moe_topk_sigmoid_biased", unsafe {
+            func(
+                logits as *const f32,
+                expert_bias.map_or(std::ptr::null(), |p| p as *const f32),
+                topk_indices as *mut i32,
+                topk_weights as *mut f32,
+                expert_counts.map_or(std::ptr::null_mut(), |p| p as *mut i32),
+                num_tokens,
+                num_experts,
+                top_k,
+                route_scale,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Manifold-constrained Hyper-Connections 20-iter Sinkhorn-Knopp 4x4 projection (`mhc_sinkhorn20_4x4`).
+    pub fn mhc_sinkhorn20_4x4(
+        &self,
+        logits: CuDevicePtr,
+        out: CuDevicePtr,
+        num_tokens: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().mhc_sinkhorn20_4x4.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing mhc_sinkhorn20_4x4; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid FP32 device buffers `[num_tokens, 4, 4]`.
+        check_cu("mhc_sinkhorn20_4x4", unsafe {
+            func(logits as *const f32, out as *mut f32, num_tokens, stream.raw())
+        })
+    }
+
+    /// Manifold-constrained Hyper-Connections pre-mix `[S, 4, C] x [S, 4] -> [S, C]` (`mhc_pre_mix4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mhc_pre_mix4(
+        &self,
+        x: CuDevicePtr,
+        h_pre: CuDevicePtr,
+        out: CuDevicePtr,
+        num_tokens: i64,
+        channels: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().mhc_pre_mix4.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing mhc_pre_mix4; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid BF16 `[S, 4, C]`/`[S, C]` and FP32 `[S, 4]` device buffers.
+        check_cu("mhc_pre_mix4", unsafe {
+            func(
+                x as *const c_void,
+                h_pre as *const f32,
+                out as *mut c_void,
+                num_tokens,
+                channels,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Manifold-constrained Hyper-Connections post-update `[S, 4, C]` (`mhc_post_update4`, safe in-place).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mhc_post_update4(
+        &self,
+        x: CuDevicePtr,
+        branch_out: CuDevicePtr,
+        h_res: CuDevicePtr,
+        h_post: CuDevicePtr,
+        out: CuDevicePtr,
+        num_tokens: i64,
+        channels: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().mhc_post_update4.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing mhc_post_update4; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid BF16 `[S, 4, C]`/`[S, C]` and FP32 `[S, 4, 4]`/`[S, 4]` buffers.
+        check_cu("mhc_post_update4", unsafe {
+            func(
+                x as *const c_void,
+                branch_out as *const c_void,
+                h_res as *const f32,
+                h_post as *const f32,
+                out as *mut c_void,
+                num_tokens,
+                channels,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Clamped FP32 SwiGLU7 (`swiglu7_bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu7_bf16(
+        &self,
+        gate_up: CuDevicePtr,
+        up: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        inner_dim: i32,
+        in_row_stride: i64,
+        out_row_stride: i64,
+        gate_first: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().swiglu7_bf16.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing swiglu7_bf16; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid BF16 device buffers matching row count and strides.
+        check_cu("swiglu7_bf16", unsafe {
+            func(
+                gate_up as *const c_void,
+                up.map_or(std::ptr::null(), |p| p as *const c_void),
+                out as *mut c_void,
+                rows,
+                inner_dim,
+                in_row_stride,
+                out_row_stride,
+                i32::from(gate_first),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Fused Clamped SwiGLU7 + ConvRot-256 (`kron_regular_h4`) + INT8 rowwise quantizer
+    /// (`swiglu7_convrot256_quantize_int8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu7_convrot256_quantize_int8(
+        &self,
+        gate_up: CuDevicePtr,
+        up: Option<CuDevicePtr>,
+        x_half: bool,
+        q_out: CuDevicePtr,
+        scales_out: CuDevicePtr,
+        m: i32,
+        k: i32,
+        gate_first: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .quant()
+            .swiglu7_convrot256_quantize_int8
+            .ok_or_else(|| {
+                Error::Kernel(
+                    "loaded sidecar is missing swiglu7_convrot256_quantize_int8; rebuild sidecar"
+                        .into(),
+                )
+            })?;
+        // SAFETY: Caller supplies valid BF16/FP16 inputs and INT8/FP32 output device buffers matching `(m, k)`.
+        check_cu("swiglu7_convrot256_quantize_int8", unsafe {
+            func(
+                gate_up as *const c_void,
+                up.map_or(std::ptr::null(), |p| p as *const c_void),
+                x_half,
+                q_out as *mut i8,
+                scales_out as *mut f32,
+                m,
+                k,
+                i32::from(gate_first),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Fused learned zero-value softmax sinks (`sigmoid(lse - sink_h)`) + sigmoid output gate
+    /// (`sigmoid(g)`) applied in-place to BF16 attention output (`attention_apply_sinks_gate`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_apply_sinks_gate(
+        &self,
+        attn_out: CuDevicePtr,
+        lse: Option<CuDevicePtr>,
+        sinks: Option<CuDevicePtr>,
+        gate: Option<CuDevicePtr>,
+        gate_is_f32: bool,
+        gate_per_head: bool,
+        lse_layout_bhs: bool,
+        batch: i32,
+        seq_q: i32,
+        heads: i32,
+        head_dim: i32,
+        o_seq_stride: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().attention_apply_sinks_gate.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar is missing attention_apply_sinks_gate; rebuild sidecar".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid device buffers matching `(batch, seq_q, heads, head_dim)`.
+        check_cu("attention_apply_sinks_gate", unsafe {
+            func(
+                attn_out as *mut c_void,
+                lse.map_or(std::ptr::null(), |p| p as *const f32),
+                sinks.map_or(std::ptr::null(), |p| p as *const f32),
+                gate.map_or(std::ptr::null(), |p| p as *const c_void),
+                i32::from(gate_is_f32),
+                i32::from(gate_per_head),
+                i32::from(lse_layout_bhs),
+                batch,
+                seq_q,
+                heads,
+                head_dim,
+                o_seq_stride,
+                stream.raw(),
+            )
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn dilated_causal_conv1d_silu_f32(&self, x: CuDevicePtr, conv_w: CuDevicePtr, conv_w_dtype: i32, hist_in: Option<CuDevicePtr>, out: CuDevicePtr, hist_out: Option<CuDevicePtr>, n_tokens: i32, channels: i32, kernel_size: i32, dilation: i32, stream: StreamHandle) -> Result<()> {
         let func = self.ew().dilated_causal_conv1d_silu_f32.ok_or_else(|| Error::Kernel("sidecar missing strassen_dilated_causal_conv1d_silu_f32".into()))?;
