@@ -449,6 +449,9 @@ pub struct IdleReleaseOutcome {
     pub lease_id: Option<String>,
     pub vram_bytes_remaining: u64,
     pub all_workers_exited: bool,
+    /// Non-empty when one or more GPUs in `lease_id` are permanently faulted, so voluntary idle
+    /// release still notifies the arbiter with `reason = "gpu_faulted"` and the broken ordinals.
+    pub faulted_gpu_indices: Vec<u32>,
 }
 
 /// Runtime hooks connecting [`ArbiterClient`] to `Engine::NodeScheduler` and process shutdown.
@@ -480,6 +483,7 @@ pub trait ArbiterHooks: Send + Sync + 'static {
                 lease_id,
                 vram_bytes_remaining,
                 all_workers_exited: true,
+                faulted_gpu_indices: Vec::new(),
             })
     }
 
@@ -985,11 +989,13 @@ mod imp {
                 }
             } else if let Some(outcome) = self.hooks.on_idle_vram_release_outcome() {
                 if let (Some(lease_id), true) = (outcome.lease_id, outcome.all_workers_exited) {
+                    let fault_reason = (!outcome.faulted_gpu_indices.is_empty())
+                        .then(|| "gpu_faulted".to_owned());
                     let _ = self.send_msg(&ClientMsg::Release {
                         lease_id,
                         vram_bytes_remaining: outcome.vram_bytes_remaining,
-                        reason: None,
-                        faulted_gpu_indices: Vec::new(),
+                        reason: fault_reason,
+                        faulted_gpu_indices: outcome.faulted_gpu_indices,
                     });
                     self.hooks.after_lease_released();
                 }
@@ -2009,6 +2015,8 @@ mod imp {
                         last_released_episode = Some(status.idle_episode);
                         if let Some(outcome) = shared.hooks.on_idle_vram_release_outcome() {
                             if let Some(lease_id) = outcome.lease_id {
+                                let fault_reason = (!outcome.faulted_gpu_indices.is_empty())
+                                    .then(|| "gpu_faulted".to_owned());
                                 if outcome.all_workers_exited {
                                     if shared.is_gen_connected(conn_gen) {
                                         match shared.send_msg_for_gen(
@@ -2016,8 +2024,8 @@ mod imp {
                                             &ClientMsg::Release {
                                                 lease_id: lease_id.clone(),
                                                 vram_bytes_remaining: outcome.vram_bytes_remaining,
-                                                reason: None,
-                                                faulted_gpu_indices: Vec::new(),
+                                                reason: fault_reason,
+                                                faulted_gpu_indices: outcome.faulted_gpu_indices,
                                             },
                                         ) {
                                             Ok(true) => shared.hooks.after_lease_released(),
@@ -2045,8 +2053,8 @@ mod imp {
                                         lease_id,
                                         send_released: false,
                                         resumable: false,
-                                        reason: None,
-                                        faulted_gpu_indices: Vec::new(),
+                                        reason: fault_reason,
+                                        faulted_gpu_indices: outcome.faulted_gpu_indices,
                                     });
                                 }
                             }

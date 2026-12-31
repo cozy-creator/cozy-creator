@@ -536,6 +536,27 @@ impl Core {
         })?;
         self.grant_lacks_healthy_gpus_for_waiting(lease, retrying_or_spawning)
     }
+    /// Sorted list of permanently faulted or unknown GPU ordinals referenced by the currently
+    /// held external lease (excluding GPUs in `retrying_or_spawning`), so voluntary idle releases
+    /// also report `"gpu_faulted"` after a mid-run or idle GPU fault.
+    pub(super) fn faulted_gpus_in_external_lease(
+        &self,
+        retrying_or_spawning: &BTreeSet<PhysicalGpuId>,
+    ) -> Vec<u32> {
+        let Some(lease) = self.external_lease.as_ref() else {
+            return Vec::new();
+        };
+        let mut faulted = BTreeSet::new();
+        for &ord in &lease.gpu_indices {
+            match self.gpus.iter().find(|(_, r)| r.ordinal == ord) {
+                Some((gpu_id, r)) if !r.gpu_faulted || retrying_or_spawning.contains(gpu_id) => {}
+                _ => {
+                    faulted.insert(ord);
+                }
+            }
+        }
+        faulted.into_iter().collect()
+    }
     /// Compute the lease request parameters (`job_id`, `min_vram_bytes`, `ideal_vram_bytes`,
     /// `min_gpus`, `max_gpus`, `priority`) for the highest-priority waiting (paused or queued)
     /// job when requesting a lease from an external GPU arbiter. Both VRAM numbers include what

@@ -1144,7 +1144,7 @@ enum InboxMsg {
     DrainReapsForLeaseRelease {
         reply: mpsc::Sender<Vec<JoinHandle<bool>>>,
     },
-    TryBeginIdleLeaseRelease { reply: mpsc::Sender<Option<Option<String>>> },
+    TryBeginIdleLeaseRelease { reply: mpsc::Sender<Option<(Option<String>, Vec<u32>)>> },
     FinishIdleLeaseRelease { lease_id: Option<String> },
     ExternalLeaseNotified,
     RetryExternalLease,
@@ -1900,7 +1900,7 @@ impl NodeScheduler {
         {
             return None;
         }
-        let lease_id = rx.recv().ok()??;
+        let (lease_id, faulted_gpu_indices) = rx.recv().ok()??;
         let all_workers_exited = self.retire_workers_for_external_release("idle_vram_release");
         self.caught_up();
         let vram_rem = self.reported_vram_used_bytes();
@@ -1917,6 +1917,7 @@ impl NodeScheduler {
                 lease_id,
                 vram_bytes_remaining: vram_rem,
                 all_workers_exited: false,
+                faulted_gpu_indices,
             });
         }
         let _ = self.inbox.send(InboxMsg::FinishIdleLeaseRelease {
@@ -1927,6 +1928,7 @@ impl NodeScheduler {
             lease_id,
             vram_bytes_remaining: vram_rem,
             all_workers_exited: true,
+            faulted_gpu_indices,
         })
     }
 
@@ -2888,35 +2890,9 @@ impl Reactor {
             return;
         }
         let vram_share_bytes = arbiter.vram_share_bytes();
-        // A lease that's too small for everybody who waits is given back for one that is asked for the most urgent of them. If this one was
-        // asked for that very job, a larger one can't be had, and the job ends.
-        if self.core.held_external_lease_insufficient_for_waiting()
-            && !self.external_yield_reply_pending
-            && !self.upgrade_in_flight
-            && self.lease_acquire_in_flight.is_none()
-        {
-            let (Some(lease), Some(req_spec)) = (
-                self.core.external_lease.as_ref(),
-                self.core.external_lease_request_spec(vram_share_bytes),
-            ) else {
-                return;
-            };
-            let target = req_spec.job_id;
-            if self.lease_asked_for != Some(target) {
-                self.upgrade_in_flight = true;
-                arbiter.request_lease_upgrade(lease.lease_id.clone());
-            } else {
-                self.fail_waiting_job(target, "the GPU lease that was granted for it is too small for it");
-                self.maybe_request_external_lease();
-            }
-            return;
-        }
-        // If the held lease names permanently faulted/unknown GPU(s) (excluding GPUs with a
-        // transient worker spawn retry planned or underway) leaving too few healthy GPUs for any
-        // waiting job, immediately release the lease back to the arbiter with `reason = "gpu_faulted"`
-        // and the faulted ordinal(s) so the arbiter excludes them for subsequent grants. If the
-        // lease was requested for this waiting job, fail it cleanly rather than waiting forever;
-        // if it was left over from an earlier run, release it first so this job acquires a healthy GPU.
+        // Check faulted GPUs BEFORE insufficient-size checks so a lease that is both faulted and
+        // too small for the next waiting job always reports `reason = "gpu_faulted"` and the
+        // broken ordinal(s) instead of returning a bare `lease_upgrade` Release.
         let retrying_or_spawning = self.retrying_or_spawning_gpus();
         if let Some(fault) = self
             .core
@@ -2946,6 +2922,29 @@ impl Reactor {
                     self.upgrade_in_flight = true;
                     arbiter.request_faulted_lease_release(lease_id, fault.faulted_gpu_indices);
                 }
+            }
+            return;
+        }
+        // A lease that's too small for everybody who waits is given back for one that is asked for the most urgent of them. If this one was
+        // asked for that very job, a larger one can't be had, and the job ends.
+        if self.core.held_external_lease_insufficient_for_waiting()
+            && !self.external_yield_reply_pending
+            && !self.upgrade_in_flight
+            && self.lease_acquire_in_flight.is_none()
+        {
+            let (Some(lease), Some(req_spec)) = (
+                self.core.external_lease.as_ref(),
+                self.core.external_lease_request_spec(vram_share_bytes),
+            ) else {
+                return;
+            };
+            let target = req_spec.job_id;
+            if self.lease_asked_for != Some(target) {
+                self.upgrade_in_flight = true;
+                arbiter.request_lease_upgrade(lease.lease_id.clone());
+            } else {
+                self.fail_waiting_job(target, "the GPU lease that was granted for it is too small for it");
+                self.maybe_request_external_lease();
             }
             return;
         }
@@ -3619,6 +3618,10 @@ impl Reactor {
                         {
                             let _ = reply.send(None);
                         } else {
+                            let retrying_or_spawning = self.retrying_or_spawning_gpus();
+                            let faulted_gpu_indices = self
+                                .core
+                                .faulted_gpus_in_external_lease(&retrying_or_spawning);
                             if let Some(id) = &lease_id {
                                 // Only fence `external_yield_reply_pending` when an actual lease is
                                 // being released (`P0-4`), and transition through WAL (`P0-1`).
@@ -3628,7 +3631,7 @@ impl Reactor {
                                     reason: "idle_vram_release".into(),
                                 });
                             }
-                            let _ = reply.send(Some(lease_id));
+                            let _ = reply.send(Some((lease_id, faulted_gpu_indices)));
                         }
                     }
                 }
@@ -12271,6 +12274,104 @@ mod tests {
             .expect("run 2 must succeed on healthy GPU 1");
         assert_eq!(grant2.ordered_physical_ranks, vec![1]);
         grant2.finish(true, "");
+
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// When a leftover idle lease on GPU 0 faults AND the next waiting job also needs more VRAM
+    /// than that old lease's cap, the faulted-lease check MUST run before the insufficient-size
+    /// upgrade check so `Release` still reports `reason = Some("gpu_faulted")` and `[0]` and the
+    /// waiting job is granted healthy GPU 1 instead of failing on re-granted broken GPU 0.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_faulted_and_undersized_leftover_lease_reports_gpu_faulted_and_runs_on_healthy_gpu() {
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-faulted-undersized.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (released_tx, released_rx) = mpsc::channel::<(String, Option<String>, Vec<u32>)>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(&mut stream, &mock_welcome(60_000)).unwrap();
+            let mut excluded = BTreeSet::<u32>::new();
+            let mut seq = 0u32;
+            while let Ok(Some(msg)) = read_frame::<_, ClientMsg>(&mut stream) {
+                match msg {
+                    ClientMsg::AcquireLease {
+                        request_id,
+                        ideal_vram_bytes,
+                        ..
+                    } => {
+                        seq += 1;
+                        let gpu_idx = [0u32, 1u32]
+                            .into_iter()
+                            .find(|g| !excluded.contains(g))
+                            .unwrap();
+                        write_frame(
+                            &mut stream,
+                            &ServerMsg::Grant {
+                                request_id,
+                                lease_id: format!("lease-u-{seq}"),
+                                gpu_indices: vec![gpu_idx],
+                                vram_cap_bytes: ideal_vram_bytes.max(8 * GIB),
+                                time_slice_ms: 30_000,
+                            },
+                        )
+                        .unwrap();
+                    }
+                    ClientMsg::Release {
+                        lease_id,
+                        reason,
+                        faulted_gpu_indices,
+                        ..
+                    } => {
+                        if reason.as_deref() == Some("gpu_faulted") {
+                            excluded.extend(faulted_gpu_indices.iter().copied());
+                        }
+                        let _ = released_tx.send((lease_id, reason, faulted_gpu_indices));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let spawner = MockSpawner::new();
+        let sched = boot_arbiter_sched(2, spawner);
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach");
+
+        // Run 1 (small 4 GiB) runs on GPU 0 and finishes, leaving lease-u-1 held on GPU 0.
+        let (_, rx1) = submits(&sched, 973, 4, None);
+        let g1 = rx1.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(g1.ordered_physical_ranks, vec![0]);
+        g1.finish(true, "");
+        sched.caught_up();
+
+        // GPU 0 faults while lease-u-1 is still held.
+        sched.gpu_fault(gpu_id(0), "xid 79");
+        sched.caught_up();
+
+        // Run 2 needs 16 GiB (> lease-u-1's cap!): MUST report gpu_faulted([0]) and succeed on GPU 1!
+        let (_, rx2) = submits(&sched, 974, 16, None);
+        let g2 = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("run 2 must not hang")
+            .expect("run 2 must succeed on healthy GPU 1");
+        assert_eq!(g2.ordered_physical_ranks, vec![1]);
+        g2.finish(true, "");
+
+        let (lid, reason, faulted) = released_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("must send faulted Release");
+        assert_eq!(lid, "lease-u-1");
+        assert_eq!(reason.as_deref(), Some("gpu_faulted"));
+        assert_eq!(faulted, vec![0]);
 
         sched.stop();
         srv.join().unwrap();
