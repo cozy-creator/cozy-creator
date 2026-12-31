@@ -1106,7 +1106,7 @@ pub(super) fn persist_watch_frame(
             .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
         std::io::Write::write_all(&mut temp, png_bytes)
             .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
-        crate::private_io::put_once(temp.into_temp_path(), &dest)
+        platform::durable::put_once(temp.into_temp_path(), &dest)
             .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
     }
     Ok((format!("sha256:{hex}"), dest))

@@ -847,8 +847,7 @@ fn publish(output: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()>
     // As Calcifer names a clip that's being cut: one that a crash leaves is cleared away by that.
     let temp = tempfile::NamedTempFile::with_prefix_in(".cut-", dir)?;
     write(temp.path())?;
-    temp.persist_noclobber(output).map_err(|e| e.error)?;
-    Ok(())
+    Ok(platform::durable::put_once(temp.into_temp_path(), output)?)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -187,6 +187,18 @@ pub fn swap(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     renamed(path, bytes, mode, Flush::Not)
 }
 
+/// Puts the finished `part` at `at`, unless that's there: its name says what's in it, so it's the same. In an encrypted project a file that is
+/// replaced can seem to be missing to whoever opens it just then. Not [`rename_new`]: where that takes the name first, with an empty file,
+/// whoever looks would take that for the finished one.
+pub fn put_once(part: tempfile::TempPath, at: &Path) -> io::Result<()> {
+    match part.persist_noclobber(at) {
+        Err(_) if fs::metadata(at).is_ok_and(|there| there.len() > 0) => Ok(()),
+        // An empty one is what a power loss left. And without replacing there, an encrypted project needs hard links, which not every disk has.
+        Err(not) => not.path.persist(at).map_err(|why| why.error),
+        Ok(()) => Ok(()),
+    }
+}
+
 enum Flush {
     Durable,
     Not,

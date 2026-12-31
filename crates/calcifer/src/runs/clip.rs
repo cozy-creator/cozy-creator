@@ -238,7 +238,7 @@ fn encode(ffmpeg: &crate::tools::Ffmpeg, source: &Path, range: Range, fps: f64, 
     if part.as_file().metadata().map_err(failed)?.len() == 0 {
         return Err(invalid(format!("{range} of {} has no frames.", source.display())));
     }
-    crate::private_io::put_once(part.into_temp_path(), clip).map_err(failed)
+    platform::durable::put_once(part.into_temp_path(), clip).map_err(failed)
 }
 
 /// The container's duration, in seconds.

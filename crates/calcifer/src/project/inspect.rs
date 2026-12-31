@@ -502,7 +502,7 @@ impl Review {
                 "The decoder did not produce the requested picture.",
             ));
         }
-        crate::private_io::put_once(temp, &dest).map_err(failed)?;
+        platform::durable::put_once(temp, &dest).map_err(failed)?;
         Ok(dest)
     }
 
