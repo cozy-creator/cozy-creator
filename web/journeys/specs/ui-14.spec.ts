@@ -98,7 +98,7 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         await pull("Ours", "out", 7, async () => { await expect(bubble).toHaveText("This clip is 5 s long") })
         await shots.snap(page, "a_longer_take")
         // That pull changed nothing: Undo takes back the one before it.
-        expect(clipsOf(scratch)[2]).toEqual({ clip: "<Ours>" })
+        expect(clipsOf(scratch)[2].out).toBeUndefined()
         await undo.click()
         await expect.poll(() => clipsOf(scratch)[3].frames ?? 72).toBe(72)
         await page.getByRole("button", { name: "Make a take of 12 s" }).click()

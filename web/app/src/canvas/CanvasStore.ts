@@ -5644,12 +5644,12 @@ export class CanvasStore {
   }
 
   /** Saves `fields` of box `name`, in its turn. What each was `drawn` from is what this changed: that goes onto the newest there is of it here by
-   *  then, a save of what it names (`oweNames`) included. One without goes whole. */
-  patchInTurn(name: string, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}): Promise<AssetPatched> {
+   *  then, a save of what it names (`oweNames`) included. One without goes whole. It's part of `step`, if that's given. */
+  patchInTurn(name: string, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}, step?: string): Promise<AssetPatched> {
     const rec = this.get(name)
     if (!rec) return Promise.reject(new Error(`Unknown box ${name}`))
     const { id } = rec
-    const edit = this.stepNode(rec.localName, `Set ${this.fieldLabels(fields)} on ${rec.localName}`)
+    const edit = step ?? this.stepNode(rec.localName, `Set ${this.fieldLabels(fields)} on ${rec.localName}`)
     const saying = this.saying(id, fields, drawn)
     let asked: AssetPatch | undefined
     const drawnOn = (field: string) => {

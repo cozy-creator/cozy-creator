@@ -889,7 +889,8 @@ models?: Array<string>, bytes_left: number,
 gpus?: Array<number>, };
 
 /**
- * A clip: an asset, and the part of it. Its place in the list is its place on the track, with no gaps. Points are frames at the Edit's rate.
+ * A clip: an asset, and the part of it. Its place in the list is its place on the track, right behind the one before it, or later where it's
+ * put `at` a frame of its own. Points are frames at the Edit's rate.
  */
 export type Clip = {
 /**
@@ -912,6 +913,10 @@ frames?: number | null,
  * None: as its Edit's `framing`.
  */
 framing?: Framing | null,
+/**
+ * The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
+ */
+at?: number | null,
 /**
  * On a version's clip: the file it cut.
  */
@@ -957,6 +962,10 @@ frames?: number | null,
  * None: as its Edit's `framing`.
  */
 framing?: Framing | null,
+/**
+ * The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
+ */
+at?: number | null,
 /**
  * On a version's clip: the file it cut.
  */

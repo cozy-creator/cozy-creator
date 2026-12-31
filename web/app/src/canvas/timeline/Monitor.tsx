@@ -85,7 +85,8 @@ export function Monitor({ preview, layout, empty, framing = "fill", aspect }: { 
   const lies = (held?: ClipNow) => (aspect ? liesIn(held, framing, aspect) : "fill")
   // The frame kept can be of the clip before.
   const keptOf = clip && fileOf(clip) === kept?.path ? clip : layout.placed.find((held) => fileOf(held.clip) === kept?.path)?.clip
-  const drawn = Boolean(kept && (!live || !ready)) && !unmade
+  // In a gap there's nothing to show.
+  const drawn = Boolean(place && kept && (!live || !ready)) && !unmade
   const videoReady = moving && live && ready
   const pictureReady = () => {
     const image = holder.current?.parentElement?.querySelector("img")

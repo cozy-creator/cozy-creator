@@ -145,6 +145,42 @@ describe("A Timeline's shape", () => {
       ["still and shot aren't made yet.", "old isn't in the project any more.", "far is not on this computer."],
     )
   })
+  it("lets clips stand apart, and writes only where one doesn't follow the one before", async () => {
+    const { clipAt, closed, lay, letGo, resized, sameCut, snapped, split, trimmedIn, trimmedOut, wire, without } = await load("canvas/timeline/model")
+    // 48 frames each: a at 0, b at 48, c at 96.
+    const [a, b, c] = ["a", "b", "c"].map((name) => ({ clip: `<${name}>`, sha256: name, path: name, field: "video", holds: 48 }))
+    const film = [a, b, c]
+    const at = (clips) => lay(clips, 24, 1).placed.map((held) => `${held.clip.sha256}${held.at}`).join(" ")
+    const says = (clips) => wire(clips).tracks[0].clips.map((clip) => clip.at ?? "-").join(" ")
+    const both = (clips) => [at(clips), says(clips)]
+    // Dragged into the open it stays there, and the others where they were.
+    const right = letGo(film, 24, 2, 120)
+    assert.deepEqual([both(right.clips), right.index], [["a0 b48 c120", "- - 120"], 2])
+    const front = letGo(film, 24, 0, 200)
+    assert.deepEqual([both(front.clips), front.index], [["b48 c96 a200", "48 - 200"], 2])
+    // Let go on another one, it takes the nearer side of it, and that one makes room.
+    assert.deepEqual(both(letGo(film, 24, 2, 10).clips), ["c0 a48 b96", "- - -"])
+    assert.deepEqual(both(letGo(film, 24, 0, 60).clips), ["a48 b96 c144", "48 - -"])
+    // Its ends meet the others' and the playhead.
+    assert.deepEqual([snapped(right.clips, 24, 2, 100, 0, 6), snapped(right.clips, 24, 2, 110, 0, 6), snapped(right.clips, 24, 2, 150, 200, 6)], [96, 110, 152])
+    // Taken out, shortened at either end: the room stays. Closed, what follows moves up.
+    assert.deepEqual(both(without(film, 24, 1)), ["a0 c96", "- 96"])
+    assert.deepEqual(both(closed(without(film, 24, 1), 24, 1)), ["a0 c48", "- -"])
+    const shorter = resized(film, 24, 0, "out", trimmedOut(a, 24, -20))
+    assert.deepEqual(both(shorter), ["a0 b48 c96", "- 48 -"])
+    assert.deepEqual(both(resized(film, 24, 1, "in", trimmedIn(b, 24, 10))), ["a0 b58 c96", "- 58 -"])
+    // Longer again it takes the gap first, then the others make room.
+    assert.ok(sameCut(resized(shorter, 24, 0, "out", trimmedOut(shorter[0], 24, 20)), film))
+    const still = { clip: "<s>", sha256: "s", field: "image", frames: 24 }
+    assert.deepEqual(both(resized([still, { ...b, at: 40 }, c], 24, 0, "out", { ...still, frames: 60 })), ["s0 b60 c108", "- - -"])
+    // A longer take pushes what follows; one that's shorter lets it follow where nobody put it.
+    assert.equal(at([{ ...a, holds: 96 }, { ...b, at: 60 }, c]), "a0 b96 c144")
+    assert.equal(at([{ ...a, holds: 24 }, b, c]), "a0 b24 c72")
+    // Nothing is there in a gap, and a clip cut in two stays together.
+    const apart = lay([{ ...a, at: 24 }, { ...b, at: 100 }], 24, 1)
+    assert.deepEqual([10, 30, 80, 120, 500].map((frame) => clipAt(apart, frame)?.clip.sha256), [undefined, "a", undefined, "b", "b"])
+    assert.deepEqual(both(split([{ ...a, at: 24 }, b], 24, 34).clips), ["a24 a34 b72", "24 - -"])
+  })
   it("shows the frame an end is pulled to by the cut that makes, and never opens the clip beside it", async () => {
     const { Preview } = await load("canvas/timeline/Preview")
     const { inSteps, lay } = await load("canvas/timeline/model")
