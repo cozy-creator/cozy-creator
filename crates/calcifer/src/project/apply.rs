@@ -1039,6 +1039,7 @@ impl Planning<'_> {
         let same_collapsed = wrote.collapsed.is_none_or(|flag| flag == now_collapsed);
         wrote.kind.as_ref().is_none_or(|kind| *kind == now.kind)
             && wrote.video_timeline.as_ref().is_none_or(|mine| now.video_timeline.as_ref().unwrap_or(&Value::Null) == mine)
+            && wrote.scene.as_ref().is_none_or(|mine| now.scene.as_ref().unwrap_or(&Value::Null) == mine)
             && wrote.character.as_ref().is_none_or(|mine| now.fields.get("character") == Some(mine))
             && wrote.asset_type.as_option().is_none_or(|asset_type| asset_type == now.asset_type.as_ref())
             && words(&wrote.description, &now.description)

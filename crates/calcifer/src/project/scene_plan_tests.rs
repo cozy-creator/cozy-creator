@@ -77,13 +77,17 @@ fn a_scene_is_a_box_like_any_other() {
 
         let mut moved = kiosk();
         moved["people"]["Orla"]["pose"] = json!("sits");
-        let changed = write(json!({"scene": moved})).await;
+        let blind = write(json!({"scene": moved})).await;
+        assert_eq!(blind.errors.iter().map(|said| said.message.as_str()).collect::<Vec<_>>(), ["no rev; run `cozy get Morning` first"]);
+        assert_eq!(held(), Some(kiosk()));
+        let rev = || api::calcifer::node::rev_of(&project.folder.node_snapshot().unwrap().heads);
+        let changed = write(json!({"scene": moved, "rev": rev()})).await;
         assert!(changed.errors.is_empty() && changed.conflicts.is_empty(), "{changed:?}");
         assert_eq!(held(), Some(moved.clone()));
 
         let mut wrong = moved.clone();
         wrong["people"]["Orla"]["of"] = json!("till");
-        let refused = write(json!({"scene": wrong})).await;
+        let refused = write(json!({"scene": wrong, "rev": rev()})).await;
         assert_eq!(refused.errors.iter().map(|said| (said.path.as_str(), said.message.as_str())).collect::<Vec<_>>(), [("Morning.scene.people.Orla.of", "There's nobody and nothing called till.")]);
         assert_eq!(held(), Some(moved));
         let elsewhere = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": {"Note": {"kind": "text", "text": "a", "scene": kiosk()}}}).to_string()))).await.unwrap_or_else(|why| panic!("{:?}", why.0)).0;
@@ -112,10 +116,11 @@ async fn an_encrypted_projects_scene_is_there_after_a_lock() {
 
     let mut left = vec![temp.path().to_owned()];
     while let Some(dir) = left.pop() {
-        for file in std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path()) {
+        // The view is a pretended one here, as is what it's kept in: a real one is gone, or encrypted.
+        if dir == view || dir.ends_with("project.vault.data") { continue }
+        for file in std::fs::read_dir(&dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display())).map(|file| file.unwrap().path()) {
             if file.is_dir() {
-                // The view is a pretended one here, as is what it's kept in: a real one is gone, or encrypted.
-                if file != view && !file.ends_with("project.vault.data") { left.push(file) }
+                left.push(file);
             } else if let Ok(bytes) = std::fs::read(&file) {
                 assert!(!String::from_utf8_lossy(&bytes).contains("Quillfeather"), "{} names the Scene's lamp", file.display());
             }
