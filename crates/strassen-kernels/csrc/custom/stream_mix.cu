@@ -70,7 +70,9 @@ __global__ void stream_mix_add_kernel(
         const int64_t row = i / columns, first = row * 3 * columns + i;
         const float2 add = pair(y[i]);
         float2 v[kStreams];
+#pragma unroll
         for (int s = 0; s < kStreams; ++s) v[s] = pair(x[first + int64_t(s) * columns]);
+#pragma unroll
         for (int s = 0; s < kStreams; ++s) {
             const float g = scale * exact_sigmoid_f32(gate[row * kStreams + s]);
             const float4 m = reinterpret_cast<const float4*>(mix)[row * kStreams + s];
