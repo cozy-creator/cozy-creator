@@ -96,6 +96,14 @@ pub enum ClientMsg {
     Release {
         lease_id: String,
         vram_bytes_remaining: u64,
+        /// Optional release reason (e.g. `"gpu_faulted"` when returning a lease whose granted
+        /// GPU(s) failed startup or hardware health checks). Omitted on normal voluntary releases.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Optional container-local GPU ordinals that faulted when `reason` reports a GPU fault,
+        /// allowing the arbiter to keep broken card(s) out of subsequent grants for this engine.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        faulted_gpu_indices: Vec<u32>,
     },
     Heartbeat {
         active_lease_id: Option<String>,
@@ -656,6 +664,8 @@ mod imp {
         /// voluntary `ClientMsg::Release`.
         send_released: bool,
         resumable: bool,
+        reason: Option<String>,
+        faulted_gpu_indices: Vec<u32>,
     }
 
     struct SharedState {
@@ -685,6 +695,8 @@ mod imp {
         UpgradeRelease {
             conn_gen: u64,
             lease_id: String,
+            reason: Option<String>,
+            faulted_gpu_indices: Vec<u32>,
         },
         CheckPendingRelease,
         ParkNow {
@@ -966,6 +978,8 @@ mod imp {
                     let _ = self.send_msg(&ClientMsg::Release {
                         lease_id,
                         vram_bytes_remaining: outcome.vram_bytes_remaining,
+                        reason: None,
+                        faulted_gpu_indices: Vec::new(),
                     });
                     self.hooks.after_lease_released();
                 }
@@ -974,6 +988,8 @@ mod imp {
                     let _ = self.send_msg(&ClientMsg::Release {
                         lease_id,
                         vram_bytes_remaining: outcome.vram_bytes_remaining,
+                        reason: None,
+                        faulted_gpu_indices: Vec::new(),
                     });
                     self.hooks.after_lease_released();
                 }
@@ -1105,6 +1121,30 @@ mod imp {
         /// multi-GPU or larger-VRAM job cannot fit in the currently held lease) so the scheduler
         /// can immediately re-acquire a properly sized lease (`P1-9`).
         pub fn request_lease_upgrade(&self, lease_id: String) {
+            self.request_lease_release_with_reason(lease_id, None, Vec::new());
+        }
+
+        /// Request serialized off-reactor release of a lease whose granted GPU(s) are faulted,
+        /// reporting `"gpu_faulted"` and the faulted container-local GPU ordinals in
+        /// `ClientMsg::Release` so the arbiter excludes those card(s) on subsequent grants.
+        pub fn request_faulted_lease_release(
+            &self,
+            lease_id: String,
+            faulted_gpu_indices: Vec<u32>,
+        ) {
+            self.request_lease_release_with_reason(
+                lease_id,
+                Some("gpu_faulted".to_owned()),
+                faulted_gpu_indices,
+            );
+        }
+
+        fn request_lease_release_with_reason(
+            &self,
+            lease_id: String,
+            reason: Option<String>,
+            faulted_gpu_indices: Vec<u32>,
+        ) {
             let conn_gen = {
                 let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.stopped || st.disconnected.is_some() {
@@ -1112,9 +1152,12 @@ mod imp {
                 }
                 st.connection_gen
             };
-            let _ = self
-                .ops_tx
-                .send(OpsMsg::UpgradeRelease { conn_gen, lease_id });
+            let _ = self.ops_tx.send(OpsMsg::UpgradeRelease {
+                conn_gen,
+                lease_id,
+                reason,
+                faulted_gpu_indices,
+            });
         }
 
         /// Wake the heartbeat / idle-release loop immediately (e.g. when the last GPU run ends).
@@ -1714,21 +1757,29 @@ mod imp {
                                 lease_id,
                                 send_released: true,
                                 resumable: outcome.resumable,
+                                reason: None,
+                                faulted_gpu_indices: Vec::new(),
                             });
                         }
                     }
                 }
-                OpsMsg::UpgradeRelease { conn_gen, lease_id } => {
+                OpsMsg::UpgradeRelease {
+                    conn_gen,
+                    lease_id,
+                    reason,
+                    faulted_gpu_indices,
+                } => {
                     if shared.is_stopped_or_parked() {
                         continue;
                     }
                     if !shared.is_gen_connected(conn_gen) {
                         continue;
                     }
+                    let yield_reason = reason.as_deref().unwrap_or("lease_upgrade");
                     let outcome =
                         shared
                             .hooks
-                            .on_yield(&lease_id, DEFAULT_PARK_DRAIN_MS, "lease_upgrade");
+                            .on_yield(&lease_id, DEFAULT_PARK_DRAIN_MS, yield_reason);
                     if outcome.active_matched && shared.is_gen_connected(conn_gen) {
                         if outcome.all_workers_exited {
                             match shared.send_msg_for_gen(
@@ -1736,6 +1787,8 @@ mod imp {
                                 &ClientMsg::Release {
                                     lease_id,
                                     vram_bytes_remaining: outcome.vram_bytes_remaining,
+                                    reason,
+                                    faulted_gpu_indices,
                                 },
                             ) {
                                 Ok(true) => shared.hooks.after_lease_released(),
@@ -1756,6 +1809,8 @@ mod imp {
                                 lease_id,
                                 send_released: false,
                                 resumable: false,
+                                reason,
+                                faulted_gpu_indices,
                             });
                         }
                     }
@@ -1802,6 +1857,8 @@ mod imp {
                             ClientMsg::Release {
                                 lease_id: pending.lease_id.clone(),
                                 vram_bytes_remaining,
+                                reason: pending.reason.clone(),
+                                faulted_gpu_indices: pending.faulted_gpu_indices.clone(),
                             }
                         };
                         match shared.send_msg_for_gen(pending.conn_gen, &wire) {
@@ -1855,6 +1912,8 @@ mod imp {
                             &ClientMsg::Release {
                                 lease_id,
                                 vram_bytes_remaining: 0,
+                                reason: None,
+                                faulted_gpu_indices: Vec::new(),
                             },
                         );
                     }
@@ -1957,6 +2016,8 @@ mod imp {
                                             &ClientMsg::Release {
                                                 lease_id: lease_id.clone(),
                                                 vram_bytes_remaining: outcome.vram_bytes_remaining,
+                                                reason: None,
+                                                faulted_gpu_indices: Vec::new(),
                                             },
                                         ) {
                                             Ok(true) => shared.hooks.after_lease_released(),
@@ -1984,6 +2045,8 @@ mod imp {
                                         lease_id,
                                         send_released: false,
                                         resumable: false,
+                                        reason: None,
+                                        faulted_gpu_indices: Vec::new(),
                                     });
                                 }
                             }
@@ -2130,6 +2193,13 @@ mod imp {
 
         pub fn request_lease_upgrade(&self, _lease_id: String) {}
 
+        pub fn request_faulted_lease_release(
+            &self,
+            _lease_id: String,
+            _faulted_gpu_indices: Vec<u32>,
+        ) {
+        }
+
         pub fn notify_idle_changed(&self) {}
 
         pub fn acquire_lease(
@@ -2259,6 +2329,8 @@ mod tests {
         let release = ClientMsg::Release {
             lease_id: "lease-7".into(),
             vram_bytes_remaining: 128 << 20,
+            reason: None,
+            faulted_gpu_indices: Vec::new(),
         };
         assert_eq!(
             serde_json::to_value(&release).unwrap(),
@@ -2267,6 +2339,41 @@ mod tests {
                 "lease_id": "lease-7",
                 "vram_bytes_remaining": 128u64 << 20
             })
+        );
+
+        let faulted_release = ClientMsg::Release {
+            lease_id: "lease-8".into(),
+            vram_bytes_remaining: 0,
+            reason: Some("gpu_faulted".into()),
+            faulted_gpu_indices: vec![0, 2],
+        };
+        let faulted_json = serde_json::to_value(&faulted_release).unwrap();
+        assert_eq!(
+            faulted_json,
+            serde_json::json!({
+                "type": "release",
+                "lease_id": "lease-8",
+                "vram_bytes_remaining": 0,
+                "reason": "gpu_faulted",
+                "faulted_gpu_indices": [0, 2]
+            })
+        );
+        let decoded_faulted: ClientMsg = serde_json::from_value(faulted_json).unwrap();
+        assert_eq!(decoded_faulted, faulted_release);
+        let decoded_legacy: ClientMsg = serde_json::from_value(serde_json::json!({
+            "type": "release",
+            "lease_id": "lease-legacy",
+            "vram_bytes_remaining": 0
+        }))
+        .unwrap();
+        assert_eq!(
+            decoded_legacy,
+            ClientMsg::Release {
+                lease_id: "lease-legacy".into(),
+                vram_bytes_remaining: 0,
+                reason: None,
+                faulted_gpu_indices: Vec::new(),
+            }
         );
 
         let hb = ClientMsg::Heartbeat {
@@ -2717,6 +2824,8 @@ mod tests {
                 ClientMsg::Release {
                     lease_id: "lease-idle-1".into(),
                     vram_bytes_remaining: 0,
+                    reason: None,
+                    faulted_gpu_indices: Vec::new(),
                 }
             );
             assert_eq!(hooks.idle_release_calls.load(Ordering::Acquire), 1);
@@ -2780,6 +2889,8 @@ mod tests {
                 ClientMsg::Release {
                     lease_id: "lease-exit-1".into(),
                     vram_bytes_remaining: 0,
+                    reason: None,
+                    faulted_gpu_indices: Vec::new(),
                 }
             );
             let reason = park_rx

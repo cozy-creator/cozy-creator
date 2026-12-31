@@ -2913,10 +2913,12 @@ impl Reactor {
         }
         // If the held lease names permanently faulted/unknown GPU(s) (excluding GPUs with a
         // transient worker spawn retry planned or underway) leaving too few healthy GPUs for any
-        // waiting job, immediately release the lease back to the arbiter and fail the waiting run
-        // with a clear reason rather than waiting forever.
+        // waiting job, immediately release the lease back to the arbiter with `reason = "gpu_faulted"`
+        // and the faulted ordinal(s) so the arbiter excludes them for subsequent grants. If the
+        // lease was requested for this waiting job, fail it cleanly rather than waiting forever;
+        // if it was left over from an earlier run, release it first so this job acquires a healthy GPU.
         let retrying_or_spawning = self.retrying_or_spawning_gpus();
-        if let Some(reason) = self
+        if let Some(fault) = self
             .core
             .held_external_lease_faulted_for_waiting(&retrying_or_spawning)
         {
@@ -2937,10 +2939,12 @@ impl Reactor {
                                 .map(|s| s.job_id)
                         })
                     {
-                        self.fail_waiting_job(target, &reason);
+                        if self.lease_asked_for == Some(target) {
+                            self.fail_waiting_job(target, &fault.reason);
+                        }
                     }
                     self.upgrade_in_flight = true;
-                    arbiter.request_lease_upgrade(lease_id);
+                    arbiter.request_faulted_lease_release(lease_id, fault.faulted_gpu_indices);
                 }
             }
             return;
@@ -9217,6 +9221,7 @@ mod tests {
                     ClientMsg::Release {
                         lease_id,
                         vram_bytes_remaining,
+                        ..
                     } => {
                         assert_eq!(lease_id, "lease-2");
                         assert_eq!(vram_bytes_remaining, 0);
@@ -9563,6 +9568,8 @@ mod tests {
             ClientMsg::Release {
                 lease_id: "lease-park".into(),
                 vram_bytes_remaining: 0,
+                reason: None,
+                faulted_gpu_indices: Vec::new(),
             }
         );
         let park_reason = park_cb_rx
@@ -10995,7 +11002,7 @@ mod tests {
                         seq += 1;
                         write_frame(&mut stream, &mock_grant(request_id, &format!("lease-idle-{seq}"), vec![1])).unwrap();
                     }
-                    ClientMsg::Release { lease_id, vram_bytes_remaining } => {
+                    ClientMsg::Release { lease_id, vram_bytes_remaining, .. } => {
                         assert_eq!(vram_bytes_remaining, 0);
                         trace_srv.lock().unwrap().push(format!("release-{lease_id}"));
                         if lease_id == "lease-idle-1" { let _ = idle_rel_tx.send(()); }
@@ -11852,7 +11859,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("arbiter-faulted-grant.sock");
         let listener = UnixListener::bind(&sock).unwrap();
-        let (released_tx, released_rx) = mpsc::channel::<String>();
+        let (released_tx, released_rx) = mpsc::channel::<(String, Option<String>, Vec<u32>)>();
 
         let srv = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -11867,8 +11874,16 @@ mod tests {
                         )
                         .unwrap();
                     }
-                    ClientMsg::Release { lease_id, .. } | ClientMsg::Released { lease_id, .. } => {
-                        let _ = released_tx.send(lease_id);
+                    ClientMsg::Release {
+                        lease_id,
+                        reason,
+                        faulted_gpu_indices,
+                        ..
+                    } => {
+                        let _ = released_tx.send((lease_id, reason, faulted_gpu_indices));
+                    }
+                    ClientMsg::Released { lease_id, .. } => {
+                        let _ = released_tx.send((lease_id, None, Vec::new()));
                     }
                     _ => {}
                 }
@@ -11897,10 +11912,12 @@ mod tests {
             "{msg}"
         );
 
-        let returned = released_rx
+        let (returned, reason, faulted_gpus) = released_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("unusable lease must be immediately released back to arbiter");
         assert_eq!(returned, "lease-broken-gpu0");
+        assert_eq!(reason.as_deref(), Some("gpu_faulted"));
+        assert_eq!(faulted_gpus, vec![0]);
         assert!(spawner.spawns.lock().unwrap().is_empty(), "must not spawn worker on faulted GPU");
 
         sched.stop();
@@ -12161,5 +12178,101 @@ mod tests {
             .collect();
         assert_eq!(incarnations, vec![1], "must spawn exactly one worker for GPU 0");
         sched.stop();
+    }
+
+    /// When a granted GPU fails startup non-retryably, `ClientMsg::Release` MUST report
+    /// `reason = Some("gpu_faulted")` and `faulted_gpu_indices = vec![0]`. An arbiter honoring
+    /// that release reason keeps GPU 0 out for this runtime and grants healthy GPU 1 to the next
+    /// run, which succeeds cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_faulted_release_carries_reason_and_next_run_succeeds_on_healthy_gpu() {
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-faulted-exclusion.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (released_tx, released_rx) = mpsc::channel::<(String, Option<String>, Vec<u32>)>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(&mut stream, &mock_welcome(60_000)).unwrap();
+            let mut excluded = BTreeSet::<u32>::new();
+            let mut seq = 0u32;
+            while let Ok(Some(msg)) = read_frame::<_, ClientMsg>(&mut stream) {
+                match msg {
+                    ClientMsg::AcquireLease { request_id, .. } => {
+                        seq += 1;
+                        let candidate = [0u32, 1u32].into_iter().find(|g| !excluded.contains(g));
+                        if let Some(gpu_idx) = candidate {
+                            write_frame(
+                                &mut stream,
+                                &mock_grant(request_id, &format!("lease-{seq}"), vec![gpu_idx]),
+                            )
+                            .unwrap();
+                        } else {
+                            write_frame(
+                                &mut stream,
+                                &ServerMsg::Denied {
+                                    request_id,
+                                    reason: "all_gpus_faulted_for_rental".into(),
+                                    retry_after_ms: None,
+                                },
+                            )
+                            .unwrap();
+                        }
+                    }
+                    ClientMsg::Release {
+                        lease_id,
+                        reason,
+                        faulted_gpu_indices,
+                        ..
+                    } => {
+                        if reason.as_deref() == Some("gpu_faulted") {
+                            excluded.extend(faulted_gpu_indices.iter().copied());
+                        }
+                        let _ = released_tx.send((lease_id, reason, faulted_gpu_indices));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let spawner = MockSpawner::new();
+        spawner.fail_spawns_nonretryable.lock().unwrap().insert(
+            gpu_id(0),
+            VecDeque::from(["CUDA error: broken GPU 0".to_owned()]),
+        );
+        let sched = boot_arbiter_sched(2, spawner.clone());
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach");
+
+        // Run 1 receives broken GPU 0 -> fails and reports gpu_faulted([0]) in Release.
+        let (_, rx1) = submits(&sched, 971, 4, None);
+        assert!(rx1.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+        let (lid, reason, faulted) = released_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("must send faulted Release");
+        assert_eq!(lid, "lease-1");
+        assert_eq!(reason.as_deref(), Some("gpu_faulted"));
+        assert_eq!(faulted, vec![0]);
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched.active_external_lease().is_none()
+        }));
+
+        // Run 2 receives healthy GPU 1 and succeeds cleanly!
+        let (_, rx2) = submits(&sched, 972, 4, None);
+        let grant2 = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("run 2 must not hang")
+            .expect("run 2 must succeed on healthy GPU 1");
+        assert_eq!(grant2.ordered_physical_ranks, vec![1]);
+        grant2.finish(true, "");
+
+        sched.stop();
+        srv.join().unwrap();
     }
 }
