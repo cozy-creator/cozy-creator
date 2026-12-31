@@ -12,3 +12,4 @@ mod tests;
 
 pub use config::Sam3Config;
 pub use package::package;
+pub use segment::{Found, SEGMENT};
