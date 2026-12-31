@@ -207,6 +207,7 @@ it("shows what another writer made of a field just saved here, whatever comes la
 
 /** Every method of the page's client that a change goes by. */
 const WRITES = {
+  patchDraft: (client, write) => client.patchDraft("p", "hero", "d", { active: true }, write),
   patchProjectView: (client, write) => client.patchProjectView("p", {}, write),
   import: (client, write) => client.import("p", "key", {}, write),
   approve: (client, write) => client.approve("p", "hero", "1", write),

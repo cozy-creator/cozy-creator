@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process"
 import path from "node:path"
-import { expect, type Page, test } from "@playwright/test"
+import { expect, type Locator, type Page, test } from "@playwright/test"
 import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_MODEL, VIDEO_TOOL, waitForCanvasReady } from "./harness"
 import { AS_WRITTEN } from "./video-verify"
 
@@ -254,6 +254,91 @@ test("each draft keeps its own words, after a reload too", async ({ page }, info
     await expect(prompt).toHaveText(WORDS)
     health.assertClean("at the end")
   } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("two windows on one box: each word stands in the draft its person saw, also if the other window deletes it", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("two-windows", info)
+  const scratch = createScratchProject("two_windows")
+  const other = await page.context().newPage()
+  const otherHealth = new PageHealthGuard(other)
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, box("shore"))
+    await page.goto(scratch.url)
+    await waitForCanvasReady(page)
+    const here = await opened(page, "shore")
+    const draft = (focus: Locator, n: number) => focus.locator(`[data-take-draft][data-draft-number="${n}"]`)
+    const write = async (on: Page, prompt: Locator, words: string) => {
+      await prompt.click()
+      await on.keyboard.press("ControlOrMeta+a")
+      await on.keyboard.type(words)
+    }
+    await here.focus.getByRole("button", { name: "New Take" }).click()
+    await write(page, here.prompt, "Two.")
+    await expect.poll(() => said(scratch, "shore")).toContain("Two.")
+    await other.goto(page.url())
+    const there = { focus: other.locator('section.focus-viewport[data-focused-asset="shore"]'), prompt: other.locator('section.focus-viewport[data-focused-asset="shore"] .in-frame [contenteditable="plaintext-only"]').first() }
+    await expect(there.prompt).toHaveText("Two.")
+
+    // One types on while the other opens the first draft.
+    await here.prompt.click()
+    await page.keyboard.press("End")
+    await Promise.all([page.keyboard.type(" A lighthouse in fog, typed all the while.", { delay: 15 }), draft(there.focus, 1).click()])
+    await write(other, there.prompt, "One, written in the other window.")
+    await expect(here.prompt).toHaveText("Two. A lighthouse in fog, typed all the while.")
+    await expect.poll(() => said(scratch, "shore")).toContain("One, written in the other window.")
+    await page.keyboard.type(" And more.")
+    await page.waitForTimeout(1500)
+    expect(said(scratch, "shore")).not.toContain("lighthouse")
+    await expect(here.prompt).toHaveText("Two. A lighthouse in fog, typed all the while. And more.")
+    await shots.snap(page, "here")
+    await shots.snap(other, "there")
+    // Each window sees the other's draft as it is by now.
+    await draft(there.focus, 2).click()
+    await expect(there.prompt).toHaveText("Two. A lighthouse in fog, typed all the while. And more.")
+    await draft(there.focus, 1).click()
+    await expect(there.prompt).toHaveText("One, written in the other window.")
+
+    // Undo here takes back what was typed here.
+    await here.focus.locator(".fs-panel > b").click()
+    await page.keyboard.press("ControlOrMeta+z")
+    await expect(here.prompt).not.toHaveText(/And more/)
+    await expect(there.prompt).toHaveText("One, written in the other window.")
+    await page.keyboard.press("ControlOrMeta+Shift+z")
+    await expect(here.prompt).toHaveText(/And more\.$/)
+
+    // The draft that's typed in here is deleted there.
+    await here.prompt.click()
+    await page.keyboard.press("End")
+    await page.keyboard.type(" Not lost.")
+    // What this window asks of it at that moment, how long it takes say, is asked of a draft that's gone.
+    await health.expectHttpStatus(404, async () => {
+      await there.focus.getByRole("button", { name: "Discard v2 Draft" }).click()
+      await expect(here.focus.getByText(/was deleted in another window\. What you typed is in a new draft/).or(page.getByText(/was deleted in another window\. What you typed is in a new draft/)).first()).toBeVisible()
+      await expect(here.prompt).toHaveText("Two. A lighthouse in fog, typed all the while. And more. Not lost.")
+      await shots.snap(page, "deleted_there")
+      await page.waitForTimeout(1500)
+    })
+    await page.reload()
+    await expect(here.focus.locator("[data-take-draft]")).toHaveCount(2)
+    await here.focus.locator("[data-take-draft]").first().click()
+    await expect(here.prompt).toHaveText("Two. A lighthouse in fog, typed all the while. And more. Not lost.")
+    // Words that came with a file are in no draft: New Take makes one of them, not a second beside it.
+    runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "pier", "image", "color=c=teal:size=640x360").replace("  takes:", `  ${IMAGE_MODEL}:\n    prompt: "A pier."\n  takes:`))
+    await page.goto(`${scratch.url}/nodes/pier`)
+    const pier = page.locator('section.focus-viewport[data-focused-asset="pier"]')
+    await pier.getByRole("button", { name: "New Take" }).click()
+    await expect(pier.locator('.in-frame [contenteditable="plaintext-only"]').first()).toHaveText("A pier.")
+    await page.waitForTimeout(1500)
+    await page.reload()
+    await expect(pier.locator("[data-take-draft]")).toHaveCount(1)
+    health.assertClean("here")
+    otherHealth.assertClean("there")
+  } finally {
+    await other.close()
     await page.close()
     scratch.cleanup()
   }
@@ -1035,7 +1120,8 @@ test("one more of an older take is asked for with its own words, a double click 
     await focus.getByRole("button", { name: "New Take" }).click()
     await expect(focus.getByRole("region", { name: "Settings" })).toBeVisible()
     expect(await size()).toEqual(asTake)
-    await focus.locator(".take-draft-close").click({ force: true })
+    // What the box said and no take has is a draft of its own beside it.
+    await noDrafts()
 
     await tile(1).click()
     await render.dblclick()
