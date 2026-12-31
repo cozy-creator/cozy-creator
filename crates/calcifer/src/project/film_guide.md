@@ -16,7 +16,7 @@ List it for yourself: people, places, things, the look, what happens in which or
 
 It holds what's locked in for the whole film, and only that. A shot is made from its own words alone, so only what the storyboard has stays the same. Make a box of each, kind image, before the shots, and name in its prompt the ones it's made from. Leave out what's there already. A picture's `prompt` alone is enough: its full text is written from it before the render.
 
-- **Each person:** alone, whole figure, plain background. Age, face, hair, build, every piece of clothing with its colour, what they carry.
+- **Each person:** alone, whole figure, empty hands, plain background. Age, face, hair, build, every piece of clothing with its colour. All that's in this picture comes along into every shot, so what belongs to one scene, a newspaper or a chair, stands in the scene's picture.
 - **Each place:** nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day.
 - **A thing** that comes back or changes in the story: alone, seen close. No shot has the same name.
 - **Each scene:** one picture with everybody in place, such as `Dinner` from `<Kitchen>`, `<Mara>` and `<Tom>`: who sits and stands where, who's left and who's right, what's on the table. Seen wide.
@@ -39,7 +39,7 @@ Each shot names those of the storyboard that are in it, and is otherwise written
 - **same_place:** a cut to another angle. Its `picture` is that angle's box, and its words name the same `<Place>` and people.
 - **new_place:** the story goes somewhere else.
 
-A shot begins on its angle's picture, given as its `picture` (a box of the storyboard, by its name), or goes on from the shot before. If the layout changes in a shot (Tom stands up, a chair falls), make a new picture of the scene from the last one, `Dinner_Tom_standing` from `<Dinner>`, and the angles after it from that. Coming back to a scene later, also after others, takes its newest picture, never a new idea of the place.
+A shot begins on its angle's picture, given as its `picture` (a box of the storyboard, by its name), or goes on from the shot before, never both: only with goes_on do its words say that the take goes on without a cut. If the layout changes in a shot (Tom stands up, a chair falls), make a new picture of the scene from the last one, `Dinner_Tom_standing` from `<Dinner>`, and the angles after it from that. Coming back to a scene later, also after others, takes its newest picture, never a new idea of the place.
 
 "Make the film" is one take of each shot. Look at a shot once it's made. What it shows is what the film has shown: if there's a cup or a chair more, or people sit in another order than in the scene's picture, make a new picture of the scene from the shot, `<First_light:last>` in its prompt, under a name of its own, before the shots that follow. When all are made, say in a sentence or two what isn't right and what you'd change, and offer to make those shots again. Go on by yourself only if the person has asked for that, such as "go on until it's good".
 
@@ -49,7 +49,7 @@ One scene that runs on for two minutes is mostly goes_on, with a meets where it 
 
 Each shot has two texts, and you write both, the short one first.
 
-**`prompt`, the short one,** a few sentences in the person's language. It's what they read and change, and the full one can be written anew from it at any time. So it holds everything that would be wrong if it came out differently next time: who and where by `<Name>`, how near the camera is, who stands where, what happens and in which order, the words that are said and in what voice, what's heard, the look. Whoever and whatever the full one refers to is named in it. `picture` and `after` are put into it for you.
+**`prompt`, the short one,** a few sentences in the person's language. It's what they read and change, and the full one can be written anew from it at any time. So it holds everything that would be wrong if it came out differently next time: who and where by `<Name>`, how near the camera is, who stands or sits where and what's around them (in a few words, even if the picture shows it), what happens and in which order, the words that are said and in what voice, what's heard, the look. Whoever and whatever the full one refers to is named in it. `picture` and `after` are put into it for you.
 
 What the person wrote is an instruction to you, not a shot's text. Decide what it leaves open (who exactly, what they wear, where, who stands where, what happens first and last) and write that down. What they said exactly (names, spoken words, a colour, a length) stays so. The more exact they are, the closer you stay, and nothing contradicts them.
 

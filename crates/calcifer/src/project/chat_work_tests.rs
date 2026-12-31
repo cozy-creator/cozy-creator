@@ -2374,9 +2374,9 @@ fn a_shot_says_how_it_follows() {
         assert_eq!(chat.field("Gate", "prompt"), "A gate.");
         // Its picture given again leaves no hole where the words name it, and whom only the short words name is said.
         let gate = |more: Value| ("plan_timeline", json!({"name": "Early", "shots": [made("Arch", "She walks through <shot_2>, slowly.", more)]}));
-        let twice = chat.does("Through the arch", &[gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_1", "expanded": "summary:\nShe walks."}))]).await;
+        let twice = chat.does("Through the arch", &[gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_1", "expanded": "summary:\n[video continuation] She walks."}))]).await;
         assert_eq!(chat.field("Arch", "prompt"), "<first-frame:shot_1> She walks through <shot_2>, slowly.");
-        assert!(twice[2].output.contains("Arch's `expanded` doesn't name <shot_2>"), "{twice:?}");
+        assert!(twice[2].output.contains("Arch's `expanded` doesn't name <shot_2>") && twice[2].output.contains("Arch begins on shot_1, but its `expanded` says that the take goes on"), "{twice:?}");
         assert!(met[1].output.contains("Back: begins on <shot_2>, where a shot before ends"), "{met:?}");
         assert_eq!(full(&chat, "Back").as_deref(), Some("summary:\nShe turns away."));
         chat.edits("shot_2", json!({"fields": {"prompt": "A table without glasses."}})).await;
