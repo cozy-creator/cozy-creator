@@ -669,7 +669,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
           }
           // Pulled back to where it was, or against its end all along, it's no step for Undo.
           if (latest && !sameCut(latest, before)) commit(latest)
-          else setDraft(was)
+          // The one before it stays only while it's still being saved: that clears it.
+          else setDraft(writing.current || pendingWrite.current || awaited.current ? was : null)
           gesture.current = false
           if (past > 0 && takes && clip.holds) {
             const wanted = inSteps(clip.holds + past, fps, takes)
