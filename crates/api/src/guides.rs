@@ -568,7 +568,7 @@ mod tests {
 
     use super::*;
 
-    /// Someone writing the whole prompt has what the rewriter is given, word for word, for a model or one of its tools.
+    /// Someone writing the whole prompt has what the rewriter is given, for a model or one of its tools: word for word, but for what H3's is asked alone.
     #[test]
     fn a_guide_to_write_by_is_the_rewriters_own() {
         let h3 = include_str!("../../models/minimax-h3/PROMPT_GUIDE.md");
@@ -584,8 +584,8 @@ mod tests {
             ("qwen-image-2", include_str!("../../models/qwen-image-2/PROMPT_GUIDE.md")),
             ("ideogram-4.6/image", include_str!("../../models/ideogram-4-6/PROMPT_GUIDE.md")),
         ] {
-            let before = if own == h3 { IN_PLAIN_TEXT } else { "" };
-            assert_eq!(for_writing(asked).unwrap().prompting.rules, format!("{before}{}", own.trim()), "{asked}");
+            let rules = if own == h3 { format!("{IN_PLAIN_TEXT}{}", without_envelope(own.trim())) } else { own.trim().to_owned() };
+            assert_eq!(for_writing(asked).unwrap().prompting.rules, rules, "{asked}");
         }
         for builtin in builtins::all() {
             let Some(guide) = for_writing(builtin.package).filter(|guide| !guide.lineage.contains(':')) else { continue };

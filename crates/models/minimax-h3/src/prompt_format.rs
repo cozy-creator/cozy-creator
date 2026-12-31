@@ -577,7 +577,7 @@ pub fn segment_call(
         .filter_map(|r| r.voice_owner.as_ref().map(|o| (r.name.clone(), index.speaker_tag(&work, o))))
         .collect();
 
-    let (own, named_only) = apply_author_subject_def_edits(&mut work, &sections, &index, &used_names);
+    let (own, named_only, subjects) = apply_author_subject_def_edits(&mut work, &sections, &index, &used_names);
     work = index.renumber(&work, &child);
 
     let (mut definitions, mut retention, mut tasks) = (Vec::new(), Vec::new(), BTreeSet::new());
@@ -629,7 +629,7 @@ pub fn segment_call(
                 .lookup(owner)
                 .map(|i| index.pool[i].name.as_str())
                 .unwrap_or(owner.as_str());
-            format!("the voice-timbre reference for <{canonical_owner}>{spk}")
+            format!("the voice-timbre reference for <{}>{spk}", subjects.get(canonical_owner).map_or(canonical_owner, String::as_str))
         });
         let mut def = if let Some(line) = of_text {
             // By the name as the text writes it, and with whose voice it is where the text names nobody.
@@ -892,12 +892,12 @@ fn apply_author_subject_def_edits(
     sections: &BTreeMap<&'static str, SectionSpan>,
     index: &RefIndex,
     used_names: &BTreeSet<String>,
-) -> (BTreeSet<(String, &'static str)>, BTreeMap<String, String>) {
+) -> (BTreeSet<(String, &'static str)>, BTreeMap<String, String>, BTreeMap<String, String>) {
     // Clips and sounds that a line defines by their name alone, with that line: H3 knows them by their label (cr-812).
     let mut named_only: BTreeMap<String, String> = BTreeMap::new();
     let mut own: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
-    // Which subject a line makes of a picture it names alone: `<Subject 2> is the woman in <Ella>.`
-    let mut subject_of: BTreeMap<usize, String> = BTreeMap::new();
+    // The subjects that lines make of a picture they name alone: `<Subject 2> is the woman in <Ella>.`
+    let mut subjects_of: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let sd_start = sections.get("subject_definitions").map_or(0, |s| s.body_start);
     if let Some(sd) = sections.get("subject_definitions") {
@@ -994,7 +994,7 @@ fn apply_author_subject_def_edits(
                 // The line says which picture the subject is from, so it isn't defined a second time, and it's called by its number from here on.
                 edits.extend(named_image_mentions.iter().map(|&(from, to, _)| (line_start + from, line_start + to, format_media_tag(slot_kind, slot_num))));
                 own.entry((index.pool[idx].name.clone(), slot_kind)).or_insert(line_end);
-                subject_of.entry(idx).or_insert_with(|| subject.to_owned());
+                subjects_of.entry(idx).or_default().insert(subject.to_owned());
             }
             if let Some((first, _)) = leading_mention(trimmed)
                 && let Some(ref_idx) = index.lookup(first)
@@ -1011,9 +1011,13 @@ fn apply_author_subject_def_edits(
         for (from, outside) in [(0, &work[..sd.header_start]), (sd.body_end, &work[sd.body_end..])] {
             for (start, end, inner) in find_mentions(outside) {
                 if parse_media_label(&name_key(inner)).is_none()
-                    && let Some(subject) = index.lookup(inner).and_then(|idx| subject_of.get(&idx))
+                    && let Some(idx) = index.lookup(inner)
+                    && let Some(subjects) = subjects_of.get(&idx)
+                    && let Some(&(slot_kind, slot_num)) = slot_for_idx.get(&idx)
                 {
-                    edits.push((from + start, from + end, format!("<{subject}>")));
+                    // Two people of one picture are both meant by its name, so it's the picture there.
+                    let called = subjects.first().filter(|_| subjects.len() == 1).map_or_else(|| format_media_tag(slot_kind, slot_num), |subject| format!("<{subject}>"));
+                    edits.push((from + start, from + end, called));
                 }
             }
         }
@@ -1030,7 +1034,8 @@ fn apply_author_subject_def_edits(
     for (s, e, rep) in edits {
         work.replace_range(s..e, &rep);
     }
-    (own.into_keys().collect(), named_only)
+    let subjects = subjects_of.into_iter().filter(|(_, subjects)| subjects.len() == 1).filter_map(|(idx, subjects)| Some((index.pool[idx].name.clone(), subjects.into_iter().next()?)));
+    (own.into_keys().collect(), named_only, subjects.collect())
 }
 
 /// The one `Subject N` that a line speaks of. None: none, or several.
@@ -1611,6 +1616,16 @@ detailed_description:
         let call = segment_call(by_name, &refs, &SegmentCallOptions::default());
         assert_eq!(call.prompt.trim(), by_name.replace("in <Ella>", "in <Picture 1>").replace("<Ella>", "<Subject 1>"));
         assert_eq!(call.references.len(), 1);
+
+        // Two people of one picture: its name means both.
+        let couple = "subject_definitions:\n<Subject 1> is the woman in <Couple>.\n<Subject 2> is the man in <Couple>.\n\nsummary:\n[reference generation] <Couple> dance.\n\nretention_analysis:\n<Couple>: fully_preserved - both of them.\n\ndetailed_description:\n[Shot 1] <Couple> dance, <Subject 2> leads.\n\nnon_diegetic_music:\nN/A";
+        let call = segment_call(couple, &[PromptReference::new("Couple", PromptReferenceKind::Subject)], &SegmentCallOptions::default());
+        assert_eq!(call.prompt.trim(), couple.replace("<Couple>", "<Picture 1>"));
+
+        // A voice is said to be of the subject, too.
+        let voiced = [PromptReference::new("Ella", PromptReferenceKind::Subject), PromptReference::new("Her voice", PromptReferenceKind::Audio).with_voice_owner("Ella")];
+        let call = segment_call(by_name, &voiced, &SegmentCallOptions::default());
+        assert!(call.prompt.contains("is the voice-timbre reference for <Subject 1>") && !call.prompt.contains("<Ella>"), "{}", call.prompt);
     }
 
     /// Six sections for a shot without any reference are the base form's: what speaks of references goes.

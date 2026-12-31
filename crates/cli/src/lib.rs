@@ -540,7 +540,7 @@ mod guide_tests {
             let mut h3_md = Vec::new();
             assert_eq!(write_guide_request(false, asked, &mut h3_md), ExitCode::SUCCESS);
             let h3_md = String::from_utf8(h3_md).unwrap();
-            assert!(h3_md.contains(include_str!("../../models/minimax-h3/PROMPT_GUIDE.md").trim()));
+            assert!(h3_md.contains("Write exactly these six sections") && h3_md.contains("`retention_analysis`") && !h3_md.contains("JSON object"), "{h3_md}");
             assert!(h3_md.contains("prompt is plain text and no JSON"), "the rewriter's answer is an object, a person's prompt isn't");
         }
 

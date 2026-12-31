@@ -54,7 +54,7 @@ For example, "make a tense scene in a workshop" becomes: "<Workshop>, late eveni
 With people, places or things from boxes, or a shot it goes on from, it has six sections, long and in detail:
 
 - `subject_definitions`: a line for each person, place and thing in it, `<Subject 1> is the woman in <Mara>, with ...`. From here on they're called `<Subject 1>`. None: `N/A`.
-- `summary`: the tasks in brackets, then one line. `[reference generation]`; if it begins or ends on a picture, `[keyframe completion + reference generation]`; if it goes on, `[video continuation + reference generation]`, without a `<Video 1>`.
+- `summary`: the tasks in brackets, then one line. `[reference generation]`; if it begins or ends on a picture, `[keyframe completion + reference generation]`, and that picture is called the first or the last picture, not by its name; if it goes on, `[video continuation + reference generation]`, without a `<Video 1>`.
 - `retention_analysis`: a line for each subject and what stays the same. `fully_preserved` is also for people who move and act.
 - `detailed_description`: first the look, word for word as in every shot. Then `[Shot 1]`: how near the camera is and how it moves, the place and its light, who is where and holds what, what happens in its order, what's said, by whom and in what voice. Where someone first appears, say what's seen of them, as their box shows it. 200 to 500 words. A shot that goes on begins with "The same take goes on without a cut." and with what was going on.
 - `overall_soundscape`, and `non_diegetic_music`, which is `N/A` unless music was asked for: then instruments, tempo and how it grows, no moods.
