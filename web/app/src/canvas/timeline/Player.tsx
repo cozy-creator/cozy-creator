@@ -4,8 +4,10 @@ import { type CSSProperties, type ReactNode, useEffect } from "react"
 import { Icon, type IconName } from "../../ui/Icon"
 import { isTextInput } from "../../ui/press"
 import { useSignal } from "../../ui/signal"
+import { useCanvasStore } from "../context"
 import { useFullScreen } from "../FullScreen"
 import { playerMuted, playerVolume, setPlayerVolume, togglePlayerMute } from "./audio"
+import { segmentsOf } from "../ranges"
 import { marks, rulerLabel, timecode } from "./model"
 import { type Playback, VideoPlayback } from "./playback"
 import "./timeline.css"
@@ -21,6 +23,11 @@ export function Transport({
   remember,
   pictured,
   pinFrame,
+  said = timecode,
+  seams,
+  whole = frames,
+  share = 0,
+  silent,
 }: {
   playback: Playback
   frames: number
@@ -28,12 +35,23 @@ export function Transport({
   remember?: () => void
   pictured?: boolean
   pinFrame?: ReactNode
+  /** How it says a time. */
+  said?: (frame: number, fps: number) => string
+  /** In a take's panel: where each of its segments after the first starts, as gaps in the line. */
+  seams?: readonly number[]
+  /** Of one whose later parts are still to come: how long it gets, and how far the next is. */
+  whole?: number
+  share?: number
+  /** It has no sound. */
+  silent?: boolean
 }) {
   const frame = useSignal(playback.frame)
   const playing = useSignal(playback.playing)
   const volume = useSignal(playerVolume)
   const muted = useSignal(playerMuted)
   const screen = useFullScreen(true)
+  const store = useCanvasStore()
+  useEffect(() => (playing ? store.holdStill() : undefined), [store, playing])
   const last = Math.max(0, frames - 1)
   const effectiveMuted = muted || volume === 0
   const shownVolume = effectiveMuted ? 0 : volume
@@ -57,15 +75,32 @@ export function Transport({
     return () => document.removeEventListener("keydown", key)
   }, [remember])
 
+  const scrub = (
+    <input className="tl-scrub" type="range" aria-label="Scrub" min={0} max={last} step={1} value={Math.min(frame, last)} disabled={!frames} onChange={(event) => playback.seek(Number(event.target.value))} />
+  )
   return (
     <div className="tl-transport canvas-control" data-playing={playing || undefined}>
       <button type="button" className="tb tl-go" aria-label={playing ? "Pause" : "Play"} title={playing ? "Pause (Space)" : "Play (Space)"} disabled={!frames} onClick={() => playback.toggle()}>
         <Icon name={playing ? "pause" : "play"} />
       </button>
       <span className="tl-time" aria-label="Playhead">
-        {timecode(Math.min(frame, frames), fps)} <span className="tl-of">/ {timecode(frames, fps)}</span>
+        {said(Math.min(frame, frames), fps)} <span className="tl-of">/ {said(whole, fps)}</span>
       </span>
-      <input className="tl-scrub" type="range" aria-label="Scrub" min={0} max={last} step={1} value={Math.min(frame, last)} disabled={!frames} onChange={(event) => playback.seek(Number(event.target.value))} />
+      {seams ? (
+        <span className="tl-line">
+          {segmentsOf(seams, whole).map(([start, end], i, all) => {
+            const made = start < frames
+            const next = !made && (i === 0 || all[i - 1][0] < frames)
+            const filled = made ? (frame - start) / (end - start) : next ? share : 0
+            return (
+              <i key={start} data-part={made ? undefined : next ? "in_progress" : "pending"} style={{ flexGrow: end - start }}>
+                <b style={{ width: `${Math.max(0, Math.min(1, filled)) * 100}%` }} />
+              </i>
+            )
+          })}
+          <span style={{ width: `${(whole ? frames / whole : 1) * 100}%` }}>{scrub}</span>
+        </span>
+      ) : scrub}
       {pinFrame}
       {remember && <button type="button" className="tb tl-go" aria-label="Remember this view" title="Remember this view (B)" aria-keyshortcuts="b" disabled={!pictured}
         onPointerDown={event => event.preventDefault()} onClick={remember}>
@@ -76,7 +111,8 @@ export function Transport({
           type="button"
           className="tb tl-mute"
           aria-label={effectiveMuted ? "Unmute" : "Mute"}
-          title={effectiveMuted ? "Unmute (M)" : "Mute (M)"}
+          title={silent ? "It has no sound" : effectiveMuted ? "Unmute (M)" : "Mute (M)"}
+          disabled={silent}
           onClick={togglePlayerMute}
         >
           <Icon name={volumeIcon} />
@@ -85,6 +121,7 @@ export function Transport({
           className="tl-vol"
           type="range"
           aria-label="Volume"
+          disabled={silent}
           aria-valuetext={`${Math.round(shownVolume * 100)}%`}
           min={0}
           max={1}

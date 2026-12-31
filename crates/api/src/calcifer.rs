@@ -131,15 +131,12 @@ pub const MENTION_UNUSED: &str = "mention_unused";
 /// retry` and the page's Retry ask it again where it finishes soonest now.
 pub const MACHINE_LOST: &str = "machine_lost";
 
-/// A run that has not moved: since when, on which machine, and what that machine costs an hour
-/// (none: not a rental, or its Hub has not said).
+/// A run that has not moved: since when, and on which machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Stalled {
     pub since_ms: i64,
     pub machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usd_micros_per_hour: Option<i64>,
 }
 
 /// A local file a run reads.
@@ -743,6 +740,30 @@ pub struct AskedPrompt {
     /// The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shot: Option<String>,
+    /// The box it makes a take of with another tool than that box's own: asked again there, with the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<AskedWith>,
+    /// The draft of a box that it makes a take of: asked again there, of the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Box<AskedDraft>>,
+}
+
+/// A take asked of one of a box's drafts (`project::Runs::draft`), as its run keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AskedDraft {
+    pub box_id: String,
+    pub draft: String,
+    /// What the draft said, for when it's gone by then: another take of it is there, or somebody deleted it.
+    pub with: project::With,
+}
+
+/// A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AskedWith {
+    pub box_id: String,
+    pub with: project::With,
 }
 
 impl AskedPrompt {
@@ -753,6 +774,8 @@ impl AskedPrompt {
             && self.selected_references.is_empty()
             && self.omitted_references.is_empty()
             && self.shot.is_none()
+            && self.with.is_none()
+            && self.draft.is_none()
     }
 }
 
@@ -1662,8 +1685,8 @@ pub struct Machine {
     /// and a rental may still bill. Ending it again asks again; Calcifer also asks again, paced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_failed: Option<String>,
-    /// An ending rental its Hub took the release of minutes ago and has not said is gone: it may still
-    /// bill, and Calcifer keeps asking (cl-977).
+    /// An ending rental its Hub took the release of minutes ago, which ends its charge, and has not said is
+    /// gone: Calcifer keeps asking (cl-977).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_unconfirmed: Option<String>,
     /// In a dev home (`dev = true`), a rental this computer ordered and the open RC's builds (cl-922).
@@ -1755,6 +1778,9 @@ pub struct Replaced {
 pub struct Rental {
     /// The product asked for, or the card when another client rented it.
     pub sku: String,
+    /// Human-readable product label supplied by the Hub, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub accelerator: String,
     pub gpus: u32,
     pub usd_micros_per_hour: i64,
@@ -2240,7 +2266,7 @@ pub struct HeldPackage {
     pub machine: String,
     pub package: String,
     pub release: String,
-    /// The cozy-runtime in its environment.
+    /// The gpu-worker in its environment.
     pub runtime: String,
     pub level: String,
     pub hub: String,
@@ -2388,7 +2414,7 @@ pub struct Environment {
     pub release: String,
     #[serde(default)]
     pub hub: String,
-    /// The cozy-runtime installed in it: the machine's, or a newer one its package needs.
+    /// The gpu-worker installed in it: the machine's, or a newer one its package needs.
     #[serde(default)]
     pub runtime: String,
     /// What it holds now: `installed`, `downloaded`, `imported`, `host` or `gpu`.
@@ -2608,6 +2634,9 @@ pub struct Quote {
     pub expected_total_usd_micros: i64,
     /// The order's cap, which a renter sends back as it came: the Hub rents nothing dearer.
     pub agreed: Agreed,
+    /// Human-readable product label supplied by the Hub, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// What the Hub changed of the ask to quote it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -2624,6 +2653,10 @@ pub struct Quote {
 pub struct Agreed {
     pub usd_micros_per_hour: i64,
 }
+
+/// What a rental costs from the moment its end is asked: its Hub charges until it has the request, not until the pod is gone.
+/// The page has it as `calcifer.ts` `ENDING_COSTS`, written from this.
+pub const ENDING_COSTS: &str = "It costs nothing more once TensorHub has the request to end it.";
 
 /// An hourly price as it's told: `$1.44`, or `$1.441` where the Hub's has a tenth of a cent. Never less than it is: nobody
 /// pays more than they were shown.
@@ -2859,6 +2892,9 @@ pub struct RentalSkus {
 pub struct RentalSku {
     #[serde(default)]
     pub name: String,
+    /// Human-readable product label supplied by the Hub, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     #[serde(default)]
     pub accelerator_model: String,
     #[serde(default)]
@@ -3079,6 +3115,9 @@ pub struct Settings {
     /// Global prompt enhancement mode (`"qwen4"`, `"official"`, or `"off"`).
     #[serde(default)]
     pub prompt_enhancer: String,
+    /// The model that answers in every project's one conversation (`"qwen4"`).
+    #[serde(default)]
+    pub assistant: String,
     /// Full list of effective configuration keys known to this build (`cozy config`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<ConfigEntry>,
@@ -3380,6 +3419,7 @@ mod tests {
         } else {
             machine.rental = Some(Rental {
                 sku: "h100".into(),
+                display_name: None,
                 accelerator: "H100".into(),
                 gpus,
                 usd_micros_per_hour: 1_000_000,

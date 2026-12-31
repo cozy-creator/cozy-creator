@@ -1,44 +1,21 @@
 import { useRef } from "react"
-import { usdAnHour } from "../../panels/format"
 import { Icon } from "../../ui/Icon"
-import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
 import { AssetEdit } from "../AssetEdit"
 import { autoWords, type CardViewModel, compactAutoWords, shapeFallback } from "../cardViewModel"
-import { carryOnMove } from "../carry"
 import { useCanvasStore } from "../context"
 import { fieldsOf } from "../controls"
-import { AsksNotice, NoRoomNotice } from "../NoRoom"
+import { AsksNotice, NoMachineNotice, NoRoomNotice } from "../NoRoom"
 import { ratioWords } from "../ratios"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "../RenderOnNew"
-import { SlowNotice } from "../RenderTime"
+import { ActionTime, SlowNotice } from "../RenderTime"
 import { Segments } from "../Segments"
 import { activeTakeOf, ratioOf, shownOf, valuesOf } from "../shown"
 import { isRenderAsked, type NodeRecord } from "../state"
 import { TakeDetails } from "../TakeDetails"
-import { chipWords, piecesOf, rowsIn, took } from "../text"
+import { piecesOf, rowsIn, took } from "../text"
+import { RunsLine } from "../RunsLine"
 import { ToolLine } from "../ToolLine"
-
-/** The take shown, as words mention it: `<Kyogre_3.2>`, its one name. A click copies it; dragged onto a box or into a prompt it's a mention,
- *  as a box dragged is. */
-function TakeName({ view }: { view: NodeRecord }) {
-  const number = shownOf(view)?.number
-  if (!view.asset || number === undefined) return null
-  const name = `${view.localName}.${number}`
-  return (
-    <div className="take-name">
-      <button
-        type="button"
-        className="chip canvas-control"
-        title={`Copy <${name}>`}
-        onPointerDown={(event) => carryOnMove(event.nativeEvent, { name }, event.currentTarget)}
-        onClick={() => void navigator.clipboard?.writeText(`<${name}>`).then(() => say(`Copied <${name}>`), () => say(`<${name}>`))}
-      >
-        {chipWords(name)}
-      </button>
-    </div>
-  )
-}
 
 /** The rows of a group that adds up, each as wide as it lasts, or a cut's pieces. Read only: a row goes to the box's words, a piece plays from there. */
 function Bar({ view, name }: { view: NodeRecord; name: string }) {
@@ -107,6 +84,7 @@ function WaitsNotice({ name, view }: { name: string; view: NodeRecord }) {
   if (!open) return null
   return (
     <div ref={own} className="status new-notice canvas-control" role="group" aria-label="Render on a new rental">
+      {view.ui.waiting?.with && <ActionTime name={name} made={view.ui.waiting.with} />}
       <RenderOnNew name={name} waiting={view.ui.waiting} onDone={close} />
       <CloseInPlace onClose={close} />
     </div>
@@ -157,8 +135,7 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
     const since = took(Math.max(0, Date.now() - stalled.since_ms))
     return (
       <div className="status bad">
-        Stalled {since} on {stalled.machine}
-        {stalled.usd_micros_per_hour != null && ` · ${usdAnHour(stalled.usd_micros_per_hour)}/h`}{" "}
+        Stalled {since} on {stalled.machine}{" "}
         <Act
           label="Cancel"
           onClick={() => {
@@ -175,11 +152,7 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
   if (view.ui.asks) return <AsksNotice key={view.ui.asks.missed?.line} name={name} asks={view.ui.asks} />
   // Its machines lack a GPU or memory for it (cl-1279, cl-1585): why, and where to get one that can run it.
   if (view.ui.noMachine) {
-    return (
-      <div className="status mak">
-        {view.ui.noMachine.line} <Act label="Machines" onClick={store.ports.askMachine} />
-      </div>
-    )
+    return <NoMachineNotice name={name} line={view.ui.noMachine.line} />
   }
   if (view.ui.queued || isRenderAsked(view)) return null
   // A failure is its toast; unavailable media is labelled by the media view.
@@ -239,8 +212,17 @@ export function FocusControlsRow({
       {vm.showToolLine && <ToolLine name={name} view={view} width={width} />}
       {vm.showTakeDetails && <TakeDetails name={name} view={view} versionNumber={vm.inspectedVersion} />}
       {vm.showShapeLine && <ShapeLine name={name} view={view} />}
-      {vm.refusedMessage && <div className="refused-line">{vm.refusedMessage}</div>}
     </>
+  )
+}
+
+/** What's to be done about a render, or a slow one: below everything else in the new frame. */
+export function FocusStatus({ name, view, vm }: { name: string; view: NodeRecord; vm: CardViewModel }) {
+  return (
+    <div className="fs-status">
+      <SlowNotice name={name} view={view} />
+      {vm.showStatus && <Status view={view} name={name} />}
+    </div>
   )
 }
 
@@ -272,7 +254,7 @@ export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord
                 {/* Looking at a take an image tool made, hide its tool and words: they belong to the next take. */}
                 {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}
                 {vm.showAssetEdit && <AssetEdit name={name} view={view} editing={vm.editing} />}
-                {vm.showTakeName && <TakeName view={view} />}
+                {vm.showAssetEdit && <RunsLine name={name} view={view} />}
                 {vm.showStatus && <Status view={view} name={name} />}
               </>
             )}

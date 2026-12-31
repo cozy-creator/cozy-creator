@@ -179,7 +179,7 @@ it("leaves the newest standing as the page goes with a save on its way, and name
   store.leaving()
   const { after, ...body } = sent.at(-1).body
   assert.deepEqual(body, { fields: { character: hero("<n1>"), aspect_ratio: "1:1" }, made_on: { character: ["h1"], aspect_ratio: ["h1"] } })
-  assert.deepEqual([after.key, after.fields], [saveKey("p", "hero", sent[0].body, "one"), sent[0].body.fields])
+  assert.deepEqual([after.key, after.fields], [saveKey("p", "hero", null, sent[0].body, "one"), sent[0].body.fields])
 })
 
 it("sends all of a list too long to be said twice as the page goes", async () => {

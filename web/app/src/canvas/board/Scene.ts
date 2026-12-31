@@ -1,8 +1,6 @@
 import { Color, Container, Graphics } from "pixi.js"
 import type { Client } from "../../api/client"
 import type { CanvasStore } from "../CanvasStore"
-import { carried } from "../checkpoints"
-import { connectorSegment } from "../attach"
 import { GLIDE_MS } from "../clear"
 import type { Box } from "../graph"
 import { bandOf, BODY, hexOf, nameZoomOf, shownOf, TITLE } from "../shown"
@@ -14,7 +12,7 @@ import { onlyHere } from "../pageFiles"
 import { pictureBox, present, type Presentation, type RunContext, type SceneNode, type ScenePicture } from "./presentation"
 import { fontEpoch } from "./text"
 
-export interface Frame { moving: boolean; slow: boolean; camera: Viewport; width: number; height: number; dpr: number; settled: boolean; theme: string; now: number; hidden: ReadonlySet<string>; offering: boolean }
+export interface Frame { moving: boolean; slow: boolean; camera: Viewport; width: number; height: number; dpr: number; settled: boolean; theme: string; now: number; hidden: ReadonlySet<string> }
 interface Held { view: CardView; node?: SceneNode; show?: Presentation; key?: unknown[]; state?: CardState; glide?: { from: { x: number; y: number }; began: number }; landing?: number; waits?: boolean; shown?: boolean; faded?: number }
 
 const MARGIN = 160
@@ -31,11 +29,8 @@ export class Scene {
   private hover: Hit | null = null
   private resize: { name: string; label: string } | null = null
   private marqueeLayer = new Container({ eventMode: "none", isRenderGroup: true })
-  private connectorsLayer = new Container({ eventMode: "none", isRenderGroup: true })
   private marquee = new Graphics()
-  private connectors = new Graphics()
   private rings = new Graphics()
-  private connectorsKey = ""
   private ringsKey = ""
   private ringed = new Map<string, { kind: "selected" | "hovered"; px: number; inside: boolean }>()
   private zoom = 1
@@ -54,11 +49,9 @@ export class Scene {
 
   constructor(private o: { world: Container; overlay: Container; board: Board; store: CanvasStore; client: Client; media: Media; software: boolean; invalidate(): void; paintOnly(): void; contextOf(view: SceneNode["view"]): RunContext | undefined }) {
     this.marquee.eventMode = "none"
-    this.connectors.eventMode = "none"
     this.rings.eventMode = "none"
-    this.connectorsLayer.addChild(this.connectors)
     this.marqueeLayer.addChild(this.marquee)
-    o.world.addChild(this.connectorsLayer, this.layer, this.marqueeLayer)
+    o.world.addChild(this.layer, this.marqueeLayer)
     o.overlay.addChild(this.rings)
     this.reducedMotionQuery?.addEventListener("change", this.onReducedMotion)
   }
@@ -96,7 +89,6 @@ export class Scene {
     const live = new Set<string>()
     let motion = false, pulse = false, wake: number | null = null
     const tools = this.o.store.tools.get()
-    const going = carried.get()
     const visit = (node: CanvasNode) => {
       if (live.has(node.id)) return
       const viewOf = this.o.store.get(node.data.name)
@@ -110,9 +102,7 @@ export class Scene {
         this.held.set(node.id, held)
       }
       try {
-        // While something is carried, every box that would take it says so (AddOns' outline, now drawn at rest).
-        const takes = Boolean(going && viewOf.asset && !going.whyNot(node.data.name, viewOf, tools))
-        const res = this.card(held, node, viewOf, frame, env, tools, takes, screen)
+        const res = this.card(held, node, viewOf, frame, env, tools, screen)
         if (res.motion) motion = true
         if (res.pulse) pulse = true
         const show = held.show
@@ -160,105 +150,9 @@ export class Scene {
       if (handle?.texture || handle?.failed) pictured++
     }
     this.coverage = { inView: live.size, built: this.held.size, wanting, pictured }
-    this.drawConnectors(frame, zoom)
     this.drawRings(frame, zoom)
     const fading = this.o.board.fade.moving
     return { animating: motion || pulse || fading, pulseOnly: pulse && !motion && !fading, wake }
-  }
-
-  /** Subtle latch bridges connecting attached text notes to their host cards, plus live drag-snap preview. */
-  private drawConnectors(frame: Frame, zoom: number) {
-    const g = this.connectors, colors = this.palette?.colors
-    if (!colors) {
-      if (this.connectorsKey !== "") { this.connectorsKey = ""; g.clear() }
-      return
-    }
-    const worldBodyOf = (held: Held): Box | null => {
-      const node = held.node, root = held.view.root
-      if (!node || !root.visible) return null
-      const body = pictureBox(node), scale = root.scale.x
-      return {
-        x: root.x + (body.x - node.box.x) * scale,
-        y: root.y + (body.y - node.box.y) * scale,
-        w: body.w * scale,
-        h: body.h * scale,
-      }
-    }
-    const pairs: { hostBody: Box; noteBody: Box; active: boolean; faded: number }[] = []
-    for (const held of this.held.values()) {
-      const node = held.node, hostName = held.show?.attachedTo
-      if (!node || !hostName || !held.view.root.visible) continue
-      const hostHeld = this.viewOf(hostName)
-      if (!hostHeld?.node || !hostHeld.view.root.visible) continue
-      const hostBody = worldBodyOf(hostHeld), noteBody = worldBodyOf(held)
-      if (!hostBody || !noteBody) continue
-      const faded = Math.min(held.faded ?? 1, hostHeld.faded ?? 1)
-      if (faded <= 0) continue
-      const active = node.selected || hostHeld.node.selected || this.hover?.name === node.name || this.hover?.name === hostHeld.node.name
-      pairs.push({ hostBody, noteBody, active, faded })
-    }
-    const snap = this.o.store.snapPreview.get()
-    const showSnap = Boolean(snap && !frame.hidden.has(snap.host))
-    if (!pairs.length && !showSnap) {
-      if (this.connectorsKey !== "") { this.connectorsKey = ""; g.clear() }
-      return
-    }
-    const zoomBand = Math.round(Math.max(0.25, zoom) * 16) / 16
-    const parts: string[] = [`${colors.select}:${colors.noteLatch}:${colors.noteLatchAlpha}:${zoomBand}`]
-    for (const p of pairs) {
-      parts.push(`${p.hostBody.x},${p.hostBody.y},${p.hostBody.w},${p.hostBody.h}|${p.noteBody.x},${p.noteBody.y},${p.noteBody.w},${p.noteBody.h}|${p.active ? 1 : 0}|${p.faded}`)
-    }
-    let snapHostBody: Box | null = null
-    let snapSlotBody: Box | null = null
-    if (showSnap && snap) {
-      const hostHeld = this.viewOf(snap.host)
-      snapHostBody = hostHeld ? worldBodyOf(hostHeld) : null
-      const noteView = this.o.store.get(snap.note)
-      snapSlotBody = noteView
-        ? pictureBox({ id: "snap", name: snap.note, box: snap.slot, view: noteView, selected: false })
-        : snap.slot
-      parts.push(`S:${snapSlotBody.x},${snapSlotBody.y},${snapSlotBody.w},${snapSlotBody.h}:${snapHostBody ? `${snapHostBody.x},${snapHostBody.y},${snapHostBody.w},${snapHostBody.h}` : ""}`)
-    }
-    const key = parts.join(";")
-    if (key === this.connectorsKey) return
-    this.connectorsKey = key
-    g.clear()
-    const strokeW = Math.max(1.25, 1.5 / zoomBand)
-    const dotR = Math.max(2, 2.5 / zoomBand)
-    for (const p of pairs) {
-      const seg = connectorSegment(p.hostBody, p.noteBody)
-      const color = p.active ? colors.select : colors.noteLatch
-      const alpha = (p.active ? 0.85 : colors.noteLatchAlpha) * p.faded
-      if (Math.abs(seg.y1 - seg.y2) < 2) {
-        g.moveTo(seg.x1, seg.y1).lineTo(seg.x2, seg.y2).stroke({ width: strokeW, color, alpha, cap: "round" })
-      } else {
-        const midX = seg.x1 + (seg.x2 - seg.x1) * 0.5
-        g.moveTo(seg.x1, seg.y1).lineTo(midX, seg.y1).lineTo(midX, seg.y2).lineTo(seg.x2, seg.y2).stroke({ width: strokeW, color, alpha, cap: "round", join: "round" })
-      }
-      g.circle(seg.x1, seg.y1, dotR).circle(seg.x2, seg.y2, dotR).fill({ color, alpha })
-    }
-    if (showSnap && snapSlotBody) {
-      // Dashed snap ghost rectangle at the target latched slot.
-      const dash = 7 / zoomBand, gap = 4 / zoomBand
-      const drawEdge = (x1: number, y1: number, x2: number, y2: number) => {
-        const len = Math.hypot(x2 - x1, y2 - y1)
-        for (let at = 0; at < len; at += dash + gap) {
-          const a = at / len, b = Math.min(1, (at + dash) / len)
-          g.moveTo(x1 + (x2 - x1) * a, y1 + (y2 - y1) * a).lineTo(x1 + (x2 - x1) * b, y1 + (y2 - y1) * b)
-        }
-      }
-      g.roundRect(snapSlotBody.x, snapSlotBody.y, snapSlotBody.w, snapSlotBody.h, 6).fill({ color: colors.select, alpha: 0.08 })
-      drawEdge(snapSlotBody.x, snapSlotBody.y, snapSlotBody.x + snapSlotBody.w, snapSlotBody.y)
-      drawEdge(snapSlotBody.x + snapSlotBody.w, snapSlotBody.y, snapSlotBody.x + snapSlotBody.w, snapSlotBody.y + snapSlotBody.h)
-      drawEdge(snapSlotBody.x + snapSlotBody.w, snapSlotBody.y + snapSlotBody.h, snapSlotBody.x, snapSlotBody.y + snapSlotBody.h)
-      drawEdge(snapSlotBody.x, snapSlotBody.y + snapSlotBody.h, snapSlotBody.x, snapSlotBody.y)
-      g.stroke({ width: strokeW, color: colors.select, alpha: 0.75 })
-      if (snapHostBody) {
-        const seg = connectorSegment(snapHostBody, snapSlotBody)
-        g.moveTo(seg.x1, seg.y1).lineTo(seg.x2, seg.y2).stroke({ width: strokeW * 1.2, color: colors.select, alpha: 0.9, cap: "round" })
-        g.circle(seg.x1, seg.y1, dotR).circle(seg.x2, seg.y2, dotR).fill({ color: colors.select, alpha: 0.9 })
-      }
-    }
   }
 
   /** The selection and the hover as Figma draws them (Paul, 11-16): one line in --select on the box's edge, 2 px selected and 1 px under
@@ -276,7 +170,7 @@ export class Scene {
     for (const held of this.held.values()) {
       const node = held.node, root = held.view.root
       if (!node || !root.visible) continue
-      const hovered = !node.selected && this.hover?.name === node.name && !node.view.ui.hot
+      const hovered = !node.selected && this.hover?.name === node.name
       if (!node.selected && !hovered) continue
       const px = node.selected ? 2 : 1, inside = NAME_FOOT * zoom < px + 1
       const body = pictureBox(node), scale = root.scale.x
@@ -332,24 +226,22 @@ export class Scene {
     }
   }
 
-  private card(held: Held, node: CanvasNode, view: NonNullable<ReturnType<CanvasStore["get"]>>, frame: Frame, env: CardEnv, tools: unknown, takes: boolean, screen: Box): { motion: boolean; pulse: boolean } {
+  private card(held: Held, node: CanvasNode, view: NonNullable<ReturnType<CanvasStore["get"]>>, frame: Frame, env: CardEnv, tools: unknown, screen: Box): { motion: boolean; pulse: boolean } {
     const store = this.o.store
     const name = node.data.name
     const dragging = store.isDragging(name)
     const runContext = this.o.contextOf(view)
     const previous = held.node
-    const offering = dragging && frame.offering
     // A pan touches no card's objects: the same inputs keep the same node, and no per-card allocation happens.
     const scene: SceneNode = previous && previous.box === node.bounds && previous.view === view && previous.selected === Boolean(node.selected) && previous.gliding === node.gliding
-      && previous.dragging === dragging && previous.offering === offering && previous.runContext === runContext
-      ? previous : { id: node.id, name, box: node.bounds, view, selected: Boolean(node.selected), gliding: node.gliding, dragging, offering, runContext }
+      && previous.dragging === dragging && previous.runContext === runContext
+      ? previous : { id: node.id, name, box: node.bounds, view, selected: Boolean(node.selected), gliding: node.gliding, dragging, runContext }
     const second = held.show?.progress?.time ? Math.floor(Date.now() / 1000) : 0
     const key = held.key ?? (held.key = [])
     // A phase its face held back, due: presented again to draw it.
     const due = held.show?.progress?.settles != null && Date.now() >= held.show.progress.settles
     const usesNames = Boolean(
       held.show?.entity
-      || held.show?.from
       || held.show?.progress
       || held.show?.words.includes("<")
       || view.asset?.prefixes?.some((p) => p.pickup)
@@ -367,7 +259,6 @@ export class Scene {
       held.show = present(store, scene)
       const nowUsesNames = Boolean(
         held.show.entity
-        || held.show.from
         || held.show.progress
         || held.show.words.includes("<")
         || view.asset?.prefixes?.some((p) => p.pickup)
@@ -377,12 +268,10 @@ export class Scene {
     }
     held.node = scene
     const card = held.view
-    const state = held.state ?? (held.state = { hover: null, dragging: false, offering: false, resizing: null, dropTarget: false, broken: false })
+    const state = held.state ?? (held.state = { hover: null, dragging: false, resizing: null, broken: false })
     state.hover = this.hover?.name === name ? this.hover.part : null
     state.dragging = dragging
-    state.offering = scene.offering ?? false
     state.resizing = this.resize?.name === name ? this.resize.label : null
-    state.dropTarget = takes && !dragging
     state.broken = false
     card.update(scene, held.show!, state, env)
     // Position: the store's box, slid there when the store says it glides, never re-laid out by a move alone.
@@ -397,8 +286,8 @@ export class Scene {
       if (t >= 1) held.glide = undefined
       else { const p = ease(t); x = held.glide.from.x + (x - held.glide.from.x) * p; y = held.glide.from.y + (y - held.glide.from.y) * p; animating = true }
     }
-    let scale = dragging ? (scene.offering ? 0.7 : 1.015) : 1
-    let alpha = dragging ? (scene.offering ? 0.55 : 0.94) : 1
+    let scale = dragging ? 1.015 : 1
+    let alpha = dragging ? 0.94 : 1
     if (view.ui.landing && !store.files.get(shownOf(view)?.sha256) && !this.landed.has(node.id) && !env.reduced) { this.landed.add(node.id); held.landing = now }
     if (held.landing !== undefined) {
       const t = (now - held.landing) / 260
@@ -420,7 +309,7 @@ export class Scene {
     const waits = held.waits = Boolean(!held.shown && main?.local && !main.handle?.texture && !main.handle?.failed && !main.next?.failed)
     card.root.visible = !frame.hidden.has(name) && !waits && faded > 0
     if (card.root.visible) held.shown = true
-    card.pin(Math.max(0.0001, frame.camera.zoom), env.titleSize)
+    card.pin(env.titleSize)
     const onScreen = card.root.visible
       && node.bounds.x + node.bounds.w > screen.x
       && node.bounds.x < screen.x + screen.w
@@ -494,7 +383,6 @@ export class Scene {
     for (const view of this.spare) view.destroy()
     this.spare = []
     this.layer.destroy({ children: true })
-    this.connectorsLayer.destroy({ children: true })
     this.marqueeLayer.destroy({ children: true })
     this.rings.destroy()
   }
@@ -507,7 +395,7 @@ function paletteOf(): Palette {
   const num = (name: string, fallback: string) => read(name, fallback).toNumber()
   const edge = read("--box-edge", "#ffffff40"), shade = read("--box-shade", "#0000008c")
   const mark = read("--mark", "#ffffff38"), mark2 = read("--mark2", "#ffffff70")
-  const noteEdge = read("--note-edge", "#756b5699"), noteLatch = read("--note-latch", "#a1927399")
+  const noteEdge = read("--note-edge", "#756b5699")
   return {
     card: num("--card", "#17181b"), well: num("--well", "#0a0a0b"), line: num("--line", "#2b2d32"), ink: num("--ink", "#e8e6e1"), mute: num("--mute", "#a3a5ac"),
     select: num("--select", "#0d99ff"),
@@ -515,7 +403,7 @@ function paletteOf(): Palette {
     ember: num("--ember", "#ff8a3d"), ember2: num("--ember2", "#ffb37d"), slot: num("--ood", "#e6c14b"),
     line2: num("--line2", "#3a3d44"), mark: mark.toNumber(), markAlpha: mark.alpha, mark2: mark2.toNumber(), mark2Alpha: mark2.alpha,
     box: num("--box", "#202226"), edge: edge.toNumber(), edgeAlpha: edge.alpha, shade: shade.toNumber(), shadeAlpha: shade.alpha,
-    noteBg: num("--note-bg", "#23221d"), noteEdge: noteEdge.toNumber(), noteEdgeAlpha: noteEdge.alpha, noteLatch: noteLatch.toNumber(), noteLatchAlpha: noteLatch.alpha,
+    noteBg: num("--note-bg", "#23221d"), noteEdge: noteEdge.toNumber(), noteEdgeAlpha: noteEdge.alpha,
     check: css.getPropertyValue("--check").trim() || "#fbfbfb", check2: css.getPropertyValue("--check2").trim() || "#e8e8e8",
   }
 }

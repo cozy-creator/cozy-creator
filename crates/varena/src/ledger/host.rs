@@ -127,7 +127,7 @@ fn pending_pin_bytes() -> u64 {
 
 /// RAII reservation of `bytes` of in-flight pinned host RAM against the shared host ledger (`RS-10`).
 ///
-/// Held across `cuMemHostAlloc` so concurrent threads and sibling `cozy-runtime` processes
+/// Held across `cuMemHostAlloc` so concurrent threads and sibling `gpu-worker` processes
 /// observe each other's in-flight pin commitments before the OS kernel updates
 /// `MemAvailable` / cgroup `memory.current`. Released automatically on `Drop` (and reaped
 /// automatically via OFD lock release if the owning process crashes).
@@ -175,7 +175,7 @@ impl Drop for HostPinReservation {
 /// host ledger before returning (`RS-10`).
 ///
 /// Serialized across threads in this process via `HOST_RESERVE_LOCK` and across sibling processes
-/// (`cozy-runtime` workers) via an OFD lock on the shared host ledger file. Dead PIDs'
+/// (`gpu-worker` workers) via an OFD lock on the shared host ledger file. Dead PIDs'
 /// stale reservations are reaped before checking admission.
 pub fn try_reserve_pin(bytes: u64, safety_floor: u64) -> Option<HostPinReservation> {
     if bytes == 0 {

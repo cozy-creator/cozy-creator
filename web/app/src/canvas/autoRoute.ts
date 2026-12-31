@@ -6,9 +6,9 @@ export const AUTO_TOOL = "cozy/auto"
 /** Short display label for the Auto router in selectors and chips. */
 export const AUTO_TOOL_LABEL = "Auto"
 /** Subtitle shown under the Auto option in the model selector dropdown. */
-export const AUTO_TOOL_HINT = "Picks best model, checkpoint & LoRAs"
+export const AUTO_TOOL_HINT = "Picks the best model for your words"
 /** Tooltip shown on the active Auto chip in the Focus tool bar. */
-export const AUTO_TOOL_TOOLTIP = "Auto — picks best model, checkpoint & LoRAs (sends box text verbatim)"
+export const AUTO_TOOL_TOOLTIP = AUTO_TOOL_HINT
 
 export const PRIMARY_MODEL_SLOTS = [
   "checkpoint",
@@ -466,9 +466,9 @@ export function selectActiveEnhancedEntry(
   const held = lookupEnhancedForModelKey(enhancedMap, modelKey)
   if (!held || held.active !== true) return undefined
   if (held.rewriter !== enhancerMode) return undefined
-  // One saved without a length and sound stands for any (`basis_holds`, cr-675).
+  // One saved without a length and sound stands for any, and one written before the megapixels were set by hand stands (`basis_holds`).
   const plus = basis.indexOf("+")
   const legacyBasis = plus > 0 ? basis.slice(0, plus) : null
-  if (!held.basis || (held.basis !== basis && held.basis !== legacyBasis)) return undefined
+  if (!held.basis || (held.basis !== basis && held.basis !== legacyBasis && held.basis !== basis.replace(/\+sized$/, ""))) return undefined
   return held
 }

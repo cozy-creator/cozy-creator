@@ -62,6 +62,8 @@ pub(super) struct Model {
     /// The longest it's best to let a chat get, if that's less than it reads.
     target: Mutex<Option<u64>>,
     sums: Mutex<Sums>,
+    /// What each summary says beside that.
+    adds: Mutex<&'static str>,
     /// It takes its time over a question that says HOLD.
     pub(super) holds: Mutex<bool>,
     heard: Mutex<Vec<Heard>>,
@@ -88,7 +90,7 @@ fn facts<'a>(said: impl Iterator<Item = &'a str>) -> String {
 
 impl Model {
     fn new(limit: u64) -> Arc<Self> {
-        Arc::new(Self { limits: Mutex::new([(SMALL, limit), (LARGE, limit)].into()), card: Mutex::default(), target: Mutex::default(), sums: Mutex::default(), holds: Mutex::new(true), heard: Mutex::default() })
+        Arc::new(Self { limits: Mutex::new([(SMALL, limit), (LARGE, limit)].into()), card: Mutex::default(), target: Mutex::default(), sums: Mutex::default(), adds: Mutex::default(), holds: Mutex::new(true), heard: Mutex::default() })
     }
 
     fn reads(&self, function: &'static str, limit: u64) {
@@ -128,7 +130,7 @@ impl Model {
             (true, Sums::Cut) => ("The person said".into(), "length"),
             (true, Sums::NoMemory) => ("The person".into(), "capacity"),
             _ if asked.contains("HEAVY") => ("noted".into(), "capacity"),
-            (true, _) => (format!("The person told me these: {}.", facts(said())), "stop"),
+            (true, _) => (format!("The person told me these: {}.{}", facts(said()), self.adds.lock().unwrap()), "stop"),
             _ if asked.contains("RECALL") => (facts(said()), "stop"),
             _ => ("noted ".repeat(300).trim_end().to_owned(), "stop"),
         };
@@ -200,7 +202,7 @@ impl Chat {
         rental(&api, root.path());
         project.folder.set_machines(&["rental".into()]).unwrap();
         // An app's own of their names stand in for Cozy's here, which weigh more than most of what's said.
-        let functions: Vec<Value> = ["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "delete_box", "render"].map(|name| json!({"name": name})).into();
+        let functions: Vec<Value> = ["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "plan_timeline", "delete_box", "undo", "render"].map(|name| json!({"name": name})).into();
         make(&api, &project, json!({"name": "chat", "exact": true, "kind": "text", "tool": tool, "fields": {"system": "Be brief.", "tools": {"functions": functions}}})).await;
         Self::open(root, api, project, Model::new(limit)).await
     }
@@ -932,6 +934,58 @@ fn a_picture_the_model_no_longer_sees_is_named() {
         let opening = chat.model.heard().pop().unwrap().messages()[0].clone();
         assert!(words(&opening["text"]).contains("can't see any more, though the person can: [file 1] is an image called sky."), "{opening}");
         assert_eq!(opening["text"]["references"], json!([]));
+        chat.down().await;
+    });
+}
+
+/// A summary shows a picture whose box is deleted for good since. The chat got too long for one reading: it's summed up in parts, and no part, nor what
+/// comes after, is sent the picture. The next summary is told that it was deleted.
+#[test]
+fn a_chat_with_a_deleted_picture_is_still_summed_up() {
+    deep(async {
+        let chat = Chat::new(LARGE, 40_000).await;
+        let folder = &chat.project.folder;
+        let bytes = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==").unwrap();
+        let path = chat.root.path().join("sky.png");
+        std::fs::write(&path, &bytes).unwrap();
+        let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        let kept = folder.take_held(&path, &sha256).unwrap();
+        super::element(&chat.project, &chat.project.id, "sky", None, None, kept, true, BTreeMap::new(), &BTreeMap::new()).unwrap();
+        *chat.model.target.lock().unwrap() = Some(12_000);
+        chat.asks(&filler("Look at <sky>. My boat is called FACT-marigold and is moored at FACT-berth-14.")).await;
+        let mut n = 0;
+        // Until a question goes on from a summary: one that's there is only used once all of it doesn't fit.
+        while chat.shown("chat").await.pop().unwrap().3.is_none() {
+            n += 1;
+            assert!(n < 40, "{} summaries", chat.model.summaries());
+            chat.asks(&filler(&format!("Point {n}."))).await;
+        }
+        *chat.model.target.lock().unwrap() = None;
+        folder.update_lock(|lock| {
+            let turns = lock.asset_mut("chat", "text").versions.iter_mut().rev().filter_map(|version| version.turn.as_mut());
+            let summary = turns.filter_map(|turn| turn.summed.as_mut()).map(|summed| &mut summed.summary).next().expect("it goes on from its summary");
+            summary.text += " [file 1] shows the sky.";
+            summary.files = vec![crate::compaction::File { n: 1, kind: "image".into(), sha256: sha256.clone(), name: "sky".into() }];
+            summary.unseen.clear();
+        }).unwrap();
+        for more in 1..=8 { chat.asks(&filler(&format!("Point {}.", n + more))).await; }
+        assert!(json!(chat.model.heard().last().unwrap().messages()).to_string().contains(&sha256), "until then it's shown");
+
+        assert!(chat.http.delete(format!("{}/assets/sky", chat.at)).send().await.unwrap().status().is_success());
+        super::purge::purge(folder, super::now_ms() + super::purge::window_ms() + 1).unwrap();
+        let (before, summaries) = (chat.model.heard().len(), chat.model.summaries());
+        *chat.model.card.lock().unwrap() = Some(4_096);
+        // Its next summaries name the picture still, which would take it along.
+        *chat.model.adds.lock().unwrap() = " [file 1] shows the sky.";
+        for _ in 0..2 {
+            chat.asks("RECALL").await;
+            let (_, _, answer, _, failure) = chat.shown("chat").await.pop().unwrap();
+            assert_eq!((answer.as_str(), failure), (FACTS, None));
+        }
+        assert!(chat.model.summaries() > summaries + 1, "in parts");
+        let since: Vec<String> = chat.model.heard()[before..].iter().map(|heard| json!(heard.all()).to_string()).collect();
+        assert!(since.iter().all(|said| !said.contains(&sha256)) && since.iter().any(|said| said.contains("[file 1: The picture was deleted.]")), "{since:?}");
+        assert!(chat.shown("chat").await.pop().unwrap().3.is_some());
         chat.down().await;
     });
 }

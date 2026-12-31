@@ -147,10 +147,7 @@ fn block_on<F: std::future::Future>(until: Option<Instant>, wait: F) -> Option<F
 
 /// `f`, which may wait, with this runtime worker's other tasks handed on first.
 fn off_the_workers<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
-        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
-        _ => f(),
-    }
+    crate::store::blocking(f)
 }
 
 trait MountHandle: Send {
@@ -1067,9 +1064,11 @@ pub(crate) fn nameable(dir: &FsPath) -> bool {
     there && !in_a_view(dir) && logical(dir).ancestors().all(unsealed)
 }
 
-/// Logical registered path of an unlocked mount, including any relative subpath.
+/// Logical registered path of an unlocked mount, including any relative subpath. The mount itself is its root to the letter: joined with
+/// nothing, it would end in a slash, and be another one wherever a path is read as text.
 pub(crate) fn logical(path: &FsPath) -> PathBuf {
     for (view, root) in ROOTS.lock().expect("vault roots").iter() {
+        if path == view { return root.clone(); }
         if let Ok(rest) = path.strip_prefix(view) { return root.join(rest); }
     }
     path.to_owned()
@@ -1098,6 +1097,11 @@ pub(super) fn keeps_index(root: &FsPath) -> bool {
     let guarded = guarded(root);
     let converting = CONVERTING.lock().expect("vault conversions");
     converting.contains(&guarded) || receipt_path(root).is_file() || super::Folder::is_project(root) || encrypted(root)
+}
+
+/// Whether nothing of a project is at `root`, and that is sure: what can't be looked at may be there.
+pub(super) fn holds_none(root: &FsPath) -> bool {
+    [root.join(super::db::DB), root.join(KEYBAG_FILE), receipt_path(root)].iter().all(|path| path.try_exists().is_ok_and(|there| !there))
 }
 
 /// A key-holding work lease can drain already-authorized work while the viewing session is locking.
@@ -1918,8 +1922,46 @@ fn mounted(session: &Session) -> bool {
     })
 }
 
+/// How long an encrypted project stays open. An open one's change only by somebody naming others: whatever opens it once more while it's
+/// open (its passphrase entered again, a mount that died, another key) goes on with its own ([`Times::of`]).
+#[derive(Clone, Copy)]
+struct Times {
+    idle: u64,
+    maximum: u64,
+    /// Since when `maximum` counts. None: from its opening now.
+    began_ms: Option<i64>,
+}
+
+impl Times {
+    /// Those `ask` names, else those of its `session`, else the usual ones. An unnamed maximum counts on while the session is open.
+    fn of(session: Option<&Session>, ask: &VaultAsk) -> Self {
+        Self {
+            idle: ask.idle_timeout_s.or(session.map(|session| session.idle)).unwrap_or(DEFAULT_IDLE),
+            maximum: ask.max_duration_s.or(session.map(|session| session.maximum)).unwrap_or(0),
+            began_ms: session.filter(|session| ask.max_duration_s.is_none() && !session.closing && !expired(session)).map(|session| session.began_ms),
+        }
+    }
+
+    /// Its maximum has passed.
+    fn over(&self) -> bool {
+        self.maximum > 0 && self.began_ms.is_some_and(|began| began.saturating_add(milliseconds(self.maximum)) <= super::now_ms())
+    }
+
+    fn timer(&self, now_ms: i64) -> SessionTimer {
+        SessionTimer::restore(
+            SessionPolicy { idle_seconds: (self.idle > 0).then_some(self.idle), maximum_seconds: (self.maximum > 0).then_some(self.maximum) },
+            ms_to_system_time(self.began_ms.unwrap_or(now_ms)),
+            ms_to_system_time(now_ms),
+        )
+    }
+}
+
+/// A new project's.
+const NEW: Times = Times { idle: DEFAULT_IDLE, maximum: 0, began_ms: None };
+
+#[cfg(test)]
 fn timer(idle: u64, maximum: u64) -> SessionTimer {
-    SessionTimer::new(SessionPolicy { idle_seconds: (idle > 0).then_some(idle), maximum_seconds: (maximum > 0).then_some(maximum) })
+    Times { idle, maximum, began_ms: None }.timer(super::now_ms())
 }
 
 /// Zeroizes any remaining `passphrase` or `recovery_secret` in a `VaultAsk` on drop by moving
@@ -2222,7 +2264,7 @@ fn opened_as_itself(api: &Arc<Api>, root: &FsPath) -> Result<Arc<super::Project>
     Ok(opened)
 }
 
-fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &VaultAsk) -> Result<(), Error> {
+fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, times: Times) -> Result<(), Error> {
     stay_in_ram();
     // With no session of it here, a view under it is a dead Calcifer's: one killed, whose service manager ended its supervisor with it
     // (systemd's KillMode), left mounted with no provider. Detached now, it outlives no later stop (e2e 44118022499). Open files that a
@@ -2240,10 +2282,9 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     let ctl_token = Zeroizing::new(format!("{}{}", fresh(), fresh()));
     let socket_path = project_mount::control_socket_path(&mounts_dir, &mount_nonce).map_err(provider)?;
     let record_path = mounts_dir.join(format!("{mount_nonce}.json"));
-    let began_ms = super::now_ms();
-    let active_ms = began_ms;
-    let idle = ask.idle_timeout_s.unwrap_or(DEFAULT_IDLE);
-    let maximum = ask.max_duration_s.unwrap_or(0);
+    let active_ms = super::now_ms();
+    let Times { idle, maximum, .. } = times;
+    let began_ms = times.began_ms.unwrap_or(active_ms);
     let idle_deadline_ms = (idle > 0).then(|| active_ms.saturating_add(milliseconds(idle)));
     let hard_deadline_ms = (maximum > 0).then(|| began_ms.saturating_add(milliseconds(maximum)));
     let session_control = SessionControl {
@@ -2293,7 +2334,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
         keybag,
         idle,
         maximum,
-        timer: timer(idle, maximum),
+        timer: times.timer(active_ms),
         active_ms,
         began_ms,
         closing: false,
@@ -2930,21 +2971,22 @@ fn settle_unanswered(api: &Arc<Api>, root: &FsPath, transition: Option<&ProjectT
     if !api.calcifer.unsettled_on(&id, "local").map_err(refused("run_cancel", "the project's work could not be read"))? || answers() {
         return Ok(false);
     }
-    api.calcifer.cancel_unanswered_for_lock(&id, "local").map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
+    api.calcifer.cancel_unanswered_for_lock(&id, "local", |_| true).map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
     Ok(true)
 }
 
 /// A lock's runs that haven't settled yet settle here as canceled: the view waits for no machine. Another machine hears of it as its
 /// scope is locked there, or closes the project by itself (`Machines::lock_project_scopes`); `local` is owed it, as one that doesn't
-/// answer.
-fn settle_here(api: &Arc<Api>, root: &FsPath) -> Result<(), Error> {
+/// answer. `ahead`: only its rewrites made ahead that stand in line.
+fn settle_here(api: &Arc<Api>, root: &FsPath, ahead: bool) -> Result<(), Error> {
+    let which = |row: &crate::store::RunRow| !ahead || api.calcifer.rewrite_in_line(row);
     let Some(id) = project_id(root).filter(|_| encrypted(root)) else { return Ok(()) };
-    let mut going = api.calcifer.unsettled_by_machine(&id).map_err(refused("run_cancel", "the project's work could not be read"))?;
+    let mut going = api.calcifer.unsettled_by_machine(&id, which).map_err(refused("run_cancel", "the project's work could not be read"))?;
     // Only Linux says whose file is open in the view, so elsewhere it isn't taken from under a run here.
     if !cfg!(target_os = "linux") { going.remove("local"); }
     for (machine, runs) in going {
-        if let Some(session) = held(root) { entered(&session).let_go.insert(api.calcifer.machine_name_now(&machine), runs); }
-        api.calcifer.cancel_unanswered_for_lock(&id, &machine).map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
+        if let Some(session) = held(root) { entered(&session).let_go.entry(api.calcifer.machine_name_now(&machine)).or_default().extend(runs); }
+        api.calcifer.cancel_unanswered_for_lock(&id, &machine, which).map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
     }
     Ok(())
 }
@@ -2965,7 +3007,7 @@ fn tried_again<T>(work: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
 fn end_unrecorded(api: &Arc<Api>, root: &FsPath) -> (Vec<u64>, Option<String>) {
     let Some(id) = project_id(root).or_else(|| plain_project_id(root)) else { return (vec![], None) };
     // One that doesn't answer now hears of it as its scope is locked there.
-    if let (Ok(going), Some(session)) = (api.calcifer.unsettled_by_machine(&id), held(root)) {
+    if let (Ok(going), Some(session)) = (api.calcifer.unsettled_by_machine(&id, |_| true), held(root)) {
         let going = going.into_iter().map(|(machine, runs)| (api.calcifer.machine_name_now(&machine), runs));
         entered(&session).let_go.extend(going);
     }
@@ -3330,9 +3372,16 @@ fn end_if_gone(api: &Api, root: &FsPath) -> bool {
         api.projects.open.lock().expect("projects lock").remove(&project.id);
         crate::events::project_closed(&project.id);
     }
-    // Its index row and local's records of it go at once, as for any project whose folder is gone (cl-1031).
-    if let Err(e) = super::let_go(api, &[(id.clone(), root.to_owned())]) {
-        tracing::warn!("a project whose folder is gone stays in the index until the next start: {e}");
+    // What is known of it as an open one goes at once. Its folder stays in the index, unless it's gone for good (`seen`).
+    let store = api.calcifer.store();
+    match store.known_project(&id) {
+        Ok(Some(entry)) if entry.path == root && entry.seen.look(root) != super::seen::Look::Gone => {
+            if let Err(e) = store.project_locked(&id, root) { tracing::warn!("a locked project may still be listed as open: {e}"); }
+            super::went(api, std::slice::from_ref(&id));
+        }
+        _ => if let Err(e) = super::let_go(api, &[(id.clone(), root.to_owned())]) {
+            tracing::warn!("a project whose folder is gone stays in the index until the next start: {e}");
+        }
     }
     LOCK_NEXT.lock().expect("lock next").remove(root);
     forget_said(root);
@@ -3643,10 +3692,15 @@ fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
         // A run its machine hasn't begun doesn't keep it open past its deadline (cl-1082): it ends before anything else, before a queued
         // run can begin. An explicit lock (closing) has ended the project's runs its own way.
         let clocked = unanswered || held(root).is_some_and(|session| { let session = entered(&session); !session.closing && expired(&session) });
-        if let Some(id) = project_id(root).filter(|_| clocked)
-            && let Err(failure) = api.calcifer.end_unstarted(&id).map_err(refused("run_cancel", "the project's runs not begun could not be ended"))
-        {
-            lock_failed(root, &failure);
+        let id = project_id(root).filter(|_| clocked);
+        // So do its rewrites made ahead that stand in line, as an explicit lock ends a render: their machine is asked first, and hears of
+        // those it didn't answer for as its scope is locked there (cl-1855).
+        if let Some(id) = id {
+            let ended = api.calcifer.end_unstarted(&id).map_err(refused("run_cancel", "the project's runs not begun could not be ended"));
+            api.enhancer.cancel_project(&id);
+            let none_waits = || api.calcifer.unsettled_by_machine(&id, |row| api.calcifer.rewrite_in_line(row)).is_ok_and(|waits| waits.is_empty());
+            let settled = ended.and_then(|_| if stirred_until(Instant::now() + LOCK_SETTLE, none_waits) { Ok(()) } else { settle_here(api, root, true) });
+            if let Err(failure) = settled { lock_failed(root, &failure); }
         }
         // Its runs on a local that doesn't answer settle here, before its gate, as an explicit lock's do (cl-1064): a client following one
         // holds the gate until it settles, and it settles only when the lock gives up on local.
@@ -3853,7 +3907,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         if !ended.is_empty() {
             progress.phase("ending its runs");
             if !stirred_until(Instant::now() + LOCK_SETTLE, || runs_settled(api, root))
-                && let Err(why) = tried_again(|| settle_here(api, root))
+                && let Err(why) = tried_again(|| settle_here(api, root, false))
             {
                 return locks_all_the_same(why);
             }
@@ -4037,13 +4091,7 @@ pub(super) fn open_cloned_mount(
 ) -> Result<(), Error> {
     let _operation = operating(root);
     let _access = transition(api, root, Closing::Stays, Instant::now() + LOCK_DRAIN)?;
-    mount(api, root, keybag, secret, &VaultAsk {
-        action: "unlock".into(),
-        passphrase: None,
-        recovery_secret: None,
-        idle_timeout_s: None,
-        max_duration_s: None,
-    })
+    mount(api, root, keybag, secret, NEW)
 }
 
 /// Initialize the first database through encrypted storage. There is no plaintext source to convert or preserve.
@@ -4074,9 +4122,7 @@ pub(super) fn create_new(api: &Api, root: &FsPath, id: &str, name: &str, written
         retire_runtime(&runtime)?;
         initialized?;
         platform::durable::sync_dir(root).map_err(provider)?;
-        let ask = VaultAsk { action: "encrypt".into(), passphrase: None, recovery_secret: None,
-            idle_timeout_s: None, max_duration_s: None };
-        mount(api, root, created.keybag, created.secret, &ask)
+        mount(api, root, created.keybag, created.secret, NEW)
     })();
     outcome.map_err(|why| {
         let next = if root.join(KEYBAG_FILE).is_file() { "Keep its backing, keybag and passphrase. Setup is unfinished; inspect the retained storage before retrying in a new empty directory." }
@@ -4131,7 +4177,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             api.machines.joined().and_then(|joined| crate::elsewhere::note(&store, &joined, |name| api.calcifer.machine_name_now(name)))
                 .map_err(|_| error("project_journal", "the project journal could not be written"))?;
             drop(store);
-            unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition).inspect_err(|_| undo(root))?;
+            unfinished = convert(api, root, created.keybag, created.secret, Times::of(None, ask), progress, transition).inspect_err(|_| undo(root))?;
             stale_copies = copies;
             drop(project);
             // Pages that show it go on as an encrypted project's.
@@ -4146,6 +4192,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             drop(took);
             if let Some(session) = held(root) {
                 let mut session = entered(&session);
+                let times = Times::of(Some(&session), ask);
                 if session.mount.is_mounted().map_err(provider)? {
                     if session.keybag.info().key_id != keybag.info().key_id { return Err(error("vault_key", "the active keybag was replaced; close this mount before recovery")); }
                     let worker_scope = ProjectWorkerScope::derive(&secret);
@@ -4162,13 +4209,23 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     session.let_go.clear();
                     revoke(&session.readable);
                     session.readable = Arc::new(AtomicBool::new(true));
-                    session.began_ms = super::now_ms(); session.active_ms = session.began_ms;
-                    session.idle = ask.idle_timeout_s.unwrap_or(DEFAULT_IDLE); session.maximum = ask.max_duration_s.unwrap_or(0);
-                    session.timer = timer(session.idle, session.maximum);
-                    let (idle_dl, hard_dl) = session_deadlines(&session);
-                    let _ = session.mount.reauth(session.idle, idle_dl, hard_dl);
-                    session.last_touch = Some((Instant::now(), 0, idle_dl, hard_dl));
-                    let _ = persist_mount_record(root, &session, false);
+                    session.active_ms = super::now_ms();
+                    if times.began_ms.is_some() && session.timer.activity() {
+                        if times.idle != session.idle {
+                            session.idle = times.idle;
+                            session.timer.set_idle((times.idle > 0).then_some(times.idle));
+                            let _ = session.mount.reauth(times.idle, None, None);
+                        }
+                        // `reauth` says that nothing works, so its limits come with what holds it: work may, past its maximum.
+                        sync_supervisor(root, &mut session, true);
+                    } else {
+                        (session.idle, session.maximum, session.began_ms) = (times.idle, times.maximum, session.active_ms);
+                        session.timer = Times { began_ms: None, ..times }.timer(session.active_ms);
+                        let (idle_dl, hard_dl) = session_deadlines(&session);
+                        let _ = session.mount.reauth(session.idle, idle_dl, hard_dl);
+                        session.last_touch = Some((Instant::now(), 0, idle_dl, hard_dl));
+                        let _ = persist_mount_record(root, &session, false);
+                    }
                     drop(session);
                     LOCK_NEXT.lock().expect("lock next").remove(root);
                     HOLDING.lock().expect("vault holders").remove(root);
@@ -4183,11 +4240,12 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     SESSIONS.lock().expect("vault sessions").remove(root);
                     LOCK_NEXT.lock().expect("lock next").remove(root);
                     HOLDING.lock().expect("vault holders").remove(root);
-                    mount(api, root, keybag, secret, ask)?;
+                    // Past its maximum only work held it, which its mount took along: it's opened anew.
+                    mount(api, root, keybag, secret, if times.over() { Times { began_ms: None, ..times } } else { times })?;
                 }
             } else {
                 keep_newer(api, root, &keybag, &secret, progress)?;
-                if encrypted(root) { mount(api, root, keybag, secret, ask)?; }
+                if encrypted(root) { mount(api, root, keybag, secret, Times::of(None, ask))?; }
             }
             // Verify the durable cutover before opening/migrating its SQLite
             // contents, whose legitimate writes would change the copied hash.
@@ -4233,12 +4291,17 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         "decrypt" => decrypt(api, root, progress, transition)?,
         "rotate" => {
             let session = held(root).ok_or_else(|| locked(root))?;
-            let (created, copies) = {
+            let ((created, copies), times) = {
                 let session = entered(&session);
-                super::vault_sync::new_generation(session.mount.view(), &session.keybag, new_passphrase(ask)?)?
+                (super::vault_sync::new_generation(session.mount.view(), &session.keybag, new_passphrase(ask)?)?, Times::of(Some(&session), ask))
             };
+            let id = created.keybag.info().project_id;
             recovery_secret = Some(created.recovery_secret.expose().to_owned());
-            unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition).inspect_err(|_| undo(root))?;
+            unfinished = convert(api, root, created.keybag, created.secret, times, progress, transition).inspect_err(|_| undo(root))?;
+            if held(root).is_none() {
+                unfinished.get_or_insert_with(|| "The project has its new key. It's locked now, as the time it was to stay open has passed meanwhile.".into());
+                crate::events::project_vault(&id, &status(root).state);
+            }
             stale_copies = copies;
         }
         _ => return Err(Error::new(Kind::Usage, "vault_action", "unknown local vault action")),
@@ -4353,10 +4416,13 @@ fn at_work(api: &Arc<Api>, root: &FsPath) -> Option<Work> {
     };
     // A run its machine began holds both clocks (owner 11-11: "runs count as activity"), and so does a driver whose run did: one
     // settling or handing on its outputs (cl-1060).
-    if !here.is_empty() || sent.len() > unstarted.len() { return running("runs not settled", true); }
-    let driven = api.calcifer.driven_into(&project.id);
+    // A rewrite made ahead that only stands in line holds neither: nobody asked for it, and the films before it may take hours (cl-1855).
+    let counts = |id: &crate::RunId| !store.run(id.as_str()).ok().flatten().is_some_and(|row| api.calcifer.rewrite_in_line(&row));
+    let sent: Vec<_> = sent.into_iter().filter(counts).collect();
+    if !here.is_empty() || sent.iter().any(|id| !unstarted.contains(id)) { return running("runs not settled", true); }
+    let driven: Vec<_> = api.calcifer.driven_into(&project.id).into_iter().filter(counts).collect();
     if driven.iter().any(|id| !unstarted.contains(id)) { return running("a run not yet settled", false); }
-    if !unstarted.is_empty() || !driven.is_empty() || following || submitting { waiting } else { None }
+    if !sent.is_empty() || !driven.is_empty() || following || submitting { waiting } else { None }
 }
 
 /// A sweeper's reason, said at most every 10 seconds per project: a test's diagnostics name what kept a vault open.
@@ -4973,7 +5039,7 @@ pub(super) fn recover_conversion(root: &FsPath) -> Result<(), Error> {
 }
 
 pub(super) fn recover_opening(root: &FsPath) -> Result<(), Error> {
-    if !exists(&receipt_path(root))? && !stray_parts(root).iter().any(|part| holds_files(part).unwrap_or(false)) { return Ok(()); }
+    if !exists(&receipt_path(root))? && !stray_parts(root).iter().any(|part| holds_files(part).unwrap_or(true)) { return Ok(()); }
     recover(root, true)
 }
 
@@ -5023,13 +5089,17 @@ fn recover_under_guards(root: &FsPath, opening: bool) -> Result<(), Error> {
 /// Moves the [`stray_parts`] out beside the project. One that can't be moved stays, and the project's status names it.
 fn parts_out(root: &FsPath) -> Result<(), Error> {
     for part in stray_parts(root) {
-        if !holds_files(&part).unwrap_or(true) { continue; }
-        match put_aside(root, &part, &[], true) {
-            Err(why) if ["vault_runtime", "vault_cleanup_pending"].contains(&&*why.code) => once(root, "part", &why.code, || format!("a project: a part of it stays in its folder: {}", why.code)),
-            moved => moved?,
-        }
+        if holds_files(&part).unwrap_or(true) { part_out(root, &part, &[])?; }
     }
     Ok(())
+}
+
+/// [`put_aside`] of a part that the project is whole without: it stays if it can't be moved, and keeps nobody out.
+fn part_out(root: &FsPath, part: &FsPath, files: &[(PathBuf, [u8; 32])]) -> Result<(), Error> {
+    match put_aside(root, part, files, true) {
+        Err(why) if ["vault_runtime", "vault_cleanup_pending", "vault_io", "vault_provider"].contains(&&*why.code) => { once(root, "part", &why.code, || format!("a project: a part of it stays in its folder: {}", why.code)); Ok(()) }
+        moved => moved,
+    }
 }
 
 fn finish_conversion(root: &FsPath) -> Result<(), Error> {
@@ -5183,7 +5253,7 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
     }
     record.settled = Some(side);
     save_conversion(&record)?;
-    move_children(&homes[side], &root, &[homes[side].join(RUNTIME_DIR), homes[side].join(TWICE)])?;
+    move_children(&homes[side], &root, &[vec![homes[side].join(RUNTIME_DIR), homes[side].join(TWICE)], leaving(&homes[side])?].concat())?;
     platform::durable::sync_dir(&root).map_err(provider)?;
     put_aside(&root, &homes[side], &[], true)?;
     if side == 1 && (checked || !decrypts) {
@@ -5200,7 +5270,7 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
         // Empty if this was stopped once that was out.
         if holds_files(&homes[0])? { set_aside(&root, &homes[0], |path, id| KeptCopy { older: true, ..KeptCopy::new(path, id, false, false) })?; }
         else { remove_folders(&homes[0])?; }
-    } else if side == 0 && checked && !switched { remove_stage(&homes[1])?; } else { put_aside(&root, &homes[1 - side], &lists[1 - side], true)?; }
+    } else if side == 0 && checked && !switched { remove_stage(&homes[1])?; } else { part_out(&root, &homes[1 - side], &lists[1 - side])?; }
     if let Some(plain) = record.plain.as_ref().filter(|_| side == 1) { crate::private_io::descriptor_for_mounted(&root, &plain.project_id, plain.generation)?; }
     clear_conversion(&record)?;
     Ok(None)
@@ -5477,7 +5547,10 @@ fn holds_files(at: &FsPath) -> Result<bool, Error> {
 /// was copied with go on their own.
 fn put_aside(root: &FsPath, from: &FsPath, files: &[(PathBuf, [u8; 32])], part: bool) -> Result<(), Error> {
     if !exists(from)? { return Ok(()); }
+    // Unseen it isn't called encrypted: it stays, and the status names it.
+    let views = leaving(from).or_else(|_| { directory_id(from)?; platform::durable::set_mode(from, 0o700).map_err(provider)?; leaving(from) }).map_err(|why| error("vault_cleanup_pending", format!("Cozy can't look into {}: {}", from.display(), why.message)))?;
     retire_views(from, |view| set_aside(root, view, KeptCopy::opened))?;
+    for view in views { set_aside(root, &view, KeptCopy::opened)?; }
     if let Some(base) = runtime_base(from)? {
         fs::remove_file(base.join("owner")).map_err(io)?;
         // A view still served, or one that's owed, keeps it.
@@ -5493,7 +5566,8 @@ fn put_aside(root: &FsPath, from: &FsPath, files: &[(PathBuf, [u8; 32])], part: 
 fn set_aside(root: &FsPath, from: &FsPath, copy: impl Fn(PathBuf, [u64; 2]) -> KeptCopy) -> Result<(), Error> {
     let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else { return Err(error("vault_root", "project has no parent")) };
     let mut copy = copy(PathBuf::new(), directory_id(from)?);
-    platform::durable::protect_own_dir(from).map_err(provider)?;
+    // One of a view goes out all the same: inside, nobody would be told of it.
+    platform::durable::protect_own_dir(from).map_err(provider).or_else(|why| if copy.opened { Ok(()) } else { Err(why) })?;
     // As a lock leaves it.
     if copy.opened && fs::symlink_metadata(from.join(REMOTE_SCOPE_DIR)).is_ok_and(|meta| meta.is_dir()) { remove_remote_scope(from); }
     let kind = if copy.unencrypted { "unencrypted" } else if copy.part || copy.older { "encrypted" } else { "old-keys" };
@@ -5506,7 +5580,7 @@ fn set_aside(root: &FsPath, from: &FsPath, copy: impl Fn(PathBuf, [u64; 2]) -> K
     copy.of = Some(directory_id(root)?);
     let aside = copy.path.clone();
     // First, so that no stop and no lost reply leaves a copy the person isn't told of.
-    let mut copies = kept(root);
+    let mut copies = recorded(root)?;
     copies.retain(|copy| !copy.gone(root));
     copies.push(copy);
     keep(root, &copies)?;
@@ -5603,9 +5677,20 @@ impl KeptCopy {
     }
 }
 
-fn kept(root: &FsPath) -> Vec<KeptCopy> {
-    let records: Vec<serde_json::Value> = read_record(&root.join(KEPT_COPIES)).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-    records.into_iter().filter_map(|record| serde_json::from_value(record).ok()).filter(KeptCopy::sound).collect()
+/// To be shown: none if the record can't be read.
+fn kept(root: &FsPath) -> Vec<KeptCopy> { recorded(root).unwrap_or_default() }
+
+/// To be written again: a record that can't be read is an error, or it would be replaced by one that lacks what it says.
+fn recorded(root: &FsPath) -> Result<Vec<KeptCopy>, Error> {
+    let path = root.join(KEPT_COPIES);
+    let bytes = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => fs::read(&path).map_err(io)?,
+        Ok(_) => return Ok(vec![]),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(why) => return Err(io(why)),
+    };
+    let records: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap_or_default();
+    Ok(records.into_iter().filter_map(|record| serde_json::from_value(record).ok()).filter(KeptCopy::sound).collect())
 }
 
 fn keep(root: &FsPath, copies: &[KeptCopy]) -> Result<(), Error> {
@@ -5623,7 +5708,7 @@ const COPIED_PART: &str = "part of an earlier storage change";
 
 /// Marks the copies somebody has opened as projects of their own since: they're in use, unencrypted, and nothing Cozy left there.
 fn mark_own_projects(api: &Api, root: &FsPath) -> Result<(), Error> {
-    let (mut copies, mut changed) = (kept(root), false);
+    let (mut copies, mut changed) = (recorded(root)?, false);
     for copy in &mut copies {
         let own = is_own(api, root, copy)?;
         changed |= std::mem::replace(&mut copy.own, own) != own;
@@ -5645,7 +5730,7 @@ fn is_own(api: &Api, root: &FsPath, copy: &KeptCopy) -> Result<bool, Error> {
 fn take_in(api: &Api, root: &FsPath, progress: &mut Progress) -> Result<(), Error> {
     mark_own_projects(api, root)?;
     let view = work_view(root)?;
-    let (mut copies, mut at) = (kept(root), 0);
+    let (mut copies, mut at) = (recorded(root)?, 0);
     while at < copies.len() {
         if let Some(from) = copies[at].to_take_in(root) {
             progress.phase("copying");
@@ -5675,7 +5760,7 @@ fn stay_open(root: &FsPath) {
 /// without what can't go in, and the lock's answer names that ([`readable_beside`]).
 fn take_in_before_lock(api: &Api, root: &FsPath, progress: &mut Progress) {
     let took = copied_open(root).iter().try_for_each(|view| set_aside(root, view, KeptCopy::opened))
-        .and_then(|()| stray_parts(root).iter().filter(|part| readable_part(part)).try_for_each(|part| put_aside(root, part, &[], true)))
+        .and_then(|()| stray_parts(root).iter().filter(|part| readable_part(part)).try_for_each(|part| part_out(root, part, &[])))
         .and_then(|()| take_in(api, root, progress));
     if let Err(why) = took { not_in_yet(root, &why); }
 }
@@ -5839,9 +5924,20 @@ fn copied_open(root: &FsPath) -> Vec<PathBuf> {
     fs::read_dir(root.join(RUNTIME_DIR)).into_iter().flatten().flatten().filter_map(|runtime| copied_view(&runtime.path())).collect()
 }
 
+/// Whether `part` says that what's in it needs its keys.
+fn sealed(part: &FsPath) -> bool { part.join(BACKING).exists() || part.join(KEYBAG_FILE).exists() }
+
+/// What was copied of a view, on its way out with its stage ([`take_down`]).
+const LEAVING: &str = ".vault-view-";
+
+/// The folders of that in `part`, but for empty ones.
+fn leaving(part: &FsPath) -> Result<Vec<PathBuf>, Error> {
+    let entries = fs::read_dir(part).and_then(Iterator::collect::<std::io::Result<Vec<_>>>).map_err(io)?;
+    Ok(entries.into_iter().filter(|entry| entry.file_name().to_string_lossy().starts_with(LEAVING) && entry.file_type().is_ok_and(|kind| kind.is_dir()) && !emptied(&entry.path()).unwrap_or(false)).map(|entry| entry.path()).collect())
+}
+
 fn readable_part(part: &FsPath) -> bool {
-    let sealed = part.join(BACKING).exists() || part.join(KEYBAG_FILE).exists();
-    (!sealed || !copied_open(part).is_empty()) && holds_files(part).unwrap_or(true)
+    (!sealed(part) || !copied_open(part).is_empty() || leaving(part).map_or(true, |views| !views.is_empty())) && holds_files(part).unwrap_or(true)
 }
 
 /// What in the project's folder came with a copy of it and needs no keys, and what it is.
@@ -5904,9 +6000,11 @@ pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
     let copies = kept(root);
     // Its record goes once it has. While a storage change is going, a copy is recorded before it's there.
     if copies.iter().any(|copy| copy.gone(root)) && let Some(_operation) = operating_now(root) && !receipt_path(root).exists() {
-        let mut copies = kept(root);
-        copies.retain(|copy| !copy.gone(root));
-        if let Err(why) = keep(root, &copies) { once(root, "kept", &why.code, || format!("a project: copies of its files stay in its place: {}", why.code)); }
+        let written = recorded(root).and_then(|mut copies| {
+            copies.retain(|copy| !copy.gone(root));
+            keep(root, &copies)
+        });
+        if let Err(why) = written { once(root, "kept", &why.code, || format!("a project: copies of its files stay in its place: {}", why.code)); }
     }
     let inside = leftover(root).map(|record| {
         let unreadable = || work_view(root).is_ok_and(|view| super::kept_identity(&view).map(|(id, _)| id) != project_id(root));
@@ -6017,13 +6115,17 @@ fn undeleted(folder: &FsPath, why: impl std::fmt::Display) -> Error {
     error("vault_cleanup_pending", format!("the folder {} couldn't be deleted{readable}: {}. The project holds everything in it, so delete it yourself", folder.display(), why.trim_end_matches('.')))
 }
 
-/// Deletes `folder` of Cozy's own, also with a read-only one in it: a project's keep their modes.
+/// Deletes `folder` of Cozy's own, also with a read-only one in it: a project's keep their modes. If a part stays of one that was encrypted,
+/// it still says so: [`readable_part`] would take that part for files that need no keys (cl-1930).
 fn delete(folder: &FsPath) -> std::io::Result<()> {
-    match fs::remove_dir_all(folder) {
+    let was_sealed = sealed(folder);
+    let deleted = match fs::remove_dir_all(folder) {
         #[cfg(unix)]
-        Err(why) if why.kind() == std::io::ErrorKind::PermissionDenied => { open_up(folder)?; fs::remove_dir_all(folder) }
+        Err(why) if why.kind() == std::io::ErrorKind::PermissionDenied => open_up(folder).and_then(|()| fs::remove_dir_all(folder)),
         deleted => deleted,
-    }
+    };
+    if was_sealed && deleted.is_err() && !sealed(folder) && !emptied(folder).unwrap_or(true) { let _ = fs::create_dir(folder.join(BACKING)); }
+    deleted
 }
 
 /// Lets this user write in each folder of `folder`, which goes. It follows no link.
@@ -6045,7 +6147,7 @@ fn open_up(folder: &FsPath) -> std::io::Result<()> {
 
 fn take_down(staged: &FsPath) -> Result<(), Error> {
     // What was copied of a stage's view goes with the stage: never by its own path, which a view still mounted would refuse.
-    retire_views(staged, |view| fs::rename(view, staged.join(fresh())).map_err(io))?;
+    retire_views(staged, |view| fs::rename(view, staged.join(format!("{LEAVING}{}", fresh()))).map_err(io))?;
     delete(staged).map_err(io)
 }
 
@@ -6280,7 +6382,7 @@ fn changed_but(why: &Error) -> String {
 }
 
 /// The project's storage replaced by a copy under `keybag`'s keys, answering as [`switched`] does.
-fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &VaultAsk, progress: &mut Progress, transition: &ProjectTransition) -> Result<Option<String>, Error> {
+fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret, times: Times, progress: &mut Progress, transition: &ProjectTransition) -> Result<Option<String>, Error> {
     let source = view(root)?;
     // A child project has its own activity, connections and transition gate. Never move/delete
     // its live storage as an incidental part of converting its parent.
@@ -6373,8 +6475,11 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     progress.phase("committing");
     switched(&receipt, || {
         // The source is still intact if reopening fails. It is never deleted before the verified switch.
-        progress.phase("opening");
-        mount(api, root, keybag, secret, ask)?;
+        // Its maximum passed meanwhile: it ends locked, as it would have without the change.
+        if !times.over() {
+            progress.phase("opening");
+            mount(api, root, keybag, secret, times)?;
+        }
         drop(_converting);
         progress.phase("cleaning_up");
         Ok(())

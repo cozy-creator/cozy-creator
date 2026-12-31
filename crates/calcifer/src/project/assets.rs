@@ -42,7 +42,7 @@ fn own_lines(name: &str) -> Error {
 }
 
 /// What `tool` makes, as the project last read it, else as reading it now says: none when it can't be read, which refuses nothing.
-async fn made_by(api: &Arc<Api>, folder: &folder::Folder, tool: &str) -> Option<String> {
+pub(super) async fn made_by(api: &Arc<Api>, folder: &folder::Folder, tool: &str) -> Option<String> {
     let plain = format::plain_tool(tool, folder);
     if tool::is_auto(&plain) {
         return None;
@@ -254,11 +254,7 @@ pub(super) async fn copy(
         let rows: BTreeMap<String, Option<api::calcifer::project::Card>> = pairs
             .iter()
             .filter_map(|(_, name, at)| {
-                let mut card = at.clone()?;
-                if let Some(target) = card.attached_to.as_deref() {
-                    card.attached_to = copies.get(&name_key(target)).cloned();
-                }
-                Some((name.clone(), Some(card)))
+                Some((name.clone(), Some(at.clone()?)))
             })
             .collect();
         if !rows.is_empty() {
@@ -280,7 +276,9 @@ pub(super) async fn copy(
                 // Versions of its own, a chat's still going on from each other.
                 let mut versions = held.versions;
                 let mut ids = BTreeMap::new();
+                // An upscale of a take that isn't copied, a deleted one, isn't either.
                 let mut films = held.films;
+                films.retain(|film| film.upscale_of.as_ref().is_none_or(|of| versions.iter().any(|take| take.id == of.take)));
                 for version in versions.iter_mut().chain(&mut films) {
                     let id = super::new_key();
                     let old = std::mem::replace(&mut version.id, id.clone());
@@ -288,6 +286,7 @@ pub(super) async fn copy(
                         ids.insert(old, id);
                     }
                 }
+                for version in versions.iter_mut().chain(&mut films) { version.beside_as(&ids); }
                 for turn in versions.iter_mut().filter_map(|version| version.turn.as_mut()) {
                     for named in turn.after.iter_mut().chain(turn.summed.iter_mut().chain(&mut turn.ahead).filter_map(|summed| summed.from.as_mut())) {
                         if let Some(id) = ids.get(named) {
@@ -296,7 +295,7 @@ pub(super) async fn copy(
                     }
                 }
                 take_ids.insert(key.clone(), ids);
-                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, films, discarded: vec![], unread: vec![], tried: None, failed: None, ..held });
+                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, films, discarded: vec![], unread: vec![], tried: None, failed: None, upscales_failed: Default::default(), ..held });
             }
         })?;
         // Remap timeline source pins to a copied source only when that old take ID maps uniquely in this batch.
@@ -471,10 +470,12 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                     let package = Host::new(&api).foreseen(&hub, &doc.target(i), &project.folder.dir, &on).await?;
                     let function = package.maker()?.map(|maker| maker.function).unwrap_or_default();
                     let callable = package.callable(&function).ok_or_else(|| Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {function}.", package.name)))?;
-                    let (fields, reserved, stand, title) = (doc.inputs_for(i, &callable), package.reserved(), &model.stand, package.title());
-                    // Missing/deleted references warn and still bind the call (Owner decision 2026-12-18);
-                    // bare `<self>` remains refused and is reported in `call_warnings`.
-                    let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[], enhanced: doc.enhanced_in_force(i, stand) };
+                    let (mut fields, reserved, stand, title) = (doc.inputs_for(i, &callable), package.reserved(), &model.stand, package.title());
+                    let enhanced = doc.enhanced_in_force(i, stand);
+                    if enhanced.is_none() {
+                        fields = doc.told_fields(i, fields);
+                    }
+                    let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[], enhanced };
                     let bound = binder::bind(&call)?;
                     let unused = bound.unused.iter().map(|unused| unused.line(&asset.name));
                     Ok::<_, Error>((bound.payload, bound.warnings.into_iter().chain(unused).collect::<Vec<String>>()))
@@ -550,6 +551,17 @@ pub(super) async fn patch(
         }).map_err(Refusal)?;
         if !fields.is_empty() {
             (patched.fields, patched.heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
+        }
+        let words = asked.tool.is_some() || fields.contains(format::PROMPT);
+        let settings = fields.iter().any(|field| !matches!(*field, format::ENHANCED | "starred"));
+        if (words || settings)
+            && let Ok(Some(slots)) = folder.reading_boxes(|written| written.get(&name).map(|held| super::draft_takes::slots_of(held, None)))
+        {
+            // New words are asked for as their person pauses or leaves them; nobody asks again for a setting.
+            match words {
+                true => slots.iter().for_each(|slot| drop(api.enhancer.cancel_box(&project.id, slot))),
+                false => slots.iter().for_each(|slot| super::vlm_routes::follow(&api, &project, &name, slot)),
+            }
         }
         Ok(Json(patched))
     }).await
@@ -908,11 +920,11 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, name)): Path<(
 pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &str) -> Result<AssetDeleted, Refusal> {
     let folder = &project.folder;
     let unknown = || Error::new(Kind::NotFound, "asset_unknown", format!("There's no box called {name} in this project.")).next("cozy status");
-    stop_at_machines(api, project, name);
+    if let Ok(lock) = folder.lock() { stop_at_machines(api, project, &lock, &|asset, _| name_key(asset) == name_key(name)); }
     let gone = folder.act(|| {
         // Its name and what it holds approved, from its box alone: a Doc of the whole project took a delete of one of 5,000 boxes 287 ms.
-        let held = folder.reading_boxes(|written| written.get(name).map(|held| (held.name.clone(), held.id.clone(), held.get("approved").cloned(), super::media_refs::of_box(held))))?;
-        let (name, box_id, approved, mut media) = held.ok_or_else(unknown)?;
+        let held = folder.reading_boxes(|written| written.get(name).map(|held| (held.name.clone(), held.id.clone(), held.get("approved").cloned(), super::media_refs::of_box(held), super::draft_takes::slots(held))))?;
+        let (name, box_id, approved, mut media, slots) = held.ok_or_else(unknown)?;
         // A photo taken out of it earlier goes with it too, or one that a take of it was made with.
         media.extend(super::history::past_files(folder, &box_id, &name));
         media.extend(folder.reading_lock(|lock| lock.asset(&name).into_iter().flat_map(folder::Asset::on_record).flat_map(super::media_refs::of_take).collect::<Vec<_>>())?);
@@ -929,12 +941,12 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
         let gone = AssetDeleted { name, at };
         // Its answer is kept with it, in its transaction (cl-885): an undo that puts a box back this way says its own after.
         super::keyed::answering(StatusCode::OK, &gone);
-        Ok(gone)
+        Ok((gone, slots))
     });
-    let gone = gone.map_err(Refusal)?;
+    let (gone, slots) = gone.map_err(Refusal)?;
+    slots.iter().for_each(|slot| drop(api.enhancer.cancel_box(&project.id, slot)));
     project.walker.lock().expect("walker lock").readings.values_mut().for_each(|reading| reading.moved(&gone.name));
     project.asked.notify_one();
-    super::draft_takes::boxes_moved(project);
     super::purge::deleted(&project.id, super::now_ms() + super::purge::window_ms());
     Ok(gone)
 }

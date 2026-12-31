@@ -1,27 +1,27 @@
-import { createContext, type Dispatch, type DragEvent, type PointerEvent, type ReactNode, type SetStateAction, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
-import { createPortal } from "react-dom"
-import type { ToolField } from "../api/calcifer"
+import { createContext, type Dispatch, type DragEvent, type PointerEvent, type ReactNode, type SetStateAction, useContext, useId, useRef, useState } from "react"
+import type { Tool, ToolField } from "../api/calcifer"
 import type { Media } from "../types"
 import { Icon } from "../ui/Icon"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { isAutoTool, lookupTool } from "./autoRoute"
-import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
-import { useCanvasStore, useElement } from "./context"
+import { isFramed } from "./cardViewModel"
+import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { EnhancedPromptDrawer } from "./EnhancedPromptDrawer"
-import { collectHiddenInferableOverrides } from "./inferredParams"
-import { type AnchoredMenuPlacement, computeAnchoredMenuPlacement, mediaRefKey, projectMediaCandidates } from "./mediaPicker"
+import { useFocusLayer } from "./FocusFrame"
+import { collectHiddenInferableOverrides, isLength } from "./inferredParams"
+import { mediaRefKey } from "./mediaPicker"
 import { sortChoiceOptions } from "./fieldOptions"
+import { mediaIcon, SlotPicker, useCarriedOver, wantedIn } from "./SlotPicker"
 import { Answer, Thumb, useWords } from "./Media"
 import { partitionAssetEditFields } from "./megapixelsBar"
 import { MentionText } from "./MentionText"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
-import { useClosesInPlace } from "./RenderOnNew"
 import { RenderTime } from "./RenderTime"
-import { makes, makingRun, valuesOf, watched } from "./shown"
+import { activeTakeOf, makes, makingRun, shownOf, valuesOf, viewedFailedVersion, watched } from "./shown"
 import { shouldShowRenderButton } from "./takeOrder"
 import { isEditPlate, mentionsIn, type Row, rowsIn } from "./text"
 import { UNSUPPORTED, UnsupportedNote } from "./Unsupported"
@@ -36,6 +36,9 @@ export interface Bound {
   write(next: unknown): void
   unset(): void
   save(): void
+  /** Another tool's than the box's: what Ctrl+Enter in its words asks for. */
+  tool?: Tool
+  submit?(): void
 }
 
 /** A field of the box itself. */
@@ -116,7 +119,10 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       view.asset.kind !== "text" &&
       !tool?.no_enhance,
   )
-  const submit = field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined
+  const layer = useFocusLayer()
+  // In the frame, what's made of the words stands below it (`DraftCall`).
+  const below = Boolean(layer?.hangs)
+  const submit = bound.submit ?? (field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined)
   const text = (
     <>
       <MentionText
@@ -124,17 +130,19 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
         asset={name}
         place={place}
         field={field}
+        tool={bound.tool}
         value={value}
         label={label}
         missing={missing}
         focus={focus}
+        placeholder={isPrimaryPrompt && isFramed(view.asset) ? (view.asset?.kind === "video" ? "What happens in it?" : "What's in the picture?") : undefined}
         thumbs={!inFrame}
         onDraft={bound.draft}
         onSave={bound.save}
-        onBlur={showEnhancedDrawer ? () => setBlurTick((n) => n + 1) : undefined}
+        onBlur={showEnhancedDrawer ? (below ? layer!.leave : () => setBlurTick((n) => n + 1)) : undefined}
         onSubmit={submit}
       />
-      {showEnhancedDrawer && <EnhancedPromptDrawer name={name} view={view} prompt={value} blurTick={blurTick} />}
+      {showEnhancedDrawer && !below && <EnhancedPromptDrawer key={name} name={name} view={view} prompt={value} blurTick={blurTick} />}
     </>
   )
   if (named)
@@ -287,8 +295,10 @@ function ChoiceField(props: Drawn) {
   const options = withHeld(listed, held)
   const at = options.findIndex((option) => JSON.stringify(option) === JSON.stringify(held))
   const unset = field.placeholder ?? "Auto"
-  const unsetChoice = field.auto && automatic === undefined
-  if (options.length + Number(unsetChoice) <= 4) {
+  // One that needn't be chosen says Auto, not nothing.
+  const unsetChoice = automatic === undefined && (field.auto || (!field.required && field.default == null))
+  // Side by side only where the tool says whether it has Auto: a panel's narrow, and a menu fits everywhere.
+  if (field.auto !== undefined && options.length + Number(unsetChoice) <= 4) {
     return (
       <div className="slide" role="radiogroup" aria-label={label}>
         <span className="ctl-name">{field.label}</span>
@@ -378,13 +388,7 @@ function Held({ name, mention, label, wrong, onRange, onOff }: { name: string; m
 function SlotField({ name, field, bound, view, label, place }: Drawn) {
   const store = useCanvasStore()
   useSignal(store.names)
-  const slot = useRef<HTMLDivElement>(null)
-  const pickerWrap = useRef<HTMLSpanElement>(null)
-  const pickerBtn = useRef<HTMLButtonElement>(null)
-  const pickerMenu = useRef<HTMLDivElement>(null)
   const [typed, setTyped] = useState("")
-  const [pickerOpen, setPickerOpen] = useState(false)
-  const [menuPos, setMenuPos] = useState<AnchoredMenuPlacement | null>(null)
   const value = bound.value
   const held = (Array.isArray(value) ? value : [value]).flatMap((item) => (typeof item === "string" ? mentionsIn(item) : []))
   const write = (mentions: string[]) => {
@@ -396,98 +400,16 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
   const take = (mentions: string[]) => {
     const fresh = mentions.filter((one) => baseOf(one) !== name)
     const why = fresh.map(refusal).find(Boolean)
-    if (why) return void say(why)
+    if (why) return void here(why)
     if (fresh.length) write(field.multiple ? [...held, ...fresh] : fresh.slice(-1))
   }
-  useClosesInPlace(
-    pickerOpen,
-    (element) => Boolean(pickerWrap.current?.contains(element) || pickerMenu.current?.contains(element)),
-    () => setPickerOpen(false),
-  )
-  useEffect(() => {
-    setPickerOpen(false)
-  }, [name, place])
-  useLayoutEffect(() => {
-    if (!pickerOpen) {
-      setMenuPos(null)
-      return
-    }
-    const update = () => {
-      const rect = pickerBtn.current?.getBoundingClientRect()
-      if (!rect) return
-      setMenuPos(computeAnchoredMenuPlacement(rect, { width: window.innerWidth, height: window.innerHeight }))
-    }
-    update()
-    window.addEventListener("resize", update)
-    window.addEventListener("scroll", update, true)
-    return () => {
-      window.removeEventListener("resize", update)
-      window.removeEventListener("scroll", update, true)
-    }
-  }, [pickerOpen, held.length])
-  useEffect(() => {
-    const el = slot.current
-    if (!el) return
-    store.dropTargets.set(el, { over: () => {}, whyNot: (names) => names.map(refusal).find(Boolean) ?? null, drop: take })
-    return () => void store.dropTargets.delete(el)
-  })
-  const refusing = useSignal(store.refusing)
-  const [carried, setCarried] = useState(false)
-  // A take carried over it says whether it takes it, and let go on it, it's that take.
-  useEffect(
-    () =>
-      carriedAt.subscribe(() => {
-        const at = carriedAt.get()
-        const rect = carriedFile.get() && at ? slot.current?.getBoundingClientRect() : undefined
-        setCarried(Boolean(at && rect && at.x >= rect.left && at.x <= rect.right && at.y >= rect.top && at.y <= rect.bottom))
-      }),
-    [],
-  )
-  useEffect(() => {
-    const el = slot.current
-    if (!el) return
-    const heard = (event: Event) => {
-      const mention = store.carriedVersion(name)
-      if (!mention) return
-      event.stopPropagation()
-      setCarried(false)
-      take([mention])
-    }
-    el.addEventListener(LET_GO, heard)
-    return () => el.removeEventListener(LET_GO, heard)
-  })
-  const version = carried ? store.carriedVersion(name) : null
-  const why = (refusing && refusing.el === slot.current ? refusing.why : null) ?? (version ? refusal(version) : null)
-  const candidates = projectMediaCandidates({
-    names: store.namesLike("", name),
-    kindOf: (mention) => {
-      const ref = store.mentionOf(mention, name)
-      if (!ref || ref.gone) return undefined
-      return store.kindOf(mention, name)
-    },
-    fileOf: (mention) => store.fileOf(mention, name),
-    accept: field.accept,
-    selfAsset: view.asset,
-    includeSelfVersion: !field.multiple,
-  })
-  const heldKeys = new Set(held.map((one) => mediaRefKey(one)))
-  const togglePicked = (mention: string) => {
-    const key = mediaRefKey(mention)
-    if (field.multiple && heldKeys.has(key)) {
-      write(held.filter((other) => mediaRefKey(other) !== key))
-      return
-    }
-    take([mention])
-    if (!field.multiple) setPickerOpen(false)
-  }
-  const acceptKind: Media = field.accept === "video" || field.accept === "audio" ? field.accept : "image"
-  const wantedLabel = field.accept === "file" ? "a file" : WANTED[acceptKind]
-  const pickerIcon = acceptKind === "video" ? "video" : acceptKind === "audio" ? "sound" : "picture"
+  const slot = useRef<HTMLDivElement>(null)
+  const version = useCarriedOver(slot, name, (mention) => take([mention]))
+  const why = version ? refusal(version) : null
   return (
     <div
       className={`slot-control ${held.length ? "filled" : ""} ${why ? "refuses" : ""}`}
       ref={slot}
-      data-drop-target=""
       data-field={place}
       data-accept={field.accept}
       role="group"
@@ -503,7 +425,7 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
           <input
             className="slot-type canvas-control"
             aria-label={`${label}: a name`}
-            placeholder={`Drag ${wantedLabel} here`}
+            placeholder={`Drag ${wantedIn(field)} here`}
             value={typed}
             onChange={(event) => setTyped(event.target.value)}
             onKeyDown={(event) => {
@@ -514,72 +436,14 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
               take([mention])
             }}
           />
-          {candidates.length > 0 && (
-            <span ref={pickerWrap} className="slot-picker-wrap">
-              <button
-                ref={pickerBtn}
-                type="button"
-                className="slot-picker-btn canvas-control"
-                data-slot-picker={place}
-                aria-haspopup="listbox"
-                aria-expanded={pickerOpen}
-                aria-label={`Pick ${field.label.toLowerCase()} from project`}
-                title={`Pick ${wantedLabel} from this project`}
-                onClick={() => setPickerOpen((was) => !was)}
-              >
-                <Icon name={pickerIcon} />
-                <span>{field.multiple && held.length ? "+ Pick" : "Pick"}</span>
-              </button>
-              {pickerOpen &&
-                menuPos &&
-                createPortal(
-                  <div
-                    ref={pickerMenu}
-                    className="slot-picker-menu canvas-control"
-                    style={{
-                      left: menuPos.left,
-                      ...(menuPos.bottom !== undefined ? { bottom: menuPos.bottom } : { top: menuPos.top }),
-                      maxHeight: menuPos.maxHeight,
-                    }}
-                    role="listbox"
-                    aria-label={`Choose ${field.label.toLowerCase()}`}
-                    aria-multiselectable={field.multiple || undefined}
-                    onPointerDown={(event) => event.stopPropagation()}
-                    onClick={(event) => event.stopPropagation()}
-                  >
-                    {candidates.map((candidate) => {
-                      const selected = heldKeys.has(mediaRefKey(candidate.mention))
-                      return (
-                        <button
-                          key={candidate.mention}
-                          type="button"
-                          role="option"
-                          aria-selected={selected}
-                          data-slot-option={candidate.mention}
-                          className={`slot-picker-option canvas-control ${selected ? "selected" : ""}`}
-                          onClick={() => togglePicked(candidate.mention)}
-                        >
-                          <span className="slot-picker-thumb" aria-hidden="true">
-                            {candidate.sha256 ? <Thumb sha256={candidate.sha256} cardWidth={64} /> : <Icon name={pickerIcon} />}
-                          </span>
-                          <span className="slot-picker-name">{candidate.label}</span>
-                          {selected && (
-                            <span className="slot-picker-check" aria-hidden="true">
-                              <Icon name="check" />
-                            </span>
-                          )}
-                        </button>
-                      )
-                    })}
-                  </div>,
-                  document.body,
-                )}
-            </span>
-          )}
+          <SlotPicker name={name} view={view} field={field} held={held} place={place} label={`Pick ${field.label.toLowerCase()} from project`} title={`Pick ${wantedIn(field)} from this project`} className="slot-picker-btn" onPick={take} onDrop={(mention) => write(held.filter((other) => mediaRefKey(other) !== mediaRefKey(mention)))}>
+            <Icon name={mediaIcon(field)} />
+            <span>{field.multiple && held.length ? "+ Pick" : "Pick"}</span>
+          </SlotPicker>
         </>
       )}
       {view.asset?.missing?.some((gone) => held.includes(gone)) && <span className="muted">No longer in this project</span>}
-      <UnsupportedNote unused={(view.asset?.unused ?? []).filter((one) => one.at === place && held.includes(one.mention))} />
+      {!view.asset?.runs?.refused && <UnsupportedNote unused={(view.asset?.unused ?? []).filter((one) => one.at === place && held.includes(one.mention))} />}
     </div>
   )
 }
@@ -819,16 +683,38 @@ export function TextAsset({ name, view }: { name: string; view: NodeRecord }) {
 /** Render. Shown only inside an unrendered draft take slot (Owner decision 2026-12-18). */
 export function RenderButton({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
-  if (!shouldShowRenderButton(view)) return null
+  const { drafts } = useDraftTakes(name)
+  // A take on its way that's looked at is stopped where it was started.
+  const target = isFramed(view.asset) && watched(view) ? activeTakeOf(view) : undefined
+  if (target)
+    return (
+      <span className="render-at">
+        <button type="button" className="run stops canvas-control" aria-label="Stop" title="Stop this take" onClick={(event) => event.detail < 2 && store.cancelTake(name, target)}>
+          <Icon name="stop" />
+          Stop
+        </button>
+      </span>
+    )
+  // On a finished take it makes one more. A draft that waits is looked at first: nothing is rendered unseen.
+  const again = isFramed(view.asset) && Boolean(view.asset?.tool) && !view.ui.hereWords
+  if (!again && !shouldShowRenderButton(view)) return null
+  const looked = again ? (viewedFailedVersion(view)?.number ?? shownOf(view)?.number) : undefined
+  const waiting = again ? [...drafts].sort((a, b) => b.number - a.number)[0] : undefined
   return (
     <span className="render-at">
-      <RenderTime name={name} view={view} />
+      {!again && <RenderTime name={name} view={view} />}
       <button
         type="button"
         className="run canvas-control"
         aria-label="Render"
-        title={view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
-        onClick={() => store.run(name)}
+        title={waiting ? "Opens the draft that waits to be rendered" : again ? `Render another ${view.asset!.noun}` : view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
+        onClick={(event) => {
+          // Stop and Render change over in one place: the rest of a double click is for neither.
+          if (event.detail > 1) return
+          if (waiting) store.selectDraftTake(name, waiting.id)
+          else if (again && looked !== undefined) void store.again(name, looked)
+          else store.run(name)
+        }}
       >
         <Icon name="play" />
         Render
@@ -925,7 +811,7 @@ export function resetHiddenOverrides(
 
 /** What a box asks and holds in Focus, under its frame (what it's written in is in the frame, InFrame), the same for a picture and a video
  *  (cl-938): every field at once, nothing under More or Advanced (cl-934). What's only a thing to set is grouped, named. */
-export function AssetEdit({ name, view, editing, asked, children }: { name: string; view: NodeRecord; editing: boolean; /** The field written elsewhere: a chat's composer. */ asked?: ToolField; children?: ReactNode }) {
+export function AssetEdit({ name, view, editing, asked, only, children }: { name: string; view: NodeRecord; editing: boolean; /** In the frame: its small settings, or what it's given beside its words. */ only?: "settings" | "inputs"; /** The field written elsewhere: a chat's composer. */ asked?: ToolField; children?: ReactNode }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   if (!view.asset) return null
@@ -935,7 +821,9 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
   const values = valuesOf(view)
   // The box's own shape is its shape: its corner sets it; megapixels lives in the Focus model bar when composing.
   const { beyond, folded, parameters, shown, hasContent } = partitionAssetEditFields(view, fields, inFrame, values, editing)
-  const hiddenOverrides = editing ? collectHiddenInferableOverrides(fields, values) : []
+  // Its line above has a video's length, unless that's the clip's it edits.
+  const lined = isFramed(view.asset) && view.asset.kind === "video" && !store.editTargetOf(name)
+  const hiddenOverrides = editing ? collectHiddenInferableOverrides(fields, values).filter((one) => !lined || !isLength(one.key)) : []
   if (!hasContent && hiddenOverrides.length === 0 && !children) return null
   const onResetHiddenOverrides = () => {
     void resetHiddenOverrides(store, name, hiddenOverrides)
@@ -945,10 +833,14 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
     return field.type === "group" && field.list ? <section key={field.field} className="focus-parameter-group"><h3>{field.label}</h3>{control}</section> : control
   }
   const cell = (field: ToolField) => <ControlRow key={field.field} name={name} field={field} view={view} focus={false} named />
+  const small = parameters.filter((field) => !lined || !isLength(field.field)).map(cell)
+  const others = beyond.filter(([field]) => !["aspect_ratio", "pickup"].includes(field) || !isFramed(view.asset)).map(([field, value]) => <HeldLine key={field} field={field} value={value} />)
+  if (only === "settings") return small.length ? <div className="edit-face focused"><div className="edit-parameters">{small}</div></div> : null
+  if (only === "inputs") return shown.length || others.length ? <div className="edit-face focused">{shown.length > 0 && <div className="edit-shown">{shown.map(row)}</div>}{others}</div> : null
   return (
     <div className="edit-face focused">
       {editing && shown.length > 0 && <div className="edit-shown">{shown.map(row)}</div>}
-      {parameters.length > 0 && <div className="edit-parameters">{parameters.map(cell)}</div>}
+      {parameters.length > 0 && <div className="edit-parameters">{small}</div>}
       {hiddenOverrides.length > 0 && (
         <div className="manual-overrides-pill canvas-control" role="status" data-manual-overrides="true">
           <span className="manual-overrides-label">
@@ -963,7 +855,7 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
           </button>
         </div>
       )}
-      {beyond.map(([field, value]) => <HeldLine key={field} field={field} value={value} />)}
+      {others}
       {children}
     </div>
   )

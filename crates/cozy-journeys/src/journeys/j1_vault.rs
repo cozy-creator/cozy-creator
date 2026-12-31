@@ -9,7 +9,8 @@
 //! 6. `cozy lock` unmounts view, enforces `project_locked` on reads, and leaves zero canary plaintext: neither in the project's folder, open or
 //!    locked, nor where the view was. Open or locked, this computer's index has only its folder.
 //! 7. Wrong passphrase fails with `vault_unlock_failed`.
-//! 8. Unlock via passphrase restores readable access.
+//! 8. Unlock via passphrase restores readable access. Unlocked again or given another key while it's open, it keeps the times it was opened
+//!    with; opened out of a lock, it has the usual ones.
 //! 9. Lock + unlock via `cozy1...` recovery secret restores readable access.
 //! 10. Passphrase rotation (`cozy vault passphrase`) invalidates old passphrase and unlocks with new one.
 //! 11. `cozy open --json` returns a live HTTP 200 `/p/<code>` URL.
@@ -365,10 +366,33 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             "unlock",
             "--passphrase-file",
             &pass1.to_string_lossy(),
+            "--idle",
+            "0",
+            "--max-duration",
+            "3600",
             "--json",
         ],
         &scratch.path,
     )?;
+    let times = |step| -> Result<(Option<i64>, Option<i64>), JourneyError> {
+        let status = runner.run_json(step, &["vault", "status", "--json"], &scratch.path)?;
+        Ok((status.get("idle_timeout_s").and_then(Value::as_i64), status.get("expires_at_ms").and_then(Value::as_i64)))
+    };
+    let opened = times("times it was opened with")?;
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    runner.run_json("unlock it again while it's open", &["unlock", "--passphrase-file", &pass1.to_string_lossy(), "--json"], &scratch.path)?;
+    let kept = |now: (Option<i64>, Option<i64>), how: &str| match opened.1.zip(now.1) {
+        Some((a, b)) if (opened.0, now.0) == (Some(0), Some(0)) && (a - b).abs() < 2000 => Ok(()),
+        _ => Err(JourneyError::Assertion(format!("opened with {opened:?}, and {how} it has {now:?}"))),
+    };
+    kept(times("times after it was unlocked again")?, "unlocked again")?;
+    let recovery_rotated = scratch.fresh_support_path("recovery-rotated.txt");
+    runner.run_json(
+        "another key while it's open",
+        &["vault", "rotate", "--passphrase-file", &pass1.to_string_lossy(), "--recovery-out", &recovery_rotated.to_string_lossy(), "--json"],
+        &scratch.path,
+    )?;
+    kept(times("times with another key")?, "with another key")?;
     let nodes = runner.run_json("get nodes after passphrase unlock", &["get", "--all", "--json"], &scratch.path)?;
     let roundtrip = nodes
         .get("nodes")
@@ -389,11 +413,16 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &[
             "unlock",
             "--recovery-file",
-            &recovery_out.to_string_lossy(),
+            &recovery_rotated.to_string_lossy(),
             "--json",
         ],
         &scratch.path,
     )?;
+
+    let anew = times("times out of a lock")?;
+    if anew.0 != Some(1800) {
+        return Err(JourneyError::Assertion(format!("out of a lock it has {anew:?}")));
+    }
 
     // 10. Rotate passphrase, lock, verify old passphrase fails and new passphrase succeeds.
     runner.run_json(

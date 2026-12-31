@@ -275,6 +275,7 @@ mod tests {
                 max_ratio: Some(6.0),
                 allowed_ratios: vec![],
                 default: None,
+                keeps: None,
             }],
             ref_limits: None,
             edit_mode: None,
@@ -291,6 +292,7 @@ mod tests {
         let (callable, spec) = ideogram_callable_and_spec();
         let bundle = ashlyn_bundle(PromptFormKind::Json);
         let plan = InvocationPlan {
+            workflow: None,
             references: Some(vec![SelectedRef::new("ashlyn.body")]),
             params: BTreeMap::from([
                 ("aspect_ratio".into(), json!("16:9")),
@@ -441,6 +443,7 @@ mod tests {
             hear_source_audio: None,
         };
         let plan = InvocationPlan {
+            workflow: None,
             references: Some(vec![
                 SelectedRef::new("Clip"),
                 SelectedRef::new("Voice"),
@@ -489,6 +492,7 @@ mod tests {
         // All 3 assets selected (`beach_plate` promoted to slot 0, `ashlyn.body` slot 1,
         // `ashlyn.face` overflows `spec.max == 2` and must be truncated BEFORE labeling).
         let plan = InvocationPlan {
+            workflow: None,
             references: Some(vec![
                 SelectedRef::new("ashlyn.body"),
                 SelectedRef::new("ashlyn.face"),

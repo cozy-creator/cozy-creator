@@ -7,8 +7,12 @@
   border: 1px solid var(--line, rgba(128, 128, 128, 0.25));
   background: var(--card2, rgba(128, 128, 128, 0.08));
   color: var(--ink, inherit);
-  font-size: 12px;
   line-height: 1.4;
+}
+
+/* What's to be decided is as large as the chat below it. */
+.dl-bar:not([data-director-loop-status="proposed"]) {
+  font-size: 12px;
 }
 
 .dl-head {
@@ -41,26 +45,15 @@
   gap: 8px;
 }
 
+.dl-scope .dl-row {
+  align-items: baseline;
+  flex-wrap: nowrap;
+}
+
 .dl-label {
+  flex: none;
   color: var(--mute, inherit);
   font-weight: 500;
-}
-
-.dl-cap-field {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.dl-cap-input {
-  width: 82px;
-  padding: 3px 7px;
-  border-radius: 6px;
-  border: 1px solid var(--line2, rgba(128, 128, 128, 0.4));
-  background: var(--field, #fffcf5);
-  color: var(--ink, inherit);
-  font: inherit;
-  font-variant-numeric: tabular-nums;
 }
 
 .dl-actions {
@@ -104,7 +97,6 @@
 
 .dl-note {
   color: var(--mute, inherit);
-  font-size: 11px;
 }
 
 .dl-compare {

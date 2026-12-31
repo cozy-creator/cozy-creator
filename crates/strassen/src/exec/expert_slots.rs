@@ -846,6 +846,7 @@ pub(crate) mod tests {
             up_proj: "ffn_up_exps".into(),
             down_proj: "ffn_down_exps".into(),
             packed_experts: true,
+            pick_bias: None,
         };
         Moe {
             experts: EXPERTS,

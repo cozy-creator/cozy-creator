@@ -25,6 +25,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// This program's SQLite keeps what it sorts or puts aside for a while in memory, for every database and whatever a connection asks for.
+/// The repository's .cargo/config.toml builds it so, and nothing is built without that.
+const _: &str = env!("LIBSQLITE3_FLAGS", "build from the repository, whose .cargo/config.toml sets this");
+
 const BLOCK: i64 = 4096;
 /// How much room a log takes at a time.
 const STEP: i64 = 16 * BLOCK;
@@ -41,6 +45,11 @@ const STEP: i64 = 16 * BLOCK;
 /// in memory alone. If that fails, it can be read, and no save is taken. It waits as long as `wait` for those in this process who only read
 /// it. If another program has the database open, the log stays as it is.
 pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<Connection> {
+    open_if(path, flags, wait, None)
+}
+
+/// As `open`. Where the database may have a part of a save that was lost, it's opened without that save if its owner `agrees`.
+pub fn open_if(path: &Path, flags: OpenFlags, wait: Duration, agrees: Option<torn::Agrees>) -> rusqlite::Result<Connection> {
     let open = |flags| {
         LazyLock::force(&FILES);
         let database = Connection::open_with_flags_and_vfs(path, flags, NAME)?;
@@ -85,7 +94,7 @@ pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<C
     match read.map_err(|error| (error.sqlite_error_code(), error)) {
         Err((Some(ErrorCode::SystemIoFailure), _)) => {
             drop(database);
-            torn::mend(&alone()?, path)?;
+            torn::mend(&alone()?, path, agrees)?;
             open(flags)
         }
         Err((Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked), error)) => Err(error),

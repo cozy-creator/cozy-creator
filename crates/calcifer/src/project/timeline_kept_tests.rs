@@ -41,7 +41,7 @@ impl Film {
     }
 
     /// What it's made of lies in `root`.
-    async fn within(api: Arc<Api>, project: Arc<Project>, root: &std::path::Path) -> Self {
+    pub(super) async fn within(api: Arc<Api>, project: Arc<Project>, root: &std::path::Path) -> Self {
         let told = silent_machine(&api, "rental", root.join("rental.key")).await;
         let clip = root.join("clip.mp4");
         filmed(&clip, "testsrc2=", 5);
@@ -116,7 +116,7 @@ impl Film {
     }
 
     /// Its machine is lost under run `number`.
-    async fn loses(&self, number: u64) {
+    pub(super) async fn loses(&self, number: u64) {
         self.accepted(number).await;
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let run = store.run_by_number(number).unwrap().unwrap();
@@ -126,9 +126,9 @@ impl Film {
         self.api.calcifer.wake(&run.id);
     }
 
-    fn versions(&self) -> Vec<(u32, bool)> { self.project.folder.lock().unwrap().asset("Movie").map(|held| held.versions.iter().map(|version| (version.number, version.failure.is_some())).collect()).unwrap_or_default() }
+    pub(super) fn versions(&self) -> Vec<(u32, bool)> { self.project.folder.lock().unwrap().asset("Movie").map(|held| held.versions.iter().map(|version| (version.number, version.failure.is_some())).collect()).unwrap_or_default() }
 
-    async fn lands(&self, versions: usize) {
+    pub(super) async fn lands(&self, versions: usize) {
         let landed = async { while self.versions().len() < versions { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::time::timeout(Duration::from_secs(60), landed).await.unwrap_or_else(|_| panic!("it doesn't land: {:?}, {:?}", self.versions(), self.project.jobs.board().ended));
     }
@@ -146,7 +146,7 @@ impl Film {
     }
 
     /// Every render asked is done, and the board says so too: an ending is written there first, beside the job that's still in the walk.
-    async fn is_over(&self) {
+    pub(super) async fn is_over(&self) {
         let open = || !self.project.folder.walk_now().unwrap().walk.asks.is_empty() || self.project.jobs.board().jobs.iter().any(|job| matches!(job.state, JobState::Waiting | JobState::Running));
         let over = async { while open() { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::time::timeout(Duration::from_secs(60), over).await.unwrap_or_else(|_| panic!("it isn't over: {:?}", self.project.jobs.board().ended));
@@ -158,7 +158,7 @@ impl Film {
     }
 }
 
-fn without_ffmpeg() -> bool { assert!(strassen_media::ffmpeg_available() && strassen_media::ffprobe_available(), "needs ffmpeg and ffprobe"); false }
+pub(super) fn without_ffmpeg() -> bool { assert!(strassen_media::ffmpeg_available() && strassen_media::ffprobe_available(), "needs ffmpeg and ffprobe"); false }
 
 /// The page saves the whole plan. What a person typed while the shots were made must not take the finished shots away.
 #[test]
@@ -715,6 +715,8 @@ impl Film {
         self.api.projects.store(&self.api, &self.project.id).await.unwrap().run_by_number(number).unwrap().unwrap()
     }
 
+    async fn run_row(&self, number: u64) -> crate::store::RunRow { self.api.projects.store(&self.api, &self.project.id).await.unwrap().run_by_number(number).unwrap().unwrap() }
+
     /// What run `number` was sent.
     pub(super) async fn sent(&self, number: u64) -> Value { serde_json::from_str(self.run(number).await.spec.payload.as_ref().unwrap().get()).unwrap() }
 
@@ -780,6 +782,42 @@ fn a_shots_words_name_somebody() {
     }
     assert_eq!(says("Rain. <mara> runs, and Mara falls.", "Mara", &[]), Said::Mentioned);
     assert_eq!(says("Mara Lind comes in.", "Mara Lind", &["Mara"]), Said::Plainly(0..9));
+}
+
+/// Mara is found before the render that looks for her knows which run does: her picture stays until it has it.
+#[test]
+fn whoever_is_found_at_once_isnt_cleared_away() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        film.is_over().await;
+        film.changes(with_mara).await;
+        let unnoted = film.api.calcifer.unnoted.lock().await;
+        film.renders().await;
+        film.searched(3, Ok(Some(&still_at(root.path())))).await;
+        let landed = async {
+            loop {
+                let run = film.api.calcifer.record(&film.run_row(3).await).unwrap();
+                if !run.output.is_empty() && !run.output.iter().any(api::calcifer::OutputItem::owed) { break }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), landed).await.expect("the picture doesn't arrive");
+        // What would clear it away does so right after.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(unnoted);
+        let sent = film.sent(4).await;
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1, "{}", sent["prompt"]);
+        film.makes(4).await;
+        film.lands(2).await;
+        assert!(film.warnings().is_empty(), "{:?}", film.warnings());
+        film.api.down().await.unwrap();
+    });
 }
 
 /// Mara was found and Mara Lind wasn't: her words don't get Mara's picture.

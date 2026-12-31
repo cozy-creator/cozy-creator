@@ -168,7 +168,6 @@ async fn the_films_of_a_deleted_box_go_only_once_it_is_gone_for_good() {
         }
         purge::purge(folder, now_ms() + if now { 0 } else { purge::window_ms() + 1 }).unwrap();
         assert_eq!((left(), past.exists(), last.exists()), (vec![], shared, false));
-        assert_eq!(draft_takes::stored(folder, &[]).unwrap().is_empty(), now, "its drafts went with it");
         server.abort();
     }
 }

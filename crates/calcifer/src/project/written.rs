@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
+    format::{ASSET_TYPE, DRAFTS, VIDEO_TIMELINE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -18,7 +18,7 @@ use super::{
 pub(super) const TOOL: &str = "tool";
 const SECTION: &str = "assets";
 /// What a box holds whatever its tool: the platform's words.
-const BOX: [&str; 14] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const BOX: [&str; 15] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, DRAFTS];
 
 /// A project's boxes and what else it says, in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -74,9 +74,11 @@ impl Boxed {
         self.fields.iter().cloned().collect()
     }
 
-    /// Its ETag: the digest of it, by value, so an edit of another moves nothing.
+    /// Its ETag: the digest of it, by value, so an edit of another moves nothing. Its drafts say when they change themselves (`Drafts::rev`).
     pub(crate) fn etag(&self) -> String {
-        let said = json!({"name": self.name, "fields": canonical(&Value::Object(self.map()))});
+        let mut fields = self.map();
+        fields.remove(DRAFTS);
+        let said = json!({"name": self.name, "fields": canonical(&Value::Object(fields))});
         format!("\"{}\"", hex::encode(Sha256::digest(said.to_string())))
     }
 }
@@ -149,6 +151,9 @@ impl Written {
         super::format::selected_version_id(fields.get(SELECTED_VERSION_ID))?;
         super::format::enhanced_map(fields.get(ENHANCED))?;
         super::format::rewriter_choice(fields.get(REWRITER))?;
+        if fields.contains_key(DRAFTS) {
+            return Err(Error::new(Kind::Validation, "drafts_apart", "A box's drafts are written one by one, not with its fields."));
+        }
         // An Edit's points count frames at its rate: a new rate moves them with it, whoever writes it (the page, PATCH, `cozy apply`).
         let held = self.get(name).filter(|_| fields.contains_key("fps"));
         let fields = match held.and_then(|held| super::tools::retimed_timeline(&held.map(), fields)) {
@@ -230,7 +235,11 @@ impl Written {
                     Some(Start::Slot(field)) if !held.contains_key(&field) => drop(fields.insert(field, json!(plain))),
                     Some(Start::Prompt(field)) => {
                         let existing = held.get(&field).and_then(Value::as_str);
-                        if existing.is_none_or(|words| !words.contains(&edit) && !words.contains(&plain)) {
+                        // Whole or trimmed, to change or only mentioned; one frame of it, or it in a slot, is something else.
+                        let own_file = |inner: &String| mention(inner).is_some_and(|read| {
+                            read.name.eq_ignore_ascii_case("self") && read.version == Some(number) && read.part.is_none() && read.slot_key().is_none() && !read.span.is_some_and(|span| span.is_single_frame())
+                        });
+                        if !held.get(&field).is_some_and(|words| super::graph::mentions_in(words).iter().any(own_file)) {
                             let next = existing.filter(|words| !words.is_empty()).map_or_else(|| own.clone(), |words| format!("{own} {words}"));
                             fields.insert(field, json!(next));
                         }
@@ -262,6 +271,7 @@ impl Written {
     /// Box `from` again at the end, called `name`: its fields as they are, each mention as `renamed` says.
     pub(crate) fn copied(&mut self, from: &str, name: &str, renamed: &dyn Fn(&str) -> Option<String>) -> Result<(), Error> {
         let mut fields = self.get(from).ok_or_else(|| unknown(from))?.fields.clone();
+        fields.retain(|(field, _)| field != DRAFTS);
         fields.iter_mut().for_each(|(key, value)| rename_field_mentions(key, value, renamed));
         self.push(Boxed { id: super::new_key(), name: name.to_owned(), fields, at: None })
     }
@@ -399,11 +409,49 @@ pub(crate) enum Start {
     Prompt(String),
 }
 
-/// Renames affect authored references only. A label like `<image1>` inside Enhanced
-/// identifies a position in the model's inputs, independent of the asset's name.
+/// The boxes that a rewrite chose or left out, by the names it goes by, in `value` and in its words. A label like `<image1>` of a rewriter that
+/// chooses none is a place in the model's inputs, whatever a box is called.
+fn rewrites_renamed(value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
+    // `Mia.winter.face` is of box `Mia`, and `walk:48-120` of `walk`.
+    let of = |id: &str| id.find(['.', ':']).unwrap_or(id.len());
+    let moved = |id: &str| renamed(&id[..of(id)]).map(|is| format!("{is}{}", &id[of(id)..]));
+    for rewrite in value.as_object_mut().into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut) {
+        let mut chosen = std::collections::BTreeSet::new();
+        for list in ["selected_references", "omitted_references", "pinned_references"] {
+            for id in rewrite.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
+                let Some(said) = id.as_str() else { continue };
+                chosen.insert(name_key(&said[..of(said)]));
+                if let Some(is) = moved(said) { *id = Value::String(is); }
+            }
+        }
+        for field in ["prompt", "negative_prompt"] {
+            let Some(Value::String(words)) = rewrite.get_mut(field) else { continue };
+            let mut parts = words.split('<');
+            let mut is = parts.next().unwrap_or_default().to_owned();
+            for part in parts {
+                let named = part.split_once('>').and_then(|(inner, after)| {
+                    let role = inner.find(':').filter(|&at| ["edit", "face", "ref"].iter().any(|role| inner[..at].trim().eq_ignore_ascii_case(role)));
+                    let (prefix, id) = inner.split_at(role.map_or(0, |at| at + 1));
+                    let its = chosen.contains(&name_key(&id[..of(id)]));
+                    Some(format!("{prefix}{}>{after}", moved(id).filter(|_| its)?))
+                });
+                is.push('<');
+                is.push_str(named.as_deref().unwrap_or(part));
+            }
+            *words = is;
+        }
+    }
+}
+
 pub(super) fn rename_field_mentions(key: &str, value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
     match key {
-        ENHANCED => {}
+        ENHANCED => rewrites_renamed(value, renamed),
+        DRAFTS => {
+            let drafts = value.get_mut("kept").and_then(Value::as_object_mut).into_iter().flat_map(Map::values_mut);
+            for (field, value) in drafts.filter_map(|draft| draft.get_mut("fields")?.as_object_mut()).flatten() {
+                rename_field_mentions(field, value, renamed);
+            }
+        }
         VIDEO_TIMELINE => {
             // Collect local v2 shot IDs: inside a timeline, shot IDs shadow canvas node names (`cl-1845` §2.3).
             let shot_ids: std::collections::BTreeSet<String> = value
@@ -544,6 +592,18 @@ mod tests {
         let mut kept_edit = Map::new();
         written.with_tool("photo_already_edit", "qwen-image-2/image", Some(1), Some(Start::Prompt("prompt".into())), &Words::default(), &mut kept_edit).unwrap();
         assert!(!kept_edit.contains_key("prompt"));
+
+        for (words, next) in [
+            ("<Edit:self.1:0-48> make it winter", None),
+            ("<self.1:0-48> make it winter", None),
+            ("sails on from <self.1:last>", Some("<edit:self.1> sails on from <self.1:last>")),
+            ("<edit:self.2> make it winter", Some("<self.1> <edit:self.2> make it winter")),
+        ] {
+            let left = Written { head: vec![], boxes: vec![Boxed { id: "f".into(), name: "left".into(), fields: vec![(NODE_KIND.into(), json!("video")), ("prompt".into(), json!(words))], at: None }] };
+            let mut fields = Map::new();
+            left.with_tool("left", "ltx-2.5/generate", Some(1), Some(Start::Prompt("prompt".into())), &Words::default(), &mut fields).unwrap();
+            assert_eq!(fields.get("prompt").and_then(Value::as_str), next, "{words}");
+        }
 
         let mut other_edit = Map::new();
         written.with_tool("photo_has_other_edit", "qwen-image-2/image", Some(1), Some(Start::Prompt("prompt".into())), &Words::default(), &mut other_edit).unwrap();

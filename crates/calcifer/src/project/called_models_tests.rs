@@ -49,7 +49,7 @@ fn a_rewrite_is_quoted_the_model_it_calls() {
 
         let goes = async |on: &[&str]| {
             let set: Vec<On> = on.iter().map(|name| On::Machine((*name).into())).collect();
-            let (chosen, offers, said, _) = super::run_on(&api, &set, hub, &package, "enhance", Some(&json!({"prompt": "a boat"})), &[], None, 1, 0, true, None, v1::Priority::Normal, 1, false, &[]).await;
+            let (chosen, offers, said, _) = super::run_on(&api, &set, false, hub, &package, "enhance", Some(&json!({"prompt": "a boat"})), &[], None, 1, 0, true, None, v1::Priority::Normal, 1, false, &[]).await;
             assert!(said.is_empty(), "{said:?}");
             let fetches: Vec<u64> = offers[0].iter().map(|offer| offer.fetch_bytes / GB).collect();
             (chosen.map(|(on, _)| on.to_string()).map_err(|refused| refused.code.clone()), fetches)
@@ -213,7 +213,7 @@ fn a_render_waits_for_room_for_its_rewriter() {
 #[test]
 fn a_render_that_its_package_wont_make_ends_with_its_words() {
     deep(async {
-        crate::runs::tests::ltx_makes_no_20_seconds();
+        crate::runs::tests::packages_are_asked();
         let root = tempfile::tempdir().unwrap();
         let (api, project) = room_for_10(root.path()).await;
         fit::weighs(&api.machines.hubs.default_origin(), "lightricks/ltx-2.5@0.2.0", 38 * GB);
@@ -283,7 +283,7 @@ fn stands(project: &Project) -> String {
     format!("{}\nsilent {:?}\nerrors {:?}", jobs.collect::<Vec<_>>().join("\n"), walker.silent, project.jobs.board().errors)
 }
 
-async fn comes<T>(project: &Project, what: &str, come: impl Future<Output = T>) -> T {
+pub(super) async fn comes<T>(project: &Project, what: &str, come: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(60), come).await.unwrap_or_else(|_| panic!("{what} didn't come\n{}", stands(project)))
 }
 
@@ -666,6 +666,8 @@ fn a_videos_chat_asks_before_qwen4_comes_here() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         let says = json!({"message": "Make it rain.", "on": ["local"]});
+        use api::calcifer::project::DirectorNow::{Asks, Begun};
+        let shows = async || super::model::of(&api, &project).await.unwrap().state(&project, true).assets.into_iter().find(|row| row.name == "Movie").unwrap().director;
 
         let going = tokio::spawn(post("director", says.clone()));
         let first = comes(&project, "its question to Qwen4", asked(1)).await;
@@ -673,6 +675,7 @@ fn a_videos_chat_asks_before_qwen4_comes_here() {
         refuses(&first);
         let shown = comes(&project, "what it asks", asks()).await;
         assert_eq!((shown["bytes"].as_u64(), &shown["models"], shown["budget"]["offered_bytes"].as_u64()), (Some(37 * GB), &json!(["Qwen4"]), Some(100 * GB)), "{shown}");
+        assert_eq!(shows().await, Some(Asks));
         let (status, refused) = post("downloads", json!({"bytes": 6 * GB, "models": ["Qwen4"], "budget_bytes": 100 * GB})).await;
         assert_eq!((status, refused["error"]["code"].as_str(), api.machines.models_budget()), (409, Some("downloads_changed"), None), "{refused}");
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -680,7 +683,7 @@ fn a_videos_chat_asks_before_qwen4_comes_here() {
         assert_eq!(post("downloads", json!({"bytes": shown["bytes"], "models": shown["models"], "budget_bytes": 100 * GB})).await.0, 204);
         let second = comes(&project, "its question again", asked(2)).await;
         assert_eq!(second.spec.downloads.bytes, 37 * GB);
-        assert!(thread().await["asks"].is_null(), "it still asks");
+        assert!(thread().await["asks"].is_null() && shows().await == Some(Begun), "it still asks");
         api.calcifer.ended_here(&second.id, Ok(json!({"text": "It rains now."})));
         let (status, answer) = comes(&project, "its answer", going).await.unwrap();
         assert_eq!((status, answer["turn"]["answer_text"].as_str()), (200, Some("It rains now.")), "{answer}");
@@ -698,7 +701,7 @@ fn a_videos_chat_asks_before_qwen4_comes_here() {
         assert!(thread().await["asks"].is_object(), "it took that for a yes");
         assert_eq!(post("director/stop", json!({})).await.0, 200);
         comes(&project, "its end", going).await.unwrap();
-        assert!(thread().await["asks"].is_null() && project.director_asks.lock().unwrap().is_empty(), "it asks on");
+        assert!(thread().await["asks"].is_null() && project.director_asks.lock().unwrap().is_empty() && shows().await == Some(Begun), "it asks on");
         api.down().await.unwrap();
     });
 }
@@ -906,21 +909,48 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             }
             assert!(project.jobs.board().ended.is_none() && project.folder.lock().unwrap().asset("Shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
         }
-        // One that was asked on the new machine alone waits as well, for any machine: this computer, which has no GPU, is one now.
+        // One that was asked on the new machine alone waits as well, for any machine. This computer is one now, but has no GPU: the rental's room is what's said.
         let unnoted = api.calcifer.unnoted.lock().await;
         reached_by_nobody("for-boat-alone", 4);
         renders(&api, &project, json!({"names": ["Boat"], "on": ["for-boat-alone"], "no_enhance": true})).await;
         until("it goes there", &|| went("p-h3-image", "for-boat-alone")).await;
         ends("for-boat-alone", vec![]).await;
         drop(unnoted);
-        let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat").and_then(|row| Some(row.no_machine?.line));
-        until("it waits too", &|| held(&project).len() == 2 && line().is_some()).await;
-        assert_eq!(line().unwrap(), "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider. This computer has no GPU, and this needs one: \
-            render it on a new rental.");
+        until("it waits too", &|| held(&project).len() == 2 && missed("Boat").is_some()).await;
+        assert_eq!(missed("Boat").unwrap().line, "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider.");
+        assert_eq!(held(&project)[1], "This needs 6 GB of models, and rental has room for 2 GB.");
         free(&api, 60);
         until("it's sent once there's room", &|| went("minimax-h3", "rental")).await;
         assert!(missed("Shot").is_none());
         looks.abort();
+        api.down().await.unwrap();
+    });
+}
+
+/// A render waits for room on the machine its person named, though another has it (cl-1861). Once that machine has ended, it goes to the other
+/// (cl-920), and says so.
+#[test]
+fn a_render_whose_named_machine_ends_while_it_waits_goes_to_another() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        makes(&api, &project, "Boat", "p-h3-image/generate").await;
+        rental(&api, "full", 2, Some(1 << 40));
+        free_on(&api, "full", 52);
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["full"], "no_enhance": true})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        // Asked again, with room on the other: it stays.
+        api.calcifer.machine_changed();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sent = || project.folder.walk_now().unwrap().pending.values().map(|pending| pending.run).find(|run| *run > 0);
+        assert_eq!((held(&project).len(), sent()), (1, None));
+
+        api.calcifer.machine_ended("full", "its provider took it back").unwrap();
+        soon(async { while sent().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        assert_eq!(store.run_by_number(sent().unwrap()).unwrap().unwrap().machine.as_deref(), Some("rental"));
+        let said = project.jobs.board().said;
+        assert!(said.iter().any(|said| said.message.starts_with("full has ended. Cozy will send this render to ")), "{said:?}");
         api.down().await.unwrap();
     });
 }
@@ -1643,5 +1673,54 @@ fn an_edits_run_is_there_while_its_kind_is_chosen() {
         let reason = api.calcifer.record(&ended).unwrap().reason.unwrap();
         assert_eq!((&*reason.code, &*reason.message), (crate::vlm::UNAGREED, how));
         comes(&project, "its end", api.down()).await.unwrap();
+    });
+}
+
+/// A run goes with the releases it may come to call, also through its package's own functions and through those it calls, each once.
+#[test]
+fn a_run_goes_with_the_releases_it_calls() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let install = |n: u8, name: &str, functions: &[(&str, Value)]| {
+            let functions: Vec<Value> = functions.iter().map(|(name, calls)| json!({"name": name, "tool": {"label": name, "named": "filter"}, "request": {"fields": [{"name": "prompt", "type": "str", "wire": "required"}]}, "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}, "calls": calls})).collect();
+            api.packages.install(crate::packages_store::InstallInput {
+                package: name.into(), version: "1.0.0".into(), summary: String::new(), wasm_bytes: vec![0, b'a', b's', b'm', 1, 0, 0, 0, 0, 2, 1, n], expected_sha256: None,
+                interface_doc: json!({"format": "cozy.package/1", "package": name, "release": "1.0.0", "functions": functions}),
+                wit_version: None, signature: None, origin: Some("local".into()),
+            }).unwrap();
+        };
+        let other = format!("sha256:{}", "a".repeat(64));
+        install(3, "acme/third", &[("cut", json!([{"package": "acme/second", "function": "draw"}]))]);
+        install(4, "acme/fourth", &[("cut", json!([]))]);
+        let fourth = api.packages.resolve_installed("acme/fourth").unwrap().digest;
+        install(1, "acme/first", &[
+            ("make", json!([{"package": "acme/first", "function": "part"}, {"package": "_/flux.3-klein", "function": "image"}, {"package": "acme/third", "function": "cut", "release": "1.0.0"}])),
+            ("part", json!([{"package": "acme/second", "function": "draw"}, {"package": "acme/unknown", "function": "run", "release": "3.0.0"}])),
+            ("same", json!([{"package": "acme/fourth", "function": "cut", "release": "1.0.0", "release_digest": fourth}])),
+            ("other", json!([{"package": "acme/fourth", "function": "cut", "release": "1.0.0", "release_digest": other}])),
+            ("alone", json!([])),
+        ]);
+        install(2, "acme/second", &[("draw", json!([{"package": "acme/third", "function": "cut", "release": "1.0.0"}])), ("more", json!([{"package": "acme/fourth", "function": "cut"}]))]);
+
+        let (host, hub, on) = (Host::new(&api), "http://127.0.0.1:9", On::Machine("local".into()));
+        let read = host.read_published(hub, "acme/first", &on).await.unwrap();
+        let goes = async |function: &str| {
+            let mut staged = vec![];
+            let source = |callee: &super::host::Renderer, _: &mut Vec<_>| {
+                assert_eq!(callee.digest, api.packages.resolve_installed(&callee.package).unwrap().digest);
+                Ok(v1::Release { card: "a-card".into(), ..v1::Release::of(&callee.package, &callee.release, &callee.digest) })
+            };
+            let found = host.releases_called(hub, &read.function(function).unwrap(), &on, &mut staged, source).await.unwrap();
+            assert!(found.iter().all(|release| release.release == "1.0.0" && release.card == "a-card"));
+            found.into_iter().map(|release| release.package).collect::<Vec<_>>()
+        };
+        // The one that's called without a release stands first, though it's found last.
+        assert_eq!(goes("make").await, ["acme/second", "acme/third"]);
+        // Listed by a digest it's that one, or it's left to the machine.
+        assert_eq!(goes("same").await, ["acme/fourth"]);
+        assert!(goes("other").await.is_empty());
+        assert!(goes("alone").await.is_empty());
+        api.down().await.unwrap();
     });
 }

@@ -1,0 +1,25 @@
+[package]
+name = "gpu-worker-program"
+description = "`gpu-worker` as a program of its own, for `cozy machine update --strassen`; `cozy` carries the same"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gpu-worker"
+path = "src/main.rs"
+
+[dependencies]
+build-stamp.workspace = true
+gpu-worker = { path = ".." }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+gpu-worker = { path = "..", features = ["cuda"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpu-worker = { path = "..", features = ["metal"] }
+
+[lints]
+workspace = true

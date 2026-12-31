@@ -105,6 +105,7 @@ ModelTarget: TypeAlias = Literal[
     "qwen4/write",
     "relayvsr/quantize",
     "relayvsr/upscale",
+    "sam3/segment",
     "seedvr2/quantize",
     "seedvr2/upscale",
     "seedvr2/upscale_image",
@@ -160,6 +161,7 @@ QWEN4_QUANTIZE: Final[Literal["qwen4/quantize"]] = "qwen4/quantize"
 QWEN4_WRITE: Final[Literal["qwen4/write"]] = "qwen4/write"
 RELAYVSR_QUANTIZE: Final[Literal["relayvsr/quantize"]] = "relayvsr/quantize"
 RELAYVSR_UPSCALE: Final[Literal["relayvsr/upscale"]] = "relayvsr/upscale"
+SAM3_SEGMENT: Final[Literal["sam3/segment"]] = "sam3/segment"
 SEEDVR2_QUANTIZE: Final[Literal["seedvr2/quantize"]] = "seedvr2/quantize"
 SEEDVR2_UPSCALE: Final[Literal["seedvr2/upscale"]] = "seedvr2/upscale"
 SEEDVR2_UPSCALE_IMAGE: Final[Literal["seedvr2/upscale_image"]] = "seedvr2/upscale_image"
@@ -215,6 +217,7 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     QWEN4_WRITE,
     RELAYVSR_QUANTIZE,
     RELAYVSR_UPSCALE,
+    SAM3_SEGMENT,
     SEEDVR2_QUANTIZE,
     SEEDVR2_UPSCALE,
     SEEDVR2_UPSCALE_IMAGE,
@@ -771,6 +774,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "internal": False,
         "aliases": ("relay-vsr",),
     },
+    SAM3_SEGMENT: {
+        "target": SAM3_SEGMENT,
+        "package": "sam3",
+        "function": "segment",
+        "title": "SAM 3.1",
+        "summary": "Finds everything in pictures that a short name fits, such as \"bottle\" or \"man in a striped apron\": where it is, how sure that is, and its outline as a mask.",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": (),
+    },
     SEEDVR2_QUANTIZE: {
         "target": SEEDVR2_QUANTIZE,
         "package": "seedvr2",
@@ -889,6 +903,7 @@ class Flux3KleinGenerateRequest(TypedDict, total=False):
     guidance: float | None
     negative_prompt: str | None
     edit_frame: None | Flux3KleinGenerateEditFrame
+    keep_size: bool
 
 
 class Flux3KleinGenerateTurboRegionsItem(TypedDict, total=False):
@@ -916,6 +931,7 @@ class Flux3KleinGenerateTurboRequest(TypedDict, total=False):
     steps: int | None
     regions: None | Sequence[Flux3KleinGenerateTurboRegionsItem]
     edit_frame: None | Flux3KleinGenerateTurboEditFrame
+    keep_size: bool
 
 
 class Flux3KleinImageRegionsItem(TypedDict, total=False):
@@ -943,6 +959,7 @@ class Flux3KleinImageRequest(TypedDict, total=False):
     boxes: Mapping[str, Sequence[float]]
     regions: None | Sequence[Flux3KleinImageRegionsItem]
     edit_frame: None | Flux3KleinImageEditFrame
+    keep_size: bool
 
 
 class Flux3KleinQuantizeRequest(TypedDict, total=False):
@@ -980,6 +997,7 @@ class Ideogram46GenerateRequest(TypedDict, total=False):
     seed: int | None
     steps: int | None
     edit_frame: None | Ideogram46GenerateEditFrame
+    keep_size: bool
 
 
 class Ideogram46ImageEditFrame(TypedDict, total=False):
@@ -998,6 +1016,7 @@ class Ideogram46ImageRequest(TypedDict, total=False):
     megapixels: Literal[1, 2, 4, 8, 16]
     seed: int | None
     edit_frame: None | Ideogram46ImageEditFrame
+    keep_size: bool
 
 
 class Ideogram46QuantizeRequest(TypedDict, total=False):
@@ -1211,6 +1230,7 @@ class MinimaxH3ImageGenerateRequest(TypedDict, total=False):
     megapixels: float | None
     seed: int | None
     edit_frame: None | MinimaxH3ImageGenerateEditFrame
+    keep_size: bool
 
 
 class MinimaxH3ImageQuantizeRequest(TypedDict, total=False):
@@ -1247,6 +1267,7 @@ class PH3ImageGenerateRequest(TypedDict, total=False):
     megapixels: float | None
     seed: int | None
     edit_frame: None | PH3ImageGenerateEditFrame
+    keep_size: bool
 
 
 class PH3ImageQuantizeRequest(TypedDict, total=False):
@@ -1346,6 +1367,7 @@ class QwenImage2GenerateRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2GenerateEditFrame
+    keep_size: bool
 
 
 class QwenImage2GenerateTurboEditFrame(TypedDict, total=False):
@@ -1364,6 +1386,7 @@ class QwenImage2GenerateTurboRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2GenerateTurboEditFrame
+    keep_size: bool
 
 
 class QwenImage2ImageEditFrame(TypedDict, total=False):
@@ -1383,6 +1406,7 @@ class QwenImage2ImageRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2ImageEditFrame
+    keep_size: bool
 
 
 class QwenImage2QuantizeRequest(TypedDict, total=False):
@@ -1770,6 +1794,16 @@ class RelayvsrUpscaleRequest(TypedDict, total=False):
     seed: int
     aspect_ratio: str | None
     window_size: int
+
+
+class Sam3SegmentRequest(TypedDict, total=False):
+    """Request payload for `sam3/segment`: Finds everything in pictures that a short name fits, such as "bottle" or "man in a striped apron": where it is, how sure that is, and its outline as a mask."""
+
+    images: Sequence[MediaInput]
+    what: Sequence[str]
+    threshold: float
+    most: int
+    outlines: bool
 
 
 class Seedvr2QuantizeRequest(TypedDict, total=False):
@@ -3563,6 +3597,46 @@ class RelayvsrModels:
         )
 
 
+class Sam3Models:
+    """Typed endpoint helpers for `_/sam3`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def segment(
+        self,
+        request: Sam3SegmentRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `sam3/segment`."""
+        return self._client.run(
+            SAM3_SEGMENT,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
 class Seedvr2Models:
     """Typed endpoint helpers for `_/seedvr2`."""
 
@@ -3688,6 +3762,7 @@ class CozyModels:
         self.qwen3_5: Final[Qwen35Models] = Qwen35Models(client)
         self.qwen4: Final[Qwen4Models] = Qwen4Models(client)
         self.relayvsr: Final[RelayvsrModels] = RelayvsrModels(client)
+        self.sam3: Final[Sam3Models] = Sam3Models(client)
         self.seedvr2: Final[Seedvr2Models] = Seedvr2Models(client)
 
 
@@ -3866,9 +3941,12 @@ __all__: list[str] = [
     "RelayvsrModels",
     "RelayvsrQuantizeRequest",
     "RelayvsrUpscaleRequest",
+    "SAM3_SEGMENT",
     "SEEDVR2_QUANTIZE",
     "SEEDVR2_UPSCALE",
     "SEEDVR2_UPSCALE_IMAGE",
+    "Sam3Models",
+    "Sam3SegmentRequest",
     "Seedvr2Models",
     "Seedvr2QuantizeRequest",
     "Seedvr2UpscaleImageRequest",

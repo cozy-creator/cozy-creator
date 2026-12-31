@@ -15,15 +15,15 @@ pub const KINDS: [&str; 5] = ["image", "video", "audio", "text", "edit"];
 /// Semantic asset categories for reference handling.
 pub const ASSET_TYPES: [&str; 3] = ["character", "prop", "environment"];
 /// A node's own keys, in the file's order; the tool block goes after `text`.
-pub const KEYS: [&str; 13] = ["kind", "asset_type", "character", "video_timeline", "description", "text", "attached_to", "collapsed", "rewriter", "enhanced", "approved", "takes", "rev"];
+pub const KEYS: [&str; 12] = ["kind", "asset_type", "character", "video_timeline", "description", "text", "collapsed", "rewriter", "enhanced", "approved", "takes", "rev"];
 /// A tool block's LoRAs, beside its fields and model slots.
 pub const LORAS: &str = "loras";
 /// What a take can be.
 pub const STATES: [&str; 3] = ["done", "queued", "running"];
 
-/// A node key that names a tool: `pkg/fn`, `org/pkg/fn@release`, or local code's `./dir/fn`.
+/// A node key that names what makes it: a model, `minimax-h3`, or `pkg/fn`, `org/pkg/fn@release`, or local code's `./dir/fn`.
 pub fn is_tool(key: &str) -> bool {
-    key.contains('/')
+    key.contains('/') || crate::builtins::find(plain(key)).is_some()
 }
 
 /// A tool id without its `@release`.
@@ -247,7 +247,6 @@ pub fn schema(tools: &[Tool]) -> Value {
         })),
         ("description".to_owned(), json!({"type": "string", "description": "What it is, for whatever mentions it"})),
         ("text".to_owned(), json!({"type": "string", "description": "A text node's words: a mention of it reads them in place"})),
-        ("attached_to".to_owned(), json!({"type": ["string", "null"], "description": "Text node only: host node name to attach beside on the canvas (layout metadata only; never a generation input)"})),
         ("collapsed".to_owned(), json!({"type": "boolean", "description": "Text node only: collapse the note to a compact strip on the canvas"})),
         ("rewriter".to_owned(), json!({"type": ["string", "null"], "description": "What rewrites its prompt before a render: `off` sends the prompt as you wrote it, `qwen4` or `native` picks one, null leaves it to Settings"})),
         ("enhanced".to_owned(), json!({
@@ -553,6 +552,8 @@ pub fn schema(tools: &[Tool]) -> Value {
             "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
             "selected_references": {"type": "array", "items": {"type": "string"}, "readOnly": true, "description": "Semantic reference IDs included in the model invocation"},
             "omitted_references": {"type": "array", "items": {"type": "string"}, "readOnly": true, "description": "Semantic reference IDs omitted by the prompt enhancer"},
+            "request": {"type": "object", "readOnly": true, "description": "All that its function was asked with: the prompt as it was sent, each file by its hash, and every setting. A chat's answer has none, nor a take from before this was kept"},
+            "prompt_read": {"type": "string", "readOnly": true, "description": "The prompt as its model read it, the same as in its request or rewritten into the model's own form, without the frame its text encoder puts around every prompt. For one take by its number, with --full. Missing where that isn't known: its run isn't in this copy of the project, as after a sync, or it was made in several goes, whose words are in `shot`"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
             "shot": {"type": "object", "readOnly": true, "description": "The segments of a take made in several goes and their words, with --full"},
@@ -647,9 +648,9 @@ pub fn field_schema(field: &ToolField) -> Value {
         FieldType::Mapping => json!({"type": ["object", "null"]}),
         FieldType::Timeline => json!({
             "type": "object",
-            "properties": {"tracks": {"type": "array", "maxItems": 1, "items": {"type": "object", "properties": {"clips": {"type": "array", "items": {
+            "properties": {"tracks": {"type": "array", "items": {"type": "object", "properties": {"main": {"type": "boolean"}, "clips": {"type": "array", "items": {
                 "type": "object",
-                "properties": {"clip": {"type": "string", "pattern": MENTION}, "in": {"type": "integer", "minimum": 0}, "out": {"type": "integer", "minimum": 1}, "frames": {"type": "integer", "minimum": 1}},
+                "properties": {"clip": {"type": "string", "pattern": MENTION}, "in": {"type": "integer", "minimum": 0}, "out": {"type": "integer", "minimum": 1}, "frames": {"type": "integer", "minimum": 1}, "framing": {"enum": ["fill", "fit"]}, "at": {"type": "integer", "minimum": 0}},
                 "required": ["clip"],
                 "additionalProperties": false,
             }}}, "additionalProperties": false}}},
@@ -695,7 +696,6 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         row("character", "image node without a tool: raws and looks. Each Look selects its approved take by ID"),
         row("description", "text, for whatever mentions it"),
         row("text", "a text node's words"),
-        row("attached_to", "text node only: host node name to attach beside on the canvas, or null"),
         row("collapsed", "text node only: true to collapse on the canvas"),
         row("<tool id>", "the tool's id IS the YAML key (not `tool:`), mapping to its fields, model slots and loras: cozy explain <tool id>"),
         row("rewriter", "off sends the prompt as you wrote it; null leaves rewriting it to Settings"),
@@ -719,7 +719,7 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
 pub fn explain_kind(kind: &str, tools: &[Tool]) -> Vec<String> {
     let making: Vec<&Tool> = tools.iter().filter(|tool| kind_of(&tool.makes, Some(&tool.id)) == kind).collect();
     let mut lines = vec![match kind {
-        "text" => "text: words a mention reads in place, or a standalone note (no tool, no takes; un-mentioned notes never affect renders). Set attached_to: <node> to latch beside a host node's right edge and collapsed: true to compact it on the canvas".to_owned(),
+        "text" => "text: words a mention reads in place, or a standalone note (no tool, no takes; un-mentioned notes never affect renders). Set collapsed: true to compact it on the canvas".to_owned(),
         "edit" => "edit: videos and stills joined into one, by cozy/edit, free, with no machine".to_owned(),
         media => format!("{media}: a {media} file per take, made by its tool, or imported"),
     }];
@@ -934,7 +934,7 @@ pub fn words(field: &ToolField) -> String {
         FieldType::Group => "group".to_owned(),
         FieldType::Seed => "integer, default new each render".to_owned(),
         FieldType::Mapping => "mapping".to_owned(),
-        FieldType::Timeline => "one track of clips, each clip: <name>, with in and out frames for part of a video, or frames for a still".to_owned(),
+        FieldType::Timeline => "tracks of clips from the lowest, a higher one covering it, each clip: <name>, with in and out frames for part of a video, or frames for a still".to_owned(),
     };
     let label = (field.label.to_lowercase() != field.field.replace('_', " ")).then(|| field.label.to_lowercase());
     match (field.advanced, label) {

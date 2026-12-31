@@ -120,6 +120,16 @@ pub(crate) fn may_leave_ram(row: &crate::store::MachineRow, frame: &v1::StatusFr
     }
 }
 
+/// Refusal of an encrypted project's work whose person named only machines it doesn't go to: `why`, each of them, and `others`, the
+/// person's own machines that could take it. It never goes there unasked.
+fn named_refusal(peers: bool, why: &[String], others: &[On]) -> Error {
+    let (kind, code) = if peers { (Kind::Forbidden, "encrypted_project_peer_forbidden") } else { (Kind::Unavailable, "machine_swaps") };
+    let names: Vec<String> = others.iter().map(ToString::to_string).collect();
+    let refused = Error::new(kind, code, why.join(" "))
+        .remedy(format!("Nothing was sent. Run it on {} instead, or on a new machine with `--on new:<card>`.", names.join(" or ")));
+    names.iter().take(2).fold(refused, |refused, name| refused.next(format!("… --on {name}")))
+}
+
 /// Refusal when `why`, each of the machines that could take an encrypted project's work is one whose memory may leave it.
 fn swaps_refusal(why: &[String]) -> Error {
     Error::new(Kind::Unavailable, "machine_swaps", why.join(" ")).remedy("Rent another machine with `--on new:<card>`.").next("cozy machine rent")
@@ -174,8 +184,8 @@ pub(crate) fn verify_maintenance_machine(machine: &str) -> Placed {
 ///    Fails closed (returns an error) if `work.project` cannot be resolved. Nor is a machine whose memory can go to a disk (`may_leave_ram`).
 /// 3. Named (`work.named`) or project-pinned (`project::machines_of`) machines, the pinned ones without those that are gone
 ///    (`Machines::gone`): if a peer, or one whose memory may leave it, is
-///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains,
-///    falls back to the user's own machines (or refuses, naming a new rental, when none can run).
+///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains, named ones are refused, saying
+///    what else could take it, and pinned ones fall back to the user's own machines (or refuse, when none can run).
 /// 4. Fallback (`work.fallback`): never includes a peer it didn't name (`cl-1066`).
 pub(crate) fn candidates(api: &Arc<Api>, work: &Work<'_>) -> Result<Candidates, Error> {
     let encrypted = match work.project {
@@ -290,6 +300,10 @@ pub(crate) fn candidates(api: &Arc<Api>, work: &Work<'_>) -> Result<Candidates, 
             if usable_own_pool.is_empty() {
                 return Err(if skipped.is_empty() { swaps_refusal(&warnings) } else { encrypted_peer_refusal(&skipped) });
             }
+            // A machine named with `--on` is binding; the project's own choice is a preference, and the warnings say it was passed over.
+            if !work.named.is_empty() {
+                return Err(named_refusal(!skipped.is_empty(), &warnings, &usable_own_pool));
+            }
             usable_own_pool
         } else {
             kept
@@ -330,6 +344,8 @@ pub(crate) struct Job {
     pub priority: v1::Priority,
     /// The machines it may go to.
     pub on: Vec<On>,
+    /// Its person named them (`--on`): with none that can take it, it's refused, never sent to another.
+    pub named: bool,
     /// Its project's scope: its history (`prior`) and what `local` holds of it (`scoped_picture`) are read in its project alone. None:
     /// no project, or a locked one, read machine-wide only.
     pub scope: Option<crate::private_io::Scope>,
@@ -1009,7 +1025,7 @@ fn most_urgent(store: &crate::store::Store, machine: &str) -> v1::Priority {
 
 /// Why the built-in `package` won't do `request`, as `function`'s worker would say it once everything is downloaded (cr-760).
 pub(crate) fn request_refused(package: &str, function: &str, attention_kernel: &str, request: &serde_json::Value, files: &[v1::InputFile]) -> Option<v1::Reason> {
-    let message = engine::request_refused(package, function, attention_kernel, request, files)?;
+    let message = cozy_runtime::request_refused(package, function, attention_kernel, request, files)?;
     Some(v1::Reason { code: "invalid_request".into(), message, origin: "request".into(), ..Default::default() })
 }
 
@@ -1119,8 +1135,8 @@ pub(crate) fn soonest(offers: &[Offer], now: i64) -> Option<&Offer> {
 
 /// Where a job goes that no machine of `on` quoted a finish for. A run named to one place goes there, which refuses it as it does;
 /// of several machines, the first, a rental before this computer, that can take a run at all (one booting or updating waits there).
-/// With none of them, where a run naming none would go, said once (fix, don't refuse; cl-1066): the soonest of those to finish `job`
-/// as each quotes it, so never one that can't run it (cl-1279). Refused only when nothing can take it.
+/// With none of them, where a run naming none would go, said once, unless its person named them (`Job::named`): the soonest of those to
+/// finish `job` as each quotes it, so never one that can't run it (cl-1279). Refused only when nothing it may go to can take it.
 pub(crate) async fn takes(api: &Arc<Api>, on: &[On], offers: &[Offer], job: Option<&Job>) -> Result<(On, Option<String>), Error> {
     // One that can't run it is never sent it (cl-1175, cl-1279): nothing of it would start to download there.
     let unable = |machine: &On| offers.iter().any(|offer| offer.unable() && offer.machine == *machine);
@@ -1157,7 +1173,7 @@ pub(crate) async fn takes(api: &Arc<Api>, on: &[On], offers: &[Offer], job: Opti
         .into_iter()
         .filter(|other| !on.contains(other) && matches!(other, On::Machine(_)))
         .collect();
-    if let (Some(job), false) = (job, others.is_empty()) {
+    if let (Some(job), false) = (job.filter(|job| !job.named), others.is_empty()) {
         let (quoted, _) = Box::pin(self::offers(api, std::slice::from_ref(&Job { on: others, ..job.clone() }), false)).await;
         if let Some(offer) = quoted.first().and_then(|quoted| soonest(quoted, now_ms())) {
             return Ok((offer.machine.clone(), Some(format!("{said} It goes to {}.", offer.machine))));
@@ -1191,7 +1207,7 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
         return Err(format!("it isn't working ({})", broken.message));
     }
     // Any version takes work (cl-1069); one on an older minor this computer may move is updated first, and placed once it's done.
-    let own = api::RELEASE;
+    let own = api::release();
     if update
         && !same_minor(&frame.node.version, own)
         && !rc_version()
@@ -1347,10 +1363,16 @@ fn unused(used_ms: i64, now: i64) -> String {
     }
 }
 
-/// The machine of `offers` that can't run a job (`Offer::unable`): this computer's first, else one without a GPU for it, else the one
-/// shortest of room. None: each can.
+/// The machine of `offers` that can't run a job (`Offer::unable`): this computer's first, else the one shortest of room. One that has no GPU
+/// at all only if there's no other: it says nothing of why the one that has one can't. None: each can.
 pub(crate) fn unable(offers: &[Offer]) -> Option<&Offer> {
-    offers.iter().filter(|offer| offer.unable()).min_by_key(|offer| (!offer.machine.is_local(), offer.short_bytes))
+    let bare = |offer: &Offer| offer.no_gpu() && !offer.gpu_unusable();
+    offers.iter().filter(|offer| offer.unable()).min_by_key(|offer| (bare(offer), !offer.machine.is_local(), offer.short_bytes))
+}
+
+/// Whether `code` is a refusal of `cant`: no machine can run it as it is now.
+pub(crate) fn cant_run(code: &str) -> bool {
+    matches!(code, "machine_disk_full" | "machine_no_gpu" | "machine_gpu_unusable" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
 }
 
 /// Why `job`'s prompt can't be rewritten on any of its machines for want of room, though it could be made there: it waits as one whose own
@@ -1882,8 +1904,7 @@ pub(crate) mod tests {
         let unnamed = candidates(&api, &Work::for_project(Some(&plain_str))).unwrap().machines;
         assert!(peers.iter().all(|peer| unnamed.contains(peer)), "{unnamed:?}");
 
-        // 2. Named `--on peer-compute` and `--on peer-vault` on encrypted project:
-        //    skipped with exact warning and falls back to `local`, or refused where this computer can't render.
+        // 2. Named `--on peer-compute` and `--on peer-vault` on encrypted project: refused, and `local` offered where it can render.
         for peer in ["peer-compute", "peer-vault"] {
             let named = [On::Machine(peer.into())];
             let res = candidates(&api, &Work::named(Some(&enc_str), &named));
@@ -1893,18 +1914,9 @@ pub(crate) mod tests {
                 assert!(err.message.contains("--on new:<card>"), "{}", err.message);
                 continue;
             }
-            let res = res.unwrap();
-            assert_eq!(
-                res.warnings,
-                vec![format!(
-                    "{peer} is someone else's computer, so this encrypted project's work stays on yours."
-                )]
-            );
-            assert!(
-                !res.machines.iter().any(|m| m == &On::Machine(peer.into())),
-                "peer {peer} must not remain in candidates"
-            );
-            assert_eq!(res.machines, vec![On::Machine("local".into())]);
+            let err = res.unwrap_err();
+            assert_eq!((err.code.as_str(), err.message.as_str()), ("encrypted_project_peer_forbidden", encrypted_peer_warning(peer).as_str()));
+            assert!(err.remedy.as_ref().is_some_and(|remedy| remedy.contains("Run it on local")));
         }
 
         // 3. cl-1585: nor does it get one of its own machines whose memory can go to a disk, or that doesn't say. Any other project does.
@@ -1917,12 +1929,19 @@ pub(crate) mod tests {
             let row = calcifer.store().machine("rental").unwrap().unwrap();
             assert!(may_leave_ram(&row, &engine_before_both).is_some() && may_leave_ram(&row, &Default::default()).is_none(), "it's still starting");
             let named = std::slice::from_ref(&rental);
-            for work in [Work::for_project(Some(&enc_str)), Work::named(Some(&enc_str), named)] {
-                let got = candidates(&api, &work).unwrap();
-                assert_eq!(got.machines.contains(&rental), goes, "{swap:?}");
-                // Said without being named too, as only this computer is left.
-                assert_eq!(got.warnings.iter().filter(|said| said.starts_with("rental ")).count(), usize::from(!goes), "{swap:?}: {:?}", got.warnings);
-                assert_eq!(got.warnings.iter().any(|said| said.contains("`cozy machine update rental`")), swap.is_none(), "{swap:?}: {:?}", got.warnings);
+            let got = candidates(&api, &Work::for_project(Some(&enc_str))).unwrap();
+            assert_eq!(got.machines.contains(&rental), goes, "{swap:?}");
+            // Said without being named too, as only this computer is left.
+            assert_eq!(got.warnings.iter().filter(|said| said.starts_with("rental ")).count(), usize::from(!goes), "{swap:?}: {:?}", got.warnings);
+            assert_eq!(got.warnings.iter().any(|said| said.contains("`cozy machine update rental`")), swap.is_none(), "{swap:?}: {:?}", got.warnings);
+            // Named, it's that one or none; beside one that can take it, that one.
+            match candidates(&api, &Work::named(Some(&enc_str), named)) {
+                Ok(got) => assert_eq!((goes, got.machines), (true, named.to_vec()), "{swap:?}"),
+                Err(e) => assert!(!goes && e.code == "machine_swaps" && e.message.starts_with("rental "), "{swap:?}: {e:?}"),
+            }
+            if platform::Os::CURRENT.local_inference() {
+                let both = [rental.clone(), On::Machine("local".into())];
+                assert_eq!(candidates(&api, &Work::named(Some(&enc_str), &both)).unwrap().machines, both[usize::from(!goes)..], "{swap:?}");
             }
             assert!(candidates(&api, &Work::named(Some(&plain_str), named)).unwrap().machines.contains(&rental));
         }

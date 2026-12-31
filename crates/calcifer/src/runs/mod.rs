@@ -33,6 +33,7 @@ pub(crate) mod goes;
 pub(crate) mod report;
 pub(crate) mod spec;
 pub(crate) mod target;
+mod words;
 
 use bind::Terms;
 use target::Resolved;
@@ -447,7 +448,7 @@ fn is_auto_run_request(ask: &RunRequest) -> bool {
 }
 
 /// The fields of an `input` that aren't the chosen tool's.
-const AUTO_FIELDS: &[&str] = &["model", "kind", "capability", "style", "max_vram_gb", "prompt", "negative_prompt"];
+const AUTO_FIELDS: &[&str] = &["model", "kind", "capability", "prompt", "negative_prompt"];
 
 /// A request term that names its field: the field (the routing's own in any case, as a tool's are), its value and whether
 /// that is JSON (`key:=json`). Bare text is `None`, also when it holds an `=` (`a sign saying E=mc2`).
@@ -642,6 +643,9 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
     {
         summary.push_str(&format!(" — {rationale}"));
     }
+    if let Some(better) = &plan.provenance.better {
+        summary.push_str(&format!(". {}", better.line));
+    }
     Note {
         level: NoteLevel::Info,
         message: summary,
@@ -651,9 +655,6 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
 /// Parsed fields from an opt-in `model == "auto"` / `target == "auto"` / `cozy/auto` request.
 struct ParsedAutoAsk {
     original_prompt: String,
-    capability: Option<String>,
-    style: Option<String>,
-    max_vram_gb: Option<u32>,
     node_kind: String,
     user_params: serde_json::Map<String, serde_json::Value>,
 }
@@ -662,15 +663,10 @@ fn parse_auto_request(ask: &RunRequest) -> Result<ParsedAutoAsk, Error> {
     let input = auto_input(ask)?;
     let original_prompt = auto_prompt(&input)?;
     let word = |field: &str| input.get(field).and_then(serde_json::Value::as_str).map(str::to_owned);
-    let (capability, style) = (word("capability"), word("style"));
-    let max_vram_gb = input.get("max_vram_gb").and_then(serde_json::Value::as_u64).and_then(|v| u32::try_from(v).ok());
-    let node_kind = crate::prompts_route::infer_kind(word("kind").as_deref(), capability.as_deref())?;
+    let node_kind = crate::prompts_route::infer_kind(word("kind").as_deref(), word("capability").as_deref())?;
     let user_params = input.into_iter().filter(|(k, v)| !v.is_null() && !AUTO_FIELDS.contains(&k.as_str())).collect();
     Ok(ParsedAutoAsk {
         original_prompt,
-        capability,
-        style,
-        max_vram_gb,
         node_kind,
         user_params,
     })
@@ -858,82 +854,67 @@ async fn resolve_or_prepare_auto_run(
         Some(project) => Some(api.projects.store(api, project).await?.project_id().to_owned()),
         None => None,
     };
+    let may_go = |ask: &RunRequest| Ok::<_, Error>(crate::placement::candidates(api, &crate::placement::Work::named(ask.project.as_deref(), &ask.on))?.machines);
     let route_input = crate::router::RouteInput {
         node_kind: parsed.node_kind.clone(),
         original_prompt: parsed.original_prompt.clone(),
         mentions: Vec::new(),
         user_params: parsed.user_params.clone(),
         images: Vec::new(),
+        on: may_go(ask)?,
     };
-    let prepared = crate::router::prepare_route_with_api(
-        api,
-        project_id.as_deref(),
-        &ask.hub,
-        parsed.capability.as_deref(),
-        parsed.style.as_deref(),
-        parsed.max_vram_gb,
-        route_input,
-        false,
-    )
-    .await?;
+    let prepared = crate::router::prepare_route_with_api(api, project_id.as_deref(), &ask.hub, route_input, false).await?;
 
     let route_key = auto_route_run_key(key);
     let existing = routing_run(api, ask.project.as_deref(), key).await?;
 
-    let route_run = match existing {
-        Some(ref row) => api.calcifer.record(row).map_err(refused)?,
+    let route_run = match &existing {
+        Some(row) => Ok(api.calcifer.record(row).map_err(refused)?),
         None => {
             let route_ask = build_routing_ask(ask, &prepared.system, &prepared.user);
-            let submitted = Box::pin(request(api, &route_key, route_ask)).await?;
-            if submitted.preparing {
-                return Ok(AutoStep::Preparing(submitted));
+            match Box::pin(request(api, &route_key, route_ask)).await {
+                Ok(submitted) if submitted.preparing => return Ok(AutoStep::Preparing(submitted)),
+                Err(why) if !crate::router::cant_be_asked(&why.code) => return Err(why),
+                sent => sent.map(|submitted| submitted.run),
             }
-            submitted.run
         }
     };
-
-    match route_run.status {
-        api::calcifer::Status::Queued
-        | api::calcifer::Status::InProgress
-        | api::calcifer::Status::Unknown => {
+    let ranked = match route_run {
+        Err(why) => crate::router::unasked(&prepared, &why),
+        Ok(run) if matches!(run.status, api::calcifer::Status::Queued | api::calcifer::Status::InProgress | api::calcifer::Status::Unknown) => {
             return Ok(AutoStep::Preparing(Submitted {
-                run: route_run,
+                run,
                 replay: existing.is_some(),
-                notes: vec![Note {
-                    level: NoteLevel::Info,
-                    message: "Routing with Qwen4 to choose the best tool…".into(),
-                }],
+                notes: vec![Note { level: NoteLevel::Info, message: "Routing with Qwen4 to choose the best tool…".into() }],
                 preparing: true,
             }));
         }
-        api::calcifer::Status::Failed | api::calcifer::Status::Canceled => {
-            let detail = route_run
-                .reason
-                .as_ref()
-                .map(|r| r.message.clone())
-                .unwrap_or_else(|| "Auto routing run did not complete.".to_owned());
-            return Err(Error::new(Kind::Unavailable, "auto_route_failed", detail));
-        }
-        api::calcifer::Status::Completed => {}
-    }
+        Ok(run) => ranked_by(&prepared, run)?,
+    };
+    let as_new = onto_routing_machine(api, key, ask).await?;
+    let plan = crate::project::auto::settle(api, &ask.hub, &may_go(ask)?, ranked, None).await;
 
-    let raw_text = crate::vlm::extract_qwen_result_text(route_run.result.as_ref())
-        .or_else(|| route_run.text.first().map(|t| t.text.clone()))
-        .unwrap_or_default();
-    let cleaned = crate::vlm::strip_think_blocks(&raw_text);
-    let plan = crate::router::validate_and_finalize_plan(
-        &cleaned,
+    save_bound_auto_plan(api, ask.project.as_deref(), key, req_digest, &plan).await?;
+    let note = apply_auto_plan_to_request(ask, &plan);
+    Ok(AutoStep::Routed(plan, note, as_new))
+}
+
+/// What `run`, a routing run that has ended, ranked for `prepared`'s request.
+fn ranked_by(prepared: &crate::router::PreparedAutoRoute, run: api::calcifer::Run) -> Result<crate::router::Ranked, Error> {
+    if run.status != api::calcifer::Status::Completed {
+        let (code, said) = run.reason.map_or_else(|| (String::new(), "Auto routing run did not complete.".to_owned()), |reason| (reason.code, reason.message));
+        let why = Error::new(Kind::Unavailable, "auto_route_failed", said);
+        return if crate::router::cant_be_asked(&code) { Ok(crate::router::unasked(prepared, &why)) } else { Err(why) };
+    }
+    let answered = crate::vlm::extract_qwen_result_text(run.result.as_ref()).or_else(|| run.text.first().map(|text| text.text.clone())).unwrap_or_default();
+    crate::router::validate_and_finalize_plans(
+        &crate::vlm::strip_think_blocks(&answered),
         Some(crate::vlm::default_qwen4_checkpoint().to_owned()),
         &prepared.input,
         &prepared.candidates,
         &prepared.catalog,
         &prepared.full_tools,
-    )?;
-
-    save_bound_auto_plan(api, ask.project.as_deref(), key, req_digest, &plan).await?;
-    let note = apply_auto_plan_to_request(ask, &plan);
-    let as_new = onto_routing_machine(api, key, ask).await?;
-    Ok(AutoStep::Routed(plan, note, as_new))
+    )
 }
 
 /// The routing run recorded for the auto request under `key`, if it was sent.
@@ -1169,6 +1150,7 @@ impl Unwritten {
                 },
             };
             let plan = ::api::invocation_plan::InvocationPlan {
+                workflow: None,
                 references: plan_refs,
                 params: made.params.clone(),
                 prompt: ::api::invocation_plan::PromptBody::from_wire_str(&made.prompt, form),
@@ -1404,7 +1386,7 @@ async fn updating(api: &Arc<Api>, run: &api::calcifer::Run, _project: bool) -> O
                 format!("Updating {machine} to {} first.", run.target)
             }
         }
-        _ => format!("Updating {machine} to cozy {} first.", ::api::RELEASE),
+        _ => format!("Updating {machine} to cozy {} first.", ::api::release()),
     };
     Some(Note { level: NoteLevel::Info, message })
 }
@@ -1502,8 +1484,14 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             card.interface_document(),
         )
     };
+    // A model named alone: its words say which function.
+    let worded = match function.or(target::only_function(interface)) {
+        None if given => words::asked(interface, ask, direct_enhancer_mode == ::api::canonical_prompt::EnhancerMode::Off)?,
+        _ => None,
+    };
+    let ask = worded.as_ref().map_or(ask, |(_, ask)| ask);
     // Refused or listed before anything starts or installs.
-    let Some(function) = function.or(target::only_function(interface).filter(|_| given)) else {
+    let Some(function) = function.or(target::only_function(interface).filter(|_| given)).or(worded.as_ref().map(|(function, _)| function.as_str())) else {
         let release = match &resolved {
             Resolved::Release { release: Some(release), .. } => Some(release.as_str()),
             _ => None,
@@ -1553,9 +1541,24 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         }
     };
     let (mut submit, mut notes, remote_inputs, explicit_fields, raw_prompt_text) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
+    if purpose == For::Run && !callable.calls.is_empty() {
+        let Resolved::Release { package, card, .. } = &resolved;
+        let caller = crate::project::host::Package::of_card(package.clone(), None, card, has_wasm).function(&callable.name)?;
+        let source = |callee: &crate::project::host::Renderer, staged: &mut Vec<StagedInput>| match api.packages.installed_as(&callee.package, &callee.release) {
+            Some(installed) => {
+                let (card, files) = installed.stage_card()?;
+                staged.extend(files);
+                Ok(v1::Release { package: callee.package.clone(), release: installed.version, digest: installed.digest, card })
+            }
+            None => Ok(v1::Release::of(&callee.package, &callee.release, &callee.digest)),
+        };
+        submit.spec.calls = crate::project::host::Host::new(api).releases_called(&hub, &caller, &submit.on, &mut submit.inputs, source).await?;
+    }
     if let (Some(_), Some(named)) = (&ended, ask.project.as_deref()) {
         api.projects.store(api, named).await?.machines_ended_said();
     }
+    // Its project's choice of machines was passed over: its record says so too.
+    submit.warnings.extend(placement_warnings.iter().map(|said| ::api::calcifer::Warning { code: "machine_passed_over".into(), message: said.clone() }));
     for warning in placement_warnings.into_iter().chain(ended) {
         notes.push(Note { level: NoteLevel::Warning, message: warning });
     }
@@ -1697,12 +1700,39 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said, weighed) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, cost, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
+            let (mut chosen, offered, said, weighed) = crate::project::run_on(api, &set, !ask.on.is_empty(), &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, cost, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
                 notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Info, message }));
             }
             if ask.ahead {
+                // Speculative prompt enhancements (`cl-1855`): prefer an idle ready machine that
+                // already holds the model (`fetch_bytes == 0`); otherwise queue onto the busy
+                // ready machine with the shortest ETA that already holds the model.
+                if set.len() > 1
+                    && weighed
+                    && let Some(first_offers) = offered.first()
+                {
+                    let now = crate::store::now_ms();
+                    let ready_local: Vec<crate::placement::Offer> = first_offers
+                        .iter()
+                        .filter(|offer| offer.fits && offer.fetch_bytes == 0)
+                        .cloned()
+                        .collect();
+                    let idle_local: Vec<crate::placement::Offer> = ready_local
+                        .iter()
+                        .filter(|offer| matches!(&offer.machine, On::Machine(name) if api.machines.idle(name)))
+                        .cloned()
+                        .collect();
+                    let preferred = if !idle_local.is_empty() {
+                        crate::placement::soonest(&idle_local, now)
+                    } else {
+                        crate::placement::soonest(&ready_local, now)
+                    };
+                    if let Some(offer) = preferred {
+                        chosen = Ok((offer.machine.clone(), None));
+                    }
+                }
                 let why = match &chosen {
                     Ok((goes, _)) => crate::placement::not_ahead(goes, offered.first().and_then(|offers| offers.iter().find(|offer| weighed && offer.machine == *goes))),
                     Err(e) => Some(e.message.clone()),
@@ -1715,7 +1745,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             // or fewer GPUs in service than explicitly asked): refused before anything downloads, with the rental its asker may choose instead.
             // So is a run that names its machine: no model runs on a CPU, and it would say so only after its download (cr-760).
             if let Err(e) = &chosen
-                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | "machine_gpu_unusable" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
+                && crate::placement::cant_run(&e.code)
                 && !estimates
             {
                 // A new driver costs nothing, a rental does.
@@ -1780,10 +1810,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     if let Some(goes) = &submit.goes {
         let words = if goes.divide { "Qwen4 divides its description over them first." } else { "Each gets the prompt as it's written." };
         notes.push(Note { level: NoteLevel::Info, message: format!("It's made in {} segments, one after the other, each from the end of the one before. {words}", goes.count()) });
-        // Its length, time and price are the whole shot's (`placement::Job::goes`).
+        // Its length and time are the whole shot's (`placement::Job::goes`).
         let offer = offers.first().and_then(|offers| offers.iter().find(|offer| offer.machine == submit.on));
         let ms = offer.and_then(|offer| Some(offer.finish_at_ms? - offer.start_at_ms?));
-        notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(api, &submit.on, ms)) }));
+        notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(&submit.on, ms)) }));
     }
     // A GPU this computer would run it poorly on, said as a render's box says it, never asked (cl-897).
     if submit.on.is_local() && gpu && ask.warm.is_none() {
@@ -2554,7 +2584,6 @@ pub(crate) mod tests {
             input: Some(serde_json::Map::from_iter([
                 ("model".into(), serde_json::json!("auto")),
                 ("prompt".into(), serde_json::json!("wushu fighter in rain")),
-                ("style".into(), serde_json::json!("anime")),
                 ("negative_prompt".into(), serde_json::json!("stale negative")),
             ])),
             input_text: Some("stale: text".into()),
@@ -2571,6 +2600,7 @@ pub(crate) mod tests {
         let plan = crate::router::AutoRoutePlan {
             model_key: "sdxl/image@person-a/pony-mix".into(),
             tool: "sdxl/image".into(),
+            title: "SDXL".into(),
             prompt_field: "prompt".into(),
             models_override: Some(serde_json::json!({
                 "model": {
@@ -2594,8 +2624,10 @@ pub(crate) mod tests {
                 negative_prompt: None,
                 rationale: Some("Highest anime routing score with wushu LoRA".into()),
                 router_model: Some("qwen4-35b".into()),
+                better: None,
                 warnings: Vec::new(),
             },
+            unasked: false,
         };
 
         // As the CLI sends them, every spelling of one prompt reads the same, and only what the routing read is kept from the tool.
@@ -2640,7 +2672,6 @@ pub(crate) mod tests {
         assert!(model_auto.loras.contains(&"model=kungfu/wushu-action,0.8".to_owned()));
         let input = model_auto.input.as_ref().unwrap();
         assert!(input.get("model").is_none());
-        assert!(input.get("style").is_none());
         assert!(input.get("instructions").is_none());
         // Stale negative_prompt is removed when plan.negative_prompt is None.
         assert!(input.get("negative_prompt").is_none());
@@ -3039,6 +3070,50 @@ pub(crate) mod tests {
                 other.prompt_guide = guide;
                 assert_eq!(crate::enhance::rewrites("acme/klein", &other, &image), other.prompt_guide.is_some());
             }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// An encrypted project's run whose person named a machine that may write its memory to a disk is refused, saying which could take it:
+    /// it never goes to that one by itself. If its project only prefers that machine, it goes on, and the run's record says why.
+    #[test]
+    fn a_run_goes_to_no_other_machine_than_the_one_named() {
+        use ::api::machine::{NodePhase, NodeStatus, StatusFrame, Swap};
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let api = offline(dir.path());
+            let _serial = crate::project::vault::locking_tests::VAULT_TEST_SERIAL.lock().await;
+            let vault = crate::project::vault::locking_tests::open_test_vault(&api, dir.path(), "private", "one");
+            for (name, state, swap) in [("swaps", ::api::calcifer::MachineState::Ready, Swap::Disk), ("keeps", ::api::calcifer::MachineState::Booting, Swap::Off)] {
+                api.calcifer.maintenance_store().put_machine(&rented(dir.path(), name, state)).unwrap();
+                let phase = if name == "swaps" { NodePhase::Ready } else { NodePhase::default() };
+                let node = NodeStatus { phase, ..Default::default() };
+                api.machines.record_test_frame(name, StatusFrame { files_memory_bytes: Some(1 << 30), swap: Some(swap), node, ..Default::default() });
+            }
+            let ask = |on: Vec<super::On>| RunRequest {
+                target: "_/qwen4/ask".into(), project: Some(vault.id.clone()), on, input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+            };
+            let refused = match super::prepare(&api, "named", &ask(vec![super::On::Machine("swaps".into())]), super::For::Run).await {
+                Err(refused) => refused,
+                Ok(_) => panic!("it goes elsewhere"),
+            };
+            assert_eq!(refused.code, "machine_swaps");
+            assert!(refused.message.starts_with("swaps ") && refused.remedy.as_ref().is_some_and(|remedy| remedy.contains("keeps")), "{refused:?}");
+
+            // A render on a machine that has ended goes to no other either.
+            let base = served(&api).await;
+            api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "over", ::api::calcifer::MachineState::Ended)).unwrap();
+            let answer = reqwest::Client::new().post(format!("{base}/v1/projects/{}/runs", vault.id)).json(&serde_json::json!({"names": [], "on": ["over"]})).send().await.unwrap();
+            assert!(answer.status().is_server_error());
+            assert_eq!(answer.json::<serde_json::Value>().await.unwrap()["error"]["code"], "machines_unavailable");
+
+            // Chosen for the project, it's said at once.
+            let chosen: serde_json::Value = reqwest::Client::new().put(format!("{base}/v1/projects/{}/machines", vault.id))
+                .json(&serde_json::json!({"machines": ["swaps"]})).send().await.unwrap().json().await.unwrap();
+            assert!(chosen["said"][0].as_str().is_some_and(|said| said.starts_with("swaps ")), "{chosen}");
+            let Ok(super::Prepared::Run { submit, .. }) = super::prepare(&api, "preferred", &ask(vec![]), super::For::Run).await else { panic!("a preference refuses nothing") };
+            assert_ne!(submit.on, super::On::Machine("swaps".into()));
+            assert!(submit.warnings.iter().any(|said| said.code == "machine_passed_over" && said.message.starts_with("swaps ")), "{:?}", submit.warnings);
             api.down().await.unwrap();
         });
     }
@@ -3877,8 +3952,8 @@ pub(crate) mod tests {
             // That one card isn't all that Auto chooses by: it reads the catalog beside its first choice, and never again.
             let reads = || heard.lock().unwrap().iter().filter(|path| *path == "/v1/models").count();
             for _ in 0..3 {
-                let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![] };
-                crate::router::prepare_route_with_api(&api, None, "", None, None, None, input, false).await.unwrap();
+                let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![], on: vec![] };
+                crate::router::prepare_route_with_api(&api, None, "", input, false).await.unwrap();
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 assert_eq!(reads(), 1);
             }
@@ -3943,7 +4018,7 @@ pub(crate) mod tests {
                 let held = v1::Checkpoint { tree: format!("sha256:{}", "a".repeat(64)), manifest: format!("sha256:{}", "b".repeat(64)), role: "model".into(), release: release.into(),
                     bytes: 20 << 30, held_bytes: 20 << 30, complete: Some(true), ..Default::default() };
                 api.machines.stream_test_frame("local", v1::StatusFrame {
-                    node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::RELEASE.into(), ..Default::default() },
+                    node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::release().into(), ..Default::default() },
                     gpus: vec![v1::Gpu { name: "NVIDIA GeForce RTX 5090".into(), memory_bytes: 32 << 30, ..Default::default() }],
                     serving_gpus: 1, queue: Some(vec![]), files_memory_bytes: Some(64 << 30), swap: Some(v1::Swap::Off),
                     models: vec![v1::Model { model: qwen4.into(), checkpoints: vec![held], ..Default::default() }],
@@ -4498,12 +4573,13 @@ pub(crate) mod tests {
     /// A routing's choice: FLUX.3 Klein, for a picture of a cat.
     fn a_cat() -> crate::router::AutoRoutePlan {
         crate::router::AutoRoutePlan {
-            model_key: "flux-3-klein/image".into(), tool: "flux-3-klein/image".into(), prompt_field: "prompt".into(),
+            model_key: "flux-3-klein/image".into(), tool: "flux-3-klein/image".into(), title: "FLUX.3 Klein".into(), prompt_field: "prompt".into(),
             models_override: None, lora_override: None, params: BTreeMap::new(), prompt: "a cat".into(), negative_prompt: None,
             provenance: ::api::calcifer::project::AutoRouteProvenance {
                 router_model: None, tool: "flux-3-klein/image".into(), checkpoint: None, loras: vec![], params: BTreeMap::new(),
-                prompt: "a cat".into(), negative_prompt: None, rationale: None, warnings: vec![],
+                prompt: "a cat".into(), negative_prompt: None, rationale: None, better: None, warnings: vec![],
             },
+            unasked: false,
         }
     }
 
@@ -4620,8 +4696,8 @@ pub(crate) mod tests {
             "target": "auto", "project": id, "terms": ["prompt=a cat"], "on": ["new:rtx-5090"], "gpus": 2, "agreed": {"usd_micros_per_hour": 5_000_000},
         })).unwrap();
         let quoted = crate::router::scoped_candidates_with_api(&api, None, "", "image", "a cat", &[]).await.unwrap();
-        let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![] };
-        let routed = crate::router::prepare_route_with_api(&api, None, "", None, None, None, input, false).await.unwrap().candidates;
+        let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![], on: vec![] };
+        let routed = crate::router::prepare_route_with_api(&api, None, "", input, false).await.unwrap().candidates;
         for tools in [quoted, routed] {
             let cannot: Vec<_> = tools.iter().filter(|tool| api::builtins::servable(&tool.id).is_err()).map(|tool| &tool.id).collect();
             assert!(!tools.is_empty() && cannot.is_empty(), "routing may choose tools this build can't run: {cannot:?}");
@@ -4688,6 +4764,7 @@ pub(crate) mod tests {
         let plan = AutoRoutePlan {
             model_key: "flux-2/image".into(),
             tool: "flux-2/image".into(),
+            title: "FLUX.2".into(),
             prompt_field: "prompt".into(),
             models_override: None,
             lora_override: None,
@@ -4703,8 +4780,10 @@ pub(crate) mod tests {
                 prompt: "A tabby cat on a sunlit windowsill".into(),
                 negative_prompt: None,
                 rationale: Some("Best photorealistic image model".into()),
+                better: None,
                 warnings: vec![],
             },
+            unasked: false,
         };
         save_bound_auto_plan(&api, None, "key-standalone-1", "sha256:abc", &plan).await.unwrap();
         let loaded = load_bound_auto_plan(&api, None, "key-standalone-1", "sha256:abc")
@@ -4723,15 +4802,22 @@ pub(crate) mod tests {
         calcifer.close();
     }
 
-    /// The packages aren't in this crate: LTX's answer to 20 s stands in for them.
-    pub(crate) fn ltx_makes_no_20_seconds() {
-        ::api::builtins::asked_through(|package, _, _, request| (package == "_/ltx-2.5" && request["duration_s"].as_f64() == Some(20.0)).then(|| "up to 12 seconds".into()));
+    /// The packages aren't in this crate: LTX's answer to 20 s stands in for them, and a language model's to a request that says nothing.
+    pub(crate) fn packages_are_asked() {
+        ::api::builtins::asked_through(|package, function, _, request| {
+            let words = request["prompt"].as_str().or_else(|| request["prompt"]["text"].as_str()).unwrap_or_default();
+            match (package, function) {
+                ("_/ltx-2.5", _) if request["duration_s"].as_f64() == Some(20.0) => Some("up to 12 seconds".into()),
+                (_, "write") if words.trim().is_empty() && request["messages"].as_array().is_none_or(Vec::is_empty) => Some("`prompt` asks nothing: give it words or a file".into()),
+                _ => None,
+            }
+        });
     }
 
     /// cr-760: 20 s at 1080p of a model that makes 12 were quoted, a card rented for them and 38 GB downloaded before it said no.
     #[test]
     fn what_a_package_wont_do_is_said_before_a_rental_is_quoted() {
-        ltx_makes_no_20_seconds();
+        packages_are_asked();
         deep(async {
             let dir = tempfile::tempdir().unwrap();
             // Its Hub answers nobody: a quote would fail otherwise.
@@ -4959,7 +5045,6 @@ pub(crate) mod tests {
                         "acme/audio-tts" | "sdxl/image" | "flux-3-klein/image" | "flux.3-klein/speak" | "ideogram-4/speak" => serde_json::json!({
                             "release": { "release": release, "digest": "sha256:ee", "created_at": "2026-12-24T00:00:00Z" },
                             "summary": "Wasm Audio TTS",
-                            "wasm": { "sha256": "0000000000000000000000000000000000000000000000000000000000000001", "size": 128 },
                             "manifest": {
                                 "format": "cozy.package/1",
                                 "package": pkg,
@@ -4993,7 +5078,7 @@ pub(crate) mod tests {
                             );
                         }
                     };
-                    (StatusCode::OK, Json(card))
+                    (StatusCode::OK, Json(crate::hub::held::answered(card)))
                 }),
             )
             .route(
@@ -5341,6 +5426,7 @@ pub(crate) mod tests {
                     max_ratio: Some(4.0),
                     allowed_ratios: vec![],
                     default: None,
+                    keeps: None,
                 },
                 InferableParamSpec {
                     name: "steps".into(),
@@ -5355,6 +5441,7 @@ pub(crate) mod tests {
                     max_ratio: None,
                     allowed_ratios: vec![],
                     default: None,
+                    keeps: None,
                 },
             ],
             ref_limits: None,
@@ -5675,6 +5762,7 @@ pub(crate) mod tests {
         assert_eq!(klein_bundle.available_assets.len(), 1);
         assert_eq!(klein_bundle.available_assets[0].id, "ref_1");
         let klein_plan = ::api::invocation_plan::InvocationPlan {
+            workflow: None,
             references: Some(vec![::api::invocation_plan::SelectedRef::new("ref_1")]),
             params: BTreeMap::new(),
             prompt: ::api::invocation_plan::PromptBody::Text("Warm 35mm portrait of <ref_1>.".into()),

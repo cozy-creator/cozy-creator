@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use api::{
     canonical_prompt::EnhancerMode,
     error::{Error, Kind},
-    calcifer::project::{Read, Timeline, Track, Warning},
+    calcifer::project::{Read, Timeline, Warning},
     calcifer::tool::EDIT,
 };
 use serde_json::{Map, Value, json};
@@ -25,7 +25,7 @@ use super::{
 /// The name that cancels every asset's work.
 pub(crate) const ALL: &str = "all";
 /// What the platform reads of an asset. Any other key is an input.
-const PLATFORM: [&str; 13] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const PLATFORM: [&str; 14] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, DRAFTS];
 /// What's said of what a newer Cozy wrote.
 const UPDATE: &str = "Update Cozy to use it.";
 /// What goes on a function's first call, beside its input.
@@ -46,6 +46,8 @@ pub(super) const SELECTED_VERSION: &str = "selected_version";
 pub(super) const SELECTED_VERSION_ID: &str = "selected_version_id";
 /// A person's star on an asset, to find it again (cl-892): no input, so it's in no key.
 pub(super) const STARRED: &str = "starred";
+/// What the box's next takes would be made of (`draft_takes`): in no key, as a take is made of what the box says.
+pub(super) const DRAFTS: &str = "drafts";
 /// Per-model enhanced prompt map (`enhanced[model_key] -> { prompt, negative_prompt }`).
 pub(super) const ENHANCED: &str = "enhanced";
 /// Optional prompt rewriter override (`"native"` or explicit model ref; absent/null means default Qwen-4).
@@ -76,6 +78,8 @@ pub(crate) struct EnhancedPrompt {
     pub timing_ms: Option<u64>,
     /// Invocation parameters inferred by the enhancer for user-unset inferable fields (`xs-291`).
     pub inferred_params: BTreeMap<String, Value>,
+    /// The workflow the enhancer chose for words that name none (`cl-1912`).
+    pub workflow: Option<::api::workflow::WorkflowChoice>,
     /// Semantic reference IDs chosen by the enhancer (`cl-1851`).
     pub selected_references: Vec<String>,
     /// Semantic reference IDs omitted by the enhancer (`cl-1851`).
@@ -129,6 +133,9 @@ impl EnhancedPrompt {
         if !self.inferred_params.is_empty() {
             map.insert("inferred_params".to_owned(), json!(self.inferred_params));
         }
+        if let Some(workflow) = &self.workflow {
+            map.insert("workflow".to_owned(), json!(workflow));
+        }
         if !self.selected_references.is_empty() {
             map.insert("selected_references".to_owned(), json!(self.selected_references));
         }
@@ -147,10 +154,15 @@ const ACTIVE: &str = "active";
 /// `enhanced[model_key].basis`: what the draft was written from (`Doc::basis`).
 const BASIS: &str = "basis";
 
+/// Ends the basis of a box whose megapixels are set by hand. Nobody read those from its words, so given back to Auto it needs another rewrite.
+/// One written before they were set stands: no words differ for them (cl-1806).
+const SIZED: &str = "+sized";
+
 /// Whether a rewrite written from `held` is one of what the box says `now`. One that was saved without a length and sound stands whatever they
 /// are: else finished takes of it would look outdated, and rendered again they'd be other videos (xs-291).
 pub(super) fn basis_holds(held: Option<&str>, now: Option<&str>) -> bool {
-    held == now || held.is_some() && held == now.and_then(|now| Some(now.split_once('+')?.0))
+    let without = |part: &str| now.and_then(|now| Some(now.split_once(part)?.0));
+    held == now || held.is_some() && (held == without("+") || held == without(SIZED))
 }
 
 /// The rewrites somebody sends. A field that this Cozy doesn't know is a slip there, and said.
@@ -298,6 +310,14 @@ fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Resu
                     }
                 }
                 _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.inferred_params must be an object or null."))),
+            },
+            "workflow" => match v {
+                Value::Null => {}
+                chosen => {
+                    ep.workflow = Some(serde_json::from_value(chosen.clone()).map_err(|_| {
+                        invalid(ENHANCED, format!("enhanced.{model_key}.workflow must be an object with a keyword, or null."))
+                    })?);
+                }
             },
             "selected_references" | "omitted_references" | "pinned_references" => match v {
                 Value::Null => {}
@@ -482,7 +502,7 @@ const FRAME: &str = "cozy/frame";
 /// A box's primary prompt field for its tool.
 pub(super) const PROMPT: &str = "prompt";
 /// What `cozy` reads of an edit or a frame.
-const TOOL_INPUTS: [&str; 6] = ["tracks", "fps", "aspect_ratio", "resolution", "video", "at"];
+const TOOL_INPUTS: [&str; 7] = ["tracks", "fps", "aspect_ratio", "framing", "resolution", "video", "at"];
 
 /// Whether `tool` names what Calcifer makes itself: a function of the package `cozy`
 /// (excluding `cozy/auto`, which routes to a concrete generative tool at render time).
@@ -493,6 +513,12 @@ pub(crate) fn made_here(tool: &str) -> bool {
     }
     let path = api::target::written_as_path(tool) || tool.ends_with(".py");
     !path && tool.split(['@', '/']).find(|part| *part != "_") == Some(COZY)
+}
+
+/// What a box of `plain` is: what its function makes, as its interface last said, else what its model does.
+pub(super) fn tool_kind(lock: &Lock, plain: &str, node_kind: Option<&str>) -> Option<&'static str> {
+    let made = lock.makes.get(plain).map(String::as_str).or_else(|| super::workflows::makes(lock, plain, node_kind))?;
+    KINDS.iter().copied().find(|known| *known == made)
 }
 
 /// What `plain` makes, if Calcifer makes it: `cozy/edit` a video, `cozy/frame` a picture.
@@ -579,6 +605,14 @@ pub(crate) struct Asset {
     pub inputs: Map<String, Value>,
     /// Its inputs as its box says them, when that isn't `inputs`: what the page shows, and what its key holds.
     pub written: Option<Map<String, Value>>,
+    /// What its box says, where its words asked for a function (`workflows`): `target` and the fields above are that function's then.
+    pub said: Option<super::workflows::Said>,
+    /// The function that runs, and why. None: this project knows no workflows of what makes it.
+    pub runs: Option<api::workflow::Runs>,
+    /// Its prompt where no language model writes one.
+    pub told: Option<String>,
+    /// Why its words can't be made, and what to do.
+    pub refused: Option<(String, Option<String>)>,
     /// Per-model Enhanced drafts (`enhanced[model_key] -> { prompt, negative_prompt, active, basis }`), as authored.
     pub enhanced: BTreeMap<String, EnhancedPrompt>,
     /// Optional prompt rewriter override (`"native"` or explicit model reference; `None` = default Qwen-4).
@@ -606,11 +640,11 @@ pub(crate) struct Asset {
 impl Asset {
     /// Deterministic per-model key for this asset's currently selected tool and primary checkpoint.
     pub(crate) fn active_model_key(&self) -> Option<String> {
-        let tool = self.tool.as_deref()?;
+        let tool = self.holds()?;
         if made_here(tool) {
             return None;
         }
-        let key = model_key(tool, self.made.get("models"));
+        let key = model_key(tool, self.made_said().get("models"));
         (!key.is_empty()).then_some(key)
     }
 
@@ -661,7 +695,9 @@ pub(crate) struct Doc {
     /// Each package's own tags, as the lock last read them. A package not here hasn't been read yet.
     reserved: BTreeMap<String, Vec<String>>,
     /// What each tool makes, as the lock last read it.
-    makes: BTreeMap<String, String>,
+    pub(super) makes: BTreeMap<String, String>,
+    /// What each package of others declares of its words, as the lock last read it.
+    pub(super) workflows: BTreeMap<String, api::workflow::Workflows>,
     /// Mentions naming nothing and no tag its package is known to have. Until a package is read its tags may be among them, so
     /// nothing is made of these before then.
     unread: Vec<(usize, String)>,
@@ -764,7 +800,7 @@ impl Doc {
                 return Err(one_name_twice(&first, name));
             }
         }
-        let mut doc = Self { vocab: written.vocab(), assets: vec![], upstream: vec![], order: vec![], warnings, index: HashMap::new(), reserved: lock.reserved.clone(), makes: lock.makes.clone(), unread: vec![], dir: folder.dir.clone(), dotted: HashMap::new() };
+        let mut doc = Self { vocab: written.vocab(), assets: vec![], upstream: vec![], order: vec![], warnings, index: HashMap::new(), reserved: lock.reserved.clone(), makes: lock.makes.clone(), workflows: lock.workflows.clone(), unread: vec![], dir: folder.dir.clone(), dotted: HashMap::new() };
         for name in &listed {
             let Some(written) = declared.get(name) else { continue };
             let shown = read_as(name);
@@ -798,6 +834,7 @@ impl Doc {
             }
         }
         doc.inline();
+        doc.decide();
         doc.resolve();
         Ok(doc)
     }
@@ -848,7 +885,7 @@ impl Doc {
         let held = lock.asset(name).and_then(folder::Asset::latest_succeeded);
         let made = held.and_then(|version| KINDS.iter().copied().find(|kind| version.files.contains_key(*kind)));
         let of_file = pin.as_ref().and_then(|sha256| lock.files.get(sha256)).and_then(folder::File::media);
-        let makes = tool.as_ref().and_then(|tool| lock.makes.get(tool)).and_then(|kind| KINDS.iter().copied().find(|known| known == kind));
+        let makes = tool.as_ref().and_then(|tool| tool_kind(lock, tool, node_kind.as_deref()));
         // No tool and no images: it's words, in whichever field they stayed. A Text box keeps what a tool wrote on it once it's off (xs-204).
         let words = match node_kind.as_deref() { Some(TEXT) => true, Some(_) => false, None => held.is_none() };
         let text = (tool.is_none() && pin.is_none() && words).then(|| body.get(TEXT).or_else(|| body.get(PROMPT))).flatten().map(|words| text_of(Some(words)).trim_end().to_owned());
@@ -880,9 +917,6 @@ impl Doc {
         // `null` is no value, and takes back what defaults gave.
         inputs.retain(|_, value| !value.is_null());
         made.retain(|_, value| !value.is_null());
-        if tool.as_deref() == Some(EDIT) && inputs.get("tracks").and_then(Value::as_array).is_some_and(|tracks| tracks.len() > 1) {
-            self.warn(name, format!("{name}: an edit uses only one track for now, so Cozy left out the others."));
-        }
         let hollow = body.is_empty() || tool.as_deref().is_none_or(|tool| made_here(tool) && kind_made_here(tool).is_none());
         self.index.insert(key, self.assets.len());
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
@@ -891,7 +925,7 @@ impl Doc {
             self.warn(name, format!("{name} has a rewritten prompt for {model_key} that this Cozy can't read, so it isn't used. It's kept as it is. {UPDATE}"));
         }
         let rewriter = rewriter_choice(body.get(REWRITER)).ok().flatten();
-        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, video_timeline: body.get(VIDEO_TIMELINE).cloned(), selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
+        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, video_timeline: body.get(VIDEO_TIMELINE).cloned(), selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, said: None, runs: None, told: None, refused: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
 
     /// Each mention of a text asset in what a tool is given replaced by its words, and theirs in turn. Only here: what's read, what's sent and
@@ -1318,7 +1352,7 @@ impl Doc {
     /// each box it mentions numbered as the key numbers it, and what each of those sends now (`reads`).
     /// A rename of a referenced box changes nothing; changing any prompt/setting/model/rewriter
     /// or referenced version/order invalidates the basis (`cl-1425` / `cl-1426`).
-    /// After a `+` stand the length and sound that are set, as a rewrite is written for them too (`basis_holds`, cr-675).
+    /// After a `+` stand the length and sound that are set, as a rewrite is written for them too (`basis_holds`, cr-675), and [`SIZED`].
     pub(crate) fn basis(&self, i: usize, reads: &[ReadNow]) -> Option<String> {
         let asset = &self.assets[i];
         let written = asset.written.as_ref().unwrap_or(&asset.inputs);
@@ -1363,16 +1397,17 @@ impl Doc {
             let value = set(field)?;
             Some(value.as_f64().map_or_else(|| format!("{field}={value}"), |number| format!("{field}={number}")))
         });
-        Some(format!("{}+{}", &digest(&Value::Object(payload))[..BASIS_PART], heard.collect::<Vec<_>>().join(",")))
+        let sized = if set("megapixels").is_some() { SIZED } else { "" };
+        Some(format!("{}+{}{sized}", &digest(&Value::Object(payload))[..BASIS_PART], heard.collect::<Vec<_>>().join(",")))
     }
 
     /// Editable inputs from this frozen document, before binding or text-asset expansion.
     pub(crate) fn authoring_fields(&self, i: usize) -> Map<String, Value> {
         let asset = &self.assets[i];
-        let mut fields = asset.written.clone().unwrap_or_else(|| self.inputs_of(i));
+        let mut fields = asset.typed().clone();
         super::migrate::request_vocab::omit_inherited_aliases(asset, &mut fields);
         fields.values_mut().for_each(end_trimmed);
-        fields.extend(asset.made.iter().map(|(field, value)| (field.clone(), value.clone())));
+        fields.extend(asset.made_said().iter().map(|(field, value)| (field.clone(), value.clone())));
         if !asset.enhanced.is_empty() {
             fields.insert(ENHANCED.to_owned(), enhanced_to_value(&asset.enhanced));
         }
@@ -1385,9 +1420,12 @@ impl Doc {
     /// What asset `i` says, flat, by each control's `field`: its inputs, defaults too, and the platform's words. An edit's tracks are the wire's `timeline`.
     pub(crate) fn flat_fields(&self, i: usize) -> Map<String, Value> {
         let asset = &self.assets[i];
-        let mut flat = asset.written.clone().unwrap_or_else(|| self.inputs_of(i));
+        let mut flat = asset.typed().clone();
+        if asset.written.is_none() {
+            super::migrate::request_vocab::omit_inherited_aliases(asset, &mut flat);
+        }
         flat.values_mut().for_each(end_trimmed);
-        flat.extend(asset.made.iter().map(|(field, value)| (field.clone(), value.clone())));
+        flat.extend(asset.made_said().iter().map(|(field, value)| (field.clone(), value.clone())));
         flat.extend(asset.text.iter().map(|text| (TEXT.to_owned(), json!(text))));
         if let Some(kind) = &asset.node_kind { flat.insert(NODE_KIND.to_owned(), json!(kind)); }
         if let Some(timeline) = &asset.video_timeline { flat.insert(VIDEO_TIMELINE.to_owned(), super::video_timeline::served(timeline)); }
@@ -1402,7 +1440,7 @@ impl Doc {
             flat.insert(REWRITER.to_owned(), json!(rewriter));
         }
         if let Some(tracks) = flat.remove("tracks") {
-            let timeline = Timeline { tracks: vec![Track { clips: super::tools::clips_of(&tracks) }] };
+            let timeline = Timeline { tracks: super::tools::tracks_of(super::tools::clips_of(&tracks)) };
             flat.insert("timeline".to_owned(), serde_json::to_value(timeline).expect("clips serialize"));
         }
         flat
@@ -1489,13 +1527,11 @@ impl Doc {
     /// What is said of a name that is nothing in the project, and no tag of `tags`.
     /// What's said of `mention` in a box's text, which names nothing and is no tag of `tags`.
     pub(super) fn not_there(&self, mention: &str, tags: &[String], lock: &Lock) -> String {
-        self.no_longer(mention, tags, lock)
+        self.no_longer(mention, tags, lock, OUT)
     }
 
-    /// Why `mention` could not be resolved during binding: bare `<self>`, a deleted/failed/missing
-    /// fixed version, a missing extra output part, a deleted box, or a box no longer in the project
-    /// (with typo suggestion).
-    pub(super) fn missing_reason(&self, own: Option<usize>, mention: &str, tags: &[String], lock: &Lock) -> String {
+    /// Why `mention` names nothing, and what helps. `out`: how it's taken out, `Take it out of the prompt`.
+    pub(super) fn missing_reason(&self, own: Option<usize>, mention: &str, tags: &[String], lock: &Lock, out: &str) -> String {
         if is_bare_self(mention) {
             return no_bare_self(mention);
         }
@@ -1509,17 +1545,22 @@ impl Doc {
                 if let Some(number) = read.version
                     && self.live_version_files(j, number, lock).is_none()
                 {
-                    return self.version_gone_reason(j, number, mention, lock);
+                    return self.version_gone_reason(j, number, lock, out);
                 }
                 if let Some(part) = read.part {
-                    return format!("<{mention}>: {} has no `{part}` output", self.assets[j].name);
+                    return format!("{} has no `{part}`. {out}.", self.assets[j].name);
                 }
             }
         }
-        self.no_longer(mention, tags, lock)
+        self.no_longer(mention, tags, lock, out)
     }
 
-    fn no_longer(&self, name: &str, tags: &[String], lock: &Lock) -> String {
+    /// Whether `mention`, which names nothing now, is a name that was one: of a box that was deleted, or of a take that a box here has no more.
+    pub(super) fn was_named(&self, mention: &str, lock: &Lock) -> bool {
+        graph::mention(mention).is_some_and(|read| name_key(read.name) == SELF || self.find(read.name).is_some() || lock.was_deleted(read.name, super::now_ms()))
+    }
+
+    fn no_longer(&self, name: &str, tags: &[String], lock: &Lock, out: &str) -> String {
         let read = graph::mention(name);
         if is_bare_self(name) {
             return no_bare_self(name);
@@ -1527,23 +1568,18 @@ impl Doc {
         let named = read.map_or(name, |read| read.name);
         // A box deleted is named as deleted until Undo brings it back (cl-919): no other box stands in for it.
         if lock.was_deleted(named, super::now_ms()) {
-            return format!("<{name}> was deleted");
+            return format!("{named} was deleted. {out}, or bring it back with Undo.");
         }
-        let close = self.near(named, tags).map(|close| match read {
-            Some(read) => format!("{}{close}{}", read.written_prefix(), read.suffix(name)),
-            None => format!("{close}{}", &name[named.len()..]),
-        });
-        match close {
-            Some(close) => format!("<{name}> is no longer in the project (did you mean <{close}>?)"),
-            None => format!("<{name}> is no longer in the project"),
+        match self.near(named, tags) {
+            Some(close) => format!("There's no {named} in this project. Did you mean {close}?"),
+            None => format!("There's no {named} in this project. {out}, or add a box with that name."),
         }
     }
 
     /// Bare `<self>` cycle guard error, if asset `i` mentions `<self>` without a fixed version.
-    /// Other missing or deleted references warn and let inference proceed (Owner decision 2026-12-18).
     pub(crate) fn bare_self_error(&self, i: usize, tags: &[String]) -> Option<String> {
         let mut said: Vec<String> = vec![];
-        for mention in self.mentions_of_nothing(i, tags).filter(|mention| is_bare_self(mention)) {
+        for mention in self.unread_of(i, tags).filter(|mention| is_bare_self(mention)) {
             let line = no_bare_self(mention);
             if !said.contains(&line) {
                 said.push(line);
@@ -1552,21 +1588,19 @@ impl Doc {
         (!said.is_empty()).then(|| format!("{}: {}", self.assets[i].name, said.join("; ")))
     }
 
-    /// What asset `i` mentions that names nothing or a missing version, given its package's `tags`.
-    /// Used for UI warnings and plan notes; bare `<self>` remains a cycle-guard refusal while missing
-    /// or deleted references warn and proceed with inference (Owner decision 2026-12-18).
+    /// What asset `i` mentions that names nothing or a missing version, given its package's `tags`, which a render of it is refused for.
     pub(crate) fn missing_inputs(&self, i: usize, tags: &[String], lock: &Lock) -> Option<String> {
         let mut said: Vec<String> = vec![];
-        let nothing = self.mentions_of_nothing(i, tags).map(|mention| self.no_longer(mention, tags, lock));
+        let nothing = self.mentions_of_nothing(i, tags, lock).map(|mention| self.no_longer(mention, tags, lock, OUT));
         nothing.chain(self.versions_gone(i, lock).into_iter().map(|(_, why)| why)).for_each(|line| if !said.contains(&line) { said.push(line) });
-        (!said.is_empty()).then(|| format!("{}: {}", self.assets[i].name, said.join("; ")))
+        (!said.is_empty()).then(|| format!("{}: {}", self.assets[i].name, said.join(" ")))
     }
 
     /// The names in `missing_inputs`, each once.
     pub(crate) fn missing_names(&self, i: usize, tags: &[String], lock: &Lock) -> Vec<String> {
         let mut names: Vec<String> = vec![];
         let gone = self.versions_gone(i, lock);
-        self.mentions_of_nothing(i, tags).chain(gone.iter().map(|(mention, _)| *mention)).for_each(|name| if !names.iter().any(|there| there == name) { names.push(name.to_owned()) });
+        self.mentions_of_nothing(i, tags, lock).chain(gone.iter().map(|(mention, _)| *mention)).for_each(|name| if !names.iter().any(|there| there == name) { names.push(name.to_owned()) });
         names
     }
 
@@ -1583,28 +1617,33 @@ impl Doc {
             if self.live_version_files(read.asset, number, lock).is_some() {
                 continue;
             }
-            let why = self.version_gone_reason(read.asset, number, &read.said, lock);
+            let why = self.version_gone_reason(read.asset, number, lock, OUT);
             gone.push((read.said.as_str(), why));
         }
         gone
     }
 
-    fn version_gone_reason(&self, j: usize, number: u32, said: &str, lock: &Lock) -> String {
+    fn version_gone_reason(&self, j: usize, number: u32, lock: &Lock, out: &str) -> String {
         let of = &self.assets[j];
         let held = self.held(j, lock);
         let deleted = held.is_some_and(|held| held.discarded.iter().any(|version| version.number == number));
         let failed = held.is_some_and(|held| held.version(number).is_some_and(folder::Version::is_failed));
         let listed: Vec<String> = held.into_iter().flat_map(folder::Asset::succeeded_versions).map(|version| version.number.to_string()).collect();
         match (deleted, failed, listed.as_slice()) {
-            (true, _, _) => format!("<{said}> was deleted. It's in the project's history, and Undo brings back {}'s {number}", of.name),
-            (_, true, _) => format!("<{said}>: {}'s version {number} failed and has no output", of.name),
-            (_, _, []) => format!("<{said}>: {} has no versions yet", of.name),
-            (_, _, listed) => format!("<{said}>: {} has no version {number}, only {}", of.name, listed.join(", ")),
+            (true, _, _) => format!("{}.{number} was deleted. {out}, or bring it back with Undo.", of.name),
+            (_, true, _) => format!("{}.{number} failed, so there's nothing of it. Name another take.", of.name),
+            (_, _, []) => format!("{} has no takes yet. Render it first.", of.name),
+            (_, _, listed) => format!("{} has no take {number}, only {}. Name one of those.", of.name, listed.join(", ")),
         }
     }
 
-    fn mentions_of_nothing<'a>(&'a self, i: usize, tags: &'a [String]) -> impl Iterator<Item = &'a str> {
+    fn unread_of<'a>(&'a self, i: usize, tags: &'a [String]) -> impl Iterator<Item = &'a str> {
         self.unread.iter().filter(move |(asset, mention)| *asset == i && !is_tag(tags, mention)).map(|(_, mention)| mention.as_str())
+    }
+
+    /// A chat's own words may hold angle brackets (`binder::asks_for_words`).
+    fn mentions_of_nothing<'a>(&'a self, i: usize, tags: &'a [String], lock: &'a Lock) -> impl Iterator<Item = &'a str> {
+        self.unread_of(i, tags).filter(move |mention| self.assets[i].kind != TEXT || self.was_named(mention, lock))
     }
 
     /// What is said ahead of a run of asset `i`, given its package's `tags`. A pin runs nothing, so it says nothing, whatever its text says.
@@ -1671,7 +1710,7 @@ impl Doc {
     /// Every asset's state, in the project's terms.
     /// Whether this was read with the package tags `lock` knows now.
     pub(crate) fn knows_tags_of(&self, lock: &Lock) -> bool {
-        self.reserved == lock.reserved && self.makes == lock.makes
+        self.reserved == lock.reserved && self.makes == lock.makes && self.workflows == lock.workflows
     }
 
     pub(crate) fn stand(&self, lock: &Lock) -> Vec<Standing> {
@@ -1719,11 +1758,24 @@ impl Doc {
         let enhanced = !asset.skips_rewrite()
             && asset
                 .shown_enhanced()
-                .is_some_and(|ep| ep.basis.is_some() && basis_holds(ep.basis.as_deref(), basis.as_deref()));
+                .is_some_and(|ep| ep.basis.is_some() && basis_holds(ep.basis.as_deref(), basis.as_deref()) && self.mentions_chosen(i, ep));
         let inputs = reads.as_ref().map(|reads| self.key(i, reads, enhanced));
         let reads = reads.unwrap_or_default();
         let (state, files) = self.standing_state(i, lock);
         Standing { state, files, inputs, reads, basis, enhanced }
+    }
+
+    /// Whether asset `i` mentions each box that `rewrite` chose, by the name it has there. Else it was written for other names, and is made anew.
+    /// By its mentions and not its `reads`: a mention that closes a cycle is sent too.
+    pub(super) fn mentions_chosen(&self, i: usize, rewrite: &EnhancedPrompt) -> bool {
+        if rewrite.selected_references.is_empty() {
+            return true;
+        }
+        let mentioned: BTreeSet<usize> = self.effective_mentions_of(i).iter().filter_map(|mention| self.mentioned(i, mention)).map(|(j, _)| j).collect();
+        rewrite.selected_references.iter().all(|id| {
+            let mut names = id.match_indices(['.', ':']).map(|(at, _)| at).chain([id.len()]).map(|end| &id[..end]);
+            names.any(|name| self.find(name).is_some_and(|j| mentioned.contains(&j)))
+        })
     }
 
     /// What asset `i` reads now: what each it reads stands on. None while one has nothing; a tool skips what has nothing, and with nothing
@@ -1759,6 +1811,14 @@ impl Doc {
                 Some(files) => reads.push(ReadNow { name, asset: j, files: files.clone(), number: None }),
                 None if tool => {}
                 None => return None,
+            }
+        }
+        // A timeline shows a take as its person picked it: larger. All else reads the take itself.
+        if self.tool(i) == Some(Tool::Cut) {
+            for read in &mut reads {
+                let number = read.number.or_else(|| done[read.asset].version());
+                let picked = number.and_then(|number| { let held = self.held(read.asset, lock)?; held.picked(held.version(number)?) });
+                if let Some(upscale) = picked { read.files.clone_from(&upscale.files); }
             }
         }
         (!tool || !reads.is_empty()).then_some(reads)
@@ -1865,6 +1925,9 @@ impl Doc {
                 self.numbered(i, &mut carried_val, &mut order);
                 own.insert("original_refs".into(), carried_val);
             }
+        }
+        if let Some(told) = asset.told.as_ref().filter(|_| !override_pos) {
+            own.insert("told".into(), json!(told));
         }
         if let Some(ep) = active_enh {
             // Preserve model-native labels literally. Number only Original bindings above. Its words alone: `basis` is in the parts.
@@ -2109,6 +2172,9 @@ pub(crate) fn is_bare_self(mention: &str) -> bool {
         || name_key(mention) == SELF
 }
 
+/// How a name is taken out, where nobody knows which of a box's words has it.
+pub(super) const OUT: &str = "Take it out";
+
 fn no_bare_self(said: &str) -> String {
     let prefix = graph::strip_role(said).0.written_prefix();
     format!("<{said}> would read its own newest version, which changes with every render. Write <{prefix}self.1> to name the version to start from.")
@@ -2214,7 +2280,7 @@ const READ_PART: usize = 12;
 const GONE: &str = "------------";
 
 /// Each text under `value`, changed by `with`.
-fn each_text(value: &mut Value, with: &mut dyn FnMut(&mut String)) {
+pub(super) fn each_text(value: &mut Value, with: &mut dyn FnMut(&mut String)) {
     match value {
         Value::String(text) => with(text),
         Value::Array(items) => items.iter_mut().for_each(|item| each_text(item, with)),
@@ -2436,8 +2502,8 @@ mod tests {
         assert_eq!(reads[0].at, vec!["prompt".to_owned()]);
 
         // Typo suggestion and bare `<edit:self>` preserve `edit:`
-        assert!(doc_edit.not_there("edit:studo", &[], &lock).contains("did you mean <edit:studio>?"));
-        assert!(doc_edit.not_there("edit:studo.1", &[], &lock).contains("did you mean <edit:studio.1>?"));
+        assert!(doc_edit.not_there("edit:studo", &[], &lock).contains("Did you mean studio?"));
+        assert!(doc_edit.not_there("edit:studo.1", &[], &lock).contains("Did you mean studio?"));
         let self_doc = make_doc("studio", "<edit:self> warm sunlight");
         assert!(self_doc.warnings.iter().any(|w| w.message.contains("<edit:self>") && w.message.contains("<edit:self.1>")));
     }
@@ -2498,8 +2564,8 @@ mod tests {
         assert_eq!(doc_ff.upstream[s_ff], vec![doc_ff.find("opening").unwrap()]);
 
         // Typo suggestion and bare `<first-frame:self>` preserve the slot prefix
-        assert!(doc_ff.not_there("first-frame:openng", &[], &lock).contains("did you mean <first-frame:opening>?"));
-        assert!(doc_ff.not_there("last-frame:openng.1", &[], &lock).contains("did you mean <last-frame:opening.1>?"));
+        assert!(doc_ff.not_there("first-frame:openng", &[], &lock).contains("Did you mean opening?"));
+        assert!(doc_ff.not_there("last-frame:openng.1", &[], &lock).contains("Did you mean opening?"));
         let self_doc = make_doc("opening", "<first-frame:self> camera pans");
         assert!(self_doc.warnings.iter().any(|w| w.message.contains("<first-frame:self>") && w.message.contains("<first-frame:self.1>")));
     }
@@ -2771,6 +2837,10 @@ mod tests {
         assert!(holds(&unset, &unset) && holds(&silent, &silent));
         assert!(!holds(&silent, &basis(vec![("generate_audio", json!(true))])) && !holds(&silent, &unset) && !holds(&unset, &silent));
         assert!(!holds(&unset, &basis(vec![("hear_source_audio", json!(true))])) && !holds(&unset, &basis(vec![("duration_s", json!(8))])));
+        // Megapixels change no words, but one that was written while they were set by hand hasn't read them (cl-1806).
+        let sized = |megapixels: u32| basis(vec![("megapixels", json!(megapixels))]);
+        assert!(holds(&unset, &sized(4)) && holds(&sized(2), &sized(4)) && !holds(&sized(4), &unset));
+        assert!(!holds(&silent, &sized(4)));
         // Set and unset again, by its other name, and as another kind of number.
         assert_eq!(basis(vec![("generate_audio", Value::Null)]), unset);
         assert_eq!(basis(vec![("duration", json!(15))]), basis(vec![("duration_s", json!(15.0))]));

@@ -12,13 +12,13 @@ export type RefusalKind = "price_rose" | "stale_quote" | "hub_unavailable" | "ot
  */
 export type Order =
   | { state: "idle" }
-  | { state: "quoting"; order: Rent }
-  | { state: "quoted"; order: Rent; quote: Quote; key: string }
-  | { state: "placing"; order: Rent; quote: Quote; key: string }
+  | { state: "quoting"; order: Rent; displayName?: string }
+  | { state: "quoted"; order: Rent; displayName?: string; quote: Quote; key: string }
+  | { state: "placing"; order: Rent; displayName?: string; quote: Quote; key: string }
   /** The answer was lost, so it may stand: it asks again under its key, or the list shows it. */
-  | { state: "uncertain"; order: Rent; quote: Quote; key: string; error: unknown }
+  | { state: "uncertain"; order: Rent; displayName?: string; quote: Quote; key: string; error: unknown }
   /** Definitely nothing was rented. */
-  | { state: "refused"; order: Rent; error: unknown; reason: RefusalKind }
+  | { state: "refused"; order: Rent; displayName?: string; error: unknown; reason: RefusalKind }
 
 export const order = signal<Order>({ state: "idle" })
 
@@ -110,21 +110,24 @@ export function classifyRefusal(error: unknown): RefusalKind {
   return "other"
 }
 
-export async function quote(client: Client, asked: Rent) {
+const cleanName = (name?: string | null) => name?.trim() || undefined
+
+export async function quote(client: Client, asked: Rent, displayName?: string) {
   const now = order.get()
   if (now.state === "placing" || now.state === "uncertain") return
-  order.set({ state: "quoting", order: asked })
+  const initialName = cleanName(displayName)
+  order.set({ state: "quoting", order: asked, displayName: initialName })
   try {
     const quote = await client.rentalQuote(asked)
     // Asked again meanwhile, for something else: that one's answer counts.
     const current = order.get()
     if (current.state === "quoting" && current.order === asked) {
-      order.set({ state: "quoted", order: asked, quote, key: `rent-${crypto.randomUUID()}` })
+      order.set({ state: "quoted", order: asked, displayName: cleanName(quote.display_name) ?? initialName, quote, key: `rent-${crypto.randomUUID()}` })
     }
   } catch (error) {
     const current = order.get()
     if (current.state === "quoting" && current.order === asked) {
-      order.set({ state: "refused", order: asked, error, reason: classifyRefusal(error) })
+      order.set({ state: "refused", order: asked, displayName: initialName, error, reason: classifyRefusal(error) })
     }
   }
 }
@@ -133,18 +136,18 @@ export async function quote(client: Client, asked: Rent) {
 export async function place(client: Client): Promise<Rented | undefined> {
   const now = order.get()
   if (now.state !== "quoted" && now.state !== "uncertain") return undefined
-  const { order: asked, quote: stated, key } = now
+  const { order: asked, displayName, quote: stated, key } = now
   // With nothing to hold it to, an order would rent at any price: Calcifer says what's agreed, or nothing is ordered.
   const agreed = stated.agreed
   if (!agreed) return undefined
-  order.set({ state: "placing", order: asked, quote: stated, key })
+  order.set({ state: "placing", order: asked, displayName, quote: stated, key })
   try {
     const rented = await client.rent(asked, agreed, key)
     order.set({ state: "idle" })
     return rented
   } catch (error) {
-    if (lost(error)) order.set({ state: "uncertain", order: asked, quote: stated, key, error })
-    else order.set({ state: "refused", order: asked, error, reason: classifyRefusal(error) })
+    if (lost(error)) order.set({ state: "uncertain", order: asked, displayName, quote: stated, key, error })
+    else order.set({ state: "refused", order: asked, displayName, error, reason: classifyRefusal(error) })
     return undefined
   }
 }

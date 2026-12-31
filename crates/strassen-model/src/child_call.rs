@@ -21,7 +21,7 @@ use strassen::prelude::{AuthorError, AuthorResult, Request, WireSchema};
 use crate::{SPOOL_DIR_RESOURCE_KEY, TextBatchOutput};
 
 /// Internal serving-envelope marker distinguishing pre-wrapped serving envelopes from arbitrary
-/// typed operation inputs that happen to contain a `"payload"` field (`cozy-runtime` IPC protocol).
+/// typed operation inputs that happen to contain a `"payload"` field (`gpu-worker` IPC protocol).
 pub const SERVING_ENVELOPE_MARKER: &str = "__cozy_serving_envelope__";
 
 /// Optional saved-file list carried inside a [`SERVING_ENVELOPE_MARKER`] envelope and lifted onto

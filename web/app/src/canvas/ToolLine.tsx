@@ -1,6 +1,6 @@
 import type { NodeRecord } from "./CanvasStore"
 import { AnimatePresence } from "framer-motion"
-import { type CSSProperties, useEffect, useRef, useState } from "react"
+import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import { AUTO_TOOL_LABEL, AUTO_TOOL_TOOLTIP, isAutoTool, lookupTool } from "./autoRoute"
@@ -12,9 +12,9 @@ import { modelSwitcherOptions } from "./palette"
 import { useClosesInPlace } from "./RenderOnNew"
 import { toolName } from "./shown"
 
-/** Model selector chip for the box's active tool, with opt-in `Auto` (`cozy/auto`) at top for image/video/audio cards,
- *  and an X that takes the tool off without deleting the node (Paul, 11-16). */
-function ToolName({ name }: { name: string }) {
+/** Model selector chip for the box's active tool, with opt-in `Auto` (`cozy/auto`) at top for image/video/audio cards. A box always has one:
+ *  another is picked in its place, none is taken off. */
+export function ToolName({ name, children }: { name: string; /** What stands under its models. */ children?: (close: () => void) => ReactNode }) {
   const store = useCanvasStore()
   const view = useElement(name)
   const tools = useSignal(store.tools)
@@ -29,22 +29,24 @@ function ToolName({ name }: { name: string }) {
     (element) => Boolean(wrapRef.current?.contains(element)),
     () => setOpen(false),
   )
-  if (!asset?.tool) return null
+  if (!asset) return null
   const auto = isAutoTool(asset.tool)
   const tool = lookupTool(tools, asset.tool, asset.kind)
-  const displayName = auto ? AUTO_TOOL_LABEL : tool ? toolName(tool) : asset.tool
+  const displayName = auto ? AUTO_TOOL_LABEL : tool ? toolName(tool) : (asset.tool ?? "Choose a model")
   const options = asset.timeline ? [] : modelSwitcherOptions(asset, tools)
-  const canSwitch = !asset.timeline && options.length > 0
+  const canSwitch = !asset.timeline && (options.length > 0 || Boolean(children))
   const tooltip = auto
     ? AUTO_TOOL_TOOLTIP
     : tool?.source
       ? `${asset.tool}, from source: ${tool.source}`
-      : asset.tool
+      : (asset.tool ?? undefined)
 
   const selectTool = (nextToolId: string) => {
     setOpen(false)
     if ((isAutoTool(nextToolId) && auto) || nextToolId === asset.tool) return
-    store.setTool(name, nextToolId)
+    const next = asset.tool ? undefined : options.find((option) => option.id === nextToolId)?.tool
+    if (next) store.putTool(name, next)
+    else store.setTool(name, nextToolId)
   }
 
   return (
@@ -84,17 +86,6 @@ function ToolName({ name }: { name: string }) {
           )}
         </>
       )}
-      <button
-        type="button"
-        title={`Take ${displayName} off`}
-        aria-label={`Remove ${asset.kind} tool`}
-        onClick={() => {
-          setOpen(false)
-          store.takeToolOff(name)
-        }}
-      >
-        <Icon name="close" />
-      </button>
       {canSwitch && open && (
         <div
           className="tool-switcher-menu canvas-control"
@@ -135,6 +126,7 @@ function ToolName({ name }: { name: string }) {
               </div>
             )
           })}
+          {children?.(() => setOpen(false))}
         </div>
       )}
     </span>
@@ -171,7 +163,7 @@ export function ToolLine({ name, view, width }: { name: string; view: NodeRecord
   useEffect(() => {
     if (auto) setPicking(false)
   }, [auto])
-  if (!view.asset?.tool) return null
+  if (!view.asset) return null
   return (
     <div className="image-controls tool-line canvas-control" style={{ "--image-control-width": `${width}px` } as CSSProperties}>
       <div className="image-version-row">

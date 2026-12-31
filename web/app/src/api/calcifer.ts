@@ -166,6 +166,15 @@ next?: Array<string>,
 board: Board, };
 
 /**
+ * A take asked of one of a box's drafts (`project::Runs::draft`), as its run keeps it.
+ */
+export type AskedDraft = { box_id: string, draft: string,
+/**
+ * What the draft said, for when it's gone by then: another take of it is there, or somebody deleted it.
+ */
+with: With, };
+
+/**
  * How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).
  */
 export type AskedPrompt = {
@@ -192,7 +201,20 @@ omitted_references?: Array<string>,
 /**
  * The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
  */
-shot?: string | null, };
+shot?: string | null,
+/**
+ * The box it makes a take of with another tool than that box's own: asked again there, with the same.
+ */
+with?: AskedWith | null,
+/**
+ * The draft of a box that it makes a take of: asked again there, of the same.
+ */
+draft?: AskedDraft | null, };
+
+/**
+ * A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.
+ */
+export type AskedWith = { box_id: string, with: With, };
 
 /**
  * A render waiting on a person's own computer for their word on what it downloads there first (cl-1762): once, on how much Cozy's models
@@ -256,6 +278,10 @@ noun: string,
  * The tool that makes it. None for a file.
  */
 tool?: string | null,
+/**
+ * Which function of it a render runs, as its words are now.
+ */
+runs?: BoxRuns | null,
 /**
  * How many it has.
  */
@@ -393,9 +419,21 @@ rendering?: number | null,
  */
 unseen?: Array<number>,
 /**
- * Its drafts on this computer; none if it had none since the project was opened.
+ * Its drafts, on every computer of the project; none if it had none since the project was opened.
  */
-drafts?: Drafts | null, };
+drafts?: Drafts | null,
+/**
+ * Live status of a queued or in-progress prompt enhancement for this box (`cl-1855`).
+ */
+enhancing?: EnhancingNow | null,
+/**
+ * Its chat with Qwen4 about its timeline, once somebody has written there.
+ */
+director?: DirectorNow | null,
+/**
+ * The project's conversation with its assistant, which the canvas doesn't show.
+ */
+assistant?: boolean, };
 
 /**
  * What `DELETE /v1/projects/{id}/assets/{name}` took, and where its box sat: undo puts it back, its versions with it.
@@ -479,6 +517,41 @@ seq: number,
 covered?: ProjectEventCursor | null, };
 
 /**
+ * `GET /v1/projects/{id}/assistant`.
+ */
+export type AssistantNow = {
+/**
+ * Its box, once somebody has written to it: the row marked `assistant`.
+ */
+name?: string | null, tool: string,
+/**
+ * What a person calls it: `Qwen4`.
+ */
+title: string,
+/**
+ * Why it can't answer now, and what helps. A message sent all the same waits in line until it can.
+ */
+cannot?: ErrorBody | null, };
+
+/**
+ * `POST /v1/projects/{id}/assistant`: a message to the project's assistant, answered with all that wait in line (`MessageNow`). It goes on from
+ * the end of the one conversation there is, once what's before it is done.
+ */
+export type AssistantSay = {
+/**
+ * The id its asker makes for the take that will answer it (`Runs::takes`).
+ */
+take: string, text: string,
+/**
+ * What of it was pasted, as `Runs::pasted`.
+ */
+pasted?: Array<[number, number]>, at?: LookedAt | null,
+/**
+ * The machines that may answer it, as `Runs::on`. It rents none.
+ */
+on: Array<On>, };
+
+/**
  * A booting rental's acquisition attempt: the first is 1. `state` is the Hub's: obligated or
  * ambiguous while its create is answered, booting, or replanning between attempts. Times are
  * the Hub's clock (unix ms).
@@ -494,6 +567,19 @@ phase?: string | null, started_at_ms?: number | null, last_progress_at_ms?: numb
 replaced?: Replaced | null, };
 
 /**
+ * The model that would have suited a take better, where Auto took another: that one isn't on its computer, or has no room there.
+ */
+export type AutoBetter = { tool: string,
+/**
+ * What a person reads of it: `MiniMax-H3-Image would suit this better and takes 57 GB.`
+ */
+line: string,
+/**
+ * Why it suits better, in the router's words.
+ */
+rationale?: string | null, };
+
+/**
  * One LoRA selected by the `cozy/auto` router for a take.
  */
 export type AutoRouteLora = { model: string, strength?: number | null, };
@@ -501,7 +587,7 @@ export type AutoRouteLora = { model: string, strength?: number | null, };
 /**
  * Full routing provenance recorded on a take generated via `cozy/auto`.
  */
-export type AutoRouteProvenance = { router_model?: string | null, tool: string, checkpoint?: string | null, loras?: Array<AutoRouteLora>, params?: { [key in string]: JsonValue }, prompt: string, negative_prompt?: string | null, rationale?: string | null, warnings?: Array<string>, };
+export type AutoRouteProvenance = { router_model?: string | null, tool: string, checkpoint?: string | null, loras?: Array<AutoRouteLora>, params?: { [key in string]: JsonValue }, prompt: string, negative_prompt?: string | null, rationale?: string | null, better?: AutoBetter | null, warnings?: Array<string>, };
 
 /**
  * What a quote's run time stands on.
@@ -565,6 +651,27 @@ run_ms: number | null, basis: Basis,
  * here on a CPU.
  */
 faster?: Faster | null, };
+
+/**
+ * Which function a box's words ask its model for (`workflow::Runs`).
+ */
+export type BoxRuns = {
+/**
+ * `minimax-h3/edit`. Empty where its words can't be made.
+ */
+tool?: string,
+/**
+ * What decided.
+ */
+by?: DecidedBy | null, keyword?: string | null,
+/**
+ * The mention the keyword is for.
+ */
+on?: string | null,
+/**
+ * Why a render of its words is refused, and what helps.
+ */
+refused?: string | null, };
 
 /**
  * Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the engine
@@ -696,7 +803,7 @@ did?: string,
 /**
  * It did nothing: `did` says so.
  */
-failed?: boolean, };
+failed?: boolean, made?: Array<Made>, };
 
 /**
  * `GET /v1/projects/{id}/canvas`: each element's row, by name. A name with no row isn't listed, and the page places it.
@@ -719,7 +826,7 @@ kept?: { [key in string]: Card | null }, };
 /**
  * Where a card sits on a project's canvas: one row of its canvas.
  */
-export type Card = { x: number, y: number, w?: number | null, attached_to?: string | null, collapsed?: boolean, };
+export type Card = { x: number, y: number, w?: number | null, collapsed?: boolean, };
 
 /**
  * One checkpoint of a held model: its release, lane, precision and header.
@@ -795,7 +902,8 @@ models?: Array<string>, bytes_left: number,
 gpus?: Array<number>, };
 
 /**
- * A clip: an asset, and the part of it. Its place in the list is its place on the track, with no gaps. Points are frames at the Edit's rate.
+ * A clip: an asset, and the part of it. Its place in the list is its place on the track, right behind the one before it, or later where it's
+ * put `at` a frame of its own. Points are frames at the Edit's rate.
  */
 export type Clip = {
 /**
@@ -815,6 +923,18 @@ out?: number | null,
  */
 frames?: number | null,
 /**
+ * None: as its Edit's `framing`.
+ */
+framing?: Framing | null,
+/**
+ * The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
+ */
+at?: number | null,
+/**
+ * On a version's clip: how many rows above the film's own it was, below it less than none. None: in the film's own.
+ */
+row?: number | null,
+/**
  * On a version's clip: the file it cut.
  */
 sha256?: string | null, };
@@ -831,6 +951,10 @@ field?: string | null, path?: string | null,
  * How many frames a video holds at the Edit's rate.
  */
 holds?: number | null, width?: number | null, height?: number | null,
+/**
+ * A video's displayed width divided by its height, including pixel aspect and rotation.
+ */
+display_aspect?: number | null,
 /**
  * Why a render goes on without it: it has no file to read here.
  */
@@ -851,6 +975,18 @@ out?: number | null,
  * A still's duration. None: 3 s.
  */
 frames?: number | null,
+/**
+ * None: as its Edit's `framing`.
+ */
+framing?: Framing | null,
+/**
+ * The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
+ */
+at?: number | null,
+/**
+ * On a version's clip: how many rows above the film's own it was, below it less than none. None: in the film's own.
+ */
+row?: number | null,
 /**
  * On a version's clip: the file it cut.
  */
@@ -927,6 +1063,11 @@ export type Cut = { cut: string, path: string, fps: number, cut_at_ms?: number |
 without?: Array<string>, };
 
 /**
+ * What decided.
+ */
+export type DecidedBy = "named" | "keyword" | "chosen" | "ordinary";
+
+/**
  * `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
  */
 export type Deleted = { items: Array<DeletedItem>,
@@ -971,13 +1112,34 @@ export type DirectorCleared = { box_id: string, cleared: number, };
 
 export type DirectorLoopCandidateFilm = { shot_id: string, film_id: string, attempt: number, video_sha256?: string | null, video_path?: string | null, thumb_url?: string | null, video_url?: string | null, diagnosis?: string | null, plays: boolean, };
 
-export type DirectorLoopResume = { on?: Array<On>, hub?: string, };
+/**
+ * A machine that a loop could go on on.
+ */
+export type DirectorLoopMachine = { name: string,
+/**
+ * `DirectorLoopView::left_ms` there.
+ */
+left_ms?: number | null, };
 
-export type DirectorLoopShot = { id: string, label?: string | null, };
+export type DirectorLoopResume = {
+/**
+ * The loop that was paused; another one isn't gone on with.
+ */
+proposal_id?: string | null,
+/**
+ * Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`).
+ */
+on?: Array<On>, hub?: string, };
 
-export type DirectorLoopStart = { proposal_id?: string | null, max_usd_micros?: number | null, max_renders?: number | null, max_retries_per_shot?: number | null, on?: Array<On>, hub?: string, };
+export type DirectorLoopShot = { id: string, label?: string | null,
+/**
+ * How long its render takes where the loop goes. None: not known.
+ */
+render_ms?: number | null, };
 
-export type DirectorLoopStatus = "proposed" | "running" | "pausing" | "paused" | "stopped" | "completed" | "budget_reached" | "needs_choice";
+export type DirectorLoopStart = { proposal_id?: string | null, max_renders?: number | null, max_retries_per_shot?: number | null, on?: Array<On>, hub?: string, };
+
+export type DirectorLoopStatus = "proposed" | "running" | "pausing" | "paused" | "stopped" | "completed" | "limit_reached" | "needs_choice";
 
 export type DirectorLoopToggle = { enabled: boolean, };
 
@@ -985,9 +1147,22 @@ export type DirectorLoopToggled = { box_id: string, loop_enabled: boolean, loop_
 
 export type DirectorLoopView = { box_id: string, proposal_id: string, status: DirectorLoopStatus, shots: Array<DirectorLoopShot>, max_renders: number, renders_used: number, max_retries_per_shot: number, attempts_by_shot?: { [key in string]: number },
 /**
- * What a render of one of its shots is estimated to cost, on average. None: nothing here says how long one takes.
+ * How long what's left takes, if each shot succeeds at its next render. None: not known.
  */
-estimated_per_render_usd_micros?: number | null, is_local_machine: boolean, target_machine?: string | null, default_max_usd_micros?: number | null, max_usd_micros: number, spent_usd_micros: number, in_flight_reserved_usd_micros: number, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null, };
+left_ms?: number | null,
+/**
+ * Qwen4's answers are in `left_ms`; else it's the renders alone, as nobody knows how long those take.
+ */
+answers_counted: boolean, target_machine?: string | null, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null,
+/**
+ * It's paused, its machine isn't ready any more, and this one is: Go on there takes the person's click (`DirectorLoopResume::on`).
+ */
+other_machine?: DirectorLoopMachine | null, };
+
+/**
+ * The chat about a video's timeline, as far as its box shows it: somebody has written there, or it waits for a person's word.
+ */
+export type DirectorNow = "begun" | "asks";
 
 export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
 
@@ -1013,7 +1188,50 @@ export type DiskFull = { line: string, models: Array<Removable>, };
  * What a take of a box would be made of. The `active` one is what the box itself says now: its own `fields` are from when it was last left.
  * Also what `PUT /v1/projects/{id}/assets/{name}/drafts/{draft}` takes, where the address has its `id`.
  */
-export type Draft = { id: string, number: number, at_ms: number, active: boolean, tool: string | null, fields: { [key in string]: JsonValue }, };
+export type Draft = { id: string,
+/**
+ * 0 asks for the next one.
+ */
+number: number,
+/**
+ * 0 is now.
+ */
+at_ms: number, active: boolean,
+/**
+ * The assistant's answer that wrote it. None: a person did.
+ */
+from?: string | null,
+/**
+ * The take that was made of it (`Runs::draft`), as long as it says no more than that. Calcifer's to say.
+ */
+made?: string | null, tool: string | null, fields: { [key in string]: JsonValue }, };
+
+/**
+ * `PATCH /v1/projects/{id}/assets/{name}/drafts/{draft}`: what it names of this draft, open or not, as `AssetPatch` does of a box.
+ */
+export type DraftPatch = { fields?: { [key in string]: JsonValue }, tool?: string | null,
+/**
+ * As `AssetPatch::made_on` and `after`, of the draft.
+ */
+made_on?: { [key in string]: Array<string> }, after?: Unanswered | null, typed?: Typed | null,
+/**
+ * True opens it: the box says this one from now, and what it said stays in the draft it was. False: the box has no open draft.
+ */
+active?: boolean | null, };
+
+/**
+ * Its answer.
+ */
+export type DraftPatched = { drafts: Drafts,
+/**
+ * What the draft says now, and what it said before: the box's own while it's open. The same if nothing changed; empty once it's gone, as one is that's
+ * left after its take.
+ */
+etag: string, was: string, warnings?: Array<string>,
+/**
+ * Each field written, whole, as the draft has it at `heads`.
+ */
+fields?: { [key in string]: JsonValue }, heads?: Array<string>, };
 
 /**
  * A box's drafts, newest first, as they were at `rev`: of two answers the one with the higher `rev` is later.
@@ -1031,11 +1249,32 @@ export type Ended = { machine: Machine, changed: boolean,
 abandoned?: Array<string>, };
 
 /**
+ * Live status of a box's queued or in-progress speculative prompt enhancement (`cl-1855`).
+ */
+export type EnhancingNow = {
+/**
+ * `"queued"` while waiting behind an active job on a busy GPU, or `"enhancing"` while actively running.
+ */
+phase: string,
+/**
+ * Human-readable rewriter label (e.g. `"Qwen-4"`, `"Official"`).
+ */
+rewriter_label: string,
+/**
+ * Active model key this enhancement targets (prevents leaking status across model switches).
+ */
+model_key: string,
+/**
+ * Machine hosting the queued/running enhancement, if placed.
+ */
+machine?: string | null, };
+
+/**
  * A package environment the machine holds for this controller.
  */
 export type Environment = { installation: string, package: string, release: string, hub: string,
 /**
- * The cozy-runtime installed in it: the machine's, or a newer one its package needs.
+ * The gpu-worker installed in it: the machine's, or a newer one its package needs.
  */
 runtime: string,
 /**
@@ -1151,6 +1390,47 @@ export type Fit = { tools: Array<ToolFit>,
 estimates?: Array<BoxEstimate>, };
 
 /**
+ * A workflow with the function that declares it.
+ */
+export type Flow = {
+/**
+ * Its own package's, or another's as `package/function`.
+ */
+function: string, makes: string, gets: Gets, keyword: string, does: string,
+/**
+ * The field that the mentioned file goes into.
+ */
+field: string,
+/**
+ * What may be mentioned with it: `video`, `image`, `character`.
+ */
+kinds: Array<string>,
+/**
+ * The words have to mention one of these beside it.
+ */
+beside?: Array<string>,
+/**
+ * The settings that come with it.
+ */
+sets?: Record<string, JsonValue>,
+/**
+ * What the function is told where no language model writes it (`WorkflowSpec::text`). Empty: the person's words as they are.
+ */
+text?: string,
+/**
+ * The mentioned file in the words, where the function has it in a field and not by name: `the guide video`.
+ */
+called?: string,
+/**
+ * The words of a file of `kinds` begin with it as this model is put on it.
+ */
+bare?: boolean,
+/**
+ * Works on something finished: a button there too, and a keyword in any model's box.
+ */
+on_take?: boolean, };
+
+/**
  * One model a search found, with its newest release, lanes, author and kind.
  */
 export type FoundModel = { model: string, role?: string | null,
@@ -1205,6 +1485,11 @@ export type FoundPackage = { package: string, latest_release: string | null, cre
 updated_at?: string | null, };
 
 /**
+ * How a clip of another shape lies in its Edit's frame: over all of it, cropped at the middle, or whole, with black beside it.
+ */
+export type Framing = "fill" | "fit";
+
+/**
  * `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). The model of every chat box
  * can call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
  */
@@ -1222,6 +1507,11 @@ asks: boolean, };
  * A GEMM kernel; one that served below its lane says what it served, what it wanted and why.
  */
 export type Gemm = { kernel: string, format: string, fallback?: Fallback | null, };
+
+/**
+ * How a function gets the file its keyword stands before.
+ */
+export type Gets = "marked" | "mentioned" | "field";
 
 /**
  * One of a machine's GPUs: its name, memory, driver and family.
@@ -1662,7 +1952,11 @@ name: string, path: string, used_at_ms: number,
 /**
  * Its runs are being made, or asked and not yet sent.
  */
-busy?: boolean, };
+busy?: boolean,
+/**
+ * Its folder can't be seen now: its drive is away, or may not be read. It's listed until it's back or taken off the list.
+ */
+away?: boolean, };
 
 /**
  * One of them: its path in the project, what it is, and the run that made it.
@@ -1735,6 +2029,27 @@ export type LocalCode = { tree: Digest,
  * The package's folder or `.wasm` module in the tree, `/`-separated; empty: the tree itself.
  */
 at?: string, };
+
+/**
+ * What a person was looking at as they wrote to the assistant, all of it by id.
+ */
+export type LookedAt = {
+/**
+ * The box in sight. None: the canvas, or one of a kind of its own.
+ */
+box?: string | null,
+/**
+ * A take of it, or a draft.
+ */
+take?: string | null,
+/**
+ * From 0.
+ */
+segment?: number | null,
+/**
+ * Boxes chosen on the canvas.
+ */
+selected?: Array<string>, };
 
 /**
  * One machine as Calcifer knows it: its kind, state, address, rental, latest status and runs.
@@ -1844,8 +2159,8 @@ ending?: string | null,
  */
 end_failed?: string | null,
 /**
- * An ending rental its Hub took the release of minutes ago and has not said is gone: it may still
- * bill, and Calcifer keeps asking (cl-977).
+ * An ending rental its Hub took the release of minutes ago, which ends its charge, and has not said is
+ * gone: Calcifer keeps asking (cl-977).
  */
 end_unconfirmed?: string | null,
 /**
@@ -2024,6 +2339,10 @@ sidecar_schema_hash?: string | null,
  */
 sidecar_sha256?: string | null,
 /**
+ * It stays the same machine wherever it runs, and keeps what projects have there.
+ */
+keeps_projects?: boolean,
+/**
  * `os/arch`.
  */
 platform: string,
@@ -2090,6 +2409,23 @@ gpu_memory_limit?: number | null,
  * Shared/Dedicated category, applied after the ordinary drain and restart.
  */
 mode?: MachineMode | null, };
+
+/**
+ * A box that a chat's call made or changed, or rendered.
+ */
+export type Made = {
+/**
+ * Its id, which a rename leaves.
+ */
+box: string,
+/**
+ * What it was called then.
+ */
+name: string,
+/**
+ * The takes it started, by id.
+ */
+takes?: Array<string>, };
 
 /**
  * The file people mean by a version, and what is measured of it so far.
@@ -2200,6 +2536,10 @@ cut?: boolean,
  * The turn it goes on from: an answer's id, there or under way, or the take of the message before it.
  */
 after?: string | null,
+/**
+ * What its person was looking at.
+ */
+at?: LookedAt | null,
 /**
  * It isn't asked until a person says so (`MessageChange::send`): what it waited for was stopped or failed, or the project was locked.
  */
@@ -2843,7 +3183,7 @@ export type PackageSource = "builtin" | "wasm";
 export type PeerTier = "compute" | "vault_peer" | "unknown";
 
 /**
- * Pick up from here: a take, by mention, and the frame its new part starts at. Never written to its box; the take it makes records it.
+ * Pick up from here: a take, by mention, and the frame its new part starts at: one render's own, or a draft's, as its `pickup`. The take it makes records it.
  */
 export type Pickup = {
 /**
@@ -3014,9 +3354,13 @@ metadata?: { [key in string]: JsonValue }, };
 
 /**
  * `PUT /v1/projects/{id}/machines` (cl-873): the machines the project's runs and renders go to, each to the one of them that finishes
- * it soonest, unless a run names its own; none: any machine. Answered as kept: each by its name, once.
+ * it soonest, unless a run names its own, which is binding; none: any machine. Answered as kept: each by its name, once.
  */
-export type ProjectMachines = { machines: Array<string>, };
+export type ProjectMachines = { machines: Array<string>,
+/**
+ * Answered: which of them takes nothing of this project, and why, as it's passed over then.
+ */
+said?: Array<string>, };
 
 /**
  * A project renamed, or moved to the trash: where it is now.
@@ -3094,6 +3438,10 @@ busy: boolean,
  */
 absent: number,
 /**
+ * The files its chats were shown or looked at that were deleted for good since, by hash.
+ */
+deleted_files?: Array<string>,
+/**
  * How many files `cozy run`s left here, that belong to no asset.
  */
 run_files: number,
@@ -3133,12 +3481,20 @@ export type ProjectView = { viewport: ProjectViewport | null, selection: Array<s
 /**
  * The takes that cards show in place of the one that stands, as a person looked at them last, by id.
  */
-viewed: Array<string>, };
+viewed: Array<string>,
+/**
+ * The chat with the assistant is shut in this project. A new project says that it's open; none, one from before there was a chat: it's shut.
+ */
+assistant_shut?: boolean | null,
+/**
+ * The assistant's takes that a person stopped and then asked for after all: each with the take they got.
+ */
+retaken?: { [key in string]: string }, };
 
 /**
  * Supplied view fields replace the corresponding saved fields.
  */
-export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, viewed?: Array<string> | null, };
+export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, viewed?: Array<string> | null, assistant_shut?: boolean | null, retaken?: { [key in string]: string } | null, };
 
 /**
  * A canvas position and zoom level.
@@ -3196,7 +3552,11 @@ pasted?: Array<[number, number]>,
 /**
  * What the calls of the answer it goes on from returned.
  */
-returned?: Array<Returned>, };
+returned?: Array<Returned>,
+/**
+ * What its person was looking at.
+ */
+at?: LookedAt | null, };
 
 /**
  * One thing a project has to do: running, with its run's number once it has one, else queued.
@@ -3241,6 +3601,10 @@ usd_micros_per_hour: number, disk_gb: number, expected_hours: number, expected_d
  * The order's cap, which a renter sends back as it came: the Hub rents nothing dearer.
  */
 agreed: Agreed,
+/**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null,
 /**
  * What the Hub changed of the ask to quote it.
  */
@@ -3418,7 +3782,11 @@ export type Rental = {
 /**
  * The product asked for, or the card when another client rented it.
  */
-sku: string, accelerator: string, gpus: number, usd_micros_per_hour: number, spend_usd_micros?: number | null,
+sku: string,
+/**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null, accelerator: string, gpus: number, usd_micros_per_hour: number, spend_usd_micros?: number | null,
 /**
  * `charged`, `unmetered` or `estimate`.
  */
@@ -3461,7 +3829,11 @@ export type RentalPriceEstimate = { hours: number, download_gb: number, gpu_usd_
 /**
  * One product (a GPU card, or the CPU machine) with the widths buyable now.
  */
-export type RentalSku = { name: string, accelerator_model: string, base_worker_profile: string,
+export type RentalSku = { name: string,
+/**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null, accelerator_model: string, base_worker_profile: string,
 /**
  * major.minor; empty for the CPU product.
  */
@@ -3980,7 +4352,16 @@ unattended?: boolean,
 /**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
-no_enhance?: boolean, };
+no_enhance?: boolean,
+/**
+ * Made with this tool and these fields in place of all the box's own, which stay as they are: one box's.
+ */
+with?: With | null,
+/**
+ * One box's draft, by its id: its takes are made of this one, whichever is open. Once one of them has landed and none is on its way, the draft is
+ * gone, unless it was changed since. An open one goes when it's left.
+ */
+draft?: string | null, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -4010,6 +4391,10 @@ use_ssh: boolean,
  * Global prompt enhancement mode (`"qwen4"`, `"official"`, or `"off"`).
  */
 prompt_enhancer: string,
+/**
+ * The model that answers in every project's one conversation (`"qwen4"`).
+ */
+assistant: string,
 /**
  * Full list of effective configuration keys known to this build (`cozy config`).
  */
@@ -4083,10 +4468,9 @@ args: Array<string>,
 line: string, };
 
 /**
- * A run that has not moved: since when, on which machine, and what that machine costs an hour
- * (none: not a rental, or its Hub has not said).
+ * A run that has not moved: since when, and on which machine.
  */
-export type Stalled = { since_ms: number, machine: string, usd_micros_per_hour?: number | null, };
+export type Stalled = { since_ms: number, machine: string, };
 
 /**
  * How an asset stands, for a client that shows it rather than says it (`status` says it).
@@ -4245,6 +4629,14 @@ after?: string | null,
  */
 character_look?: string | null,
 /**
+ * What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
+ */
+with?: With | null,
+/**
+ * The draft it's made of (`Runs::draft`), which stays while it's on its way.
+ */
+draft?: string | null,
+/**
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */
 why?: string | null,
@@ -4255,7 +4647,11 @@ summing?: SumNow | null,
 /**
  * A chat's: the summary it goes on from in place of older messages.
  */
-summary?: SummaryNow | null, };
+summary?: SummaryNow | null,
+/**
+ * An upscale's: the id of its take.
+ */
+upscale_of?: string | null, };
 
 /**
  * `GET /v1/targets?target=`: what a run of `target` calls, resolved as `POST /v1/runs` resolves it.
@@ -4310,7 +4706,11 @@ export type TargetFunction = { function: string, description?: string, };
 /**
  * An Edit's clips as they read now, or as they read when a version of it was rendered.
  */
-export type TimelineNow = { fps: number, tracks: Array<TrackNow>, };
+export type TimelineNow = { fps: number,
+/**
+ * Its frame as its fields said it: its shape, its short edge and how clips of another shape lie in it.
+ */
+aspect_ratio?: string | null, resolution?: string | null, framing?: Framing | null, tracks: Array<TrackNow>, };
 
 export type TimelineSyncCursor = { last_seen_op_id: number, last_seen_undone_uids?: { [key in string]: number }, last_seen_timeline?: JsonValue | null, last_seen_etag: string, };
 
@@ -4329,9 +4729,13 @@ refused?: string | null, };
  */
 export type Tool = {
 /**
- * What a box names as its `tool`: `qwen-image-2/image`, `acme/sketchlab/draw`.
+ * What a box names as its `tool`: a model, `minimax-h3`, or one function of it, `minimax-h3/edit`.
  */
-id: string, package: string, function: string,
+id: string, package: string,
+/**
+ * Empty: a model. Its boxes' words say which of its functions runs (`workflows`), and `fields` are what any of those takes.
+ */
+function: string,
 /**
  * The release this box was read from: the one its machine holds, else the Hub's newest.
  */
@@ -4424,7 +4828,11 @@ router_priority?: number,
  * Optional per-media-kind field lists for multi-kind tools (`cozy/auto`: `"image"`, `"video"`, `"audio"`),
  * allowing `GET /v1/tools` to emit a single unique `cozy/auto` descriptor without colliding IDs.
  */
-kind_fields?: { [key in string]: Array<ToolField> }, };
+kind_fields?: { [key in string]: Array<ToolField> },
+/**
+ * The words before a mention that ask for a function: a model's own, or this function's.
+ */
+workflows?: Array<Flow>, };
 
 /**
  * One thing a box asks for: a field of its tool's struct.
@@ -4477,7 +4885,11 @@ min?: number | null, max?: number | null,
 /**
  * The most of a length that's made in several goes once it's over `max`, which is what one makes (`Tool::any_length`).
  */
-longest?: number | null, step?: number | null,
+longest?: number | null,
+/**
+ * The seconds that each of those goes after the first adds at most.
+ */
+adds?: number | null, step?: number | null,
 /**
  * What a number counts: `s`.
  */
@@ -4645,7 +5057,11 @@ export type Tools = { tools: Array<Tool>, };
 /**
  * One track's clips as they read now.
  */
-export type TrackNow = { clips: Array<ClipNow>, };
+export type TrackNow = {
+/**
+ * The film's own row, where that isn't the lowest.
+ */
+main?: boolean, clips: Array<ClipNow>, };
 
 /**
  * Splices of a box's words, by where they are: a field, or words in one (`prompt`), made on the project document as it
@@ -4709,7 +5125,7 @@ export type Unseen = {
 name?: string, kind: string, sha256: string, };
 
 /**
- * A mention a box's tool can't use where it's written, and why (cl-944): never sent, never refused.
+ * A mention a box's tool can't use where it's written, and why (cl-944): never sent.
  */
 export type Unused = {
 /**
@@ -4735,6 +5151,33 @@ export type Updating = { machine: Machine, run?: Run | null,
  * What it asks for, in words: `runtime 0.33.1 (prerelease), cozy 0.16.2 (installed)`.
  */
 target: string, };
+
+/**
+ * A take's picture or clip, larger (cl-1912): `2K`, the second of that size. No take, and it has no number among them.
+ */
+export type Upscale = { id: string,
+/**
+ * `2K`, `1080p`. Empty until its file is measured.
+ */
+size?: string,
+/**
+ * 1, 2, 3 of that size, and never given again.
+ */
+nth: number,
+/**
+ * It stands for its take.
+ */
+picked?: boolean,
+/**
+ * The tool that made it.
+ */
+with?: string | null, seed?: number | null, created_at_ms?: number | null, execution_ms?: number | null, run?: number | null, main?: MainFile | null, };
+
+export type UpscaleFailed = {
+/**
+ * The upscale's, from the render that asked for it.
+ */
+id: string, error: ErrorBody, run?: number | null, };
 
 /**
  * POST /v1/projects/{id}/vault. Credentials are deliberately not Debug; neither the request nor its response is cached in history.
@@ -4970,6 +5413,23 @@ character_look?: string | null,
  */
 face?: MainFile | null,
 /**
+ * The tool it was asked with in place of its box's own (`Runs.with`), for this take alone.
+ */
+with?: string | null,
+/**
+ * Its upscales, in the order they were made. The one that's `picked` is what plays, what's downloaded and what a timeline shows; with none
+ * it's this take's own file, `main`.
+ */
+upscales?: Array<Upscale>,
+/**
+ * Those on their way, which are among no box's `takes`.
+ */
+upscaling?: Array<TakeNow>,
+/**
+ * Why its last upscale failed, until it's upscaled again: nothing else of the take or its box did.
+ */
+upscale_failed?: UpscaleFailed | null,
+/**
  * What its run said of it, a line each.
  */
 said?: Array<string>,
@@ -5063,6 +5523,15 @@ video: ToMake,
 shots: { [key in string]: ToMake }, };
 
 /**
+ * What one take of a box is made with in place of the box's own tool and fields (cl-1912).
+ */
+export type With = { tool: string, fields: Record<string, unknown>,
+/**
+ * The id of the take this is an upscale of. It lands beside that take (`VersionPrefix.upscales`), and not as a take of its own.
+ */
+of?: string | null, };
+
+/**
  * What a call of a chat's would do once its person agrees (`Function::asks`).
  */
 export type WorkAsks = {
@@ -5107,3 +5576,6 @@ export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:
 
 /** What every run takes without its function declaring it (`tool::RUNTIME_ENVELOPE_FIELDS`). */
 export const RUNTIME_ENVELOPE_FIELDS: readonly string[] = ["profile","attention_backend","attention_kernel","lora_mode","edit_frame"]
+
+/** What a rental costs from the moment its end is asked (`calcifer::ENDING_COSTS`). */
+export const ENDING_COSTS = "It costs nothing more once TensorHub has the request to end it."

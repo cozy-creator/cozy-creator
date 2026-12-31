@@ -2,7 +2,7 @@
 //! **MiniMax-H3** (`_/minimax-h3`: `generate`, `edit`, `retake`, `upscale`, `fl2va_segment`,
 //! `ref2va_segment`, `regenerate_shot`) and **Orbit** (`_/orbit`: `orbit`).
 //!
-//! ZERO raw request JSON parsing — Calcifer and `cozy-runtime` decode and stage-resolve
+//! ZERO raw request JSON parsing — Calcifer and `gpu-worker` decode and stage-resolve
 //! all `#[derive(ModelInputs)]` structs once at the runtime boundary (`Owner decision 2026-12-22`,
 //! `cr-455`).
 

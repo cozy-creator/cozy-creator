@@ -7,7 +7,7 @@ import { useReloadHold } from "../../app/reload"
 import { useTo } from "../../app/project"
 import { ApiError } from "../../api/client"
 import type { RentalSku, Rented } from "../../api/calcifer"
-import { say } from "../../ui/notes"
+import { here as told } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import { Failure, Section } from "../common"
 import { usdAnHour } from "../format"
@@ -52,18 +52,21 @@ function Sku({ sku, disabled, onPick }: { sku: RentalSku; disabled: boolean; onP
   const width = sku.widths.find((candidate) => candidate.accelerator_count === gpus) ?? sku.widths[0]
   if (!width) return null
   const cpu = !sku.vram_gb
+  const title = sku.display_name?.trim() || cards(sku.name)
+  const detail = !cpu ? `${sku.vram_gb}GB` : width.vcpu_count ? `${width.vcpu_count} cores, no GPU` : "No GPU"
   return (
     <li className="sku">
-      <b>{sku.name}</b>
-      <small>
-        {cpu ? `${width.vcpu_count ?? "?"} vCPU, no GPU` : `${sku.accelerator_model} · ${sku.vram_gb}GB`}
-      </small>
-      <span className="sp" />
-      <GpuCount sku={sku} gpus={gpus} onChange={setGpus} />
-      <span className="price">{usdAnHour(width.price_usd_micros_per_hour)}/h</span>
-      <button type="button" className="tb" disabled={disabled} onClick={() => onPick(sku, gpus)}>
-        Rent
-      </button>
+      <div className="sku-info">
+        <b title={title}>{title}</b>
+        <small title={detail}>{detail}</small>
+      </div>
+      <div className="sku-actions">
+        <GpuCount sku={sku} gpus={gpus} onChange={setGpus} />
+        <span className="price">{usdAnHour(width.price_usd_micros_per_hour)}/h</span>
+        <button type="button" className="tb" disabled={disabled} onClick={() => onPick(sku, gpus)}>
+          Rent
+        </button>
+      </div>
     </li>
   )
 }
@@ -86,17 +89,21 @@ export function Order({ onRented }: { onRented?: (rented: Rented) => void }) {
   const go = async () => {
     const rented = await place(client)
     if (!rented) return
-    if (rented.replay) say("You already placed this order. Showing it now.")
+    if (rented.replay) told("You already placed this order. Showing it now.")
     void queries.invalidateQueries({ queryKey: ["machines"] })
     if (onRented) return onRented(rented)
     navigate(to(`machines/${encodeURIComponent(stableName(rented.machine))}`))
   }
 
   if (now.state === "idle") return null
-  const line = (held: { sku: string; gpus?: number | null }, price: number) => `${cards(held.sku, held.gpus)} at ${usdAnHour(price)}/h`
+  const label =
+    (now.state === "quoted" || now.state === "placing" || now.state === "uncertain" ? now.quote.display_name?.trim() : undefined) ||
+    now.displayName?.trim() ||
+    undefined
+  const line = (held: { sku: string; gpus?: number | null }, price: number) => `${cards(held.sku, held.gpus, label)} at ${usdAnHour(price)}/h`
   return (
     <div className="order" aria-live="polite" ref={here}>
-      {now.state === "quoting" && <p className="muted">Getting the price for {cards(now.order.sku, now.order.gpus)}…</p>}
+      {now.state === "quoting" && <p className="muted">Getting the price for {cards(now.order.sku, now.order.gpus, label)}…</p>}
       {now.state === "quoted" && (
         <>
           {now.quote.warnings?.map((warning) => (
@@ -148,7 +155,7 @@ export function Order({ onRented }: { onRented?: (rented: Rented) => void }) {
             <Failure error={now.error} lead={now.reason === "price_rose" ? "The price went up, so nothing was rented" : "Nothing was rented"} />
           )}
           <div className="row">
-            <button type="button" className="tb" onClick={() => void quote(client, now.order)}>
+            <button type="button" className="tb" onClick={() => void quote(client, now.order, now.displayName)}>
               {refusalActionLabel(now.reason)}
             </button>
             <button type="button" className="tb" onClick={dismiss}>
@@ -162,7 +169,7 @@ export function Order({ onRented }: { onRented?: (rented: Rented) => void }) {
 }
 
 /** The SKU list. Rent is one click on a stated price from the quote. */
-export function Rent({ signedIn }: { signedIn: boolean }) {
+export function Rent({ signedIn, titled = false }: { signedIn: boolean; /** The drawer's own title says it. */ titled?: boolean }) {
   const { client } = useConnection()
   const to = useTo()
   const now = useSignal(order)
@@ -175,12 +182,12 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
 
   const pick = (sku: RentalSku, gpus: number) => {
     saveKey(badKey ? "" : key)
-    void quote(client, { sku: sku.name, gpus: counted(gpus), ssh_key: key && !badKey ? key : undefined })
+    void quote(client, { sku: sku.name, gpus: counted(gpus), ssh_key: key && !badKey ? key : undefined }, sku.display_name?.trim() || undefined)
   }
 
   if (!signedIn) {
     return (
-      <Section title="Rent a machine">
+      <Section title={titled ? undefined : "Rent a machine"}>
         <p className="muted">Sign in to rent a GPU.</p>
         <div className="row">
           <Link className="tb primary" to={to("account")}>
@@ -192,7 +199,7 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
   }
 
   return (
-    <Section title="Rent a machine">
+    <Section title={titled ? undefined : "Rent a machine"}>
       {error && isHubUnavailable(error) ? (
         <div className="failure" role="alert">
           <span>TensorHub is temporarily unavailable. Couldn't load machines for rent — please try again in a moment.</span>
@@ -218,7 +225,8 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
         ))}
       </ul>
       {skus && !skus.length && <p className="muted">The Hub has no machines for rent right now.</p>}
-      <details className="sect">
+      {!skus && !error && <p className="muted">Loading…</p>}
+      {skus && <details className="sect">
         <summary>SSH access</summary>
         <input
           className="field wide"
@@ -229,7 +237,7 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
           onChange={(event) => setSshKey(event.target.value)}
         />
         {badKey && <p className="warn">That isn't a single public key line, so it won't be sent.</p>}
-      </details>
+      </details>}
     </Section>
   )
 }

@@ -14,14 +14,24 @@ for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTM
 Object.defineProperty(globalThis, "localStorage", { value: storage(), configurable: true })
 Object.defineProperty(globalThis, "sessionStorage", { value: storage(), configurable: true })
 
-let vite, CanvasStore, ApiError, carried, edits, merge, mergedOf
+let vite, CanvasStore, ApiError, carried, edits, merge, mergedOf, selectedIn
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
-  ;({ carried, edits, merge, mergedOf } = await vite.ssrLoadModule("/src/canvas/words.ts"))
+  ;({ carried, edits, merge, mergedOf, selectedIn } = await vite.ssrLoadModule("/src/canvas/words.ts"))
   ;({ ApiError } = await vite.ssrLoadModule("/src/api/client.ts"))
 })
 after(() => vite.close())
+
+it("what's selected stays selected as the words change under it", () => {
+  const at = (from, to, anchor, focus) => { const now = selectedIn(from, to, { anchor, focus }); return to.slice(Math.min(now.anchor, now.focus), Math.max(now.anchor, now.focus)) }
+  const [old, chip] = ["A red boat.", "<edit:self.2> A red boat."]
+  assert.equal(at(chip, old, 0, chip.length), old)
+  assert.equal(at(old, chip, old.length, 0), chip)
+  assert.equal(at(old, "A red boat at night.", 0, old.length), "A red boat at night.")
+  assert.equal(at(old, chip, 2, 5), "red")
+  assert.deepEqual(selectedIn(old, chip, { anchor: 5, focus: 2 }), { anchor: 19, focus: 16 })
+})
 
 let chosen = 0
 
@@ -80,7 +90,7 @@ const page = (calcifer) => {
     }),
   }
   const store = new CanvasStore(client, { add: (action) => queue.push(action) }, "p")
-  store.note = (text, error) => notes.push(error?.body?.code ?? text)
+  store.here = (text, error) => notes.push(error?.body?.code ?? text)
   store.attach(new Proxy({}, { get: () => () => undefined }))
   store.ports = { ...store.ports, readAgain() { news.push({ row: calcifer.said() }) }, onFirstRead() {} }
   store.applyCanvas({ hero: { x: 0, y: 0 } })
@@ -264,11 +274,13 @@ it("keeps what was saved when news of another box comes that was told before", a
 })
 
 it("says that what's typed is lost with a box that was deleted, and only then", async () => {
+  const { past, remove } = await vite.ssrLoadModule("/src/ui/notes.ts")
   for (const [does, said] of [[() => {}, []], [({ type }) => type("prompt", "p, and more"), ["hero was deleted, and what you typed in it is lost"]], [async ({ type, settle }) => { type("prompt", "p, and more"); await settle() }, []]]) {
     const hers = page(serving())
     await does(hers)
     hers.store.applyState({ id: "p", name: "p", assets: [], queue: [], entities: [], heads: ["9"], seq: 9 })
-    assert.deepEqual(hers.notes, said)
+    assert.deepEqual(past.get().map((note) => note.message), said)
+    remove(...past.get().map(({ id }) => id))
   }
 })
 

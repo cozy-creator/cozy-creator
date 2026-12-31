@@ -102,6 +102,7 @@ export type ModelTarget =
   | "qwen4/write"
   | "relayvsr/quantize"
   | "relayvsr/upscale"
+  | "sam3/segment"
   | "seedvr2/quantize"
   | "seedvr2/upscale"
   | "seedvr2/upscale_image"
@@ -188,6 +189,9 @@ export const MODEL_TARGETS = {
   relayvsr: {
     quantize: "relayvsr/quantize",
     upscale: "relayvsr/upscale",
+  },
+  sam3: {
+    segment: "sam3/segment",
   },
   seedvr2: {
     quantize: "seedvr2/quantize",
@@ -748,6 +752,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     internal: false,
     aliases: ["relay-vsr"],
   },
+  "sam3/segment": {
+    target: "sam3/segment",
+    package: "sam3",
+    function: "segment",
+    title: "SAM 3.1",
+    summary: "Finds everything in pictures that a short name fits, such as \"bottle\" or \"man in a striped apron\": where it is, how sure that is, and its outline as a mask.",
+    runtime: "strassen",
+    output: "multi",
+    internal: false,
+    aliases: [],
+  },
   "seedvr2/quantize": {
     target: "seedvr2/quantize",
     package: "seedvr2",
@@ -839,6 +854,7 @@ export interface Flux3KleinGenerateRequest {
   guidance?: number | null;
   negative_prompt?: string | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+  keep_size?: boolean;
 }
 
 /** Request payload for `flux.3-klein/generate_turbo`: The distilled Klein, 16 steps, no guidance: text to image, or an edit of up to ten ordered pictures. */
@@ -851,6 +867,7 @@ export interface Flux3KleinGenerateTurboRequest {
   steps?: number | null;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+  keep_size?: boolean;
 }
 
 /** Request payload for `flux.3-klein/image`: FLUX.3 Klein on a canvas, upsampled: the distilled model, or Base, which loads only when asked for. */
@@ -863,6 +880,7 @@ export interface Flux3KleinImageRequest {
   boxes?: Record<string, number[]>;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+  keep_size?: boolean;
 }
 
 /** Request payload for `flux.3-klein/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
@@ -889,6 +907,7 @@ export interface Ideogram46GenerateRequest {
   seed?: number | null;
   steps?: number | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+  keep_size?: boolean;
 }
 
 /** Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing. */
@@ -898,6 +917,7 @@ export interface Ideogram46ImageRequest {
   megapixels?: 1 | 2 | 4 | 8 | 16;
   seed?: number | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+  keep_size?: boolean;
 }
 
 /** Request payload for `ideogram-4-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
@@ -1045,6 +1065,7 @@ export interface MinimaxH3ImageGenerateRequest {
   megapixels?: number | null;
   seed?: number | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+  keep_size?: boolean;
 }
 
 /** Request payload for `minimax-h3-image/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
@@ -1070,6 +1091,7 @@ export interface PH3ImageGenerateRequest {
   megapixels?: number | null;
   seed?: number | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+  keep_size?: boolean;
 }
 
 /** Request payload for `p-h3-image/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
@@ -1151,6 +1173,7 @@ export interface QwenImage2GenerateRequest {
   megapixels?: number;
   seed?: number | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+  keep_size?: boolean;
 }
 
 /** Request payload for `qwen-image-2/generate_turbo`: Qwen-Image-2.1 with Alibaba PAI's Fun Acc: the same inputs, in 4 steps. */
@@ -1160,6 +1183,7 @@ export interface QwenImage2GenerateTurboRequest {
   megapixels?: number;
   seed?: number | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+  keep_size?: boolean;
 }
 
 /** Request payload for `qwen-image-2/image`: Qwen Image 2.1 on a canvas: Turbo (the base model and its Fun Acc overlay), or the full 40 steps. */
@@ -1170,6 +1194,7 @@ export interface QwenImage2ImageRequest {
   megapixels?: number;
   seed?: number | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+  keep_size?: boolean;
 }
 
 /** Request payload for `qwen-image-2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
@@ -1444,6 +1469,19 @@ export interface RelayvsrUpscaleRequest {
   window_size?: number;
 }
 
+/** Request payload for `sam3/segment`: Finds everything in pictures that a short name fits, such as "bottle" or "man in a striped apron": where it is, how sure that is, and its outline as a mask. */
+export interface Sam3SegmentRequest {
+  images: ModelMediaInput[];
+  /** A thing with one or two of its features. Not where it is, what it does or how it stands to something else. */
+  what: string[];
+  /** How sure it has to be. */
+  threshold?: number;
+  /** The most things of each name in each picture, the surest first. */
+  most?: number;
+  /** Without them it only says where things are, and is faster. */
+  outlines?: boolean;
+}
+
 /** Request payload for `seedvr2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
 export interface Seedvr2QuantizeRequest {
   lane: string;
@@ -1529,6 +1567,7 @@ export interface ModelRequestMap {
   "qwen4/write": Qwen4WriteRequest;
   "relayvsr/quantize": RelayvsrQuantizeRequest;
   "relayvsr/upscale": RelayvsrUpscaleRequest;
+  "sam3/segment": Sam3SegmentRequest;
   "seedvr2/quantize": Seedvr2QuantizeRequest;
   "seedvr2/upscale": Seedvr2UpscaleRequest;
   "seedvr2/upscale_image": Seedvr2UpscaleImageRequest;
@@ -1653,6 +1692,9 @@ export interface CozyModels {
     readonly quantize: <TJson = JsonValue>(input: RelayvsrQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
+  readonly sam3: {
+    readonly segment: <TJson = JsonValue>(input: Sam3SegmentRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
   readonly seedvr2: {
     readonly quantize: <TJson = JsonValue>(input: Seedvr2QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -1742,6 +1784,9 @@ export function createModels(client: CozyClient): CozyModels {
     relayvsr: {
       quantize: <TJson = JsonValue>(input: RelayvsrQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("relayvsr/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("relayvsr/upscale", { ...options, input: toRawInput(input) }),
+    },
+    sam3: {
+      segment: <TJson = JsonValue>(input: Sam3SegmentRequest, options?: ModelCallOptions) => client.run<TJson>("sam3/segment", { ...options, input: toRawInput(input) }),
     },
     seedvr2: {
       quantize: <TJson = JsonValue>(input: Seedvr2QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/quantize", { ...options, input: toRawInput(input) }),

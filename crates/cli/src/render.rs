@@ -196,6 +196,8 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             no_enhance: args.no_enhance,
             downloads: true,
             unattended: !output::can_ask(ctx),
+            with: None,
+            draft: None,
         };
         return action::submit(ctx, &project, &args, runs).await;
     }
@@ -222,6 +224,8 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         no_enhance: args.no_enhance,
         downloads: true,
         unattended: !output::can_ask(ctx),
+        with: None,
+        draft: None,
     };
     // One rental for all it sends, quoted and agreed first as `cozy run --on new:<card>` is (cl-1066). None: it sends nothing to a machine.
     if matches!(runs.on.as_slice(), [On::New(_)]) {
@@ -1071,7 +1075,7 @@ mod tests {
     #[test]
     fn durable_recovery_requires_the_same_take() {
         let mut job = shot("requested", None);
-        let pending = TakeNow { id: job.id.clone(), number: None, created_at_ms: None, run: Some(9), queued: true, asked: None, after: None, character_look: None, why: None, summing: None, summary: None };
+        let pending = TakeNow { id: job.id.clone(), number: None, created_at_ms: None, run: Some(9), queued: true, asked: None, after: None, character_look: None, with: None, draft: None, why: None, summing: None, summary: None, upscale_of: None };
         assert!(!recovered(&mut job, &[pending], &[]).unwrap());
         assert_eq!(job.run, Some(9));
         let mut version: VersionPrefix = serde_json::from_value(json!({

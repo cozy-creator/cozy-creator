@@ -1,3 +1,4 @@
+import type { AssistantNow } from "../canvas/assistant"
 import type {
   Asks,
   Account,
@@ -32,6 +33,8 @@ import type {
   DirectorStopped,
   DirectorThread,
   Draft,
+  DraftPatch,
+  DraftPatched,
   Drafts,
   Ended,
   ErrorBody,
@@ -67,7 +70,6 @@ import type {
   Open,
   Opened,
   OrgClaim,
-  PackageDetail,
   PackageSearch,
   Play,
   ProjectAddress,
@@ -103,6 +105,7 @@ import type {
   VaultStatus,
   VaultChanged,
   VaultEvent,
+  With,
   WorkNow,
   WorkSay,
   Deleted,
@@ -139,7 +142,7 @@ export interface EnhanceAssetRequest {
 
 /** Response returned from `POST /v1/projects/{id}/assets/{name}/enhance`. */
 export interface EnhanceAssetResponse {
-  status: "enhanced" | "cached" | "skipped" | "off"
+  status: "enhanced" | "cached" | "skipped" | "off" | "superseded" | "canceled"
   model_key?: string
   prompt?: string
   rewriter?: string | null
@@ -156,6 +159,8 @@ export interface EnhanceAssetResponse {
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
 export interface CropAssetRequest {
   version?: number
+  /** The upscale of that version that's cut, by its id; none: the version's own picture. */
+  upscale?: string
   x: number
   y: number
   w: number
@@ -185,6 +190,12 @@ export interface NodeTakeSnapshot {
   inferred_params?: Record<string, JsonValue> | null
   selected_references?: string[]
   omitted_references?: string[]
+  /** All that its function was asked with. A take from before that was kept has none. */
+  request?: Record<string, JsonValue> | null
+  /** The prompt as its model read it. None where that isn't known, as for a take that came by a sync, without its run. */
+  prompt_read?: string | null
+  /** What it went on from, where that was asked beside its fields. */
+  pickup?: JsonValue
   error?: ErrorBody | null
   execution_ms?: number
   warnings?: string[]
@@ -293,8 +304,10 @@ export interface Hooks {
 
 const project = (id: string) => `/v1/projects/${encodeURIComponent(id)}`
 const asset = (id: string, name: string) => `${project(id)}/assets/${encodeURIComponent(name)}`
-/** The key `patchAsset` of `body` goes under, as `action`. */
-export const saveKey = (id: string, name: string, body: AssetPatch, action: string) => keyOf("PATCH", asset(id, name), JSON.stringify(body), undefined, action)!
+const draftOf = (id: string, name: string, draft: string) => `/v1/projects/${encodeURIComponent(id)}/assets/${encodeURIComponent(name)}/drafts/${encodeURIComponent(draft)}`
+/** The key `patchAsset` or `patchDraft` of `body` goes under, as `action`. */
+export const saveKey = (id: string, name: string, draft: string | null, body: AssetPatch, action: string) =>
+  (draft === null ? keyOf("PATCH", asset(id, name), JSON.stringify(body), undefined, action) : keyOf("PATCH", draftOf(id, name, draft), JSON.stringify(body), undefined, action))!
 /** A file's thumbnail and preview path, one spelling for one file (Calcifer reads either): one URL, so one cache entry and one asking. */
 const fileOf = (sha256: string) => sha256.replace(/^sha256:/i, "").toLowerCase()
 const vaultOperation = (id: string, operation: string) => `/v1/projects/${encodeURIComponent(id)}/vault/operations/${operation}`
@@ -305,7 +318,6 @@ const machine = (name: string) => `/v1/machines/${encodeURIComponent(name)}`
 // `org/name` on the wire; a first-party name has no owner, and its org is `_`.
 const orgOf = (name: string) => encodeURIComponent(name.includes("/") ? name.slice(0, name.indexOf("/")) : "_")
 const baseOf = (name: string) => encodeURIComponent(name.slice(name.indexOf("/") + 1))
-const pkg = (name: string) => `/v1/packages/${orgOf(name)}/${baseOf(name)}`
 const model = (name: string) => `/v1/models/${orgOf(name)}/${baseOf(name)}`
 const dataset = (name: string) => `/v1/datasets/${orgOf(name)}/${baseOf(name)}`
 
@@ -716,14 +728,30 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
+    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "with" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned" | "join" | "draft">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
   }
 
+  /** A run that ended without its result, asked again as it was. */
+  retryRun(id: string, run: number, key: string): Promise<unknown> {
+    return this.write("POST", `${project(id)}/runs/${run}/retry`, {}, key)
+  }
+
+  /** Which of take `number`'s upscales stands for it; null: its own file. */
+  pickUpscale(id: string, name: string, number: number, upscale: string | null): Promise<unknown> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}/upscale`, { id: upscale })
+  }
+
+  /** An upscale discarded, or with `back` beside its take again. */
+  moveUpscale(id: string, name: string, upscale: string, back = false): Promise<unknown> {
+    if (back) return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, {})
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, undefined)
+  }
+
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "with" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
   }
 
@@ -740,6 +768,15 @@ export class Client {
   /** Puts a message in line in chat `name` (cl-1743). */
   lineUp(id: string, name: string, said: MessageSay, write: WriteInTurn): Promise<MessageNow[]> {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/messages`, said, undefined, write)
+  }
+
+  assistant(id: string, signal?: AbortSignal): Promise<AssistantNow> {
+    return this.json(`${project(id)}/assistant`, { signal })
+  }
+
+  /** Says something to the project's assistant, which answers it once it's done with what was said before. */
+  tellAssistant(id: string, said: object, write: WriteInTurn): Promise<MessageNow[]> {
+    return this.write("POST", `${project(id)}/assistant`, said, undefined, write)
   }
 
   /** All of a message in line. */
@@ -783,7 +820,7 @@ export class Client {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/pause`, {}, undefined, write)
   }
 
-  /** Resumes a paused autonomous director loop ("Go on"), preserving counters and USD cap (cl-1848). */
+  /** Resumes a paused autonomous director loop ("Go on"), preserving its counters (cl-1848). */
   resumeDirectorLoop(id: string, name: string, body: DirectorLoopResume = {}, write: Write = {}): Promise<DirectorLoopView> {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/resume`, body, undefined, write)
   }
@@ -823,9 +860,14 @@ export class Client {
     return this.write("DELETE", project(id), undefined)
   }
 
+  /** One that isn't reachable now goes from the list; its folder is left as it is. */
+  unlistProject(id: string): Promise<ProjectMoved> {
+    return this.write("DELETE", `${project(id)}/listing`, undefined)
+  }
+
   /** What a render of `names` on this computer alone would do poorly, a line a tool. */
-  fit(id: string, names: string[]): Promise<Fit> {
-    return this.write("POST", `${project(id)}/fit`, { names })
+  fit(id: string, names: string[], made?: With, draft?: string): Promise<Fit> {
+    return this.write("POST", `${project(id)}/fit`, { names, with: made, draft })
   }
 
   /** A tool dropped on the canvas. */
@@ -842,6 +884,11 @@ export class Client {
   /** The fields it names, over whatever they hold: the rest stay as anyone left them. */
   patchAsset(id: string, name: string, body: AssetPatch, write: Write = {}): Promise<AssetPatched> {
     return this.write("PATCH", asset(id, name), body, undefined, write)
+  }
+
+  /** The same of one draft of the box, whichever it says. `active` opens it: the box says this one from now. */
+  patchDraft(id: string, name: string, draft: string, body: DraftPatch, write: Write = {}): Promise<DraftPatched> {
+    return this.write("PATCH", draftOf(id, name, draft), body, undefined, write)
   }
 
   deleteAsset(id: string, name: string, write: Write = {}): Promise<AssetDeleted> {
@@ -921,6 +968,11 @@ export class Client {
       undefined,
       { once: signal },
     )
+  }
+
+  /** Cancels any active queued or running speculative prompt enhancement for this box (`cl-1855`). */
+  async cancelEnhanceAsset(id: string, name: string, once?: AbortSignal): Promise<void> {
+    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/enhance`, { method: "DELETE" }, { once })
   }
 
   /** Crops an image asset (`POST /v1/projects/{id}/assets/{name}/crop`) to normalized `[0..1]` source coordinates and creates a new version. */
@@ -1186,22 +1238,6 @@ export class Client {
 
   packages(q: string, limit: number, signal?: AbortSignal): Promise<PackageSearch> {
     return this.json(`/v1/packages?limit=${limit}${q ? `&q=${encodeURIComponent(q)}` : ""}`, { signal })
-  }
-
-  package(name: string, signal?: AbortSignal): Promise<PackageDetail> {
-    return this.json(pkg(name), { signal })
-  }
-
-  yank(name: string, release: string): Promise<unknown> {
-    return this.write("POST", `${pkg(name)}/releases/${encodeURIComponent(release)}/yank`, {})
-  }
-
-  unyank(name: string, release: string): Promise<unknown> {
-    return this.json(`${pkg(name)}/releases/${encodeURIComponent(release)}/yank`, { method: "DELETE" })
-  }
-
-  deletePackage(name: string): Promise<unknown> {
-    return this.json(pkg(name), { method: "DELETE" })
   }
 
   // Models

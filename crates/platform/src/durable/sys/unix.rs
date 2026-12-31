@@ -22,6 +22,20 @@ pub(in crate::durable) fn rename_over(from: &Path, to: &Path) -> io::Result<()> 
     fs::rename(from, to)
 }
 
+pub(in crate::durable) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::{
+        fs::{CWD, RenameFlags, renameat_with},
+        io::Errno,
+    };
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        // Two of them are one on Linux.
+        Err(why) if [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP, Errno::NOTSUP].contains(&why) => {
+            super::super::link_new(from, to)
+        }
+        done => done.map_err(Into::into),
+    }
+}
+
 #[cfg(target_os = "linux")]
 const WAITED: libc::c_uint = libc::SYNC_FILE_RANGE_WAIT_BEFORE
     | libc::SYNC_FILE_RANGE_WRITE

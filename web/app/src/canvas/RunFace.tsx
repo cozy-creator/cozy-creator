@@ -9,7 +9,7 @@ import { useNow } from "../panels/common"
 import { anchorOf, boxWaitWords, type Installing, useInstalling, useRewriter, useWaitsOn, waitingWords } from "../panels/machines/activity"
 import { rentingWords } from "../panels/machines/words"
 import { ordinal } from "../panels/format"
-import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
+import { attemptWords, byteProgress, bytesKind, partOf, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
 import { isRenderAsked, isRenderCanceling, type NodeRecord } from "./CanvasStore"
 import { lookupTool } from "./autoRoute"
@@ -173,7 +173,7 @@ function faceNow(seen: Seen): Face {
   const unread = !run && !!view.asset?.making?.length
   const sku = machine?.rental?.sku
   // The sentence it began with, once it has a name too.
-  const coming = rented && (machine.placeholder ?? (sku && `${rentingWords(sku, machine.rental?.gpus)} · ${run?.machine}`))
+  const coming = rented && (machine.placeholder ?? (sku && `${rentingWords(sku, machine.rental?.gpus, machine.rental?.display_name)} · ${run?.machine}`))
   const where = run?.machine ? coming || run.machine : unread ? "" : "Choosing a machine"
   const face = (phase: string, state: string, on = where, count?: string): Face => ({ phase, machine: on, state, ...(count ? { count } : {}) })
   // Waiting on its machine's install or download it says so, with nothing of how far that is: each is its machine's, shown once there,
@@ -230,7 +230,7 @@ function faceNow(seen: Seen): Face {
   // and its drawer say.
   if (waiting) return face("queued", waitFor(run.waiting))
   if (progress?.stage || progress?.total) {
-    const { words, count } = stageParts(progress, run.display_label || undefined)
+    const { words, count } = partOf(run) ? { words: `${partOf(run)},`, count: stageParts(progress).count } : stageParts(progress, run.display_label || undefined)
     // Paused, it waits for GPUs others have (cl-1707).
     const paused = phaseOf(progress.stage) === "paused"
     const phase = paused ? "queued" : bytesKind(progress) === "download" ? "download" : /install/i.test(progress.stage) ? "install" : "work"
@@ -297,7 +297,8 @@ export function RunFace({ view, name, number, whole = false, above = false }: { 
   const began = run ? (run.started_at_ms ?? run.accepted_at_ms ?? run.created_at_ms) : undefined
   const elapsed = active && began != null ? Math.max(0, (now - began) / 1000) : undefined
   const time = active && since !== undefined && left != null && left > 0 ? ` · ${short(since)} of ${short(since + left)}` : elapsed !== undefined ? ` · ${short(elapsed)}` : ""
-  const cancel = !["canceling", "canceled", "failed", "result"].includes(face.phase)
+  // A chat is stopped at its field.
+  const cancel = !store.chatOf(name) && !["canceling", "canceled", "failed", "result"].includes(face.phase)
   const indeterminate = active && (left == null || left <= 0)
   return (
     <div className={`prog run-face ${above ? "above" : "lines"} ${face.phase} ${indeterminate ? "indeterminate" : ""}`} role="status" aria-label={`${name}'s render`} data-phase={face.phase} data-run={number}>
@@ -356,7 +357,7 @@ export function RunDone({ view, number }: { view: NodeRecord; number: number }) 
       </p>
       <p className="face-state">
         <b>
-          <span className="face-words">{made ? `${sentence(view.asset?.noun ?? "take")} ${made.number} finished${ms ? ` in ${short(ms / 1000)}` : ""}` : ""}</span>
+          <span className="face-words">{made ? `v${made.number} finished${ms ? ` in ${short(ms / 1000)}` : ""}` : ""}</span>
         </b>
       </p>
     </div>

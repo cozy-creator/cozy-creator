@@ -1,0 +1,90 @@
+[package]
+name = "gpu-worker"
+description = "Persistent zero-Python Rust executor-api GPU worker process dispatching Cozy's flagship models over crates/strassen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "gpu_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bench_ulysses"
+path = "src/bin/bench_ulysses.rs"
+
+[features]
+default = ["wasm"]
+# Sandboxed WebAssembly Component Model plugin execution via `cozy-wasm-host` (zero `unsafe`, zero WASI).
+wasm = ["cozy-wasm-host/wasm"]
+# Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution.
+cuda = [
+    "varena/cuda",
+    "strassen/cuda",
+    "strassen-model/cuda",
+    "birefnet/cuda",
+    "flux-3-klein/cuda",
+    "gemma-lm/cuda",
+    "ideogram-4-6/cuda",
+    "ltx-2-5/cuda",
+    "minimax-h3/cuda",
+    "qwen-image-2/cuda",
+    "qwen-lm/cuda",
+    "relayvsr/cuda",
+    "sam3/cuda",
+    "seedvr2/cuda",
+]
+# Real Apple Silicon Metal / MPS GPU execution.
+metal = [
+    "varena/metal",
+    "strassen/metal",
+    "strassen-model/metal",
+    "gemma-lm/metal",
+    "qwen-lm/metal",
+]
+
+[dependencies]
+api = { workspace = true, default-features = false }
+base64.workspace = true
+clap.workspace = true
+cozy-model-catalog.workspace = true
+cozy-plugin-spec.workspace = true
+cozy-wasm-host = { workspace = true }
+platform = { workspace = true, features = ["allocator"] }
+strassen = { path = "../strassen" }
+strassen-media.workspace = true
+strassen-model.workspace = true
+executor-api.workspace = true
+birefnet = { path = "../models/birefnet" }
+character-workflow = { path = "../workflows/character" }
+flux-3-klein = { path = "../models/flux-3-klein" }
+gemma-lm = { path = "../models/gemma-lm" }
+ideogram-4-6 = { path = "../models/ideogram-4-6" }
+ltx-2-5 = { path = "../models/ltx-2.5" }
+minimax-h3 = { path = "../models/minimax-h3" }
+prompt-enhancer = { path = "../models/prompt-enhancer" }
+qwen-image-2 = { path = "../models/qwen-image-2" }
+qwen-lm = { path = "../models/qwen-lm" }
+relayvsr = { path = "../models/relayvsr" }
+sam3 = { path = "../models/sam3" }
+seedvr2 = { path = "../models/seedvr2" }
+serde.workspace = true
+serde_json.workspace = true
+tensorfs = { workspace = true, features = ["net"] }
+tensorfs-tools.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+varena.workspace = true
+
+[dev-dependencies]
+strassen = { path = "../strassen", features = ["test-hooks"] }
+tempfile.workspace = true
+tensorfs-tools = { workspace = true, features = ["import"] }
+wat = "1.264.0"
+
+[lints]
+workspace = true

@@ -202,7 +202,7 @@ impl Client {
                 address,
                 token: "fixture-token".into(),
                 pid: std::process::id(),
-                version: ::api::VERSION.into(),
+                version: ::api::version().into(),
                 started_at_ms: 0,
             })),
         }))
@@ -659,7 +659,7 @@ impl Client {
 
     /// Whether the Calcifer this talks to runs another cozy version than this one.
     fn other_version(&self) -> bool {
-        self.holder().is_some_and(|h| h.version != ::api::VERSION)
+        self.holder().is_some_and(|h| h.version != ::api::version())
     }
 
     /// "Calcifer runs cozy X, which <lacks>".
@@ -745,7 +745,7 @@ impl Client {
         Error::new(
             Kind::Unavailable,
             "calcifer_outdated",
-            format!("{}; this is cozy {}", self.lacking(lacks), ::api::VERSION),
+            format!("{}; this is cozy {}", self.lacking(lacks), ::api::version()),
         )
         .next("cozy update")
     }
@@ -893,7 +893,7 @@ impl Client {
     /// Whether the Calcifer `holder` names runs another cozy than this one, which is the installed
     /// one: something replaced the binary under it (`cozy machine update` on a pod, an installer).
     fn replaced(&self, holder: &Holder) -> bool {
-        holder.version != ::api::VERSION && self.is_installed()
+        holder.version != ::api::version() && self.is_installed()
     }
 
     /// Reaches Calcifer, starting it if none runs.
@@ -1676,7 +1676,7 @@ fn other_version(holder: &Holder, lacks: &str, why: &str) -> Error {
         format!(
             "Calcifer here is {}, this cozy is {}; run the matching cozy, or `cozy restart` to switch",
             holder.version,
-            ::api::VERSION
+            ::api::version()
         ),
     )
     .remedy(format!("It {lacks}; it keeps running: {why}"))

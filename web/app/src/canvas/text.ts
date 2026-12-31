@@ -14,9 +14,9 @@ export const rowsIn = (value: unknown): Row[] => (Array.isArray(value) ? value.f
 
 /** What an Edit holds, in order, as its `timeline` says: the names in `<>`. */
 export function piecesOf(text?: Record<string, unknown>): string[] {
-  const clips = (text?.timeline as { tracks?: { clips?: { clip?: unknown }[] }[] } | undefined)?.tracks?.[0]?.clips
-  if (!Array.isArray(clips)) return []
-  return clips.flatMap((clip) => {
+  const tracks = (text?.timeline as { tracks?: { clips?: { clip?: unknown }[] }[] } | undefined)?.tracks
+  if (!Array.isArray(tracks)) return []
+  return tracks.flatMap((track) => (Array.isArray(track?.clips) ? track.clips : [])).flatMap((clip) => {
     const held = string(clip?.clip)?.match(/<([^<>\s]+)>/)
     return held ? [held[1]] : []
   })
@@ -85,15 +85,18 @@ export function slotDisplayLabel(rawOrKey: string, fields?: readonly ToolField[]
   return words ? `${words.charAt(0).toUpperCase()}${words.slice(1).toLowerCase()}` : rawOrKey
 }
 
-/** A mention as a chip shows it: `<Self.2>` for references, `Edit · Name` for `<edit:name>`, and `<Slot label> · Name` for interface-driven slot mentions. The file keeps the name as typed. */
+/** A name after a keyword: `Pier`, and the box's own take 2 as `v2`, as its row calls it. */
+const takeWords = (name: string) => (/^self\.\d/i.test(name) ? `v${name.slice("self.".length)}` : `${name.charAt(0).toUpperCase()}${name.slice(1)}`)
+
+/** A mention as a chip shows it: `<Self.2>` for references, `Edit · Name` for `<edit:name>` (`Edit · v2` for the box's own take 2), and `<Slot label> · Name` for interface-driven slot mentions. The file keeps the name as typed. */
 export const chipWords = (name: string, fields?: readonly ToolField[]) => {
   const { role, rest } = splitRolePrefix(name)
   if (role.kind === "edit") {
-    return `Edit · ${rest.charAt(0).toUpperCase()}${rest.slice(1)}`
+    return `Edit · ${takeWords(rest)}`
   }
   if (role.kind === "slot") {
     const label = slotDisplayLabel(role.key, fields)
-    return `${label} · ${rest.charAt(0).toUpperCase()}${rest.slice(1)}`
+    return `${label} · ${takeWords(rest)}`
   }
   return `<${name.charAt(0).toUpperCase()}${name.slice(1)}>`
 }
@@ -136,6 +139,9 @@ export function mentionsSaid(value: unknown, to: (mention: string) => string | n
 
 /** Every text under `value`, where Calcifer finds mentions. */
 export const textsIn = (value: unknown): string[] => (typeof value === "string" ? [value] : typeof value === "object" && value !== null ? Object.values(value).flatMap(textsIn) : [])
+
+/** `a`, `a and b`, `a, b and c`. */
+export const listed = (all: string[]): string => (all.length > 1 ? `${all.slice(0, -1).join(", ")} and ${all.at(-1)}` : (all[0] ?? ""))
 
 /** `a` or `an` before a word or label (handles vowel-initial words and acronyms like `LLM`). */
 export function indefiniteArticle(label: string): "a" | "an" {

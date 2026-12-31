@@ -1,9 +1,10 @@
 //! A run longer than its model makes in one go (`cl-1580`). Its goes are made one after another, each going on from the end of the
 //! one before, and the run is in its machine's line again between two of them. The film so far is the run's video after each.
-use super::Run;
+use super::{Run, VideoProgress, VideoSegmentProgress, VideoSegmentStatus};
 use crate::{ids::RunId, interface::GoesOn, machine as v1};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::cmp::Ordering;
 
 /// The output a finished go's film comes home as. It takes the place of the run's video once it's here, so what the run has is always here.
 pub const FILM: &str = "segment_video";
@@ -225,6 +226,21 @@ impl Goes {
     /// The frame each of them ends at.
     pub fn ends(&self) -> &[u32] {
         &self.ends
+    }
+
+    /// How far they are: those made are kept, and the next is being made.
+    pub fn progress(&self) -> VideoProgress {
+        let made = self.made.len();
+        let segments = std::iter::once(0).chain(self.ends.iter().copied()).zip(&self.ends).enumerate().map(|(n, (from, to))| VideoSegmentProgress {
+            from_frame: from.into(),
+            to_frame: (*to).into(),
+            status: match n.cmp(&made) {
+                Ordering::Less => VideoSegmentStatus::Completed,
+                Ordering::Equal => VideoSegmentStatus::InProgress,
+                Ordering::Greater => VideoSegmentStatus::Pending,
+            },
+        });
+        VideoProgress { fps: self.on.fps, resumed_at: 0, completed_frames: self.made.last().map_or(0, |made| made.frames.into()), segments: segments.collect() }
     }
 
     /// Whether all of them are made.
@@ -729,7 +745,12 @@ fn sentence(text: &str) -> String {
 
 /// `template` with each `{name}` as `of` says it. A line whose names all come to nothing has "N/A" in their place.
 fn filled(template: &str, of: impl Fn(&str) -> String) -> String {
-    let line = |line: &str| {
+    filled_lines(template, of).map(|(line, said)| if said { line } else { format!("{line} N/A") }).collect::<Vec<_>>().join("\n")
+}
+
+/// Each line of `template` with each `{name}` as `of` says it, and whether any of them says something.
+pub(crate) fn filled_lines(template: &str, of: impl Fn(&str) -> String) -> impl Iterator<Item = (String, bool)> {
+    template.lines().map(move |line| {
         let (mut out, mut rest, mut said) = (String::new(), line, false);
         while let Some((before, after)) = rest.split_once('{') {
             let Some((name, after)) = after.split_once('}') else { break };
@@ -740,10 +761,8 @@ fn filled(template: &str, of: impl Fn(&str) -> String) -> String {
             rest = after;
         }
         out.push_str(rest);
-        let out = out.trim_end();
-        if said { out.to_owned() } else { format!("{out} N/A") }
-    };
-    template.lines().map(line).collect::<Vec<_>>().join("\n")
+        (out.trim_end().to_owned(), said)
+    })
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 import { m } from "framer-motion"
-import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react"
+import { type MouseEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { POPOVER_TRANSITION } from "./motion"
 
@@ -21,7 +21,10 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
       if (!shell.current?.contains(event.target as globalThis.Node)) close()
     }
     const key = (event: KeyboardEvent) => {
-      if (event.key === "Escape") return close()
+      if (event.key === "Escape") {
+        event.preventDefault()
+        return close()
+      }
       if (!shell.current?.contains(document.activeElement)) return
       const rows = items(), at = rows.indexOf(document.activeElement as HTMLElement)
       const to = ({ ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: rows.length - 1 } as Record<string, number>)[event.key]
@@ -30,20 +33,34 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
       rows[(to + rows.length) % rows.length].focus({ preventScroll: true })
     }
     window.addEventListener("pointerdown", away)
-    window.addEventListener("keydown", key)
+    // Before what's under it hears the key: Esc shuts the menu alone, not Focus too.
+    window.addEventListener("keydown", key, true)
     return () => {
       window.removeEventListener("pointerdown", away)
-      window.removeEventListener("keydown", key)
+      window.removeEventListener("keydown", key, true)
     }
   }, [close])
-  const left = Math.max(8, Math.min(x, window.innerWidth - 300))
-  const top = Math.max(8, Math.min(y, window.innerHeight - 340))
+  // At the pointer, and moved only as far as it needs to be whole, also when a longer line comes into it later.
+  const [{ left, top }, setAt] = useState({ left: x, top: y })
+  useLayoutEffect(() => {
+    const held = shell.current!
+    const fit = () => setAt({ left: Math.max(8, Math.min(x, window.innerWidth - held.offsetWidth - 8)), top: Math.max(8, Math.min(y, window.innerHeight - held.offsetHeight - 8)) })
+    fit()
+    const grows = new ResizeObserver(fit)
+    grows.observe(held)
+    return () => grows.disconnect()
+  }, [x, y])
   return createPortal(
     <m.div
       ref={shell}
       className="asset-menu"
       role="menu"
       aria-label={label}
+      // Opened by a key that some systems answer as it's let go: its own menu is there by then.
+      onContextMenu={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+      }}
       initial={{ opacity: 0, y: -4, scale: 0.96 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={POPOVER_TRANSITION}

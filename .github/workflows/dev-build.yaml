@@ -49,6 +49,10 @@ on:
         description: "Optional positive integer RC number (N) stamping <x.y.z>-rc.<N>+g<sha8> on -dev RC branches"
         type: string
         default: ''
+      page_artifact:
+        description: "Optional workflow artifact holding web/app/dist with its notices, built already"
+        type: string
+        default: ''
   # rc-dev.yaml's builds.
   workflow_call:
     inputs:
@@ -82,6 +86,9 @@ on:
       rc_number:
         type: string
         default: ''
+      page_artifact:
+        type: string
+        default: ''
 run-name: dev-build ${{ inputs.ref }} ${{ inputs.build }} ${{ inputs.nonce }}
 
 permissions:
@@ -103,30 +110,58 @@ jobs:
         env:
           RUNNER: ${{ inputs.billed_runner }}
         run: echo "::warning::billed runner $RUNNER, never free; the budget is about \$10/day per org, and October passed it on 10-17 and 10-22 with these runs"
+      # rc-dev.yaml counts these: so many may begin in a day.
+      - if: ${{ inputs.billed_runner != '' }}
+        run: date -u > "$RUNNER_TEMP/billed-build"
+      - if: ${{ inputs.billed_runner != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: billed-build
+          path: ${{ runner.temp }}/billed-build
+          retention-days: 1
+          overwrite: true
+      # Both take as long as the steps before the build, so they load beside them; `Build cozy` asks for both again and so waits for them.
+      - name: Start loading the build image and Rust
+        run: |
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64)  image="quay.io/pypa/manylinux_2_28_x86_64:2026.10.03-1@sha256:39df0042d5cc900b085aa25a0659368b42a0006c54c474299b785b44c1b4ff82" ;;
+            aarch64) image="quay.io/pypa/manylinux_2_28_aarch64:2026.10.03-1@sha256:f5f03dedf61b47d69d0742d36047db78adeee3bdb7a9910ff52304750ecf2514" ;;
+            *) echo "::error::unsupported manylinux arch '$arch'"; exit 1 ;;
+          esac
+          rust=1.99.1-$arch-unknown-linux-gnu
+          printf '%s\n' "BUILD_IMAGE=$image" "BUILD_RUST=$rust" "BUILD_RUSTUP=$RUNNER_TEMP/rustup" >> "$GITHUB_ENV"
+          docker pull -q "$image" > /dev/null 2>&1 &
+          RUSTUP_HOME=$RUNNER_TEMP/rustup flock "$RUNNER_TEMP/rustup.lock" rustup toolchain install "$rust" --profile minimal --no-self-update > /dev/null 2>&1 &
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.ref }}
       - id: sha
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      # Saved by a build with cozy, so it holds every dependency. The container keeps its toolchain under
-      # target/manylinux/rustup, which never goes to the cache.
+      # Saved only by a build of the commit it runs on, as rc-dev.yaml's: a branch built on the RC would leave its dependencies for the RC's builds.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: true
           workspaces: . -> target/manylinux
           key: cozy-${{ inputs.profile }}
-          save-if: ${{ contains(inputs.build, 'cozy') && inputs.profile != 'dev' }}
+          save-if: ${{ inputs.ref == github.sha && inputs.profile != 'dev' }}
       # Node + pnpm for the page the dev cozy's Calcifer embeds; `web/build.sh` runs in parallel
       # with `docker pull`, `cargo fetch`, and `prepare-securefs.sh` inside `Build cozy` below (xs-259).
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: contains(inputs.build, 'cozy') && hashFiles('web/app/package.json') != ''
+        if: ${{ inputs.page_artifact == '' && hashFiles('web/app/package.json') != '' }}
         with:
           node-version: 24
       - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
-        if: contains(inputs.build, 'cozy') && hashFiles('web/app/package.json') != ''
+        if: ${{ inputs.page_artifact == '' && hashFiles('web/app/package.json') != '' }}
         with:
           package-json-file: web/app/package.json
           install: false
+      - name: Download the page
+        if: ${{ inputs.page_artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.page_artifact }}
+          path: web/app/dist
       # Download verified kernel-pins.toml emitted by _build-kernels.yaml into $target (mounted as /target inside manylinux).
       - name: Download verified kernel pins manifest
         if: ${{ inputs.kernel_pins_artifact != '' }}
@@ -136,7 +171,7 @@ jobs:
           path: target/manylinux/kernel-pins
       # Stamped with its commit: a release's <version>+dev.g<sha8> here, the RC's monotonic
       # <x.y.z>-rc.<N>+g<sha8> (when COZY_RC_NUMBER is set) or <x.y.z>-dev+g<sha8> by
-      # crates/api/build.rs from COZY_COMMIT / COZY_RC_NUMBER (cl-976).
+      # crates/build-stamp/build.rs from COZY_COMMIT / COZY_RC_NUMBER (cl-976).
       - name: Build cozy
         env:
           FEATURES: ${{ inputs.features }}
@@ -144,6 +179,7 @@ jobs:
           KERNEL_PINS_ARTIFACT: ${{ inputs.kernel_pins_artifact }}
           KERNEL_PINS_PLATFORM_SET: ${{ inputs.kernel_pins_platform_set }}
           COZY_RC_NUMBER: ${{ inputs.rc_number }}
+          PAGE_ARTIFACT: ${{ inputs.page_artifact }}
         run: |
           set -euo pipefail
           if [ -n "${COZY_RC_NUMBER:-}" ]; then
@@ -159,12 +195,7 @@ jobs:
             dev) out=debug ;;
             *) out="$PROFILE" ;;
           esac
-          case "$arch" in
-            x86_64)  image="quay.io/pypa/manylinux_2_28_x86_64:2026.10.03-1@sha256:39df0042d5cc900b085aa25a0659368b42a0006c54c474299b785b44c1b4ff82" ;;
-            aarch64) image="quay.io/pypa/manylinux_2_28_aarch64:2026.10.03-1@sha256:f5f03dedf61b47d69d0742d36047db78adeee3bdb7a9910ff52304750ecf2514" ;;
-            *) echo "::error::unsupported manylinux arch '$arch'"; exit 1 ;;
-          esac
-          rm -rf "$target/rustup" && mkdir -p "$target" dist/cozy
+          mkdir -p "$target" dist/cozy
 
           # Run disjoint prep work concurrently (xs-259): web/app build, manylinux image pull,
           # cargo dependency fetch, and securefs archive fetch touch disjoint paths and synchronize
@@ -180,10 +211,11 @@ jobs:
             ("$@" >"$log" 2>&1) &
             pids+=("$!")
           }
-          if [ -f web/app/package.json ]; then
+          if [ -z "$PAGE_ARTIFACT" ] && [ -f web/app/package.json ]; then
             launch_prep web-page bash web/build.sh
           fi
-          launch_prep docker-pull docker pull "$image"
+          launch_prep docker-pull docker pull "$BUILD_IMAGE"
+          launch_prep rust env RUSTUP_HOME="$BUILD_RUSTUP" flock "$RUNNER_TEMP/rustup.lock" rustup toolchain install "$BUILD_RUST" --profile minimal --no-self-update
           launch_prep cargo-fetch cargo fetch --locked
           if [ -f scripts/prepare-securefs.sh ]; then
             launch_prep prepare-securefs bash -c \
@@ -207,7 +239,7 @@ jobs:
             echo "::error::web/build.sh completed without producing web/app/dist/index.html"
             exit 1
           fi
-          [ ! -f scripts/notices.sh ] || scripts/notices.sh
+          [ -n "$PAGE_ARTIFACT" ] || [ ! -f scripts/notices.sh ] || scripts/notices.sh
 
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           case $version in
@@ -247,11 +279,11 @@ jobs:
           export FEATURES
           # rustc 1.99.1 already defaults to bundled `rust-lld` on `x86_64-unknown-linux-gnu`;
           # `-C linker-features=+lld` is rejected on stable without `-Z unstable-options` (xs-259).
-          docker run --rm -e CARGO_BUILD_JOBS="$(nproc)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/target/rustup -e COZY_COMMIT="$sha" -e COZY_RC_NUMBER="${COZY_RC_NUMBER:-}" -e FEATURES -e PROFILE -e CARGO_PROFILE_DEV_DEBUG=0 "${securefs[@]}" "${kernel_pins[@]}" \
-            -v "$HOME/.cargo/registry:/cargo/registry" -v "$HOME/.cargo/git:/cargo/git" -v "$PWD:/src:ro" -v "$target:/target" -w /src \
-            "$image" \
-            sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.99.1 >&2 && PATH=/tmp/.cargo/bin:$PATH CARGO_HOME=/cargo cargo build --profile "$PROFILE" --locked --offline --target-dir /target -p cozy --bin cozy --features "$FEATURES"'
-          rm -rf "$target/rustup" "$target/kernel-pins" && git checkout -- Cargo.toml Cargo.lock
+          docker run --rm -e CARGO_BUILD_JOBS="$(nproc)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/cargo -e COZY_COMMIT="$sha" -e COZY_RC_NUMBER="${COZY_RC_NUMBER:-}" -e FEATURES -e PROFILE -e CARGO_PROFILE_DEV_DEBUG=0 "${securefs[@]}" "${kernel_pins[@]}" \
+            -v "$HOME/.cargo/registry:/cargo/registry" -v "$HOME/.cargo/git:/cargo/git" -v "$PWD:/src:ro" -v "$target:/target" -v "$BUILD_RUSTUP:/rustup:ro" -w /src \
+            "$BUILD_IMAGE" \
+            sh -c 'PATH=/rustup/toolchains/'"$BUILD_RUST"'/bin:$PATH exec cargo build --profile "$PROFILE" --locked --offline --target-dir /target -p cozy --bin cozy --features "$FEATURES"'
+          rm -rf "$target/kernel-pins" && git checkout -- Cargo.toml Cargo.lock
           install -m 0755 "$target/$out/cozy" "dist/cozy/cozy-linux-$arch"
           (cd dist/cozy && sha256sum "cozy-linux-$arch" > "cozy-linux-$arch.sha256")
           said=$("dist/cozy/cozy-linux-$arch" --version)

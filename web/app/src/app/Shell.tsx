@@ -7,17 +7,19 @@ import { TRIES } from "../api/client"
 import { DrawerFrame } from "../panels/Drawer"
 import { applyVaultLock, beginProjectLock, canLockVault, endProjectLock, isProjectLocking, lockingProjects, ProjectLocked, sayEnded, vaultKey, vaultQuery } from "../panels/ProjectVault"
 import { protectProjectView, privateProject } from "./view"
-import { say, setNoteProject } from "../ui/notes"
+import { Here } from "../ui/Here"
+import { here } from "../ui/inPlace"
+import { noteProject } from "../ui/notes"
 import { appearanceQuery, projectQuery, projectsQuery, projectViewQuery } from "../api/queries"
 import { CanvasHost } from "../canvas/CanvasHost"
 import { warningsOf } from "../canvas/graph"
 import { noHash } from "../canvas/text"
 import { MachineTabs } from "../panels/machines/MachineTabs"
 import { RunsLink } from "../panels/runs/RunsLink"
-import type { KnownProject, Opened, ProjectWarning } from "../api/calcifer"
+import type { KnownProject, ProjectWarning } from "../api/calcifer"
 import type { Project } from "../types"
-import { ProjectCreate } from "../panels/ProjectCreate"
-import { asked, giveUp, newFolder } from "./making"
+import { baseName, ProjectCreate } from "../panels/ProjectCreate"
+import { asked, askNew, type Come, giveUp, newFolder } from "./making"
 import { Icon } from "../ui/Icon"
 import logo from "../ui/logo.png"
 import { DRAWER_TRANSITION, POPOVER_TRANSITION } from "../ui/motion"
@@ -30,7 +32,7 @@ import { useCoveredTyping } from "./coveredTyping"
 import { reloadWhenSafe, useReloadHold } from "./reload"
 import { useUpdateEnds } from "../panels/library/updating"
 import { order as rentalOrder } from "../panels/machines/order"
-import { projectPath, ProjectReadableProvider, rememberProject, useProjectId, useTo } from "./project"
+import { goneKey, projectPath, ProjectReadableProvider, rememberProject, useProjectId, useTo } from "./project"
 import { opened, useByUse } from "./projectUse"
 export { useProjectId, useTo } from "./project"
 
@@ -137,7 +139,7 @@ function ProjectWarnings({ project, warnings }: { project: string | null; warnin
               <li key={message}>
                 {noHash(message)}
                 {project && id && (
-                  <button type="button" className="tb" onClick={() => void client.dismissWarning(project, id).catch((error) => say("Couldn't dismiss the warning", error))}>
+                  <button type="button" className="tb" onClick={() => void client.dismissWarning(project, id).catch((error) => here("Couldn't dismiss the warning", error))}>
                     Dismiss
                   </button>
                 )}
@@ -168,9 +170,20 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
   const making = useSignal(asked)
   const naming = useSignal(newFolder)
   // A tab opens its project at once: its address is known from the list, so the page never waits on it, blank (cl-980).
-  useEffect(() => { for (const row of list?.projects ?? []) rememberProject(queries, row) }, [list, queries])
+  useEffect(() => {
+    for (const row of list?.projects ?? []) {
+      rememberProject(queries, row)
+      // It's back.
+      if (!row.away && queries.getQueryData(goneKey(row.id))) {
+        queries.removeQueries({ queryKey: goneKey(row.id), exact: true })
+        void queries.invalidateQueries({ queryKey: ["project", row.id] })
+        void queries.invalidateQueries({ queryKey: ["canvas", row.id] })
+      }
+    }
+  }, [list, queries])
   const [count, setCount] = useState(Number.POSITIVE_INFINITY)
-  const order = useByUse(list?.projects ?? [])
+  // One that isn't reachable has no tab, unless it's the one shown.
+  const order = useByUse(list?.projects ?? []).filter((row) => !row.away || row.id === id)
   const room = useRef<HTMLDivElement>(null)
   const strip = useRef<HTMLElement>(null)
   const beside = useRef<HTMLSpanElement>(null)
@@ -178,9 +191,9 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
   const tabs = tabsOf(order, id, count)
   const hidden = order.filter((row) => !tabs.includes(row))
   const saidOfFile = data?.ofProject ?? []
-  const name = (data?.path ?? folder)?.split(/[/\\]/).filter(Boolean).pop()
-  // The open project before the list has it; at `/`, the one being made, its folder's name as it's typed, at once; else none.
-  const lone = order.some((row) => row.id === id) ? null : id ? (name ?? "…") : making ? (naming || "untitled") : null
+  const name = baseName(data?.path ?? folder ?? "") || undefined
+  // The open project before the list has it; at `/`, the one being made, its folder's name as it's typed, at once, until the list has it; else none.
+  const lone = order.some((row) => (id ? row.id === id : row.path === naming)) ? null : id ? (name ?? "…") : making ? (baseName(naming) || "untitled") : null
   const named = `${id} ${lone} ${order.map((row) => `${row.id}:${row.name}`).join(" ")}`
   const fit = useRef(() => count)
 
@@ -258,7 +271,7 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
           {/* The projects' own +, the strip's end (Paul, 11-16: "connected to the project list"). */}
           <button type="button" className="ptab add" aria-label="New project" title="New project"
             onClick={() => {
-              if (asked.get()?.by !== "drop") asked.set({ by: "plus" })
+              askNew()
               if (id || location.pathname !== "/") navigate("/")
             }}>
             +
@@ -336,11 +349,11 @@ function NewProject() {
       window.removeEventListener("keydown", key, true)
     }
   }, [isPresent])
-  const created = (project: Opened) => {
+  const created = (project: Come) => {
     const ask = asked.get()
     asked.set(null)
     rememberProject(queries, project)
-    for (const line of project.said ?? []) say(line)
+    if (project.said?.length) here(project.said.join(" "), undefined, { project: project.id })
     if (ask?.by === "drop") ask.resolve(project)
     else navigate(projectPath(project))
   }
@@ -356,7 +369,6 @@ function NewProject() {
         transition={POPOVER_TRANSITION}
         style={{ pointerEvents: isPresent ? undefined : "none" }}
       >
-        <h2>New project</h2>
         <ProjectCreate autoFocus onCreated={created} onCancel={giveUp} onHolding={hold} />
       </m.section>
     </div>
@@ -450,7 +462,7 @@ function MainMenu({ id, readable, canLock, locking, onLock }: { id: string | nul
       <AnimatePresence>
         {open && (
           <MainMenuNav key="main-menu-nav">
-            <RunsLink to={to("runs")} counted={readable} role="menuitem" onClick={shut} />
+            {id && <RunsLink to={to("runs")} counted={readable} role="menuitem" onClick={shut} />}
             <Link className="tb" role="menuitem" to={to("machines")} onClick={shut}>
               Machines
             </Link>
@@ -492,8 +504,8 @@ export function Shell() {
   const privateEpoch = useSignal(privateViewEpoch)
   const id = useProjectId()
   useLayoutEffect(() => {
-    setNoteProject(id ?? undefined)
-    return () => setNoteProject(undefined)
+    noteProject.set(id ?? undefined)
+    return () => noteProject.set(undefined)
   }, [id])
   const making = useSignal(asked)
   // A project opened: what the + asked for is put away.
@@ -555,6 +567,7 @@ export function Shell() {
   const matches = useMatches()
   const outlet = useOutlet()
   const [history, setHistory] = useState<HTMLElement | null>(null)
+  const [assistant, setAssistant] = useState<HTMLElement | null>(null)
   // The first import on an empty canvas makes a project: the same canvas stays mounted, so nothing on it is lost.
   const adopted = useRef(new Map<string, string>())
   const hostKey = (id && adopted.current.get(id)) ?? id ?? "empty"
@@ -595,7 +608,7 @@ export function Shell() {
   const lockProject = useCallback(async () => {
     if (!id || isProjectLocking(id)) return
     if (outbox.owed.get().count > 0) {
-      say("Wait for your edits and uploads to finish saving, then lock it.")
+      here("Wait for your edits and uploads to finish saving, then lock it.")
       return
     }
     const targetId = id
@@ -605,7 +618,7 @@ export function Shell() {
       const answer = await client.vaultChange(targetId, { action: "lock" })
       await applyVaultLock(queries, bridge, retireProject, targetId, epoch, answer)
     } catch (error) {
-      say("Couldn't lock project", error)
+      here("Couldn't lock project", error)
       void queries.invalidateQueries({ queryKey: vaultKey(targetId) })
     } finally {
       endProjectLock(targetId)
@@ -726,7 +739,7 @@ export function Shell() {
   useEffect(() => {
     if (!open) return
     const inside = (element: Element) => Boolean(drawer.current?.contains(element))
-    const own = (element: Element) => inside(element) || Boolean(element.closest("header.top, a[href], [role=menu], [role=dialog], dialog, .notes, .new-project"))
+    const own = (element: Element) => inside(element) || Boolean(element.closest("header.top, .assistant, a[href], [role=menu], [role=dialog], dialog, .notes, .new-project"))
     const click = (event: MouseEvent) => {
       if (event.button === 0 && event.target instanceof Element && !own(event.target) && pressBeganOutside(own)) navigate(to())
     }
@@ -747,15 +760,19 @@ export function Shell() {
   const meanwhile = useCoveredTyping(id, readable ? "shown" : unsure ? "covered" : revoked ? "locked" : "gone")
   const reserveHistory = !revoked && (!id || heldCanvas || Boolean(between) || waiting)
   const host = between
-    ? { key: between.key, projectId: between.id, active: false, hidden: false, inert: true, history: null as HTMLElement | null }
+    ? { key: between.key, projectId: between.id, active: false, hidden: false, inert: true, history: null as HTMLElement | null, assistant: null as HTMLElement | null }
     : heldCanvas
-      ? { key: hostKey, projectId: id, active: readable, hidden: !readable, inert: !readable || making?.by === "drop", history: readable ? history : null }
+      ? { key: hostKey, projectId: id, active: readable, hidden: !readable, inert: !readable || making?.by === "drop", history: readable ? history : null, assistant: readable ? assistant : null }
       : null
   return (
     <ProjectReadableProvider value={readable}>
     <div className="shell" data-drawer={handle?.drawer ?? "none"}>
       <header className="top">
-        <Link className="brand" to="/" title="Cozy Creator" aria-label="Cozy Creator home"><img src={logo} alt="" /></Link>
+        {/* In a project the cat and the assistant's symbol are one button (Paul, 12-30): AssistantCard lays it over both. */}
+        <span className="brand" data-assistant={(id && !revoked) || undefined} ref={setAssistant}>
+          <img src={logo} alt="" />
+          {id && !revoked && <Icon name="assistant" />}
+        </span>
         <span className="history-controls">
           <span className="history-slot" ref={setHistory} />
           {reserveHistory && (
@@ -771,12 +788,13 @@ export function Shell() {
           <Connectivity />
         </ProjectTabs>
         <MachineTabs to={to} projectId={id} readable={readable} locked={revoked} />
+        {readable && <Notes />}
         <MainMenu id={id} readable={readable} canLock={canLock} locking={locking} onLock={() => void lockProject()} />
       </header>
       {host && (
         // A first drop waiting on its project holds the canvas still: its box keeps its name field for when the project is made.
         <div hidden={host.hidden} inert={host.inert} style={{ display: host.hidden ? "none" : "contents" }}>
-          <CanvasHost key={host.key} projectId={host.projectId} active={host.active} history={host.history} onAdopt={adopt} />
+          <CanvasHost key={host.key} projectId={host.projectId} active={host.active} history={host.history} assistant={host.assistant} onAdopt={adopt} />
         </div>
       )}
       <AnimatePresence>{making && !id && <NewProject key="new-project" />}</AnimatePresence>
@@ -803,7 +821,7 @@ export function Shell() {
         )}
       </AnimatePresence>
       {!handle?.drawer && readable && outlet}
-      {readable && <Notes />}
+      {readable && <Here project={id} />}
     </div>
     </ProjectReadableProvider>
   )

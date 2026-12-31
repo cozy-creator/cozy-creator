@@ -457,6 +457,11 @@ fn machine_failure(outcome: &v1::Outcome) -> bool {
     outcome.status == "failed" && outcome.reason.as_ref().is_some_and(|r| matches!(r.code.as_str(), "gpu_fault" | "gpu_lost" | RAM_TAKEN))
 }
 
+/// The machine was stopped under the run, and says so once it's up again.
+fn started_again(outcome: &v1::Outcome) -> bool {
+    outcome.status == "failed" && outcome.reason.as_ref().is_some_and(|r| matches!(r.code.as_str(), "machine_stopped" | "output_owner_lost"))
+}
+
 /// Which runs a listing answers, newest first.
 #[derive(Debug, Default)]
 pub(crate) struct RunFilter {
@@ -681,13 +686,18 @@ pub(crate) const READERS: usize = 8;
 
 /// Runs a blocking operation via `block_in_place` when on a multi-thread Tokio runtime,
 /// or directly when on a current-thread runtime or outside Tokio.
+///
+/// `block_in_place` is only called on one type of closure: for each it's called on, the compiler makes a copy of what Tokio does to start a task.
 pub(crate) fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
+    fn run(f: &mut dyn FnMut()) {
+        match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+            _ => f(),
         }
-        _ => f(),
     }
+    let (mut f, mut done) = (Some(f), None);
+    run(&mut || done = Some(f.take().expect("called once")()));
+    done.expect("it ran")
 }
 
 /// The store's read connections. WAL lets each read while the writer commits.
@@ -902,6 +912,12 @@ pub(crate) trait RunJournal {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+    /// At which priority each unsettled run of `machine` was asked for, an update's aside.
+    fn asked_there(&self, machine: &str) -> Result<Vec<v1::Priority>> {
+        let rows = self.unsettled()?.into_iter().map(|id| self.run(id.as_str())).collect::<Result<Vec<_>>>()?;
+        Ok(rows.into_iter().flatten().filter(|row| row.machine.as_deref() == Some(machine) && row.kind != Kind::Update).map(|row| row.spec.priority).collect())
+    }
+
     /// How many runs `machine` has been sent and hasn't settled, an update's aside: its work going.
     fn working(&self, machine: &str) -> Result<u32> {
         self.journal_read(|conn| {
@@ -1679,6 +1695,13 @@ pub(crate) trait RunJournal {
                 let said = format!("failed on {machine}, the machine's fault ({}: {}): sent again {whither}", reason.code, reason.message);
                 return again(tx, &row, elsewhere, &said, &format!("{machine}'s GPU failed ({})", reason.code));
             }
+            // Its rental started again under it: so does the run, there, once (cl-1921).
+            if row.kind == Kind::Call && tries == 1 && !row.cancel_requested && started_again(outcome)
+                && let Some(machine) = row.machine.as_deref()
+                && self.journal_rental(tx, machine)?
+            {
+                return again(tx, &row, false, &format!("stopped as {machine} started again: it starts again there"), &format!("{machine} started again"));
+            }
             let mut outcome = std::borrow::Cow::Borrowed(outcome);
             let mut events = vec![];
             if let Some(goes) = prompt.as_mut().and_then(|prompt| prompt.goes.as_mut()) {
@@ -2429,6 +2452,10 @@ impl Store {
         if !writer.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('machine_owed') WHERE name = 'project')", [], |row| row.get(0))? {
             writer.execute_batch("ALTER TABLE machine_owed ADD COLUMN project TEXT NOT NULL DEFAULT ''")?;
         }
+        // One made before the index kept where a project was last seen.
+        if !writer.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('projects') WHERE name = 'seen')", [], |row| row.get(0))? {
+            writer.execute_batch("ALTER TABLE projects ADD COLUMN seen TEXT NOT NULL DEFAULT ''")?;
+        }
         if version == 0 { writer.execute("INSERT INTO erasures (one, made, done) VALUES (1, 0, 0)", [])?; }
         // An earlier Cozy kept where projects that are gone had been.
         if writer.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects_gone')", [], |row| row.get(0))? {
@@ -2538,11 +2565,7 @@ impl Store {
     /// Waiting for a reader, loading rows and opening private records may block on I/O.
     /// Hand the async worker back before taking one, as writes do before their commit.
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let read = || f(&self.readers.take());
-        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(read),
-            _ => read(),
-        }
+        blocking(|| f(&self.readers.take()))
     }
 
     /// `trial` is of a copy of this one: it ends as soon as the copy would keep what this one lets go of.
@@ -2672,10 +2695,7 @@ impl Store {
             }
             Ok(value)
         };
-        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(commit),
-            _ => commit(),
-        }
+        blocking(commit)
     }
 
     /// What the write under `key` answered, if it was kept.
@@ -4284,10 +4304,10 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
         waiting: None,
         progress: None,
         text: vec![],
-        video_progress: None,
+        video_progress: if row.state == State::Settled { None } else { goes_in(conn, row.id.as_str()).ok().flatten().and_then(|prompt| Some(prompt.goes?.progress())) },
         arriving: None,
         report: None,
-        warnings: row.warnings.clone(),
+        warnings: row.warnings.iter().filter(|warning| crate::slow::told(warning)).cloned().collect(),
         adjustments: row.outcome.iter().flat_map(|outcome| outcome.adjustments.iter().cloned()).collect(),
         result: row
             .outcome

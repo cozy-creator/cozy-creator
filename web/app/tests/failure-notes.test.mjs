@@ -25,7 +25,8 @@ it("a failure is told once, whichever of its take and its box says it first, and
         began: ++began,
         assets: [{ name: "chat", kind: "text", tool: "a/model", standing: "current", takes: [], making: [], prefixes, ...(failure && { failure }) }],
       })
-    const told = () => past.get().map((note) => note.message).filter((message) => message.includes("didn't render")).length
+    const failures = () => past.get().flatMap((note) => note.all).filter((one) => one.what === "failed").map((one) => one.why)
+    const told = () => failures().filter((why) => why.includes("didn't render")).length
     store.attach(any())
     store.applyCanvas({ chat: { x: 0, y: 0, w: 400, h: 400 } })
     read([take(1)])
@@ -43,6 +44,20 @@ it("a failure is told once, whichever of its take and its box says it first, and
 
     read([take(1), take(2, FAILURE), take(3, FAILURE)], OTHER)
     assert.equal(told(), 3, "another failure is another")
+
+    // An upscale that failed is its take's to say, once, and no failed take.
+    const upscales = () => failures().filter((why) => why.includes("Couldn't upscale")).length
+    const larger = (id) => [{ ...take(1), upscale_failed: { id, error: FAILURE } }]
+    read(larger("up-1"))
+    read(larger("up-1"))
+    assert.deepEqual([upscales(), told()], [1, 3])
+    read(larger("up-2"))
+    assert.equal(upscales(), 2, "upscaled again, it failed again")
+    const later = new CanvasStore(any(), any(), "a-project")
+    later.attach(any())
+    later.applyCanvas({ chat: { x: 0, y: 0, w: 400, h: 400 } })
+    later.applyState({ id: "a-project", began: 1, assets: [{ name: "chat", kind: "text", tool: "a/model", standing: "current", takes: [], making: [], prefixes: larger("up-2") }] })
+    assert.equal(upscales(), 2, "it stays over a reload, and isn't news then")
   } finally {
     await vite.close()
   }

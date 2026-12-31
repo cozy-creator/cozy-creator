@@ -310,7 +310,7 @@ fn detect_git_sha() -> String {
     {
         return sha.trim().to_owned();
     }
-    if let Some(sha) = option_env!("STRASSEN_GIT_SHA")
+    if let Some(sha) = option_env!("COZY_COMMIT")
         && !sha.trim().is_empty()
         && sha.trim() != "unknown"
     {
@@ -5201,12 +5201,7 @@ fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
         shared,
         hidden,
         act: FfnAct::SwiGlu,
-        router: Router {
-            dtype: DType::F32,
-            score: RouterScore::Softmax,
-            renorm: true,
-            combine: DType::F32,
-        },
+        router: Router::default(),
         keys: MoeKeys::default(),
     };
 

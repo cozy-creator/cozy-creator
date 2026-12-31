@@ -1,4 +1,4 @@
-import { expect, type Page, type TestInfo } from "@playwright/test"
+import { expect, type Locator, type Page, type TestInfo } from "@playwright/test"
 import { execFileSync } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
@@ -12,7 +12,10 @@ export const GPU_MACHINE = process.env.COZY_JOURNEY_MACHINE ?? "local"
 /** The tools the journeys use. One that leaves the catalog no longer typechecks here. */
 const TOOLS = { image: "flux.3-klein/image", video: "minimax-h3/generate", videoEdit: "minimax-h3/edit", chat: "qwen3.5/write", ask: "qwen4/ask" } as const satisfies Record<string, ModelTarget>
 export const IMAGE_TOOL = process.env.COZY_JOURNEY_IMAGE_TOOL ?? TOOLS.image
+/** What a box holds of it. */
+export const IMAGE_MODEL = IMAGE_TOOL.replace(/\/[^/]+$/, "")
 export const VIDEO_TOOL = process.env.COZY_JOURNEY_VIDEO_TOOL ?? TOOLS.video
+export const VIDEO_MODEL = VIDEO_TOOL.replace(/\/[^/]+$/, "")
 export const CHAT_TOOL = process.env.COZY_JOURNEY_CHAT_TOOL ?? TOOLS.chat
 export const VIDEO_EDIT_TOOL = TOOLS.videoEdit
 export const ASK_TOOL = TOOLS.ask
@@ -179,6 +182,7 @@ export class PageHealthGuard {
   readonly pageErrors: string[] = []
   readonly http5xx: string[] = []
   private expected = new Set<string>()
+  private readonly answers: { method: string; path: RegExp; status: number }[] = []
 
   constructor(private readonly page: Page) {
     // Bridge DOM SecurityPolicyViolationEvents into console.error so CSP blocks (including
@@ -194,6 +198,7 @@ export class PageHealthGuard {
       if (msg.type() === "error") {
         // What Chromium says of a refused request doesn't name it.
         const { url } = msg.location()
+        if (this.answers.some((one) => msg.text().includes(`status of ${one.status}`) && one.path.test(URL.parse(url)?.pathname ?? ""))) return
         const text = msg.text().startsWith("Failed to load resource") ? `${msg.text()} ${url}` : msg.text()
         if (![...this.expected].some((expected) => text.includes(expected))) {
           this.consoleErrors.push(text)
@@ -210,6 +215,7 @@ export class PageHealthGuard {
       this.pageErrors.push(String(err))
     })
     page.on("response", (res) => {
+      if (this.answers.some((one) => res.status() === one.status && res.request().method() === one.method && one.path.test(new URL(res.url()).pathname))) return
       if (res.status() >= 500 && !(res.status() === 503 && this.expected.has(NO_ANSWER))) {
         this.http5xx.push(`${res.status()} ${res.request().method()} ${res.url()}`)
       }
@@ -227,6 +233,11 @@ export class PageHealthGuard {
   /** Temporarily permit requests that reach no Calcifer, or one on its way out (503), as it restarts. */
   expectNoAnswer<T>(fn: () => Promise<T>): Promise<T> {
     return this.expecting(NO_ANSWER, () => this.expecting("status of 503", fn))
+  }
+
+  /** Permit this answer to this request alone, whenever it comes and as often as the page asks again: the runner has no model to answer it. */
+  expectAnswer(method: string, path: RegExp, status: number): void {
+    this.answers.push({ method, path, status })
   }
 
   private async expecting<T>(text: string, fn: () => Promise<T>): Promise<T> {
@@ -347,4 +358,49 @@ export async function sampleElementPixelStddev(page: Page, selector: string): Pr
     const variance = Math.max(0, sumSq / count - mean * mean)
     return { width: w, height: h, stddev: Math.sqrt(variance) }
   }, selector)
+}
+
+/** Where `on` is once it has stood still for three looks: what lands, or a window of another size, moves the page once more a moment later. */
+export async function still(on: Locator) {
+  let was = "", looks = 0
+  await expect.poll(async () => {
+    const now = JSON.stringify(await on.boundingBox())
+    looks = now !== "null" && now === was ? looks + 1 : 1
+    was = now
+    return looks
+  }, { intervals: [150] }).toBeGreaterThanOrEqual(3)
+  return JSON.parse(was) as { x: number; y: number; width: number; height: number }
+}
+
+/** Lays what Calcifer can't make here over what `page` hears of a project: each answer, and each event, goes through what `maker`, run in the page before
+ *  anything else, gives back. A row comes with an answer and with an event, and the newer one counts: laid over answers alone, it's gone with the next
+ *  event. `maker` can use nothing from outside itself. */
+export async function layOver(page: Page, maker: () => (said: unknown, json: string) => unknown) {
+  const install = (mark: ReturnType<typeof maker>) => {
+    const own = window.fetch
+    const marked = async (json: string) => JSON.stringify(await mark(JSON.parse(json), json))
+    const line = async (one: string) => (one.startsWith("data:") && one.slice(5).trim().startsWith("{") ? `data: ${await marked(one.slice(5))}` : one)
+    const events = (body: ReadableStream<Uint8Array>) => {
+      let rest = ""
+      const lines = new TransformStream<string, string>({
+        async transform(text, to) {
+          const all = (rest + text).split("\n")
+          rest = all.pop() ?? ""
+          for (const one of all) to.enqueue(`${await line(one)}\n`)
+        },
+        flush(to) { if (rest) to.enqueue(rest) },
+      })
+      return body.pipeThrough(new TextDecoderStream() as TransformStream<Uint8Array, string>).pipeThrough(lines).pipeThrough(new TextEncoderStream())
+    }
+    window.fetch = async (...asked) => {
+      const answer = await own(...asked)
+      const type = answer.headers.get("Content-Type") ?? ""
+      if (!answer.ok) return answer
+      if (type.includes("text/event-stream") && answer.body) return new Response(events(answer.body), answer)
+      if (!answer.url.includes("/v1/projects/") || !type.includes("application/json")) return answer
+      const body = await answer.text()
+      return new Response(body ? await marked(body) : null, answer)
+    }
+  }
+  await page.addInitScript({ content: `(${install})((${maker})())` })
 }

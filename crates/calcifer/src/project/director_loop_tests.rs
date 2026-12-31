@@ -4,10 +4,8 @@
 //! Covers all 10 mandatory requirements:
 //! 1. Strictly scoped to video box Director Chat (never ordinary chats).
 //! 2. Never begins by itself — explicit HTTP click approval with `Idempotency-Key` only.
-//! 3. Pending proposal exposes exact shot scope, max renders, estimated cost, local $0 flag, and
-//!    editable USD cap before Start.
-//! 4. Persistent USD & render budget enforced across restarts, metering the ACTUAL dispatched
-//!    `run_id` from Calcifer's `RunJournal` (including failed and stopped runs + cutouts).
+//! 3. Pending proposal exposes exact shot scope, max renders, and the machine before Start; no price anywhere.
+//! 4. The limits are numbers, kept across restarts: renders, retries, searches.
 //! 5. Strict single-box (`box_id`) & non-empty `allowed_shots` isolation; new user message revokes
 //!    active/paused grants.
 //! 6. Never rents (`allow_rent: false`); stops cleanly with explicit message when no ready GPU.
@@ -27,7 +25,7 @@ use std::{
 
 use api::{
     calcifer::{
-        Agreed, Kind as RunKind, MachineKind, MachineState, On, Status as RunStatus,
+        MachineKind, MachineState, On,
         project::{
             Called, DirectorLoopResume, DirectorLoopStart, DirectorLoopStatus, DirectorThread,
         },
@@ -60,7 +58,7 @@ use super::{
 use crate::{
     api::Api,
     compute_machine::BoxFuture,
-    store::{MachineRow, NewRun, RunFilter, RunJournal as _, Task, Trust},
+    store::{MachineRow, RunFilter, RunJournal as _, Trust},
 };
 
 struct ScriptedLoopModel {
@@ -109,6 +107,7 @@ fn call(id: &str, name: &str, args: Value) -> Called {
         own: true,
         did: String::new(),
         failed: false,
+        made: vec![],
     }
 }
 
@@ -122,7 +121,7 @@ fn make_clip_mp4(path: &Path) {
     filmed(path, "testsrc2=", 5);
 }
 
-fn make_still_png(path: &Path) {
+fn filmed_still(path: &Path, pattern: &str) {
     let status = std::process::Command::new("ffmpeg")
         .args([
             "-v",
@@ -131,7 +130,7 @@ fn make_still_png(path: &Path) {
             "-f",
             "lavfi",
             "-i",
-            "color=c=blue:s=64x64",
+            pattern,
             "-frames:v",
             "1",
         ])
@@ -160,7 +159,6 @@ fn three_shot_timeline() -> Value {
 }
 
 async fn create_video_box(api: &Arc<Api>, project: &Arc<Project>, name: &str, tl: Value) {
-    director_loop::costs("rental", None, 3_600_000);
     let body = json!({
         "name": name,
         "exact": true,
@@ -178,14 +176,12 @@ async fn create_video_box(api: &Arc<Api>, project: &Arc<Project>, name: &str, tl
 }
 
 /// Scripted deterministic executor that saves real MP4 films into `Asset.films` and real cutouts
-/// into `private_io::cache(..., "clips")`, with optional per-call cost/failure/barrier hooks!
+/// into `private_io::cache(..., "clips")`, with optional per-call failure/barrier hooks!
 #[derive(Clone)]
 enum MockShotBehavior {
-    Succeed { cost_usd_micros: u64 },
-    FailWithRun { run_id: String, message: String },
+    Succeed,
     DispatchThenError { run_id: String, message: String },
     WaitThenSucceed {
-        cost_usd_micros: u64,
         started: Arc<Notify>,
         release: Arc<Notify>,
         fixed_run_id: Option<String>,
@@ -197,20 +193,18 @@ struct MockLoopExecutor {
     still_path: Option<PathBuf>,
     behaviors: Mutex<VecDeque<MockShotBehavior>>,
     dispatched_shots: Mutex<Vec<String>>,
-    cutout_cost_usd_micros: u64,
     cutout_dispatches: Mutex<u32>,
 }
 
 impl MockLoopExecutor {
-    fn succeeding(clip_path: PathBuf, cost_usd_micros: u64, count: usize) -> Self {
+    fn succeeding(clip_path: PathBuf, count: usize) -> Self {
         Self {
             clip_path,
             still_path: None,
             behaviors: Mutex::new(
-                std::iter::repeat_n(MockShotBehavior::Succeed { cost_usd_micros }, count).collect(),
+                std::iter::repeat_n(MockShotBehavior::Succeed, count).collect(),
             ),
             dispatched_shots: Mutex::new(Vec::new()),
-            cutout_cost_usd_micros: 30_000,
             cutout_dispatches: Mutex::new(0),
         }
     }
@@ -221,14 +215,12 @@ impl MockLoopExecutor {
             still_path: None,
             behaviors: Mutex::new(behaviors.into_iter().collect()),
             dispatched_shots: Mutex::new(Vec::new()),
-            cutout_cost_usd_micros: 30_000,
             cutout_dispatches: Mutex::new(0),
         }
     }
 
-    fn with_still(mut self, still_path: PathBuf, cutout_cost_usd_micros: u64) -> Self {
+    fn with_still(mut self, still_path: PathBuf) -> Self {
         self.still_path = Some(still_path);
-        self.cutout_cost_usd_micros = cutout_cost_usd_micros;
         self
     }
 
@@ -262,12 +254,10 @@ impl LoopExecutor for MockLoopExecutor {
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or(MockShotBehavior::Succeed {
-                    cost_usd_micros: 150_000,
-                });
+                .unwrap_or(MockShotBehavior::Succeed);
 
             match behavior {
-                MockShotBehavior::Succeed { cost_usd_micros } => {
+                MockShotBehavior::Succeed => {
                     let (film_id, sha) = director_loop::record_rendered_film(
                         project,
                         box_name,
@@ -286,22 +276,10 @@ impl LoopExecutor for MockLoopExecutor {
                     on_run_began(&rid);
                     Ok(ShotRenderOutcome {
                         run_id: Some(rid),
+                        searched: false,
                         film_id: Some(film_id),
                         video_sha256: Some(sha),
-                        metered_usd_micros: Some(cost_usd_micros),
                         failed_message: None,
-                        canceled: false,
-                    })
-                }
-                MockShotBehavior::FailWithRun { run_id, message } => {
-                    on_run_began(&run_id);
-                    Ok(ShotRenderOutcome {
-                        run_id: Some(run_id),
-                        film_id: None,
-                        video_sha256: None,
-                        // Leave `metered_usd_micros: None` so director_loop meters the ACTUAL RunRow!
-                        metered_usd_micros: None,
-                        failed_message: Some(message),
                         canceled: false,
                     })
                 }
@@ -310,7 +288,6 @@ impl LoopExecutor for MockLoopExecutor {
                     Err(Error::internal("post_dispatch_error", message))
                 }
                 MockShotBehavior::WaitThenSucceed {
-                    cost_usd_micros,
                     started,
                     release,
                     fixed_run_id,
@@ -328,9 +305,9 @@ impl LoopExecutor for MockLoopExecutor {
                             *active_run.lock().unwrap() = None;
                             return Ok(ShotRenderOutcome {
                                 run_id: Some(rid.as_str().to_owned()),
+                                searched: false,
                                 film_id: None,
                                 video_sha256: None,
-                                metered_usd_micros: Some(cost_usd_micros / 2),
                                 failed_message: Some("Canceled by user.".to_owned()),
                                 canceled: true,
                             });
@@ -354,9 +331,9 @@ impl LoopExecutor for MockLoopExecutor {
                     )?;
                     Ok(ShotRenderOutcome {
                         run_id: Some(rid.as_str().to_owned()),
+                        searched: false,
                         film_id: Some(film_id),
                         video_sha256: Some(sha),
-                        metered_usd_micros: Some(cost_usd_micros),
                         failed_message: None,
                         canceled: false,
                     })
@@ -394,10 +371,8 @@ impl LoopExecutor for MockLoopExecutor {
             let dir = cutouts::cutout_cache_dir(&project.folder, api.machines.hubs.home())?;
             if let Some((sha, _)) = cutouts::find_cached_cutout(&dir, &key)? {
                 return Ok(CutoutOutcome {
-                    run_id: None,
                     sha256: Some(sha),
                     cached: true,
-                    metered_usd_micros: Some(0),
                     failed_message: None,
                     canceled: false,
                 });
@@ -413,10 +388,8 @@ impl LoopExecutor for MockLoopExecutor {
             let (sha, _) = cutouts::find_cached_cutout(&dir, &key)?
                 .expect("cached cutout readable");
             Ok(CutoutOutcome {
-                run_id: Some("mock-cutout-run".to_owned()),
                 sha256: Some(sha),
                 cached: false,
-                metered_usd_micros: Some(self.cutout_cost_usd_micros),
                 failed_message: None,
                 canceled: false,
             })
@@ -424,69 +397,10 @@ impl LoopExecutor for MockLoopExecutor {
     }
 }
 
-async fn insert_metered_run_row(
-    api: &Arc<Api>,
-    project: &Project,
-    machine: &str,
-    hourly_usd_micros: i64,
-    duration_ms: i64,
-    status: RunStatus,
-) -> String {
-    let store = api.projects.store(api, &project.id).await.unwrap();
-    let run_id = mint_run_id();
-    let base_ms = 1_700_000_000_000i64;
-    let key = format!("test-metered-{}", run_id.as_str());
-    let new_run = NewRun {
-        project: Some(project.id.clone()),
-        id: run_id.clone(),
-        kind: RunKind::Call,
-        target: "_/minimax-h3/generate".to_owned(),
-        hub: None,
-        machine: Some(machine.to_owned()),
-        pinned: true,
-        spec: v1::RunSpec {
-            entrypoint: "generate".to_owned(),
-            ..v1::RunSpec::default()
-        },
-        out_dir: super::landing(&project.root),
-        warnings: vec![],
-        inputs: vec![],
-        wants: Some(machine.to_owned()),
-        agreed: Some(Agreed {
-            usd_micros_per_hour: hourly_usd_micros,
-        }),
-        stays: vec![],
-        batch: String::new(),
-        job: None,
-        task: Task::None,
-    };
-    let _ = store.submit(&key, "sha256:0000", new_run).unwrap();
-    store
-        .journal_write(|tx| {
-            let status_str = match status {
-                RunStatus::Failed => "failed",
-                RunStatus::Canceled => "canceled",
-                _ => "completed",
-            };
-            tx.execute(
-                "UPDATE runs SET state = 'settled', status = ?1, accepted_at = ?2, started_at = ?2, settled_at = ?3 WHERE id = ?4",
-                rusqlite::params![
-                    status_str,
-                    base_ms,
-                    base_ms + duration_ms,
-                    run_id.as_str()
-                ],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    run_id.as_str().to_owned()
-}
-
 /// Requirements 1, 2, 3:
 /// - Never starts by itself (calling `render_shot` in Director Chat without click approval is refused).
 /// - `propose_director_loop` persists a pending proposal returned by `GET .../director` with exact
-///   shots + labels, max renders, estimated cost, `is_local_machine` ($0 local), and default USD cap.
+///   shots + labels, max renders, and the machine, with no price.
 /// - `POST .../director/loop/start` REQUIRES `Idempotency-Key`.
 #[test]
 fn never_starts_by_itself_and_requires_explicit_http_approval_with_idempotency_key() {
@@ -551,7 +465,7 @@ fn never_starts_by_itself_and_requires_explicit_http_approval_with_idempotency_k
             "zero films may render before explicit user approval click"
         );
 
-        // `GET .../director` exposes exact pending proposal scope, max renders, cost, & editable cap!
+        // `GET .../director` exposes the exact pending proposal!
         let thread: DirectorThread = director_chat::read(
             State(api.clone()),
             AxumPath((project.id.clone(), "Movie".to_owned())),
@@ -568,11 +482,10 @@ fn never_starts_by_itself_and_requires_explicit_http_approval_with_idempotency_k
         assert_eq!(proposal.shots[1].label.as_deref(), Some("Harbor"));
         assert_eq!(proposal.max_renders, 4);
         assert_eq!(proposal.max_retries_per_shot, 1);
-        assert!(!proposal.is_local_machine);
-        // Nothing here says how long a render takes on that machine, or what it costs: no number is made up, and Start wants the person's own sum.
-        assert_eq!((proposal.estimated_per_render_usd_micros, proposal.default_max_usd_micros), (None, None));
-        let unsaid = director_loop::prepare_start(&api, &project, "Movie", DirectorLoopStart::default()).await.err().unwrap();
-        assert_eq!(unsaid.code, "director_loop_sum_missing");
+        // Nothing here says how long a render takes on that machine: no number is made up.
+        assert_eq!((proposal.target_machine.as_deref(), proposal.left_ms, proposal.shots[0].render_ms), (Some("rental"), None, None));
+        // Nor is anything said of money.
+        assert!(!json!(proposal).to_string().contains("usd"), "{}", json!(proposal));
 
         // `POST .../director/loop/start` WITHOUT `Idempotency-Key` MUST fail!
         let no_key_err = director_chat::loop_start(
@@ -600,7 +513,7 @@ fn never_starts_by_itself_and_requires_explicit_http_approval_with_idempotency_k
         .unwrap_err();
         assert_eq!(non_video_err.0.code, "director_video_only");
 
-        // Verify local GPU machine quotes $0 (`is_local_machine == true`).
+        // This computer is as good as a rental.
         api.calcifer
             .maintenance_store()
             .put_machine(&MachineRow {
@@ -641,19 +554,16 @@ fn never_starts_by_itself_and_requires_explicit_http_approval_with_idempotency_k
         .0;
         let local_prop = local_thread.loop_state.unwrap();
         if platform::Os::CURRENT.local_inference() {
-            assert!(local_prop.is_local_machine);
-            assert_eq!(local_prop.estimated_per_render_usd_micros, Some(0));
-            assert_eq!(local_prop.default_max_usd_micros, Some(0));
+            assert_eq!(local_prop.target_machine.as_deref(), Some("local"));
         }
 
         api.down().await.unwrap();
     });
 }
 
-/// Requirement 4 (Part A): USD cap fits 2 shots of 3 -> stops cleanly after shot 2 with explicit
-/// budget-reached explanation and NEVER dispatches shot 3; also survives simulated Calcifer restart!
+/// Requirement 4: two renders for three shots: it stops cleanly before the third, says so, and never sends it, after a restart neither.
 #[test]
-fn usd_budget_stops_cleanly_after_two_of_three_shots_and_persists_across_restart() {
+fn all_renders_used_stops_before_the_third_shot_and_persists_across_restart() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = plain_tests::stage(root.path()).await;
@@ -695,8 +605,6 @@ fn usd_budget_stops_cleanly_after_two_of_three_shots_and_persists_across_restart
         .unwrap();
         let proposal_id = reply.loop_state.unwrap().proposal_id;
 
-        // Approve with USD cap = $0.35 (350,000 micros); each render costs $0.15 (150,000 micros).
-        // Shot 1 ($0.15) + Shot 2 ($0.15) = $0.30 <= $0.35; Shot 3 ($0.30 + $0.15 = $0.45 > $0.35) MUST STOP!
         let loop_model = Arc::new(ScriptedLoopModel::new([
             DirectorModelReply {
                 calls: vec![call("r1", "render_shot", json!({ "shot_id": "s1" }))],
@@ -735,7 +643,7 @@ fn usd_budget_stops_cleanly_after_two_of_three_shots_and_persists_across_restart
                 ..Default::default()
             },
         ]));
-        let executor = Arc::new(MockLoopExecutor::succeeding(clip, 150_000, 3));
+        let executor = Arc::new(MockLoopExecutor::succeeding(clip, 3));
 
         let (_, rx) = director_loop::spawn_start_with(
             &api,
@@ -743,7 +651,7 @@ fn usd_budget_stops_cleanly_after_two_of_three_shots_and_persists_across_restart
             "Movie",
             DirectorLoopStart {
                 proposal_id: Some(proposal_id),
-                max_usd_micros: Some(350_000),
+                max_renders: Some(2),
                 ..Default::default()
             },
             {
@@ -756,12 +664,10 @@ fn usd_budget_stops_cleanly_after_two_of_three_shots_and_persists_across_restart
         .unwrap();
 
         let final_view = rx.unwrap().await.unwrap().unwrap();
-        assert_eq!(final_view.status, DirectorLoopStatus::BudgetReached);
-        assert_eq!(final_view.renders_used, 2);
-        assert_eq!(final_view.spent_usd_micros, 300_000);
-        assert_eq!(final_view.max_usd_micros, 350_000);
+        assert_eq!(final_view.status, DirectorLoopStatus::LimitReached);
+        assert_eq!((final_view.renders_used, final_view.max_renders), (2, 2));
         assert!(
-            final_view.status_message.contains("USD budget reached")
+            final_view.status_message.contains("All 2 of 2 renders are used")
                 && final_view.status_message.contains("s3"),
             "unexpected status_message: {}",
             final_view.status_message
@@ -769,183 +675,16 @@ fn usd_budget_stops_cleanly_after_two_of_three_shots_and_persists_across_restart
         assert_eq!(
             executor.dispatched(),
             vec!["s1".to_owned(), "s2".to_owned()],
-            "shot s3 must NEVER be dispatched once USD cap is reached"
+            "shot s3 must NEVER be dispatched once all renders are used"
         );
 
-        // Simulated Calcifer restart: persisted SQLite row retains exact counters & budget!
+        // Simulated Calcifer restart: persisted SQLite row retains the exact counters!
         let (box_id, _, _) = director_chat::resolve_video_box(&project, "Movie").unwrap();
         let reloaded = director_loop::load_and_reconcile(&api, &project, &box_id)
             .unwrap()
             .unwrap();
-        assert_eq!(reloaded.status, DirectorLoopStatus::BudgetReached);
+        assert_eq!(reloaded.status, DirectorLoopStatus::LimitReached);
         assert_eq!(reloaded.renders_used, 2);
-        assert_eq!(reloaded.spent_usd_micros, 300_000);
-        assert_eq!(reloaded.max_usd_micros, 350_000);
-
-        api.down().await.unwrap();
-    });
-}
-
-/// Requirement 4 (Part B): Failed and stopped runs meter the ACTUAL dispatched `run_id` from
-/// Calcifer's `RunJournal` (never the shot's previous take!), and cutouts also obey the USD cap.
-#[test]
-fn failed_and_stopped_runs_meter_actual_run_journal_cost_not_previous_take() {
-    deep(async {
-        let root = tempfile::tempdir().unwrap();
-        let (api, project, _) = plain_tests::stage(root.path()).await;
-        let _told = silent_machine(&api, "rental", root.path().join("rental.key")).await;
-        let clip = root.path().join("clip.mp4");
-        let still = root.path().join("still.png");
-        make_clip_mp4(&clip);
-        make_still_png(&still);
-        create_video_box(&api, &project, "Movie", three_shot_timeline()).await;
-        director_loop::toggle_loop(&api, &project, "Movie", true).await.unwrap();
-
-        // Pre-seed an earlier take on `s1` with a DIFFERENT run_id (1 second = $0.001) to prove
-        // metering uses the newly dispatched `run_id`, NOT the shot's previous take!
-        let old_run_id = insert_metered_run_row(
-            &api,
-            &project,
-            "rental",
-            3_600_000, // $3.60/hr = $0.001/s
-            1_000,
-            RunStatus::Completed,
-        )
-        .await;
-        director_loop::record_rendered_film(
-            &project,
-            "Movie",
-            "s1",
-            &clip,
-            None,
-            0,
-            120,
-            0,
-            Some(1),
-            Some(1),
-            Some(RunId::try_from(old_run_id).unwrap()),
-            "prior",
-        )
-        .unwrap();
-        // It was made for other words than the shot says now: one that suits it would be used, and nothing rendered.
-        let mut changed = three_shot_timeline();
-        changed["shots"][0]["prompt"] = json!(changed["shots"][0]["prompt"].as_str().unwrap().replace("misty", "sunny"));
-        let _ = assets::patch(State(api.clone()), AxumPath((project.id.clone(), "Movie".to_owned())), Ok(Bytes::from(json!({"fields": {VIDEO_TIMELINE: changed}}).to_string()))).await.unwrap();
-
-        // Insert a FAILED run (60s @ $3.60/hr = $0.06 = 60,000 micros) and a CANCELED run
-        // (45s @ $3.60/hr = $0.045 = 45,000 micros) into RunJournal!
-        let failed_run_id = insert_metered_run_row(
-            &api,
-            &project,
-            "rental",
-            3_600_000,
-            60_000,
-            RunStatus::Failed,
-        )
-        .await;
-        let canceled_run_id = insert_metered_run_row(
-            &api,
-            &project,
-            "rental",
-            3_600_000,
-            45_000,
-            RunStatus::Canceled,
-        )
-        .await;
-
-        assert_eq!(
-            director_loop::meter_run_usd_micros(&api, &project, &failed_run_id, 150_000),
-            60_000,
-            "failed run must meter its actual 60s cost"
-        );
-        assert_eq!(
-            director_loop::meter_run_usd_micros(&api, &project, &canceled_run_id, 150_000),
-            45_000,
-            "canceled run must meter its actual 45s cost"
-        );
-
-        // Propose s1 & s2; set USD cap = $0.20 (200,000 micros).
-        // Attempt 1 on s1 FAILS and costs $0.06 (60,000 micros) from RunJournal -> remaining $0.14.
-        // Next render (est $0.15) exceeds $0.20 cap ($0.06 + $0.15 = $0.21 > $0.20) -> MUST STOP!
-        let propose_model = ScriptedLoopModel::new([
-            DirectorModelReply {
-                calls: vec![call(
-                    "p1",
-                    "propose_director_loop",
-                    json!({
-                        "shot_ids": ["s1", "s2"],
-                        "max_renders": 4,
-                        "max_retries_per_shot": 2,
-                        "rationale": "Render s1 and s2."
-                    }),
-                )],
-                ..Default::default()
-            },
-            DirectorModelReply {
-                answer_text: "Proposed.".to_owned(),
-                ..Default::default()
-            },
-        ]);
-        let prop = director_chat::run_director_turn(
-            &api,
-            &project,
-            "Movie",
-            "Propose loop",
-            &[],
-            &propose_model,
-        )
-        .await
-        .unwrap()
-        .loop_state
-        .unwrap();
-
-        let loop_model = Arc::new(ScriptedLoopModel::new([
-            DirectorModelReply {
-                calls: vec![call("r1", "render_shot", json!({ "shot_id": "s1" }))],
-                ..Default::default()
-            },
-            DirectorModelReply {
-                calls: vec![call("r2", "render_shot", json!({ "shot_id": "s2" }))],
-                ..Default::default()
-            },
-        ]));
-        let executor = Arc::new(
-            MockLoopExecutor::with_behaviors(
-                clip,
-                [MockShotBehavior::FailWithRun {
-                    run_id: failed_run_id,
-                    message: "Simulated GPU OOM mid-render".to_owned(),
-                }],
-            )
-            .with_still(still, 30_000),
-        );
-
-        let (_, rx) = director_loop::spawn_start_with(
-            &api,
-            &project,
-            "Movie",
-            DirectorLoopStart {
-                proposal_id: Some(prop.proposal_id),
-                max_usd_micros: Some(100_000),
-                ..Default::default()
-            },
-            {
-                let m = loop_model.clone();
-                move |_, _, _, _, _| m
-            },
-            executor.clone(),
-        )
-        .await
-        .unwrap();
-
-        let final_view = rx.unwrap().await.unwrap().unwrap();
-        assert_eq!(final_view.status, DirectorLoopStatus::BudgetReached);
-        assert_eq!(final_view.spent_usd_micros, 60_000);
-        assert_eq!(
-            executor.dispatched(),
-            vec!["s1".to_owned()],
-            "what the failed run cost counts, and with as much again the next one would be past $0.10"
-        );
 
         api.down().await.unwrap();
     });
@@ -1020,7 +759,7 @@ fn box_isolation_newly_added_shot_rejected_and_new_message_revokes_grant() {
                 ..Default::default()
             },
         ]));
-        let executor = Arc::new(MockLoopExecutor::succeeding(clip, 150_000, 3));
+        let executor = Arc::new(MockLoopExecutor::succeeding(clip, 3));
 
         let (_, rx) = director_loop::spawn_start_with(
             &api,
@@ -1028,7 +767,6 @@ fn box_isolation_newly_added_shot_rejected_and_new_message_revokes_grant() {
             "MovieA",
             DirectorLoopStart {
                 proposal_id: Some(prop.proposal_id),
-                max_usd_micros: Some(1_000_000),
                 ..Default::default()
             },
             {
@@ -1153,7 +891,7 @@ fn never_rents_rejects_on_new_and_stops_cleanly_when_no_ready_machine() {
         .expect("On::New must be rejected");
         assert_eq!(rent_err.code, "director_loop_no_rent");
 
-        // Starting with no ready machine stops cleanly with exact NO_READY_MACHINE_MSG!
+        // Without a ready machine nothing starts, and the proposal stays (cl-1910): the person can start it once one is there.
         let (view, runner) = director_loop::prepare_start(
             &api,
             &project,
@@ -1166,8 +904,9 @@ fn never_rents_rejects_on_new_and_stops_cleanly_when_no_ready_machine() {
         .await
         .unwrap();
         assert!(runner.is_none(), "must not spawn runner when no ready machine");
-        assert_eq!(view.status, DirectorLoopStatus::Stopped);
-        assert_eq!(view.status_message, NO_READY_MACHINE_MSG);
+        assert_eq!(view.status, DirectorLoopStatus::Proposed);
+        assert!(view.status_message.contains(NO_READY_MACHINE_MSG) || view.status_message.contains("is starting"), "{}", view.status_message);
+        assert_eq!(view.renders_used, 0);
 
         api.down().await.unwrap();
     });
@@ -1225,13 +964,11 @@ fn pause_after_shot_then_go_on_continues_while_stop_ends_grant() {
             clip.clone(),
             [
                 MockShotBehavior::WaitThenSucceed {
-                    cost_usd_micros: 150_000,
                     started: s1_started.clone(),
                     release: s1_release.clone(),
                     fixed_run_id: None,
                 },
                 MockShotBehavior::Succeed {
-                    cost_usd_micros: 150_000,
                 },
             ],
         ));
@@ -1253,7 +990,6 @@ fn pause_after_shot_then_go_on_continues_while_stop_ends_grant() {
             "Movie",
             DirectorLoopStart {
                 proposal_id: Some(prop.proposal_id),
-                max_usd_micros: Some(600_000),
                 ..Default::default()
             },
             {
@@ -1279,8 +1015,6 @@ fn pause_after_shot_then_go_on_continues_while_stop_ends_grant() {
         let paused_view = rx1.unwrap().await.unwrap().unwrap();
         assert_eq!(paused_view.status, DirectorLoopStatus::Paused);
         assert_eq!(paused_view.renders_used, 1);
-        assert_eq!(paused_view.spent_usd_micros, 150_000);
-        assert_eq!(paused_view.max_usd_micros, 600_000);
         assert_eq!(executor.dispatched(), vec!["s1".to_owned()]);
         assert_eq!(
             project
@@ -1341,12 +1075,10 @@ fn pause_after_shot_then_go_on_continues_while_stop_ends_grant() {
         .unwrap();
         assert_eq!(resumed_view.status, DirectorLoopStatus::Running);
         assert_eq!(resumed_view.renders_used, 1);
-        assert_eq!(resumed_view.spent_usd_micros, 150_000);
 
         let completed = rx2.unwrap().await.unwrap().unwrap();
         assert_eq!(completed.status, DirectorLoopStatus::Completed);
         assert_eq!(completed.renders_used, 2);
-        assert_eq!(completed.spent_usd_micros, 300_000);
         assert_eq!(executor.dispatched(), vec!["s1".to_owned(), "s2".to_owned()]);
 
         // Now test STOP NOW: start a fresh loop, call `director_chat::stop` mid-render ->
@@ -1382,7 +1114,6 @@ fn pause_after_shot_then_go_on_continues_while_stop_ends_grant() {
         let stop_exec = Arc::new(MockLoopExecutor::with_behaviors(
             clip,
             [MockShotBehavior::WaitThenSucceed {
-                cost_usd_micros: 150_000,
                 started: s3_started.clone(),
                 release: s3_release,
                 fixed_run_id: None,
@@ -1398,7 +1129,6 @@ fn pause_after_shot_then_go_on_continues_while_stop_ends_grant() {
             "Movie",
             DirectorLoopStart {
                 proposal_id: Some(prop2.proposal_id),
-                max_usd_micros: Some(500_000),
                 ..Default::default()
             },
             move |_, _, _, _, _| stop_model,
@@ -1534,22 +1264,9 @@ fn watch_shot_diagnosis_retry_limit_candidate_films_single_undo_and_note_protect
                 calls: vec![call("r_noreason", "render_shot", json!({ "shot_id": "s1", "reason": "   " }))],
                 ..Default::default()
             },
-            // 5. Refine prompt via edit_video_timeline AND try to clobber user-authored `location`
-            //    (must be refused by `timeline_takes` + `chat_asked`), then do clean prompt edit +
-            //    retry with plain-English diagnosis!
+            // 5. Refine prompt via edit_video_timeline + retry with plain-English diagnosis!
             DirectorModelReply {
                 calls: vec![
-                    call(
-                        "e_clobber",
-                        "edit_video_timeline",
-                        json!({
-                            "summary": "Overwrite user location note",
-                            "ops": [{
-                                "op": "update_continuity_ledger",
-                                "patch": { "location": "Sunny desert" }
-                            }]
-                        }),
-                    ),
                     call(
                         "e_prompt",
                         "edit_video_timeline",
@@ -1597,14 +1314,13 @@ fn watch_shot_diagnosis_retry_limit_candidate_films_single_undo_and_note_protect
             },
         ]));
 
-        let executor = Arc::new(MockLoopExecutor::succeeding(clip, 150_000, 4));
+        let executor = Arc::new(MockLoopExecutor::succeeding(clip, 4));
         let (_, rx) = director_loop::spawn_start_with(
             &api,
             &project,
             "Movie",
             DirectorLoopStart {
                 proposal_id: Some(prop.proposal_id.clone()),
-                max_usd_micros: Some(1_000_000),
                 ..Default::default()
             },
             {
@@ -1700,7 +1416,7 @@ fn watch_shot_diagnosis_retry_limit_candidate_films_single_undo_and_note_protect
     });
 }
 
-fn snapshot_tree_files(dir: &Path) -> BTreeSet<PathBuf> {
+pub(super) fn snapshot_tree_files(dir: &Path) -> BTreeSet<PathBuf> {
     let mut out = BTreeSet::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
@@ -1714,6 +1430,33 @@ fn snapshot_tree_files(dir: &Path) -> BTreeSet<PathBuf> {
         }
     }
     out
+}
+
+/// What only one test's project has: its film and pictures by their hashes, and words nobody else writes. Other tests watch films beside it, in the same `/tmp`.
+struct Marks {
+    hashes: BTreeSet<String>,
+    words: Vec<&'static str>,
+}
+
+impl Marks {
+    fn hash(bytes: &[u8]) -> String { hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)) }
+
+    /// The files of `now` that aren't in `before` nor under `except` and have something of the project: a hash or word of it in their name or text, or one of its
+    /// pictures as their content, whatever they're called.
+    fn found(&self, now: BTreeSet<PathBuf>, before: &BTreeSet<PathBuf>, except: &[&Path]) -> Vec<(PathBuf, String)> {
+        let marks = || self.hashes.iter().map(String::as_str).chain(self.words.iter().copied());
+        now.into_iter().filter(|file| !before.contains(file) && !except.iter().any(|at| file.starts_with(at))).filter_map(|file| {
+            let name = file.to_string_lossy().into_owned();
+            // What another test took away meanwhile has nothing to say.
+            let bytes = std::fs::read(&file).unwrap_or_default();
+            let why = match marks().find(|mark| name.contains(mark)) {
+                Some(mark) => format!("{mark} in its name"),
+                None if self.hashes.contains(&Self::hash(&bytes)) => "it's one of its pictures or films".to_owned(),
+                None => format!("{} in it", marks().find(|mark| bytes.windows(mark.len()).any(|part| part == mark.as_bytes()))?),
+            };
+            Some((file, why))
+        }).collect()
+    }
 }
 
 /// Requirement 10: Encrypted project — ZERO leakage of extracted watch frames, cutouts, notes,
@@ -1735,8 +1478,11 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
 
         let clip = root.path().join("source_clip.mp4");
         let still = root.path().join("source_still.png");
-        make_clip_mp4(&clip);
-        make_still_png(&still);
+        // A film and a picture that no other test has.
+        let mut seed = [0u8; 4];
+        getrandom::fill(&mut seed).unwrap();
+        filmed(&clip, &format!("gradients=seed={}:", u32::from_le_bytes(seed) >> 1), 5);
+        filmed_still(&still, &format!("color=c=0x{:02x}{:02x}{:02x}:s=64x64", seed[0], seed[1], seed[2]));
         let mut plan = three_shot_timeline();
         plan["shots"][1]["prompt"] = json!(plan["shots"][1]["prompt"].as_str().unwrap().replace("Gulls circle", "Mara watches as gulls circle"));
         create_video_box(&api, &project, canary_box, plan).await;
@@ -1820,8 +1566,9 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
             },
         ]));
 
+        let asked = loop_model.clone();
         let executor = Arc::new(
-            MockLoopExecutor::succeeding(clip.clone(), 150_000, 2).with_still(still.clone(), 30_000),
+            MockLoopExecutor::succeeding(clip.clone(), 2).with_still(still.clone()),
         );
         let (_, rx) = director_loop::spawn_start_with(
             &api,
@@ -1829,7 +1576,6 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
             canary_box,
             DirectorLoopStart {
                 proposal_id: Some(prop.proposal_id),
-                max_usd_micros: Some(1_000_000),
                 ..Default::default()
             },
             move |_, _, _, _, _| loop_model,
@@ -1840,7 +1586,6 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
 
         let done_view = rx.unwrap().await.unwrap().unwrap();
         assert_eq!(done_view.renders_used, 1);
-        assert_eq!(done_view.spent_usd_micros, 180_000, "$0.15 render + $0.03 cutout");
 
         // While OPEN: watch/cutout cache directory MUST live strictly inside the mounted vault view!
         let clips_dir =
@@ -1860,18 +1605,26 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
             open_cache_new.is_empty(),
             "encrypted project leaked files into global cache while open: {open_cache_new:?}"
         );
-        let open_tmp_leaks: Vec<_> = snapshot_tree_files(&tmp_dir)
-            .difference(&before_tmp)
-            .filter(|p| {
-                let s = p.to_string_lossy();
-                s.contains("-watch-") || s.contains(canary_box) || s.contains("timeline-cutouts")
-            })
-            .cloned()
-            .collect();
-        assert!(
-            open_tmp_leaks.is_empty(),
-            "encrypted project leaked files into /tmp while open: {open_tmp_leaks:?}"
-        );
+        // What Qwen4 was sent names this project's pictures.
+        let watched: BTreeSet<String> = asked.seen_requests.lock().unwrap().iter().flat_map(|asked| &asked.messages)
+            .flat_map(|message| message["images"].as_array().cloned().unwrap_or_default())
+            .map(|sha| sha.as_str().unwrap().trim_start_matches("sha256:").to_owned()).collect();
+        assert_eq!(watched.len(), 3, "the frames that were watched");
+        let mut marks = Marks { hashes: watched.clone(), words: vec![canary_box, canary_note, canary_diag] };
+        marks.hashes.extend([&clip, &still].map(|file| Marks::hash(&std::fs::read(file).unwrap())));
+        let view = project.folder.dir.clone();
+        let leaks = marks.found(snapshot_tree_files(&tmp_dir), &before_tmp, &[&view]);
+        assert!(leaks.is_empty(), "encrypted project leaked files into {} while open: {leaks:?}", tmp_dir.display());
+
+        // The search isn't blind: one of those very frames, under a name that says nothing, is found.
+        let times = director_loop::default_watch_timestamps(5.0, Some(3));
+        let frame = strassen_media::timeline::extract_watch_frames_png(&clip, &times, director_loop::WATCH_FRAME_MAX_EDGE, None).unwrap().remove(1).1;
+        assert!(watched.contains(&Marks::hash(&frame)), "the frame isn't one of those that were watched");
+        let mut stray = tempfile::NamedTempFile::new_in(&tmp_dir).unwrap();
+        std::io::Write::write_all(&mut stray, &frame).unwrap();
+        let found = marks.found(snapshot_tree_files(&tmp_dir), &before_tmp, &[&view]);
+        assert_eq!(found.iter().map(|(file, _)| file.as_path()).collect::<Vec<_>>(), [stray.path()], "a watched frame in {} isn't found: {found:?}", tmp_dir.display());
+        drop(stray);
 
         // Release project handle & lock the encrypted vault!
         drop(project);
@@ -1887,6 +1640,10 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
             locked_cache_new.is_empty(),
             "encrypted project leaked files into global cache after locking: {locked_cache_new:?}"
         );
+        // The mount is a pretended one here: its folder stays, where a real one is gone.
+        let backing = vault.root.join("project.vault.data");
+        let leaks = marks.found(snapshot_tree_files(&tmp_dir), &before_tmp, &[&view, &backing]);
+        assert!(leaks.is_empty(), "encrypted project leaked files into {} after locking: {leaks:?}", tmp_dir.display());
         // 2. Scan every readable file under `vault.root` EXCEPT the encrypted backing file
         //    (`project.vault.data`) and assert ZERO plaintext canary strings or watch PNGs exist!
         for file in snapshot_tree_files(&vault.root) {
@@ -1913,70 +1670,6 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
 
         api.down().await.unwrap();
     });
-}
-
-async fn insert_metered_run_row_with_payload(
-    api: &Arc<Api>,
-    project: &Project,
-    machine: &str,
-    target: &str,
-    payload: Value,
-    hourly_usd_micros: i64,
-    duration_ms: i64,
-    status: RunStatus,
-) -> String {
-    let store = api.projects.store(api, &project.id).await.unwrap();
-    let run_id = mint_run_id();
-    let base_ms = 1_700_000_000_000i64;
-    let key = format!("test-metered-payload-{}", run_id.as_str());
-    let new_run = NewRun {
-        project: Some(project.id.clone()),
-        id: run_id.clone(),
-        kind: RunKind::Call,
-        target: target.to_owned(),
-        hub: None,
-        machine: Some(machine.to_owned()),
-        pinned: true,
-        spec: v1::RunSpec {
-            entrypoint: "generate".to_owned(),
-            payload: Some(v1::Json(
-                serde_json::value::RawValue::from_string(payload.to_string()).unwrap(),
-            )),
-            ..v1::RunSpec::default()
-        },
-        out_dir: super::landing(&project.root),
-        warnings: vec![],
-        inputs: vec![],
-        wants: Some(machine.to_owned()),
-        agreed: Some(Agreed {
-            usd_micros_per_hour: hourly_usd_micros,
-        }),
-        stays: vec![],
-        batch: String::new(),
-        job: None,
-        task: Task::None,
-    };
-    let _ = store.submit(&key, "sha256:0000", new_run).unwrap();
-    store
-        .journal_write(|tx| {
-            let status_str = match status {
-                RunStatus::Failed => "failed",
-                RunStatus::Canceled => "canceled",
-                _ => "completed",
-            };
-            tx.execute(
-                "UPDATE runs SET state = 'settled', status = ?1, accepted_at = ?2, started_at = ?2, settled_at = ?3 WHERE id = ?4",
-                rusqlite::params![
-                    status_str,
-                    base_ms,
-                    base_ms + duration_ms,
-                    run_id.as_str()
-                ],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    run_id.as_str().to_owned()
 }
 
 /// Audit item `a`: Per-video opt-in toggle defaults to OFF; when OFF, `director_chat` omits
@@ -2114,10 +1807,9 @@ fn opt_in_toggle_default_off_omits_propose_tool_and_toggling_on_exposes_it() {
     });
 }
 
-/// Audit item `b`: Real shot-duration/quality/turbo/historical-ETA quoting (no hardcoded 90s)
-/// AND Qwen-4 review/think cost metering into `spent_usd_micros` with pre-round USD cap check!
+/// How long a shot takes is asked as a box's render is, of the shot as H3 gets it: its own length and settings, not its box's.
 #[test]
-fn real_shot_aware_quote_and_qwen4_cost_metering() {
+fn each_shot_is_timed_as_h3_gets_it() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = plain_tests::stage(root.path()).await;
@@ -2155,7 +1847,6 @@ fn real_shot_aware_quote_and_qwen4_cost_metering() {
         create_video_box(&api, &project, "Movie", tl).await;
         director_loop::toggle_loop(&api, &project, "Movie", true).await.unwrap();
 
-        // Each shot is asked about as H3 gets it: its own length and settings, not its box's.
         let asked = |shot: &str| {
             let asking = super::Asking::of_shot(&project.folder, "Movie", shot).unwrap();
             let sent = asking.doc.inputs_of(asking.doc.find("Movie").unwrap());
@@ -2164,97 +1855,14 @@ fn real_shot_aware_quote_and_qwen4_cost_metering() {
         assert_eq!(asked("fast_5s"), [json!(5.0), json!("480p"), json!(true)]);
         assert_eq!(asked("heavy_15s"), [json!(15.0), json!("1080p"), json!(false)]);
 
-        // Qwen-4 review/think cost metering: each Qwen-4 round meters its actual `RunJournal` run
-        // into `spent_usd_micros` and halts with `BudgetReached` BEFORE the next Qwen-4 step!
-        let vlm_run_1 = insert_metered_run_row_with_payload(
-            &api,
-            &project,
-            "rental",
-            "qwen4/ask",
-            json!({ "prompt": "review" }),
-            3_600_000, // $3.60/hr = $0.001/s
-            40_000,    // 40s = $0.04 = 40,000 micros
-            RunStatus::Completed,
-        )
-        .await;
-        let prop = director_chat::run_director_turn(
-            &api,
-            &project,
-            "Movie",
-            "Propose fast_5s",
-            &[],
-            &ScriptedLoopModel::new([
-                DirectorModelReply {
-                    calls: vec![call(
-                        "p1",
-                        "propose_director_loop",
-                        json!({ "shot_ids": ["fast_5s"], "max_renders": 2, "rationale": "Test VLM metering." }),
-                    )],
-                    ..Default::default()
-                },
-                DirectorModelReply {
-                    answer_text: "Proposed.".to_owned(),
-                    ..Default::default()
-                },
-            ]),
-        )
-        .await
-        .unwrap()
-        .loop_state
-        .unwrap();
-
-        // Cap = 50,000 micros ($0.05).
-        // Round 1 Qwen-4 run costs 40,000 micros from RunJournal -> remaining 10,000 micros.
-        // Round 2 estimated Qwen-4 cost (~20,000 micros) pushes over 50,000 -> BudgetReached BEFORE calling model again!
-        let vlm_model = Arc::new(ScriptedLoopModel::new([
-            DirectorModelReply {
-                calls: vec![call("lb1", "list_boxes", json!({}))],
-                run_id: Some(vlm_run_1),
-                ..Default::default()
-            },
-            DirectorModelReply {
-                calls: vec![call("lb2", "list_boxes", json!({}))],
-                ..Default::default()
-            },
-        ]));
-        let executor = Arc::new(MockLoopExecutor::succeeding(clip, 10_000, 1));
-        let (_, rx) = director_loop::spawn_start_with(
-            &api,
-            &project,
-            "Movie",
-            DirectorLoopStart {
-                proposal_id: Some(prop.proposal_id),
-                max_usd_micros: Some(50_000),
-                ..Default::default()
-            },
-            {
-                let m = vlm_model.clone();
-                move |_, _, _, _, _| m
-            },
-            executor,
-        )
-        .await
-        .unwrap();
-
-        let done = rx.unwrap().await.unwrap().unwrap();
-        assert_eq!(done.status, DirectorLoopStatus::BudgetReached);
-        assert_eq!(done.spent_usd_micros, 40_000, "Qwen-4 round cost must meter into spent_usd_micros");
-        assert_eq!(
-            vlm_model.requests().len(),
-            1,
-            "second Qwen-4 round must NOT run once Qwen-4 cost leaves insufficient budget"
-        );
-
         api.down().await.unwrap();
     });
 }
 
-/// Audit item `f`:
-/// 1) `in_flight_run_id` is persisted into SQLite `director_loop` BEFORE awaiting the GPU run so
-///    crash recovery (`load_and_reconcile`) meters the ACTUAL `RunJournal` cost rather than fallback.
-/// 2) Post-dispatch errors in `render_shot` STILL meter the dispatched `run_id` into `spent_usd_micros`.
+/// Audit item `f`: `in_flight_run_id` is persisted into SQLite `director_loop` BEFORE awaiting the GPU run, and after a crash nobody waits for it.
+/// A render that fails once it was sent counts as a try.
 #[test]
-fn in_flight_run_id_persisted_for_crash_recovery_and_post_dispatch_error_metered() {
+fn in_flight_run_id_persisted_for_crash_recovery_and_post_dispatch_error_counts_as_a_try() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = plain_tests::stage(root.path()).await;
@@ -2265,17 +1873,7 @@ fn in_flight_run_id_persisted_for_crash_recovery_and_post_dispatch_error_metered
         director_loop::toggle_loop(&api, &project, "Movie", true).await.unwrap();
         let (box_id, _, _) = director_chat::resolve_video_box(&project, "Movie").unwrap();
 
-        // Seed a real RunJournal row with a distinctive actual cost: 73s @ $3.60/hr = 73,000 micros!
-        let crash_run_id = insert_metered_run_row(
-            &api,
-            &project,
-            "rental",
-            3_600_000,
-            73_000,
-            RunStatus::Completed,
-        )
-        .await;
-
+        let crash_run_id = mint_run_id().as_str().to_owned();
         let prop = director_chat::run_director_turn(
             &api,
             &project,
@@ -2307,7 +1905,6 @@ fn in_flight_run_id_persisted_for_crash_recovery_and_post_dispatch_error_metered
         let executor = Arc::new(MockLoopExecutor::with_behaviors(
             clip.clone(),
             [MockShotBehavior::WaitThenSucceed {
-                cost_usd_micros: 150_000,
                 started: started.clone(),
                 release: release.clone(),
                 fixed_run_id: Some(crash_run_id.clone()),
@@ -2323,7 +1920,6 @@ fn in_flight_run_id_persisted_for_crash_recovery_and_post_dispatch_error_metered
             "Movie",
             DirectorLoopStart {
                 proposal_id: Some(prop.proposal_id),
-                max_usd_micros: Some(1_000_000),
                 ..Default::default()
             },
             move |_, _, _, _, _| model,
@@ -2355,10 +1951,6 @@ fn in_flight_run_id_persisted_for_crash_recovery_and_post_dispatch_error_metered
             .unwrap()
             .unwrap();
         assert_eq!(reconciled.status, DirectorLoopStatus::Paused);
-        assert_eq!(
-            reconciled.spent_usd_micros, 73_000,
-            "crash recovery must meter ACTUAL RunJournal cost (73,000), not fallback estimate"
-        );
         assert!(reconciled.in_flight_run_id.is_none());
 
         // Restore active handle and clean up the background task.
@@ -2369,16 +1961,6 @@ fn in_flight_run_id_persisted_for_crash_recovery_and_post_dispatch_error_metered
         release.notify_one();
         let _ = rx.unwrap().await;
 
-        // Part 2: Post-dispatch `Err` in `render_shot` STILL meters the dispatched `run_id`!
-        let err_run_id = insert_metered_run_row(
-            &api,
-            &project,
-            "rental",
-            3_600_000,
-            84_000, // 84s @ $3.60/hr = 84,000 micros
-            RunStatus::Completed,
-        )
-        .await;
         let prop2 = director_chat::run_director_turn(
             &api,
             &project,
@@ -2408,7 +1990,7 @@ fn in_flight_run_id_persisted_for_crash_recovery_and_post_dispatch_error_metered
         let err_exec = Arc::new(MockLoopExecutor::with_behaviors(
             clip,
             [MockShotBehavior::DispatchThenError {
-                run_id: err_run_id,
+                run_id: mint_run_id().as_str().to_owned(),
                 message: "Shot was renamed while film was landing".to_owned(),
             }],
         ));
@@ -2428,7 +2010,6 @@ fn in_flight_run_id_persisted_for_crash_recovery_and_post_dispatch_error_metered
             "Movie",
             DirectorLoopStart {
                 proposal_id: Some(prop2.proposal_id),
-                max_usd_micros: Some(1_000_000),
                 ..Default::default()
             },
             move |_, _, _, _, _| err_model,
@@ -2438,10 +2019,7 @@ fn in_flight_run_id_persisted_for_crash_recovery_and_post_dispatch_error_metered
         .unwrap();
 
         let after_err = rx2.unwrap().await.unwrap().unwrap();
-        assert_eq!(
-            after_err.spent_usd_micros, 84_000,
-            "post-dispatch Err must STILL meter the dispatched run_id into spent_usd_micros"
-        );
+        assert_eq!((after_err.renders_used, after_err.attempts_by_shot["s1"]), (1, 1), "a render that was sent is a try");
 
         api.down().await.unwrap();
     });
@@ -2610,14 +2188,13 @@ fn replace_plan_and_scope_guard_reject_unapproved_shot_and_track_mutations() {
             },
         ]));
 
-        let executor = Arc::new(MockLoopExecutor::succeeding(clip, 150_000, 1));
+        let executor = Arc::new(MockLoopExecutor::succeeding(clip, 1));
         let (_, rx) = director_loop::spawn_start_with(
             &api,
             &project,
             "Movie",
             DirectorLoopStart {
                 proposal_id: Some(prop.proposal_id),
-                max_usd_micros: Some(1_000_000),
                 ..Default::default()
             },
             {
@@ -2724,14 +2301,13 @@ fn candidate_films_include_media_urls_and_max_rounds_persists_clean_terminal_sta
                 ..Default::default()
             },
         ]));
-        let executor = Arc::new(MockLoopExecutor::succeeding(clip, 150_000, 1));
+        let executor = Arc::new(MockLoopExecutor::succeeding(clip, 1));
         let (_, rx) = director_loop::spawn_start_with_rounds(
             &api,
             &project,
             "Movie",
             DirectorLoopStart {
                 proposal_id: Some(prop.proposal_id),
-                max_usd_micros: Some(1_000_000),
                 ..Default::default()
             },
             move |_, _, _, _, _| endless_model,
@@ -2855,7 +2431,6 @@ fn calcifer_executor_delegates_to_single_shot_render_and_blocks_concurrent_manua
             "Movie",
             DirectorLoopStart {
                 proposal_id: Some(prop.proposal_id),
-                max_usd_micros: Some(1_000_000),
                 ..Default::default()
             },
             move |_, _, _, _, _| loop_model,

@@ -102,8 +102,6 @@ pub struct Estimate {
     pub basis: crate::machine::Basis,
     pub peak_vram_bytes: Option<u64>,
     pub peak_basis: Option<String>,
-    pub cost_usd_micros: Option<u64>,
-    pub cost_basis: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

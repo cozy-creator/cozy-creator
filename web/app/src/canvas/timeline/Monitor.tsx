@@ -1,47 +1,74 @@
 import { useLayoutEffect, useRef } from "react"
+import { useConnection } from "../../app/Connection"
+import { useAskedImage } from "../../app/media"
 import { useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 import { Thumb } from "../Media"
+import { ROW_FRAMES, ROW_WIDTH } from "../media/Thumb"
 import { onlyHere } from "../pageFiles"
-import { isStill, type Layout, named, type Placed } from "./model"
-import type { Preview } from "./Preview"
+import { displayAspect } from "../shown"
+import type { ClipNow, Framing } from "../../api/calcifer"
+import { isStill, type Layout, liesIn, named, plannedOf, type Placed } from "./model"
+import { fileOf, type Preview } from "./Preview"
+import { ShotSheet } from "./ShotSheet"
 
 const PICTURE_HEIGHT = 66
-const STRIP_FRAMES = [1, 2, 4, 8, 16, 32]
+/** How high the picture is in a clip `height` high (timeline.css): its sound has the rest. */
+export const pictureIn = (height: number) => Math.round(height * 0.66)
+/** More than this in one clip, zoomed far in, only the first are drawn. */
+const MOST_TILES = 400
 
-/** Its frames side by side, each where it falls in the source: a trim only moves the window on them. */
-export function Strip({ place, scale }: { place: Placed; scale: number }) {
-  const { files } = useCanvasStore()
+/** Its frames side by side, each in its own shape and as many as there's room for, where they fall in the source: a trim only moves the
+ *  window on them. Zoomed in past a frame for each, one stands more than once. */
+export function Strip({ place, scale, height = PICTURE_HEIGHT }: { place: Placed; scale: number; height?: number }) {
   const { clip } = place
   const sha256 = clip.sha256
   if (!sha256) return null
-  const tile = PICTURE_HEIGHT * (clip.width && clip.height ? clip.width / clip.height : 16 / 9)
-  // A video dropped here has the one picture until its frames are made.
-  const tiles = (isStill(clip) || files.drawn(sha256)) && (
+  const tile = height * (displayAspect(clip) ?? 16 / 9)
+  // A video has its one picture until its frames are there.
+  const tiles = (
     <div className="tl-tiles">
       {Array.from({ length: Math.min(32, Math.max(1, Math.ceil(place.w / tile))) }, (_, n) => (
         <div key={n} className="tl-tile" style={{ width: tile }}>
-          <Thumb sha256={sha256} cardWidth={128} />
+          <Thumb sha256={sha256} cardWidth={128} pulse />
         </div>
       ))}
     </div>
   )
   if (isStill(clip) || onlyHere(sha256)) return tiles
   const whole = (clip.holds ?? place.frames) * scale
-  const strip = STRIP_FRAMES.find((frames) => frames >= Math.round(whole / tile)) ?? 32
   return (
     <>
       {tiles}
-      <div className="tl-frames" style={{ left: -place.in * scale, width: whole }}>
-        <Thumb sha256={sha256} cardWidth={128} strip={strip} exact />
-      </div>
+      <Frames sha256={sha256} left={-place.in * scale} whole={whole} tile={tile} />
     </>
   )
 }
 
-/** What's at the playhead, filling the frame center-cropped as the film is, exact once it's been sought. A click plays or pauses it. Until a
+function Frames({ sha256, left, whole, tile }: { sha256: string; left: number; whole: number; tile: number }) {
+  const { client } = useConnection()
+  const { projectId } = useCanvasStore()
+  const count = Math.min(MOST_TILES, Math.max(1, Math.ceil(whole / tile)))
+  const image = useAskedImage(projectId, sha256, projectId ? client.thumb(projectId, sha256, ROW_WIDTH, ROW_FRAMES) : undefined)
+  if (image.failed || !image.src) return null
+  return (
+    <div className="tl-frames" style={{ left, width: whole }}>
+      {Array.from({ length: count }, (_, n) => {
+        const frame = Math.min(ROW_FRAMES - 1, Math.floor((((n + 0.5) * tile) / whole) * ROW_FRAMES))
+        return (
+          <div key={n} className="tl-tile" style={{ width: tile }}>
+            <img src={image.src} alt="" draggable={false} style={{ transform: `translateX(${(-frame * 100) / ROW_FRAMES}%)` }} onLoad={n ? undefined : image.onLoad} onError={n ? undefined : image.onError} />
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/** `covers`: it lies over the film's own row, and is there only where it has something to show.
+ *  What's at the playhead, lying in the frame as in the film (`framing`: cropped at the middle, or whole with black beside it), exact once it's been sought. A click plays or pauses it. Until a
  *  video clip's own frame is decoded, its poster stands in at no more than its own size (cl-1080). */
-export function Monitor({ preview, layout, empty }: { preview: Preview; layout: Layout; empty: boolean }) {
+export function Monitor({ preview, layout, empty = false, covers = false, framing = "fill", aspect }: { preview: Preview; layout: Layout; empty?: boolean; covers?: boolean; framing?: Framing; aspect?: number }) {
   const store = useCanvasStore()
   const holder = useRef<HTMLDivElement>(null)
   const still = useRef<HTMLCanvasElement>(null)
@@ -57,21 +84,27 @@ export function Monitor({ preview, layout, empty }: { preview: Preview; layout: 
   const place = layout.placed[showing ?? -1]
   const clip = place?.clip
   const moving = clip && !isStill(clip) && clip.path
-  const drawn = Boolean(kept && (!live || !ready))
+  const unmade = Boolean(clip && plannedOf(clip))
+  const lies = (held?: ClipNow) => (aspect ? liesIn(held, framing, aspect) : "fill")
+  // The frame kept can be of the clip before.
+  const keptOf = clip && fileOf(clip) === kept?.path ? clip : layout.placed.find((held) => fileOf(held.clip) === kept?.path)?.clip
+  // In a gap there's nothing to show.
+  const drawn = Boolean(place && kept && (!live || !ready)) && !unmade
   const videoReady = moving && live && ready
   const pictureReady = () => {
     const image = holder.current?.parentElement?.querySelector("img")
     if (place && clip?.sha256 && image) preview.picture(place.index, clip.sha256, image)
   }
   return (
-    <div className="tl-monitor" data-clip={clip ? (clip.name ?? named(clip)) : undefined} data-live={live ? "" : undefined} onClick={() => !empty && preview.toggle()}>
+    <div className={`tl-monitor ${covers ? "covers" : ""} ${covers && !clip ? "off" : ""}`} data-framing={lies(clip)} data-clip={clip ? (clip.name ?? named(clip)) : undefined} data-live={live ? "" : undefined} onClick={() => !empty && !covers && preview.toggle()}>
       {clip?.sha256 && !clip.missing && (isStill(clip) || !(videoReady || drawn)) && store.projectId && (
-        <Thumb sha256={clip.sha256} cardWidth={1024} className={moving ? "tl-stand-in" : undefined} onSize={pictureReady} />
+        <Thumb sha256={clip.sha256} cardWidth={1024} className={moving ? "tl-stand-in" : undefined} pulse onSize={pictureReady} />
       )}
-      <canvas ref={still} className={drawn ? "" : "off"} />
-      {/* One for the box, there only while it holds its slot: what plays is whatever it holds now. */}
+      <canvas ref={still} className={drawn ? "" : "off"} data-framing={lies(keptOf)} />
+      {/* What it holds is there only while the box has its slot: the clip that plays, and the next one hidden behind it. */}
       <div ref={holder} className={`tl-video ${videoReady ? "" : "off"}`} />
-      {empty && <p className="tl-empty">Drop videos and images on the timeline</p>}
+      {empty && <p className="tl-empty tl-nothing">Drag a video or picture onto the timeline, or click one</p>}
+      {unmade && clip && <ShotSheet clip={clip} />}
       {failed && <p className="tl-empty">{failed}</p>}
     </div>
   )

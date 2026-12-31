@@ -5,7 +5,7 @@ import { useConnection } from "../app/Connection"
 import { incompleteFraction, percentOf } from "../panels/format"
 import { boxWaitWords, useWaitsOn, waits } from "../panels/machines/activity"
 import { called } from "../panels/machines/words"
-import { bytesKind, countsOf, phaseOf, stageName } from "../panels/runs/words"
+import { bytesKind, countsOf, partOf, phaseOf, stageName } from "../panels/runs/words"
 import { glimpseOf, type GlimpseFrame, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { useHeldMedia } from "./Media"
@@ -16,6 +16,8 @@ import "./Takes.css"
 export type TakePhase = { phase: string; share?: number }
 
 const share = incompleteFraction
+/** Its machine is there and says nothing. */
+export const NOT_RESPONDING = "Not responding"
 
 export function takeNow(run: Run | undefined, on: Operation | undefined, machine: Machine | undefined): TakePhase {
   if (!run) return { phase: "Queued" }
@@ -23,6 +25,7 @@ export function takeNow(run: Run | undefined, on: Operation | undefined, machine
   if (run.cancel_requested) return { phase: "Canceling" }
   if (run.status === "completed") return { phase: "Saving", share: run.arriving ? share(run.arriving.bytes_done, run.arriving.bytes_total) : undefined }
   if (machine?.state === "booting") return { phase: "Starting up" }
+  if (machine?.unreachable_since_ms) return { phase: NOT_RESPONDING }
   // Waiting on its machine's install or downloads it says so, with no share of its own: each is its machine's, shown once there
   // (cl-1205, cl-1218). Its machine's list not here yet, its own stage says which.
   if (on) return { phase: boxWaitWords(on.kind) }
@@ -45,13 +48,14 @@ export function takeNow(run: Run | undefined, on: Operation | undefined, machine
   if (phase === "paused") return { phase: "Paused", share: counted ?? stage }
   if (phase && phase !== "working") return { phase: "Preparing", share: counted ?? stage }
   // A count of anything but steps is its stage's alone: under one name for all of them it would fill several times over.
+  const part = partOf(run)
+  if (part) return { phase: part, share: counted ?? stage }
   if (counts === "share" || counts === "frame" || (progress.unit && counts !== "token")) return { phase: stageName(progress.stage), share: counted }
   return { phase: "Rendering", share: counted ?? stage ?? progress.fraction ?? progress.done_fraction ?? undefined }
 }
 
-/** A take on its way, on its tile: what it's doing and how far through that, over the machine it's on (Paul, 11-16). Its own run, each
- *  tile (cl-945): the box follows only the one its frame is on. None yet: queued. */
-export function TakeProgress({ view, run }: { view: NodeRecord; run?: number }) {
+/** What run `run` of box `view` is doing. None yet: queued. */
+export function useTakeNow(view: NodeRecord, run: number | undefined) {
   const { client } = useConnection()
   const project = useCanvasStore().projectId
   const framed = run !== undefined && view.run?.number === run
@@ -60,9 +64,15 @@ export function TakeProgress({ view, run }: { view: NodeRecord; run?: number }) 
   const on = useWaitsOn(mine)
   const { data: machines } = useQuery(machinesQuery(client))
   const machine = mine?.machine ? machines?.machines.find((held) => held.name === mine.machine) : undefined
-  const now = takeNow(mine, on, machine)
+  return { mine, machine, now: takeNow(mine, on, machine) }
+}
+
+/** A take on its way, on its tile: what it's doing and how far through that, over the machine it's on (Paul, 11-16). Its own run, each
+ *  tile (cl-945): the box follows only the one its frame is on. */
+export function TakeProgress({ view, run }: { view: NodeRecord; run?: number }) {
+  const { mine, machine, now } = useTakeNow(view, run)
   const stopped = now.phase === "Canceled" || now.phase === "Canceling"
-  const queued = stopped || now.phase === "Queued" || now.phase === "Paused" || now.phase === boxWaitWords("download") || now.phase === boxWaitWords("install")
+  const queued = stopped || now.phase === "Queued" || now.phase === "Paused" || now.phase === NOT_RESPONDING || now.phase === boxWaitWords("download") || now.phase === boxWaitWords("install")
   const where = machine ? called(machine) : (mine?.machine ?? undefined)
   // What it has made so far plays on its tile, silent (cl-907): a pick of the tile plays it with its sound.
   const heldGlimpse = glimpseOf(view)

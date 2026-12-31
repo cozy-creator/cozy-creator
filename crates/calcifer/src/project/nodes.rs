@@ -28,10 +28,10 @@ use super::{
     graph::name_key,
     written::{Boxed, Written},
 };
-use crate::api::{Api, Refusal};
+use crate::{api::{Api, Refusal}, store::RunJournal as _};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
-const OWN: [&str; 12] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const OWN: [&str; 13] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, format::DRAFTS];
 
 /// A box as its node says it.
 #[derive(Clone, Debug)]
@@ -76,8 +76,8 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
     // As the reader says it (`Doc::declare`): what its tool makes here, its kind, its approved file, its newest take, what its tool made.
     let newest = lock.asset(&boxed.name).and_then(folder::Asset::latest_succeeded).and_then(|version| format::KINDS.iter().copied().find(|kind| version.files.contains_key(*kind)));
     let of_file = pin.as_ref().and_then(|sha256| lock.files.get(sha256)).and_then(folder::File::media);
-    let makes = plain.as_ref().and_then(|plain| lock.makes.get(plain)).and_then(|kind| format::KINDS.iter().copied().find(|known| known == kind));
     let kinded = format::node_kind(held.get(NODE_KIND)).ok().flatten();
+    let makes = plain.as_ref().and_then(|plain| format::tool_kind(lock, plain, kinded));
     let words = tool.is_none() && pin.is_none() && !lock.asset(&boxed.name).is_some_and(folder::Asset::has_succeeded) && kinded.is_none_or(|kind| kind == TEXT);
     let media = plain.as_deref().and_then(format::kind_made_here).or(kinded).or(of_file).or(newest).or(makes)
         .or(words.then_some(TEXT)).unwrap_or("image");
@@ -115,6 +115,10 @@ pub(super) struct Take<'a> {
     // Borrow the record so an ordinary read of just the latest take doesn't
     // clone the entire history's prompts, cuts and measurement details.
     landed: Option<(&'a folder::Version, &'a Lock)>,
+    /// Each with its size, which of that size it is, what made it, its file and whether it's picked.
+    upscales: Vec<Value>,
+    /// The prompt as its model read it (`prompt_read`).
+    prompt_read: Option<String>,
 }
 
 /// A remote location is a record of custody, not a fresh liveness check.
@@ -164,6 +168,7 @@ impl Take<'_> {
                     f
                 });
                 take.insert("fields".to_owned(), json!(fields));
+                if let Some(request) = &version.request { take.insert("request".to_owned(), json!(request)); }
                 if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
                 if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
             }
@@ -185,6 +190,7 @@ impl Take<'_> {
             let location = availability(lock.files.get(hash));
             take.insert("latents".to_owned(), json!({"sha256": hash, "availability": location}));
         }
+        if !self.upscales.is_empty() { take.insert("upscales".to_owned(), json!(self.upscales)); }
         if full {
             // A stored authoring snapshot is different from a resolved executor request.
             let fields = version.fields.clone().map(|mut f| {
@@ -192,6 +198,8 @@ impl Take<'_> {
                 f
             });
             take.insert("fields".to_owned(), json!(fields));
+            if let Some(request) = &version.request { take.insert("request".to_owned(), json!(request)); }
+            if let Some(read) = &self.prompt_read { take.insert("prompt_read".to_owned(), json!(read)); }
             take.insert("outputs".to_owned(), json!(version.files));
             if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
             if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
@@ -206,25 +214,30 @@ pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [Ta
     let held = lock.asset(name);
     let mut takes: Vec<Take<'_>> = held.into_iter().flat_map(|held| &held.versions)
         .map(|version| {
-            let file = version.main().and_then(|hash| lock.files.get(hash))
+            let file_of = |version: &folder::Version| version.main().and_then(|hash| lock.files.get(hash))
                 .filter(|file| file.here)
                 .and_then(|file| folder::safe_file_path(dir, &file.path))
                 .map(|path| path.to_string_lossy().into_owned());
+            let file = file_of(version);
+            let picked = held.and_then(|held| held.picked(version)).map(|upscale| &upscale.id);
+            let upscales = held.map(|held| held.upscales(version, &lock.files)).unwrap_or_default().into_iter().map(|(upscale, of)| json!({
+                "id": upscale.id, "size": of.size, "nth": of.nth, "tool": upscale.tool, "seed": upscale.seed, "file": file_of(upscale), "picked": picked == Some(&upscale.id),
+            })).collect();
             Take {
                 number: Some(version.number), state: if version.is_failed() { "failed" } else { "done" }, file, id: &version.id,
-                run: version.run, why: None, landed: Some((version, lock)),
+                run: version.run, why: None, landed: Some((version, lock)), upscales, prompt_read: None,
             }
         })
         .collect();
     // A just-landed job can still be present in the live walker. State and
     // provenance come from the landed row once the project has recorded it.
-    let pending = going.iter().filter(|take| take.id.is_empty() || !held.is_some_and(|asset| {
+    let pending = going.iter().filter(|take| take.upscale_of.is_none()).filter(|take| take.id.is_empty() || !held.is_some_and(|asset| {
         asset.versions.iter().any(|version| version.id == take.id)
     }));
     let (running, queued): (Vec<&TakeNow>, Vec<&TakeNow>) = pending.partition(|take| !take.queued);
     takes.extend(running.into_iter().chain(queued).map(|take| Take {
         number: take.number, state: if take.queued { "queued" } else { "running" }, file: None,
-        id: &take.id, run: take.run, why: take.why.as_deref(), landed: None,
+        id: &take.id, run: take.run, why: take.why.as_deref(), landed: None, upscales: vec![], prompt_read: None,
     }));
     takes
 }
@@ -256,7 +269,7 @@ fn shown<'a>(takes: &'a [Take<'a>], approved: Option<u32>, which: Shown) -> (Vec
     (shown, older)
 }
 
-/// Its node: `kind`, `description` (and a text node's `text`, `attached_to`, `collapsed`), its tool block, `approved`, its takes, and `rev`.
+/// Its node: `kind`, `description` (and a text node's `text`, `collapsed`), its tool block, `approved`, its takes, and `rev`.
 fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&Tool>, takes: &[Take<'_>], which: Shown, rev: &str, full: bool) -> (Value, usize) {
     let mut node = Map::new();
     node.insert("kind".to_owned(), json!(view.kind));
@@ -271,9 +284,6 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
         node.insert(TEXT.to_owned(), json!(text));
     }
     if view.kind == TEXT {
-        if let Some(host) = card.and_then(|card| card.attached_to.as_deref()) {
-            node.insert("attached_to".to_owned(), json!(host));
-        }
         if card.is_some_and(|card| card.collapsed) {
             node.insert("collapsed".to_owned(), json!(true));
         }
@@ -415,6 +425,17 @@ pub(super) async fn nodes_of(api: &Arc<Api>, project: &Arc<super::Project>, name
     project_nodes(api, project, names, which, false).await
 }
 
+/// The prompt as `take`'s model read it, without the frame that its text encoder puts around every prompt. Some write it into their own form first, as MiniMax H3
+/// does with its sections, and each says in its run's result what it read, so there's no second copy of its rules here. None is "not known": the run isn't in this
+/// copy of the project, as after a sync, it ended without a result, its model doesn't say, or the shot was made in several goes, each with its own words.
+async fn prompt_read(api: &Arc<Api>, project: &Arc<super::Project>, take: &Take<'_>) -> Result<Option<String>, Error> {
+    let Some(id) = take.landed.and_then(|(version, _)| version.run_id.as_ref()) else { return Ok(None) };
+    let store = api.projects.store(api, &project.id).await?;
+    let Some(run) = store.run(id.as_str()).map_err(|error| Refusal::from(error).0)? else { return Ok(None) };
+    let result = api.calcifer.record(&run).map_err(|error| Refusal::from(error).0)?.result.filter(|result| result.get("shot").is_none());
+    Ok(result.as_ref().and_then(|result| result.get("prompt")?.as_str()).filter(|read| !read.trim().is_empty()).map(str::to_owned))
+}
+
 async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[String], which: Shown, full: bool) -> Result<Nodes, Error> {
     let folder = &project.folder;
     let folder::NodeSnapshot { written, heads, lock, walk, canvas, .. } = {
@@ -459,7 +480,11 @@ async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[S
         let which = one.map_or(which, Shown::One);
         let going = going.get(&name_key(&view.name)).map(Vec::as_slice).unwrap_or_default();
         let card = canvas.get(&name_key(&view.name)).map(|row| &row.card);
-        let (value, older) = node(view, card, tool, &takes(&view.name, &lock, &folder.dir, going), which, &rev, full);
+        let mut listed = takes(&view.name, &lock, &folder.dir, going);
+        if full && let Some(take) = listed.iter_mut().find(|take| one.is_some() && take.number == *one) {
+            take.prompt_read = prompt_read(api, project, take).await?;
+        }
+        let (value, older) = node(view, card, tool, &listed, which, &rev, full);
         if older > 0 {
             answer.older.insert(view.name.clone(), older);
         }
@@ -488,7 +513,7 @@ mod tests {
         super::super::db::create(&path, &stored, &[], &[]).unwrap();
         let reopened = super::super::db::open(&path).unwrap();
         let loaded = super::super::db::load(&reopened, &path).unwrap();
-        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, created_at_ms: None, run: Some(41), queued: false, asked: None, after: None, character_look: None, why: None, summing: None, summary: None }];
+        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, created_at_ms: None, run: Some(41), queued: false, asked: None, after: None, character_look: None, with: None, draft: None, why: None, summing: None, summary: None, upscale_of: None }];
         let rows = takes("shot", &loaded.lock, dir.path(), &going);
         assert_eq!(rows.len(), 1);
         let (selected, _) = shown(&rows, None, Shown::One(3));
@@ -555,7 +580,7 @@ mod tests {
             seams: Some(vec![6]), warnings: vec!["seam moved".to_owned()], ..Default::default()
         });
         let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
-        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), created_at_ms: None, run: Some(99), queued: false, asked: None, after: None, character_look: None, why: None, summing: None, summary: None }];
+        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), created_at_ms: None, run: Some(99), queued: false, asked: None, after: None, character_look: None, with: None, draft: None, why: None, summing: None, summary: None, upscale_of: None }];
         let rows = takes("shot", &loaded, FsPath::new("project"), &pending);
         let summary = rows[0].value(false);
         assert_eq!(summary["availability"], "missing");
@@ -711,6 +736,7 @@ mod tests {
             prompt: "masterpiece, best quality, hero portrait".into(),
             negative_prompt: Some("worst quality, blurry".into()),
             rationale: Some("Anime checkpoint matches stylized illustration request.".into()),
+            better: None,
             warnings: vec![],
         };
         let asset = lock.asset_mut("hero", "image");

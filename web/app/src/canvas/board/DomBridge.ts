@@ -2,6 +2,7 @@
 // hover tooltip text, world transform/fade sync, and `canvasAt` hit-test) extracted from Stage.tsx.
 import { isRenderAsked, type CanvasStore, type ElementNode, type NodeRecord } from "../CanvasStore"
 import { formatRenderFailure } from "../../ui/errorCopy"
+import { setBoxRect } from "../../ui/inPlace"
 import { whyFailed } from "../shown"
 import { SAID, unseenSaid, viewState } from "../StateDot"
 import type { Board } from "./Board"
@@ -36,7 +37,7 @@ export const dotsSaid = (view: NodeRecord): string => {
 /** Browser tooltip text for a hovered card part (truncated title, note controls, or state dots). */
 export function hoverTitleOf(hit: Hit | null, store: CanvasStore): string {
   if (!hit) return ""
-  if (hit.part !== "title" && hit.part !== "dot" && hit.part !== "collapse" && hit.part !== "detach") return ""
+  if (hit.part !== "title" && hit.part !== "dot" && hit.part !== "collapse" && hit.part !== "more") return ""
   const view = store.get(hit.name)
   if (!view) return ""
   switch (hit.part) {
@@ -44,8 +45,8 @@ export function hoverTitleOf(hit: Hit | null, store: CanvasStore): string {
       return view.localName
     case "collapse":
       return view.ui.collapsed ? "Expand note" : "Collapse note"
-    case "detach":
-      return view.ui.attachedTo ? `Detach from ${view.ui.attachedTo}` : "Detach note"
+    case "more":
+      return "What can be done with it"
     case "dot":
       return dotsSaid(view)
   }
@@ -227,6 +228,15 @@ export function createDomBridge(o: DomBridgeOptions): DomBridge {
     }
   }
 
+  // Where a box is drawn, for what's said at it; none while the canvas is covered by Focus.
+  setBoxRect((name) => {
+    const node = visible() && !store.focusedName.get() ? board.byName(name) : undefined
+    if (!node) return null
+    const { x, y, w, h } = node.bounds
+    const [from, to] = [board.camera.worldToScreen({ x, y }), board.camera.worldToScreen({ x: x + w, y: y + h })]
+    return new DOMRect(from.x, from.y, to.x - from.x, to.y - from.y)
+  })
+
   // What lies at a client point for a drop: the topmost box whose body is there, past any box being carried.
   const unbindCanvasAt = store.bindPorts({
     canvasAt: (x, y) => {
@@ -265,6 +275,7 @@ export function createDomBridge(o: DomBridgeOptions): DomBridge {
       if (cardsFrame) { cancelAnimationFrame(cardsFrame); cardsFrame = 0 }
       if (overlaysFrame) { cancelAnimationFrame(overlaysFrame); overlaysFrame = 0 }
       unbindCanvasAt()
+      setBoxRect(() => null)
     },
   }
 }

@@ -2,7 +2,7 @@ import { type PointerEvent, useEffect, useRef, useState } from "react"
 import type { ToolField } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
-import { autoWords, shapeFallback, shortAutoWords } from "../cardViewModel"
+import { autoWords, isFramed, shapeFallback, shortAutoWords } from "../cardViewModel"
 import { useCanvasStore } from "../context"
 import { fieldsOf, shapeNear } from "../controls"
 import { type FocusResizeStage, useFocusResize } from "../FocusFrame"
@@ -11,14 +11,15 @@ import { ratioWords } from "../ratios"
 import { isRatio, reshapes } from "../shown"
 import type { NodeRecord } from "../state"
 
-/** The corner changes output shape smoothly around Focus's center within its tool's bounds, committing once on release. */
-export function CornerResize({ name, view, width }: { name: string; view: NodeRecord; width: number }) {
+/** The corner changes output shape smoothly around Focus's center within its tool's bounds, committing once on release.
+ *  A Timeline says its `shape`, always, since its film is made again in whatever shape it's given; `onShape`: what's done with a new one. */
+export function CornerResize({ name, view, width, shape, onShape }: { name: string; view: NodeRecord; width: number; shape?: string; onShape?: (shape: string) => void }) {
   const store = useCanvasStore()
   const focusResize = useFocusResize()
   const focusResizeRef = useRef(focusResize)
   focusResizeRef.current = focusResize
   const tools = useSignal(store.tools)
-  const control = view.asset && reshapes(view) ? fieldsOf(view.asset, tools).find((held) => held.type === "shape") : undefined
+  const control = view.asset && (shape || reshapes(view)) ? fieldsOf(view.asset, tools).find((held) => held.type === "shape") : undefined
   const ratios = (control?.ratios ?? []).filter(isRatio)
   const resizable = Boolean(control && ratios.length !== 1)
   const dynamic = Boolean(control?.auto) && ratios.length !== 1
@@ -26,7 +27,7 @@ export function CornerResize({ name, view, width }: { name: string; view: NodeRe
   const held = control ? store.valueOf(name, control.field) : undefined
   const override = isRatio(held) ? held : null
   const hasOverride = held !== undefined && held !== null && held !== ""
-  const badge = Boolean(control && view.ui.hereWords && (view.asset?.kind === "image" || view.asset?.kind === "video"))
+  const badge = Boolean(control && (shape || (view.ui.hereWords && (view.asset?.kind === "image" || view.asset?.kind === "video") && !isFramed(view.asset))))
 
   type ActiveDrag = {
     pointerId: number
@@ -45,8 +46,8 @@ export function CornerResize({ name, view, width }: { name: string; view: NodeRe
 
   const drag = useRef<ActiveDrag | null>(null)
   const [nearest, setNearest] = useState<string | null>(null)
-  const said = nearest ?? override
-  const label = said ? ratioWords(said) : dynamic ? shortAutoWords(view) : ratioWords(defaultShape)
+  const said = nearest ?? shape ?? override
+  const label = said && said === shape ? said : said ? ratioWords(said) : dynamic ? shortAutoWords(view) : ratioWords(defaultShape)
 
   const beginDrag = (active: ActiveDrag): boolean => {
     if (active.stage) return true
@@ -147,7 +148,11 @@ export function CornerResize({ name, view, width }: { name: string; view: NodeRe
       dragged && beginDrag(active) ? applyPoint(active, { clientX: event.clientX, clientY: event.clientY }) : null
     const wasStarted = active.stage !== null
     teardownDrag(active)
-    if (finalShape) store.setShape(name, active.control, undefined, finalShape)
+    if (finalShape && onShape) {
+      if (finalShape !== shape) onShape(finalShape)
+    } else if (finalShape) {
+      store.setShape(name, active.control, undefined, finalShape)
+    }
     if (wasStarted) focusResizeRef.current?.end(Boolean(finalShape))
     setNearest(null)
   }
@@ -179,7 +184,7 @@ export function CornerResize({ name, view, width }: { name: string; view: NodeRe
           }
         >
           {label}
-          {hasOverride && (
+          {hasOverride && !shape && (
             <button
               type="button"
               className="ratio-clear canvas-control"

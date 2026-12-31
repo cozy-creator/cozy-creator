@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
+import type { EnhancingNow } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
@@ -12,6 +13,7 @@ import {
   selectActiveEnhancedEntry,
   type EnhancedEntry,
 } from "./autoRoute"
+import { fieldsOf } from "./controls"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { formatInferredParamChips, madeAsWritten } from "./inferredParams"
@@ -104,73 +106,170 @@ export function useRewrite(name: string, view: NodeRecord) {
 }
 
 /**
- * Collapsed-by-default disclosure drawer beneath the primary prompt box (`cl-1454` Phase 1B).
- * Triggers debounced (~1.8s idle) and on-blur speculative backend enhancement that writes directly
- * into project CRDT state, then shows the rewrite a render would send. It's to be read: a person's own words go in the prompt above,
- * and one box can skip the rewrite (cl-1476).
+ * Selects live enhancement status ONLY when it belongs to the active model key and enhancer is enabled
+ * (never leaking a queued/enhancing badge across model switches, `cl-1855`).
  */
-export function EnhancedPromptDrawer({
-  name,
-  view,
-  prompt,
-  blurTick,
-}: {
-  name: string
-  view: NodeRecord
-  prompt: string
-  blurTick: number
-}) {
+export function selectActiveEnhancing(
+  enhancing: EnhancingNow | null | undefined,
+  modelKey: string | null,
+  enhancerMode: string,
+): EnhancingNow | null {
+  if (!enhancing || !modelKey || enhancerMode === "off") return null
+  if (stripKeyPrefix(enhancing.model_key) !== modelKey) return null
+  return enhancing
+}
+
+export interface EnhancedDrawerPresentation {
+  phase: "off" | "queued" | "enhancing" | "ready" | "idle"
+  badge: string
+  bodyNote: string
+  canRefresh: boolean
+  canCancel: boolean
+}
+
+/** Pure calm-UX state projection for `EnhancedPromptDrawer` (`cl-1855`). */
+export function describeEnhancedDrawerState(opts: {
+  off: boolean
+  /** With the rewriter off: the settings that then go out unchosen (`madeAsWritten`). */
+  asWritten?: string
+  waits: boolean
+  /** It's another draft than the one the box says, which alone is rewritten ahead. */
+  aside?: boolean
+  outdated: boolean
+  hasPrompt: boolean
+  serverToolMatches: boolean
+  localBusy: boolean
+  rewrite: string
+  entryLabel?: string | null
+  liveEnhancing: EnhancingNow | null
+}): EnhancedDrawerPresentation {
+  const { off, asWritten, waits, aside, outdated, hasPrompt, serverToolMatches, localBusy, rewrite, entryLabel, liveEnhancing } = opts
+  const canInvoke = !off && !waits && !aside && serverToolMatches && hasPrompt
+  if (off) {
+    return {
+      phase: "off",
+      badge: ["Off", asWritten].filter(Boolean).join(" · "),
+      bodyNote: `Renders send your prompt as you wrote it${asWritten ? `: ${asWritten}` : ""}.`,
+      canRefresh: false,
+      canCancel: false,
+    }
+  }
+  if (liveEnhancing?.phase === "queued") {
+    const label = liveEnhancing.rewriter_label?.trim() || "Qwen-4"
+    return {
+      phase: "queued",
+      badge: `Queued for ${label}…`,
+      bodyNote: `Queued for ${label}… It will enhance automatically when the GPU is free.`,
+      canRefresh: canInvoke,
+      canCancel: true,
+    }
+  }
+  if (liveEnhancing?.phase === "enhancing" || localBusy) {
+    return {
+      phase: "enhancing",
+      badge: "Enhancing…",
+      bodyNote: "Enhancing your prompt…",
+      canRefresh: false,
+      canCancel: true,
+    }
+  }
+  if (rewrite) {
+    return {
+      phase: "ready",
+      badge: entryLabel || "Ready",
+      bodyNote: "",
+      canRefresh: canInvoke,
+      canCancel: false,
+    }
+  }
+  return {
+    phase: "idle",
+    badge: "",
+    bodyNote: waits
+      ? "This mentions a box that isn't made yet. Your prompt is rewritten once it is."
+      : aside
+        ? "This draft's prompt is rewritten when it's rendered."
+      : outdated
+        ? "Something the last rewrite was written from has changed. A render asks for a new one."
+        : "The rewrite of your prompt appears here once it's ready.",
+    canRefresh: canInvoke,
+    canCancel: false,
+  }
+}
+
+/** The rewrite of box `name`'s words: asked for as somebody pauses or leaves them (`blurTick`), and what it's at. Calcifer writes it into the
+ *  project. `prompt`: the words as they're typed now. */
+export function useRewriting({ name, view, prompt, blurTick }: { name: string; view: NodeRecord; prompt: string; blurTick: number }) {
   const store = useCanvasStore()
   const { client } = useConnection()
   const tools = useSignal(store.tools)
-  const panelId = useId()
 
   const { enhancerMode, skips, entry, activeModelKey, activeRaw, tool, rawModels } = useRewrite(name, view)
   const off = enhancerMode === "off"
   const serverTool = view.serverAsset?.tool ?? null
   const models = JSON.stringify(rawModels)
-  const toolObj = lookupTool(tools, tool, view.asset?.kind)
+  // Of a model, what its box's words ask for: an edit's kind is nothing to a new video.
+  const toolFields = useMemo(() => (view.asset && tool === view.asset.tool ? fieldsOf(view.asset, tools) : lookupTool(tools, tool, view.asset?.kind)?.fields), [tools, tool, view.asset])
   const inferredChips = useMemo(
-    () => formatInferredParamChips(entry?.inferred_params, toolObj?.fields),
-    [entry?.inferred_params, toolObj?.fields],
+    // What was set by hand since counts instead, and megapixels over the original's size, too.
+    () => formatInferredParamChips(entry?.inferred_params, toolFields).filter((chip) => [chip.key, ...(chip.key === "keep_size" ? ["megapixels"] : [])].every((field) => store.valueOf(name, field) == null)),
+    [entry?.inferred_params, toolFields, store, name, view.asset?.fields],
   )
   const rewrite = entry?.prompt ?? ""
   const waits = !off && readsUnmade(view.asset)
+  const aside = store.writesAside(name)
   const outdated = !rewrite && Boolean(activeRaw?.prompt)
+  const draftId = store.activeDraftIdOf(name) ?? "live"
+  const liveEnhancing = useMemo(
+    () => selectActiveEnhancing(view.asset?.enhancing, activeModelKey, enhancerMode),
+    [view.asset?.enhancing, activeModelKey, enhancerMode],
+  )
   const reqKey =
     store.projectId && tool
-      ? `${store.projectId}|${name}|${tool}|${models}|${enhancerMode}|${prompt.trim()}`
+      ? `${store.projectId}|${name}|${draftId}|${tool}|${models}|${enhancerMode}|${prompt.trim()}`
       : ""
 
-  const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<string | null>(null)
 
   const abortRef = useRef<AbortController | null>(null)
+  const idleTimerRef = useRef<number | null>(null)
   const lastRequestedRef = useRef<string>("")
   const prevBlurRef = useRef(blurTick)
   const prevToolRef = useRef<string | null>(serverTool)
 
-  useEffect(() => {
-    return () => {
-      abortRef.current?.abort()
-      abortRef.current = null
+  const clearIdleTimer = useCallback(() => {
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current)
+      idleTimerRef.current = null
     }
   }, [])
 
+  const askRef = useRef<(opts: { speculative: boolean; force: boolean }) => Promise<void>>(async () => {})
+
+  // Whoever goes on to another box is still owed the rewrite of what they typed here: Calcifer keeps its place in line (cl-1855).
+  useEffect(() => {
+    return () => {
+      const typed = idleTimerRef.current !== null
+      clearIdleTimer()
+      if (typed) void askRef.current({ speculative: true, force: false })
+    }
+  }, [clearIdleTimer])
+
   const triggerEnhance = useCallback(
-    async (opts: { speculative: boolean; force: boolean; pinnedReferences?: string[] }) => {
+    async (opts: { speculative: boolean; force: boolean; takesPlace?: boolean; pinnedReferences?: string[] }) => {
       const projectId = store.projectId
       const trimmed = prompt.trim()
-      if (!projectId || !tool || serverTool !== tool || !trimmed || enhancerMode === "off" || waits) return
-      if (!opts.force && reqKey === lastRequestedRef.current) return
+      if (!projectId || !tool || serverTool !== tool || !trimmed || enhancerMode === "off" || waits || aside) return
+      if (!opts.force && !opts.takesPlace && reqKey === lastRequestedRef.current) return
+      clearIdleTimer()
       lastRequestedRef.current = reqKey
-
+      // Only its answer is no longer listened to. What Calcifer has in line goes on until the box's words change.
       abortRef.current?.abort()
       const controller = new AbortController()
       abortRef.current = controller
       setBusy(true)
-      if (opts.force) setNote(null)
+      if (opts.force || opts.takesPlace) setNote(null)
       try {
         await store.ready(name)
         if (controller.signal.aborted || readsUnmade(store.get(name)?.asset)) return
@@ -180,20 +279,23 @@ export function EnhancedPromptDrawer({
           buildEnhanceRequestBody(opts),
           controller.signal,
         )
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || abortRef.current !== controller) return
         if (res.model_key && activeModelKey && stripKeyPrefix(res.model_key) !== activeModelKey) {
           if (lastRequestedRef.current === reqKey) {
             lastRequestedRef.current = ""
           }
           return
         }
-        if (res.status === "skipped" && res.note) {
+        if (res.status === "superseded" || res.status === "canceled") {
+          clearIdleTimer()
+          setNote(null)
+        } else if (res.status === "skipped" && res.note) {
           setNote(res.note)
         } else {
           setNote(null)
         }
       } catch {
-        if (lastRequestedRef.current === reqKey) {
+        if (!controller.signal.aborted && abortRef.current === controller && lastRequestedRef.current === reqKey) {
           lastRequestedRef.current = ""
         }
         // Speculative/background enhancement errors never disrupt prompt editing.
@@ -204,23 +306,53 @@ export function EnhancedPromptDrawer({
         }
       }
     },
-    [store, name, tool, serverTool, reqKey, activeModelKey, prompt, enhancerMode, waits, client],
+    [clearIdleTimer, store, name, tool, serverTool, reqKey, activeModelKey, prompt, enhancerMode, waits, aside, client],
   )
 
-  // Speculative pre-enhance after ~1.8s idle pause (cancelled cleanly on further typing or pending tool switch).
+  askRef.current = triggerEnhance
+
+  const cancelEnhance = useCallback(() => {
+    clearIdleTimer()
+    abortRef.current?.abort()
+    abortRef.current = null
+    // Keep `reqKey` marked as handled so neither a pending idle timer nor a subsequent blur
+    // resurrects the canceled rewrite until the user edits the prompt or clicks Refresh (`cl-1855`).
+    lastRequestedRef.current = reqKey
+    setBusy(false)
+    setNote(null)
+    if (store.projectId) {
+      void client.cancelEnhanceAsset(store.projectId, name).catch(() => {})
+    }
+  }, [clearIdleTimer, reqKey, store.projectId, name, client])
+
+  // Speculative pre-enhance after ~1.8s idle pause (immediately cancels stale in-flight/queued
+  // speculative requests on further typing, draft switch, or pending tool switch, `cl-1855`).
   useEffect(() => {
+    clearIdleTimer()
     const trimmed = prompt.trim()
     if (enhancerMode === "off" || waits || !trimmed || !store.projectId || !tool || serverTool !== tool) {
       // Its own end resets `busy`; asked for again if it's wanted again.
       abortRef.current?.abort()
       lastRequestedRef.current = ""
+      setNote(null)
       return
     }
-    const timer = window.setTimeout(() => {
+    if (lastRequestedRef.current && reqKey !== lastRequestedRef.current) {
+      abortRef.current?.abort()
+      lastRequestedRef.current = ""
+      setNote(null)
+    }
+    if (lastRequestedRef.current === reqKey) {
+      return
+    }
+    idleTimerRef.current = window.setTimeout(() => {
+      idleTimerRef.current = null
       void triggerEnhance({ speculative: true, force: false })
     }, IDLE_ENHANCE_MS)
-    return () => window.clearTimeout(timer)
-  }, [prompt, enhancerMode, waits, models, store.projectId, tool, serverTool, triggerEnhance])
+    return () => {
+      clearIdleTimer()
+    }
+  }, [clearIdleTimer, prompt, draftId, enhancerMode, waits, models, reqKey, store.projectId, tool, serverTool, triggerEnhance])
 
   // Speculative pre-enhance immediately once a switched tool has committed on Calcifer (`cl-1740`).
   useEffect(() => {
@@ -244,18 +376,63 @@ export function EnhancedPromptDrawer({
     void triggerEnhance({ speculative: true, force: false })
   }, [blurTick, enhancerMode, prompt, serverTool, tool, triggerEnhance])
 
-  const asWritten = off ? madeAsWritten(toolObj?.fields ?? [], valuesOf(view)) : ""
-  const badge = off ? ["Off", asWritten].filter(Boolean).join(" · ") : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
+  const asWritten = off ? madeAsWritten(toolFields ?? [], valuesOf(view)) : ""
+  const presentation = describeEnhancedDrawerState({
+    off,
+    asWritten,
+    waits,
+    aside,
+    outdated,
+    hasPrompt: Boolean(prompt.trim()),
+    serverToolMatches: serverTool === tool,
+    localBusy: busy,
+    rewrite,
+    entryLabel: entry?.rewriter_label,
+    liveEnhancing,
+  })
+  const isQueued = presentation.phase === "queued"
   const omittedRefs = !off && Array.isArray(entry?.omitted_references)
     ? entry.omitted_references.filter((id) => typeof id === "string" && id.trim().length > 0)
     : []
   const pinnedRefs = !off && Array.isArray(entry?.pinned_references)
     ? entry.pinned_references.filter((id) => typeof id === "string" && id.trim().length > 0)
     : []
-  const skippedPill = !off ? skippedRefsPillText(omittedRefs) : null
+
+  const can = !busy && !waits && !aside && serverTool === tool && Boolean(prompt.trim())
+  return {
+    off, skips, entry, rewrite, inferredChips, presentation, note, omittedRefs, pinnedRefs, can, toolFields, stale: rewrite ? "" : (activeRaw?.prompt ?? ""),
+    refresh: () => void triggerEnhance({ speculative: false, force: !isQueued, takesPlace: isQueued }),
+    cancel: cancelEnhance,
+    include: (id: string) => void triggerEnhance({ speculative: false, force: true, pinnedReferences: mergePinnedReferences(entry?.pinned_references, id) }),
+    letGo: (id: string) => void triggerEnhance({ speculative: false, force: true, pinnedReferences: removePinnedReference(entry?.pinned_references, id) }),
+  }
+}
+
+/**
+ * Collapsed-by-default disclosure drawer beneath the primary prompt box (`cl-1454` Phase 1B).
+ * Triggers debounced (~1.8s idle) and on-blur speculative backend enhancement that writes directly
+ * into project CRDT state, then shows the rewrite a render would send. It's to be read: a person's own words go in the prompt above,
+ * and one box can skip the rewrite (cl-1476).
+ */
+export function EnhancedPromptDrawer({
+  name,
+  view,
+  prompt,
+  blurTick,
+}: {
+  name: string
+  view: NodeRecord
+  prompt: string
+  blurTick: number
+}) {
+  const store = useCanvasStore()
+  const panelId = useId()
+  const [open, setOpen] = useState(false)
+  const { off, skips, rewrite, inferredChips, presentation, note, omittedRefs, pinnedRefs, can, refresh, cancel, include, letGo } = useRewriting({ name, view, prompt, blurTick })
+  const skippedPill = off ? null : skippedRefsPillText(omittedRefs)
 
   return (
-    <div className="enhanced-drawer canvas-control" data-enhanced-drawer={name}>
+    <div className="enhanced-drawer canvas-control" data-enhanced-drawer={name} data-enhance-phase={presentation.phase}>
       <button
         type="button"
         className="enhanced-drawer-toggle canvas-control"
@@ -272,7 +449,7 @@ export function EnhancedPromptDrawer({
             {skippedPill}
           </span>
         )}
-        {badge && <span className="enhanced-drawer-badge">{badge}</span>}
+        {presentation.badge && <span className="enhanced-drawer-badge">{presentation.badge}</span>}
       </button>
       {open && (
         <div id={panelId} className="enhanced-drawer-body">
@@ -288,9 +465,7 @@ export function EnhancedPromptDrawer({
           {rewrite ? (
             <p className="enhanced-drawer-text">{rewrite}</p>
           ) : (
-            <p className="enhanced-drawer-note muted">
-              {off ? `Renders send your prompt as you wrote it${asWritten && `: ${asWritten}`}.` : waits ? "This mentions a box that isn't made yet. Your prompt is rewritten once it is." : busy ? "Enhancing your prompt…" : outdated ? "Something the last rewrite was written from has changed. A render asks for a new one." : "The rewrite of your prompt appears here once it's ready."}
-            </p>
+            <p className="enhanced-drawer-note muted">{presentation.bodyNote}</p>
           )}
           {omittedRefs.length > 0 && (
             <div className="enhanced-drawer-omitted" data-omitted-refs="true">
@@ -304,14 +479,8 @@ export function EnhancedPromptDrawer({
                       className="tb enhanced-drawer-include canvas-control"
                       aria-pressed="false"
                       data-pin-ref={refId}
-                      disabled={busy || waits || serverTool !== tool || !prompt.trim()}
-                      onClick={() =>
-                        void triggerEnhance({
-                          speculative: false,
-                          force: true,
-                          pinnedReferences: mergePinnedReferences(entry?.pinned_references, refId),
-                        })
-                      }
+                      disabled={!can}
+                      onClick={() => include(refId)}
                     >
                       Include
                     </button>
@@ -333,14 +502,8 @@ export function EnhancedPromptDrawer({
                       aria-pressed="true"
                       data-unpin-ref={refId}
                       title="Unpin and let the rewriter decide"
-                      disabled={busy || waits || serverTool !== tool || !prompt.trim()}
-                      onClick={() =>
-                        void triggerEnhance({
-                          speculative: false,
-                          force: true,
-                          pinnedReferences: removePinnedReference(entry?.pinned_references, refId),
-                        })
-                      }
+                      disabled={!can}
+                      onClick={() => letGo(refId)}
                     >
                       Included ×
                     </button>
@@ -353,14 +516,23 @@ export function EnhancedPromptDrawer({
             <button
               type="button"
               className="tb canvas-control"
-              disabled={busy || off || waits || serverTool !== tool || !prompt.trim()}
-              onClick={() => void triggerEnhance({ speculative: false, force: true })}
+              disabled={!presentation.canRefresh}
+              onClick={refresh}
             >
-              {busy ? "Enhancing…" : "Refresh"}
+              {presentation.phase === "enhancing" ? "Enhancing…" : "Refresh"}
             </button>
+            {presentation.canCancel && (
+              <button
+                type="button"
+                className="tb canvas-control"
+                onClick={cancel}
+              >
+                Cancel
+              </button>
+            )}
             <AsWritten checked={off} fixed={off && !skips} onChange={(checked) => void store.setField(name, "rewriter", checked ? "off" : null)} />
           </div>
-          {note && <p className="enhanced-drawer-note muted">{note}</p>}
+          {note && presentation.phase !== "queued" && <p className="enhanced-drawer-note muted">{note}</p>}
         </div>
       )}
     </div>

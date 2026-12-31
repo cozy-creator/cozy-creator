@@ -1,5 +1,4 @@
 import { type ReactNode, useEffect, useRef, useState } from "react"
-import { createPortal } from "react-dom"
 import { useConnection } from "../app/Connection"
 import { retireMedia } from "../app/media"
 import { percentOf } from "../panels/format"
@@ -7,7 +6,6 @@ import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import { BufferedImage } from "./BufferedImage"
 import { useCanvasStore } from "./context"
-import { useFocusLayer } from "./FocusFrame"
 import { clearGlimpsedAt, Glimpse } from "./media/Glimpse"
 import { Answer, LatentPreview, MakingBackdrop, Progress, Said, useWords } from "./media/MakingBackdrop"
 import { FirstFrame, FirstFrames } from "./media/FirstFrame"
@@ -202,8 +200,6 @@ export function Media({
 }) {
   const { client } = useConnection()
   const store = useCanvasStore()
-  const layer = useFocusLayer()
-  const onTop = (node: ReactNode) => (layer?.overlay ? createPortal(node, layer.overlay) : node)
   const focused = useSignal(store.focusedName) === name
   const tools = useSignal(store.tools)
   const arriving = useArriving(view)
@@ -268,20 +264,6 @@ export function Media({
       {vm.renderProgress !== undefined && (
         <Progress fraction={vm.renderProgress} says="Rendering" count={`${percentOf(vm.renderProgress)}%`} rendering />
       )}
-      {vm.showImageEditAction &&
-        onTop(
-          <button
-            type="button"
-            className="image-edit-action canvas-control"
-            aria-label="Edit image"
-            onClick={(event) => {
-              event.stopPropagation()
-              store.beginImageEdit(name)
-            }}
-          >
-            Edit
-          </button>,
-        )}
       {vm.showOrbitBadge && (
         <span className="orbit-badge" title="An orbit. Open it, then drag to turn it.">
           <Icon name="orbit" />

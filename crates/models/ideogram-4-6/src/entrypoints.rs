@@ -712,19 +712,20 @@ fn generate_request(i: &GenerateInput) -> ImageDitRequestInput {
         false,
         i.edit_frame.as_ref().map(catalog_edit_frame),
     );
-    request.steps = i.steps;
+    (request.steps, request.keep_size) = (i.steps, i.keep_size);
     request
 }
 
 fn image_request(i: &ImageInput) -> ImageDitRequestInput {
-    ImageDitRequestInput::for_prompt(
+    let request = ImageDitRequestInput::for_prompt(
         i.prompt.clone(),
         i.aspect_ratio.clone(),
         Some(i.megapixels as f64),
         i.seed,
         false,
         i.edit_frame.as_ref().map(catalog_edit_frame),
-    )
+    );
+    ImageDitRequestInput { keep_size: i.keep_size, ..request }
 }
 
 /// What names the size of an edit.
@@ -825,13 +826,21 @@ fn build_ideogram_layout(
         Some((w, h)) => Some(frame.map_or((w, h), |frame| frame.framed_dimensions(w, h))),
         None => edit_frame.is_some().then_some((base_w, base_h)),
     };
+    // One that keeps its size comes back at its own whatever it's made at, and is made larger only for a tenth more.
+    let kept_size = shown.filter(|&(w, h)| {
+        spec.keep_size && has_edit_target && frame.is_none() && exact.is_none() && spec.aspect_ratio.is_none()
+            && u64::from(w) * u64::from(h) <= IDEOGRAM46_MAX_IMAGE_PIXELS
+    });
+    let larger = |asked: &f64| kept_size.is_none_or(|(w, h)| asked * BINARY_MEGAPIXEL > f64::from(w) * f64::from(h) * 1.1);
+    let megapixels = spec.megapixels.filter(larger);
     let lined_up = shown.filter(|_| has_edit_target || edit_frame.is_some()).and_then(|shown| {
         let shape = spec.aspect_ratio.is_some().then_some((rw, rh));
         // A frame around the whole picture still fits it into another shape.
-        let size = EditSize { shown, framed: frame.is_some(), shape, megapixels: spec.megapixels, exact };
+        let size = EditSize { shown, framed: frame.is_some(), shape, megapixels, exact };
         size.canvas_and_output().or_else(|| EditSize { framed: edit_frame.is_some(), ..size }.canvas_and_output())
     });
     let ((width, height), output) = lined_up.unwrap_or(((base_w, base_h), (base_w, base_h)));
+    let output = kept_size.unwrap_or(output);
     if output.0.max(output.1) > WEBP_VP8L_MAX_DIMENSION {
         return Err(ModelError::InvalidInput(format!(
             "the edited picture would be {}x{}, and WebP holds at most {WEBP_VP8L_MAX_DIMENSION} pixels a side; set `megapixels`",
@@ -962,6 +971,7 @@ fn build_ideogram_layout(
         init_artifact_id: None,
         init_digest: None,
         single_ref_crop_box: None,
+        kept_size: None,
         total_ref_tokens,
     };
     Ok((
@@ -1279,11 +1289,11 @@ mod tests {
     /// What the model sees and what it paints have one shape, and the result has its source's.
     #[test]
     fn an_edit_comes_back_in_its_sources_shape() {
-        let edit = |(w, h): (u32, u32), megapixels: Option<f64>| {
+        let edit = |(w, h): (u32, u32), megapixels: Option<f64>, keep_size: bool| {
             let (_f, mut staged) = dummy_png_staged(8, 8);
             staged.insert(staged_item("source", _f.path().to_path_buf(), "cccccccc", w, h));
             let edited = json!([{ "key": "source", "type": "image", "file": "source", "role": "edit" }]);
-            let mut request = json!({ "prompt": { "text": "make <edit:source> brighter", "references": edited } });
+            let mut request = json!({ "prompt": { "text": "make <edit:source> brighter", "references": edited }, "keep_size": keep_size });
             if let Some(megapixels) = megapixels {
                 request["megapixels"] = json!(megapixels);
             }
@@ -1304,9 +1314,16 @@ mod tests {
             ((200, 300), None, (256, 384), (200, 300)),
             ((1920, 1080), Some(1000.0), (5440, 3072), (5451, 3066)),
         ] {
-            let hints = edit(source, megapixels).unwrap();
+            let hints = edit(source, megapixels, false).unwrap();
             assert_eq!((canvas(&hints), (hints.output_meta.width, hints.output_meta.height)), (painted, output), "{source:?} {megapixels:?}");
         }
+        // One that keeps its size has it whatever it's made at.
+        for (megapixels, painted) in [(None, (1920, 1056)), (Some(1.0), (1920, 1056)), (Some(1.98), (1920, 1056)), (Some(4.0), (2720, 1536))] {
+            let hints = edit((1920, 1080), megapixels, true).unwrap();
+            assert_eq!((canvas(&hints), (hints.output_meta.width, hints.output_meta.height)), (painted, (1920, 1080)), "{megapixels:?}");
+        }
+        let hints = edit((6000, 4000), Some(16.0), true).unwrap();
+        assert_ne!((hints.output_meta.width, hints.output_meta.height), (6000, 4000), "larger than it makes");
         // Every size, whatever names it: what the model paints is what its reference can be, in the picture's shape.
         for (w, h) in (300u32..4300).step_by(211).flat_map(|w| (300u32..4300).step_by(307).map(move |h| (w, h))) {
             if f64::from(w.max(h)) > 5.5 * f64::from(w.min(h)) { continue; }
@@ -1350,9 +1367,9 @@ mod tests {
         }
         let ((w, h), tokens) = asked((1248, 832), json!({ "megapixels": 16.0 }), 2);
         assert!(w * h > 15 * 1024 * 1024 && tokens == of((1248, 832)) + 2 * of((2048, 2048)), "{w}x{h}, {tokens}");
-        let refused = |source| edit(source, None).unwrap_err().to_string();
+        let refused = |source| edit(source, None, false).unwrap_err().to_string();
         assert!(refused((18_000, 4_000)).contains("WebP"), "{}", refused((18_000, 4_000)));
-        assert!(edit((18_000, 4_000), Some(4.0)).is_ok());
+        assert!(edit((18_000, 4_000), Some(4.0), false).is_ok());
         assert!(refused((1_900, 300)).contains("6:1"), "{}", refused((1_900, 300)));
     }
 
@@ -1393,6 +1410,17 @@ mod tests {
                 IDEOGRAM46_DEFAULT_MEGAPIXELS,
             )
         );
+    }
+
+    /// The box promises "same size as the original" by what the field says.
+    #[test]
+    fn the_catalogue_says_whose_size_is_kept() {
+        let largest = IDEOGRAM46_MAX_IMAGE_PIXELS as f64 / strassen_media::BINARY_MEGAPIXEL;
+        for field in IDEOGRAM46_SPEC.entrypoints.iter().flat_map(|function| function.fields).filter(|field| field.name == "keep_size") {
+            let said: serde_json::Value = serde_json::from_str(field.extra_json.unwrap()).unwrap();
+            let said = &said["keeps"];
+            assert_eq!((said["megapixels"].as_f64(), said["side"].as_f64(), said["ratio"].as_f64()), (Some(largest), Some(WEBP_VP8L_MAX_DIMENSION.into()), None));
+        }
     }
 
     #[test]

@@ -1,6 +1,5 @@
 import { characterOf } from "../character/model"
-import type { Machine, Operation, Run, Tool, ToolField } from "../../api/calcifer"
-import { COLLAPSED_BODY_HEIGHT, isPlainTextNode } from "../attach"
+import type { Machine, Operation, Run, ToolField } from "../../api/calcifer"
 import {
   glimpseOf,
   isRenderAsked,
@@ -9,21 +8,22 @@ import {
   type GlimpseFrame,
   type NodeRecord,
 } from "../CanvasStore"
-import { compactAutoWords, shapeFallback } from "../cardViewModel"
+import { actionsOn } from "../finished"
 import type { Box } from "../graph"
-import { fieldsOf } from "../controls"
+import { fieldsOf, isEdit } from "../controls"
 import { onlyHere } from "../pageFiles"
 import { lookupTool } from "../autoRoute"
-import { ratioWords } from "../ratios"
 import { shortFailureSummary } from "../FailedTakePanel"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
 import type { Installing } from "../../panels/machines/activity"
 import { settled } from "../../panels/runs/words"
 import { type NodeState, viewState } from "../StateDot"
-import { aspectOf, displayAspect, HEAD, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf, whyFailed } from "../shown"
+import { aspectOf, COLLAPSED_BODY_HEIGHT, HEAD, makes, orbitOf, sentPictures, shownOf, valueIn, valuesOf, whyFailed } from "../shown"
 import { streamedWords } from "../streamed"
 import { clock, lineAt, mentionsIn } from "../text"
+import { allClips, filmMs, rowsOf } from "../timeline/model"
+import { pickedUpscale, versionIn } from "../versions"
 
 export interface RunContext {
   run?: Run
@@ -47,7 +47,6 @@ export interface SceneNode {
   /** Transient presentation flags; box remains the canonical target used by the store. */
   gliding?: boolean
   dragging?: boolean
-  offering?: boolean
   /** Host query subscriptions can supply the same machine/install context as native RunFace. */
   runContext?: RunContext
 }
@@ -91,20 +90,16 @@ export interface Presentation {
   /** Mentions drawn struck through: gone, or of a kind its tool can't use (Paul, 11-12). */
   struck: string[]
   note: string
-  error?: string
-  tool: string
   toolFields?: ToolField[]
-  shape: string
-  from: string
   /** `settles`: when a phase its face holds back is drawn (RunFace's STEADY_MS). */
   progress?: Face & { time: string; fraction?: number; cancel: boolean; settles?: number }
   duration: string
   /** Its file says it turns, not plays (xs-180): marked at rest, as before the board (cl-1131). */
   orbit: boolean
+  /** What it shows is finished, and something can be done with it. */
+  more: boolean
   /** Plain un-tooled Text note: receives subtle note styling on canvas. */
   plainNote: boolean
-  /** Host node name when attached to another node's right edge. */
-  attachedTo?: string
   /** Compact collapsed note strip on the canvas. */
   collapsed: boolean
   entity?: { kind: string; description: string; slots: EntitySlot[]; rows: EntityRow[] }
@@ -137,25 +132,9 @@ function pictureOf(view: NodeRecord): ScenePicture | undefined {
   if (glimpse?.media === "image" && view.ui.viewed === undefined && (!shown || (shown.absent && shown.run !== undefined && glimpse.number === shown.run))) {
     return { kind: "image", glimpse }
   }
-  const first = view.asset?.timeline?.tracks[0]?.clips.find((clip) => clip.sha256 && !clip.missing)
+  const first = allClips(rowsOf(view.asset?.timeline)).find((clip) => clip.sha256 && !clip.missing)
   if (!shown && first?.sha256) return { sha256: first.sha256, kind: "video" }
   return undefined
-}
-
-function shapeOf(view: NodeRecord, tools: Map<string, Tool>): string {
-  const asset = view.asset
-  if (!asset || view.ui.shape) return view.ui.shape ? ratioWords(view.ui.shape) : ""
-  const field = fieldsOf(asset, tools).find((held) => held.type === "shape")
-  const value = field ? valueIn(view, field.field) : undefined
-  if (typeof value === "string" && ratioOf(value)) return ratioWords(value)
-  const shown = shownOf(view, Boolean(asset.fields?.character))
-  const asked = asset.prefixes?.find((version) => version.number === shown?.number)?.aspect_ratio
-  if (asked && ratioOf(asked)) return ratioWords(asked)
-  const measured = displayAspect(shown)
-  if (measured) return ratioWords(measured)
-  if (!field) return ""
-  if (field.auto) return compactAutoWords(view)
-  return ratioWords(shapeFallback(field))
 }
 
 function slotsOf(store: CanvasStore, links?: Record<string, string>): EntitySlot[] {
@@ -168,6 +147,12 @@ function slotsOf(store: CanvasStore, links?: Record<string, string>): EntitySlot
       label: view?.asset?.standing === "making" ? "making" : field,
     }
   })
+}
+
+/** A Character without a sheet says how many photos it has. */
+function photosOf(view: NodeRecord): string {
+  const count = characterOf(valueIn(view, "character"))?.raws.length
+  return count ? `${count} photo${count === 1 ? "" : "s"}` : ""
 }
 
 /** Same domain helpers as Card/Media/RunFace. This projection does not mutate, fetch, subscribe or keep document state. */
@@ -231,33 +216,25 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     const why = store.chatOf(name) ? null : whyFailed(view)
     if (why) progress = { phase: "failed", machine: "", state: shortFailureSummary(name, why), time: "", cancel: false }
   }
-  const pickup = asset?.prefixes?.find((version) => version.number === shown?.number)?.pickup
-  const continued = pickup && store.mentionOf(pickup.take.replace(/^<|>$/g, ""), name)
-  const from = continued && continued.name !== name ? `from ${continued.name}` : ""
   let note = ""
   if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
   else if (coming) note = "Uploading the file"
-  else if (!output && asset?.fields?.character) {
-    const count = characterOf(valueIn(view, "character"))?.raws.length
-    note = count ? `${count} photo${count === 1 ? "" : "s"}` : "Drop photos here"
-  } else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : store.chatOf(name) ? "Double-click to chat" : "" : ""
+  else if (!output && !words && asset) note = asset.fields?.character ? photosOf(view) || "Character" : isEdit(asset) ? "Timeline" : store.chatOf(name) ? "Chat" : { audio: "Audio", video: "Video", image: "Image", file: "A file" }[kind as string] ?? ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)
   const struck = literalWords ? [] : mentionsIn(words).filter((mention) => asset?.missing?.includes(mention) || unused.includes(mention) || store.mentionOf(mention, name)?.gone)
   return {
     struck, literalWords,
     title: view.localName,
-    version: asset?.kind !== "text" && shown?.number !== undefined ? `v${shown.number}` : undefined,
+    version: [asset?.starred && "★", ...(asset?.kind !== "text" && shown?.number !== undefined ? [`v${shown.number}`, pickedUpscale(versionIn(asset, shown.number))?.size] : [])].filter(Boolean).join(" · ") || undefined,
     state: view.entity ? view.ui.linked === "failed" ? "failed" : view.ui.linked === "making" ? "running" : null : viewState(view),
     unseen: asset?.unseen?.length ?? 0, kind, picture: output, references, words, note,
     unused,
-    error: view.ui.refused,
-    tool: asset?.tool ? tool ? toolName(tool) : asset.tool : "",
     toolFields: tool?.fields,
-    shape: shapeOf(view, tools), from, progress,
-    duration: shown?.duration_ms ? clock(shown.duration_ms) : "",
+    progress,
+    duration: asset?.timeline ? clock(filmMs(store, asset)) : shown?.duration_ms ? clock(shown.duration_ms) : "",
     orbit: shown?.field === "video" && !shown.absent && orbitOf(shown) !== null,
-    plainNote: isPlainTextNode(asset),
-    attachedTo: view.ui.attachedTo,
+    more: !onItsWay && actionsOn(view, tools).length > 0,
+    plainNote: asset?.kind === "text" && !asset.tool,
     collapsed: Boolean(view.ui.collapsed && asset?.kind === "text"),
     entity: view.entity ? {
       kind: view.entity.kind, description: view.entity.description ?? "", slots: slotsOf(store, view.entity.links),

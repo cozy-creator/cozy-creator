@@ -24,10 +24,15 @@ pub enum DevTarget {
 
 pub const DEV_SOURCE: &str = "cozy-source.zip";
 pub const DEV_SOURCE_LIMIT: u64 = 64 << 20;
+/// What Cargo builds the workspace with. A checkout from before it has none.
+pub const DEV_BUILD_SETTINGS: &str = ".cargo/config.toml";
 
 /// The inputs to the two worker products. Web sources, model fixtures, local
 /// configuration, arbitrary documents and build output never belong in a ZIP.
 pub fn dev_source_file(name: &str) -> bool {
+    if name == DEV_BUILD_SETTINGS {
+        return true;
+    }
     if name.contains(['\\', ':']) || name.chars().any(char::is_control)
         || name.split('/').any(|p| p.is_empty() || p.starts_with('.') || p.ends_with(['.', ' '])
             || matches!(p, "target" | "node_modules" | "dist" | "__pycache__"))
@@ -36,7 +41,7 @@ pub fn dev_source_file(name: &str) -> bool {
     }
     if matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml"
         | "TOOLCHAIN-PINS.toml" | "kernel-pins.toml"
-        | "crates/cli/skills/cozy/SKILL.md" | "crates/engine/src/machine/update/dev-toolchain.sh"
+        | "crates/cli/skills/cozy/SKILL.md" | "crates/cozy-runtime/src/machine/update/dev-toolchain.sh"
         | "crates/project-mount/helper/LICENSE.securefs.md" | "crates/project-mount/helper/NOTICE.md"
         | "crates/project-mount/helper/manifest.json" | "crates/project-mount/helper/licenses/sources.json"
         | "crates/strassen-kernels/csrc/include/strassen_kernels_abi.h"
@@ -229,7 +234,7 @@ pub mod path {
     pub const OUTPUTS_SAVED: &str = "/v1/outputs/saved";
     /// `POST`: unlocks or initializes an encrypted worker vault scope (`project:<opaque_id>` or `scratch:<opaque_id>`).
     pub const VAULT_SCOPE_UNLOCK: &str = "/v1/vault-scopes/{scope}/unlock";
-    /// `POST`: locks an encrypted worker vault scope, flushing `journal.czvb1`, dropping SQLite, and zeroizing RAM keys.
+    /// `POST`: locks an encrypted worker vault scope, flushing `journal.sealed`, dropping SQLite, and zeroizing RAM keys.
     pub const VAULT_SCOPE_LOCK: &str = "/v1/vault-scopes/{scope}/lock";
     /// `GET` with `Range` and `If-Match`; `?index=&member=`.
     pub const OUTPUT: &str = "/v1/runs/{id}/outputs/{output}";
@@ -874,6 +879,11 @@ pub struct RunSpec {
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
+    /// The releases that its package's manifest lists as called, and those that they list in turn, as the caller knows them: with their
+    /// digests, and their cards where it holds them. A call that names no digest takes the one here, and one that names no release the first of
+    /// its package: those that some call names without a release stand first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Release>,
 }
 
 /// The caller's provider tokens, for models a run makes from a provider source.
@@ -904,10 +914,9 @@ pub struct Release {
     /// keeps (xs-196). Empty: none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub digest: String,
-    /// The release's install card from its controller, which holds it (cl-1127): `sha256:<hex>` of a JSON object written with `PUT
-    /// /v1/objects`, `{interface, python, pyproject, lock, wheels: [{url, sha256, name, length}], digest}`, each wheel (and each its
-    /// lock takes from a Hub index) written too. The machine installs from it and reads nothing of the release at its Hub. Empty:
-    /// it reads the Hub's install plan.
+    /// The release's install card from its controller, which holds it (cl-1127): `sha256:<hex>` of a `hub::release::Release` as JSON, written
+    /// with `PUT /v1/objects`, its `module.wasm` too. The machine checks it, installs from it and reads nothing of the release at its Hub.
+    /// Empty: it reads the Hub's install plan.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub card: String,
 }
@@ -1632,6 +1641,9 @@ pub struct ModelRef {
     /// It was chosen over its slot's default (a box's model, `--model`): rows naming no model, the default's, don't time it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub picked: bool,
+    /// Those of `components` that it doesn't have, as its header says: what's asked of it can't be made with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lacks: Vec<String>,
 }
 
 /// What a job makes, by the variables a function's time scales with: its function's own (`estimate.size`, cl-1286: `needs::Cost`),
@@ -2555,7 +2567,7 @@ pub struct Environment {
     pub package: String,
     pub release: String,
     pub entrypoints: Vec<String>,
-    /// The cozy-runtime installed in it.
+    /// The gpu-worker installed in it.
     pub runtime: String,
     /// What it holds now (as [`WarmItem::holds`]), in a warm set or not.
     pub level: String,
@@ -2959,6 +2971,7 @@ mod tests {
     #[test]
     fn dev_source_file_includes_strassen_kernels_spec_pins_cmake_and_headers() {
         for required in [
+            DEV_BUILD_SETTINGS,
             "crates/strassen-kernels/csrc/include/strassen_kernels_abi.h",
             "crates/strassen-kernels/UPSTREAM-PINS.toml",
             "crates/strassen-kernels/TOOLCHAIN-PINS.toml",
@@ -2979,5 +2992,6 @@ mod tests {
         }
         assert!(!dev_source_file("crates/strassen-kernels/target/debug/foo.rs"));
         assert!(!dev_source_file("web/app/package.json"));
+        assert!(!dev_source_file(".cargo/credentials.toml") && !dev_source_file("crates/api/.cargo/config.toml"));
     }
 }

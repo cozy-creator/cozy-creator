@@ -7,27 +7,34 @@ import { useMatch, useNavigate, useSearchParams } from "react-router-dom"
 import { ApiError } from "../api/client"
 import { lost } from "../api/outbox"
 import { isProjectRetired } from "../api/transport"
-import { canvasQuery, machinesQuery, projectQuery, projectViewQuery, toolsQuery } from "../api/queries"
+import { canvasQuery, machinesQuery, projectQuery, projectsQuery, projectViewQuery, toolsQuery } from "../api/queries"
 import { Unopened, useGone, useTo } from "../app/project"
+import { visits } from "../app/trail"
 import { useConnection } from "../app/Connection"
+import { useRewriterSetting } from "../panels/common"
 import { loadSelection, loadToolsShut, loadViewed, loadViewport, saveToolsShut } from "../app/view"
-import type { Canvas, Opened } from "../api/calcifer"
+import type { Canvas } from "../api/calcifer"
 import type { Project } from "../types"
-import { type Ask, asked, giveUp } from "../app/making"
-import { say } from "../ui/notes"
+import { type Ask, asked, askNew, type Come, giveUp } from "../app/making"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
+import { isAssistant } from "./assistant"
+import { AssistantButton, AssistantCard } from "./AssistantCard"
 import { AssetMenu } from "./AssetMenu"
+import { TakeActionPanel } from "./TakeActionPanel"
 import { CARD_WIDTH, CanvasStore, type ElementNode } from "./CanvasStore"
 import { CanvasStoreProvider, useCanvasStore, useElement } from "./context"
 import { TEXT_TOOL } from "./controls"
 import { focusedAssetPath } from "./focusedRename"
 import { HistoryControls } from "./HistoryControls"
+import { useBoardAside } from "./hooks/useBoardAside"
 import { useCanvasShortcuts } from "./hooks/useCanvasShortcuts"
 import { fitOver, useFocusCameraController } from "./hooks/useFocusCameraController"
 import { useFocusPrefetcher } from "./hooks/useFocusPrefetcher"
 import { ACCEPT, useProjectDropHandler } from "./hooks/useProjectDropHandler"
 import { useViewportPersistence } from "./hooks/useViewportPersistence"
 import { Placer } from "./place"
+import { seen } from "./room"
 import { Dots, Sheet } from "./Sheet"
 import { bandOf, madeHere } from "./shown"
 import { isControl, pressBeganOutside } from "../ui/press"
@@ -106,7 +113,7 @@ function ProjectSync({ id }: { id: string }) {
     if (stateError instanceof ApiError && stateError.status === 404) void queries.invalidateQueries({ queryKey: ["projects"] })
   }, [stateError, queries])
   useEffect(() => {
-    if (canvasError && !lost(canvasError) && !isProjectRetired(canvasError)) say("Couldn't load where the boxes are", canvasError)
+    if (canvasError && !lost(canvasError) && !isProjectRetired(canvasError)) here("Couldn't load where the boxes are", canvasError)
   }, [canvasError])
   useEffect(() => {
     const controller = new AbortController()
@@ -161,6 +168,8 @@ function useMachines(store: CanvasStore, pinned: string[]) {
     if (names.length) store.machineUp()
     return unbind
   }, [store, key])
+  const rewriter = useRewriterSetting()
+  useEffect(() => store.setRewriter(rewriter), [store, rewriter])
   return isPending ? null : names
 }
 
@@ -178,28 +187,43 @@ function Addressed({
   name,
   enter,
   leave,
+  missing,
   pendingRenameTo,
 }: {
   name: string
   enter: (name: string) => void
   leave: () => void
+  missing: () => void
   pendingRenameTo: { current: string | null }
 }) {
   const store = useCanvasStore()
-  const there = Boolean(useElement(name))
+  const navigate = useNavigate()
+  const to = useTo()
+  const view = useElement(name)
+  const there = Boolean(view)
+  const its = isAssistant(view?.asset)
   const names = useSignal(store.names)
-  // biome-ignore lint/correctness/useExhaustiveDependencies: names tells it the project has been read
+  const open = useRef<string | undefined>(undefined)
+  const visit = useSignal(visits)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: names tells it the project has been read, and visit that it was left and gone back to
   useEffect(() => {
-    if (there) {
+    if (its) {
+      // The assistant is no box: its chat opens instead.
+      store.openAssistant(true)
+      navigate(to(), { replace: true })
+    } else if (there) {
       if (pendingRenameTo.current === name) pendingRenameTo.current = null
+      open.current = name
       enter(name)
     } else if (store.hasRead) {
       // Wait only while an active in-Focus rename just navigated to `pendingRenameTo.current`.
       const pendingTo = pendingRenameTo.current
       if (pendingTo && store.focusedName.get() === pendingTo && Boolean(store.get(pendingTo))) return
-      leave()
+      // Gone while it was open, or before it was gone to.
+      if (open.current === name) leave()
+      else missing()
     }
-  }, [there, name, names, store, enter, leave, pendingRenameTo])
+  }, [there, its, name, visit, names, store, enter, leave, missing, pendingRenameTo, navigate, to])
   return null
 }
 
@@ -252,19 +276,27 @@ function BackToContent({ onFit }: { onFit: () => void }) {
   )
 }
 
-/** One line, and it does what it says when clicked too. At `/`, with no project open, what to do instead (cl-980). */
+/** One line, and it does what it says when clicked too. With no project open, what to do instead (cl-980). */
 function Empty({ choose }: { choose: () => void }) {
   const store = useCanvasStore()
   useSignal(store.names)
   const empty = useNodesValue((nodes) => nodes.length === 0)
-  const home = useMatch({ path: "/", end: true })
   const making = useSignal(asked)
+  const { client } = useConnection()
+  const { data, isPending } = useQuery(projectsQuery(client))
   if (!empty || (store.projectId && !store.hasRead) || !store.empty) return null
-  if (home && !store.projectId) return making ? null : <div className="empty-canvas"><p className="home-line">No project is open. Pick one above, or press + to start one.</p></div>
+  if (!store.projectId) return making || isPending ? null : (
+    <div className="empty-canvas">
+      {/* Kept from the window, where a click beside a new project puts it away. */}
+      <button type="button" className="home-line" onClick={(event) => { event.stopPropagation(); askNew() }}>
+        {data?.projects.length === 0 ? "Start your first project" : "Start a new project"}
+      </button>
+    </div>
+  )
   return (
     <div className="empty-canvas">
       <button type="button" onClick={choose}>
-        Drop a file here
+        Drop pictures, videos or sounds here
       </button>
     </div>
   )
@@ -274,10 +306,12 @@ type CanvasProps = {
   projectId: string | null
   active: boolean
   history: HTMLElement | null
+  /** Where in the header the assistant's button stands. */
+  assistant: HTMLElement | null
   onAdopt: (id: string, code: string) => void
 }
 
-const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: CanvasProps) {
+const Canvas = memo(function Canvas({ projectId, active, history, assistant, onAdopt }: CanvasProps) {
   const { client, queries, stream, outbox, canvases, keepCanvas } = useConnection()
   const flow = useBoard()
   const navigate = useNavigate()
@@ -304,7 +338,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
   const creating = useRef<Ask | null>(null)
   const [placer] = useState(() => new Placer(store, client, {
     adopt: (id, code) => adopt.current(id, code),
-    create: () => new Promise<Opened>((resolve, reject) => {
+    create: () => new Promise<Come>((resolve, reject) => {
       giveUp()
       const ask: Ask = { by: "drop", resolve, reject }
       creating.current = ask
@@ -346,14 +380,14 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
   useMachines(store, read?.machines ?? [])
   const unread = gone ? { gone } : error && !isProjectRetired(error) && !(read && lost(error)) ? { error } : null
   const readable = unread ? null : projectId
+  useBoardAside(store, flow, camera.homing, persistence.settled && Boolean(readable))
   const comparing = Boolean(active && readable && read && wantsCompare)
   const { data: listed } = useQuery(toolsQuery(client, "", readable))
 
   // The middle of what's visible: the canvas between whatever floats over it.
   const visibleCentre = useCallback(() => {
     const box = stage.current!.getBoundingClientRect()
-    const left = document.querySelector(".tools")?.getBoundingClientRect().right ?? box.left
-    const right = document.querySelector(".drawer")?.getBoundingClientRect().left ?? box.right
+    const { left, right } = seen()
     return flow.screenToWorld({ x: (left + right) / 2, y: box.top + box.height / 2 })
   }, [flow])
 
@@ -456,6 +490,9 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
 
   return (
     <CanvasStoreProvider value={store}>
+      {readable && <AssistantButton slot={assistant} />}
+      {/* In Focus too, till its left column holds the talk (cl-1927). */}
+      {readable && <AssistantCard project={readable} />}
       <ToolPanel
         project={readable}
         shut={shut}
@@ -500,7 +537,6 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
             onPaneDoubleClick={paneDoubleClicked}
             onNodeContextMenu={nodeMenu}
             onDragStart={drops.nodeDragStart}
-            onDrag={drops.nodeDrag}
             onDragStop={drops.nodeDragStop}
             onDragCancel={drops.dragCancel}
           >
@@ -513,7 +549,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       </div>
       {active && focusedName && (
         <Suspense fallback={null}>
-          <FocusedViewport name={focusedName} dropping={dropping} veil={drops.veil} onClose={camera.leaveHere} onCopyVersion={(file, x, y) => {
+          <FocusedViewport name={focusedName} dropping={dropping} veil={drops.veil} ways={camera} onClose={camera.leaveHere} onCopyVersion={(file, x, y) => {
             camera.leaveHere()
             cancelAnimationFrame(copyVersionRaf.current)
             copyVersionRaf.current = requestAnimationFrame(() => {
@@ -523,8 +559,9 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
           }} />
         </Suspense>
       )}
-      {opened && <Addressed name={opened} enter={camera.enterAddressed} leave={camera.leaveHere} pendingRenameTo={camera.pendingRenameTo} />}
+      {opened && <Addressed name={opened} enter={camera.enterAddressed} leave={camera.leaveHere} missing={camera.missing} pendingRenameTo={camera.pendingRenameTo} />}
       {active && <AssetMenu />}
+      {active && <TakeActionPanel />}
       {comparing && readable && read?.assets && (
         <Suspense fallback={null}>
           <CompareTakes project={readable} assets={read.assets} />

@@ -12,6 +12,8 @@ const PARAM_ORDER: Readonly<Record<string, number>> = {
   duration_s: 0,
   duration: 1,
   aspect_ratio: 2,
+  megapixels: 2,
+  keep_size: 2,
   edit: 3,
   generate_audio: 4,
   hear_source_audio: 5,
@@ -60,6 +62,13 @@ function formatParamLabel(key: string, value: unknown, field?: ToolField): strin
   }
   if (key === "aspect_ratio" && typeof value === "string") {
     return value.trim()
+  }
+  if (key === "megapixels" && typeof value === "number") {
+    // 3840 × 2160 are 7.91, which everybody calls 8.
+    return `${Math.abs(value - Math.round(value)) < 0.1 ? Math.round(value) : formatNumber(value)} MP`
+  }
+  if (key === "keep_size" && typeof value === "boolean") {
+    return value ? "Same size as the original" : "Another size than the original"
   }
 
   const name = field?.label ?? fieldWords(key)
@@ -111,6 +120,23 @@ export function madeAsWritten(fields: readonly ToolField[], values: Readonly<Rec
   ].filter(Boolean).join(", ")
 }
 
+/** How long a video is asked to be, and by whom: set on its line, read out of its words (`chosen`), or its tool's own where nobody reads
+ *  them (`asWritten`). None: they aren't read yet. */
+export function lengthAsked(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>, chosen: unknown, asWritten: boolean): { field: ToolField; seconds?: number; by?: "set" | "words" | "tool" } | undefined {
+  const field = fields.find((held) => LENGTH.test(held.field) && held.type === "number")
+  if (!field) return undefined
+  const { [field.field]: set } = values
+  if (typeof set === "number") return { field, seconds: set, by: "set" }
+  // An edit is as long as its clip.
+  if (field.hidden && !isHiddenInferableField(field)) return undefined
+  const read = isPlainObject(chosen) ? chosen[field.field] : undefined
+  if (typeof read === "number" && !asWritten) return { field, seconds: read, by: "words" }
+  return typeof field.default === "number" && (asWritten || !isHiddenInferableField(field)) ? { field, seconds: field.default, by: "tool" } : { field }
+}
+
+/** Whether `name` is a video's length, which its line in Focus has. */
+export const isLength = (name: string) => LENGTH.test(name)
+
 /** The length in seconds that the box's time is reckoned for while Qwen4 hasn't chosen one; undefined once it has, or somebody else did. */
 export function lengthNotChosen(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>, chosen: unknown): number | undefined {
   const name = fields.find((field) => LENGTH.test(field.field) && isHiddenInferableField(field))?.field
@@ -139,6 +165,8 @@ export function formatInferredParamChips(
     const value = params[key]
     if (value === undefined || value === null) continue
     const field = byName.get(key)
+    // As large as the original says it all.
+    if (key === "megapixels" && params.keep_size === true) continue
     // On tools where source audio defaults to off (e.g. minimax-h3/generate), omit redundant
     // `hear_source_audio: false` when `generate_audio` already conveys the audio state.
     if (key === "hear_source_audio" && value === false && field?.default !== true && hasGenerateAudio) {

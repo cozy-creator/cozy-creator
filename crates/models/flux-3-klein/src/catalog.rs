@@ -6,7 +6,7 @@ use cozy_plugin_spec::{
     AspectRatio, AssetEntry, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec,
     NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind,
     PackageAssetBundle, PromptForm, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec,
-    RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
+    RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WorkflowSpec, entrypoint_spec,
 };
 use serde_json::Value;
 
@@ -22,8 +22,9 @@ const KLEIN_REGIONS_TYPE_JSON: &str = "{\"union\":[\"null\",{\"list\":{\"fields\
 pub struct GenerateInput {
     #[cozy(staged_media(image), max_items = 10, default, type_json = KLEIN_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
+    #[cozy(inferable)]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(gt = 0.0, inferable, extra_json = "{\"max\":4}", type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
     #[cozy(default)]
@@ -38,6 +39,8 @@ pub struct GenerateInput {
     pub negative_prompt: Option<String>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
+    #[cozy(default = false, hidden, inferable, extra_json = crate::shared::keep_size_json!(4, 4096, 16))]
+    pub keep_size: bool,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -45,8 +48,9 @@ pub struct GenerateInput {
 pub struct GenerateTurboInput {
     #[cozy(staged_media(image), max_items = 10, default, type_json = KLEIN_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
+    #[cozy(inferable)]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(gt = 0.0, inferable, extra_json = "{\"max\":4}", type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
     #[cozy(default)]
@@ -57,6 +61,8 @@ pub struct GenerateTurboInput {
     pub regions: Option<Vec<Value>>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
+    #[cozy(default = false, hidden, inferable, extra_json = crate::shared::keep_size_json!(4, 4096, 16))]
+    pub keep_size: bool,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -66,9 +72,9 @@ pub struct ImageInput {
     pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
+    #[cozy(inferable, extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(choices(1, 2, 4), default = 4)]
+    #[cozy(choices(1, 2, 4), default = 4, inferable)]
     pub megapixels: i64,
     pub seed: Option<u64>,
     #[cozy(default, hidden)]
@@ -77,6 +83,8 @@ pub struct ImageInput {
     pub regions: Option<Vec<Value>>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
+    #[cozy(default = false, hidden, inferable, extra_json = crate::shared::keep_size_json!(4, 4096, 16))]
+    pub keep_size: bool,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -205,6 +213,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_step_yieldable(true)
         .with_tool("Upscale", "image")
+        .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Upscale", "image", &["image"], "Makes this picture larger and sharper") }])
         .with_role(ToolRole::Upscale)
         .with_result_json(IMAGE_RESULT_JSON),
 ];

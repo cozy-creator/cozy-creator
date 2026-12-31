@@ -1,7 +1,7 @@
 //! Shared quantization planning: scheme specifications, default GGML exclusions, `fnmatch`-style
 //! glob matching (with `[...]` character classes), and checkpoint tensor selection (`cr-378` RT-10).
 //!
-//! Both `cozy-runtime` (`cozy model quantize`) and `tfs quantize` call into this module so there
+//! Both `gpu-worker` (`cozy model quantize`) and `tfs quantize` call into this module so there
 //! is one single source of truth for scheme parsing, default excludes, glob matching, and tensor
 //! selection.
 

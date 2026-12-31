@@ -17,7 +17,7 @@ use platform::{durable, paths::Home};
 use api::{
     calcifer::On,
     error::{Error, Kind},
-    calcifer::project::Unheld,
+    calcifer::project::{Unheld, UpscaleFailed},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -302,6 +302,37 @@ pub(crate) struct OfShot {
     pub asked: String,
 }
 
+/// A version that is an upscale of one take of its box (cl-1912): the same picture or clip, larger. It lies among `Asset::films`, is on no list
+/// of takes, and goes where its take goes. Which of them stands for its take is on the take (`Version::picks`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct UpscaleOf {
+    /// The take's id.
+    pub take: String,
+    /// `2K`, and the how manieth of that size it is: a person tells them apart by both. Given once its file is measured, and never again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub size: String,
+    #[serde(default)]
+    pub nth: u32,
+}
+
+/// What a take says of its upscales, in its `metadata`: whose `id` is picked, and the highest `nth` it ever gave of each size.
+pub(crate) const UPSCALE: &str = "upscale";
+const UPSCALES_GIVEN: &str = "upscales_given";
+
+/// What a take's `metadata` says as `UPSCALE` with `id` picked.
+pub(crate) fn picking(id: &str) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::from_iter([("id".to_owned(), id.into())])
+}
+
+/// What a person calls a picture or video of this size.
+fn size_called(width: u64, height: u64) -> String {
+    match width.max(height) {
+        long @ 2900.. => format!("{}K", (long + 512) / 1024),
+        2000.. => "2K".into(),
+        _ => format!("{}p", width.min(height)),
+    }
+}
+
 /// What a shot says, but for how long it is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MadeFor {
@@ -378,6 +409,9 @@ pub(crate) struct Version {
     /// It's the film of a shot of its box's timeline, no take of the box itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of_shot: Option<OfShot>,
+    /// It's an upscale of a take of its box, no take itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upscale_of: Option<UpscaleOf>,
     /// The last run that made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
@@ -412,6 +446,9 @@ pub(crate) struct Version {
     /// The actual structured generation request, retained independently of its run's history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The tool it was asked with in place of its box's own (`Runs::with`); `fields` are that one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<String>,
     /// Auto-routing provenance when this version was generated via `cozy/auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<api::calcifer::project::AutoRouteProvenance>,
@@ -424,12 +461,36 @@ pub(crate) struct Version {
     /// Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted_references: Vec<String>,
+    /// All that its function was asked with: its words as they were sent, each file by its hash, and every setting. Private as its words are.
+    /// None for a chat's answer: that would be the whole conversation again (`turn`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<serde_json::Map<String, serde_json::Value>>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,
 }
 
 impl Version {
+    /// The film of a shot, or an upscale: what its box made, and no take of the box.
+    pub(crate) fn is_beside(&self) -> bool {
+        self.of_shot.is_some() || self.upscale_of.is_some()
+    }
+
+    /// In a copy, whose versions have other `ids`: the take it's an upscale of, and the upscale it picks.
+    pub(crate) fn beside_as(&mut self, ids: &BTreeMap<String, String>) {
+        if let Some(of) = &mut self.upscale_of && let Some(id) = ids.get(&of.take) {
+            of.take.clone_from(id);
+        }
+        if let Some(id) = self.picks().and_then(|id| ids.get(id)).cloned() {
+            self.metadata.insert(UPSCALE.into(), picking(&id));
+        }
+    }
+
+    /// The id of the upscale picked to stand for this take.
+    pub(crate) fn picks(&self) -> Option<&str> {
+        self.metadata.get(UPSCALE)?.get("id")?.as_str()
+    }
+
     /// Whether this version records a failed run rather than a landed output.
     pub(crate) fn is_failed(&self) -> bool {
         self.failure.is_some()
@@ -437,8 +498,15 @@ impl Version {
 
     /// Every file it needs: its own, and a chat's turn's.
     pub(crate) fn kept(&self) -> impl Iterator<Item = &String> {
-        self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::kept))
+        self.made().chain(self.seen())
     }
+
+    /// Those that are its own.
+    pub(crate) fn made(&self) -> impl Iterator<Item = &String> { self.files.values() }
+
+    /// Those that its chat was shown or looked at. Where they're from decides about them: one that's deleted for good goes, whatever chat saw it (cl-1967).
+    /// One that came from nowhere else stays with the chat.
+    pub(crate) fn seen(&self) -> impl Iterator<Item = &String> { self.turn.iter().flat_map(super::chat::Turn::kept) }
 
     /// Whether it's a chat's answer, which the chat can go on from: one that failed partway too, with the words it had got to.
     pub(crate) fn answers(&self) -> bool {
@@ -567,13 +635,17 @@ pub(crate) struct Asset {
     /// Versions set aside: off the list, on record until `reclaim`, each number still given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discarded: Vec<Version>,
-    /// The films of its timeline's shots, also of shots its plan no longer has. Kept with its versions, and on none of their lists.
+    /// The films of its timeline's shots, also of shots its plan no longer has, and its takes' upscales. Kept with its versions, and on none
+    /// of their lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub films: Vec<Version>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tried: Option<Tried>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Failed>,
+    /// The upscale of a take, by the take's id, whose last try failed: kept until that take is upscaled again, as nothing of the box failed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upscales_failed: BTreeMap<String, UpscaleFailed>,
     /// When a delete set it aside: Undo brings it back until the window ends, then its files leave the project (cl-919, `purge`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_ms: Option<i64>,
@@ -694,13 +766,20 @@ impl Asset {
 
     /// Its versions and those discarded: what the box itself had made.
     pub(crate) fn own_takes(&self) -> impl Iterator<Item = &Version> {
-        self.versions.iter().chain(self.discarded.iter().filter(|take| take.of_shot.is_none()))
+        self.versions.iter().chain(self.discarded.iter().filter(|take| !take.is_beside()))
     }
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
     pub(crate) fn files(&self) -> impl Iterator<Item = &String> {
-        self.on_record().flat_map(Version::kept).chain(&self.held).chain(&self.held_media)
+        self.made().chain(self.seen())
     }
+
+    /// Those but what its chat saw.
+    pub(crate) fn made(&self) -> impl Iterator<Item = &String> {
+        self.on_record().flat_map(Version::made).chain(&self.held).chain(&self.held_media)
+    }
+
+    pub(crate) fn seen(&self) -> impl Iterator<Item = &String> { self.on_record().flat_map(Version::seen) }
 
     /// A delete set it aside and its undo window ended by `now`: nothing brings it back.
     pub(crate) fn lapsed(&self, now: i64) -> bool {
@@ -730,6 +809,11 @@ impl Asset {
         }
     }
 
+    /// A take's upscale with this `id`, listed or set aside.
+    pub(crate) fn upscale(&self, id: &str) -> Option<&Version> {
+        self.films.iter().chain(&self.discarded).find(|version| version.id == id && version.upscale_of.is_some())
+    }
+
     /// The version with this `id`.
     pub(crate) fn by_id(&self, id: &str) -> Option<&Version> {
         self.versions.iter().find(|version| version.id == id)
@@ -740,7 +824,7 @@ impl Asset {
         if version.id.is_empty() {
             version.id = self.version(version.number).filter(|held| !held.id.is_empty()).map_or_else(super::new_key, |held| held.id.clone());
         }
-        if version.of_shot.is_some() {
+        if version.is_beside() {
             self.films.retain(|held| held.number != version.number);
             self.films.push(version);
             return self.films.sort_by_key(|film| film.number);
@@ -772,6 +856,88 @@ impl Asset {
         self.keep_texts(texts);
     }
 
+    /// The takes on record, those this Cozy can't read too.
+    fn takes(&self) -> BTreeSet<&str> {
+        self.own_takes().map(|take| take.id.as_str()).chain(self.unread.iter().map(|unread| unread.id.as_str())).collect()
+    }
+
+    /// Whether it has an upscale whose take is on no record of it any more: deleted for good here or on another computer. One of a deleted box, or
+    /// on a row of its own for the purge, goes with that.
+    fn is_left_alone(&self) -> bool {
+        let of = |version: &Version| version.upscale_of.as_ref().map(|of| of.take.clone());
+        if self.deleted_ms.is_some() { return false }
+        let mut upscales = self.films.iter().chain(&self.discarded).filter_map(of).peekable();
+        upscales.peek().is_some() && { let takes = self.takes(); upscales.any(|take| !takes.contains(take.as_str())) }
+    }
+
+    fn left_alone(&mut self) -> Vec<Version> {
+        if !self.is_left_alone() { return vec![] }
+        let takes: BTreeSet<String> = self.takes().into_iter().map(str::to_owned).collect();
+        let alone = |version: &mut Version| version.upscale_of.as_ref().is_some_and(|of| !takes.contains(&of.take));
+        self.films.extract_if(.., alone).chain(self.discarded.extract_if(.., alone)).collect()
+    }
+
+    /// The upscale that stands for `take`: the one picked, while it's there. None: the original does.
+    pub(crate) fn picked(&self, take: &Version) -> Option<&Version> {
+        let id = take.picks()?;
+        self.films.iter().find(|film| film.id == id && film.upscale_of.as_ref().is_some_and(|of| of.take == take.id))
+    }
+
+    /// Every upscale on record by its id, with its size and which of that size it is, as measured in `files`. In the order they were asked for;
+    /// two computers can each have made the first, and then both say the same of which is the second.
+    fn named_upscales(&self, files: &BTreeMap<String, File>) -> Vec<(String, UpscaleOf)> {
+        let upscales = self.films.iter().chain(&self.discarded).filter_map(|version| Some((version, version.upscale_of.clone()?)));
+        let mut all: Vec<_> = upscales
+            .map(|(version, mut of)| {
+                if of.size.is_empty() && let Some(file) = version.main().and_then(|main| files.get(main)).filter(|file| file.width > 0) {
+                    of.size = size_called(file.width, file.height);
+                }
+                (version, of)
+            })
+            .filter(|(_, of)| !of.size.is_empty())
+            .collect();
+        all.sort_by_key(|(version, of)| (of.take.clone(), of.size.clone(), of.nth.wrapping_sub(1), version.created_at_ms, version.id.clone()));
+        let mut last: Option<(String, String, u32)> = None;
+        let mut named = vec![];
+        for (version, mut of) in all {
+            let before = last.as_ref().filter(|(take, size, _)| *take == of.take && *size == of.size).map_or(0, |(_, _, nth)| *nth);
+            if of.nth == 0 {
+                of.nth = before.max(self.given(&of)) + 1;
+            }
+            of.nth = of.nth.max(before + 1);
+            last = Some((of.take.clone(), of.size.clone(), of.nth));
+            named.push((version.id.clone(), of));
+        }
+        named
+    }
+
+    /// The highest that was ever given of this take and size.
+    fn given(&self, of: &UpscaleOf) -> u32 {
+        let take = self.own_takes().find(|take| take.id == of.take);
+        take.and_then(|take| take.metadata.get(UPSCALES_GIVEN)?.get(&of.size)?.as_u64()).and_then(|nth| u32::try_from(nth).ok()).unwrap_or(0)
+    }
+
+    fn name_upscales(&mut self, files: &BTreeMap<String, File>) {
+        for (id, of) in self.named_upscales(files) {
+            if self.given(&of) < of.nth && let Some(take) = self.versions.iter_mut().chain(&mut self.discarded).find(|take| take.id == of.take) {
+                take.metadata.entry(UPSCALES_GIVEN.into()).or_default().insert(of.size.clone(), of.nth.into());
+            }
+            if let Some(version) = self.films.iter_mut().chain(&mut self.discarded).find(|version| version.id == id) {
+                version.upscale_of = Some(of);
+            }
+        }
+    }
+
+    /// `take`'s upscales that are listed, each with its size and which of that size it is, in the order they were made. One not measured yet has
+    /// neither.
+    pub(crate) fn upscales(&self, take: &Version, files: &BTreeMap<String, File>) -> Vec<(&Version, UpscaleOf)> {
+        let named: BTreeMap<String, UpscaleOf> = self.named_upscales(files).into_iter().collect();
+        let of = |film: &Version| film.upscale_of.clone().filter(|of| of.take == take.id);
+        let mut all: Vec<_> = self.films.iter().filter_map(|film| Some((film, named.get(&film.id).cloned().filter(|of| of.take == take.id).or_else(|| of(film))?))).collect();
+        all.sort_by_key(|(film, _)| (film.created_at_ms, film.id.clone()));
+        all
+    }
+
     /// Version `number` off the list and on record.
     pub(crate) fn discard(&mut self, number: u32) {
         if let Some(at) = self.films.iter().position(|film| film.number == number) {
@@ -789,7 +955,7 @@ impl Asset {
     pub(crate) fn undiscard(&mut self, number: u32) {
         if let Some(at) = self.discarded.iter().position(|version| version.number == number) {
             let version = self.discarded.remove(at);
-            if version.of_shot.is_some() { return self.films.push(version) }
+            if version.is_beside() { return self.films.push(version) }
             self.versions.push(version);
             self.versions.sort_by_key(|version| version.number);
         }
@@ -818,6 +984,9 @@ pub(crate) struct Lock {
     /// What each tool outputs, `image`, `video` or `audio`, as its interface last said, for what `defaults` fill before it has a version.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub makes: BTreeMap<String, String>,
+    /// What each package of others declares of its boxes' words, by the name a box holds it by (`api::workflow`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflows: BTreeMap<String, api::workflow::Workflows>,
     /// Each published release the project ran, `org/pkg@release <hub>`, and its digest at its first run (xs-196): every later run of it
     /// installs exactly those files, on any computer the project goes to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -853,7 +1022,7 @@ impl RunFile {
 
 impl Default for Lock {
     fn default() -> Self {
-        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: OnItsWay::default(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
+        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: OnItsWay::default(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), workflows: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
     }
 }
 
@@ -1069,6 +1238,13 @@ fn mended(was: &Value) -> Option<Pending> {
     Pending::deserialize(&read).ok()
 }
 
+impl Take {
+    /// The id of the take that it's to be an upscale of.
+    pub(crate) fn upscales(&self) -> Option<&str> {
+        self.with.as_ref()?.of.as_deref()
+    }
+}
+
 impl Pending {
     /// The job it is of, under the key `key` it is sent with.
     pub(crate) fn job_of<'a>(&'a self, key: &'a str) -> &'a str {
@@ -1199,6 +1375,12 @@ pub(crate) struct Take {
     /// The destination of a generated Character take, independent of later edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// Another tool than its box's own makes it (`Runs::with`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<api::calcifer::project::With>,
+    /// The draft it's made of (`Runs::draft`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<super::draft_takes::Drafted>,
     /// One shot of its box's timeline alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_shot: Option<String>,
@@ -1259,7 +1441,7 @@ impl Lock {
             others.any(|(number, id)| number == version.number && *id != version.id)
         });
         match version.number == 0 || taken && !version.id.is_empty() {
-            true if version.of_shot.is_some() => self.asset(name).map_or(FILMS, Asset::last_film) + 1,
+            true if version.is_beside() => self.asset(name).map_or(FILMS, Asset::last_film) + 1,
             true => self.number(name, kind),
             false => version.number,
         }
@@ -1437,7 +1619,7 @@ impl Lock {
         // Listed already, as Cozy stopped before the walk had noted it: the same take, by the number it got.
         let listed = held.on_record().find(|other| other.id == version.id).map(|other| other.number);
         let taken = held.on_record().any(|other| other.number == version.number);
-        let film = version.of_shot.is_some();
+        let film = version.is_beside();
         let next = || if film { held.last_film() + 1 } else { held.last_number() + 1 };
         let number = listed.unwrap_or_else(|| if version.number == 0 || taken { next() } else { version.number });
         if !film { held.numbered = held.numbered.max(number); }
@@ -1527,6 +1709,28 @@ impl Lock {
         self.assets.insert(row, gone);
     }
 
+    /// Whether an upscale has outlived its take (`Asset::is_left_alone`).
+    pub(crate) fn has_left_alone(&self) -> bool {
+        self.assets.values().any(Asset::is_left_alone)
+    }
+
+    /// Run with every change of the lock (`update_lock`). What's been measured since gives the upscales their size and number, as a file is
+    /// measured before or after its version is listed. One that has outlived its take, however that came about, goes to a row of its own, and
+    /// the purge takes it with its file.
+    pub(crate) fn settle_upscales(&mut self) {
+        let alone: Vec<Version> = self.assets.values_mut().flat_map(Asset::left_alone).collect();
+        if !alone.is_empty() {
+            let row = self.free_row("");
+            self.assets.insert(row, Asset { deleted_ms: Some(super::now_ms() - super::purge::window_ms() - 1), films: alone, ..Asset::default() });
+        }
+        for held in self.assets.values_mut().filter(|held| !held.upscales_failed.is_empty()) {
+            let takes: BTreeSet<String> = held.takes().into_iter().map(str::to_owned).collect();
+            held.upscales_failed.retain(|take, _| takes.contains(take));
+        }
+        let files = &self.files;
+        self.assets.values_mut().filter(|held| held.films.iter().any(|film| film.upscale_of.is_some())).for_each(|held| held.name_upscales(files));
+    }
+
     /// A free key for a row set aside of what went by `key`.
     fn free_row(&self, key: &str) -> String {
         (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key")
@@ -1611,7 +1815,8 @@ struct Shared {
     writing: Used<Option<rusqlite::Connection>>,
     /// Held while a file is kept and while files are deleted, so one isn't deleted between.
     collecting: Mutex<()>,
-    /// What `project.db` holds, read once and kept as each commit leaves it. Held only to look at or swap, never through a wait on SQLite.
+    /// What `project.db` holds, read once and kept as each commit leaves it. Held only to look at or swap, never through a wait on SQLite or the
+    /// disk.
     held: Used<Option<Held>>,
     /// A connection that only reads: what `held` doesn't keep, and whether another connection committed. In WAL a read waits on no writer.
     reading: Used<Option<rusqlite::Connection>>,
@@ -1668,6 +1873,27 @@ impl Shared {
             if moved >= pages || moved <= before { return Ok(()); }
             before = moved;
         }
+    }
+}
+
+/// A save that waits for the disk (`Folder::stuck`).
+#[cfg(test)]
+pub(crate) struct Stuck {
+    go: Option<std::sync::mpsc::Sender<()>>,
+    save: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl Stuck {
+    pub(crate) fn waits(&self) -> bool { !self.save.as_ref().expect("until it's dropped").is_finished() }
+}
+
+#[cfg(test)]
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        drop(self.go.take());
+        let saved = self.save.take().expect("once").join();
+        if !std::thread::panicking() { saved.unwrap(); }
     }
 }
 
@@ -1948,6 +2174,9 @@ struct Held {
     /// Acts that changed what a read shows and nothing project.db keeps (a file here, what's measured on its row): with each, the revision
     /// moves too, or a read worked out once per revision would go on showing what was.
     shown: u64,
+    /// An act's commit is under way, which a busy disk can hold for minutes (cl-1906): reads take `stored` as it is until the act swaps in what it
+    /// wrote, and don't read its commit from the database first.
+    committing: bool,
 }
 
 /// Each project folder some `Folder` names now, by its canonical path: one `Shared` while any does.
@@ -2041,7 +2270,7 @@ fn acting(id: usize) -> Option<Rc<Acting>> {
 
 /// One of a project's parts, as an act reads and writes it.
 macro_rules! part {
-    ($read:ident, $write:ident, $field:ident, $ty:ty) => {
+    ($read:ident, $write:ident, $field:ident, $ty:ty, $beside:literal) => {
         #[allow(dead_code)]
         fn $read<R>(&self, f: impl FnOnce(&$ty) -> R) -> Result<R, Error> {
             if let Some(act) = acting(self.id()) {
@@ -2053,11 +2282,11 @@ macro_rules! part {
         }
 
         fn $write<R>(&self, f: impl FnOnce(&mut $ty) -> Result<R, Error>) -> Result<R, Error> {
-            self.act(|| {
+            self.acted(|| {
                 let act = acting(self.id()).expect("in its act");
                 let mut held = act.$field.borrow_mut();
                 f(held.get_or_insert_with(|| (*act.base.$field).clone()))
-            })
+            }, true, $beside)
         }
     };
 }
@@ -2438,8 +2667,13 @@ impl Folder {
     }
 
     /// What's held of `project.db`, read now if it wasn't or another connection wrote it, `files/` filled in again if it moved. It
-    /// waits on no writer: a commit holds this only to swap in what it wrote (cl-837).
+    /// waits on no writer and no disk: a commit holds this only to swap in what it wrote (cl-837, cl-1906).
     fn held(&self) -> Result<UsedGuard<'_, Option<Held>>, Error> {
+        self.held_from(None)
+    }
+
+    /// `held`, read from its `document` if it was from rows that another build wrote.
+    fn held_from(&self, document: Option<&Arc<super::crdt::Document>>) -> Result<UsedGuard<'_, Option<Held>>, Error> {
         if !self.db().is_file() { return Err(Self::not_a_project(&self.dir)); }
         let mut held = self.shared.held.lock();
         let mut reading = self.shared.reading.lock();
@@ -2451,8 +2685,8 @@ impl Folder {
                 none.insert(conn)
             }
         };
-        if held.as_ref().is_none_or(|held| db::data_version(conn) != held.seen) {
-            let (seen, mut stored) = db::read(conn, &self.db())?;
+        if held.as_ref().is_none_or(|held| !held.committing && (document.is_some() && held.stored.borrowed || db::data_version(conn) != held.seen)) {
+            let (seen, mut stored) = db::read(conn, &self.db(), document)?;
             // At the heads it was at, its document is the one already decoded: only its log was folded in, or a row beside it written.
             if stored.crdt.is_none() {
                 stored.crdt = held.as_ref().and_then(|held| held.stored.crdt.clone()).filter(|doc| same_heads(&doc.heads(), &stored.heads));
@@ -2461,7 +2695,7 @@ impl Folder {
             self.fill(Arc::make_mut(&mut stored.lock), &stored.measured);
             let loads = held.as_ref().map_or(0, |held| held.loads + 1);
             stored.seq = self.onward(stored.seq);
-            *held = Some(Held { seen, loads, stored, files, shown: 0 });
+            *held = Some(Held { seen, loads, stored, files, shown: 0, committing: false });
         }
         drop(reading);
         let now = super::stamp(&self.dir.join(FILES));
@@ -2514,27 +2748,40 @@ impl Folder {
     /// `change` as one transaction: every write it makes to this project, its history entry and its request's key commit together, or
     /// nothing does. Inside another act of this project, it is part of that one.
     pub(crate) fn act<R>(&self, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
-        self.acted(change, true)
+        self.acted(change, true, false)
     }
 
-    /// `act`, waiting for the disk only if `synced`.
-    fn acted<R>(&self, change: impl FnOnce() -> Result<R, Error>, synced: bool) -> Result<R, Error> {
+    /// `act` that changes only what's beside the document, as the walk: it never reads that, which takes seconds in a large project.
+    pub(super) fn act_beside<R>(&self, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+        self.acted(change, true, true)
+    }
+
+    /// `act`, or `act_beside`, waiting for the disk only if `synced`.
+    fn acted<R>(&self, change: impl FnOnce() -> Result<R, Error>, synced: bool, beside: bool) -> Result<R, Error> {
         let id = self.id();
         if acting(id).is_some() {
             return change();
         }
-        crate::store::blocking(|| self.act_outer(id, change, synced))
+        // Only this is compiled anew for each `change`: there are hundreds, and all else an act does is the same for each.
+        let (mut change, mut answer) = (Some(change), None);
+        self.act_outer(id, &mut || Ok(answer = Some(change.take().expect("called once")()?)), synced, beside)?;
+        Ok(answer.expect("an act that didn't fail has its answer"))
     }
 
-    fn act_outer<R>(&self, id: usize, change: impl FnOnce() -> Result<R, Error>, synced: bool) -> Result<R, Error> {
-        let asked = Instant::now();
-        let mut turn = self.writer_turn()?;
-        let (began, wait_ms) = (Instant::now(), ms(asked));
-        let (base, files, seen) = {
+    fn act_outer(&self, id: usize, change: &mut dyn FnMut() -> Result<(), Error>, synced: bool, beside: bool) -> Result<(), Error> {
+        crate::store::blocking(|| self.act_in_turn(id, change, synced, beside))
+    }
+
+    fn act_in_turn(&self, id: usize, change: &mut dyn FnMut() -> Result<(), Error>, synced: bool, beside: bool) -> Result<(), Error> {
+        let (asked, mut turn, (base, files, seen)) = loop {
+            // What it writes begins from what this build reads in the document, read before its turn: nobody waits for that behind it.
+            if !beside && self.held()?.as_ref().expect("held").stored.borrowed { self.loaded()?; }
+            let (asked, turn) = (Instant::now(), self.writer_turn()?);
             let held = self.held()?;
-            let held = held.as_ref().expect("held");
-            (held.stored.clone(), held.files.clone(), held.seen)
+            let now = held.as_ref().expect("held");
+            if beside || !now.stored.borrowed { break (asked, turn, (now.stored.clone(), now.files.clone(), now.seen)); }
         };
+        let (began, wait_ms) = (Instant::now(), ms(asked));
         let act = Rc::new(Acting {
             id,
             base,
@@ -2555,7 +2802,7 @@ impl Folder {
         };
         // What it said it answers, taken whether it commits or not: a failed act's words go with it.
         let said = super::keyed::answer_now();
-        let answer = done?;
+        done?;
         let mut act = Rc::try_unwrap(act).unwrap_or_else(|_| panic!("an act outlives its turn"));
         let mut after = act.base.clone();
         let changed = [act.written.borrow().is_some(), act.canvas.borrow().is_some(), act.lock.borrow().is_some(), act.walk.borrow().is_some(), act.measured.borrow().is_some()];
@@ -2585,7 +2832,10 @@ impl Folder {
         extra.answer = said;
         extra.packages = self.shared.packages.get().cloned();
         if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.director_turns.is_empty() && extra.director_turns_gone.is_empty() && extra.director_turn_ids_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
-            return Ok(answer);
+            return Ok(());
+        }
+        if act.base.borrowed && db::documented(&act.base, &mut after, &extra) {
+            return Err(Error::internal("project_beside", "Cozy made a mistake of its own, so this change isn't saved."));
         }
         // A document decoded in it, or by its history since, at the heads it began from: the commit needn't decode it again.
         if act.base.crdt.is_none() {
@@ -2594,22 +2844,25 @@ impl Folder {
         // SQLite's wait on another program's write lock holds the turn alone: every read goes on meanwhile (cl-837).
         let conn = self.writer(&mut turn)?;
         let mut current = false;
-        // Readers retain the old view throughout preparation and an outside writer's
-        // BEGIN wait. Only COMMIT and publication share the held guard: a reader can
-        // never see our committed data_version with the cache still on the old view.
-        let mut publication = None;
-        let seq = db::commit(conn, &self.db(), &act.base, &mut after, &extra, joined, || current = self.version() == seen,
-            || publication = Some(self.shared.held.lock())).map_err(|error| self.said_of_disk(error))?;
+        // Readers keep the old view until it's published: through the preparation, an outside writer's BEGIN and the COMMIT, which waits for the disk.
+        let committing = |now: bool| if let Some(held) = self.shared.held.lock().as_mut() { held.committing = now };
+        let seq = db::commit(conn, &self.db(), &act.base, &mut after, &extra, joined, || current = self.version() == seen, || committing(true)).map_err(|error| {
+            committing(false);
+            self.said_of_disk(error)
+        })?;
         let commit = seq.map(|_| self.shared.durable.committed()).filter(|_| synced);
         let (seq, shown) = {
-            // A no-op rollback does not call before_commit; local-only file facts
-            // still use the existing short publication path in that case.
-            let mut held = publication.unwrap_or_else(|| self.shared.held.lock());
+            let mut held = self.shared.held.lock();
             let held = held.as_mut().expect("held");
+            held.committing = false;
             after.seq = seq.unwrap_or(act.base.seq);
             let shown = seq.is_none() && changed[2] && after.lock.files != act.base.lock.files;
             held.shown += u64::from(shown);
-            held.stored = after;
+            match act.base.borrowed && !held.stored.borrowed && same_heads(&held.stored.heads, &after.heads) {
+                // Read from the document since this act beside it began: that stays, with what this one changed.
+                true => (held.stored.walk, held.stored.measured, held.stored.seq) = (after.walk, after.measured, after.seq),
+                false => held.stored = after,
+            }
             held.files = files;
             self.onward(held.stored.seq);
             // What it began from was all there was, and nothing read again since: this commit is the only change. Else the next read
@@ -2643,14 +2896,14 @@ impl Folder {
         if wait_ms + held_ms >= SLOW_MS {
             info!(phase = "project_write", seq = seq.unwrap_or_default(), wait_ms, held_ms);
         }
-        saved.map(|()| answer).map_err(|why| disk_failed(&why))
+        saved.map_err(|why| disk_failed(&why))
     }
 
-    part!(reading_written, writing_written, written, Written);
-    part!(reading_canvas, writing_canvas, canvas, BTreeMap<String, CardRow>);
-    part!(reading_bare_lock, writing_bare_lock, lock, Lock);
-    part!(reading_walk, writing_walk, walk, WalkFile);
-    part!(reading_measured, writing_measured, measured, BTreeMap<String, Measured>);
+    part!(reading_written, writing_written, written, Written, false);
+    part!(reading_canvas, writing_canvas, canvas, BTreeMap<String, CardRow>, false);
+    part!(reading_bare_lock, writing_bare_lock, lock, Lock, false);
+    part!(reading_walk, writing_walk, walk, WalkFile, true);
+    part!(reading_measured, writing_measured, measured, BTreeMap<String, Measured>, true);
 
     /// What a write of this act says in its history, kept for the act's end.
     pub(super) fn made(&self, made: impl FnOnce() -> Made) {
@@ -2706,6 +2959,12 @@ impl Folder {
     pub(super) fn director_turns(&self, box_id: &str) -> Result<Vec<db::DirectorTurnRow>, Error> {
         let db_path = self.db();
         self.reading_db(|conn| db::read_director_turns(conn, &db_path, box_id))?
+    }
+
+    /// The boxes with a Director Chat.
+    pub(super) fn director_boxes(&self) -> Result<BTreeSet<String>, Error> {
+        let db_path = self.db();
+        self.reading_db(|conn| db::director_boxes(conn, &db_path))?
     }
 
     /// Read persisted Autonomous Director Loop state JSON for `box_id` (`cl-1848`).
@@ -2796,6 +3055,27 @@ impl Folder {
         }
     }
 
+    /// A save of this project whose COMMIT waits for the disk until what this answers is dropped.
+    #[cfg(test)]
+    pub(crate) fn stuck(&self) -> Stuck {
+        const SAVE: &str = "stuck save";
+        self.journal_write_ephemeral(|_| Ok(())).unwrap(); // opens the connection that writes
+        let ((began, begun), (go, wait)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let waits = move || {
+            if std::thread::current().name() == Some(SAVE) {
+                began.send(()).unwrap();
+                let _ = wait.recv();
+            }
+            false
+        };
+        self.shared.writing.lock().as_mut().expect("opened").commit_hook(Some(waits)).unwrap();
+        let folder = Folder::at(&self.dir);
+        let save = move || folder.edit(|written| { written.head.push(("stuck".into(), serde_json::json!(true))); Ok(()) }).unwrap();
+        let save = std::thread::Builder::new().name(SAVE.into()).spawn(save).unwrap();
+        begun.recv_timeout(std::time::Duration::from_secs(60)).expect("the save's COMMIT");
+        Stuck { go: Some(go), save: Some(save) }
+    }
+
     /// `error` of a write: SQLite only says that it failed, not that the disk refused what came before it.
     fn said_of_disk(&self, error: Error) -> Error {
         self.tell_refusal();
@@ -2874,22 +3154,25 @@ impl Folder {
     }
 
     /// Its document as what's held stands, decoded now if nothing has since it was read: its rows serve every read, so only a write, a
-    /// merge or history waits on this, and no reader waits on it.
+    /// merge or history waits on this. A reader waits for none of the decoding, only while a project read from another build's rows is made of it.
     fn loaded(&self) -> Result<Arc<super::crdt::Document>, Error> {
         for _ in 0..3 {
-            let heads = {
+            let (heads, doc) = {
                 let held = self.held()?;
-                let held = held.as_ref().expect("held");
-                if let Some(doc) = &held.stored.crdt {
+                let stored = &held.as_ref().expect("held").stored;
+                if let Some(doc) = stored.crdt.as_ref().filter(|_| !stored.borrowed) {
                     return Ok(doc.clone());
                 }
-                held.stored.heads.clone()
+                (stored.heads.clone(), stored.crdt.clone())
             };
-            let doc = Arc::new(db::document(&db::connect(&self.db(), true)?, &self.db())?);
+            let doc = match doc {
+                Some(doc) => doc,
+                None => Arc::new(db::document_in(&self.db())?),
+            };
             if !same_heads(&doc.heads(), &heads) {
                 continue;
             }
-            let mut held = self.held()?;
+            let mut held = self.held_from(Some(&doc))?;
             let held = held.as_mut().expect("held");
             if same_heads(&held.stored.heads, &heads) {
                 if held.stored.crdt.is_none() {
@@ -2906,7 +3189,7 @@ impl Folder {
         if let Some(doc) = act.base.crdt.clone().or_else(|| act.document.borrow().clone()).or_else(|| self.decoded(&act.base.heads)) {
             return Ok(doc);
         }
-        let doc = Arc::new(db::document(&db::connect(&self.db(), true)?, &self.db())?);
+        let doc = Arc::new(db::document_in(&self.db())?);
         if !same_heads(&doc.heads(), &act.base.heads) {
             return Err(Error::new(Kind::Conflict, "project_changed", "The project changed while this edit was being made. Reload it and try again."));
         }
@@ -3191,6 +3474,13 @@ impl Folder {
         snapshot
     }
 
+    /// Those of `seen`, files that a chat was shown or looked at, that are gone for good: the document says so, and neither `files/` nor a machine has them.
+    pub(super) fn gone<'a>(&self, lock: &Lock, seen: impl Iterator<Item = &'a String>) -> Result<BTreeSet<String>, Error> {
+        let away: BTreeSet<&String> = seen.filter(|sha256| lock.files.get(*sha256).is_none_or(|file| self.missing(file))).collect();
+        if away.is_empty() { return Ok(BTreeSet::new()); }
+        Ok(self.document()?.map(|doc| doc.purged_among(|file| away.contains(file))).transpose()?.unwrap_or_default())
+    }
+
     /// The project document an act began from: what words typed on an older one merge into (`crdt::Document::typed`).
     pub(super) fn document(&self) -> Result<Option<Arc<super::crdt::Document>>, Error> {
         match acting(self.id()) {
@@ -3262,6 +3552,7 @@ impl Folder {
             let moved = self.writing_bare_lock(|lock| {
                 (lock.pending, lock.walk) = (walk.pending.clone(), walk.walk.clone());
                 change(lock);
+                lock.settle_upscales();
                 let owed = (std::mem::take(&mut lock.pending), std::mem::take(&mut lock.walk));
                 Ok(owed)
             })?;
@@ -3320,7 +3611,7 @@ impl Folder {
 
     /// Its person has seen that some of the walk couldn't be read: `seen` of it goes, and no file.
     pub(crate) fn dismiss_unread(&self, seen: &[Value]) -> Result<(), Error> {
-        self.act(|| {
+        self.act_beside(|| {
             let mut idle = false;
             self.update_walk(|walk| {
                 walk.unread.retain(|piece| !seen.contains(piece));
@@ -3336,12 +3627,12 @@ impl Folder {
     /// `act`, waiting for no disk: seen at once, it outlives this process, and the next write that waits takes it along. For what the
     /// walk does again if the power goes first.
     pub(super) fn soon<R>(&self, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
-        self.acted(change, false)
+        self.acted(change, false, false)
     }
 
     /// `update_walk` around the recording of a run in this same `project.db`, whose own sync keeps this commit too, before the run.
     pub(crate) fn note_walk(&self, change: impl FnOnce(&mut WalkFile)) -> Result<(), Error> {
-        self.soon(|| self.update_walk(change))
+        self.acted(|| self.update_walk(change), false, true)
     }
 
     /// Who may go on with this project's walk: this project, under this Calcifer. None where no Calcifer runs, which judges nothing.
@@ -3676,7 +3967,7 @@ impl Folder {
                             }
                         }),
                     }
-                }, false),
+                }, false, false),
             };
             (at, old.into_inner(), listed.err())
         };
@@ -4295,7 +4586,7 @@ async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile, told: T
     };
     let mut sink = |at: u64, frame: &[u8]| {
         within(at.saturating_add(frame.len() as u64))?;
-        let mut write_io = || -> std::io::Result<()> {
+        let write_io = || -> std::io::Result<()> {
             let file = temp.as_file_mut();
             if at != written {
                 file.seek(SeekFrom::Start(at))?;
@@ -4306,13 +4597,7 @@ async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile, told: T
             file.write_all(frame)?;
             Ok(())
         };
-        let result = match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(write_io)
-            }
-            _ => write_io(),
-        };
-        if let Err(e) = result {
+        if let Err(e) = crate::store::blocking(write_io) {
             return Err(Refusal { code: Code::IO_FAILED, detail: e.to_string() });
         }
         if !rehash {
@@ -4695,7 +4980,7 @@ mod audit_tests {
             rusqlite::params!["sha256:../../.ssh/id_rsa", r#"{"ext":".txt"}"#],
         )
         .unwrap();
-        assert!(db::read(&conn, &db_path).unwrap().1.lock.files.is_empty());
+        assert!(db::read(&conn, &db_path, None).unwrap().1.lock.files.is_empty());
 
         // Replace with a valid sha256 but crafted traversal ext.
         conn.execute("DELETE FROM lock_files", []).unwrap();
@@ -4705,7 +4990,7 @@ mod audit_tests {
             rusqlite::params![valid_sha, r#"{"ext":"/../../secret"}"#],
         )
         .unwrap();
-        assert_eq!(db::read(&conn, &db_path).unwrap().1.lock.files[&valid_sha].ext, "");
+        assert_eq!(db::read(&conn, &db_path, None).unwrap().1.lock.files[&valid_sha].ext, "");
     }
 
     #[cfg(unix)]
@@ -4958,6 +5243,7 @@ mod audit_tests {
             prompt: "masterpiece, best quality, ranger, ink_lines".into(),
             negative_prompt: Some("worst quality, blurry".into()),
             rationale: Some("Selected anime SDXL checkpoint with ink LoRA.".into()),
+            better: None,
             warnings: vec![],
         };
         let auto_ver = Version {
@@ -5061,6 +5347,39 @@ mod audit_tests {
             folder.durable().sync_count() > syncs_after_durable,
             "durable Folder::act must complete fdatasync before returning"
         );
+    }
+
+    /// While the disk holds up a save's COMMIT, each read answers as it was before, and none reads the project again. Once it's through, all have
+    /// it. One that fails leaves the project as it was, and what another program saves then is read (cl-1906).
+    #[test]
+    fn reads_go_on_while_a_commit_waits_for_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        let has = |folder: &Folder, key: &str| folder.written().unwrap().head.iter().any(|(had, _)| had == key);
+        let loads = |folder: &Folder| folder.held().unwrap().as_ref().unwrap().loads;
+        folder.edit(|written| { written.head.push(("first".into(), serde_json::json!(true))); Ok(()) }).unwrap();
+        let before = loads(&folder);
+
+        let stuck = folder.stuck();
+        let (told, hears) = std::sync::mpsc::channel();
+        let at = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let folder = Folder::at(&at);
+            folder.lock().unwrap();
+            folder.director_turns("box").unwrap();
+            folder.journal_read(|_| Ok(())).unwrap();
+            told.send((has(&folder, "first"), has(&folder, "stuck"))).unwrap();
+        });
+        assert_eq!(hears.recv_timeout(std::time::Duration::from_secs(30)).expect("the reads wait for the disk"), (true, false));
+        assert!(stuck.waits());
+        drop(stuck);
+        assert!(has(&folder, "stuck") && loads(&folder) == before);
+
+        folder.shared.writing.lock().as_mut().unwrap().commit_hook(Some(|| true)).unwrap();
+        folder.edit(|written| { written.head.push(("refused".into(), serde_json::json!(true))); Ok(()) }).unwrap_err();
+        assert!(!has(&folder, "refused") && loads(&folder) == before);
+        db::open(&folder.db()).unwrap().execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('of-another', '1')", []).unwrap();
+        assert!(loads(&folder) > before);
     }
 
     /// Saves that follow each other closely outrun each checkpoint beside them, and somebody always reads: the WAL still begins again

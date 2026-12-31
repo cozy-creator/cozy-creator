@@ -11,8 +11,8 @@ use std::{
 
 use api::{
     calcifer::{
-        Event, On,
-        project::{MessageChange, MessageNow, MessageSay, Pickup, Question, Returned},
+        Event, NoteLevel, On,
+        project::{LookedAt, MessageChange, MessageNow, MessageSay, Pickup, Question, Returned},
     },
     error::{Error, Kind},
 };
@@ -33,7 +33,7 @@ use super::{
     begin, chat,
     chat_work::{Working, runs},
     folder::{Ask, Lock, Target, WalkFile},
-    graph, keyed, new_key, planned, takes_held, unseen, vault, written,
+    graph, jobs::Told, keep_job, keyed, new_key, planned, takes_held, unseen, vault, written,
 };
 use crate::{
     api::{Api, Refusal, parse},
@@ -57,6 +57,9 @@ pub(crate) struct Message {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,
     pub target: Target,
+    /// What its person was looking at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<LookedAt>,
     #[serde(default)]
     pub goes: Goes,
     /// Why it couldn't be asked.
@@ -96,6 +99,7 @@ impl Message {
             pasted: self.pasted.clone(),
             cut: end < self.text.len(),
             after: self.after.clone(),
+            at: self.at.clone(),
             held: self.goes == Goes::Held,
             failure: self.failure.clone(),
         }
@@ -166,7 +170,7 @@ fn come_to(lock: &Lock, name: &str, from: &str, named: bool) -> String {
 }
 
 /// Whether turn `id` is in line, being answered, or its answer's calls are being done.
-fn going(lock: &Lock, id: &str) -> bool {
+pub(super) fn going(lock: &Lock, id: &str) -> bool {
     lock.walk.messages.iter().any(|message| message.key == id)
         || lock.walk.works.contains_key(id)
         || lock.walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.key == id)
@@ -284,9 +288,14 @@ async fn asks(api: &Arc<Api>, project: &Arc<Project>, message: &Message, name: &
         })?;
         if there { Ok(()) } else { Err(gone()) }
     };
-    let how = Terms { with: Some(&with), ..Terms::default() };
+    let how = Terms { with: Some(&with), at: message.at.as_ref(), ..Terms::default() };
     let plan = planned(api, &project.id, asked, &how).await.map_err(|Refusal(why)| why)?;
-    begin(api, plan, &how).map(drop).map_err(|Refusal(why)| why)
+    let asked = begin(api, plan, &how).map_err(|Refusal(why)| why)?;
+    // Nobody waits for this answer, so its render says what it warns of.
+    for said in asked.said.into_iter().filter(|said| said.level == NoteLevel::Warning) {
+        keep_job(&project.folder, project.jobs.told(Told::Warning { message: said.message, name: Some(name.to_owned()) }));
+    }
+    Ok(())
 }
 
 /// `message` isn't asked by itself any more, unless it was changed since.
@@ -338,7 +347,7 @@ pub(super) fn locked(api: &Api, project: &Project) -> Result<(), Error> {
         let run = store.as_ref().and_then(|store| store.run_by_number(run).ok()?);
         run.is_some_and(|run| run.settled_at_ms.is_some() || api.calcifer.live_text(&run.id).iter().any(|event| matches!(event, Event::OutputTextDelta { .. })))
     };
-    project.folder.act(|| {
+    project.folder.act_beside(|| {
         let walk = project.folder.walk_now()?;
         let mut asked: Vec<(&str, &str, Question, Option<String>, &Target)> = vec![];
         for (key, pending) in walk.pending.iter().filter(|(_, pending)| !pending.stopped && !answered(pending.run)) {
@@ -350,19 +359,21 @@ pub(super) fn locked(api: &Api, project: &Project) -> Result<(), Error> {
             for take in &ask.takes {
                 let (Some(next), Some(i)) = (&take.chat, doc.find(&take.asset)) else { continue };
                 let text = doc.authoring_fields(i).get(&next.field).and_then(Value::as_str).unwrap_or_default().to_owned();
-                let question = Question { text, cut: false, files: vec![], pasted: next.pasted.clone(), returned: next.returned.clone() };
+                let question = Question { text, cut: false, files: vec![], pasted: next.pasted.clone(), returned: next.returned.clone(), at: next.at.clone() };
                 asked.push((&take.key, &take.asset, question, next.after.clone(), &take.target));
             }
         }
         let mut kept: Vec<(&str, Message)> = vec![];
-        for (take, name, Question { text, pasted, returned, .. }, after, target) in asked.into_iter().filter(|(_, _, question, ..)| !question.text.trim().is_empty() || !question.returned.is_empty()) {
+        for (take, name, Question { text, pasted, returned, at, .. }, after, target) in asked.into_iter().filter(|(_, _, question, ..)| !question.text.trim().is_empty() || !question.returned.is_empty()) {
             let Some(of) = project.folder.reading_boxes(|written| written.get(name).map(unseen::id_of))? else { continue };
             if walk.walk.messages.iter().any(|message| message.of == of && message.after == after && message.text == text) {
                 continue;
             }
-            let on = target.on.iter().filter(|on| !matches!(on, On::New(_))).cloned().collect::<Vec<_>>();
+            // Where it was going isn't what its person named.
+            let named = target.on.iter().filter(|on| !target.any && !matches!(on, On::New(_)));
+            let on = named.cloned().collect::<Vec<_>>();
             let target = Target { any: on.is_empty(), on, hub: target.hub.clone() };
-            kept.push((take, Message { key: new_key(), of, text, pasted, after, returned, target, goes: Goes::Held, failure: None }));
+            kept.push((take, Message { key: new_key(), of, text, pasted, after, returned, target, at, goes: Goes::Held, failure: None }));
         }
         project.folder.update_walk(|walk| {
             for message in &mut walk.walk.messages {
@@ -418,13 +429,19 @@ fn box_of(project: &Project, name: &str) -> Result<String, Error> {
 /// `POST /v1/projects/{id}/assets/{name}/messages`.
 pub(super) async fn add(State(api): State<Arc<Api>>, Path((id, name)): Path<(String, String)>, body: Result<Bytes, BytesRejection>) -> Result<(StatusCode, Json<Vec<MessageNow>>), Refusal> {
     let said: MessageSay = parse(&body?)?;
-    empty(&said.text, &said.returned).map_err(Refusal)?;
-    if !super::is_key(&said.take) {
-        return Err(Refusal(Error::new(Kind::Usage, "take_id", format!("{} isn't a take id. A take id is `project-` followed by 32 hex digits.", said.take))));
-    }
     let target = target(&api, said.on).map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
-    let mut message = Message { key: said.take, of: box_of(&project, &name).map_err(Refusal)?, text: said.text, pasted: said.pasted, after: said.after, returned: said.returned, target, goes: Goes::Next, failure: None };
+    let message = Message { key: said.take, of: box_of(&project, &name).map_err(Refusal)?, text: said.text, pasted: said.pasted, after: said.after, returned: said.returned, target, at: None, goes: Goes::Next, failure: None };
+    let now = put(&api, &project, message, |_, _| {}).map_err(Refusal)?;
+    Ok((StatusCode::ACCEPTED, Json(now)))
+}
+
+/// `message` put in line, `placed` in the transaction that writes it, and all that are in line then.
+pub(super) fn put(api: &Arc<Api>, project: &Arc<Project>, mut message: Message, placed: impl FnOnce(&Lock, &mut Message)) -> Result<Vec<MessageNow>, Error> {
+    empty(&message.text, &message.returned)?;
+    if !super::is_key(&message.key) {
+        return Err(Error::new(Kind::Usage, "take_id", format!("{} isn't a take id. A take id is `project-` followed by 32 hex digits.", message.key)));
+    }
     let now = project.folder.act(|| {
         // Sent again, or taken back before it came.
         let there = project.canceled_ids.lock().expect("canceled lock").has(&message.key, 0) || {
@@ -432,6 +449,7 @@ pub(super) async fn add(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
             takes_held(&lock).contains(message.key.as_str()) || lock.walk.messages.iter().any(|held| held.key == message.key)
         };
         if !there {
+            placed(&project.folder.lock()?, &mut message);
             let line = project.folder.walk_now()?.walk.messages;
             // Another page put one there first: it goes after that one.
             while let Some(first) = line.iter().find(|held| held.of == message.of && held.goes != Goes::Held && held.after.is_some() && held.after == message.after) {
@@ -440,13 +458,13 @@ pub(super) async fn add(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
             follows(&line, &message.key, message.after.as_ref())?;
             project.folder.update_walk(|walk| walk.walk.messages.push(message.clone()))?;
         }
-        let now = answers(&project, &message.of)?;
+        let now = answers(project, &message.of)?;
         keyed::answering(StatusCode::ACCEPTED, &now);
         Ok(now)
-    }).map_err(Refusal)?;
+    })?;
     crate::events::project_settled(&project.folder.dir);
-    go_on(&api, &project);
-    Ok((StatusCode::ACCEPTED, Json(now)))
+    go_on(api, project);
+    Ok(now)
 }
 
 /// `GET /v1/projects/{id}/assets/{name}/messages/{take}`: all of it.
@@ -466,6 +484,15 @@ pub(super) async fn change(State(api): State<Arc<Api>>, Path((id, _, take)): Pat
     let project = api.projects.get(&api, &id)?;
     let now = project.folder.act(|| {
         let mut of = None;
+        // The assistant's one conversation goes on from its end, wherever a page thinks that is.
+        let mut send = send.clone();
+        if let Some((after, _)) = &mut send
+            && project.folder.walk_now()?.walk.messages.iter().any(|message| message.key == take && message.of == super::assistant::ID)
+        {
+            let lock = project.folder.lock()?;
+            let waiting = waiting_for(&lock.walk.messages, &take);
+            *after = called(&project, super::assistant::ID)?.and_then(|name| super::assistant::end(&lock, &name, &waiting));
+        }
         if let Some((after, _)) = &send {
             follows(&project.folder.walk_now()?.walk.messages, &take, after.as_ref())?;
         }

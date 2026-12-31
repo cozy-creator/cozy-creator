@@ -340,6 +340,16 @@ pub(super) fn shoot(api: &crate::api::Api, held: &mut super::written::Boxed) -> 
     Ok(())
 }
 
+/// `fields` of a box as `shoot` has them rendered.
+pub(super) fn shoot_fields(plan: Option<&Value>, callable: &::api::interface::Callable, fields: &mut serde_json::Map<String, Value>) {
+    if let (Some((words, seconds)), Some(goes)) = (plan.and_then(plain_shot), &callable.goes_on)
+        && fields.get(&goes.pickup).is_none_or(Value::is_null)
+    {
+        fields.insert("prompt".into(), json!(words));
+        fields.insert(goes.length.clone(), json!(seconds));
+    }
+}
+
 /// What happens in each segment of a legacy v1 divided long shot. Retired in Phase 2 (`cl-1846`).
 pub(super) fn divided(timeline: &Value, ends: &[u32]) -> Option<api::calcifer::goes::Divided> {
     use api::calcifer::goes::{Divided, Same, Segment};
@@ -827,11 +837,7 @@ pub(super) fn extract_frame_ref(
     let png_bytes = extract_single_frame_png(video_path, frame_idx).map_err(bad)?;
     let mut temp = tempfile::NamedTempFile::new_in(&cache_dir).map_err(bad)?;
     std::io::Write::write_all(&mut temp, &png_bytes).map_err(bad)?;
-    match temp.persist_noclobber(&cached) {
-        Ok(_) => {}
-        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists && cached.is_file() => {}
-        Err(err) => return Err(bad(err.error)),
-    }
+    platform::durable::put_once(temp.into_temp_path(), &cached).map_err(bad)?;
     let digest = folder::hash(&cached)?;
     Ok((digest, cached))
 }
@@ -904,9 +910,12 @@ pub(super) fn materialize_shot_audio_slice(
     let end_ms = (src_end_s * 1000.0).round() as u64;
     let lead_ms = (lead_silence_s * 1000.0).round() as u64;
     let cached = cache_dir.join(format!("{sha_hex}-{start_ms}-{end_ms}-lead{lead_ms}.wav"));
-    if !cached.is_file() {
-        materialize_audio_slice(&file, src_start_s, src_end_s, lead_silence_s, &cached)
-            .map_err(bad)?;
+    // Another shot may have cut the same meanwhile.
+    if !cached.is_file()
+        && let Err(error) = materialize_audio_slice(&file, src_start_s, src_end_s, lead_silence_s, &cached)
+        && !cached.is_file()
+    {
+        return Err(bad(error));
     }
     let digest = folder::hash(&cached)?;
     Ok((

@@ -541,7 +541,7 @@ describe("this computer's own operations (cl-1761)", () => {
     const libraries = own({ id: "download 1", kind: "download", display_label: "NVIDIA's libraries", stage: "needed once so that this computer's graphics card can be used", bytes_done: 312e6, bytes_total: 858e6 })
     assert.match(operationWords(libraries), /312.*858.*Needed once so that this computer's graphics card can be used$/)
     const starting = makeMachine(0, { kind: "local", state: "booting", boot: "downloading NVIDIA's libraries, 312 of 858 MB, because they aren't here yet", operations: [libraries] })
-    assert.deepEqual(doingOf(starting, null).map((one) => [one.kind, one.words]), [["boot", ""], ["operation", undefined]])
+    assert.deepEqual(doingOf(starting, null).map((one) => [one.kind, one.words]), [["operation", undefined]])
     assert.equal(stateWords(starting, 0), "Starting up")
     assert.match(stateWords({ ...starting, operations: [] }, 0), /NVIDIA/)
     assert.match(operationWords(own({ id: "d", kind: "download", project: "harbour", runs: [3], names: ["KEY-3"] })), /for run KEY-3$/)
@@ -549,7 +549,7 @@ describe("this computer's own operations (cl-1761)", () => {
 
   it("says that a rental is ending, and what it waits for", () => {
     const ending = (more) => doingOf(makeMachine(0, { kind: "rental", state: "ending", ...more }), null).map((one) => [one.kind, one.name, one.words])
-    assert.deepEqual(ending({}), [["boot", "Ending", "Costs money until the Hub confirms it has ended"]])
+    assert.deepEqual(ending({}), [["boot", "Ending", "It costs nothing more once TensorHub has the request to end it."]])
     assert.deepEqual(ending({ ending: "run KEY-3" }), [["boot", "Ending", "Ending once this finishes: run KEY-3"]])
   })
 
@@ -578,5 +578,44 @@ describe("this computer's own operations (cl-1761)", () => {
     assert.equal(stopMoving(row.id), true)
     await assert.rejects(sending, { name: "AbortError" })
     assert.deepEqual([moving.get().length, stopMoving(row.id)], [0, false])
+  })
+
+  it("shows a queued speculative prompt enhancement in Queue with box name, waiting state, and cancel target (cl-1855)", async () => {
+    const { runCancelTarget, runName, waits, working } = await import("../src/panels/machines/activity.ts")
+    const enhanceRun = makeRun(2, {
+      id: "run-enhance-2",
+      target: "_/prompt-enhancer/enhance",
+      display_label: "Shot \u00b7 Prompt enhancement (Qwen-4)",
+      status: "in_progress",
+      machine_state: "queued",
+      waiting: "waiting for a GPU",
+      started_at_ms: 2000,
+    })
+    const machine = makeMachine(1, {
+      status: {
+        runs: [
+          { id: "run-1", state: "running", run: makeRun(1), gpus: [0] },
+          { id: "run-enhance-2", state: "queued", waiting: "waiting for a GPU", run: enhanceRun, gpus: [] },
+        ],
+      },
+    })
+    const doing = doingOf(machine, "proj-1")
+    const segments = segmentByGpu(machine, doing, (item) => doingGpus(item, machine))
+    assert.deepEqual(
+      segments.map((s) => ({ key: s.key, label: s.label, items: s.items.map((item) => item.key) })),
+      [
+        { key: "gpu:0", label: "GPU 0", items: ["run proj-1 1"] },
+        { key: "general", label: "Queue", items: ["run proj-1 2"] },
+      ],
+    )
+    assert.equal(runName(enhanceRun, new Map()), "Shot \u00b7 Prompt enhancement (Qwen-4)")
+    assert.equal(waits(enhanceRun), true)
+    assert.equal(working(enhanceRun), false)
+    assert.deepEqual(runCancelTarget(enhanceRun), {
+      key: "run-enhance-2",
+      project: "proj-1",
+      run: "run-enhance-2",
+      label: "run 2",
+    })
   })
 })

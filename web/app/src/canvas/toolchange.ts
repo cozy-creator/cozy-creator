@@ -1,15 +1,13 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
-import { addOnsOf, type Carried, modelsOf, takenOff, wordOf } from "./checkpoints"
-import { CHARACTER_TOOL, fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
-import { isEditMention } from "./ranges"
-import { madeHere, toolName } from "./shown"
-import { indefiniteArticle, mentionsIn, rowsIn, textsIn } from "./text"
-import { toolFitsNode } from "./palette"
+import { addOnsOf, modelsOf, takenOff, wordOf } from "./checkpoints"
+import { fromFields, mainText, OWN, startingFields } from "./controls"
+import { angleOf, baseOf, framePointOf, isEditMention, mentionRoleOf } from "./ranges"
+import { mentionsIn, rowsIn, textsIn } from "./text"
 import { isAutoTool } from "./autoRoute"
 import { FIELD, timelineTool } from "./timeline/opens"
 
-// What a tool going on, off or swapped does to a box, worked out here so the box shows it at once. Calcifer does the same to the file (`with_tool`). A tool coming
-// off takes its fields and what they held with it (Paul, 11-06), and Undo puts them back; its pictures, takes, approval and description stay. This holds no state.
+// What a tool going on or swapped does to a box, worked out here so the box shows it at once. Calcifer does the same to the file (`with_tool`). A swapped one
+// takes its own fields and what they held with it, and Undo puts them back; its pictures, takes, approval and description stay. This holds no state.
 
 type Fields = Record<string, unknown>
 
@@ -17,7 +15,7 @@ type Fields = Record<string, unknown>
 export interface ToolStep {
   /** What the box shows now. */
   row: Partial<Asset>
-  /** What's sent: `tool`, `""` taking it off, and the fields that go with it. */
+  /** What's sent: `tool`, and the fields that go with it. */
   tool: string
   fields: Fields
   /** The step that undoes this. */
@@ -239,33 +237,27 @@ export function addOnsOn(fields: Fields, from: Tool | undefined, next: Tool): { 
   return { kept: { lora: lora ?? null, models: models ?? null }, lost }
 }
 
-/** Where a box of `tool` reads a box of `kind`, as Calcifer's `reads_kind`: its first required slot of that kind, else its first prompt. `able`:
- *  only a prompt that takes that kind, and any prompt takes words. */
-export function readsFrom(tool: Tool, kind: string, able = false): ToolField | undefined {
+/** Where a box of `tool` reads a box of `kind`, as Calcifer's `reads_kind`: its first required slot of that kind, else its first prompt. */
+export function readsFrom(tool: Tool, kind: string): ToolField | undefined {
   const slot = tool.fields.find((field) => field.required && field.type === "slot" && field.accept === kind)
-  return slot ?? tool.fields.find((field) => field.type === "prompt" && (!able || kind === "text" || !field.takes || field.takes.includes(kind)))
+  return slot ?? tool.fields.find((field) => field.type === "prompt")
 }
 
 /** Where a tool going on a picture or a video reads it, as Calcifer writes it (`with_tool`): its first required slot of that kind, else the start of its first
- *  prompt. `able`: a new box made from it, which reads it only where it can (`readsBox`). */
-export function startsFrom(tool: Tool, kind: string, fields: Fields, own: string, able = false): Fields {
-  const field = readsFrom(tool, kind, able)
+ *  prompt. */
+export function startsFrom(tool: Tool, kind: string, fields: Fields, own: string): Fields {
+  const field = readsFrom(tool, kind)
   if (field?.type === "slot") return fields[field.field] === undefined ? { [field.field]: own } : {}
   if (!field) return {}
   const existing = fields[field.field]
   const words = typeof existing === "string" ? existing : promptTextOf(existing)
   const refs = promptRefsOf(existing)
-  const plain = own.replace(/^<edit:/i, "<")
-  const edit = plain.replace(/^</, "<edit:")
-  if (words.includes(own) || words.includes(plain) || words.includes(edit)) return {}
+  const named = (mention: string) => baseOf(mention).toLowerCase()
+  // Whole or trimmed, to change or only mentioned; one frame of it, or it in a slot, is something else.
+  if (mentionsIn(words).some((mention) => named(mention) === named(own.slice(1, -1)) && mentionRoleOf(mention).kind !== "slot" && !framePointOf(mention) && !angleOf(mention))) return {}
   const nextText = words ? `${own} ${words}` : own
   return { [field.field]: refs.length > 0 ? { text: nextText, references: refs } : nextText }
 }
-
-/** Whether `tool`, let go on a box of another kind, makes a new box of its own kind beside it that reads it (Calcifer's `reads`, xs-204): an LLM on a
- *  picture, an image-to-video tool on an image. Words another tool wrote aren't words a mention reads yet. */
-export const readsBox = (tool: Tool, asset: Asset): boolean =>
-  tool.id !== TEXT_TOOL.id && !madeHere(tool.id) && tool.makes !== asset.kind && !(asset.kind === "text" && asset.tool) && Boolean(readsFrom(tool, asset.kind, true))
 
 /** `tool` going on `asset`, whatever it holds now. `fields` is what it says, what's typed included, and `looked` the version being looked at. */
 export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, tool: Tool, looked?: number): ToolStep {
@@ -277,7 +269,7 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   if (FIELD in leaves) back.fields = { ...back.fields, [FIELD]: fields[FIELD] }
   if (!asset.tool && !holdsPictures(asset)) {
     // Its words are the prompt.
-    const words = wordsTo(fields, undefined, tool)
+    const words = migratePromptField(fields, undefined, tool)
     const sentFields = { ...initial, ...words, ...leaves, node_kind: tool.makes }
     back.fields = { ...back.fields, ...Object.fromEntries(Object.keys(words).map((field) => [field, fields[field] ?? null])) }
     const shown = Object.fromEntries(Object.entries({ ...fields, ...sentFields }).filter(([, value]) => value !== null))
@@ -292,10 +284,12 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
     const numbered: Partial<Asset> = main ? { prefixes: [{ number: 1, prefix: main.sha256.slice(0, 12), main }], versions: 1, version: 1, ...(asset.pinned ? { approved: 1 } : {}) } : {}
     const target = readsFrom(tool, asset.kind)
     const hasEdit = textsIn(fields).flatMap(mentionsIn).some(isEditMention)
+    // Marked, it's what the tool changes, as the words of a new clip begin (`Workflow.bare`).
     const own = target?.type === "slot" || hasEdit ? `<self.${number}>` : `<edit:self.${number}>`
     const migrated = wordsTo(fields, undefined, tool, "prompt")
     const hasMigrated = Object.keys(migrated).length > 0
-    const words = startsFrom(tool, asset.kind, hasMigrated ? { ...fields, ...migrated } : fields, own)
+    const held = hasMigrated ? { ...fields, ...migrated } : fields
+    const words = startsFrom(tool, asset.kind, held, own)
     const sentFields: Fields = hasMigrated
       ? { ...initial, ...migrated, ...words, ...leaves, node_kind: tool.makes }
       : { ...initial, ...leaves, node_kind: tool.makes }
@@ -315,84 +309,13 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   lost.push(...gone)
   const send: Fields = { ...initial, ...hiddenFieldsClearedOnSwitch(fields, from, tool), node_kind: tool.makes }
   for (const field of Object.keys(fields)) {
+    if (field === "pickup" && tool.pickup) continue
     if (!asks.has(field) && !OWN.includes(field) && field !== "prompt") send[field] = null
   }
-  Object.assign(send, wordsTo(fields, from, tool))
+  Object.assign(send, migratePromptField(fields, from, tool))
   if (JSON.stringify(addOns.lora ?? undefined) !== JSON.stringify(fields.lora)) send.lora = addOns.lora
   if (JSON.stringify(addOns.models ?? undefined) !== JSON.stringify(fields.models)) send.models = addOns.models
   const shown = Object.fromEntries(Object.entries({ ...fields, ...send }).filter(([, value]) => value !== null))
   back.fields = Object.fromEntries(Object.keys(send).map((field) => [field, fields[field] ?? null]))
   return { row: { ...row, fields: shown }, tool: tool.id, fields: send, back, lost }
 }
-
-/** Its tool coming off leaves the box's kind and its words: where `from`, that tool, held them (folding any legacy fields into `prompt`), or on a box of words as its text. */
-export function comingOff(asset: Asset, fields: Fields, from: Tool | undefined): ToolStep {
-  const primary = mainText(from ? from.fields : fromFields(fields))?.field
-  const target =
-    asset.kind === "text"
-      ? "text"
-      : !primary || primary === "instructions" || LEGACY_H3_SET.has(primary)
-        ? "prompt"
-        : primary
-  const transferred = promptTransfer(fields, from, target)
-  const finalWords = target in transferred ? transferred[target] : fields[target]
-  const hasWords = hasPromptContent(finalWords)
-  // Named in what's sent, they stay as the rest of what the tool asked goes (folding legacy fields into `prompt`/`text`).
-  const kept: Fields =
-    asset.kind !== "text"
-      ? { ...transferred, ...(hasWords ? { [target]: finalWords } : {}) }
-      : { ...transferred, ...(hasWords && !(target in transferred) ? { text: finalWords } : {}) }
-  const shownKept: Fields = hasWords && asset.kind !== "text" ? { [target]: finalWords } : {}
-  const own = {
-    ...Object.fromEntries(Object.entries(fields).filter(([field]) => OWN.includes(field))),
-    ...shownKept,
-    node_kind: asset.kind,
-  }
-  const gone = Object.keys(fields).filter((field) => !OWN.includes(field))
-  const back: ToolStep["back"] = {
-    row: rowBack(asset),
-    tool: asset.tool ?? "",
-    fields: {
-      ...Object.fromEntries(Object.keys(kept).map((field) => [field, fields[field] ?? null])),
-      ...Object.fromEntries(gone.map((field) => [field, fields[field]])),
-      node_kind: fields.node_kind ?? null,
-    },
-  }
-  if (holdsPictures(asset)) return { row: { tool: undefined, standing: "current", fields: own, timeline: undefined }, tool: "", fields: { ...kept, node_kind: asset.kind }, back, lost: [] }
-  if (asset.kind !== "text") return { row: { tool: undefined, kind: asset.kind, noun: asset.noun, standing: "missing", fields: own, timeline: undefined }, tool: "", fields: { ...kept, node_kind: asset.kind }, back, lost: [] }
-  return {
-    row: { tool: undefined, kind: "text", noun: "version", standing: "current", fields: { ...own, text: hasWords ? finalWords : "" } },
-    tool: "",
-    fields: kept,
-    back: { ...back, fields: { ...back.fields, text: fields.text ?? null } },
-    lost: [],
-  }
-}
-
-/** What a tool can't use, in words. */
-const KIND_WORDS: Record<string, string> = { image: "images", video: "videos", audio: "audio", text: "text" }
-
-/** Why `tool` can't go on `asset`, or null when it can: a tool goes on any box of the kind it makes (tools §9). One that can't read the picture
- *  goes on all the same, and what it can't use is struck through, saying why (Paul, 11-16: "you can attach an image tool to any image"). On a box
- *  of another kind it reads, it makes a new box from it (`readsBox`); only where it can't read it at all does nothing change. */
-export function wontGoOn(tool: Tool, asset: Asset, name: string): string | null {
-  if (tool.id === CHARACTER_TOOL.id) return "Place a Character on open canvas"
-  if (asset.fields?.character) return "Open the Character to add references or create a Look"
-  if (tool.id === TEXT_TOOL.id) return "Text is a box of its own: let it go on open canvas"
-  if (toolFitsNode(tool, asset) || readsBox(tool, asset)) return null
-  if (tool.makes === asset.kind) return `${toolName(tool)} can't go on ${name}`
-  if (madeHere(tool.id)) return `${toolName(tool)} makes ${KIND_WORDS[tool.makes] ?? tool.makes}. Drop it on ${indefiniteArticle(tool.makes)} ${tool.makes} box or on open canvas`
-  if (asset.kind === "text" && asset.tool && readsFrom(tool, "text", true)) return `${toolName(tool)} can't read what ${name}'s tool writes yet`
-  return `${toolName(tool)} can't use ${KIND_WORDS[asset.kind] ?? asset.kind}, so it can't go on ${name}`
-}
-
-/** A tool carried: dropped on a box it goes on, or takes the place of the one there, and the box opens (`putTool`); on a box of another kind it reads,
- *  a new box beside it reads it. On open canvas it's a new box. Anywhere else nothing changes, and a note says why. */
-export const carryingTool = (tool: Tool): Carried => ({
-  canvas: true,
-  whyNot(name, view) {
-    if (!view?.asset) return `${toolName(tool)} can't go on ${name}`
-    return wontGoOn(tool, view.asset, name)
-  },
-  put: (store, name) => store.putTool(name, tool),
-})

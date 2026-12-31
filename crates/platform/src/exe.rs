@@ -15,7 +15,7 @@ pub struct Launch {
     /// That path's file then, through any link (Homebrew's `Cellar/<formula>/<version>/bin/cozy`).
     file: PathBuf,
     id: FileId,
-    /// This build's version (`api::VERSION`), as `cozy --version` says it.
+    /// This build's version (`api::version()`), as `cozy --version` says it.
     version: &'static str,
 }
 

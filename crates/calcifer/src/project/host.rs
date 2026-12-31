@@ -9,7 +9,7 @@ use std::{
 };
 
 use api::{
-    calcifer::{MachineState, On, OutputItem, Run, Status as RunStatus, SubmitRun},
+    calcifer::{MachineState, On, OutputItem, Run, StagedInput, Status as RunStatus, SubmitRun},
     error::{Error, Kind},
     ids::{Digest, RunId},
     interface::{Call, Interface, Slot},
@@ -239,6 +239,11 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    /// Whether `package` is installed on this computer.
+    pub(crate) fn installed(&self, package: &str) -> bool {
+        self.api.packages.installed_manifests().contains_key(package)
+    }
+
     pub(crate) fn new(api: &Arc<Api>) -> Self {
         Self { api: api.clone(), packages: Mutex::default(), project: crate::private_io::current().map(|scope| scope.storage.project_id) }
     }
@@ -351,6 +356,58 @@ impl Host {
         Ok(found)
     }
 
+    /// The releases that a run of `renderer` may come to call (`RunSpec::calls`), theirs too: each as `source` has it, with its card and files
+    /// where this computer holds them, so its machine asks no Hub for them. One that can't be read here isn't among them, nor one that's
+    /// listed by another digest than it has here: the machine goes by the manifest that lists it.
+    pub(crate) async fn releases_called(&self, hub: &str, renderer: &Renderer, on: &On, staged: &mut Vec<StagedInput>,
+        source: impl Fn(&Renderer, &mut Vec<StagedInput>) -> Result<v1::Release, Error>) -> Result<Vec<v1::Release>, Error> {
+        // Each with whether some call names its package alone.
+        let mut found: Vec<(bool, v1::Release)> = vec![];
+        let mut seen = BTreeSet::new();
+        let mut callers = vec![renderer.clone()];
+        while let Some(caller) = callers.pop() {
+            for call in &caller.calls {
+                let package = call.package.trim();
+                if api::builtins::is_builtin(package) {
+                    continue;
+                }
+                let own = package == caller.package;
+                let listed = call.release.as_deref().filter(|_| !own).map(str::trim).filter(|release| !release.is_empty());
+                let release = listed.unwrap_or(if own { &caller.release } else { "" });
+                let digest = call.release_digest.as_deref().filter(|_| !own).map(str::trim).unwrap_or_default();
+                if !seen.insert((package.to_owned(), release.to_owned(), digest.to_owned(), call.function.clone())) {
+                    continue;
+                }
+                let with = v1::Release { package: package.to_owned(), release: release.to_owned(), ..Default::default() }.name();
+                let Ok(callee) = self.read_published(hub, &with, on).await.and_then(|read| read.function(&call.function)) else { continue };
+                if !digest.is_empty() && digest != callee.digest {
+                    continue;
+                }
+                match found.iter_mut().find(|(_, known)| known.package == callee.package && known.release == callee.release) {
+                    _ if own => {}
+                    Some((alone, _)) => *alone |= listed.is_none(),
+                    None => {
+                        let mut release = source(&callee, staged)?;
+                        if release.card.is_empty() {
+                            let origin = crate::runs::hub(&self.api, hub);
+                            match crate::hub::held::sent(&self.api, &origin, &release.package, &release.release).filter(|(_, held, _)| *held == release.digest) {
+                                Some((card, _, files)) => {
+                                    release.card = card;
+                                    staged.extend(files);
+                                }
+                                None => crate::hub::held::keep_behind(&self.api, &origin, &release.package, &release.release),
+                            }
+                        }
+                        found.push((listed.is_none(), release));
+                    }
+                }
+                callers.push(callee);
+            }
+        }
+        found.sort_by_key(|(alone, _)| !alone);
+        Ok(found.into_iter().map(|(_, release)| release).collect())
+    }
+
     /// How long the newest finished run of `target` on `machine` took, in seconds.
     pub(crate) fn last_took(&self, target: &str, machine: &str) -> Option<f64> {
         let store = self.journal().ok()?;
@@ -440,8 +497,8 @@ impl Host {
         matches!(tokio::time::timeout(CONNECT, tokio::net::TcpStream::connect((host, port))).await, Ok(Ok(_)))
     }
 
-    /// The machine among `on` that already holds these bytes for this computer.
-    pub(crate) async fn holding(&self, sha256: &str, length: u64, on: &[On]) -> Option<On> {
+    /// The machine among `on` that already holds these bytes for this project.
+    pub(crate) async fn holding(&self, project: &super::Located, sha256: &str, length: u64, on: &[On]) -> Option<On> {
         let digest: Digest = sha256.parse().ok()?;
         for machine in on {
             let On::Machine(text) = machine else { continue };
@@ -450,6 +507,7 @@ impl Host {
                 continue;
             }
             let Ok((_, link)) = machines.linked(text) else { continue };
+            let Ok(link) = crate::private_io::existing_run_link(project, text, &link).await else { continue };
             if length > 0 && link.held(&digest, length).await.is_ok_and(|held| held >= length) {
                 return Some(machine.clone());
             }

@@ -9,7 +9,7 @@
 //! `(project_id, box_id)` so HTTP disconnects never cancel in-flight work, while
 //! `POST .../director/stop` cancels the active VLM run cleanly.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::BTreeSet,
     sync::Arc,
 };
 
@@ -35,18 +35,17 @@ use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
-use strassen_media::timeline::{Timeline, name_key};
+use strassen_media::timeline::Timeline;
 use tokio::sync::{oneshot, watch};
 
 use super::{
     Project,
     chat::{self, Did, Turn, View},
-    chat_asked::{self, Asked},
     chat_fit,
     db::DirectorTurnRow,
     director_loop, director_sync,
     format::{VIDEO_TIMELINE, canonical},
-    functions::{self, At, By, Came, Goes, Kept, Takes},
+    functions::{self, At, By, Came, Goes, Kept},
     history, keyed, new_key, nodes, now_ms, timeline_edit, vault,
     vlm_routes::project_cancel_signal,
 };
@@ -90,6 +89,7 @@ struct Question<'a>(&'a Project, &'a str);
 impl Drop for Question<'_> {
     fn drop(&mut self) {
         self.0.director_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(self.1);
+        crate::events::project_settled(&self.0.folder.dir);
     }
 }
 
@@ -194,8 +194,6 @@ pub(super) struct DirectorModelReply {
     pub thinking: String,
     pub calls: Vec<Called>,
     pub room: Option<Room>,
-    pub run_id: Option<String>,
-    pub metered_usd_micros: Option<u64>,
 }
 
 /// Abstraction over the Director LLM call so deterministic invariant tests can drive real
@@ -207,7 +205,7 @@ pub(super) trait DirectorModel: Send + Sync {
         req: DirectorModelRequest,
     ) -> BoxFuture<'a, Result<DirectorModelReply, Error>>;
 
-    /// Raw `qwen4/ask` side-call used by `chat_asked` and `chat_fit` / `compaction::compact`.
+    /// Raw `qwen4/ask` side-call used by `chat_fit` / `compaction::compact`.
     fn raw_ask<'a>(
         &'a self,
         _input: Map<String, Value>,
@@ -219,12 +217,6 @@ pub(super) trait DirectorModel: Send + Sync {
                 "Director backend does not implement raw_ask.",
             ))
         })
-    }
-
-    /// Drain any metered USD cost accumulated by `raw_ask` or failed/canceled Qwen-4 runs since
-    /// the previous check (used by the autonomous director loop budget accountant; `cl-1848`).
-    fn take_side_cost_usd_micros(&self) -> u64 {
-        0
     }
 }
 
@@ -335,7 +327,7 @@ pub(super) fn normalize_input_for_ask(mut input: Map<String, Value>) -> Map<Stri
 }
 
 /// Normalize a `qwen4/ask` run result so top-level `"text"` is populated from `texts[0]`
-/// (with think blocks stripped) for `compaction::said` and `chat_asked::numbers`.
+/// (with think blocks stripped) for `compaction::said`.
 pub(super) fn normalize_ask_result(result: Value) -> Value {
     let Some(mut obj) = result.as_object().cloned() else {
         return result;
@@ -480,8 +472,6 @@ impl DirectorModel for Qwen4DirectorModel {
                 thinking: probe.thinking,
                 calls: probe.calls,
                 room: probe.room,
-                run_id: Some(run.id.as_str().to_owned()),
-                metered_usd_micros: None,
             })
         })
     }
@@ -643,7 +633,6 @@ pub(super) struct HistoryState {
     earlier: Option<compaction::Summary>,
     last_room: Option<Room>,
     last_user_prompt: Option<Value>,
-    used_external_read: bool,
 }
 
 impl HistoryState {
@@ -655,10 +644,6 @@ impl HistoryState {
         self.messages.push(msg);
         self.of.push(turn_id.to_owned());
     }
-}
-
-fn reads_boxes(function: &str) -> bool {
-    matches!(function, "list_boxes" | "read_box" | "look_at")
 }
 
 /// Replay persisted `director_turns` into a `HistoryState` in `qwen4/ask` format (oldest first),
@@ -703,7 +688,6 @@ pub(super) fn build_history_state(
 
     let mut last_room: Option<Room> = None;
     let mut last_user_prompt: Option<Value> = None;
-    let used_external_read = rows.iter().flat_map(|(_, rec)| &rec.turn.calls).any(|call| reads_boxes(&call.name));
 
     for (idx, (row, rec)) in rows.iter().enumerate().skip(start_idx) {
         if let Some(room) = rec.turn.room {
@@ -762,42 +746,7 @@ pub(super) fn build_history_state(
         earlier,
         last_room,
         last_user_prompt,
-        used_external_read,
     }
-}
-
-/// Build the typed-words + Cozy-action summary sequence passed to `chat_asked::check_takes`.
-fn build_asked_turns(
-    existing: &[(DirectorTurnRow, DirectorTurnRecord)],
-    new_rows: &[(DirectorTurnRow, DirectorTurnRecord)],
-    in_flight_turn: &Turn,
-) -> Vec<(Option<String>, Vec<String>)> {
-    let mut out = Vec::new();
-    let collect_actions = |turn: &Turn| -> Vec<String> {
-        let mut actions = Vec::new();
-        for call in &turn.calls {
-            if let Some(did) = turn.did.get(&call.id)
-                && !did.failed
-                && call.name == timeline_edit::TOOL_NAME
-                && !did.said.is_empty()
-            {
-                actions.push(format!("Edited timeline ({})", did.said));
-            }
-        }
-        actions
-    };
-    for (_, rec) in existing.iter().chain(new_rows.iter()) {
-        let own = rec
-            .turn
-            .asks()
-            .then(|| chat::own_words_of(rec.turn.words(), &rec.turn.pasted));
-        out.push((own, collect_actions(&rec.turn)));
-    }
-    let live_actions = collect_actions(in_flight_turn);
-    if !live_actions.is_empty() {
-        out.push((None, live_actions));
-    }
-    out
 }
 
 pub(super) fn load_turns(
@@ -812,6 +761,13 @@ pub(super) fn load_turns(
         }
     }
     Ok(parsed)
+}
+
+/// `turns` as its model is sent them again: without the files that were deleted for good since (cl-1967).
+pub(super) fn as_sent(project: &Project, mut turns: Vec<(DirectorTurnRow, DirectorTurnRecord)>) -> Result<Vec<(DirectorTurnRow, DirectorTurnRecord)>, Error> {
+    let gone = project.folder.gone(&project.folder.lock()?, turns.iter().flat_map(|(_, held)| held.turn.kept()))?;
+    if !gone.is_empty() { turns.iter_mut().for_each(|(_, held)| held.turn.without(&gone)); }
+    Ok(turns)
 }
 
 /// RAII guard preventing concurrent Director Chat turns on the same `box_id`, carrying the
@@ -871,19 +827,6 @@ impl Drop for ActiveGuard {
     }
 }
 
-pub(super) fn rendered_shots_of(lock: &super::folder::Lock, box_name: &str) -> BTreeSet<String> {
-    lock.asset(box_name)
-        .map(|asset| {
-            asset
-                .films
-                .iter()
-                .filter(|film| !film.is_failed())
-                .filter_map(|film| film.of_shot.as_ref().map(|of| name_key(&of.shot)))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Initial state prepared synchronously before spawning or executing the Director loop.
 struct PreparedTurn {
     box_id: String,
@@ -935,7 +878,7 @@ async fn prepare_director_turn(
     let loop_enabled = director_loop::is_loop_enabled(project, &box_id)?;
     let first_turn_id = new_key();
     let (active_guard, user_cancel) = ActiveGuard::acquire(project, &box_id, &first_turn_id)?;
-    let existing = load_turns(project, &box_id)?;
+    let existing = as_sent(project, load_turns(project, &box_id)?)?;
     let first_ord = existing.last().map_or(1, |(row, _)| row.ord + 1);
     let first_after_id = existing.last().map(|(row, _)| row.turn_id.clone());
     let prev_cursor = existing.last().map(|(_, rec)| &rec.sync_cursor);
@@ -1072,31 +1015,20 @@ async fn call_model_cancellable(
     }
 }
 
-/// Whether the timeline, as it is `now`, holds nothing but what this very message made, its first plan: a script alone may ask for that, as
-/// nobody's work can be lost by it. `begun`: the message has changed the timeline already.
-pub(super) fn first_plan(now: Option<&Timeline>, own_shots: &BTreeSet<String>, begun: bool) -> bool {
-    now.is_none_or(|now| {
-        now.shots.iter().all(|shot| own_shots.contains(&name_key(&shot.id)))
-            && (begun || now.edit_sources.is_empty() && now.audio_tracks.is_empty())
-    })
-}
-
 enum TxEditOutcome {
     Applied {
         applied: timeline_edit::AppliedTimelineEdit,
-        prior_tl: Option<Timeline>,
         tl_value: Value,
         new_etag: String,
     },
     ValidationErrors(Vec<timeline_edit::TimelineValidationError>),
-    NeedsCheck,
 }
 
 /// Core Director Chat loop operating on an already-persisted `PreparedTurn`.
 ///
 /// Strictly honors J8 vault transition gate discipline (`vault.rs`): bounded `vault::admit_root`
 /// guards are held ONLY around local SQLite/CRDT reads & commits and ALWAYS dropped before
-/// awaiting any model completion, compaction, or `chat_asked` call.
+/// awaiting any model completion or compaction.
 async fn execute_director_loop(
     api: Arc<Api>,
     project: Arc<Project>,
@@ -1115,8 +1047,6 @@ async fn execute_director_loop(
     let fn_names = director_function_names(loop_enabled);
 
     let mut history_state = build_history_state(&project.id, &prep.existing);
-    let current_own = chat::own_words_of(&prep.message, &prep.pasted);
-    let current_has_typed = chat_asked::has_typed_words(&current_own);
 
     let mut new_rows: Vec<(DirectorTurnRow, DirectorTurnRecord)> =
         vec![(prep.initial_row, prep.initial_record)];
@@ -1129,12 +1059,6 @@ async fn execute_director_loop(
     let mut any_timeline_committed = false;
     let mut retry_exhausted = false;
     let mut stopped_by_user = false;
-
-    // Shots created and prompts authored during THIS user message (for `functions::timeline_takes`).
-    let mut own_created_shots: BTreeSet<String> = BTreeSet::new();
-    let mut own_authored_prompts: BTreeMap<String, String> = BTreeMap::new();
-    let mut own_notes = timeline_edit::Notes::new();
-    let mut asked_cache: HashMap<String, Asked> = HashMap::new();
 
     for round in 0..MAX_TOOL_ROUNDS_PER_MESSAGE {
         if *prep.user_cancel.borrow() {
@@ -1410,7 +1334,6 @@ async fn execute_director_loop(
                     "list_boxes" | "read_box" | "look_at" => async {
                         let _access = vault::admit_root(&project.root).await?;
                         project.require_view()?;
-                        history_state.used_external_read = true;
                         Ok(execute_read_only_tool(&api, &project, &call.name, &call.arguments).await)
                     }
                     .await,
@@ -1428,24 +1351,6 @@ async fn execute_director_loop(
                                 body.to_string(),
                                 "Timeline edit blocked — self-correction retries exhausted",
                             ))
-                        } else if !current_has_typed && {
-                            let _access = vault::admit_root(&project.root).await?;
-                            project.require_view()?;
-                            let (_, _, now) = current_box_by_id(&project, &box_id, &current_name)?;
-                            !first_plan(now.as_ref(), &own_created_shots, any_timeline_committed)
-                        } {
-                            // Item 3(a): no typed input since last user message -> refuse without calling model.
-                            let live_name = {
-                                let _access = vault::admit_root(&project.root).await?;
-                                project.require_view()?;
-                                current_box_by_id(&project, &box_id, &current_name)?.0
-                            };
-                            let takes = Takes {
-                                does: "edit the video timeline of".to_owned(),
-                                name: live_name,
-                                kind: "video".to_owned(),
-                            };
-                            Ok(Asked::No.not_done(&takes, &[]))
                         } else {
                             match timeline_edit::parse_args(&call.arguments) {
                                 Err(schema_errors) => Ok(record_validation_failure(
@@ -1456,356 +1361,183 @@ async fn execute_director_loop(
                                     &mut retry_exhausted,
                                 )),
                                 Ok(parsed_args) => {
-                                    // Item 3(b) + Item 6: check `functions::timeline_takes` via `chat_asked`
-                                    // outside any vault lease, then re-verify & apply atomically inside
-                                    // a single `folder.act` + `folder.edit` transaction.
-                                    let mut attempts = 0usize;
-                                    loop {
-                                        attempts += 1;
-                                        let (live_name, pre_takes) = {
-                                            let _access = vault::admit_root(&project.root).await?;
-                                            project.require_view()?;
-                                            let (live_name, _, current_tl) =
-                                                current_box_by_id(&project, &box_id, &current_name)?;
-                                            let rendered = project.folder.reading_lock(|lock| {
-                                                rendered_shots_of(lock, &live_name)
-                                            })?;
-                                            let mut takes = functions::timeline_takes(
-                                                &live_name,
-                                                current_tl.as_ref(),
-                                                &parsed_args.ops,
-                                                &own_created_shots,
-                                                &own_authored_prompts,
-                                                &own_notes,
-                                                &rendered,
-                                            );
-                                            if takes.is_none() && history_state.used_external_read {
-                                                takes = Some(Takes {
-                                                    does: "edit the video timeline of".to_owned(),
-                                                    name: live_name.clone(),
-                                                    kind: "video".to_owned(),
-                                                });
-                                            }
-                                            (live_name, takes)
-                                        };
+                                    let live_name = {
+                                        let _access = vault::admit_root(&project.root).await?;
+                                        project.require_view()?;
+                                        current_box_by_id(&project, &box_id, &current_name)?.0
+                                    };
+                                    let edit_tags = if turn_id == first_turn_id {
+                                        vec![message_undo_tag.clone()]
+                                    } else {
+                                        vec![
+                                            message_undo_tag.clone(),
+                                            format!("director_chat:{turn_id}"),
+                                        ]
+                                    };
 
-                                        if let Some(takes) = pre_takes {
-                                            let cache_key = takes.said();
-                                            let verdict = match asked_cache.get(&cache_key).copied() {
-                                                Some(v) => v,
-                                                None => {
-                                                    let asked_turns = build_asked_turns(
-                                                        &prep.existing,
-                                                        &new_rows,
-                                                        &turn,
-                                                    );
-                                                    let run_check = |input: Map<String, Value>| {
-                                                        async move {
-                                                            let normalized =
-                                                                normalize_input_for_ask(input);
-                                                            model
-                                                                .raw_ask(normalized)
-                                                                .await
-                                                                .map(normalize_ask_result)
-                                                        }
-                                                        .boxed()
-                                                    };
-                                                    let takes_slice = [&takes];
-                                                    let res = tokio::select! {
-                                                        biased;
-                                                        () = wait_user_cancel(&mut prep.user_cancel) => {
-                                                            stopped_by_user = true;
-                                                            Asked::No
-                                                        }
-                                                        checked = chat_asked::check_takes(
-                                                            &base_input,
-                                                            &asked_turns,
-                                                            &current_own,
-                                                            &takes_slice,
-                                                            &run_check,
-                                                        ) => {
-                                                            checked
-                                                                .ok()
-                                                                .and_then(|v| v.into_iter().next())
-                                                                .unwrap_or(Asked::Unsaid)
-                                                        }
-                                                    };
-                                                    if stopped_by_user {
-                                                        break Ok(Did::failed(
-                                                            "Not done: the person stopped it.",
-                                                            "Not done",
-                                                        ));
-                                                    }
-                                                    asked_cache.insert(cache_key, res);
-                                                    res
-                                                }
-                                            };
-                                            if verdict != Asked::Yes {
-                                                break Ok(verdict.not_done(&takes, &[]));
-                                            }
-                                        }
-
-                                        let edit_tags = if turn_id == first_turn_id {
-                                            vec![message_undo_tag.clone()]
-                                        } else {
-                                            vec![
-                                                message_undo_tag.clone(),
-                                                format!("director_chat:{turn_id}"),
-                                            ]
-                                        };
-
-                                        let tx_res: Result<TxEditOutcome, Error> = async {
-                                            let _access = vault::admit_root(&project.root).await?;
-                                            project.require_view()?;
-                                            history::as_director(&live_name, edit_tags, None, async {
-                                                project.folder.act(|| {
-                                                    let lock = project.folder.lock()?;
-                                                    let edit_outcome = project.folder.edit(|written| {
-                                                        let idx = written
-                                                            .boxes
-                                                            .iter()
-                                                            .position(|b| {
-                                                                !box_id.is_empty() && b.id == box_id
-                                                            })
-                                                            .or_else(|| written.find(&live_name))
-                                                            .ok_or_else(|| {
-                                                                Error::new(
-                                                                    Kind::NotFound,
-                                                                    "asset_unknown",
-                                                                    "Video node no longer exists.",
-                                                                )
-                                                            })?;
-                                                        let name_now = written.boxes[idx].name.clone();
-                                                        let current_tl_now = parse_stored_timeline(
-                                                            written.boxes[idx].get(VIDEO_TIMELINE),
-                                                        )?;
-
-                                                        if !current_has_typed
-                                                            && !first_plan(
-                                                                current_tl_now.as_ref(),
-                                                                &own_created_shots,
-                                                                any_timeline_committed,
-                                                            )
-                                                        {
-                                                            return Ok(TxEditOutcome::NeedsCheck);
-                                                        }
-
-                                                        let rendered_now =
-                                                            rendered_shots_of(&lock, &name_now);
-                                                        let mut live_takes = functions::timeline_takes(
-                                                            &name_now,
-                                                            current_tl_now.as_ref(),
-                                                            &parsed_args.ops,
-                                                            &own_created_shots,
-                                                            &own_authored_prompts,
-                                                            &own_notes,
-                                                            &rendered_now,
-                                                        );
-                                                        if live_takes.is_none()
-                                                            && history_state.used_external_read
-                                                        {
-                                                            live_takes = Some(Takes {
-                                                                does: "edit the video timeline of"
-                                                                    .to_owned(),
-                                                                name: name_now.clone(),
-                                                                kind: "video".to_owned(),
-                                                            });
-                                                        }
-                                                        if let Some(ref lt) = live_takes
-                                                            && asked_cache.get(&lt.said())
-                                                                != Some(&Asked::Yes)
-                                                        {
-                                                            return Ok(TxEditOutcome::NeedsCheck);
-                                                        }
-
-                                                        let ctx =
-                                                            timeline_edit::ProjectContext::from_snapshot_for_box(
-                                                                &project.folder,
-                                                                written,
-                                                                &lock,
-                                                                Some(&name_now),
-                                                            );
-                                                        match timeline_edit::apply_and_validate(
-                                                            &parsed_args,
-                                                            current_tl_now.as_ref(),
-                                                            &ctx,
-                                                        ) {
-                                                            Ok(applied) => {
-                                                                let tl_value = serde_json::to_value(
-                                                                    &applied.timeline,
-                                                                )
-                                                                .map_err(|e| {
-                                                                    Error::internal(
-                                                                        "timeline_serialize",
-                                                                        format!("Failed to serialize video_timeline: {e}"),
-                                                                    )
-                                                                })?;
-                                                                history::set_director_words(
-                                                                    &applied.summary,
-                                                                );
-                                                                written.boxes[idx].set(
-                                                                    VIDEO_TIMELINE,
-                                                                    tl_value.clone(),
-                                                                );
-                                                                let new_etag =
-                                                                    written.boxes[idx].etag();
-                                                                Ok(TxEditOutcome::Applied {
-                                                                    applied,
-                                                                    prior_tl: current_tl_now,
-                                                                    tl_value,
-                                                                    new_etag,
-                                                                })
-                                                            }
-                                                            Err(errs) => {
-                                                                Ok(TxEditOutcome::ValidationErrors(
-                                                                    errs,
-                                                                ))
-                                                            }
-                                                        }
-                                                    })?;
-
-                                                    if let TxEditOutcome::Applied {
-                                                        ref applied,
-                                                        ref tl_value,
-                                                        ref new_etag,
-                                                        ..
-                                                    } = edit_outcome
-                                                    {
-                                                        // Persist assistant/tool step in the SAME tx as `folder.edit`!
-                                                        let step_did = Did {
-                                                            output: applied
-                                                                .confirmation_json()
-                                                                .to_string(),
-                                                            said: applied.summary.clone(),
-                                                            ..Did::default()
-                                                        };
-                                                        let mut staged_turn = turn.clone();
-                                                        staged_turn
-                                                            .did
-                                                            .insert(call.id.clone(), step_did);
-                                                        let mut staged_cursor = last_cursor.clone();
-                                                        staged_cursor.last_seen_timeline =
-                                                            Some(tl_value.clone());
-                                                        staged_cursor.last_seen_etag =
-                                                            new_etag.clone();
-                                                        let staged_record = DirectorTurnRecord {
-                                                            turn: staged_turn,
-                                                            answer_text: reply.answer_text.clone(),
-                                                            at_ms: round_at_ms,
-                                                            timeline_committed: true,
-                                                            undo_tag: Some(
-                                                                message_undo_tag.clone(),
-                                                            ),
-                                                            sync_cursor: staged_cursor,
-                                                        };
-                                                        let encoded = serde_json::to_string(
-                                                            &staged_record,
-                                                        )
-                                                        .map_err(|e| {
-                                                            Error::internal(
-                                                                "director_turn_encode",
-                                                                e.to_string(),
+                                    let tx_res: Result<TxEditOutcome, Error> = async {
+                                        let _access = vault::admit_root(&project.root).await?;
+                                        project.require_view()?;
+                                        history::as_director(&live_name, edit_tags, None, async {
+                                            project.folder.act(|| {
+                                                let lock = project.folder.lock()?;
+                                                let edit_outcome = project.folder.edit(|written| {
+                                                    let idx = written
+                                                        .boxes
+                                                        .iter()
+                                                        .position(|b| {
+                                                            !box_id.is_empty() && b.id == box_id
+                                                        })
+                                                        .or_else(|| written.find(&live_name))
+                                                        .ok_or_else(|| {
+                                                            Error::new(
+                                                                Kind::NotFound,
+                                                                "asset_unknown",
+                                                                "Video node no longer exists.",
                                                             )
                                                         })?;
-                                                        let staged_row = DirectorTurnRow {
-                                                            box_id: box_id.clone(),
-                                                            turn_id: turn_id.clone(),
-                                                            ord: round_ord,
-                                                            after_id: round_after_id.clone(),
-                                                            record: encoded,
-                                                        };
-                                                        project.folder.write_director_turns(
-                                                            vec![staged_row],
-                                                            Vec::new(),
-                                                        )?;
-                                                    }
-                                                    Ok(edit_outcome)
-                                                })
-                                            })
-                                            .await
-                                        }
-                                        .await;
+                                                    let name_now = written.boxes[idx].name.clone();
+                                                    let current_tl_now = parse_stored_timeline(
+                                                        written.boxes[idx].get(VIDEO_TIMELINE),
+                                                    )?;
 
-                                        match tx_res {
-                                            Ok(TxEditOutcome::NeedsCheck) if attempts < 3 => {
-                                                continue;
-                                            }
-                                            Ok(TxEditOutcome::NeedsCheck) => {
-                                                break Ok(Did::failed(
-                                                    "Timeline changed concurrently; re-read and retry.",
-                                                    "Timeline changed concurrently",
-                                                ));
-                                            }
-                                            Ok(TxEditOutcome::Applied {
-                                                applied,
-                                                prior_tl,
-                                                ..
-                                            }) => {
-                                                // Record shots created & prompts authored by THIS message.
-                                                let prior_by_key: BTreeMap<String, String> =
-                                                    prior_tl
-                                                        .as_ref()
-                                                        .map(|tl| {
-                                                            tl.shots
-                                                                .iter()
-                                                                .map(|s| {
-                                                                    (
-                                                                        name_key(&s.id),
-                                                                        s.prompt.clone(),
-                                                                    )
-                                                                })
-                                                                .collect()
-                                                        })
-                                                        .unwrap_or_default();
-                                                for shot in &applied.timeline.shots {
-                                                    let key = name_key(&shot.id);
-                                                    match prior_by_key.get(&key) {
-                                                        None => {
-                                                            own_created_shots.insert(key.clone());
-                                                            own_authored_prompts
-                                                                .insert(key, shot.prompt.clone());
+                                                    let ctx =
+                                                        timeline_edit::ProjectContext::from_snapshot_for_box(
+                                                            &project.folder,
+                                                            written,
+                                                            &lock,
+                                                            Some(&name_now),
+                                                        );
+                                                    match timeline_edit::apply_and_validate(
+                                                        &parsed_args,
+                                                        current_tl_now.as_ref(),
+                                                        &ctx,
+                                                    ) {
+                                                        Ok(applied) => {
+                                                            let tl_value = serde_json::to_value(
+                                                                &applied.timeline,
+                                                            )
+                                                            .map_err(|e| {
+                                                                Error::internal(
+                                                                    "timeline_serialize",
+                                                                    format!("Failed to serialize video_timeline: {e}"),
+                                                                )
+                                                            })?;
+                                                            history::set_director_words(
+                                                                &applied.summary,
+                                                            );
+                                                            written.boxes[idx].set(
+                                                                VIDEO_TIMELINE,
+                                                                tl_value.clone(),
+                                                            );
+                                                            let new_etag =
+                                                                written.boxes[idx].etag();
+                                                            Ok(TxEditOutcome::Applied {
+                                                                applied,
+                                                                tl_value,
+                                                                new_etag,
+                                                            })
                                                         }
-                                                        Some(old_prompt)
-                                                            if old_prompt != &shot.prompt =>
-                                                        {
-                                                            own_authored_prompts
-                                                                .insert(key, shot.prompt.clone());
+                                                        Err(errs) => {
+                                                            Ok(TxEditOutcome::ValidationErrors(
+                                                                errs,
+                                                            ))
                                                         }
-                                                        Some(_) => {}
                                                     }
+                                                })?;
+
+                                                if let TxEditOutcome::Applied {
+                                                    ref applied,
+                                                    ref tl_value,
+                                                    ref new_etag,
+                                                    ..
+                                                } = edit_outcome
+                                                {
+                                                    // Persist assistant/tool step in the SAME tx as `folder.edit`!
+                                                    let step_did = Did {
+                                                        output: applied
+                                                            .confirmation_json()
+                                                            .to_string(),
+                                                        said: applied.summary.clone(),
+                                                        ..Did::default()
+                                                    };
+                                                    let mut staged_turn = turn.clone();
+                                                    staged_turn
+                                                        .did
+                                                        .insert(call.id.clone(), step_did);
+                                                    let mut staged_cursor = last_cursor.clone();
+                                                    staged_cursor.last_seen_timeline =
+                                                        Some(tl_value.clone());
+                                                    staged_cursor.last_seen_etag =
+                                                        new_etag.clone();
+                                                    let staged_record = DirectorTurnRecord {
+                                                        turn: staged_turn,
+                                                        answer_text: reply.answer_text.clone(),
+                                                        at_ms: round_at_ms,
+                                                        timeline_committed: true,
+                                                        undo_tag: Some(
+                                                            message_undo_tag.clone(),
+                                                        ),
+                                                        sync_cursor: staged_cursor,
+                                                    };
+                                                    let encoded = serde_json::to_string(
+                                                        &staged_record,
+                                                    )
+                                                    .map_err(|e| {
+                                                        Error::internal(
+                                                            "director_turn_encode",
+                                                            e.to_string(),
+                                                        )
+                                                    })?;
+                                                    let staged_row = DirectorTurnRow {
+                                                        box_id: box_id.clone(),
+                                                        turn_id: turn_id.clone(),
+                                                        ord: round_ord,
+                                                        after_id: round_after_id.clone(),
+                                                        record: encoded,
+                                                    };
+                                                    project.folder.write_director_turns(
+                                                        vec![staged_row],
+                                                        Vec::new(),
+                                                    )?;
                                                 }
-                                                let noted = timeline_edit::notes(prior_tl.as_ref().and_then(|tl| tl.continuity.as_ref()));
-                                                own_notes.extend(
-                                                    timeline_edit::notes(applied.timeline.continuity.as_ref())
-                                                        .into_iter()
-                                                        .filter(|(on, says)| noted.get(on) != Some(says)),
-                                                );
-                                                consecutive_timeline_failures = 0;
-                                                last_failed_timeline_canonical = None;
-                                                step_committed_timeline = true;
-                                                any_timeline_committed = true;
+                                                Ok(edit_outcome)
+                                            })
+                                        })
+                                        .await
+                                    }
+                                    .await;
 
-                                                break Ok(Did {
-                                                    output: applied
-                                                        .confirmation_json()
-                                                        .to_string(),
-                                                    said: applied.summary,
-                                                    ..Did::default()
-                                                });
-                                            }
-                                            Ok(TxEditOutcome::ValidationErrors(
-                                                validation_errors,
-                                            )) => {
-                                                break Ok(record_validation_failure(
-                                                    &validation_errors,
-                                                    &canonical_args,
-                                                    &mut consecutive_timeline_failures,
-                                                    &mut last_failed_timeline_canonical,
-                                                    &mut retry_exhausted,
-                                                ));
-                                            }
-                                            Err(err) => break Err(err),
+                                    match tx_res {
+                                        Ok(TxEditOutcome::Applied {
+                                            applied,
+                                            ..
+                                        }) => {
+                                            consecutive_timeline_failures = 0;
+                                            last_failed_timeline_canonical = None;
+                                            step_committed_timeline = true;
+                                            any_timeline_committed = true;
+
+                                            Ok(Did {
+                                                output: applied
+                                                    .confirmation_json()
+                                                    .to_string(),
+                                                said: applied.summary,
+                                                ..Did::default()
+                                            })
                                         }
+                                        Ok(TxEditOutcome::ValidationErrors(
+                                            validation_errors,
+                                        )) => {
+                                            Ok(record_validation_failure(
+                                                &validation_errors,
+                                                &canonical_args,
+                                                &mut consecutive_timeline_failures,
+                                                &mut last_failed_timeline_canonical,
+                                                &mut retry_exhausted,
+                                            ))
+                                        }
+                                        Err(err) => Err(err),
                                     }
                                 }
                             }
@@ -1832,7 +1564,7 @@ async fn execute_director_loop(
                     | director_loop::EXTRACT_ANCHOR_TOOL => Ok(Did::failed(
                         if loop_enabled {
                             format!(
-                                "Tool `{}` requires an explicitly approved director loop grant. Call `{}` first so the user can review the scope and USD cap and click Start.",
+                                "Tool `{}` requires an explicitly approved director loop grant. Call `{}` first so the user can review it and click Start.",
                                 call.name,
                                 director_loop::PROPOSE_LOOP_TOOL,
                             )
@@ -2287,8 +2019,8 @@ pub(super) async fn read(
     Path((id, name)): Path<(String, String)>,
 ) -> Result<Json<DirectorThread>, Refusal> {
     let project = api.projects.get(&api, &id)?;
-    // The thread is read all the same if nobody can say what its loop would cost now.
-    let _ = director_loop::requote(&api, &project, &name).await;
+    // The thread is read all the same if nobody can say where its loop would go now.
+    let _ = director_loop::look_again(&api, &project, &name).await;
     let _access = vault::admit_root(&project.root).await.map_err(Refusal)?;
     project.require_view().map_err(Refusal)?;
     let (box_id, box_name, timeline_etag) = resolve_video_box(&project, &name).map_err(Refusal)?;
@@ -2480,7 +2212,7 @@ pub(super) async fn loop_pause(
 }
 
 /// `POST /v1/projects/{id}/assets/{name}/director/loop/resume`: `"Go on"` — clears the pause flag
-/// (`Paused -> Running`), preserving exact spent USD, render counts, USD cap, and shot scope.
+/// (`Paused -> Running`), preserving render counts and shot scope.
 pub(super) async fn loop_resume(
     State(api): State<Arc<Api>>,
     Path((id, name)): Path<(String, String)>,

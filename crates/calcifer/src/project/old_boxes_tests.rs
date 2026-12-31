@@ -5,6 +5,9 @@
 //! change sent, `eb541c7882` (`sent.json`). What Qwen4 is asked is as #6447 made it, taken from this test's run on that RC alone, `b356790636`: a length
 //! or sound that nobody set isn't said as if they had, and is named among `inferable_params`. Then each is rendered once more after its timeline was read and saved back, as a change on the page does:
 //! what is another then is meant so, and written down with its reason (`on_purpose.json`).
+//!
+//! The boxes of other models (`others` in `boxes.json`) are put into that project before it's opened, and what they sent is from the RC before a box held a
+//! model, `fd017ba3b2`. Among them, for what a box names (cl-1919): as many pictures as Klein takes, one frame of a clip, a part of one, and a Character.
 use std::{collections::BTreeMap, path::Path as FsPath, sync::Arc, time::{Duration, Instant}};
 
 use api::{calcifer::goes::{Goes, segment_seed}, machine as v1};
@@ -18,7 +21,7 @@ use crate::{api::Api, store::{RunFilter, RunJournal as _, RunRow}};
 const SAVED: &[u8] = include_bytes!("old_boxes/0.30.0-rc.768.zip");
 const BOXES: &str = include_str!("old_boxes/boxes.json");
 const SENT: &str = include_str!("old_boxes/sent.json");
-/// What differs on purpose once a box's timeline was saved again: by render, why, and each field with what it is now.
+/// What differs on purpose, mostly once a box's timeline was saved again: by render, why, and each field with what it is now.
 const ON_PURPOSE: &str = include_str!("old_boxes/on_purpose.json");
 const ENHANCER: &str = "prompt-enhancer/";
 /// Nothing more is on its way once this passes without a new run.
@@ -112,11 +115,34 @@ fn sentence(refused: &str) -> &str {
     refused.trim_start_matches("media config error: ")
 }
 
-/// Everything a machine is asked when the box of `case` is rendered with `ask`: whole requests, Qwen4's first. `back`: its timeline is saved back first.
-async fn sent(case: String, mut ask: Value, back: bool) -> Value {
+/// What's done with a box before it's rendered.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    AsItWas,
+    /// Its timeline is read and saved back.
+    SavedBack,
+    /// Its clip is said in the words, `<Edit:Film>`, and not in the field that only an edit has (cl-1912).
+    InWords,
+}
+
+/// Everything a machine is asked when the box of `case` is rendered with `ask`: whole requests, Qwen4's first.
+async fn sent(case: String, mut ask: Value, how: How) -> Value {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("project");
     zip::ZipArchive::new(std::io::Cursor::new(SAVED)).unwrap().extract(&dir).unwrap();
+    let others = &serde_json::from_str::<Value>(BOXES).unwrap()["others"];
+    if let Some(held) = others.get(&case) {
+        let said = held.to_string();
+        for (name, held) in others.as_object().unwrap().iter().filter(|(name, _)| **name == case || said.contains(&format!("<{name}>"))) {
+            let (tool, fields) = held.as_object().unwrap().iter().next().unwrap();
+            let fields = fields.as_object().unwrap();
+            super::folder::Folder::at(&dir).edit(|written| match tool.is_empty() {
+                // With the takes that it has: a look typed anew may have none.
+                true => written.restored(super::written::Boxed { id: "project-000000000000000000000000000ce9e5".into(), name: name.clone(), fields: fields.clone().into_iter().collect(), at: None }),
+                false => written.added(name, tool, fields).map(drop),
+            }).unwrap();
+        }
+    }
     let mut held = vec![];
     files_under(&dir, &mut held);
     let own: Vec<String> = held.iter().map(|file| sha256(&std::fs::read(file).unwrap())).collect();
@@ -129,7 +155,13 @@ async fn sent(case: String, mut ask: Value, back: bool) -> Value {
     let name = asked.remove("box").and_then(|name| name.as_str().map(str::to_owned)).unwrap_or(case);
     let read = nodes::read(State(api.clone()), Path(project.id.clone()), Query(serde_json::from_value(json!({"names": name})).unwrap())).await.unwrap().0;
     let node = serde_json::to_value(read).unwrap()["nodes"][&name].clone();
-    if back {
+    if how == How::InWords {
+        let fields = node.as_object().unwrap().values().find(|fields| fields["plate"].is_string()).expect("its clip is in the field");
+        let words = format!("{} {}", fields["plate"].as_str().unwrap().replacen('<', "<Edit:", 1), fields["prompt"].as_str().unwrap_or_default());
+        let body = Bytes::from(json!({"fields": {"plate": null, "prompt": words}}).to_string());
+        assets::patch(State(api.clone()), Path((project.id.clone(), name.clone())), Ok(body)).await.unwrap_or_else(|why| panic!("{name}: {}", why.0.message));
+    }
+    if how == How::SavedBack {
         let body = Bytes::from(json!({"fields": {"video_timeline": node["video_timeline"]}}).to_string());
         if let Err(refused) = assets::patch(State(api.clone()), Path((project.id.clone(), name.clone())), Ok(body)).await {
             api.down().await.unwrap();
@@ -163,7 +195,7 @@ async fn sent(case: String, mut ask: Value, back: bool) -> Value {
             let mut files = vec![];
             files_under(root.path(), &mut files);
             let other = |text: &str| {
-                if text.contains(api::RELEASE) { return Some(text.replace(api::RELEASE, "this release")) }
+                if text.contains(api::release()) { return Some(text.replace(api::release(), "this release")) }
                 if text.contains(root.path().to_str().unwrap()) { return Some("a path here".to_owned()) }
                 let hex = text.strip_prefix("sha256:").filter(|_| !own.iter().any(|held| held == text))?;
                 let film = files.iter().find(|file| std::fs::read(file).is_ok_and(|bytes| hex::encode(Sha256::digest(&bytes)) == hex))?;
@@ -224,6 +256,31 @@ fn differs(at: &str, was: &Value, now: &Value, said: &mut BTreeMap<String, (Valu
     }
 }
 
+/// Also the line that a long shot was divided from (cl-1914): it's the first part's name. That no machine gets it is `old_boxes_go_as_they_did`'s.
+#[test]
+fn every_word_typed_in_an_old_timeline_is_in_what_its_read_as() {
+    // The film's hash is put in as the project is made; here any will do.
+    let boxes: Value = serde_json::from_str(&BOXES.replace("\"FILM\"", &format!("\"sha256:{}\"", "0".repeat(64)))).unwrap();
+    let mut names = BTreeMap::new();
+    for (case, held) in boxes["nodes"].as_object().unwrap() {
+        let old = &held["video_timeline"];
+        if old["version"] != 1 { continue }
+        let now = super::video_timeline::served(old);
+        assert_eq!(now["version"], 2, "{case} isn't read: {now}");
+        // Left out where there's none.
+        let shots = now["shots"].as_array().map_or(&[][..], Vec::as_slice);
+        let there = |words: &str| shots.iter().flat_map(|shot| [&shot["prompt"], &shot["label"]]).filter_map(Value::as_str).any(|said| said.contains(words.trim()));
+        for span in old["generate"].as_array().unwrap() {
+            for words in [&span["prompt"]].into_iter().chain(span["segments"].as_array().into_iter().flatten().map(|part| &part["prompt"])).filter_map(Value::as_str) {
+                assert!(there(words), "{case}: {words:?} is gone: {now}");
+            }
+        }
+        names.extend(shots.iter().filter_map(|shot| Some((case.as_str(), shot["label"].as_str()?.to_owned()))));
+    }
+    let divided = [("divided_elsewhere", "A trawler comes in."), ("long_divided", "<Performer> mends a net, then rows out for half a minute.")];
+    assert_eq!(names, divided.map(|(case, line)| (case, line.to_owned())).into(), "only a divided shot gets a name");
+}
+
 #[test]
 fn old_boxes_go_as_they_did() {
     assert!(strassen_media::ffmpeg_available() && strassen_media::ffprobe_available(), "an edit's part of its film is cut with ffmpeg");
@@ -235,16 +292,22 @@ fn old_boxes_go_as_they_did() {
         let mut renders = vec![];
         for (case, ask) in boxes["asked"].as_object().unwrap() {
             let has_timeline = !boxes["nodes"][ask["box"].as_str().unwrap_or(case)]["video_timeline"].is_null();
-            renders.extend([false, true].into_iter().filter(|back| !back || has_timeline).map(|back| (case.clone(), ask.clone(), back)));
+            let has_clip = boxes["nodes"][ask["box"].as_str().unwrap_or(case)]["minimax-h3/edit"]["plate"].is_string();
+            let hows = [How::AsItWas, How::SavedBack, How::InWords].into_iter().filter(|how| match how {
+                How::AsItWas => true,
+                How::SavedBack => has_timeline,
+                How::InWords => has_clip && !has_timeline,
+            });
+            renders.extend(hows.map(|how| (case.clone(), ask.clone(), how)));
         }
         for some in renders.chunks(AT_ONCE) {
-            let going: Vec<_> = some.iter().cloned().map(|(case, ask, back)| tokio::spawn(sent(case, ask, back))).collect();
-            for ((case, ask, back), going) in some.iter().zip(going) {
-                let (render, now) = (format!("{case}{}", if *back { ", saved back" } else { "" }), going.await.unwrap());
+            let going: Vec<_> = some.iter().cloned().map(|(case, ask, how)| tokio::spawn(sent(case, ask, how))).collect();
+            for ((case, ask, how), going) in some.iter().zip(going) {
+                let (render, now) = (format!("{case}{}", match how { How::AsItWas => "", How::SavedBack => ", saved back", How::InWords => ", in words" }), going.await.unwrap());
                 let mut fields = BTreeMap::new();
                 differs("", &by_function(&before[ask["as"].as_str().unwrap_or(case)]), &by_function(&now), &mut fields);
                 all.insert(render.clone(), now);
-                let meant = if *back { &on_purpose[&render]["fields"] } else { &Value::Null };
+                let meant = &on_purpose[&render]["fields"];
                 for at in meant.as_object().into_iter().flat_map(Map::keys).filter(|at| !fields.contains_key(*at)) {
                     said.push(format!("{render}{at}\n    goes as it did, though it's written down as another on purpose"));
                 }

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
+import { useRewrite } from "./EnhancedPromptDrawer"
 import { atDefault, fieldsOf } from "./controls"
 import {
   type ContinuousMegapixelsSpec,
@@ -110,7 +111,7 @@ function ContinuousMegapixelsBar({ name, toolId, spec }: { name: string; toolId:
         title={field.label}
         onClick={() => (open ? closePopover() : setOpen(true))}
       >
-        <span>{pillLabel}</span>
+        <span>{pillLabel === "Auto" ? `Auto ${spec.unit}` : pillLabel}</span>
         <span className="mp-caret" aria-hidden="true">▾</span>
       </button>
       {open && (
@@ -204,22 +205,27 @@ function ContinuousMegapixelsBar({ name, toolId, spec }: { name: string; toolId:
 }
 
 /** First-class `megapixels` control promoted into the Focus model bar beside `Overrides`. */
-export function MegapixelsBarControl({ name, view }: { name: string; view: NodeRecord }) {
+export function MegapixelsBarControl({ name, view, row = (_, control) => control }: { name: string; view: NodeRecord; /** Where it stands beside its name. */ row?: (label: string, control: ReactNode) => ReactNode }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
+  const { enhancerMode, entry } = useRewrite(name, view)
   if (!view.asset?.tool) return null
   const fields = fieldsOf(view.asset, tools)
   const field = megapixelsFieldOf(fields)
   if (!field || !shouldPromoteMegapixels(view, field)) return null
-  const spec = resolveMegapixelsBarSpec(field, store.valueOf(name, field.field))
+  const chosen = entry?.inferred_params
+  const megapixels = typeof chosen?.megapixels === "number" ? chosen.megapixels : undefined
+  const words = field.inferable ? { read: entry || enhancerMode === "off" ? { megapixels, original: chosen?.keep_size === true } : undefined } : undefined
+  const spec = resolveMegapixelsBarSpec(field, store.valueOf(name, field.field), words)
   if (!spec) return null
-  return (
+  return row(
+    "Size",
     <WhenOff why={whenOff(field, fields, (peer) => store.valueOf(name, peer))}>
       {spec.mode === "discrete" ? (
         <DiscreteMegapixelsBar name={name} spec={spec} />
       ) : (
         <ContinuousMegapixelsBar name={name} toolId={view.asset.tool} spec={spec} />
       )}
-    </WhenOff>
+    </WhenOff>,
   )
 }

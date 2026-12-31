@@ -27,6 +27,18 @@
   margin: 0;
   transform: none;
 }
+/* The bar is at the top: its models are listed below it. */
+.chat-bar .tool-switcher-menu {
+  top: calc(100% + 8px);
+  bottom: auto;
+}
+.chat-bar .model-picker {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  width: min(640px, 80vw);
+  box-shadow: 0 12px 36px var(--shadow);
+}
 .chat-bar > .tb {
   min-height: 42px;
   padding: 0 12px;

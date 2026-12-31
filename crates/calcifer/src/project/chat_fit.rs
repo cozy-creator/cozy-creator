@@ -99,8 +99,6 @@ pub(super) enum How<'a> {
     /// `waited`: someone waits for the answer. The question's place is among the runs sent with it, which don't wait for a summary.
     Question { waited: bool, member: &'a host::Member },
     Ahead,
-    /// Not a summary: something else the model is asked beside the conversation, which the chat waits for (`chat_asked`).
-    Beside,
 }
 
 /// One of a package's functions as a chat calls it.
@@ -383,13 +381,20 @@ impl Walk {
         if let How::Question { member, .. } = asking.how {
             member.leave();
         }
+        // As `chat::view` has it: without what was deleted for good since.
+        let seen = asking.lock.asset(asking.name).into_iter().flat_map(super::folder::Asset::seen);
+        let gone = self.folder().gone(asking.lock, seen)?;
+        let mut earlier = chat::sent(line, from).1.map(|summed| summed.summary.clone());
+        earlier.iter_mut().for_each(|summary| summary.without(&gone));
+        let mut asked = line.iter().find(|(_, turn)| turn.asks()).map(|(_, turn)| turn.prompt.clone());
+        asked.iter_mut().for_each(|prompt| compaction::forget(prompt, &gone));
         let talk = Talk {
             input: &model.input,
             prompt: Some(&model.prompt),
             max_tokens: model.package.maker()?.is_some_and(|maker| maker.accepts.contains("max_tokens")),
             messages: view.messages.clone(),
-            earlier: chat::sent(line, from).1.map(|summed| summed.summary.clone()),
-            asked: line.iter().find(|(_, turn)| turn.asks()).map(|(_, turn)| turn.prompt.clone()),
+            earlier,
+            asked,
             scale,
             next,
             limit,
@@ -422,7 +427,7 @@ impl Walk {
         let gone_files = BTreeSet::new();
         let call = binder::Call { name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone_files, pickup: None, inline: &[], enhanced: None };
         let mut input = binder::bind(&call)?.payload;
-        functions::offered(&mut input, &maker.accepts, true);
+        functions::offered(&mut input, &maker.accepts, true, doc.assets[i].id == super::assistant::ID);
         Ok(Model { package, made, prompt, input, own: false })
     }
 
@@ -476,7 +481,7 @@ impl Walk {
                 continue;
             }
             let ended = match how {
-                How::Question { .. } | How::Beside => self.host.ended(&run.id).await?,
+                How::Question { .. } => self.host.ended(&run.id).await?,
                 How::Ahead => match self.out_of_the_way(asking, &run).await? {
                     Some(ended) => ended,
                     None => continue,

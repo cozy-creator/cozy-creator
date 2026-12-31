@@ -394,6 +394,8 @@ mod tests {
             no_enhance: false,
             downloads: true,
             unattended: false,
+            with: None,
+            draft: None,
         };
 
         let code = submit(&ctx, &project, &args, runs).await.unwrap();

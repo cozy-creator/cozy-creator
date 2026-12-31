@@ -207,12 +207,14 @@ it("shows what another writer made of a field just saved here, whatever comes la
 
 /** Every method of the page's client that a change goes by. */
 const WRITES = {
+  patchDraft: (client, write) => client.patchDraft("p", "hero", "d", { active: true }, write),
   patchProjectView: (client, write) => client.patchProjectView("p", {}, write),
   import: (client, write) => client.import("p", "key", {}, write),
   approve: (client, write) => client.approve("p", "hero", "1", write),
   unpin: (client, write) => client.unpin("p", "hero", write),
   render: (client, write) => client.render("p", ["hero"], [], "key", {}, write),
   chatWork: (client, write) => client.chatWork("p", "hero", { say: "go_on", answer: "a", on: [] }, write),
+  tellAssistant: (client, write) => client.tellAssistant("p", { take: "t", text: "And then?" }, write),
   lineUp: (client, write) => client.lineUp("p", "chat", { take: "t", text: "And then?" }, write),
   changeMessage: (client, write) => client.changeMessage("p", "chat", "t", { text: "Then what?" }, write),
   sendDirectorMessage: (client, write) => client.sendDirectorMessage("p", "hero", { message: "Add a shot", on: [] }, write),

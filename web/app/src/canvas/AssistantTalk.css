@@ -1,0 +1,236 @@
+/* The talk with the assistant (cl-1926): it fills what holds it, from about 200 px high. */
+.assistant-talk {
+  container-type: size;
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.assistant-talk .chat-said {
+  flex: 1;
+  padding: 4px 14px 20px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font-size: var(--body);
+  overscroll-behavior: contain;
+}
+/* A short talk stands at the field, where the next word goes. */
+.assistant-talk .chat-said::before {
+  content: "";
+  display: block;
+}
+.assistant-talk .chat-said:has(> .chat-turn) {
+  display: flex;
+  flex-direction: column;
+}
+.assistant-talk .chat-said:has(> .chat-turn)::before {
+  flex: 1;
+}
+.assistant-talk .chat-said > * {
+  flex: none;
+}
+.assistant-talk .chat-turn + .chat-turn {
+  margin-top: 26px;
+}
+.assistant-talk .chat-turn {
+  position: relative;
+}
+.assistant-talk .chat-asked {
+  max-width: 90%;
+  margin-bottom: 10px;
+  background: color-mix(in srgb, var(--ember) 15%, var(--panel));
+}
+.assistant-talk .chat-files img {
+  max-width: 96px;
+  max-height: 96px;
+}
+.assistant-talk .chat-asks {
+  max-width: 100%;
+}
+.assistant-foot {
+  flex: none;
+  padding: 6px 12px 14px;
+  font-size: var(--body);
+}
+.assistant-cannot {
+  margin: 12px 0 4px;
+  padding: 9px 12px;
+  border: 1px solid var(--line2);
+  border-radius: var(--round2);
+}
+.assistant-talk .chat-composer {
+  padding: 5px 5px 5px 14px;
+  border-radius: 24px;
+}
+.assistant-talk .chat-composer:focus-within {
+  border-color: var(--ember);
+}
+.assistant-talk .chat-write > :first-child {
+  align-self: center;
+  max-height: min(32vh, 40cqh);
+}
+/* Its hint stays on one line. */
+@container (width < 340px) {
+  .assistant-talk .chat-write .mention-text {
+    font-size: calc(var(--body) * 0.88);
+  }
+}
+@container (height < 320px) {
+  .assistant-foot {
+    padding: 4px 8px 8px;
+  }
+}
+/* The round frame is the field's. */
+.assistant-talk .chat-write .mention-text,
+.assistant-talk .chat-write .mention-text:is(:hover, :focus) {
+  padding: 6px 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  box-shadow: none;
+}
+.assistant-send {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--ember);
+  color: var(--on-ember);
+}
+.assistant-send:hover {
+  background: var(--ember2);
+}
+.assistant-send:disabled {
+  background: var(--tint2);
+  color: var(--mute);
+}
+.assistant-send .icon {
+  width: 18px;
+  height: 18px;
+}
+.made-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 4px;
+  padding: 5px 14px 5px 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--round2);
+  background: var(--card);
+  color: var(--ink);
+  text-align: left;
+}
+.made-go {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  text-align: left;
+}
+.made-card:has(> .made-go:hover) {
+  border-color: var(--line2);
+  background: var(--card2);
+}
+/* All of the card leads there. */
+.made-card:not(:has(> .tb)) > .made-go {
+  margin: -5px -14px -5px -5px;
+  padding: 5px 14px 5px 5px;
+}
+.made-picture {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 72px;
+  height: 42px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--well);
+  color: var(--mute);
+}
+.made-picture img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.made-card:is([data-draft], [data-taking]) img {
+  opacity: 0.45;
+}
+.made-card[data-taking] .made-picture {
+  animation: live-pulse 1.8s ease-in-out infinite;
+}
+.made-words {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+.made-words b {
+  overflow: hidden;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.made-words small {
+  color: var(--mute);
+  font-size: 0.88em;
+}
+.made-words .made-failed {
+  color: var(--bad);
+}
+.made-card[data-gone] {
+  color: var(--mute);
+}
+@media (prefers-reduced-motion: reduce) {
+  .made-card[data-taking] .made-picture {
+    animation: none;
+  }
+}
+.assistant-talk > .dropveil {
+  right: 0;
+}
+/* It comes only if it takes a while, and goes with the answer. */
+.assistant-at-work {
+  animation: fade-in 200ms ease-out 500ms backwards;
+}
+/* In the gap under its message, where it moves nothing. */
+.assistant-undo {
+  position: absolute;
+  bottom: -20px;
+  left: -4px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  color: var(--mute);
+  font-size: 0.85em;
+  opacity: 0;
+}
+.chat-turn:hover > .assistant-undo,
+.assistant-undo:is(:focus-visible, [data-undone]) {
+  opacity: 1;
+}
+.assistant-undo:hover {
+  background: var(--tint2);
+  color: var(--ink);
+}
+@media (hover: none) {
+  .assistant-undo {
+    opacity: 1;
+  }
+}
+.assistant-talk .made-card + :not(.made-card) {
+  margin-top: 8px;
+}

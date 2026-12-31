@@ -2,7 +2,7 @@ import { Container, Graphics, Rectangle, Sprite, Texture, TilingSprite } from "p
 import { glimpseOf, isRenderAsked, isRenderCanceling } from "../CanvasStore"
 import type { CropRect } from "../cropMath"
 import type { Box } from "../graph"
-import { BODY, FAR, HEAD, nameTopOf, SMALL, SUB_ROW, TITLE, TRASH_TOP, UNDER, UNTOOL, hexOf, shownOf } from "../shown"
+import { BODY, HEAD, nameTopOf, SMALL, SUB_ROW, TITLE, TRASH_TOP, UNDER, hexOf, shownOf } from "../shown"
 import { onlyHere } from "../pageFiles"
 import { mentionRoleOf } from "../ranges"
 import { chipWords, withMentions } from "../text"
@@ -10,7 +10,7 @@ import { pictureBox, type Presentation, type SceneNode, type ScenePicture } from
 import type { LatentHandle, Media, MediaHandle, MediaSource, VideoHandle } from "./Media"
 import { ellipsis, Label, type LabelStyle, width, wrap } from "./text"
 
-export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "untool" | "dot" | "waits" | "collapse" | "detach"
+export type Part = "body" | "title" | "delete" | "cancel" | "corner" | "dot" | "waits" | "collapse" | "more"
 export interface Hit { name: string; part: Part }
 
 /** Every colour comes from the page's tokens (tokens.css), read once per theme. */
@@ -19,9 +19,9 @@ export interface Palette {
   queued: number; paused: number; running: number; unseen: number; failed: number; ember: number; ember2: number; slot: number; check: string; check2: string
   box: number; edge: number; edgeAlpha: number; shade: number; shadeAlpha: number
   line2: number; mark: number; markAlpha: number; mark2: number; mark2Alpha: number
-  noteBg: number; noteEdge: number; noteEdgeAlpha: number; noteLatch: number; noteLatchAlpha: number
+  noteBg: number; noteEdge: number; noteEdgeAlpha: number
 }
-export interface CardState { hover: Part | null; dragging: boolean; offering: boolean; resizing: string | null; dropTarget: boolean; broken: boolean }
+export interface CardState { hover: Part | null; dragging: boolean; resizing: string | null; broken: boolean }
 export interface CardEnv {
   palette: Palette; theme: string; zoom: number; band: 0 | 1 | 2; titleSize: number; settledTitleSize: number; resolution: number; epoch: number; moving: boolean
   media: Media; reduced: boolean
@@ -58,9 +58,6 @@ export class CardView {
   private meter?: { track: Graphics; bar: Graphics }
   private labels = new Container()
   private parts = new Map<Part, Container>()
-  /** The X beside a box's tool that takes it off (Paul, 11-16: "You are not deleting anything; you are closing it"): drawn in screen
-   *  pixels, a 10 px glyph in a 28 px hit area at every zoom, where it sits after the tool's name. */
-  private untool = { glyph: new Graphics(), at: null as { x: number; y: number } | null, limit: 0, color: -1, inked: -1 }
   private titlePin: { baseSize: number; left: number } | null = null
   private texts = new Map<string, Label>()
   private pictures = new Map<string, Picture>()
@@ -81,7 +78,7 @@ export class CardView {
     this.ground.eventMode = this.ink.eventMode = "none"
     this.pixels.eventMode = this.labels.eventMode = "none"
     this.root.addChild(this.pulseLayer, this.ground, this.pixels, this.ink, this.meterLayer, this.labels)
-    for (const part of ["body", "title", "delete", "cancel", "corner", "untool", "dot", "waits", "collapse", "detach"] as Part[]) {
+    for (const part of ["body", "title", "delete", "cancel", "corner", "dot", "waits", "collapse", "more"] as Part[]) {
       const area = new Container({ eventMode: "static" })
       area.hitArea = new Rectangle(0, 0, 0, 0)
       area.cursor = part === "corner" ? "nwse-resize" : part === "body" || part === "dot" ? "default" : "pointer"
@@ -89,10 +86,6 @@ export class CardView {
       this.parts.set(part, area)
       this.root.addChild(area)
     }
-    const untool = this.parts.get("untool")!
-    untool.hitArea = new Rectangle(-UNTOOL.hit / 2, -UNTOOL.hit / 2, UNTOOL.hit, UNTOOL.hit)
-    this.untool.glyph.eventMode = "none"
-    untool.addChild(this.untool.glyph)
   }
 
   get picture() { return this.pictures.get("main") }
@@ -115,12 +108,12 @@ export class CardView {
     let same = this.shown === show && this.signature !== "" && inputs.length === 13
     if (same) {
       same = inputs[0] === node.box.w && inputs[1] === node.box.h && inputs[2] === node.selected && inputs[3] === naming
-        && inputs[4] === state.hover && inputs[5] === state.resizing && inputs[6] === state.dropTarget && inputs[7] === state.broken
+        && inputs[4] === state.hover && inputs[5] === state.resizing && inputs[6] === state.broken
         && inputs[8] === env.theme && inputs[9] === env.band && inputs[10] === env.settledTitleSize && inputs[11] === env.resolution && inputs[12] === env.epoch
     }
     if (same) return
     inputs[0] = node.box.w; inputs[1] = node.box.h; inputs[2] = node.selected; inputs[3] = naming
-    inputs[4] = state.hover; inputs[5] = state.resizing; inputs[6] = state.dropTarget; inputs[7] = state.broken
+    inputs[4] = state.hover; inputs[5] = state.resizing; inputs[6] = state.broken
     inputs[8] = env.theme; inputs[9] = env.band; inputs[10] = env.settledTitleSize; inputs[11] = env.resolution; inputs[12] = env.epoch
     this.signature = "drawn"
     this.shown = show
@@ -157,7 +150,6 @@ export class CardView {
     this.drawn.chips = []; this.drawn.controls = []; this.drawn.parts.clear(); this.drawn.meter = null; this.drawn.dot = null; this.drawn.unseen = null; this.drawn.orbit = null
     for (const area of this.parts.values()) area.visible = false
     const label = (key: string, text: string, x: number, y: number, room: number, style: LabelStyle, lines = 1) => { used.add(key); return this.label(key, text, x, y, room, style, env, lines) }
-    this.untool.at = null
     this.titlePin = null
 
     if (show.entity) {
@@ -173,13 +165,10 @@ export class CardView {
         if (radius) this.ground.roundRect(sx, sy, sw, sh, radius).fill({ color: colors.shade, alpha: colors.shadeAlpha * alpha * 0.28 })
         else this.ground.rect(sx, sy, sw, sh).fill({ color: colors.shade, alpha: colors.shadeAlpha * alpha * 0.35 })
       }
-      const blank = !isNote && !(show.picture || show.note || show.error || show.references.length)
+      const blank = !isNote && !(show.picture || show.note || show.references.length)
       if (isNote) {
         this.ground.roundRect(body.x, body.y, body.w, body.h, radius).fill(colors.noteBg)
           .stroke({ width: lift, color: colors.noteEdge, alpha: colors.noteEdgeAlpha, alignment: 1 })
-        if (show.attachedTo) {
-          this.ink.roundRect(body.x + 1, body.y + 4, 3, Math.max(4, body.h - 8), 1.5).fill({ color: colors.noteLatch, alpha: Math.min(1, colors.noteLatchAlpha + 0.25) })
-        }
       } else {
         this.ground.rect(body.x, body.y, body.w, body.h).fill(blank ? colors.box : colors.well)
           .stroke({ width: lift, color: colors.edge, alpha: colors.edgeAlpha, alignment: 1 })
@@ -191,20 +180,20 @@ export class CardView {
       if (show.references.length) this.references(show, body, pictures, colors, env)
       const failed = this.pictures.get("main")
       const unavailable = Boolean(failed?.handle?.failed && !failed.handle.texture)
-      const sentence = unavailable ? "This image isn't available" : show.error ?? show.note
+      const sentence = unavailable ? "This image isn't available" : show.note
       // Far out a box is its picture and its name: words too small to read aren't drawn (look-at-your-own-ui).
       if (show.collapsed && !far) {
         const preview = show.words.replace(/\s+/g, " ").trim()
-        const padLeft = show.attachedTo ? 14 : 12
+        const padLeft = 12
         const previewText = preview ? ellipsis(preview, body.w - padLeft - 12, SMALL) : "Empty note"
         label("words", previewText, body.x + padLeft, body.y + Math.max(4, (body.h - SMALL * 1.25) / 2), body.w - padLeft - 12, { size: SMALL, color: preview ? colors.ink : colors.mute })
       } else {
-        if (sentence && !far && show.picture && !unavailable && !show.error) {
+        if (sentence && !far && show.picture && !unavailable) {
           // Over a picture, a note sits on a pill along its foot.
           const room = Math.min(body.w - 16, width(sentence, SMALL) + 16)
           this.ink.roundRect(body.x + (body.w - room) / 2, body.y + body.h - SMALL * 1.6 - 8, room, SMALL * 1.6, 5).fill({ color: colors.card, alpha: 0.9 })
           label("note", ellipsis(sentence, room - 16, SMALL), body.x + (body.w - room) / 2 + 8, body.y + body.h - SMALL * 1.5 - 8, room - 16, { size: SMALL, color: colors.mute })
-        } else if (sentence && !far) label(unavailable ? "unavailable" : "note", sentence, body.x + 12, body.y + Math.max(8, body.h / 2 - BODY * 1.25), body.w - 24, { size: BODY, color: show.error ? colors.failed : colors.mute }, 2)
+        } else if (sentence && !far) label(unavailable ? "unavailable" : "note", sentence, body.x + 12, body.y + Math.max(8, body.h / 2 - BODY * 1.25), body.w - 24, { size: BODY, color: colors.mute }, 2)
         if (!far && show.words && (!show.picture || node.view.asset?.standing === "making")) this.words(show, body, colors, used, env)
       }
       if (show.duration && !far) {
@@ -218,17 +207,14 @@ export class CardView {
         if (!far) label("progress", show.progress.state, body.x + 12, body.y + body.h / 2 - BODY / 2, body.w - 24, { size: BODY, color: colors.ink, bold: true })
       }
       this.header(show, node, state, w, far, colors, label, env)
-      if (!far) this.under(show, body, w, colors, label, env.zoom)
+      if (!far) this.under(show, body, w, colors, label)
     }
     if (show.progress?.fraction !== undefined && !isRenderCanceling(node.view) && !["canceling", "canceled", "failed"].includes(show.progress.phase)) {
       const meter = { x: body.x, y: body.y, w: body.w * Math.min(0.99, show.progress.fraction), h: Math.min(body.h, 3 / env.zoom) }
       this.ink.rect(meter.x, meter.y, meter.w, meter.h).fill(colors.running)
       this.drawn.meter = meter
     }
-    this.hot(node, body, colors)
-    this.untool.color = colors.mute
-    this.pin(env.zoom, env.titleSize)
-    if (state.dropTarget) this.dashed(this.ink, { x: body.x - 4, y: body.y - 4, w: body.w + 8, h: body.h + 8 }, colors.ember, 2 / Math.min(1, env.zoom))
+    this.pin(env.titleSize)
     this.area("body", body)
     const canResize = Boolean(node.view.asset) && !far && !show.entity && !show.collapsed
     const corner = { x: body.x + body.w - 18, y: body.y + body.h - 18, w: 22, h: 22 }
@@ -267,8 +253,9 @@ export class CardView {
     } else this.area("dot", null)
     const hasControl = !far && !naming && Boolean(node.view.asset)
     const hasCollapse = hasControl && node.view.asset?.kind === "text"
-    const hasDetach = hasCollapse && Boolean(show.attachedTo) && (Boolean(state.hover) || node.selected)
-    const controlsWidth = (hasControl ? 30 : 0) + (hasCollapse ? 30 : 0) + (hasDetach ? 30 : 0)
+    // Only on something finished, and only where someone looks: selected by a tap, or under the pointer.
+    const hasMore = hasControl && show.more && (Boolean(state.hover) || node.selected)
+    const controlsWidth = (hasControl ? 30 : 0) + (hasMore ? 30 : 0) + (hasCollapse ? 30 : 0)
     const hasVersion = !far && !naming && show.version ? width(show.version, SMALL) + 10 : 0
     const room = w - left - controlsWidth - hasVersion
     // A cut name under the pointer is read whole, over its own version and trash.
@@ -294,6 +281,12 @@ export class CardView {
     this.ink.moveTo(x + 6, top + 9).lineTo(x + 20, top + 9).moveTo(x + 10, top + 6).lineTo(x + 16, top + 6)
       .moveTo(x + 8, top + 11).lineTo(x + 9, top + 22).lineTo(x + 17, top + 22).lineTo(x + 18, top + 11).stroke({ width: 1.7, color })
     this.area("delete", { x: x - 2, y: top, w: 28, h: 28 })
+    if (hasMore) {
+      const mx = x - 30, hotMore = state.hover === "more"
+      if (hotMore) this.ink.roundRect(mx - 2, top, 28, 28, 6).fill({ color: colors.ink, alpha: 0.08 })
+      for (const dot of [5, 12, 19]) this.ink.circle(mx + dot, top + 14, 1.9).fill(hotMore ? colors.ink : colors.mute)
+      this.area("more", { x: mx - 2, y: top, w: 28, h: 28 })
+    }
     if (hasCollapse) {
       const cx = x - 30
       const hotCollapse = state.hover === "collapse"
@@ -307,19 +300,6 @@ export class CardView {
         this.ink.moveTo(cx + 7, top + 11).lineTo(cx + 12, top + 17).lineTo(cx + 17, top + 11).stroke({ width: 1.8, color: cColor, cap: "round", join: "round" })
       }
       this.area("collapse", { x: cx - 2, y: top, w: 28, h: 28 })
-    }
-    if (hasDetach) {
-      const dx = x - 60
-      const hotDetach = state.hover === "detach"
-      const dColor = hotDetach ? colors.ink : colors.mute
-      if (hotDetach) this.ink.roundRect(dx - 2, top, 28, 28, 6).fill({ color: colors.ink, alpha: 0.08 })
-      // Subtle unlatch glyph: two separated link brackets with a tiny slash gap
-      this.ink
-        .moveTo(dx + 9, top + 10).lineTo(dx + 6, top + 14).lineTo(dx + 9, top + 18)
-        .moveTo(dx + 15, top + 10).lineTo(dx + 18, top + 14).lineTo(dx + 15, top + 18)
-        .moveTo(dx + 11, top + 18).lineTo(dx + 13, top + 10)
-        .stroke({ width: 1.6, color: dColor, cap: "round", join: "round" })
-      this.area("detach", { x: dx - 2, y: top, w: 28, h: 28 })
     }
   }
 
@@ -338,20 +318,8 @@ export class CardView {
   }
 
   /** Under a box at rest (cl-932, cl-898): its tool and shape; while it renders, where and how long, then what it's doing with Cancel. */
-  private under(show: Presentation, body: Box, w: number, colors: Palette, label: LabelFn, zoom: number) {
+  private under(show: Presentation, body: Box, w: number, colors: Palette, label: LabelFn) {
     let y = body.y + body.h + UNDER.gap
-    if (show.tool || show.shape || show.from) {
-      const shape = show.shape ? Math.min(w * 0.5, width(show.shape, SMALL)) : 0
-      // Room for the X after the tool's name at the farthest zoom this line is drawn at.
-      // The tool's name leaves its X the room it takes on screen at this zoom (the line isn't drawn under 45%).
-      const room = w - shape - 10 - (show.tool ? (UNTOOL.gap + UNTOOL.hit) / Math.max(zoom, FAR) : 0)
-      this.untool.limit = w - shape - 10
-      const said = ellipsis([show.tool, show.from].filter(Boolean).join(" · "), room, SMALL)
-      label("tool", said, 0, y, room, { size: SMALL, color: colors.mute })
-      if (show.tool) this.untool.at = { x: width(said, SMALL), y: y + UNTOOL.middle }
-      if (shape) label("shape", ellipsis(show.shape, shape, SMALL), w - shape, y, shape, { size: SMALL, color: colors.mute })
-      y += UNDER.line
-    }
     const progress = show.progress
     if (!progress || progress.phase === "local") return
     const cancel = progress.cancel ? 70 : 0
@@ -380,7 +348,7 @@ export class CardView {
 
   /** Words with their mentions as chips; a mention the tool can't use, or that's gone, is struck through (Paul, 11-12). */
   private words(show: Presentation, body: Box, colors: Palette, used: Set<string>, env: CardEnv) {
-    const padLeft = show.plainNote && show.attachedTo ? 14 : 12
+    const padLeft = 12
     const x0 = body.x + padLeft, y0 = body.y + 12, room = body.w - padLeft - 12
     // Over a picture, four lines; a box of words is its words, as many lines as it holds (xs-204: an LLM's answer, readable at rest).
     const over = show.picture || show.references.length
@@ -695,48 +663,15 @@ export class CardView {
     sprite.position.set(body.x + (body.w - sprite.width) / 2, body.y + (body.h - sprite.height) / 2)
   }
 
-  /** The X beside the tool and the zoom-gesture title scale, updated in place with no redraw or re-rasterization. */
-  pin(zoom: number, liveTitleSize?: number) {
-    if (liveTitleSize !== undefined && this.titlePin) {
-      const titleLabel = this.texts.get("title")
-      if (titleLabel && titleLabel.view.visible) {
-        const ratio = liveTitleSize / this.titlePin.baseSize
-        if (titleLabel.view.scale.x !== ratio) titleLabel.view.scale.set(ratio)
-        const ty = nameTopOf(liveTitleSize)
-        if (titleLabel.view.y !== ty) titleLabel.view.position.set(this.titlePin.left, ty)
-      }
-    }
-    const area = this.parts.get("untool")!, at = this.untool.at
-    if (!at || !this.root.visible || !this.input?.node.view.asset?.tool) {
-      area.visible = false
-      this.drawn.parts.delete("untool")
-      this.drawn.controls = this.drawn.controls.filter((one) => one.part !== "untool")
-      return
-    }
-    const unit = 1 / Math.max(zoom * this.root.scale.x, 0.0001)
-    if (this.untool.inked !== this.untool.color) {
-      this.untool.inked = this.untool.color
-      const half = UNTOOL.glyph / 2, glyph = this.untool.glyph
-      glyph.clear().moveTo(-half, -half).lineTo(half, half).moveTo(half, -half).lineTo(-half, half).stroke({ width: 1.5, color: this.untool.color, cap: "round" })
-    }
-    area.visible = true
-    area.scale.set(unit)
-    // After the tool's name, never into the shape beside it.
-    area.position.set(Math.min(at.x + (UNTOOL.gap + UNTOOL.hit / 2) * unit, this.untool.limit - (UNTOOL.hit / 2) * unit), at.y)
-    const box = { x: area.x - (UNTOOL.hit / 2) * unit, y: at.y - (UNTOOL.hit / 2) * unit, w: UNTOOL.hit * unit, h: UNTOOL.hit * unit }
-    this.drawn.parts.set("untool", box)
-    const control = this.drawn.controls.find((one) => one.part === "untool")
-    if (control) control.box = box
-    else this.drawn.controls.push({ part: "untool", box })
-  }
-
-  /** What's held over a box that takes it (app.css .card.hot): an ember outline 2px off it, in a soft 6px ember halo. The selection and the
-   *  hover are the scene's (Scene.rings), in screen pixels over every card. */
-  private hot(node: SceneNode, body: Box, colors: Palette) {
-    if (node.selected || !node.view.ui.hot) return
-    const edge = node.view.ui.refused ? colors.failed : colors.ember
-    this.ink.rect(body.x - 4, body.y - 4, body.w + 8, body.h + 8).stroke({ width: 8, color: colors.ember, alpha: 0.22, alignment: 0.5 })
-    this.ink.rect(body.x - 3, body.y - 3, body.w + 6, body.h + 6).stroke({ width: 2, color: edge, alignment: 0.5 })
+  /** The zoom gesture's title scale, updated in place with no redraw or re-rasterization. */
+  pin(liveTitleSize: number) {
+    if (!this.titlePin) return
+    const title = this.texts.get("title")
+    if (!title?.view.visible) return
+    const ratio = liveTitleSize / this.titlePin.baseSize
+    if (title.view.scale.x !== ratio) title.view.scale.set(ratio)
+    const y = nameTopOf(liveTitleSize)
+    if (title.view.y !== y) title.view.position.set(this.titlePin.left, y)
   }
 
   /** Hide active pulse and indeterminate meter once when offscreen or hidden. */
@@ -919,27 +854,13 @@ export class CardView {
     const rect = area.hitArea as Rectangle
     rect.x = box.x; rect.y = box.y; rect.width = box.w; rect.height = box.h
     this.drawn.parts.set(part, box)
-    if (part === "delete" || part === "cancel" || part === "untool" || part === "collapse" || part === "detach") this.drawn.controls.push({ part, box })
+    if (part === "delete" || part === "cancel" || part === "collapse") this.drawn.controls.push({ part, box })
   }
 
   private corners(graphics: Graphics, box: Box, color: number, alpha = 0.65) {
     const length = Math.min(18, box.w / 4, box.h / 4)
     for (const [x, dx] of [[box.x, 1], [box.x + box.w, -1]]) for (const [y, dy] of [[box.y, 1], [box.y + box.h, -1]]) graphics.moveTo(x, y + dy * length).lineTo(x, y).lineTo(x + dx * length, y)
     graphics.stroke({ width: 1.5, color, alpha })
-  }
-
-  private dashed(graphics: Graphics, box: Box, color: number, thick: number) {
-    const dash = 8 * thick, gap = 5 * thick
-    const edge = (x1: number, y1: number, x2: number, y2: number) => {
-      const length = Math.hypot(x2 - x1, y2 - y1)
-      for (let at = 0; at < length; at += dash + gap) {
-        const a = at / length, b = Math.min(1, (at + dash) / length)
-        graphics.moveTo(x1 + (x2 - x1) * a, y1 + (y2 - y1) * a).lineTo(x1 + (x2 - x1) * b, y1 + (y2 - y1) * b)
-      }
-    }
-    edge(box.x, box.y, box.x + box.w, box.y); edge(box.x + box.w, box.y, box.x + box.w, box.y + box.h)
-    edge(box.x + box.w, box.y + box.h, box.x, box.y + box.h); edge(box.x, box.y + box.h, box.x, box.y)
-    graphics.stroke({ width: thick, color })
   }
 
   /** Inspection only: label views by role. */
@@ -971,7 +892,6 @@ export class CardView {
     this.drawn.controls = []
     this.drawn.parts.clear()
     this.drawn.meter = this.drawn.dot = this.drawn.unseen = this.drawn.orbit = null
-    this.untool.at = null
     this.titlePin = null
     this.signature = ""
     this.shown = undefined

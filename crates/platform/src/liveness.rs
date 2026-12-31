@@ -750,6 +750,9 @@ impl ProcessSampler {
     /// (`cl-1435`) so a wedged driver never blocks the sampling loop.
     #[cfg(feature = "gpu")]
     pub fn with_gpus(leader: Birth, entries: &[String]) -> Self {
+        if crate::gpu::nvml_disabled() {
+            return Self::new(leader);
+        }
         let gpu_devices = entries
             .iter()
             .filter_map(|entry| {

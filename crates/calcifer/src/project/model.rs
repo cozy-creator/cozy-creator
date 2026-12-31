@@ -10,17 +10,19 @@ use std::{
 use api::{
     calcifer::StreamEvent,
     error::{Error, Kind},
-    calcifer::project::{Asset as Row, Cut, MessageNow, Standing as RowStanding, State as ProjectState, SumNow, TakeNow, WorkNow},
+    calcifer::project::{Asset as Row, Cut, DirectorNow, Drafts, EnhancingNow, MessageNow, Standing as RowStanding, State as ProjectState, SumNow, TakeNow, WorkNow},
 };
 
 use super::{
     Project, Reading, board_of, cut_row,
     folder::{Folder, Lock, WalkFile},
     format::{Doc, Standing, State as Stand, Tool},
+    binder::Broken,
     graph::name_key,
     kept_files, known_packages, making_now, next_steps, orphans, queue, revision, row, takes_now, unmade,
     draft_takes,
     unseen::{self, Unseen},
+    written::Boxed,
 };
 use crate::api::Api;
 use tracing::info;
@@ -37,6 +39,8 @@ pub(super) struct Model {
     head: ProjectState,
     /// In the doc's order, so an asset's index in it is its index here.
     rows: Vec<Row>,
+    /// What each asset's render is refused for, as its row says once what's being made meanwhile is left out of it (`overlaid`).
+    broken: Vec<Vec<Broken>>,
     pub stand: Vec<Standing>,
     /// Each box's id, by its name key: what's unseen of it is kept by that.
     ids: HashMap<String, String>,
@@ -50,8 +54,6 @@ pub(super) struct Told {
     queue: Vec<api::calcifer::project::Queued>,
     busy: bool,
     unseen: Unseen,
-    /// Each box's drafts, by their `rev`.
-    drafts: BTreeMap<String, u64>,
 }
 
 impl Told {
@@ -59,16 +61,15 @@ impl Told {
         let busy = *project.walking.lock().expect("walking lock");
         let walk = project.folder.walk_now().unwrap_or_default();
         let unseen = project.unseen.lock().expect("unseen lock").clone();
-        let drafts = project.draft_takes.lock().expect("drafts lock").iter().map(|(held, drafts)| (held.clone(), drafts.rev)).collect();
-        Self { model, going: Going::now(project, &walk), queue: queue(project, &walk), busy, unseen, drafts }
-    }
-
-    fn drafts_of(&self, row: &Row) -> Option<u64> {
-        self.model.ids.get(&name_key(&row.name)).and_then(|id| self.drafts.get(id)).copied()
+        Self { model, going: Going::now(project, &walk), queue: queue(project, &walk), busy, unseen }
     }
 
     fn messages_of(&self, row: &Row) -> Option<&Vec<MessageNow>> {
         self.model.ids.get(&name_key(&row.name)).and_then(|id| self.going.messages.get(id))
+    }
+
+    fn enhancing_of(&self, row: &Row) -> Option<&EnhancingNow> {
+        enhancing_in(row, &self.going, &self.model.ids)
     }
 
     /// What of `row` hasn't been looked at, as this was told.
@@ -87,12 +88,25 @@ struct Going {
     sums: HashMap<String, Vec<SumNow>>,
     /// By the box's id.
     messages: HashMap<String, Vec<MessageNow>>,
+    /// Active speculative prompt enhancements, by `draft_takes::slot` (`cl-1855`).
+    enhancing: HashMap<String, EnhancingNow>,
+    /// Whose Director Chat waits for a person's word, by box id.
+    asks: std::collections::BTreeSet<String>,
 }
 
 impl Going {
     fn now(project: &Project, walk: &WalkFile) -> Self {
         let rendering = project.rendering.lock().expect("rendering lock").clone();
-        Self { rendering, making: making_now(walk), takes: takes_now(project, walk), work: super::chat_work::works_now(walk), sums: super::chat_fit::sums_now(project, walk), messages: super::chat_line::messages_now(walk) }
+        Self {
+            rendering,
+            making: making_now(walk),
+            takes: takes_now(project, walk),
+            work: super::chat_work::works_now(walk),
+            sums: super::chat_fit::sums_now(project, walk),
+            messages: super::chat_line::messages_now(walk),
+            enhancing: project.enhancer.enhancing_for_project(&project.id),
+            asks: project.director_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().cloned().collect(),
+        }
     }
 
     /// Whether asset `name` has the same going on `other`.
@@ -100,6 +114,24 @@ impl Going {
         let key = name_key(name);
         self.rendering.get(name) == other.rendering.get(name) && self.making.get(&key) == other.making.get(&key) && self.takes.get(&key) == other.takes.get(&key) && self.work.get(&key) == other.work.get(&key) && self.sums.get(&key) == other.sums.get(&key)
     }
+}
+
+/// Each asset of which something is asked or made now, by name key.
+pub(super) fn making(project: &Project, walk: &WalkFile) -> std::collections::BTreeSet<String> {
+    making_now(walk).into_keys().chain(takes_now(project, walk).into_iter().filter(|(_, takes)| any_take(takes)).map(|(name, _)| name)).collect()
+}
+
+/// Whether one of `takes` gives its asset a take. An upscale belongs to a take that's there, and gives nobody one to wait for.
+fn any_take(takes: &[TakeNow]) -> bool { takes.iter().any(|take| take.upscale_of.is_none()) }
+
+/// What `broken` a render of its box would be refused for this moment.
+fn refused_now(broken: &[Broken], going: &Going) -> Option<String> {
+    let made = |of: &String| {
+        let key = name_key(of);
+        going.making.contains_key(&key) || going.takes.get(&key).is_some_and(|takes| any_take(takes))
+    };
+    let now: Vec<Broken> = broken.iter().filter(|one| !one.empty.as_ref().is_some_and(made)).cloned().collect();
+    (!now.is_empty()).then(|| Broken::said(&now))
 }
 
 /// Of `numbers`, those `row` still has.
@@ -129,7 +161,7 @@ pub(super) async fn of(api: &Arc<Api>, project: &Arc<Project>) -> Result<Arc<Mod
         // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
         let _here = _reading.share();
         read.require_view()?;
-        read_model(&reading_api, &read, rev, heard, prev.as_deref())
+        read_model(&reading_api, &read, rev, heard, prev.as_deref(), true)
     }).await;
     let model = Arc::new(answer.map_err(|why| Error::new(Kind::Internal, "project_read", why.to_string()))??);
     let read_ms = began.elapsed().as_secs_f64() * 1000.0;
@@ -150,8 +182,12 @@ pub(super) async fn of(api: &Arc<Api>, project: &Arc<Project>) -> Result<Arc<Mod
     Ok(model)
 }
 
-fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: Option<&Model>) -> Result<Model, Error> {
+/// `learns`: whether what its installed packages declare is looked up first, and the project read once more if there's anything new.
+fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: Option<&Model>, learns: bool) -> Result<Model, Error> {
     let folder = &project.folder;
+    // From before it's read: a draft written meanwhile is later.
+    let read_at = draft_takes::rev();
+    let revs = project.draft_revs.lock().expect("drafts lock").clone();
     // All of one revision: a take that lands meanwhile is in none of it.
     let super::folder::NodeSnapshot { written, heads, seq, lock, walk, .. } = folder.node_snapshot()?;
     let lock = Lock { pending: walk.pending.clone(), walk: walk.walk.clone(), ..Lock::clone(&lock) };
@@ -159,6 +195,9 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let box_ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.id.clone())).collect();
     let ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), unseen::id_of(held))).collect();
     let doc = Doc::of(folder, &written, &lock)?;
+    if learns && super::workflows::learns(api, folder, &doc) {
+        return read_model(api, project, rev, heard, prev, false);
+    }
     let heads = (*heads).clone();
     let stand = doc.stand(&lock);
     let mut warnings = Vec::from_iter(folder.unread_said(&lock)?);
@@ -182,6 +221,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
             && prev.doc.assets.len() == doc.assets.len()
             && prev.lock.reserved == lock.reserved
             && prev.lock.makes == lock.makes
+            && prev.lock.workflows == lock.workflows
             && prev.doc.assets.iter().zip(doc.assets.iter()).all(|(a, b)| a.name == b.name)
     });
     let changed_assets: Vec<bool> = match reuse {
@@ -217,8 +257,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
                             .iter()
                             .any(|read| read.files.values().any(|sha| changed_files.contains(sha.as_str())));
                     let versions_hit = lock.asset(&doc.assets[i].name).is_some_and(|held| {
-                        held.versions
-                            .iter()
+                        held.on_record()
                             .any(|v| v.files.values().any(|sha| changed_files.contains(sha.as_str())))
                     });
                     stand_hit || versions_hit
@@ -227,31 +266,41 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
         }
         None => vec![],
     };
-    let rows: Vec<Row> = (0..doc.assets.len())
+    let directed = folder.director_boxes()?;
+    let (mut rows, broken): (Vec<Row>, Vec<Vec<Broken>>) = (0..doc.assets.len())
         .map(|i| {
-            let row = if let Some(prev) = reuse
+            let (mut row, broken) = if let Some(prev) = reuse
                 && !changed_assets[i]
                 && !doc.upstream[i].iter().any(|&u| changed_assets[u])
                 && !doc.assets[i].reads.iter().any(|r| changed_assets[r.asset])
                 && !doc.assets[i].inlined.iter().any(|&u| changed_assets[u])
             {
-                prev.rows[i].clone()
+                (prev.rows[i].clone(), prev.broken[i].clone())
             } else {
-                let mut row = row(&reading, i);
+                let (mut row, broken) = row(&reading, i);
                 if row.id.is_empty() {
                     row.id = box_ids.get(&name_key(&row.name)).cloned().unwrap_or_default();
                 }
                 row.etag = etags.get(&name_key(&row.name)).cloned();
-                row
+                (row, broken)
             };
+            row.assistant = row.id == super::assistant::ID;
+            row.director = directed.contains(&row.id).then_some(DirectorNow::Begun);
             if stand[i].state == Stand::Missing && doc.makes(i) {
                 missing.push(row.name.clone());
             }
-            row
+            (row, broken)
         })
-        .collect();
+        .unzip();
+    let boxes: HashMap<&str, &Boxed> = written.boxes.iter().map(|held| (held.id.as_str(), held)).collect();
+    let was: HashMap<&str, &Drafts> = prev.into_iter().flat_map(|prev| &prev.rows).filter_map(|row| Some((row.id.as_str(), row.drafts.as_ref()?))).collect();
+    for row in &mut rows {
+        let Some(held) = boxes.get(row.id.as_str()) else { continue };
+        row.drafts = draft_takes::row(held, was.get(row.id.as_str()).copied(), revs.get(&unseen::id_of(held)).copied(), read_at);
+    }
     let cuts = cuts_of(&doc, folder, &lock, &stand);
-    let absent = lock.files.values().filter(|file| folder.missing(file)).count() as u64;
+    let gone = folder.gone(&lock, lock.assets.values().flat_map(super::folder::Asset::seen))?;
+    let absent = lock.files.values().filter(|file| folder.missing(file) && !gone.contains(&file.sha256)).count() as u64;
     let orphans = orphans(&doc, folder, &lock);
     let kept = kept_files(&doc, &lock);
     let run_files = lock.runs.iter().filter(|row| !kept.contains(&row.sha256)).count() as u64;
@@ -259,29 +308,46 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let failed: std::collections::BTreeSet<&str> = rows.iter().filter_map(|row| Some(row.failure.as_ref()?.message.as_str())).collect();
     warnings.retain(|warning| !failed.contains(warning.message.as_str()));
     let notes = rows.iter().flat_map(|row| row.unused.iter().map(|unused| api::calcifer::project::Warning::of(&row.name, unused.line(&row.name)))).collect();
-    let head = ProjectState { covered: None, id: project.id.clone(), code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads, seq, queue: vec![], missing, orphans, busy: false, absent, run_files, cuts, warnings, notes, next, board: None, unsent: vec![], machines: vec![], appearance: None };
-    Ok(Model { rev, heard, doc, lock, head, rows, stand, ids })
+    let head = ProjectState { covered: None, id: project.id.clone(), code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads, seq, queue: vec![], missing, orphans, busy: false, absent, deleted_files: gone.into_iter().collect(), run_files, cuts, warnings, notes, next, board: None, unsent: vec![], machines: vec![], appearance: None };
+    Ok(Model { rev, heard, doc, lock, head, rows, broken, stand, ids })
 }
 
 fn cuts_of(doc: &Doc, folder: &Folder, lock: &Lock, stand: &[Standing]) -> Vec<Cut> {
     (0..doc.assets.len()).filter(|&i| doc.tool(i) == Some(Tool::Cut)).map(|i| cut_row(doc, folder, lock, stand, i)).collect()
 }
 
+/// The rewrite that's made of what `row`'s box says: its open draft's, else that of its own words.
+fn enhancing_in<'a>(row: &Row, going: &'a Going, ids: &HashMap<String, String>) -> Option<&'a EnhancingNow> {
+    let id = ids.get(&name_key(&row.name))?;
+    let open = row.drafts.as_ref().and_then(|drafts| drafts.takes.iter().find(|draft| draft.active));
+    open.and_then(|open| going.enhancing.get(&super::draft_takes::slot_of(id, &open.id))).or_else(|| going.enhancing.get(id))
+}
+
 /// A row with what's going this moment on it, and what of it this person hasn't looked at. A render moves in the walk's file, which this is
 /// never read again for.
-fn overlaid(row: &mut Row, key: &str, going: &Going, ids: &HashMap<String, String>, unseen: &Unseen, drafts: &draft_takes::Kept) {
-    row.drafts = ids.get(&name_key(&row.name)).and_then(|id| drafts.get(id)).cloned();
+fn overlaid(row: &mut Row, broken: &[Broken], key: &str, going: &Going, ids: &HashMap<String, String>, unseen: &Unseen) {
     row.unseen = unseen_in(row, ids.get(&name_key(&row.name)).and_then(|id| unseen.get(id)));
     row.work = going.work.get(&name_key(&row.name)).cloned().unwrap_or_default();
     row.sums = going.sums.get(&name_key(&row.name)).cloned().unwrap_or_default();
     row.messages = ids.get(&name_key(&row.name)).and_then(|id| going.messages.get(id)).cloned().unwrap_or_default();
+    row.enhancing = enhancing_in(row, going, ids).cloned();
     row.rendering = going.rendering.get(&row.name).copied();
+    if let Some(refused) = refused_now(broken, going) {
+        row.runs.get_or_insert_default().refused = Some(refused);
+    }
+    if going.asks.contains(&row.id) {
+        row.director = Some(DirectorNow::Asks);
+    }
     if row.rendering.is_some() {
         row.standing = RowStanding::Making;
     }
     // Sent and its run not numbered yet, as while it binds, installs or fetches weights, it's being made all the same (cl-945).
     if let Some(takes) = going.takes.get(&name_key(&row.name)) {
-        row.takes.clone_from(takes);
+        let (upscales, takes): (Vec<TakeNow>, Vec<TakeNow>) = takes.iter().cloned().partition(|take| take.upscale_of.is_some());
+        for take in &mut row.prefixes {
+            take.upscaling = upscales.iter().filter(|upscale| upscale.upscale_of.as_ref() == Some(&take.id)).cloned().collect();
+        }
+        row.takes.clone_from(&takes);
         if takes.iter().any(|take| !take.queued) {
             row.standing = RowStanding::Making;
         }
@@ -321,10 +387,9 @@ impl Model {
         if assets {
             let going = Going::now(project, &walk);
             let unseen = project.unseen.lock().expect("unseen lock");
-            let drafts = project.draft_takes.lock().expect("drafts lock");
             state.assets = self.rows.clone();
             let key = project.key();
-            state.assets.iter_mut().for_each(|row| overlaid(row, &key, &going, &self.ids, &unseen, &drafts));
+            state.assets.iter_mut().zip(&self.broken).for_each(|(row, broken)| overlaid(row, broken, &key, &going, &self.ids, &unseen));
         }
         state
     }
@@ -347,10 +412,9 @@ impl Model {
     pub(super) fn rows_of(&self, project: &Project, is: &[usize]) -> Vec<Row> {
         let walk = project.folder.walk_now().unwrap_or_default();
         let (key, going, unseen) = (project.key(), Going::now(project, &walk), project.unseen.lock().expect("unseen lock"));
-        let drafts = project.draft_takes.lock().expect("drafts lock");
         is.iter().map(|&i| {
             let mut row = self.rows[i].clone();
-            overlaid(&mut row, &key, &going, &self.ids, &unseen, &drafts);
+            overlaid(&mut row, &self.broken[i], &key, &going, &self.ids, &unseen);
             row
         }).collect()
     }
@@ -397,7 +461,7 @@ pub(crate) async fn told(api: &Arc<Api>, id: String, dir: &Path, settled: bool) 
     let (assets, gone) = changed(&was, &now);
     let (from, to) = (&was.model.head, &now.model.head);
     // Told with no file moved, it's what the head says that moved, even if it went there and back since the last telling and a reader saw it there.
-    let head = settled || was.busy != now.busy || was.queue != now.queue || (&from.missing, &from.orphans, &from.absent, &from.run_files, &from.cuts, &from.warnings, &from.notes, &from.next) != (&to.missing, &to.orphans, &to.absent, &to.run_files, &to.cuts, &to.warnings, &to.notes, &to.next);
+    let head = settled || was.busy != now.busy || was.queue != now.queue || (&from.missing, &from.orphans, &from.absent, &from.deleted_files, &from.run_files, &from.cuts, &from.warnings, &from.notes, &from.next) != (&to.missing, &to.orphans, &to.absent, &to.deleted_files, &to.run_files, &to.cuts, &to.warnings, &to.notes, &to.next);
     if assets.len() + gone.len() > MOST_TOLD {
         return whole(id, rev);
     }
@@ -526,8 +590,11 @@ fn changed(was: &Told, now: &Told) -> (Vec<String>, Vec<String>) {
     let before: HashMap<&str, &Row> = was.model.rows.iter().map(|row| (row.name.as_str(), row)).collect();
     let after: std::collections::HashSet<&str> = now.model.rows.iter().map(|row| row.name.as_str()).collect();
     let moved = |row: &&Row| before.get(row.name.as_str()).is_none_or(|old| old != row) || !was.going.same(&now.going, &row.name)
-        || before.get(row.name.as_str()).is_some_and(|old| was.unseen_of(old) != now.unseen_of(row) || was.drafts_of(old) != now.drafts_of(row) || was.messages_of(old) != now.messages_of(row));
-    let assets = now.model.rows.iter().filter(moved).map(|row| row.name.clone()).collect();
+        || before.get(row.name.as_str()).is_some_and(|old| was.unseen_of(old) != now.unseen_of(row) || was.messages_of(old) != now.messages_of(row) || was.enhancing_of(old) != now.enhancing_of(row) || was.going.asks.contains(&old.id) != now.going.asks.contains(&row.id));
+    let refused: HashMap<&str, Option<String>> = was.model.rows.iter().zip(&was.model.broken).map(|(row, broken)| (row.name.as_str(), refused_now(broken, &was.going))).collect();
+    let assets = now.model.rows.iter().zip(&now.model.broken)
+        .filter(|(row, broken)| moved(row) || refused.get(row.name.as_str()).is_some_and(|was| *was != refused_now(broken, &now.going)))
+        .map(|(row, _)| row.name.clone()).collect();
     let gone = was.model.rows.iter().filter(|row| !after.contains(row.name.as_str())).map(|row| row.name.clone()).collect();
     (assets, gone)
 }

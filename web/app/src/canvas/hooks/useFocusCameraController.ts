@@ -1,14 +1,16 @@
 // Thin React camera & Focus lifecycle controller over `focusCameraFsm` (#4650 §3.1).
-import { hasTimeline, isNewVideo } from "../timeline/opens"
+import { hasTimeline, opensOnChat } from "../timeline/opens"
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import type { NavigateFunction } from "react-router-dom"
+import { boxHere, cameBack, showsBox, trail, viewBefore, visits } from "../../app/trail"
 import { saveViewport } from "../../app/view"
 import type { Board } from "../board/Board"
 import type { Viewport } from "../board/Camera"
 import type { CanvasStore } from "../CanvasStore"
+import { room, seen } from "../room"
 import { focusedAssetPath } from "../focusedRename"
 import type { Box } from "../graph"
-import { aspectOf, bodyBox, HEAD, shownOf, takingOf } from "../shown"
+import { aspectOf, bodyBox, HEAD, onlyFailed, shownOf, takingOf, viewedTake } from "../shown"
 import { keys, stepZoom, ZOOMS, type ZoomItem } from "../ZoomControl"
 import {
   computeFocusViewport,
@@ -30,13 +32,16 @@ export const HERE_MS = FOCUS_DURATION_MS
 /** Entering or leaving Focus: the camera's move and the other boxes' fade with it (cl-1198), at once for a reader who asks for less motion. */
 export const focusMs = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : HERE_MS)
 
-/** The room left on the canvas by what floats over it: the tools at the left, the top bar, and the zoom control in the bottom corner. */
-export const clearOf = () => ({
-  left: (document.querySelector(".tools")?.getBoundingClientRect().right ?? 0) + 24,
-  top: (document.querySelector(".top")?.getBoundingClientRect().bottom ?? 0) + 12,
-  right: 24,
-  bottom: Math.max(24, innerHeight - (document.querySelector(".zoom")?.getBoundingClientRect().top ?? innerHeight) + 12),
-})
+/** What a fit leaves free at each side: what floats there, and some air. */
+export const clearOf = () => {
+  const { left, right, top } = room()
+  return {
+    left: left + 24,
+    top: top + 12,
+    right: innerWidth - right + 24,
+    bottom: Math.max(24, innerHeight - (document.querySelector(".zoom")?.getBoundingClientRect().top ?? innerHeight) + 12),
+  }
+}
 
 /** A fit, clear of what floats over the canvas. */
 export const fitOver = () => {
@@ -76,6 +81,9 @@ export interface FocusCameraController {
   openHere: (name: string) => void
   stopWriting: () => void
   leaveHere: () => void
+  before: () => { by: number; name?: string } | null
+  goBack: () => void
+  missing: () => void
   hereRenamed: (name: string) => void
   enterFocus: (room: FocusRoom | null) => void
   enterAddressed: (name: string) => void
@@ -103,7 +111,10 @@ export function useFocusCameraController({
   const travelRef = useRef<PendingTravel | null>(null)
   const fallbackRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const unmountedRef = useRef(false)
-  const closingAddress = useRef<string | null>(null)
+  /** The visit that Focus has just left, while the address still says so. */
+  const closing = useRef<number | null>(null)
+  /** The visit that Back has been asked to leave. */
+  const left = useRef<number | null>(null)
   const pendingRenameTo = useRef<string | null>(null)
   const openedNow = useRef(opened)
   openedNow.current = opened
@@ -145,30 +156,40 @@ export function useFocusCameraController({
     fallbackRef.current = undefined
   }, [])
 
+  /** The take a person looked at stays the one that shows, as Focus opens and closes, unless a newer one was made meanwhile. */
+  const stays = useCallback((name: string) => {
+    const rec = store.get(name)
+    store.view(name, rec && !rec.ui.newer ? viewedTake(rec)?.number : undefined)
+  }, [store])
+
+  /** Focus is off box `name`: on the canvas again, or on another box. */
+  const closed = useCallback((name: string) => {
+    store.leaves(name)
+    store.snapshotActiveDraft(name)
+    void store.save(name)
+    store.patchUi(name, {
+      here: undefined,
+      hereWords: undefined,
+      focusTab: undefined,
+      newTimeline: undefined,
+      tabBadge: undefined,
+      focusedShotId: undefined,
+      characterLook: undefined,
+      characterDraft: undefined,
+      characterPreview: undefined,
+      characterSheet: undefined,
+    })
+    stays(name)
+  }, [store, stays])
+
   const releaseStoreFocus = useCallback(() => {
     travelRef.current = null
     const held = store.inPlace
     store.inPlace = null
-    if (held) {
-      store.snapshotActiveDraft(held.name)
-      void store.save(held.name)
-      store.patchUi(held.name, {
-        here: undefined,
-        hereWords: undefined,
-        focusTab: undefined,
-        newTimeline: undefined,
-        tabBadge: undefined,
-        focusedShotId: undefined,
-        characterLook: undefined,
-        characterDraft: undefined,
-        characterPreview: undefined,
-        characterSheet: undefined,
-      })
-      store.view(held.name)
-    }
+    if (held) closed(held.name)
     store.focusEntering.set(false)
     store.focusedName.set(null)
-  }, [store])
+  }, [store, closed])
 
   const dispatchRef = useRef<(event: FocusCameraEvent) => void>(() => {})
 
@@ -180,22 +201,7 @@ export function useFocusCameraController({
           return
 
         case "commit_previous":
-          if (store.inPlace?.name === cmd.name) {
-            store.snapshotActiveDraft(cmd.name)
-            void store.save(cmd.name)
-            store.patchUi(cmd.name, {
-              here: undefined,
-              hereWords: undefined,
-              focusTab: undefined,
-              newTimeline: undefined,
-              tabBadge: undefined,
-              focusedShotId: undefined,
-              characterLook: undefined,
-              characterDraft: undefined,
-              characterPreview: undefined,
-              characterSheet: undefined,
-            })
-          }
+          if (store.inPlace?.name === cmd.name) closed(cmd.name)
           return
 
         case "set_rest_zoom":
@@ -215,14 +221,14 @@ export function useFocusCameraController({
           if (!view?.asset) return
           const owner = { name: cmd.name }
           store.inPlace = owner
-          store.view(cmd.name)
+          stays(cmd.name)
           const activeTakes = takingOf(view)
           const inFlight = activeTakes.length > 0 || Boolean(view.asset.making?.length)
           const hasRendered = Boolean(view.asset.prefixes?.some((version) => !version.failure) || view.asset.sha256)
           const chat = Boolean(store.chatOf(cmd.name))
-          const newTimeline = isNewVideo(view)
-          const isTimeline = newTimeline || hasTimeline(view)
-          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character && !isTimeline
+          const onChat = opensOnChat(view)
+          const isTimeline = onChat || hasTimeline(view)
+          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character && !isTimeline && !onlyFailed(view)
           if (words) {
             store.focusing = cmd.name
             store.ensureDraftForLive(cmd.name)
@@ -232,8 +238,8 @@ export function useFocusCameraController({
           store.patchUi(cmd.name, {
             here: true,
             hereWords: words || undefined,
-            newTimeline: newTimeline || undefined,
-            focusTab: isTimeline ? "video" : undefined,
+            newTimeline: onChat || undefined,
+            focusTab: onChat ? "chat" : isTimeline ? "video" : undefined,
           })
           if (!words && !hasRendered && !chat && !isTimeline && activeTakes.length > 0) {
             store.watchTake(cmd.name, activeTakes[activeTakes.length - 1].id, false, true)
@@ -320,7 +326,7 @@ export function useFocusCameraController({
           return
       }
     },
-    [store, flow, setShut, clearFallback, releaseStoreFocus, glide],
+    [store, flow, setShut, clearFallback, releaseStoreFocus, glide, stays, closed],
   )
 
   const dispatch = useCallback(
@@ -370,7 +376,7 @@ export function useFocusCameraController({
   /** Focus one asset while preserving Wander's camera and palette state. */
   const writeHere = useCallback(
     (name: string, options?: { immediate?: boolean }) => {
-      closingAddress.current = null
+      closing.current = null
       if (store.inPlace?.name === name) return
       const view = store.get(name)
       if (!view?.asset || view.ui.draftName !== undefined) return
@@ -414,14 +420,38 @@ export function useFocusCameraController({
     flow.fade.show(0)
   }, [store, flow, dispatch, clearFallback, releaseStoreFocus])
 
+  /** The view before this one in the project, and how far back in the browser's history. */
+  const before = useCallback(() => viewBefore(trail.get(), location.pathname, to(), (step) => store.nameAt(step)), [store, to])
+
   const leaveHere = useCallback(() => {
     const name = store.inPlace?.name ?? store.focusedName.get()
     if (!name) return
-    closingAddress.current = name
+    closing.current = visits.get()
     pendingRenameTo.current = null
     stopWriting()
     navigate(to())
   }, [store, navigate, stopWriting, to])
+
+  /** To the view this one was opened from, as the browser's own Back goes. With none in this project, to the canvas. */
+  const goBack = useCallback(() => {
+    // Asked again before the browser has gone, it isn't a step more.
+    if (left.current === visits.get()) return
+    const at = before()
+    if (at) {
+      left.current = visits.get()
+      navigate(-at.by)
+    }
+    else if (store.inPlace || store.focusedName.get()) leaveHere()
+    else navigate(to(), { replace: true })
+  }, [before, navigate, store, leaveHere, to])
+
+  /** The address names a box that isn't there: renamed since, its address is put right; gone back to, it's passed over. */
+  const missing = useCallback(() => {
+    const now = store.nameAt({ path: "", box: boxHere() })
+    if (now !== undefined) navigate(to(focusedAssetPath(now)), { replace: true })
+    else if (cameBack()) goBack()
+    else leaveHere()
+  }, [store, navigate, to, goBack, leaveHere])
 
   const hereRenamed = useCallback(
     (name: string) => {
@@ -435,10 +465,16 @@ export function useFocusCameraController({
   const enterAddressed = useCallback(
     (name: string) => {
       const current = openedNow.current
-      if (!current || current !== name || closingAddress.current === name) return
+      if (!current || current !== name || closing.current === visits.get()) return
+      // React may still draw a box whose address has gone on already.
+      if (decodeURIComponent(location.pathname.split("/nodes/")[1] ?? "") !== name) return
+      const opens = store.inPlace?.name !== name
       writeHere(name)
+      const id = store.idOf(name)
+      if (id) showsBox(id)
+      if (opens && cameBack()) store.asLeft(name)
     },
-    [writeHere],
+    [store, writeHere],
   )
 
   // If the store clears focus externally (e.g. deleted card or detach), reconcile the FSM and restore tools/camera.
@@ -449,7 +485,6 @@ export function useFocusCameraController({
   // The address says which box is being worked on, so a reload or Back finds it, and anything else leaves it.
   useEffect(() => {
     const current = openedNow.current
-    if (!current || current !== closingAddress.current) closingAddress.current = null
     if (!current) stopWriting()
   }, [opened, stopWriting])
 
@@ -460,7 +495,7 @@ export function useFocusCameraController({
     prevProjectId.current = projectId
     if (previous !== null && projectId !== previous) {
       tokenRef.current += 1
-      closingAddress.current = null
+      closing.current = null
       pendingRenameTo.current = null
       aim.current = null
       travelRef.current = null
@@ -509,8 +544,7 @@ export function useFocusCameraController({
       if (!pane) return
       const from = aimed()
       const targetZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom))
-      const left = document.querySelector(".tools")?.getBoundingClientRect().right ?? pane.left
-      const right = document.querySelector(".drawer")?.getBoundingClientRect().left ?? pane.right
+      const { left, right } = seen()
       const [x, y] = [(left + right) / 2 - pane.left, pane.height / 2]
       const view = { x: x - ((x - from.x) * targetZoom) / from.zoom, y: y - ((y - from.y) * targetZoom) / from.zoom, zoom: targetZoom }
       // The aim lasts until its glide lands, however late its frames come (cl-1027), not for a fixed time.
@@ -599,6 +633,9 @@ export function useFocusCameraController({
     openHere,
     stopWriting,
     leaveHere,
+    before,
+    goBack,
+    missing,
     hereRenamed,
     enterFocus,
     enterAddressed,

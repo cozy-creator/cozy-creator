@@ -675,6 +675,10 @@ pub(crate) struct RunPath {
     run: Option<String>,
 }
 impl RunPath {
+    #[cfg(test)]
+    pub(crate) fn for_project(project: impl Into<String>, run: impl Into<String>) -> Self {
+        Self { id: project.into(), run: Some(run.into()) }
+    }
     pub(crate) fn project(&self) -> Option<&str> { self.run.as_ref().map(|_| self.id.as_str()) }
     pub(crate) fn key(&self) -> &str { self.run.as_deref().unwrap_or(&self.id) }
 }
@@ -782,7 +786,7 @@ pub(crate) async fn project_list(State(api): State<Arc<Api>>, Path(project): Pat
 
 async fn list_scoped(api: &Arc<Api>, project: &str, listing: Listing) -> Result<Json<RunList>, Refusal> {
     let journal = crate::store::RunStore::Project(api.projects.store(api, project).await.map_err(|error| {
-        if !matches!(error.code.as_str(), "project_locked" | "project_busy" | "project_unknown") {
+        if !matches!(error.code.as_str(), "project_locked" | "project_busy" | "project_unknown" | "project_out_of_reach") {
             warn!(code = %error.code, "cannot open a project for run listing");
         }
         Refusal(error)
@@ -857,6 +861,7 @@ pub(crate) async fn cancel(
         return Ok((StatusCode::OK, Json(api.calcifer.record(&row)?)));
     }
     let run = api.calcifer.cancel(&row.id)?;
+    api.enhancer.cancel_by_run(&row.id);
     let run =
         run.ok_or_else(|| refuse(Kind::NotFound, "run_not_found", format!("There's no run {key}.")))?;
     Ok((StatusCode::ACCEPTED, Json(run)))
@@ -889,7 +894,7 @@ async fn down(State(api): State<Arc<Api>>) -> Result<Json<Down>, Refusal> {
 async fn status(State(api): State<Arc<Api>>) -> Result<Json<CalciferStatus>, Refusal> {
     let hub = crate::hub::origin(&api, None)?;
     Ok(Json(CalciferStatus {
-        version: ::api::VERSION.into(),
+        version: ::api::version().into(),
         os: std::env::consts::OS.into(),
         local_usable: platform::Os::CURRENT.local_inference(),
         signed_in: ::api::hub::DeviceKey::is_valid_on_disk(&hub.device_key(api.machines.hubs.home())),
@@ -910,7 +915,7 @@ async fn provision_sidecars(
     let exe = platform::exe::running()
         .or_else(|_| std::env::current_exe())
         .ok();
-    let outcome = engine::provision_local_sidecars(&home, exe.as_deref(), &opts)
+    let outcome = cozy_runtime::provision_local_sidecars(&home, exe.as_deref(), &opts)
         .await
         .map_err(Refusal)?;
     Ok(Json(outcome))
@@ -927,7 +932,7 @@ async fn activity(State(api): State<Arc<Api>>, headers: axum::http::HeaderMap) -
     let here = own + local as usize;
     let asker = headers.get(PROCESS_HEADER).and_then(|value| value.to_str().ok()).unwrap_or_default();
     Ok(Json(CalciferActivity {
-        version: ::api::VERSION.into(),
+        version: ::api::version().into(),
         pages: api.activity.pages.load(Ordering::Relaxed),
         runs: u32::try_from(runs).unwrap_or(u32::MAX),
         here: u32::try_from(here).unwrap_or(u32::MAX),

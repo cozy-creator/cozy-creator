@@ -52,6 +52,14 @@ export function leftWords(s: number): string {
   return minutes < 90 ? `${minutes}m left` : `${span(minutes * 60)} left`
 }
 
+/** `about 40 s`, `about 6 min`, `about 1.5 h`: as Calcifer says a time. */
+export function about(ms: number): string {
+  const seconds = ms / 1000
+  if (seconds < 90) return `about ${Math.max(1, Math.round(seconds))} s`
+  if (seconds < 90 * 60) return `about ${Math.round(seconds / 60)} min`
+  return `about ${(seconds / 3600).toFixed(1)} h`
+}
+
 /** A place in a line: `1st`, `2nd`, `3rd`, `11th`, `22nd`. */
 export function ordinal(n: number): string {
   const teen = n % 100 >= 11 && n % 100 <= 13

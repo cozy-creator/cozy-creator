@@ -106,7 +106,7 @@ impl ModuleArtifact {
 /// either a first-party model `family` built into `cozy`, or a sandboxed `.wasm` component module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PackageKind {
-    /// First-party model app built into `cozy` (`cozy-runtime`), manifest-only release.
+    /// First-party model app built into `cozy` (`gpu-worker`), manifest-only release.
     Builtin { family: String },
     /// Sandboxed `wasm32-wasip2` component package implementing `cozy:package@0.3.0`.
     Wasm {
@@ -635,7 +635,7 @@ pub struct PackageManifest {
     /// Minimum compatible `cozy` SemVer requirement (e.g. `">=0.29.0"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cozy: Option<String>,
-    /// First-party model family served by `cozy-runtime` (mutually exclusive with `module`).
+    /// First-party model family served by `gpu-worker` (mutually exclusive with `module`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
     /// Sandboxed `.wasm` component module descriptor (mutually exclusive with `family`).
@@ -891,11 +891,11 @@ impl PackageManifest {
             // Validate optional pinned call digests.
             if let Some(calls) = func.get("calls").and_then(Value::as_array) {
                 for (idx, call) in calls.iter().enumerate() {
-                    if let Some(digest) = call.get("digest").and_then(Value::as_str) {
-                        let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
-                        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Some(digest) = call.get("release_digest").and_then(Value::as_str) {
+                        let hex = digest.strip_prefix("sha256:").unwrap_or_default();
+                        if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                             errors.push(format!(
-                                "function {fn_name:?} calls[{idx}].digest ({digest:?}) must be sha256:<64-hex>"
+                                "function {fn_name:?} calls[{idx}].release_digest ({digest:?}) must be sha256: and 64 lowercase hex digits"
                             ));
                         }
                     }
@@ -1001,6 +1001,11 @@ impl PackageManifest {
                 }
             }
             Err(e) => errors.push(e),
+        }
+        if let Ok(interface) = crate::interface::Interface::parse(doc)
+            && let Some(fault) = crate::workflow::fault(&interface)
+        {
+            errors.push(format!("workflows: {fault}"));
         }
         if errors.is_empty() {
             Ok(())

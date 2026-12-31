@@ -69,6 +69,8 @@ await using pkgRun = await cozy.runWasm({
 const bytes = await pkgRun.download("hero_shot", "hero_shot.png");
 ```
 
+A package can only call the functions that its description lists: write them as `[[calls]]` in its `cozy.toml` ([example](../../examples/hero-shot-workflow/cozy.toml)) and run `cozy package build` (each belongs to the package's first function, or to the one named as its `caller`), or put a `<name>.interface.json` that lists them beside the `.wasm`. Every other call is refused with `child_undeclared`.
+
 A model that is called from inside a running package gets the prompt exactly as written; nothing rewrites it. MiniMax-H3-Image and P-H3-Image want a full description that also names what is to stay. Without one, a person can vanish from an edit.
 
 ## Verification

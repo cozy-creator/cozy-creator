@@ -540,15 +540,14 @@ fn node_weights<'a>(g: &OpGraph, n: &'a OpNode) -> AuthorResult<Vec<NodeWeight<'
             hidden,
             router_weight,
             router_bias,
+            pick_bias,
             expert_weights,
             shared_weights,
             ..
         } => {
             let mut out = Vec::new();
             out.push((router_weight, vec![*experts, *in_features], false, false));
-            if let Some(b) = router_bias {
-                out.push((b, vec![*experts], false, false));
-            }
+            out.extend(router_bias.iter().chain(pick_bias).map(|b| (b, vec![*experts], false, false)));
             for ew in expert_weights.iter().chain(shared_weights.iter()) {
                 if let Some(g) = &ew.gate_proj {
                     out.push((g, vec![*hidden, *in_features], true, false));

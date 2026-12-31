@@ -373,9 +373,9 @@ async fn prepare_h3_upscale_on_request<'r>(
 
     let [_, _, latent_frames, target_lat_h, target_lat_w] = lat_shape;
     req.stage("encoding prompt");
-    let encoder_prompt = h3_prompt::encoder_prompt(true, &effective_prompt);
+    effective_prompt = h3_prompt::encoder_prompt(true, &effective_prompt);
     let (hs_dev, token_tags) =
-        encode_h3_qwen3vl_on_request(req, &encoder_prompt, &[], &[], cfg.text_dim as usize).await?;
+        encode_h3_qwen3vl_on_request(req, &effective_prompt, &[], &[], cfg.text_dim as usize).await?;
 
     let low_rows = patchify_video_latents(&lat_vals, v_channels, latent_frames, target_lat_h, target_lat_w)
         .map_err(|e| invalid_op("patchify_video_latents", e))?;
@@ -576,7 +576,7 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
         _ => VideoColorRange::Limited,
     };
     let mp4_cfg = Mp4StreamWriterConfig::new(&out_mp4_path, kept_w, kept_h)
-        .with_metadata_tag("title", "cozy-runtime minimax-h3/upscale")
+        .with_metadata_tag("title", "gpu-worker minimax-h3/upscale")
         .for_keeping()
         .with_color_range(color_range)
         .with_fps_rational(local.src.fps.0, local.src.fps.1);

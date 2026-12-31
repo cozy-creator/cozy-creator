@@ -19,7 +19,7 @@ pub const DEFAULT_COZY_REQ: &str = ">=0.29.0";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeKind {
-    /// Native Strassen diffusion / video DiT / vision worker (`cozy-runtime`).
+    /// Native Strassen diffusion / video DiT / vision worker (`gpu-worker`).
     Strassen,
     /// Native language / vision-language model (no runtime until cr-445; refused `llm_unavailable`).
     NativeLlm,
@@ -133,8 +133,8 @@ fn canonical_backends_slice(cuda: bool, metal: bool, cpu: bool) -> &'static [Acc
 ///
 /// Consolidates concurrency multiplexing, ephemeral output
 /// lifecycle, host-RAM weight demotion, cooperative step-boundary yield, and supported backends
-/// into one declarative contract shared across `cozy-plugin-spec`, `api`, `engine`, and
-/// `cozy-runtime`.
+/// into one declarative contract shared across `cozy-plugin-spec`, `api`, `cozy-runtime`, and
+/// `gpu-worker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EntrypointCapabilities {
     /// Whether invokes execute exclusively on a GPU lane or multiplex concurrently on one shared
@@ -1125,6 +1125,40 @@ pub struct GoesOnSpec {
     pub words: &'static str,
 }
 
+/// What a word before a mention asks for (`cl-1912`): in `<Motion:Video1>`, that somebody else makes this clip's movements. A box holds a
+/// model, and its words say which function runs: the one that declares this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkflowSpec {
+    /// As it's shown and written, in any case: `Motion`.
+    pub keyword: &'static str,
+    /// What comes of it, for a person who hasn't used it and for a language model that chooses.
+    pub does: &'static str,
+    /// The field that the mentioned file goes into.
+    pub field: &'static str,
+    /// What may be mentioned with it: `video`, `image`, `character`.
+    pub kinds: &'static [&'static str],
+    /// The words have to mention one of these beside it. Empty: nothing.
+    pub beside: &'static [&'static str],
+    /// The settings that come with it, each value as JSON.
+    pub sets: &'static [(&'static str, &'static str)],
+    /// What the function is told where no language model writes it: `{words}` is what the person wrote, `{on}` what the function calls the
+    /// mentioned file (`called`), `{beside}` the pictures and characters beside it. A line whose names come to nothing is left out. Empty:
+    /// the person's words as they are.
+    pub text: &'static str,
+    /// The mentioned file in the words, where the function has it in a field and not by name: `the guide video`.
+    pub called: &'static str,
+    /// The words of a file of `kinds` begin with it as this model is put on it.
+    pub bare: bool,
+    /// Works on something finished, whatever model made it: a button there too, and a keyword in any model's box. It's asked for, never guessed.
+    pub on_take: bool,
+}
+
+impl WorkflowSpec {
+    pub const fn new(keyword: &'static str, field: &'static str, kinds: &'static [&'static str], does: &'static str) -> Self {
+        Self { keyword, does, field, kinds, beside: &[], sets: &[], text: "", called: "", bare: false, on_take: false }
+    }
+}
+
 /// Static descriptor for one callable entrypoint exposed by a model plugin.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EntrypointSpec {
@@ -1174,6 +1208,9 @@ pub struct EntrypointSpec {
     pub supports_edit: Option<bool>,
     /// How it makes a take longer than one go.
     pub goes_on: Option<GoesOnSpec>,
+    /// Runs for a box of this model whose words ask for nothing else. One function for each kind a package makes.
+    pub ordinary: bool,
+    pub workflows: &'static [WorkflowSpec],
 }
 
 impl EntrypointSpec {
@@ -1308,6 +1345,18 @@ impl EntrypointSpec {
         self
     }
 
+    /// Declare that it runs where a box's words ask for nothing else.
+    pub const fn with_ordinary(mut self) -> Self {
+        self.ordinary = true;
+        self
+    }
+
+    /// Declare the words before a mention that ask for it.
+    pub const fn with_workflows(mut self, workflows: &'static [WorkflowSpec]) -> Self {
+        self.workflows = workflows;
+        self
+    }
+
     /// Attach composed child calls.
     pub const fn with_calls(mut self, calls: &'static [CallSpec]) -> Self {
         self.calls = calls;
@@ -1400,6 +1449,8 @@ pub const fn entrypoint_spec<T: ModelInputs>(output: OutputKind) -> EntrypointSp
         ephemeral: false,
         supports_edit: None,
         goes_on: None,
+        ordinary: false,
+        workflows: &[],
     }
 }
 
@@ -1657,6 +1708,29 @@ impl ModelSpec {
                 "length": goes.length, "pickup": goes.pickup, "alone": goes.alone, "fps": goes.fps, "every": goes.every,
                 "offset": goes.offset, "least": goes.least, "most": goes.most, "carries": goes.carries, "words": goes.words,
             }));
+        }
+
+        if ep.ordinary {
+            func.insert("ordinary".into(), Value::Bool(true));
+        }
+        if !ep.workflows.is_empty() {
+            let workflows = ep.workflows.iter().map(|flow| {
+                let sets: Map<String, Value> = flow.sets.iter()
+                    .map(|(field, value)| ((*field).to_owned(), serde_json::from_str(value).expect("a workflow's setting is JSON")))
+                    .collect();
+                let mut said = json!({"keyword": flow.keyword, "does": flow.does, "field": flow.field, "kinds": flow.kinds});
+                let more = said.as_object_mut().expect("an object");
+                if !flow.beside.is_empty() { more.insert("beside".into(), json!(flow.beside)); }
+                if !sets.is_empty() { more.insert("sets".into(), Value::Object(sets)); }
+                for (name, said) in [("text", flow.text), ("called", flow.called)] {
+                    if !said.is_empty() { more.insert(name.into(), json!(said)); }
+                }
+                for (name, said) in [("bare", flow.bare), ("on_take", flow.on_take)] {
+                    if said { more.insert(name.into(), json!(true)); }
+                }
+                said
+            });
+            func.insert("workflows".into(), workflows.collect());
         }
 
         let slots = ep.slots.unwrap_or(self.slots);
