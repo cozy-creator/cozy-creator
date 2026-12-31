@@ -15,9 +15,12 @@ use strassen::{Engine, HardwareBudget, SmArch};
 
 const DIM: usize = 128;
 
-/// Keys with the sink: it stands alone in 128 places of its own, as the kernel rounds the weights of 128 keys together.
+/// The sink: so many empty keys in front, each with an equal share of it. The kernel rounds the weights of 128 keys together, so in one
+/// place it would take the precision from its neighbours.
+const SINK: usize = 128;
+
 fn keys(rows: usize) -> usize {
-    rows.next_multiple_of(128) + 1
+    SINK + rows
 }
 
 /// `layers` attentions one after another, each with the last one's result as its queries.
@@ -48,19 +51,14 @@ fn noise(seed: &mut u64) -> f32 {
     (*seed % 20001) as f32 / 10000.0 - 1.0
 }
 
-/// Queries and keys of length about 1 a number, values, and a sink that takes a fair share. The last key and value are zeros.
+/// Queries and keys of length about 1 a number, values, and a sink that takes a fair share. The first keys and values are zeros.
 fn feed(graph: &OpGraph, rows: usize, heads: usize, kv_heads: usize) -> BTreeMap<strassen::exec::graph::ValId, Vec<u8>> {
     let mut seed = 0x9e37_79b9_7f4a_7c15;
     let mut some = |n: usize, size: f32| -> Vec<u8> { (0..n).flat_map(|_| (((noise(&mut seed) * size).to_bits() >> 16) as u16).to_le_bytes()).collect() };
     let q = some(rows * heads * DIM, 1.7);
-    let (mut k, mut v) = (some(rows * kv_heads * DIM, 1.7), some(rows * kv_heads * DIM, 1.0));
-    k.resize(keys(rows) * kv_heads * DIM * 2, 0);
-    v.resize(keys(rows) * kv_heads * DIM * 2, 0);
-    let bias = (0..heads).flat_map(|h| (0..keys(rows)).map(move |key| match key {
-        _ if key + 1 == keys(rows) => (rows as f32).ln() - 1.0 + h as f32 / heads as f32,
-        _ if key < rows => 0.0,
-        _ => f32::NEG_INFINITY,
-    })).flat_map(f32::to_le_bytes).collect();
+    let empty = vec![0; SINK * kv_heads * DIM * 2];
+    let (k, v) = ([empty.clone(), some(rows * kv_heads * DIM, 1.7)].concat(), [empty, some(rows * kv_heads * DIM, 1.0)].concat());
+    let bias = (0..heads).flat_map(|h| (0..keys(rows)).map(move |key| if key < SINK { (rows as f32 / SINK as f32).ln() - 1.0 + h as f32 / heads as f32 } else { 0.0 })).flat_map(f32::to_le_bytes).collect();
     graph.inputs.iter().copied().zip([q, k, v, bias]).collect()
 }
 
