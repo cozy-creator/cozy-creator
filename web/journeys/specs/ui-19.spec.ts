@@ -13,18 +13,15 @@ test("UI-19: a chat says that a picture it was shown was deleted for good, and s
     await page.addInitScript(() => {
       const own = window.fetch
       const kept = (name: string) => sessionStorage.getItem(name) ?? ""
-      type Row = { name?: string; kind?: string; prefixes?: { main?: { sha256: string } }[]; assets?: unknown; seq?: number; deleted_files?: string[] }
+      type Row = { name?: string; kind?: string; prefixes?: { main?: { sha256: string } }[]; busy?: boolean; absent?: number; deleted_files?: string[] }
       const each = (value: unknown, look: (row: Row) => void): void => {
         if (Array.isArray(value)) return value.forEach((one) => each(one, look))
         if (!value || typeof value !== "object") return
         look(value as Row)
         Object.values(value).forEach((one) => each(one, look))
       }
-      window.fetch = async (...sent) => {
-        const answer = await own(...sent)
-        if (!answer.ok || !answer.url.includes("/v1/projects/") || !answer.headers.get("Content-Type")?.includes("application/json")) return answer
-        const body = await answer.text()
-        const said = body ? JSON.parse(body) : null
+      const marked = (json: string) => {
+        const said = JSON.parse(json)
         each(said, (row) => {
           const sha256 = row.prefixes?.[0]?.main?.sha256
           if (sha256 && (row.name === "lamp" || row.name === "pier")) sessionStorage.setItem(row.name, sha256)
@@ -32,11 +29,34 @@ test("UI-19: a chat says that a picture it was shown was deleted for good, and s
         each(said, (row) => {
           if (row.name === "chat" && row.kind === "text" && kept("lamp")) {
             const asked = { text: "Which is brighter, <lamp> or <pier>?", files: [kept("lamp"), kept("pier")] }
-            Object.assign(row, { prefixes: [{ number: 1, id: "project-0123456789abcdef0123456789abcdef", prefix: "", asked, failure: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory." } }] })
+            Object.assign(row, { versions: 1, last_number: 1, prefixes: [{ number: 1, id: "project-0123456789abcdef0123456789abcdef", prefix: "", asked, failure: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory." } }] })
           }
-          if (kept("gone") && Array.isArray(row.assets) && "seq" in row) row.deleted_files = [kept("lamp")]
+          if (kept("gone") && "busy" in row && "absent" in row) row.deleted_files = [kept("lamp")]
         })
-        return new Response(body ? JSON.stringify(said) : null, answer)
+        return JSON.stringify(said)
+      }
+      // Its rows come with the answers and with the events.
+      const told = (body: ReadableStream<Uint8Array>) => {
+        let rest = ""
+        const line = (one: string) => (one.startsWith("data:") && one.slice(5).trim().startsWith("{") ? `data: ${marked(one.slice(5))}` : one)
+        const lines = new TransformStream<string, string>({
+          transform(text, to) {
+            const all = (rest + text).split("\n")
+            rest = all.pop() ?? ""
+            if (all.length) to.enqueue(`${all.map(line).join("\n")}\n`)
+          },
+          flush(to) { if (rest) to.enqueue(line(rest)) },
+        })
+        return body.pipeThrough(new TextDecoderStream() as TransformStream<Uint8Array, string>).pipeThrough(lines).pipeThrough(new TextEncoderStream())
+      }
+      window.fetch = async (...sent) => {
+        const answer = await own(...sent)
+        const type = answer.headers.get("Content-Type") ?? ""
+        if (!answer.ok) return answer
+        if (type.includes("text/event-stream") && answer.body) return new Response(told(answer.body), answer)
+        if (!answer.url.includes("/v1/projects/") || !type.includes("application/json")) return answer
+        const body = await answer.text()
+        return new Response(body ? marked(body) : null, answer)
       }
     })
     await page.goto(`${proj.url}/nodes/chat`)
