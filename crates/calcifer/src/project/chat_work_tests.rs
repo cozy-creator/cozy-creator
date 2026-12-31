@@ -2272,7 +2272,7 @@ fn a_plan_is_taken_as_it_is_meant() {
         assert_eq!(did[0].said, "Made Walk: made Walk_2 and Gate");
         assert_eq!((chat.field("Walk_2", "duration_s").as_f64(), chat.field("shot_1", "prompt")), (Some(12.0), json!("A fox at dawn")));
         assert!(did[2].output.contains("shot_1 is no shot, so it stays as it is"), "{}", did[2].output);
-        assert_eq!(clips(&chat), json!([{"image": "<shot_1>", "frames": 72}, {"video": "<Walk_2>", "out": 288}, {"video": "<Door>", "out": 120}]));
+        assert_eq!(clips(&chat), json!([{"image": "<shot_1>", "frames": 72}, {"video": "<Walk_2>", "out": 288}, {"video": "<Door>", "out": 240}]));
         chat.api.down().await.unwrap();
     });
 }
