@@ -736,6 +736,15 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         let short = nodes.get(&name).and_then(|node| words_of(node, "prompt")).or_else(|| written.get(&name)?.get("prompt")?.as_str()).unwrap_or_default().to_owned();
         (name, short, full)
     }).collect();
+    // Once some are written in full, it's said which aren't yet.
+    if !expanded.is_empty() {
+        let full = |name: &str| expanded.iter().any(|(held, ..)| name_key(held) == name_key(name)) || written.get(name).and_then(|held| held.get(format::ENHANCED)?.as_object()).is_some_and(|held| !held.is_empty());
+        let shot = |name: &str| nodes.contains_key(name) || written.get(name).is_some_and(|held| held.get("tool").is_some() && kind_of(held, lock, folder) == "video");
+        let left: Vec<&str> = played.iter().map(String::as_str).filter(|name| shot(name) && !full(name)).collect();
+        if !left.is_empty() {
+            notes.push(format!("Still without `expanded`: {}.", left.join(", ")));
+        }
+    }
     // The full text is what its model gets: whom it doesn't name comes out as somebody else.
     for (name, short, full) in &expanded {
         // Where it begins on a picture there's nothing to go on from.

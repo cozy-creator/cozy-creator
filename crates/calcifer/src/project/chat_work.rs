@@ -46,6 +46,8 @@ use crate::{
 
 /// The most calls in a row that render nothing before a person says to go on.
 const MOST: usize = 50;
+/// What a model reads after its person's no, as coding agents are told it.
+const STOP: &str = "Stop here and call nothing more: tell them in a sentence what's there now and what you'd have done, and wait for what they say.";
 /// An answer whose calls are being done.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Work {
@@ -309,7 +311,7 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         let wants = doing.asks.clone().unwrap_or_else(|| Wants { what: functions::meant(&call.name, &arguments), ..Wants::default() });
         // Their no stands until they write again.
         if wants.of.values().any(|name| refused.contains(&(call.name.clone(), name_key(name)))) {
-            let output = format!("Not done: the person said no to this: {}. They weren't asked again.", wants.what);
+            let output = format!("Not done: the person said no to this: {}. They weren't asked again. {STOP}", wants.what);
             return keep(project, answer, &call.id, did(Did::failed(output, "Not asked again: you said no"))).map(|_| true);
         }
         // After a no, nothing starts without a yes until they write again.
@@ -571,7 +573,7 @@ pub(super) async fn say(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
         WorkSay::Agree { answer, asked, on, gpus, agreed } => agree(&api, &project, &name, &answer, &asked, Goes { on, gpus, agreed, receipt: false }).await.map_err(Refusal)?,
         WorkSay::Refuse { answer, call } => {
             let (_, wants, _) = asking(&project, &name, &answer, &call).map_err(Refusal)?;
-            let output = format!("Not done: the person said no to this: {}. Don't ask for it again unless they do.", wants.what);
+            let output = format!("Not done: the person said no to this: {}. {STOP}", wants.what);
             let did = Did { refused: wants.of.into_values().collect(), ..Did::failed(output, "You said no") };
             if !keep(&project, &answer, &call, did).map_err(Refusal)? {
                 return Err(Refusal(gone()));
