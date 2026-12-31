@@ -863,7 +863,7 @@ async fn resolve_or_prepare_auto_run(
         images: Vec::new(),
         on: may_go(ask)?,
     };
-    let prepared = Box::pin(crate::router::prepare_route_with_api(api, project_id.as_deref(), &ask.hub, route_input, false)).await?;
+    let prepared = crate::router::prepare_route_with_api(api, project_id.as_deref(), &ask.hub, route_input, false).await?;
 
     let route_key = auto_route_run_key(key);
     let existing = routing_run(api, ask.project.as_deref(), key).await?;
@@ -881,42 +881,40 @@ async fn resolve_or_prepare_auto_run(
     };
     let ranked = match route_run {
         Err(why) => crate::router::unasked(&prepared, &why),
-        Ok(run) => match run.status {
-            api::calcifer::Status::Queued | api::calcifer::Status::InProgress | api::calcifer::Status::Unknown => {
-                return Ok(AutoStep::Preparing(Submitted {
-                    run,
-                    replay: existing.is_some(),
-                    notes: vec![Note { level: NoteLevel::Info, message: "Routing with Qwen4 to choose the best tool…".into() }],
-                    preparing: true,
-                }));
-            }
-            api::calcifer::Status::Failed | api::calcifer::Status::Canceled => {
-                let (code, said) = run.reason.map_or_else(|| (String::new(), "Auto routing run did not complete.".to_owned()), |reason| (reason.code, reason.message));
-                let why = Error::new(Kind::Unavailable, "auto_route_failed", said);
-                if !crate::router::cant_be_asked(&code) {
-                    return Err(why);
-                }
-                crate::router::unasked(&prepared, &why)
-            }
-            api::calcifer::Status::Completed => {
-                let answered = crate::vlm::extract_qwen_result_text(run.result.as_ref()).or_else(|| run.text.first().map(|text| text.text.clone())).unwrap_or_default();
-                crate::router::validate_and_finalize_plans(
-                    &crate::vlm::strip_think_blocks(&answered),
-                    Some(crate::vlm::default_qwen4_checkpoint().to_owned()),
-                    &prepared.input,
-                    &prepared.candidates,
-                    &prepared.catalog,
-                    &prepared.full_tools,
-                )?
-            }
-        },
+        Ok(run) if matches!(run.status, api::calcifer::Status::Queued | api::calcifer::Status::InProgress | api::calcifer::Status::Unknown) => {
+            return Ok(AutoStep::Preparing(Submitted {
+                run,
+                replay: existing.is_some(),
+                notes: vec![Note { level: NoteLevel::Info, message: "Routing with Qwen4 to choose the best tool…".into() }],
+                preparing: true,
+            }));
+        }
+        Ok(run) => ranked_by(&prepared, run)?,
     };
     let as_new = onto_routing_machine(api, key, ask).await?;
-    let plan = Box::pin(crate::project::auto::settle(api, &ask.hub, &may_go(ask)?, ranked, None)).await;
+    let plan = crate::project::auto::settle(api, &ask.hub, &may_go(ask)?, ranked, None).await;
 
     save_bound_auto_plan(api, ask.project.as_deref(), key, req_digest, &plan).await?;
     let note = apply_auto_plan_to_request(ask, &plan);
     Ok(AutoStep::Routed(plan, note, as_new))
+}
+
+/// What `run`, a routing run that has ended, ranked for `prepared`'s request.
+fn ranked_by(prepared: &crate::router::PreparedAutoRoute, run: api::calcifer::Run) -> Result<crate::router::Ranked, Error> {
+    if run.status != api::calcifer::Status::Completed {
+        let (code, said) = run.reason.map_or_else(|| (String::new(), "Auto routing run did not complete.".to_owned()), |reason| (reason.code, reason.message));
+        let why = Error::new(Kind::Unavailable, "auto_route_failed", said);
+        return if crate::router::cant_be_asked(&code) { Ok(crate::router::unasked(prepared, &why)) } else { Err(why) };
+    }
+    let answered = crate::vlm::extract_qwen_result_text(run.result.as_ref()).or_else(|| run.text.first().map(|text| text.text.clone())).unwrap_or_default();
+    crate::router::validate_and_finalize_plans(
+        &crate::vlm::strip_think_blocks(&answered),
+        Some(crate::vlm::default_qwen4_checkpoint().to_owned()),
+        &prepared.input,
+        &prepared.candidates,
+        &prepared.catalog,
+        &prepared.full_tools,
+    )
 }
 
 /// The routing run recorded for the auto request under `key`, if it was sent.

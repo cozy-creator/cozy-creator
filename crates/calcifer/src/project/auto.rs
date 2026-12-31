@@ -7,6 +7,7 @@ use api::{
     error::Error,
     machine::{self as v1, StatusFrame},
 };
+use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
 use super::{Ask, Asking, Doc, Lock, Package, Reach, Standing, Target, Told, Walk, cannot, fit, folder, host::{self, Host}, vlm_routes};
@@ -55,8 +56,12 @@ pub(crate) struct Boxed<'a> {
     name: &'a str,
 }
 
-/// The one of `ranked` that makes `boxed` (none: a run of no box) on one of `on`.
-pub(crate) async fn settle(api: &Arc<Api>, hub: &str, on: &[On], ranked: Ranked, boxed: Option<Boxed<'_>>) -> AutoRoutePlan {
+/// The one of `ranked` that makes `boxed` (none: a run of no box) on one of `on`. Boxed here, so that it takes no room on its caller's stack.
+pub(crate) fn settle<'a>(api: &'a Arc<Api>, hub: &'a str, on: &'a [On], ranked: Ranked, boxed: Option<Boxed<'a>>) -> BoxFuture<'a, AutoRoutePlan> {
+    Box::pin(settled(api, hub, on, ranked, boxed))
+}
+
+async fn settled(api: &Arc<Api>, hub: &str, on: &[On], ranked: Ranked, boxed: Option<Boxed<'_>>) -> AutoRoutePlan {
     let Ranked { mut plans, judged } = ranked;
     let hub = crate::runs::hub(api, hub);
     let mut all = vec![found(api, &hub, on, &plans[0], boxed).await.unwrap_or_default()];

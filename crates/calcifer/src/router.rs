@@ -34,6 +34,7 @@ use api::{
     model_ref::{self, ModelRef},
     names::shown,
 };
+use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
@@ -1491,13 +1492,23 @@ pub(crate) async fn scoped_candidates_with_api(
 
 /// Runs Stages 1 and 2 of the Auto router (candidate filtering, catalog digest, Hub routing
 /// context, and router prompt construction) without executing Qwen4-35B inference yet (cl-1368).
-pub(crate) async fn prepare_route_with_api(
+pub(crate) fn prepare_route_with_api<'a>(
+    api: &'a Arc<Api>,
+    project_id: Option<&'a str>,
+    hub: &'a str,
+    input: RouteInput,
+    refresh_catalog: bool,
+) -> BoxFuture<'a, Result<Box<PreparedAutoRoute>, Error>> {
+    Box::pin(prepared_route(api, project_id, hub, input, refresh_catalog))
+}
+
+async fn prepared_route(
     api: &Arc<Api>,
     project_id: Option<&str>,
     hub: &str,
     input: RouteInput,
     refresh_catalog: bool,
-) -> Result<PreparedAutoRoute, Error> {
+) -> Result<Box<PreparedAutoRoute>, Error> {
     if input.original_prompt.trim().is_empty() {
         return Err(Error::new(
             Kind::Validation,
@@ -1549,7 +1560,7 @@ pub(crate) async fn prepare_route_with_api(
         &input.mentions,
     );
     let (system, user) = build_router_messages(&input, &digest);
-    Ok(PreparedAutoRoute {
+    Ok(Box::new(PreparedAutoRoute {
         hub: resolved_hub,
         catalog,
         full_tools,
@@ -1558,7 +1569,7 @@ pub(crate) async fn prepare_route_with_api(
         system,
         user,
         input,
-    })
+    }))
 }
 
 /// Asks Qwen4 which tools suit `prepared`'s request; where it can't be asked, they're in the fixed order.
