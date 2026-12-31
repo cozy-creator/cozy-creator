@@ -4238,8 +4238,6 @@ mod tests {
     use super::*;
     use crate::native_executor::NativeExecutor;
 
-    /// Models fill their budget, as they do after a while. For a LoRA, or a model from elsewhere, the one unused longest goes too (cl-1762).
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_default_from_outside_the_hub_is_made_like_one_that_a_run_names() {
         let of = |default: &str| default_choice(&json!({"default": default}), "segment.models.model").unwrap();
@@ -4249,6 +4247,8 @@ mod tests {
         assert_eq!((hub.source.as_str(), hub.model.as_str(), hub.release.as_str()), ("", "someone/model", "1.0.0"));
     }
 
+    /// Models fill their budget, as they do after a while. For a LoRA, or a model from elsewhere, the one unused longest goes too (cl-1762).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_new_lora_makes_room_like_any_other_model() {
         const SIZE: u64 = 3 << 30;
