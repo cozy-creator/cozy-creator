@@ -396,8 +396,8 @@ struct Draft {
     notes: Vec<String>,
     /// What hangs together in the film (`chain`).
     chain: Vec<String>,
-    /// Shots' prompts in full, by name.
-    expanded: Vec<(String, String)>,
+    /// Shots by name, each with its short words and its prompt in full.
+    expanded: Vec<(String, String, String)>,
     /// Of the film. None: not all of it can be known yet.
     length_s: Option<f64>,
 }
@@ -465,7 +465,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
     let (shots, film, mut notes) = meant(api, read, asked, &timeline);
     let (mut nodes, mut wrongs) = (Map::new(), vec![]);
     let (mut made, mut changed): (Vec<String>, Vec<String>) = (vec![], vec![]);
-    let mut expanded: Vec<(String, String)> = vec![];
+    let (mut expanded, mut ends): (Vec<(String, String)>, Vec<(String, String, String, String)>) = (vec![], vec![]);
     // The shots of this call: the name each has, and its frames in the film.
     let mut set: Vec<(String, Option<u64>)> = vec![];
 
@@ -535,20 +535,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                 wrongs.push(wrong(at("picture"), format!("There's no such image box for {name}. Make it with write_box first, and name it here.")));
                 continue;
             };
-            // The one before ends on it, whether this call makes it or it's there already.
-            if let Some(before) = before_name.as_ref().filter(|_| meets) {
-                let held = written.get(before);
-                let now = nodes.get(before).and_then(|node| words_of(node, &words.field)).or_else(|| held?.get(&words.field)?.as_str()).unwrap_or_default();
-                let ends = format!("<last-frame:{}> {}", picture.name, without(now, &["last_frame"]));
-                let of = held.and_then(|held| held.get("tool")?.as_str()).unwrap_or(&tool.id).trim().to_owned();
-                let node = nodes.entry(before.clone()).or_insert_with(|| json!({ "rev": rev }));
-                if let Some(node) = node.as_object_mut() {
-                    node.entry(of).or_insert_with(|| json!({}))[&words.field] = ends.into();
-                }
-                if held.is_some() && !changed.contains(before) {
-                    changed.push(before.clone());
-                }
-            }
+            ends.extend(before_name.clone().filter(|_| meets).map(|before| (before, picture.name.clone(), tool.id.clone(), words.field.clone())));
             // What goes on from a shot has its beginning from there, so it ends on the picture.
             let now = block.get(&words.field).and_then(Value::as_str).or(said).unwrap_or_default();
             let on = match shot.follows {
@@ -590,6 +577,20 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             node.insert("rev".into(), rev.clone().into());
         }
         nodes.insert(name, Value::Object(node));
+    }
+    // Where shots meet, the one before ends on the picture, whether this call makes it or it's there already.
+    for (before, picture, usual, field) in ends {
+        let held = written.get(&before);
+        let now = nodes.get(&before).and_then(|node| words_of(node, &field)).or_else(|| held?.get(&field)?.as_str()).unwrap_or_default();
+        let now = format!("<last-frame:{picture}> {}", without(now, &["last_frame"]));
+        let of = held.and_then(|held| held.get("tool")?.as_str()).unwrap_or(&usual).trim().to_owned();
+        let node = nodes.entry(before.clone()).or_insert_with(|| json!({ "rev": rev }));
+        if let Some(node) = node.as_object_mut() {
+            node.entry(of).or_insert_with(|| json!({}))[&field] = now.into();
+        }
+        if held.is_some() && !changed.contains(&before) {
+            changed.push(before);
+        }
     }
     // The film's shape goes for all its shots.
     for held in before.iter().filter(|_| asked.aspect_ratio.is_some()).filter_map(|clip| written.get(shows(clip))) {
@@ -706,6 +707,11 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         (name.as_str(), new.or_else(|| written.get(name)?.get("prompt")?.as_str()).unwrap_or_default())
     }), &is_box);
     nodes.insert(timeline.clone(), Value::Object(node));
+    // Each beside the short words it was written with, as this call leaves them.
+    let expanded = expanded.into_iter().map(|(name, full)| {
+        let short = nodes.get(&name).and_then(|node| words_of(node, "prompt")).or_else(|| written.get(&name)?.get("prompt")?.as_str()).unwrap_or_default().to_owned();
+        (name, short, full)
+    }).collect();
     Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
 }
 
@@ -716,7 +722,7 @@ pub(super) struct Work {
     /// What its model reads once it's written, and its person.
     pub output: String,
     pub said: String,
-    expanded: Vec<(String, String)>,
+    expanded: Vec<(String, String, String)>,
 }
 
 pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<String, Value>) -> Result<Work, Error> {
@@ -755,6 +761,6 @@ impl Work {
     /// What follows its write, once that has committed.
     pub(super) async fn done(self, api: &Arc<Api>, project: &Arc<Project>) -> Result<(), Error> {
         self.worked.done(api, project).await?;
-        self.expanded.iter().try_for_each(|(name, words)| vlm_routes::keep_expansion(&project.folder, name, words).map(drop))
+        self.expanded.iter().try_for_each(|(name, short, full)| vlm_routes::keep_expansion(&project.folder, name, short, full).map(drop))
     }
 }

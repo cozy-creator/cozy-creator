@@ -337,8 +337,8 @@ enum Then {
     /// It read.
     Read,
     /// Box `name` as worked out.
-    /// `expanded`: its prompt in full, kept once it's written.
-    Write { name: String, worked: Box<Worked>, expanded: Option<String> },
+    /// `expanded`: its short words and its prompt in full, kept once it's written.
+    Write { name: String, worked: Box<Worked>, expanded: Option<(String, String)> },
     /// What was done for an earlier message, whose edits this names, taken back.
     Undo { chat: String, edit: String },
     /// A film planned on a Timeline, with its shots.
@@ -493,7 +493,7 @@ impl Doing {
         })?;
         let followed = match then {
             Then::Write { name, worked, expanded } => match worked.done(api, project).await {
-                Ok(_) => expanded.map_or(Ok(()), |words| super::vlm_routes::keep_expansion(folder, &name, &words).map(drop)),
+                Ok(_) => expanded.map_or(Ok(()), |(short, full)| super::vlm_routes::keep_expansion(folder, &name, &short, &full).map(drop)),
                 Err(error) => Err(error),
             },
             Then::Plan(work) => work.done(api, project).await,
@@ -1140,6 +1140,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
 async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
     let full = args.words("expanded").filter(|words| !words.trim().is_empty()).map(str::to_owned);
+    let short = args.words("prompt").or_else(|| args.given.get("fields")?.get("prompt")?.as_str()).map(str::to_owned);
     let usual;
     let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { (args, "") };
     let named = args.name("name")?;
@@ -1158,9 +1159,11 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     if args.words(TEXT).is_some() && ["tool", "fields"].iter().any(|other| args.given.contains_key(*other)) {
         return Err(wrong("`text` is a box of words' own: write it without `tool` or `fields`."));
     }
-    let mut doing = write_onto(at, args, folder.node_snapshot()?).await?;
+    let read = folder.node_snapshot()?;
+    let short = short.or_else(|| Some(read.written.get(named)?.get("prompt")?.as_str()?.to_owned()));
+    let mut doing = write_onto(at, args, read).await?;
     if let Then::Write { expanded, .. } = &mut doing.then {
-        *expanded = full;
+        *expanded = short.zip(full);
     }
     doing.did.output += left_out;
     Ok(doing)

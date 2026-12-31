@@ -2316,7 +2316,7 @@ fn a_box_goes_on_from_the_one_its_words_name() {
         }
         project.folder.update_lock(|lock| lock.asset_mut("Quay", "video").versions.push(Version { number: 1, files: [("video".to_owned(), sha.clone())].into(), ..Default::default() })).unwrap();
         // Written in full by the assistant before Quay had a take.
-        assert!(super::vlm_routes::keep_expansion(&project.folder, "Walk", "summary:\n[video continuation] She walks on.\n\ndetailed_description:\n[Shot 1] The same take goes on without a cut.").unwrap());
+        assert!(super::vlm_routes::keep_expansion(&project.folder, "Walk", "<pickup:Quay> She walks on.", "summary:\n[video continuation] She walks on.\n\ndetailed_description:\n[Shot 1] The same take goes on without a cut.").unwrap());
         super::render(&api, &project.id, serde_json::from_value(json!({"names": ["Walk"], "on": ["rental"]})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
         let (target, payload) = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project)).await.unwrap();
         assert!(target.contains("minimax-h3/generate"), "it's written in full already, so nothing rewrites it: {target}");

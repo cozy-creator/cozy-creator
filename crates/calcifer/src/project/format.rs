@@ -1415,14 +1415,15 @@ impl Doc {
     }
 
     /// The basis of an expansion that the assistant wrote as it planned, before the boxes named in it have takes: asset `i`'s own words and settings,
-    /// and the words of the boxes it shows. So it holds once those are made, and is out of date when any of these words change.
+    /// and the words of the boxes it shows, begins on or ends on. So it holds once those are made, and is out of date when any of these words change. What
+    /// it goes on from counts by its name alone: else each change of a shot would throw away what the next one says.
     pub(crate) fn planned_basis(&self, i: usize) -> Option<String> {
         let words = |asset: &Asset| {
             let typed = asset.typed();
             PRIMARY_PROMPT_FIELDS.iter().find_map(|field| typed.get(*field)?.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned))
         };
         let (asset, own) = (&self.assets[i], words(&self.assets[i])?);
-        let shown = graph::mentions(&own).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.slot_key().is_none()));
+        let shown = graph::mentions(&own).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.slot_key().is_none_or(|slot| slot != "pickup" && read.span.is_none())));
         let shown: BTreeMap<String, Value> = shown.filter_map(|inner| self.mentioned(i, inner)).map(|(j, _)| {
             let other = &self.assets[j];
             (other.name.clone(), words(other).map_or_else(|| json!([other.description, other.text]), Value::from))

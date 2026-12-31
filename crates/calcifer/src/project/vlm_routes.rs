@@ -632,14 +632,23 @@ pub(super) fn persist_enhanced_prompt(
     })
 }
 
-/// Keeps `words`, box `name`'s prompt in its model's full form, as the assistant wrote it beside the short one: where a rewrite is kept, and sent as one
-/// until the box's own words change.
-pub(super) fn keep_expansion(folder: &folder::Folder, name: &str, words: &str) -> Result<bool, Error> {
-    let doc = Doc::load(folder)?;
-    let Some(i) = doc.find(name) else { return Ok(false) };
-    let (Some(key), Some(basis)) = (doc.assets[i].active_model_key(), doc.planned_basis(i)) else { return Ok(false) };
-    let entry = format::EnhancedPrompt { prompt: Some(words.trim().to_owned()), active: true, basis: Some(basis), rewriter: Some(EnhancerMode::Qwen4.to_string()), ..Default::default() };
-    persist_enhanced_prompt(folder, &doc.assets[i].name, &key, None, entry)
+/// Keeps `full`, box `name`'s prompt in its model's full form, as the assistant wrote it beside `short`: where a rewrite is kept, and sent as one until
+/// the box's own words change. Not where somebody has written in the box since: then it's rewritten from what stands there.
+pub(super) fn keep_expansion(folder: &folder::Folder, name: &str, short: &str, full: &str) -> Result<bool, Error> {
+    folder.act(|| {
+        let doc = Doc::load(folder)?;
+        let Some(i) = doc.find(name) else { return Ok(false) };
+        let asset = &doc.assets[i];
+        let (Some(key), Some(basis)) = (asset.active_model_key(), doc.planned_basis(i)) else { return Ok(false) };
+        if asset.typed().get("prompt").and_then(Value::as_str).map(str::trim) != Some(short.trim()) {
+            return Ok(false);
+        }
+        let entry = format::EnhancedPrompt { prompt: Some(full.trim().to_owned()), active: true, basis: Some(basis), rewriter: Some(EnhancerMode::Qwen4.to_string()), ..Default::default() };
+        let (name, mut all) = (asset.name.clone(), asset.enhanced.clone());
+        all.insert(key, entry);
+        folder.edit(|written| written.set(&name, &Map::from_iter([(format::ENHANCED.to_owned(), format::enhanced_to_value(&all))])).map(drop))?;
+        Ok(true)
+    })
 }
 
 /// `POST /v1/projects/{id}/assets/{name}/enhance`: compiles Layer 1 canonical prompt JSON,
