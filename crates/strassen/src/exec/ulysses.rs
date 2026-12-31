@@ -747,7 +747,7 @@ mod tests {
         };
         let (g1, g4) = (build(UlyssesRankConfig::single(), 1024), build(UlyssesRankConfig::new(0, 4).unwrap(), 256));
         assert_ne!(g1.fingerprint, g4.fingerprint);
-        let open = HardwareBudget { usable_vram_bytes: 512 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let open = HardwareBudget { usable_vram_bytes: 512 << 20, vram_cap_bytes: None, steps: 1 };
 
         let p1 = compile_plan_ladder(&g1, ExecTarget::CpuRef, &open).unwrap().primary().unwrap().clone();
         assert!(p1.ulysses_plan.is_none() && !p1.vmm_reservations.iter().any(|r| r.role == VmmHandleRole::UlyssesCommScratch));
@@ -861,9 +861,7 @@ mod tests {
                         let open = HardwareBudget {
                             usable_vram_bytes: 2 << 30,
                             vram_cap_bytes: None,
-                            pcie_h2d_gbps: 25.0,
                             steps: 1,
-                            block_compute_ms_hint: 1.0,
                         };
                         let compiled = compile_plan_ladder(&g, ExecTarget::CpuRef, &open)
                             .unwrap()

@@ -851,9 +851,7 @@ fn open_cpu_session(store: Arc<CheckpointWeightStore>) -> AuthorSession {
     let budget = HardwareBudget {
         usable_vram_bytes: 1024 * 1024 * 1024,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     };
     let spec = RequestSpec::new(1, OperationId::new("strassen-llm-test", "m4-qwen4"), budget);
     let mut session = AuthorSession::new(engine, spec);

@@ -194,9 +194,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: vram_gb * 1_000_000_000,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let backend = LiveExecBackend::new(crate::Engine::cpu(SmArch::Sm120));
         compile_plan_for(&graph, &backend, &budget).unwrap().primary().unwrap().signs.clone()
@@ -299,9 +297,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 512 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 20.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ends: Vec<NodeId> = graph.nodes.iter().filter(|node| matches!(node.op, OpKind::BlockExit(_))).map(|node| node.id).collect();
         assert_eq!(ends.len(), BLOCKS);

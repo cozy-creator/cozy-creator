@@ -656,9 +656,7 @@ fn face_swap_author_warm_cache_zero_allocs_and_oom_stepdown() {
     let open_budget = HardwareBudget {
         usable_vram_bytes: 512 * 1024 * 1024,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 5.0,
     };
     let ladder =
         compile_plan_ladder(&graph, strassen::exec::ExecTarget::CpuRef, &open_budget).unwrap();

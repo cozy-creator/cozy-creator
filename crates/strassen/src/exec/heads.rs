@@ -869,7 +869,7 @@ pub(crate) mod tests {
     }
 
     pub(in crate::exec) fn result(graph: &OpGraph, store: &Arc<CheckpointWeightStore>) -> Vec<Vec<u8>> {
-        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
         let ladder = compile_plan_ladder(graph, ExecTarget::CpuRef, &budget).unwrap();
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm90));
         backend.bind_weight_source(Arc::clone(store) as Arc<dyn WeightByteSource>);
@@ -1051,7 +1051,7 @@ pub(crate) mod tests {
     /// stays until then, however large it is.
     #[test]
     fn a_table_stays_until_the_merged_steps_have_read_it() {
-        let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, steps: 1 };
         let cut = in_groups(&h3_like::graph(AttentionMask::Dense, false, &h3_like::store(WeightEncoding::Int8)), 2).unwrap();
         let ladder = compile_plan_ladder_prepared(&cut, ExecTarget::Sm89, &budget, |_, _| Ok(1 << 20)).unwrap();
         let arena = &ladder.primary().unwrap().arena;
@@ -1078,7 +1078,7 @@ pub(crate) mod tests {
     #[test]
     fn a_plan_is_refused_that_reads_or_writes_what_has_no_room() {
         let refused = |graph: &OpGraph, plan: &CompiledPlan| matches!(verify_schedule(graph, plan), Err(CheckError::InvalidScheduleOpt { context, .. }) if context.starts_with("unwritten"));
-        let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, steps: 1 };
         let plan = |graph: &OpGraph| compile_plan_ladder_prepared(graph, ExecTarget::Sm89, &budget, |_, _| Ok(1 << 20)).unwrap().primary().unwrap().clone();
         let mut cut = in_groups(&h3_like::graph(AttentionMask::Dense, false, &h3_like::store(WeightEncoding::Int8)), 2).unwrap();
         let good = plan(&cut);
@@ -1125,7 +1125,7 @@ pub(crate) mod tests {
     /// once more for an MLP beside the attention. Else it would be rounded to BF16 between them, which the whole step doesn't do.
     #[test]
     fn every_norm_of_a_cut_step_is_merged_as_in_the_whole() {
-        let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, steps: 1 };
         let merged = |graph: &OpGraph| {
             let ladder = compile_plan_ladder_prepared(graph, ExecTarget::Sm89, &budget, |_, _| Ok(1 << 20)).unwrap();
             ladder.primary().unwrap().segment_opts.iter().map(|segment| segment.plan.fused_mod_quant.len()).sum::<usize>()
@@ -1162,7 +1162,7 @@ pub(crate) mod tests {
                 let config = LiveBackendConfig { enable_cuda_graphs: capture, ..LiveBackendConfig::default() };
                 let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), config);
                 backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
-                let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+                let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, steps: 1 };
                 // As the session plans it.
                 let waits = graph.nodes.iter().any(|node| matches!(node.op, OpKind::ToRam));
                 let policy = PlanSearchPolicy { tight: !graph.unwritten.is_empty(), over_operands: waits, ..PlanSearchPolicy::default() };

@@ -137,9 +137,7 @@ fn dense_f32_rows_execute_per_head_with_and_without_temperature() {
     let budget = HardwareBudget {
         usable_vram_bytes: 64 << 20,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     };
     let ladder = compile_plan_ladder(&graph, backend.target(), &budget).unwrap();
     let encode = |x: &[f32]| encode_f32_slice(x, DType::F32).unwrap();
@@ -179,7 +177,7 @@ fn a_norm_takes_a_weight_for_each_stream() {
     assert_eq!(graph.nodes.iter().map(|n| op_is_physically_row_stripeable(&n.op)).collect::<Vec<_>>(), [true, false, false]);
     let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm89));
     backend.insert_weight_f32("model", "norm.weight", &W);
-    let budget = HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+    let budget = HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, steps: 1 };
     let ladder = compile_plan_ladder(&graph, backend.target(), &budget).unwrap();
     let x: Vec<f32> = (0..12).map(|i| (i * 7 % 5) as f32 - 1.5).collect();
     let data = BTreeMap::from([(graph.inputs[0], encode_f32_slice(&x, DType::F32).unwrap())]);

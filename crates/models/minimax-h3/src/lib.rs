@@ -1332,7 +1332,7 @@ mod tests {
             |ops, xs| crate::runner::forward_h3_dit_blocks(ops, &cfg, &spec, xs[0], xs[1], xs[2], xs[3]),
         )
         .unwrap();
-        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 8 };
         let ladder = compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
         let plan = ladder.primary().unwrap();
         bind_cuda_plan(&g, plan).expect("H3 DiT block (Sol INT8 + partial RoPE + SwiGluLinear + INT8 GEMM) binds on Sm120");
@@ -1472,7 +1472,7 @@ mod tests {
     }
 
     fn ladder(graph: &strassen::exec::graph::OpGraph, kernel: &str, tight: bool, over_operands: bool, usable: u64) -> strassen::exec::planner::PlanLadder {
-        let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, steps: 8 };
         let policy = PlanSearchPolicy { tight, over_operands, ..PlanSearchPolicy::default() };
         // Only an RTX 50 multiplies in 4 bits.
         let is_in = |format| graph.nodes.iter().any(|node| matches!(&node.op, strassen::exec::graph::OpKind::Linear { weight, .. } if weight.encoding == format));
@@ -1515,7 +1515,7 @@ mod tests {
         let largest = WeightEncoding::Int8.device_bytes(&[2 * largest.ffn_dim as usize, largest.hidden_size as usize]).unwrap();
         for ((four, _, kernel), (eight, ..)) in steps_in(WeightEncoding::W4a8, 124, 0, 8).into_iter().zip(steps(124, 0, 8)) {
             let merged = |graph: &strassen::exec::graph::OpGraph| {
-                let budget = HardwareBudget { usable_vram_bytes: 60 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+                let budget = HardwareBudget { usable_vram_bytes: 60 << 30, vram_cap_bytes: None, steps: 8 };
                 let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, PlanSearchPolicy::default(), |node, _| Ok(room_of_its_own(graph, node))).unwrap();
                 let plans = &ladder.primary().unwrap().segment_opts;
                 plans.iter().map(|seg| (seg.plan.fused_mod_quant.clone(), seg.plan.split_linear_in.clone(), seg.plan.swiglu_linear_out.len(), seg.plan.skip_ops.clone())).collect::<Vec<_>>()
@@ -1625,7 +1625,7 @@ mod tests {
                 Ok(vec![forward_h3_project_static_rows(ops, &cfg, &runs, DType::Bf16, None, Some(xs[0]), Some(xs[1]), at_a_time)?])
             });
             let graph = graph.unwrap();
-            let budget = HardwareBudget { usable_vram_bytes: 60 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+            let budget = HardwareBudget { usable_vram_bytes: 60 << 30, vram_cap_bytes: None, steps: 8 };
             let plans = compile_plan_ladder_prepared_with_policy(&graph, ExecTarget::Sm89, &budget, PlanSearchPolicy::default(), |node, _| Ok(room_of_its_own(&graph, node))).unwrap();
             bind_cuda_plan(&graph, plans.primary().unwrap()).unwrap();
             plans.least_bytes().unwrap()
@@ -1668,7 +1668,7 @@ mod tests {
             let made = steps(frames, 0, 8)[0].1;
             let counted = strassen::models::least_step_bytes(made as u64, (rows - made) as u64, h, tables) + a_block;
             for budget in [counted, 9_600 * MIB].into_iter().filter(|&budget| budget >= counted) {
-                let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+                let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, steps: 8 };
                 let parts = strassen::exec::recommend_ffn_row_stripes(&given, rows, ff);
                 for (step, _, kernel) in steps(frames, clip, parts) {
                     // Its inputs leave the card if the step doesn't fit beside them, and then they take RAM.

@@ -319,9 +319,7 @@ fn split_half_4d_rope_matches_upstream_phase_and_rotate_math() {
     let budget = HardwareBudget {
         usable_vram_bytes: 64 << 20,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     };
     let ladder = compile_plan_for(&graph, &backend, &budget).unwrap();
     let mut inputs = BTreeMap::new();
@@ -399,9 +397,7 @@ fn situ_up_first_gate_second_matches_exact_formula_on_author_net() {
     let budget = HardwareBudget {
         usable_vram_bytes: 64 << 20,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     };
     let ladder = compile_plan_for(&graph, &backend, &budget).unwrap();
     let mut inputs = BTreeMap::new();
@@ -476,9 +472,7 @@ fn moss_author_warm_cache_oom_stepdown_uncond_skip_and_ref_kv_parity() {
     let open_budget = HardwareBudget {
         usable_vram_bytes: 128 << 20,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 2,
-        block_compute_ms_hint: 1.0,
     };
 
     let raw_txt: Vec<f32> = (0..txt_tokens * cfg.text_dim)

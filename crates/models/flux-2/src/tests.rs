@@ -964,9 +964,7 @@ fn author_forward_matches_independent_eager_reference_for_dev_klein_and_multi_re
             let budget = HardwareBudget {
                 usable_vram_bytes: 256 * MIB,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
                 steps: 1,
-                block_compute_ms_hint: 5.0,
             };
             let ladder = compile_plan_ladder(&graph, backend.target(), &budget).unwrap();
             verify_schedule(&graph, ladder.primary().unwrap()).unwrap();
@@ -1088,9 +1086,7 @@ fn author_diffusion_loop_determinism_warm_zero_movement_tight_vram_streaming_and
     let open_budget = HardwareBudget {
         usable_vram_bytes: 256 * MIB,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 3,
-        block_compute_ms_hint: 5.0,
     };
     let sigmas = flux2_schedule(3, img_tokens, None);
     let sched = DenoiseSchedule {
@@ -1150,9 +1146,7 @@ fn author_diffusion_loop_determinism_warm_zero_movement_tight_vram_streaming_and
     let tight_budget = HardwareBudget {
         usable_vram_bytes: 6 * VMM_PAGE_GRANULARITY_BYTES,
         vram_cap_bytes: Some(6 * VMM_PAGE_GRANULARITY_BYTES),
-        pcie_h2d_gbps: 25.0,
         steps: 3,
-        block_compute_ms_hint: 5.0,
     };
     let tight_cfg = DiffusionRunConfig::new([img_tokens, cfg.in_channels as usize], DType::Bf16, 42, 3, tight_budget)
         .with_schedule(sched.clone());
@@ -1287,9 +1281,7 @@ fn local_compute_host_caches_plan_and_klein_base_cfg_blends_uncond_and_cond() {
     let budget = HardwareBudget {
         usable_vram_bytes: 128 * MIB,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 5.0,
     };
     let spec = RequestSpec::new(1, OperationId::new("flux-2", "step"), budget);
     let mut host = LocalComputeHost::new(spec, backend);

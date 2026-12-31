@@ -1090,9 +1090,7 @@ fn author_forward_matches_independent_eager_reference_t2i_edit_cfg_and_bucketed_
     let budget = HardwareBudget {
         usable_vram_bytes: 256 * 1024 * 1024,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 4,
-        block_compute_ms_hint: 5.0,
     };
 
     for (ctx_grids, bucket_mask) in [
@@ -1356,9 +1354,7 @@ fn residency_ladder_full_resident_warm_zero_upload_and_oom_step_down_bit_identic
     let open_budget = HardwareBudget {
         usable_vram_bytes: 256 * MIB,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 4,
-        block_compute_ms_hint: 5.0,
     };
     let ladder = compile_plan_ladder(&graph, backend_full.target(), &open_budget).unwrap();
     let (out_full, receipt_full) =

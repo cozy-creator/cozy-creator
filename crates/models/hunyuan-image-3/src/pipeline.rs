@@ -1860,9 +1860,7 @@ fn default_hw_budget(engine: &Engine) -> HardwareBudget {
     HardwareBudget {
         usable_vram_bytes: usable,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 5.0,
     }
 }
 

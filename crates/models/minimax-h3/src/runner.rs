@@ -3305,9 +3305,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 24 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
             let plan = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20))
