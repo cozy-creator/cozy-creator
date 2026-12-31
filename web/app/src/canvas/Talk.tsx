@@ -233,6 +233,13 @@ export function Failed({ name, failure, children }: { name: string; failure: Err
   )
 }
 
+/** What answer `turn` asked and nobody has answered, while the talk went on: each with its buttons, as long as that stands. */
+export function OpenAsks({ name, view, turn, saying }: { name: string; view: NodeRecord; turn: Turn; saying?: string }) {
+  return view.asset?.work?.map(({ answer, asks, open }) => open && asks && answer === turn.id && (
+    <Asks key={asks.call} name={name} answer={answer} asks={asks} saying={saying === answer} changed={view.ui.asksAgain === asks.call} />
+  ))
+}
+
 /** What goes on at the end of the talk `said`: the answer being written, or what its calls do. */
 export function useTalk(name: string, view: NodeRecord, said: Turn[]) {
   const store = useCanvasStore()
@@ -240,7 +247,7 @@ export function useTalk(name: string, view: NodeRecord, said: Turn[]) {
   const last = said.at(-1)
   const live = last?.live ? last : undefined
   // Between two of its answers, Calcifer does what the last one calls for, or waits for a word on what it asks (cl-1486).
-  const work = view.asset?.work?.find((one) => said.some((turn) => turn.id === one.answer))
+  const work = view.asset?.work?.find((one) => !one.open && said.some((turn) => turn.id === one.answer))
   // Older messages summed up ahead of the next question, which needn't wait for that unless it wouldn't fit.
   const sum = view.asset?.sums?.find((one) => one.answer && one.answer !== live?.summing?.answer && said.some((turn) => turn.id === one.answer))
   const endWork = (answer: string) => {
@@ -306,6 +313,7 @@ export function Answer({ talk, said, index, before, busy, onGoOn, children }: {
       {answer && <Markdown text={answer} />}
       {own.length > 0 && <Did calls={own} working={Boolean(working && !working.asks)} />}
       {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} saying={saying === working.answer} changed={view.ui.asksAgain === working.asks.call} />}
+      <OpenAsks name={name} view={view} turn={turn} saying={saying} />
       {children}
       {turn === live && !answer && !thought && (talk.stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <SummingUp view={view} sum={turn.summing} shortOfRam={before?.shortOfRam} /> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
       {turn === live && talk.warning && <p className="chat-note" role="status">{talk.warning}</p>}
