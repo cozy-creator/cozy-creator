@@ -421,11 +421,67 @@ pub fn for_plain_text(package: &str, guide: String) -> String {
     }
 }
 
+/// How the assistant names a picture in a prompt, in place of what the rewriter reads of its assets.
+const BOXES: &str = "- **Pictures:** Write a box's name where its picture is meant, with what is taken from it (`the woman in <Mara>`). The model is given that picture, and its own label takes the name's place, so never write a label yourself (`image 1`, `<Picture 1>`, `<image1>`). The short prompt names every box that the full one does. To change a picture in place, the short prompt says `<edit:Kitchen>`: what isn't named in the change stays.";
+
+/// `guide` without what only the rewriter is asked: the request it gets, the object it answers with, which pictures it picks and what it sets.
+fn for_the_assistant(guide: &str) -> String {
+    let (intro, _) = guide.split_once("\n## ").unwrap_or((guide, ""));
+    let form = intro.lines().find(|line| line.starts_with("Output **ONLY**")).and_then(|line| match line.split_once("`prompt` is ") {
+        Some((_, form)) => Some(format!("The full prompt is {form}")),
+        None => line.split_once("}`. ").map(|(_, form)| format!("The full prompt is plain text. {form}")),
+    });
+    let mut kept = vec![form.unwrap_or_default()];
+    // Sheets of a Character that no box has by these names, with the lines below it.
+    let mut views = false;
+    for section in guide.split("\n## ").skip(1).filter(|section| !["Parameter Inference Rules", "Example Output"].iter().any(|own| section.starts_with(own))) {
+        kept.push(String::new());
+        for (n, line) in section.trim_end().lines().enumerate() {
+            views = line.starts_with("- **Strict 1-image-per-character rule") || views && line.starts_with("  ");
+            if views || ["- **Reference judgement:**", "- **Follow instructions as director commands:**"].iter().any(|own| line.starts_with(own)) {
+                continue;
+            }
+            kept.push(match line.starts_with("- **Semantic asset tags:**") {
+                true => BOXES.to_owned(),
+                false => format!("{}{line}", if n == 0 { "## " } else { "" }),
+            });
+        }
+    }
+    [
+        (" (`references` is empty)", ""),
+        (" (`references` is non-empty, no `role: \"edit\"`)", ""),
+        (" (`references` is non-empty)", ""),
+        (" (an asset has `role: \"edit\"`)", ""),
+        (" (`role: \"edit\"`)", ""),
+        ("When an asset has `role: \"edit\"`", "When a picture is changed in place"),
+        ("<edit_asset>", "<Kitchen>"),
+        ("cite their semantic `<group>` tag (e.g., `<ashlyn>`)", "cite them by name (`<Mara>`)"),
+        ("Cite multi-sheet characters by their semantic `<group>` tag (e.g., `<ashlyn>`)", "Cite characters by name (`<Mara>`)"),
+        ("Cite multi-sheet characters by their `<group>` tag (e.g., `<ashlyn>`) or specific sheet (`<ashlyn.body>`, `<ashlyn.face>`)", "Cite characters by name (`<Mara>`)"),
+        ("Cite each selected character by its semantic `<group>` or chosen single-view `<id>` tag (e.g., `<ashlyn>` or `<ashlyn.front>`, never pairing two separate reference images for the same person)", "Cite each character by name (`<Mara>`)"),
+        ("Bind non-edit reference assets from", "Bind the other pictures from"),
+        (" into `prompt`", " into it"),
+        (" inside `prompt`", ""),
+        ("Emit `prompt` with exact keys", "Write one object with exactly the keys"),
+        ("Emit `prompt` as", "Write"),
+    ].iter().fold(kept.join("\n"), |text, (own, plain)| text.replace(own, plain))
+}
+
+/// The prompts of `guide`'s examples, each as its model is sent it but for the names.
+fn prompts_of(guide: &str) -> Vec<String> {
+    guide.split("```json\n").skip(1).filter_map(|rest| {
+        let (_, prompt) = rest.split_once("\n```")?.0.split_once("\"prompt\": ")?;
+        let prompt = prompt.trim_end().strip_suffix('}')?.trim_end();
+        let words = serde_json::from_str::<String>(prompt).unwrap_or_else(|_| prompt.replace("\n  ", "\n"));
+        Some(words.replace(".body>", ">").replace(".face>", ">"))
+    }).collect()
+}
+
 /// Whole prompts for `package`'s model, as it's sent them.
-fn examples(package: &str) -> Option<&'static str> {
+fn examples(package: &str, guide: Option<&str>) -> Option<String> {
     match package.strip_prefix("_/").unwrap_or(package) {
-        "minimax-h3" => Some(include_str!("../../models/minimax-h3/PROMPT_EXAMPLES.md")),
-        _ => None,
+        "minimax-h3" => Some(include_str!("../../models/minimax-h3/PROMPT_EXAMPLES.md").to_owned()),
+        _ => Some(prompts_of(guide?)).filter(|prompts| !prompts.is_empty()).map(|prompts| prompts.iter().map(|prompt| format!("```\n{prompt}\n```")).collect::<Vec<_>>().join("\n\n")),
     }
 }
 
@@ -435,9 +491,13 @@ pub fn whole(asked: &str, function: Option<&str>) -> Option<String> {
     let plain = node::plain(asked.trim()).trim_start_matches("_/");
     let package = plain.split('/').next().unwrap_or(plain);
     let builtin = builtins::find(package).or_else(|| builtins::find(&package_query_for_lineage(canonical_lineage_id(package)?)))?;
-    let form = resolve_prompt_guide(builtin.package, Some(&builtin.interface())).map(|guide| format!("## How its prompts are written\n\n{}", for_plain_text(builtin.package, guide)));
+    let guide = resolve_prompt_guide(builtin.package, Some(&builtin.interface()));
+    let form = guide.clone().map(|guide| match builtin.spec.prompting.form {
+        Some(PromptForm::H3Sections) => for_plain_text(builtin.package, guide),
+        _ => for_the_assistant(&guide),
+    }).map(|guide| format!("## How its prompts are written\n\n{guide}"));
     let settings = crate::calcifer::node::settings(builtin.package, function).map(|settings| format!("## What it can do, and its settings\n\n{settings}"));
-    let examples = examples(builtin.package).map(|examples| format!("## Whole examples\n\n{examples}"));
+    let examples = examples(builtin.package, guide.as_deref()).map(|examples| format!("## Whole examples\n\n{examples}"));
     let parts: Vec<String> = [form, settings, examples].into_iter().flatten().collect();
     (!parts.is_empty()).then(|| format!("# {}\n\n{}", builtin.title(), parts.join("\n\n")))
 }
@@ -597,6 +657,26 @@ mod tests {
         assert_ne!(find("minimax-h3").unwrap().prompting.rules, h3.trim());
         assert!(!find("minimax-h3").unwrap().prompting.rules.contains('\n'));
         assert_eq!(for_writing("acme/widget"), None);
+    }
+
+    /// Whoever writes a model's whole prompt is told nothing of the object that the rewriter answers with: written so, the model would be sent it.
+    #[test]
+    fn the_assistants_guide_has_nothing_of_the_rewriters_answer() {
+        // H3's guide has a form of its own (`for_plain_text`).
+        let own_form = |builtin: &&builtins::BuiltinPackage| builtin.spec.prompt_guide.is_some() && builtin.spec.prompting.form != Some(PromptForm::H3Sections);
+        for builtin in builtins::all().iter().filter(own_form) {
+            let whole = whole(builtin.package, None).unwrap();
+            for own in ["human_prompt", "available_assets", "`references`", "\"references\"", "`params`", "\"params\"", "ONLY** one valid JSON", "role: \"edit\"", "edit_asset", "`<id>`", "`<group>`", ".front>", "emantic asset", "`prompt` as", "into `prompt`"] {
+                assert!(!whole.contains(own), "{}: {own}\n{whole}", builtin.package);
+            }
+            for has in ["## How its prompts are written\n\nThe full prompt is ", "## Whole examples\n\n"] {
+                assert!(whole.contains(has), "{}: {has}", builtin.package);
+            }
+            for edits in ["the short prompt says `<edit:Kitchen>`", "| `<edit:Name>` |"] {
+                assert_eq!(whole.contains(edits), builtin.spec.prompting.edit_first, "{}: {edits}", builtin.package);
+            }
+        }
+        assert!(whole("ideogram-4-6", None).unwrap().contains("```\n{\n  \"high_level_description\""));
     }
 
     #[test]

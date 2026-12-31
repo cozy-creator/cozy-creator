@@ -351,7 +351,7 @@
    "/write/0/spec/payload/tools/functions/7/name": "edit",
    "/write/0/spec/payload/tools/functions/7/parameters/properties/expanded": {
     "type": "string",
-    "description": "The changed prompt in full, in the model's own form. Left out, it's written anew before the render"
+    "description": "The changed prompt in full, in the model's own form. Every box it names is named in the box's words too. Left out, it's written anew before the render"
    },
    "/write/0/spec/payload/tools/functions/7/parameters/properties/name": {
     "type": "string",
@@ -399,7 +399,7 @@
       },
       "tool": {
        "type": "string",
-       "description": "The model, only if the person names one"
+       "description": "The model: the one the person names, or the one whose guide expanded follows"
       },
       "fields": {
        "type": "object",
@@ -407,7 +407,7 @@
       },
       "expanded": {
        "type": "string",
-       "description": "The same in full, in the model's own form, as its guide says. Left out, it's written from prompt before the render"
+       "description": "The same in full, in the model's own form, as its guide says. Every box it names is named in prompt too, and tool names that model, or it isn't kept. Left out, it's written from prompt before the render"
       }
      },
      "required": [
@@ -481,7 +481,7 @@
          },
          "expanded": {
           "type": "string",
-          "description": "The same in full, in its model's own form, as the guide says"
+          "description": "The same in full, in its model's own form, as the guide says. Every box it names is named in prompt too"
          }
         }
        }

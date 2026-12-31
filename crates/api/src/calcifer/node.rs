@@ -951,6 +951,9 @@ pub fn settings(package: &str, only: Option<&str>) -> Option<String> {
     let cell = |text: &str| text.replace('|', "/").split_whitespace().collect::<Vec<_>>().join(" ");
     let mut written: Vec<(String, String)> = vec![];
     let mut wrote = |how: String, does: String| if !written.iter().any(|(held, _)| *held == how) { written.push((how, does)) };
+    if builtin.spec.prompting.edit_first && tools.iter().any(|tool| tool.makes == "image") {
+        wrote("`<edit:Name>`".into(), "That picture is changed in place, and what the words don't name stays".into());
+    }
     for field in tools.iter().flat_map(|tool| &tool.fields) {
         match field.ty {
             FieldType::Prompt => wrote("`<Name>`".into(), format!("The box's {} is in it", field.takes.as_ref().map_or_else(|| "picture, video, sound or text".to_owned(), |kinds| or_list(kinds)))),

@@ -113,7 +113,7 @@ pub(super) fn parameters() -> Value {
                     "properties": {
                         "shot": {"type": "string", "description": "Its name, a new one for a new shot"},
                         "prompt": {"type": "string", "description": "The shot in a few sentences that hold all that matters, for a new shot"},
-                        "expanded": {"type": "string", "description": "The same in full, in its model's own form, as the guide says"},
+                        "expanded": {"type": "string", "description": "The same in full, in its model's own form, as the guide says. Every box it names is named in prompt too"},
                         "seconds": {"type": "number", "description": "How long it is"},
                         "follows": {"type": "string", "enum": ["goes_on", "last_picture", "meets", "same_place", "new_place"], "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. last_picture: begins on its last picture. meets: that one ends on this one's `picture`, so they meet there whichever is made anew. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"},
                         "after": {"type": "string", "description": "That other shot. Left out: the one before"},
@@ -774,11 +774,23 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         (name.as_str(), new.or_else(|| written.get(name)?.get("prompt")?.as_str()).unwrap_or_default())
     }), &is_box);
     nodes.insert(timeline.clone(), Value::Object(node));
-    // Each beside the short words it was written with, as this call leaves them.
-    let expanded: Vec<(String, String, String)> = expanded.into_iter().map(|(name, full)| {
-        let short = nodes.get(&name).and_then(|node| words_of(node, "prompt")).or_else(|| written.get(&name)?.get("prompt")?.as_str()).unwrap_or_default().to_owned();
-        (name, short, full)
-    }).collect();
+    // Each beside the short words it was written with, as this call leaves them, which name all that it names.
+    let there: Vec<String> = written.boxes.iter().map(|held| held.name.clone()).chain(set.iter().map(|(name, _)| name.clone())).collect();
+    let mut kept = vec![];
+    for (name, full) in expanded {
+        let mut short = nodes.get(&name).and_then(|node| words_of(node, "prompt")).or_else(|| written.get(&name)?.get("prompt")?.as_str()).unwrap_or_default().to_owned();
+        let (named, said) = functions::named_in_both(&short, &full, &name, &there);
+        if named != short && let Some(block) = nodes.get_mut(&name).and_then(Value::as_object_mut).and_then(|node| node.values_mut().find_map(Value::as_object_mut)) {
+            block.insert("prompt".into(), named.clone().into());
+            short = named;
+        }
+        notes.extend(said.into_iter().map(|said| format!("{name}: {said}")));
+        match nodes.get(&name).and_then(Value::as_object).is_some_and(|node| node.keys().any(|id| ::api::calcifer::tool::is_auto(id))) {
+            true => notes.push(format!("{name}: {}", functions::NOT_KEPT)),
+            false => kept.push((name, short, full)),
+        }
+    }
+    let expanded = kept;
     for shot in shots.iter() {
         let pictures = written.boxes.iter().filter(|held| kind_of(held, lock, folder) == "image").map(|held| held.name.as_str());
         notes.extend(shot.prompt.as_deref().and_then(|words| functions::plainly_named(words, pictures)).map(|said| format!("{}: {said}", shot.shot)));

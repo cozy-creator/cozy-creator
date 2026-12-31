@@ -3573,6 +3573,56 @@ mod tests {
         }
     }
 
+    /// What a picture model's guide shows the assistant is what that model gets, but for the names, which become its labels: none of the object that the
+    /// rewriter answers with. A picture that's changed in place is the first one, as the guide says to write it.
+    #[test]
+    fn a_guides_examples_reach_their_model_as_they_stand() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for c in 'a'..='f' {
+            lock.files.insert(hash(c), folder::File { sha256: hash(c), path: format!("files/{c}.png"), here: true, ..Default::default() });
+        }
+        let names = ["mara", "ashlyn", "elena", "kenji", "photo", "Kitchen"];
+        let boxed = |name: &&str| Boxed { name: (*name).into(), id: format!("{name}-id"), at: None, fields: vec![("node_kind".into(), json!("image"))] };
+        let doc = Doc::of(&Folder::at(dir.path()), &Written { head: vec![], boxes: names.iter().map(boxed).collect() }, &lock).unwrap();
+        let stand: Vec<_> = ('a'..='f').map(|c| Standing { state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash(c))])), ..Default::default() }).collect();
+        for (model, function, label) in [("flux.3-klein", "image", "image N"), ("qwen-image-2", "image", "<imageN>"), ("ideogram-4-6", "image", "image N"), ("minimax-h3-image", "generate", "<Picture N>"), ("p-h3-image", "generate", "<Picture N>")] {
+            let builtin = api::builtins::find(model).unwrap();
+            let interface = builtin.interface();
+            let callable = interface.callables.iter().find(|callable| callable.name == function).unwrap();
+            let sent = |short: &str, full: &str| {
+                let fields = Map::from_iter([("prompt".to_owned(), json!(short))]);
+                let enhanced = EnhancedPrompt { prompt: Some(full.into()), active: true, ..Default::default() };
+                let bound = bind(&Call { name: "shot", tool: model, package: builtin.package, title: builtin.spec.title, callable, fields: &fields, reserved: &[], doc: &doc, own: None, lock: &lock,
+                    stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: Some(&enhanced) }).unwrap();
+                let prompt = &bound.payload["prompt"];
+                let files: Vec<String> = prompt["references"].as_array().into_iter().flatten().map(|held| held["file"].as_str().unwrap().to_owned()).collect();
+                (prompt["text"].as_str().or(prompt.as_str()).unwrap().to_owned(), files)
+            };
+            let whole = api::guides::whole(model, None).unwrap();
+            let examples: Vec<&str> = whole.split_once("## Whole examples").unwrap().1.split("```").skip(1).step_by(2).map(str::trim).collect();
+            assert!(!examples.is_empty(), "{model}");
+            for example in examples {
+                let shown: Vec<&str> = names.into_iter().filter(|name| example.contains(&format!("<{name}>"))).collect();
+                let short = format!("A picture. {}", shown.iter().map(|name| format!("<{name}>")).collect::<Vec<_>>().join(" "));
+                let (text, files) = sent(&short, example);
+                let labelled = shown.iter().enumerate().fold(example.to_owned(), |text, (n, name)| text.replace(&format!("<{name}>"), &label.replace('N', &(n + 1).to_string())));
+                assert_eq!(files.len(), shown.len(), "{model}: {text}");
+                match serde_json::from_str::<Value>(&labelled) {
+                    Ok(object) => {
+                        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), object, "{model}");
+                        assert!(object.get("instruction_caption").is_some() || object.get("compositional_deconstruction").is_some(), "{model}: {text}");
+                    }
+                    Err(_) => assert_eq!(text, labelled, "{model}"),
+                }
+            }
+            let (text, files) = sent("Put <mara> in <edit:Kitchen>.", "Place the woman in <mara> at the stove of <Kitchen>.");
+            let [first, second] = ["1", "2"].map(|n| label.replace('N', n));
+            assert_eq!((text, files), (format!("Place the woman in {second} at the stove of {first}."), vec![hash('f'), hash('a')]), "{model}");
+        }
+    }
+
     /// Orbit turns around one picture. A Character is two, so it's refused with the reason, not turned around as its face sheet alone. A second
     /// picture is struck through on its box, not lost without a word.
     #[test]

@@ -34,7 +34,7 @@ use tracing::warn;
 use super::{
     Project, Terms,
     apply::{self, Worked},
-    assets, assistant,
+    assets, assistant, binder,
     chat::{Did, Looked, Saw},
     folder::{self, Ask, NodeSnapshot},
     format::{self, TEXT},
@@ -164,7 +164,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
                 "old_string": {"type": "string", "description": "The exact text to replace"},
                 "new_string": {"type": "string", "description": "The exact text to replace it with"},
                 "replace_all": {"type": "boolean", "description": "Replace all occurrences of old_string (default false)"},
-                "expanded": {"type": "string", "description": "The changed prompt in full, in the model's own form. Left out, it's written anew before the render"},
+                "expanded": {"type": "string", "description": "The changed prompt in full, in the model's own form. Every box it names is named in the box's words too. Left out, it's written anew before the render"},
             }), &["name", "old_string", "new_string"]),
             asks: false,
             does: "change {}",
@@ -177,9 +177,9 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
                 json!({
                     "name": name,
                     "prompt": {"type": "string", "description": "What a new box shows, in a few sentences that hold all that matters, or a text's own words"},
-                    "expanded": {"type": "string", "description": "The same in full, in the model's own form, as its guide says. Left out, it's written from prompt before the render"},
+                    "expanded": {"type": "string", "description": "The same in full, in the model's own form, as its guide says. Every box it names is named in prompt too, and tool names that model, or it isn't kept. Left out, it's written from prompt before the render"},
                     "kind": kinds,
-                    "tool": {"type": "string", "description": "The model, only if the person names one"},
+                    "tool": {"type": "string", "description": "The model: the one the person names, or the one whose guide expanded follows"},
                     "fields": {"type": "object", "description": "Other settings by name, such as aspect_ratio"},
                 }),
                 &["name"],
@@ -1193,6 +1193,69 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     Ok(doing)
 }
 
+/// Said of a full prompt for a box whose model is chosen as it's rendered.
+pub(super) const NOT_KEPT: &str = "The full prompt isn't kept: it's in one model's own form, and this box's model is chosen as it's rendered.";
+
+/// The short prompt of box `own`, naming every one of `boxes` that `full` names, and what there is to say of that. Only what the short one names is given
+/// to the model, and waited for: a name in the full one alone would be sent to it as it's typed. `<Ines.1>` isn't `<Ines>`.
+pub(super) fn named_in_both(short: &str, full: &str, own: &str, boxes: &[String]) -> (String, Vec<String>) {
+    let mut told: BTreeSet<String> = graph::mentions(short).into_iter().chain([own, graph::SELF]).map(binder::canonical_media_key).collect();
+    let its_box = |inner: &str| graph::mention(inner).map(|read| name_key(read.name));
+    let (mut missing, mut said) = (vec![], vec![]);
+    for inner in graph::mentions(full) {
+        if !told.insert(binder::canonical_media_key(inner)) {
+            continue;
+        }
+        let key = its_box(inner);
+        if !boxes.iter().any(|name| Some(name_key(name)) == key) {
+            // A model's own marks are written small (`<d>`, `<image1>`).
+            if inner.starts_with(char::is_uppercase) {
+                said.push(format!("<{inner}> in the full prompt names no box, so its model reads it as it stands."));
+            }
+            continue;
+        }
+        said.push(match graph::mentions(short).into_iter().find(|other| its_box(other) == key) {
+            Some(other) => format!("The short prompt says <{other}> and the full one <{inner}>, which are two references. The short one names both now: write the same in both if you mean one."),
+            None => format!("Only the full prompt named <{inner}>, so the short one names it now too, at its end."),
+        });
+        missing.push(format!("<{inner}>"));
+    }
+    (if missing.is_empty() { short.to_owned() } else { format!("{} {}", short.trim_end(), missing.join(" ")) }, said)
+}
+
+/// A call that gives `full` beside its short prompt, with all that `full` names in that one too. What was missing there, and whether `full` is kept: it's in
+/// one model's form, so it's none for whichever `cozy/auto` finds as it renders.
+async fn for_full<'a>(at: &At<'_>, args: &Args<'a>, full: &str) -> Result<(Args<'a>, String, bool), Error> {
+    let mut given = args.given.clone();
+    let mut fields = given.get("fields").and_then(Value::as_object).cloned().unwrap_or_default();
+    let read = at.project.folder.node_snapshot()?;
+    let named = args.name("name")?;
+    let held = read.written.get(named);
+    let own = |field: &str| held.and_then(|held| held.get(field)?.as_str()).map(str::trim).filter(|said| !said.is_empty());
+    let model = match given.get("tool").or_else(|| fields.get("tool")).and_then(Value::as_str) {
+        Some(asked) => Some(tool(at, asked).await?.id),
+        None => own("tool").map(str::to_owned),
+    };
+    let keeps = model.is_some_and(|model| !::api::calcifer::tool::is_auto(&model));
+    let mut notes = vec![];
+    if let Some(short) = given.get("prompt").or_else(|| fields.get("prompt")).and_then(Value::as_str).or(own("prompt")) {
+        let boxes: Vec<String> = read.written.boxes.iter().map(|held| held.name.clone()).collect();
+        let (both, said) = named_in_both(short, full, held.map_or(named, |held| &held.name), &boxes);
+        if both != short {
+            fields.insert("prompt".into(), both.into());
+            given.remove("prompt");
+            given.insert("fields".into(), fields.into());
+        }
+        notes = said;
+    }
+    if !keeps {
+        // Auto that's there already may be its person's choice.
+        let name_one = if own("tool").is_none() { " To keep it, write it again with that model as tool." } else { "" };
+        notes.push(format!("{NOT_KEPT}{name_one}"));
+    }
+    Ok((Args { of: args.of, given }, notes.iter().map(|note| format!("\n{note}")).collect(), keeps))
+}
+
 async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
     let mut given = args.given.clone();
@@ -1210,10 +1273,14 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         }
     }
     let args = &Args { of: args.of, given };
-    let full = args.words("expanded").filter(|words| !words.trim().is_empty()).map(str::to_owned);
-    let short = args.words("prompt").or_else(|| args.given.get("fields")?.get("prompt")?.as_str()).map(str::to_owned);
+    let full = args.words("expanded").filter(|words| !words.trim().is_empty());
     let usual;
     let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { (args, "") };
+    // After `usually`, which finds the box that the name means.
+    let with = match full { Some(full) => Some(for_full(at, args, full).await?), None => None };
+    let (args, said, keeps) = with.as_ref().map_or((args, "", true), |(args, said, keeps)| (args, said.as_str(), *keeps));
+    let full = full.filter(|_| keeps).map(str::to_owned);
+    let short = args.words("prompt").or_else(|| args.given.get("fields")?.get("prompt")?.as_str()).map(str::to_owned);
     let named = args.name("name")?;
     not_own(at, named, "change")?;
     if !graph::is_name(named) {
@@ -1237,6 +1304,7 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         *expanded = short.zip(full);
     }
     doing.did.output += left_out;
+    doing.did.output += said;
     Ok(doing)
 }
 
