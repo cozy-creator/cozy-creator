@@ -52,16 +52,21 @@ function Sku({ sku, disabled, onPick }: { sku: RentalSku; disabled: boolean; onP
   const width = sku.widths.find((candidate) => candidate.accelerator_count === gpus) ?? sku.widths[0]
   if (!width) return null
   const cpu = !sku.vram_gb
+  const title = sku.display_name?.trim() || cards(sku.name)
+  const detail = !cpu ? `${sku.vram_gb}GB` : width.vcpu_count ? `${width.vcpu_count} cores, no GPU` : "No GPU"
   return (
     <li className="sku">
-      <b>{cards(sku.name)}</b>
-      <small>{!cpu ? `${sku.vram_gb}GB` : width.vcpu_count ? `${width.vcpu_count} cores, no GPU` : "No GPU"}</small>
-      <span className="sp" />
-      <GpuCount sku={sku} gpus={gpus} onChange={setGpus} />
-      <span className="price">{usdAnHour(width.price_usd_micros_per_hour)}/h</span>
-      <button type="button" className="tb" disabled={disabled} onClick={() => onPick(sku, gpus)}>
-        Rent
-      </button>
+      <div className="sku-info">
+        <b title={title}>{title}</b>
+        <small title={detail}>{detail}</small>
+      </div>
+      <div className="sku-actions">
+        <GpuCount sku={sku} gpus={gpus} onChange={setGpus} />
+        <span className="price">{usdAnHour(width.price_usd_micros_per_hour)}/h</span>
+        <button type="button" className="tb" disabled={disabled} onClick={() => onPick(sku, gpus)}>
+          Rent
+        </button>
+      </div>
     </li>
   )
 }
@@ -91,10 +96,14 @@ export function Order({ onRented }: { onRented?: (rented: Rented) => void }) {
   }
 
   if (now.state === "idle") return null
-  const line = (held: { sku: string; gpus?: number | null }, price: number) => `${cards(held.sku, held.gpus)} at ${usdAnHour(price)}/h`
+  const label =
+    (now.state === "quoted" || now.state === "placing" || now.state === "uncertain" ? now.quote.display_name?.trim() : undefined) ||
+    now.displayName?.trim() ||
+    undefined
+  const line = (held: { sku: string; gpus?: number | null }, price: number) => `${cards(held.sku, held.gpus, label)} at ${usdAnHour(price)}/h`
   return (
     <div className="order" aria-live="polite" ref={here}>
-      {now.state === "quoting" && <p className="muted">Getting the price for {cards(now.order.sku, now.order.gpus)}…</p>}
+      {now.state === "quoting" && <p className="muted">Getting the price for {cards(now.order.sku, now.order.gpus, label)}…</p>}
       {now.state === "quoted" && (
         <>
           {now.quote.warnings?.map((warning) => (
@@ -146,7 +155,7 @@ export function Order({ onRented }: { onRented?: (rented: Rented) => void }) {
             <Failure error={now.error} lead={now.reason === "price_rose" ? "The price went up, so nothing was rented" : "Nothing was rented"} />
           )}
           <div className="row">
-            <button type="button" className="tb" onClick={() => void quote(client, now.order)}>
+            <button type="button" className="tb" onClick={() => void quote(client, now.order, now.displayName)}>
               {refusalActionLabel(now.reason)}
             </button>
             <button type="button" className="tb" onClick={dismiss}>
@@ -173,7 +182,7 @@ export function Rent({ signedIn, titled = false }: { signedIn: boolean; /** The 
 
   const pick = (sku: RentalSku, gpus: number) => {
     saveKey(badKey ? "" : key)
-    void quote(client, { sku: sku.name, gpus: counted(gpus), ssh_key: key && !badKey ? key : undefined })
+    void quote(client, { sku: sku.name, gpus: counted(gpus), ssh_key: key && !badKey ? key : undefined }, sku.display_name?.trim() || undefined)
   }
 
   if (!signedIn) {

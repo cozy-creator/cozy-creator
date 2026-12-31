@@ -1778,6 +1778,9 @@ pub struct Replaced {
 pub struct Rental {
     /// The product asked for, or the card when another client rented it.
     pub sku: String,
+    /// Human-readable product label supplied by the Hub, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub accelerator: String,
     pub gpus: u32,
     pub usd_micros_per_hour: i64,
@@ -2631,6 +2634,9 @@ pub struct Quote {
     pub expected_total_usd_micros: i64,
     /// The order's cap, which a renter sends back as it came: the Hub rents nothing dearer.
     pub agreed: Agreed,
+    /// Human-readable product label supplied by the Hub, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// What the Hub changed of the ask to quote it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -2886,6 +2892,9 @@ pub struct RentalSkus {
 pub struct RentalSku {
     #[serde(default)]
     pub name: String,
+    /// Human-readable product label supplied by the Hub, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     #[serde(default)]
     pub accelerator_model: String,
     #[serde(default)]
@@ -3410,6 +3419,7 @@ mod tests {
         } else {
             machine.rental = Some(Rental {
                 sku: "h100".into(),
+                display_name: None,
                 accelerator: "H100".into(),
                 gpus,
                 usd_micros_per_hour: 1_000_000,

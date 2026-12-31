@@ -1668,6 +1668,11 @@ pub struct DraftPatch {
     pub fields: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// As `AssetPatch::made_on` and `after`, of the draft.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub made_on: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Unanswered>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<Typed>,
     /// True opens it: the box says this one from now, and what it said stays in the draft it was. False: the box has no open draft.
@@ -1680,6 +1685,12 @@ pub struct DraftPatch {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DraftPatched {
     pub drafts: Drafts,
+    /// What the draft says now, and what it said before: the box's own while it's open. The same if nothing changed; empty once it's gone, as one is that's
+    /// left after its take.
+    pub etag: String,
+    pub was: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Each field written, whole, as the draft has it at `heads`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, Value>,

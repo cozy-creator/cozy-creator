@@ -214,7 +214,14 @@ impl Notices {
 fn price(sku: &str, gpus: u32, q: &Quote) -> String {
     let at = q.provider.iter().chain(&q.datacenter).map(|w| format!(" {w}")).collect::<String>();
     let at = if at.is_empty() { at } else { format!(" on{at}") };
-    format!("{gpus}× {} at {}/h{at}", sku.to_ascii_uppercase(), usd_an_hour(q.usd_micros_per_hour))
+    let label = q
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| sku.to_ascii_uppercase());
+    format!("{gpus}× {label} at {}/h{at}", usd_an_hour(q.usd_micros_per_hour))
 }
 
 /// What `machine` costs an hour, which may be less than its order's quote.
@@ -670,6 +677,21 @@ mod tests {
         for (micros, shown) in [(1_441_000, "$1.441"), (1_440_000, "$1.44"), (3_403_001, "$3.404"), (400, "$0.001"), (90_000_000, "$90.00")] {
             assert_eq!(usd_an_hour(micros), shown);
         }
+        let with_display: Quote = serde_json::from_value(serde_json::json!({
+            "usd_micros_per_hour": 1_800_000,
+            "disk_gb": 100,
+            "expected_hours": 1.0,
+            "expected_download_gb": 0,
+            "expected_total_usd_micros": 1_800_000,
+            "agreed": { "usd_micros_per_hour": 1_800_000 },
+            "display_name": "RTX PRO 6000 (Standard 2×)"
+        }))
+        .unwrap();
+        assert_eq!(price("rtx-pro-6000-standard", 1, &with_display), "1× RTX PRO 6000 (Standard 2×) at $1.80/h");
+        let without_display = Quote { display_name: None, ..with_display.clone() };
+        assert_eq!(price("rtx-5090", 2, &without_display), "2× RTX-5090 at $1.80/h");
+        let blank_display = Quote { display_name: Some("   ".into()), ..with_display };
+        assert_eq!(price("rtx-5090", 1, &blank_display), "1× RTX-5090 at $1.80/h");
     }
 
     #[test]

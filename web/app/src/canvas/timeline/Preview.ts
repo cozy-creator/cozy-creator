@@ -87,7 +87,13 @@ export class Preview {
     return place ? `${fileOf(place.clip)} ${isStill(place.clip) ? "" : timeOf(place, this.frame.get(), this.fps)}` : ""
   }
 
-  edit(layout: Layout, fps: number) {
+  /** The cut is `layout` now. With `at`, it's this frame of it that's shown: an end that's pulled, by the cut it makes and not the one before. */
+  edit(layout: Layout, fps: number, at?: number) {
+    if (at !== undefined) {
+      this.layout = layout
+      this.fps = fps
+      return this.seek(at)
+    }
     const was = this.due()
     this.layout = layout
     this.fps = fps
@@ -233,6 +239,8 @@ export class Preview {
     const place = this.place()
     if (!place || isStill(place.clip) || place.clip.path !== this.loaded) return
     if (this.wanted !== null && Math.abs(video.currentTime - this.wanted) > 1e-3) {
+      // The hand is further on already: what it passed is shown on the way.
+      if (!this.playing.get() && this.still && video.videoWidth && this.drawStill(this.still, video, video.videoWidth, video.videoHeight)) this.kept.set({ path: this.loaded!, at: video.currentTime })
       video.currentTime = this.wanted
       return
     }

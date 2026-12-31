@@ -3979,7 +3979,7 @@ export class CanvasStore {
     })
   }
 
-  /** Puts the film of Timeline `name` together. `refused`: who is told why it wasn't begun, instead of the person here. */
+  /** Puts the film of Timeline `name` together, or joins what does that already. `refused`: who is told why it wasn't begun, instead of the person here. */
   join(name: string, refused?: (error: unknown) => void) {
     const rec = this.get(name)
     if (!rec?.asset?.timeline || !this.projectId) return
@@ -3990,7 +3990,7 @@ export class CanvasStore {
       this.updateRecord(id, (cur) => ({ ...cur, render: ackRenderOverlay(cur.render, { ackSeq }) }))
     const once = `join-${crypto.randomUUID()}`
     this.start(id, [id], {
-      send: (served, write) => this.client.render(this.projectId!, [served], ["local"], once, {}, write),
+      send: (served, write) => this.client.render(this.projectId!, [served], ["local"], once, { join: true }, write),
       done: (_, at) => {
         settle(this.since(id, at))
         this.readAfter([id])

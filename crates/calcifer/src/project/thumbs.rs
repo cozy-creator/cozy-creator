@@ -49,6 +49,9 @@ const WAVE_COLOR: &str = "#9aa4b2";
 const POSTER_AT: [f64; 5] = [0.2, 0.35, 0.5, 0.65, 0.8];
 /// The spread of a frame's luma, 0 to 255, under which it is black or flat (media-worker's).
 const FLAT: f64 = 12.0;
+/// The one row of a video's frames that the page asks for, on a timeline and under a pointer on a box (its `ROW_FRAMES`, `ROW_WIDTH`):
+/// how many, and how wide each is.
+const ROW: (u32, u32) = (16, 256);
 /// How long a preview lasts, and its longer side.
 const PREVIEW_S: f64 = 3.0;
 const PREVIEW_SIDE: u32 = 480;
@@ -205,11 +208,12 @@ pub(super) fn landed(source: PathBuf, sha256: &str, field: &str, seconds: f64, f
     let private = super::vault::encrypted(&root);
     let sha256 = format!("sha256:{}", folder::hex_of(sha256).to_ascii_lowercase());
     let picture = Drawing { root, source, sha256, private, field, seconds, width: PICTURE, frames: 0, preview: false, wave: false, front: front && field == "video" };
-    let preview = (field == "video").then(|| Drawing { width: 0, preview: true, ..picture.clone() });
+    // Its frames before its preview: a timeline shows them at once, and a preview waits for a pointer.
+    let more = (field == "video").then(|| [Drawing { width: ROW.1, frames: ROW.0, ..picture.clone() }, Drawing { width: 0, preview: true, ..picture.clone() }]);
     ask(picture, field == "image");
-    if let Some(preview) = preview {
-        ask(preview, false);
-    }
+    more.into_iter().flatten().for_each(|drawing| {
+        ask(drawing, false);
+    });
 }
 
 /// `drawing` queued, `first` when a page waits on it. False: ffmpeg couldn't draw it.
@@ -736,6 +740,16 @@ fn strip(ffmpeg: &FsPath, ffprobe: &FsPath, drawing: &Drawing, source: &str, fra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A video on a timeline shows its row of frames at once: it's made as the file lands, before the preview that waits for a pointer.
+    #[test]
+    fn a_video_that_lands_gets_its_row_of_frames() {
+        let hex = "5e".repeat(32);
+        landed(PathBuf::from(format!("/nowhere/files/{hex}.mp4")), &hex, "video", 10.0, false);
+        let queue = QUEUE.0.lock().unwrap();
+        let names: Vec<String> = queue.jobs.iter().filter(|job| job.sha256.ends_with(&hex)).map(Drawing::name).collect();
+        assert_eq!(names, [format!("{hex}-512-poster"), format!("{hex}-256-16"), format!("{hex}-preview")]);
+    }
 
     /// Drawn as it's looked at, a still is the frame `poster` draws of the moment chosen; a faint one in the middle is drawn again.
     #[test]
