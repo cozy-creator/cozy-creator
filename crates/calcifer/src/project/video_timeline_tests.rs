@@ -1758,8 +1758,13 @@ fn a_draft_goes_on_from_the_take_it_names() {
         let film = project.folder.keep(&film).unwrap();
         project.folder.measure(&mut project.folder.lock().unwrap()).unwrap();
         let fields = json!({"prompt": "The ferry turns out to sea.", "duration_s": 5, "pickup": {"take": "<Film.1>", "out_frame": 96}});
-        let made = json!({"name": "Film", "exact": true, "tool": "minimax-h3/generate", "fields": fields});
-        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let applied = async |fields: Value| {
+            let nodes = json!({"nodes": {"Film": {"kind": "video", "minimax-h3/generate": fields}}});
+            super::apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0.errors
+        };
+        assert_eq!(applied(json!({"pickup": "<Film.1>"})).await.len(), 1);
+        let errors = applied(fields).await;
+        assert!(errors.is_empty(), "{errors:?}");
         project.folder.update_lock(|lock| {
             lock.asset_mut("Film", "video").versions.push(Version { number: 1, files: [("video".to_owned(), film.clone())].into(), ..Default::default() });
         }).unwrap();
