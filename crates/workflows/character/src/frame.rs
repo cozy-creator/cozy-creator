@@ -13,6 +13,8 @@ const LOOKED_AT: usize = 16;
 const SIDE: u32 = 672;
 /// How many, at the video's own size, where the first look says that it may be there.
 const CLOSER: usize = 8;
+/// The most characters and tokens of the answer to `also`. Cut off by its tokens, the whole reply would be lost.
+const ALSO: (usize, usize) = (2400, 1024);
 
 const RULES: &str = "Look at all of them first. The picture has to show really what's asked for. If none does, answer 0: that is a good answer, and the nearest thing is a wrong one. \
     If the first or the last moment is asked for, take the first or the last picture that shows it. Otherwise take the one that shows it best. \
@@ -71,7 +73,7 @@ fn schema(pictures: usize, queries: usize, also: bool) -> Value {
     let mut fields = json!({"answers": {"type": "array", "minItems": queries, "maxItems": queries, "items": one}});
     let mut needed = vec!["answers"];
     if also {
-        fields["also"] = json!({"type": "string"});
+        fields["also"] = json!({"type": "string", "maxLength": ALSO.0});
         needed.push("also");
     }
     json!({"type": "object", "required": needed, "additionalProperties": false, "properties": fields})
@@ -86,7 +88,7 @@ async fn look(req: &mut Request<'_>, video: &StagedMedia, times: &[f64], shown: 
     let mut input = AskInput::from_wire_value(json!({
         "images": frames.iter().map(Image::staged_ref).collect::<Vec<_>>(),
         "prompt": question(&at_s, times.last().copied().unwrap_or_default(), queries, also),
-        "temperature": 0.0, "thinking": false, "max_tokens": 240 * queries.len() + also.map_or(0, |_| 1024),
+        "temperature": 0.0, "thinking": false, "max_tokens": 240 * queries.len() + also.map_or(0, |_| ALSO.1),
     })).map_err(invalid)?;
     input.schema = Some(schema(at_s.len(), queries.len(), also.is_some()));
     let reply = req.spawn(qwen_lm::qwen4_ops::ASK, input).await?;

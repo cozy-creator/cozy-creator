@@ -204,9 +204,8 @@ impl Walk {
             let access = vault::admit_work(&self.project).await?;
             tokio::task::block_in_place(|| {
                 let _read = access.here();
-                let best = found(self.folder(), &run)?.map_err(|why| {
-                    let said = format!("nothing in take {number} of {of} shows \"{}\", which {called} stands for. {why}", sought.query);
-                    cannot(name, said).remedy(format!("Take <{of}.{called}> out of {name}, or keep another frame of {of} by that name."))
+                let best = found(self.folder(), &run)?.map_err(|_| {
+                    cannot(name, format!("nothing in take {number} of {of} shows \"{}\"", sought.query)).remedy(format!("Take <{of}.{called}> out of {name}, or keep another frame of {of} by that name."))
                 })?;
                 keep(self.folder(), of, *number, called, &best, sought)?;
                 drop(taking);
