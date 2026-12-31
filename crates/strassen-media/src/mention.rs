@@ -344,7 +344,9 @@ mod tests {
             ("first-frame:Quay.robot", of(Slot("first-frame"), "Quay", None, Some("robot"), None)),
             ("first-frame:seg1:last", of(Slot("first-frame"), "seg1", None, None, Some(Span::LastFrame))),
             ("plate:clip.2:48-120", of(Slot("plate"), "clip", Some(2), None, Some(Span::Frames(48, Some(120))))),
+            ("first-frame:orbit:90deg", of(Slot("first-frame"), "orbit", None, None, Some(Span::Angle(90.0)))),
             ("Quay:robot", of(Slot("Quay"), "robot", None, None, None)),
+            ("Quay:07", of(Slot("Quay"), "07", None, None, None)),
             // Boxes that are called like one of the words.
             ("edit", of(Reference, "edit", None, None, None)),
             ("edit.2", of(Reference, "edit", Some(2), None, None)),
@@ -358,6 +360,8 @@ mod tests {
             ("12:30s", None),
             ("https://example.com", None),
             ("hero.a.b", None),
+            ("hero.", None),
+            ("hero..a", None),
             ("edit:", None),
             ("edit: a", None),
             ("first-frame:foo:bar", None),

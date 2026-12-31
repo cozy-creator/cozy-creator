@@ -4195,8 +4195,6 @@ fn validate_shot_prompt_grammar(
         let chip_key = name_key(chip_inner.split(':').next().unwrap_or(chip_inner));
         let cited = graph::bracketed(prompt).into_iter().any(|inner| {
             inner.eq_ignore_ascii_case(chip_inner)
-                || graph::mention(inner)
-                    .is_some_and(|p| name_key(p.name) == chip_key)
                 || graph::mention(inner).is_some_and(|m| name_key(m.name) == chip_key)
         });
         if !cited {
