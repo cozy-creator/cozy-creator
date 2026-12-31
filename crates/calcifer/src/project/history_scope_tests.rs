@@ -141,8 +141,8 @@ async fn pre_scope_v1_db_migrates_non_destructively_and_infers_legacy_scopes() {
 
     let alpha = page.history(Some("node:box-alpha")).await;
     let alpha_ids: Vec<&str> = alpha.entries.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(alpha_ids, vec!["legacy-4", "legacy-2"], "pre-rename and post-rename edits both map to node:box-alpha");
-    assert!(alpha.entries.iter().all(|e| e.scope == "node:box-alpha"));
+    assert_eq!(alpha_ids, vec!["legacy-6", "legacy-4", "legacy-2"], "its own edits from before and after its rename, and the one it shares with Beta");
+    assert!(alpha.entries[1..].iter().all(|e| e.scope == "node:box-alpha"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -908,4 +908,39 @@ async fn a_box_that_never_had_a_file_lost_none() {
     let undone: HistoryStepped = page.post_json("history/undo", json!({})).await;
     assert!(undone.lost.is_empty(), "{:?}", undone.lost);
     assert_eq!(project.folder.lock().unwrap().asset("Boat").map(crate::project::folder::Asset::last_number), Some(1));
+}
+
+/// One edit of several boxes is taken back from the canvas and from the page of each box it changed, once for all of them. A box it made that got work
+/// since stays, and it's said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_edit_of_several_boxes_is_undone_from_each_ones_page() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    let text = async |name: &str| page.get_state().await.assets.iter().find(|a| a.name == name).map(|a| a.fields["text"].clone());
+    let film: AssetMade = page.post_json("assets", json!({ "name": "Film", "tool": "", "fields": { "text": "no shots" } })).await;
+    let _: Value = page.post_json("rename", json!({ "from": "Film", "to": "Harbor" })).await;
+    let of = |id: &str| json!({ "scope": format!("node:{id}") });
+
+    // A new shot, and the film that gets it, under one id of the page's.
+    let http = reqwest::Client::new();
+    let edit = async |edit: &str, shot: &str, said: &str| {
+        let made: AssetMade = http.post(format!("{}/assets", page.at)).header("Cozy-Edit", edit).json(&json!({ "name": shot, "tool": "", "fields": { "text": "rain" } })).send().await.unwrap().json().await.unwrap();
+        let wrote = http.patch(format!("{}/assets/Harbor", page.at)).header("Cozy-Edit", edit).json(&json!({ "fields": { "text": said } })).send().await.unwrap();
+        assert!(wrote.status().is_success());
+        made
+    };
+    let shot = edit("new-shot-1", "Shot", "one shot").await;
+    assert_eq!(page.history(Some(SCOPE_CANVAS)).await.undo, page.history(Some(&format!("node:{}", film.id))).await.undo);
+    assert_eq!(page.history(Some(&format!("node:{}", shot.id))).await.undo, None, "the shot's own page doesn't take the shot away");
+
+    page.step("undo", of(&film.id)).await;
+    assert_eq!((text("Harbor").await, text("Shot").await), (Some(json!("no shots")), None));
+    page.step("redo", of(&film.id)).await;
+    assert_eq!((text("Harbor").await, text("Shot").await), (Some(json!("one shot")), Some(json!("rain"))));
+
+    page.patch_json("assets/Shot", json!({ "fields": { "text": "rain and wind" } })).await;
+    let (status, refused) = page.step_raw("undo", of(&film.id)).await;
+    assert_eq!((status, refused["error"]["message"].as_str()), (reqwest::StatusCode::CONFLICT, Some("Shot has changed since. Delete it instead.")), "{refused}");
+    assert_eq!(text("Shot").await, Some(json!("rain and wind")));
 }
