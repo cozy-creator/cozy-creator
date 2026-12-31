@@ -463,7 +463,7 @@ mod tests {
         let reg_ids: Vec<&str> = reg_a.packages.iter().map(|e| e.package.as_str()).collect();
         let expected_ids: Vec<&str> = registry.packages().into_iter().map(|s| s.id).collect();
         assert_eq!(reg_ids, expected_ids);
-        assert_eq!(reg_ids.len(), 16);
+        assert_eq!(reg_ids.len(), 17);
         for entry in &reg_a.packages {
             assert_eq!(entry.source, api::registry::Source::Builtin { digest: digest.clone() });
             for (pkg_id, op, hash) in entry.schema_hashes() {

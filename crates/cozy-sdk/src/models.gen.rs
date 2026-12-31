@@ -1957,6 +1957,12 @@ pub struct Sam3SegmentRequest {
     /// How sure it has to be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold: Option<f64>,
+    /// The most things of each name in each picture, the surest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<i64>,
+    /// Without them it only says where things are, and is faster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlines: Option<bool>,
 }
 
 impl ModelRequest for Sam3SegmentRequest {
