@@ -1,0 +1,22 @@
+name: cr-805-preview
+# Lives on this check branch only: a small Preview with random weights, by the maker's own code and by this crate.
+on:
+  push:
+    branches: [check/cr-805-preview]
+permissions:
+  contents: read
+jobs:
+  toy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release -p magi-2 --example toy 2>&1 | grep -E '^(error|warning: unused)|-->|^ +\|? ?=|Finished|cannot|expected|found' | head -90; ls target/release/examples/toy
+      - run: |
+          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$HOME/bin sh > /dev/null 2>&1; export PATH=$HOME/bin:$PATH
+          uv venv -q --python 3.12 /tmp/v && uv pip install -q --python /tmp/v/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python /tmp/v/bin/python numpy safetensors pydantic pydantic-settings einops tqdm diffusers transformers scipy pillow
+          git clone -q https://github.com/SandAI-org/MAGI-2-preview /tmp/up && git -C /tmp/up checkout -q f68a0f9
+          export MAGI2_PREVIEW_UPSTREAM=/tmp/up; mkdir -p /tmp/t/weights; cd toy
+          /tmp/v/bin/python toy.py /tmp/t --shape 2 4 6 && mv /tmp/t/model.safetensors /tmp/t/weights/ && /tmp/v/bin/python truth.py /tmp/t && /tmp/v/bin/python ours.py /tmp/t/weights/model.safetensors /tmp/t/config.json /tmp/t/ours.safetensors
+          cd ..; timeout 2400 target/release/examples/toy /tmp/t
