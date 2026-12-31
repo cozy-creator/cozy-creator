@@ -43,7 +43,7 @@ __device__ __forceinline__ void build(int8_t* table, const float* codebook, int 
 
 // One thread per 16-group: its 8 code bytes to 16 int8 levels.
 __global__ void w4a8_unpack_kernel(const uint8_t* w, const uint8_t* s, const float* codebook,
-                              int8_t* out, int64_t groups, int groups_a_row, int row_step) {
+                              int8_t* out, int64_t groups, uint32_t groups_a_row, int row_step) {
     __shared__ __align__(16) int8_t table[kTable];
     build(table, codebook, blockDim.x);
     __syncthreads();
@@ -52,7 +52,7 @@ __global__ void w4a8_unpack_kernel(const uint8_t* w, const uint8_t* s, const flo
         const uint4 L = *reinterpret_cast<const uint4*>(table + s[i] * 16);
         const uint2 codes = *reinterpret_cast<const uint2*>(w + i * 8);
         const uint2 first = levels(L, codes.x), second = levels(L, codes.y);
-        const int64_t to = i + i / groups_a_row * groups_a_row * (row_step - 1);
+        const int64_t to = row_step == 1 ? i : i + int64_t(uint32_t(i) / groups_a_row * groups_a_row) * (row_step - 1);
         *reinterpret_cast<uint4*>(out + to * 16) = make_uint4(first.x, first.y, second.x, second.y);
     }
 }
@@ -128,6 +128,7 @@ STRASSEN_EXPORT int w4a8_unpack(
         return static_cast<int>(cudaErrorInvalidValue);
     }
     const int64_t groups = static_cast<int64_t>(n) * (k / 16);
+    if (row_step > 1 && groups > UINT32_MAX) return static_cast<int>(cudaErrorInvalidValue);
     const int64_t blocks = std::min<int64_t>((groups + 255) / 256, static_cast<int64_t>(sms) * 8);
     strassen_w4a8::w4a8_unpack_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(w, s, codebook, out, groups, k / 16, row_step);
     return static_cast<int>(cudaGetLastError());

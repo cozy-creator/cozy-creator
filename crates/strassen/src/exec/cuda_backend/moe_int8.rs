@@ -21,7 +21,7 @@ pub(crate) struct Shape {
     pub hidden: usize,
 }
 
-/// Where everything lies in the workspace, in bytes from its start.
+/// Where everything lies in the workspace, in bytes from its start. What never lives at the same time shares its room.
 #[derive(Default)]
 pub(crate) struct Rooms {
     pub(crate) tokens: usize,
@@ -30,6 +30,7 @@ pub(crate) struct Rooms {
     pub(crate) down: u64,
     pub(crate) router_bias: u64,
     pub(crate) pick_bias: u64,
+    /// `x` in F32 for the router, later the sums.
     pub(crate) x: u64,
     pub(crate) logits: u64,
     pub(crate) pick_weights: u64,
@@ -39,12 +40,11 @@ pub(crate) struct Rooms {
     pub(crate) tiles: u64,
     pub(crate) x_int8: u64,
     pub(crate) x_scales: u64,
-    pub(crate) sorted: u64,
-    pub(crate) mid: u64,
-    pub(crate) mid_int8: u64,
+    /// The first product's INT8 rows, then the second's.
+    pub(crate) rows_int8: u64,
     pub(crate) mid_scales: u64,
+    /// The first product's output, then the second's.
     pub(crate) out: u64,
-    pub(crate) sum: u64,
     pub(crate) groups: u64,
     pub(crate) bytes: u64,
 }
@@ -74,16 +74,13 @@ impl Rooms {
         let tiles = next(&[rows.div_ceil(TILE) + s.experts, GGML_MMID_TILE_SPEC_BYTES])?;
         let x_int8 = next(&[tokens, s.dim])?;
         let x_scales = next(&[tokens, 4])?;
-        let sorted = next(&[rows, s.dim])?;
-        let mid = next(&[rows, s.hidden, 2])?;
-        let mid_int8 = next(&[rows, s.hidden])?;
+        let rows_int8 = next(&[rows, s.dim.max(s.hidden)])?;
         let mid_scales = next(&[rows, 4])?;
-        let out = next(&[rows, s.dim, 4])?;
-        let sum = next(&[tokens, s.dim, 4])?;
+        let out = next(&[rows, (s.dim * 4).max(s.hidden * 2)])?;
         let groups = next(&[s.experts, WORKSPACE_AN_EXPERT])?;
         Some(Self {
-            router, gate_up, down, router_bias, pick_bias, x, logits, pick_weights, picks, row_token, row_place, tiles, x_int8, x_scales, sorted, mid, mid_int8, mid_scales, out, sum,
-            groups, ..r
+            router, gate_up, down, router_bias, pick_bias, x, logits, pick_weights, picks, row_token, row_place, tiles, x_int8, x_scales, rows_int8, mid_scales, out, groups,
+            ..r
         })
     }
 }
@@ -236,9 +233,9 @@ pub(crate) fn multiply(
 
         ops.int8_rotate_quantize(x, at(rooms.x_int8), at(rooms.x_scales), tokens, dim, None, stream)?;
         // Whole rows, so their numbers go two at a time.
-        ops.gather_rows_bf16(at(rooms.x_int8), row_token, at(rooms.sorted), i64::from(rows), dim / 2, stream)?;
+        ops.gather_rows_bf16(at(rooms.x_int8), row_token, at(rooms.rows_int8), i64::from(rows), dim / 2, stream)?;
         let gate_up = MoeGemmInt8 {
-            x: at(rooms.sorted),
+            x: at(rooms.rows_int8),
             x_scales: at(rooms.x_scales),
             row_token: Some(row_token),
             weight: w.gate_up,
@@ -246,7 +243,7 @@ pub(crate) fn multiply(
             up_scales: Some(w.up_scales),
             ids,
             row_place,
-            out: at(rooms.mid),
+            out: at(rooms.out),
             rows,
             experts,
             top_k,
@@ -257,22 +254,21 @@ pub(crate) fn multiply(
             workspace_bytes: s.experts * WORKSPACE_AN_EXPERT,
         };
         ops.moe_gemm_int8(&gate_up, sms, stream)?;
-        ops.int8_rotate_quantize(at(rooms.mid), at(rooms.mid_int8), at(rooms.mid_scales), rows, hidden, None, stream)?;
+        ops.int8_rotate_quantize(at(rooms.out), at(rooms.rows_int8), at(rooms.mid_scales), rows, hidden, None, stream)?;
         let down = MoeGemmInt8 {
-            x: at(rooms.mid_int8),
+            x: at(rooms.rows_int8),
             x_scales: at(rooms.mid_scales),
             row_token: None,
             weight: w.down,
             scales: w.down_scales,
             up_scales: None,
-            out: at(rooms.out),
             n: dim,
             k: hidden,
             ..gate_up
         };
         ops.moe_gemm_int8(&down, sms, stream)?;
-        ops.moe_weighted_sum_f32(at(rooms.out), at(rooms.pick_weights), at(rooms.sum), tokens, top_k, dim, false, stream)?;
-        ops.cast_dtype(at(rooms.sum), out + offset, (count * s.dim) as i64, f32, bf16, stream)?;
+        ops.moe_weighted_sum_f32(at(rooms.out), at(rooms.pick_weights), at(rooms.x), tokens, top_k, dim, false, stream)?;
+        ops.cast_dtype(at(rooms.x), out + offset, (count * s.dim) as i64, f32, bf16, stream)?;
     }
     Ok(())
 }
