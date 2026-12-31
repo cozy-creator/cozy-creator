@@ -34,6 +34,8 @@ pub(super) const ABOUT: &str = include_str!("timeline_plan.md");
 const NEAR_S: f64 = 0.5;
 /// How long a new shot is that says nothing of it, in seconds.
 const USUAL_S: f64 = 5.0;
+/// The slots of a shot's words that name the one it goes on from.
+const FOLLOWING: [&str; 2] = ["pickup", "first_frame"];
 /// What a shot that goes on from another carries in of it, of the longest that its model makes.
 const CARRIED_S: f64 = 1.0;
 
@@ -64,7 +66,7 @@ struct ShotAsked {
 #[serde(rename_all = "snake_case")]
 enum Follows {
     GoesOn,
-    FromFrame,
+    LastPicture,
     SamePlace,
     NewPlace,
 }
@@ -109,8 +111,8 @@ pub(super) fn parameters() -> Value {
                         "about": {"type": "string", "description": "What happens in it, in one short sentence, for the person to see at a glance"},
                         "prompt": {"type": "string", "description": "All that its model is told, in full, as the guide says. For a new shot"},
                         "seconds": {"type": "number", "description": "How long it is"},
-                        "follows": {"type": "string", "enum": ["goes_on", "from_frame", "same_place", "new_place"], "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. from_frame: a cut that begins on a picture of it. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"},
-                        "after": {"type": "string", "description": "That other shot. Left out: the one before. For from_frame with its second, such as Quay:2.5s. Left out: its last picture"},
+                        "follows": {"type": "string", "enum": ["goes_on", "last_picture", "same_place", "new_place"], "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. last_picture: a cut that begins on its last picture. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"},
+                        "after": {"type": "string", "description": "That other shot. Left out: the one before"},
                     },
                 },
             },
@@ -243,25 +245,23 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
     Ok(Some((Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into()), ("chain".to_owned(), chain.into()), ("shots".to_owned(), shots.into())]), words.join("\n\n"))))
 }
 
-/// `now`, a shot's words, as they say that it follows `source` (its words, its name, and the moment in it). `takes`: which slots its model has.
-fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str, Option<graph::Span>)>, takes: impl Fn(&str) -> bool) -> Result<String, String> {
-    let slots = ["pickup", "first_frame"];
+/// `now`, a shot's words, as they say that it follows `source` (its words and its name). Only by what holds however often that's made anew: its end. `takes`: which slots its model has.
+fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str)>, takes: impl Fn(&str) -> bool) -> Result<String, String> {
     let mut words = now.to_owned();
     for inner in graph::mentions(now) {
-        if graph::mention(inner).and_then(|read| read.slot_key()).is_some_and(|slot| slots.contains(&slot.as_str())) {
+        if graph::mention(inner).and_then(|read| read.slot_key()).is_some_and(|slot| FOLLOWING.contains(&slot.as_str())) {
             words = words.replace(&format!("<{inner}>"), "");
         }
     }
     let words = words.trim();
-    let Some((theirs, of, span)) = source.filter(|_| follows != Follows::NewPlace) else { return Ok(words.to_owned()) };
-    let frame = graph::Mention { role: graph::MentionRole::Reference, name: of, version: None, part: None, span: span.filter(|span| span.is_single_frame()).or(Some(graph::Span::LastFrame)) }.spelled(of);
+    let Some((theirs, of)) = source.filter(|_| follows != Follows::NewPlace) else { return Ok(words.to_owned()) };
     Ok(match follows {
         Follows::GoesOn if !takes("pickup") => return Err(format!("its model can't go on from {of}.")),
-        Follows::FromFrame if !takes("first_frame") => return Err(format!("its model can't begin on a picture of {of}.")),
+        Follows::LastPicture if !takes("first_frame") => return Err(format!("its model can't begin on a picture of {of}.")),
         Follows::GoesOn => format!("<pickup:{of}>\n{words}"),
-        Follows::FromFrame => format!("<first-frame:{frame}>\n{words}"),
+        Follows::LastPicture => format!("<first-frame:{of}:last>\n{words}"),
         _ if shown_in(words).iter().any(|name| name_key(name) == name_key(of) || shown_in(theirs).iter().any(|other| name_key(other) == name_key(name))) => words.to_owned(),
-        _ => return Err(format!("it names no box that {of} names too, so nothing keeps the place and the people the same. Name one in both, or <{frame}>.")),
+        _ => return Err(format!("it names no box that {of} names too, so nothing keeps the place and the people the same. Name their boxes in both.")),
     })
 }
 
@@ -289,7 +289,7 @@ fn chain<'a>(shots: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<String> {
         let by = if known.is_empty() { "nothing from the shots before".to_owned() } else { format!("{} as before", known.join(", ")) };
         lines.push(match (slot("pickup"), slot("first_frame")) {
             (Some(from), _) => format!("{name}: goes on from {}", from.name),
-            (_, Some(from)) => format!("{name}: begins on a picture of {}, {by}", from.name),
+            (_, Some(from)) => format!("{name}: begins on the last picture of {}, {by}", from.name),
             _ if seen.is_empty() => format!("{name}: the first, shows {}", if shows.is_empty() { "no box".into() } else { shows.iter().map(|one| format!("<{one}>")).collect::<Vec<_>>().join(", ") }),
             _ => format!("{name}: a cut, {by}"),
         });
@@ -310,7 +310,7 @@ pub(super) fn shots_with(written: &Written, name: &str, text: &str) -> Vec<Strin
     found
 }
 
-/// How far a shot is: not made, failed, or the take that plays, with whether its words have changed since that was made.
+/// How far a shot is: not made, failed, or the take that plays, with whether its words have changed since that was made, or what it follows was made anew.
 fn stands(held: &Boxed, lock: &Lock) -> String {
     let Some(asset) = lock.asset(&held.name) else { return "not made".into() };
     let last = asset.versions.iter().max_by_key(|version| version.number);
@@ -320,7 +320,10 @@ fn stands(held: &Boxed, lock: &Lock) -> String {
     let Some(take) = asset.latest_succeeded() else { return "not made".into() };
     let now = held.get("prompt").and_then(Value::as_str).unwrap_or_default();
     let older = asset.text_of(take.number).is_some_and(|was| was.trim() != now.trim());
-    format!("take {}{}", take.number, if older { ", older than its words" } else { "" })
+    let follows = graph::mentions(now).into_iter().filter_map(graph::mention).filter(|read| read.slot_key().is_some_and(|slot| FOLLOWING.contains(&&*slot)));
+    let anew = follows.map(|read| read.name).find(|name| lock.asset(name).and_then(|asset| asset.latest_succeeded()).is_some_and(|source| source.created_at_ms > take.created_at_ms));
+    let anew = anew.map_or_else(String::new, |name| format!(", older than {name}, which it goes on from"));
+    format!("take {}{}{anew}", take.number, if older { ", older than its words" } else { "" })
 }
 
 /// The shots of Timeline `name` that have no take yet, in the order they play. None: it's no Timeline.
@@ -482,11 +485,10 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                 order[..at].last().map(|one| (*one).to_owned())
             };
             let inner = shot.after.as_deref().map(bare).filter(|after| !after.is_empty()).map(str::to_owned).or_else(before_it);
-            let source = inner.as_deref().map(|inner| graph::mention(inner).map_or((inner, None), |read| (read.name, read.span)));
-            let known = source.and_then(|(of, span)| {
+            let known = inner.as_deref().map(|inner| graph::mention(inner).map_or(inner, |read| read.name)).and_then(|of| {
                 let of = written.get(of).map_or_else(|| as_name(of), |held| held.name.clone());
                 let there = written.get(&of).is_some() || shots.iter().any(|shot| name_key(&as_name(&shot.shot)) == name_key(&of));
-                (there && name_key(&of) != name_key(&name)).then_some((of, span))
+                (there && name_key(&of) != name_key(&name)).then_some(of)
             });
             let now = block.get(&words.field).and_then(Value::as_str).or(said).unwrap_or_default().to_owned();
             match known {
@@ -495,9 +497,9 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                     None => format!("{name} is the first shot, so it comes after none."),
                 })),
                 known => {
-                    let source = known.map(|(of, span)| (written.get(&of).and_then(|held| held.get(&words.field)?.as_str()).map(str::to_owned).or_else(|| shots.iter().find(|shot| name_key(&as_name(&shot.shot)) == name_key(&of))?.prompt.clone()).unwrap_or_default(), of, span));
+                    let source = known.map(|of| (written.get(&of).and_then(|held| held.get(&words.field)?.as_str()).map(str::to_owned).or_else(|| shots.iter().find(|shot| name_key(&as_name(&shot.shot)) == name_key(&of))?.prompt.clone()).unwrap_or_default(), of));
                     let takes = |slot: &str| tool.pickup.is_some() && slot == "pickup" || tool.fields.iter().any(|field| graph::slot_field_key(&field.field) == slot);
-                    match said_to_follow(&now, follows, source.as_ref().map(|(words, of, span)| (words.as_str(), of.as_str(), *span)), takes) {
+                    match said_to_follow(&now, follows, source.as_ref().map(|(words, of)| (words.as_str(), of.as_str())), takes) {
                         Ok(words_now) if words_now != now => drop(block.insert(words.field.clone(), words_now.into())),
                         Ok(_) => {}
                         Err(why) => notes.push(format!("{name}: {why}")),

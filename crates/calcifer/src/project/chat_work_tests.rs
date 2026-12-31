@@ -2335,25 +2335,25 @@ fn a_shot_says_how_it_follows() {
         let shots = json!([
             made("Quay", "<shot_1> stands on a quay.", json!({"about": "She waits"})),
             made("Walk", "summary:\nShe walks on.", json!({"follows": "goes_on", "seconds": 15})),
-            made("Face", "Her face.", json!({"follows": "from_frame", "after": "Quay:2s"})),
+            made("Face", "Her face.", json!({"follows": "last_picture", "after": "Quay"})),
             made("Back", "<shot_1> from behind.", json!({"follows": "same_place", "after": "Quay"})),
             made("Lost", "A quay.", json!({"follows": "same_place", "after": "Quay"})),
             made("Roof", "A roof.", json!({"follows": "new_place"})),
         ]);
-        let again = json!([{"shot": "Walk", "follows": "from_frame"}, {"shot": "Roof", "follows": "goes_on", "after": "Nobody"}]);
-        let turned = json!([{"shot": "Walk", "follows": "from_frame"}]);
+        let again = json!([{"shot": "Walk", "follows": "last_picture"}, {"shot": "Roof", "follows": "goes_on", "after": "Nobody"}]);
+        let turned = json!([{"shot": "Walk", "follows": "last_picture"}]);
         let plan = |shots: &Value| ("plan_timeline", json!({"name": "Storm", "shots": shots}));
         let did = chat.does("A film", &[plan(&shots), plan(&again), plan(&turned), ("read_box", json!({"name": "Storm"})), ("read_guide", json!({"name": "film"})), ("read_guide", json!({"name": "nobody"}))]).await;
         let read: Value = serde_json::from_str(&did[0].output).unwrap();
         assert_eq!(read["chain"], json!([
-            "Quay: the first, shows <shot_1>", "Walk: goes on from Quay", "Face: begins on a picture of Quay, nothing from the shots before", "Back: a cut, <shot_1> as before",
+            "Quay: the first, shows <shot_1>", "Walk: goes on from Quay", "Face: begins on the last picture of Quay, nothing from the shots before", "Back: a cut, <shot_1> as before",
             "Lost: a cut, nothing from the shots before", "Roof: a cut, nothing from the shots before",
         ]), "{read}");
         assert!(read["notes"].to_string().contains("Lost: it names no box that Quay names too") && read["notes"].to_string().contains("Walk is 14 s"), "{read}");
-        assert_eq!((chat.field("Face", "prompt"), chat.field("Quay", "description")), (json!("<first-frame:Quay:2s>\nHer face."), json!("She waits")));
+        assert_eq!((chat.field("Face", "prompt"), chat.field("Quay", "description")), (json!("<first-frame:Quay:last>\nHer face."), json!("She waits")));
         assert!(did[1].failed && did[1].output.contains("no other shot called Nobody"), "{did:?}");
         assert_eq!(chat.field("Walk", "prompt"), "<first-frame:Quay:last>\nsummary:\nShe walks on.");
-        assert!(did[3].output.contains("Walk: begins on a picture of Quay") && did[4].output.contains("subject_definitions") && did[5].failed, "{did:?}");
+        assert!(did[3].output.contains("Walk: begins on the last picture of Quay") && did[4].output.contains("subject_definitions") && did[5].failed, "{did:?}");
         chat.api.down().await.unwrap();
     });
 }
