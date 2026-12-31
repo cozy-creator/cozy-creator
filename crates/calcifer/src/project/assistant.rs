@@ -42,7 +42,7 @@ const GONE: &str = " is gone";
 /// What it's told first, in place of a chat box's `functions::HERE` and `ABLE`. The same from one message to the next, so that what's saved of the
 /// conversation still fits.
 pub(super) const HERE: &str = "You are the assistant of a project in Cozy Creator, a program that makes pictures, videos, sound and words with AI models. The project is a canvas of boxes, each with a name. One that makes something has a tool, a prompt, and takes: what it made so far. In a prompt, <name> stands for what the box of that name shows.";
-pub(super) const ABLE: &str = "Do what the person wants with your functions. They name a box in words of their own: find it in the list, read it, then change it. Answer a question without changing anything. Write a prompt in one to four plain sentences that say everything, as the model that draws sees nothing of this talk. Render a box once it says what they want, unless they want to see it first. Answer briefly, in their language.";
+pub(super) const ABLE: &str = "Do what the person wants with your functions. They name a box in words of their own: find it in the list, read it, then change it. Answer a question without changing anything. Write a prompt in one to four plain sentences that say everything, as the model that draws sees nothing of this talk. Render a box once it says what they want, unless they want to see it first. If they write while you're at work, answer or do that, then go on with the job, unless it changes or ends it. Answer briefly, in their language.";
 
 fn found(written: &Written) -> Option<&Boxed> {
     written.boxes.iter().find(|held| held.id == ID)
@@ -193,17 +193,21 @@ pub(super) fn looking(folder: &Folder, at: &LookedAt) -> Result<String, Error> {
     Ok(format!("[As they write this, the person {}. \"This\" and \"it\" most likely mean that.]", said.join(" and ")))
 }
 
-/// Whether chat `name` may start `more` takes for the message that answer `answer` belongs to without asking: it's the assistant's, a machine is
-/// ready, and with those it has started for it they aren't too many.
-pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &str, more: usize) -> Result<bool, Error> {
+/// Whether chat `name` may start `takes`, of each box, for the message that answer `answer` belongs to without asking: it's the assistant's, a machine is
+/// ready, and with those it has started for it they aren't many. The shots of a film don't count: whoever wants the film wants them.
+pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &str, takes: &BTreeMap<String, u32>) -> Result<bool, Error> {
     if !is(&project.folder, name)? {
         return Ok(false);
     }
+    let written = project.folder.written()?;
+    let counts = |name: &str| super::timeline_plan::films_of(&written, name).is_empty();
+    let more: usize = takes.iter().filter(|(name, _)| counts(name)).map(|(_, n)| *n as usize).sum();
     let few = project.folder.reading_lock(|lock| {
         let Some(line) = lock.asset(name).and_then(|held| Some(chat::line(held, held.by_id(answer)?).0)) else { return false };
         let Some(asked) = line.iter().position(|(_, turn)| turn.asks()) else { return false };
-        let started: usize = line[..=asked].iter().flat_map(|(_, turn)| turn.did.values()).flat_map(|did: &Did| &did.made).map(|made| made.takes.len()).sum();
-        started + more <= UNASKED
+        let made = line[..=asked].iter().flat_map(|(_, turn)| turn.did.values()).flat_map(|did: &Did| &did.made);
+        let started: usize = made.filter(|made| counts(&made.name)).map(|made| made.takes.len()).sum();
+        more == 0 || started + more <= UNASKED
     })?;
     Ok(few && super::director_loop::ready_machine(api, project, &[])?.name.is_some())
 }

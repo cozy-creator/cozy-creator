@@ -647,6 +647,9 @@ pub struct WorkNow {
     /// It waits for a render they agreed to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renders: bool,
+    /// Its chat went on without a word on what it asks, which stays open and holds nothing up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
 }
 
 /// What a call of a chat's would do once its person agrees (`Function::asks`).

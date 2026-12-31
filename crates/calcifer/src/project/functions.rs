@@ -387,6 +387,19 @@ pub(super) fn meant(name: &str, arguments: &Value) -> String {
     function(name).map_or("do that", |function| function.does).replace("{}", named.unwrap_or("a box"))
 }
 
+/// What a model reads of call `name` that wasn't begun, as its person wrote instead (cl-1946): what is still open, by name.
+pub(super) fn left_open(name: &str, arguments: &str) -> String {
+    let args = object(&Value::String(arguments.to_owned())).unwrap_or_default();
+    let names: Vec<String> = args.get("names").and_then(Value::as_array).into_iter().flatten().chain(args.get("name")).filter_map(Value::as_str).map(|name| format!("<{}>", plainly(name))).collect();
+    let open = match (name, names.as_slice()) {
+        (_, []) => "This wasn't begun".to_owned(),
+        ("render", [one]) => format!("The render of {one} wasn't begun"),
+        ("render", _) => format!("The renders of {} weren't begun", names.join(", ")),
+        _ => format!("This wasn't begun for {}", names.join(", ")),
+    };
+    format!("Not done: the person wrote instead. {open}: call this again if it still stands.")
+}
+
 /// What a model reads of call `name` that failed by `error`: first that nothing came of it, if it was to change something.
 pub(super) fn failed(name: &str, error: &Error) -> String {
     match name {
