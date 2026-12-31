@@ -3259,6 +3259,7 @@ mod tests {
             ("_/ideogram-4-6", "generate"),
             ("_/ideogram-4-6", "image"),
             ("_/ltx-2.5", "generate"),
+            ("_/sam3", "segment"),
         ] {
             assert!(
                 host.registry().operations().get(pkg, op).is_some(),

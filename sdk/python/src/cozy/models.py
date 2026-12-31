@@ -1802,6 +1802,8 @@ class Sam3SegmentRequest(TypedDict, total=False):
     images: Sequence[MediaInput]
     what: Sequence[str]
     threshold: float
+    most: int
+    outlines: bool
 
 
 class Seedvr2QuantizeRequest(TypedDict, total=False):

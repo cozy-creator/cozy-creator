@@ -1476,6 +1476,10 @@ export interface Sam3SegmentRequest {
   what: string[];
   /** How sure it has to be. */
   threshold?: number;
+  /** The most things of each name in each picture, the surest first. */
+  most?: number;
+  /** Without them it only says where things are, and is faster. */
+  outlines?: boolean;
 }
 
 /** Request payload for `seedvr2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
