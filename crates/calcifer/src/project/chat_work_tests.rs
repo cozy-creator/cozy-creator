@@ -879,35 +879,183 @@ fn a_render_is_a_persons_to_agree_to() {
     });
 }
 
-/// A message in line is no yes, and no no: it waits until its person has decided and the chat has gone on from that, and goes on from there
-/// then.
+/// A message put in line after turn `after`, `text`: its take.
+async fn lines(chat: &Chat, text: &str, after: &str) -> String {
+    lines_with(chat, text, after, json!([])).await
+}
+
+/// The same, with what calls `returned`.
+async fn lines_with(chat: &Chat, text: &str, after: &str, returned: Value) -> String {
+    let take = super::new_key();
+    let (status, line) = chat.asks(reqwest::Method::POST, "assets/chat/messages", json!({"take": take, "text": text, "after": after, "returned": returned, "on": ["rental"]})).await;
+    assert_eq!((status, &line[0]["held"]), (202, &Value::Null), "{line}");
+    take
+}
+
+/// What goes on from answer `after`, asked or sent: each by its take, with whether a person asked it.
+fn follows(chat: &Chat, after: &str) -> Vec<(String, bool)> {
+    let walk = chat.project.folder.walk_now().unwrap();
+    let asked = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((&take.key, take.chat.as_ref()?))).filter(|(_, next)| next.after.as_deref() == Some(after)).map(|(key, next)| (key.clone(), next.asks));
+    let sent = walk.pending.iter().filter_map(|(key, pending)| Some((pending.job_of(key), pending.version.turn.as_ref()?))).filter(|(_, turn)| turn.after.as_deref() == Some(after)).map(|(key, turn)| (key.to_owned(), turn.asks()));
+    asked.chain(sent).collect()
+}
+
+/// The turn of the message with take `take`, once it's sent.
+async fn read(chat: &Chat, take: &str) -> Turn {
+    let sent = |chat: &Chat| chat.project.folder.walk_now().unwrap().pending.iter().find(|(key, pending)| pending.job_of(key) == take).and_then(|(_, pending)| pending.version.turn.clone());
+    chat.till(|chat| sent(chat).is_some()).await;
+    sent(chat).unwrap()
+}
+
+/// What a person writes during the work is read between two steps of it (cl-1946): a render that's on its way is waited for, and what they wrote is
+/// asked in place of the chat's own next step, which goes on with the work by it.
 #[test]
-fn a_message_in_line_is_never_a_yes() {
+fn a_message_is_read_as_the_render_that_runs_is_over() {
     deep(async {
         let mut chat = Chat::new().await;
-        let answer = chat.answers("Render it", &[("render", json!({"names": ["shot_1"]}))]);
+        let answer = chat.answers("Make the first one night", &[("write_box", json!({"name": "shot_1", "fields": {"prompt": "A fox at night"}})), ("render", json!({"names": ["shot_1"]})), ("read_box", json!({"name": "shot_1"}))]);
         chat.till(|chat| chat.asked().is_some()).await;
-        let take = "project-000000000000000000000000000000aa";
-        let (status, line) = chat.asks(reqwest::Method::POST, "assets/chat/messages", json!({"take": take, "text": "Yes, please", "after": answer, "on": ["rental"]})).await;
-        assert_eq!((status, &line[0]["text"], &line[0]["held"]), (202, &json!("Yes, please"), &Value::Null), "{line}");
-        let in_line = |chat: &Chat| chat.project.folder.walk_now().unwrap().walk.messages.len();
-        chat_line::go_on(&chat.api, &chat.project);
+        assert_eq!(chat.says(json!({"say": "agree", "answer": answer, "asked": chat.asked().unwrap()})).await.0, 200);
+        chat.till(|chat| chat.work().iter().any(|work| work.renders)).await;
+        let take = lines(&chat, "The second one too", &answer).await;
+        let later = lines(&chat, "And add stars", &answer).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(chat.asked().is_some() && in_line(&chat) == 1 && !chat.went_on(&answer));
+        assert_eq!((follows(&chat, &answer), chat.project.folder.walk_now().unwrap().walk.messages.len()), (vec![], 2), "the render goes on");
 
-        assert_eq!(chat.says(json!({"say": "refuse", "answer": answer, "call": "call_0"})).await.0, 200);
-        chat.till(|chat| chat.went_on(&answer)).await;
-        assert_eq!(in_line(&chat), 1);
-        // Its run is its machine's, which is none here: the chat's own next answer lands by hand.
-        let going = chat.project.folder.walk_now().unwrap();
-        let of_itself: Vec<String> = going.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| take.key.clone()).chain(going.pending.iter().map(|(key, pending)| pending.job_of(key).to_owned())).collect();
-        chat.project.folder.update_walk(|walk| { walk.walk.asks.clear(); walk.pending.clear(); }).unwrap();
-        assert!(!of_itself.is_empty());
-        let next = chat.says_words("All right, I won't.");
-        chat_line::go_on(&chat.api, &chat.project);
-        chat.till(|chat| in_line(chat) == 0 && chat.went_on(&next)).await;
-        let walk = chat.project.folder.walk_now().unwrap();
-        assert!(walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|asked| asked.key == take) || walk.pending.iter().any(|(key, pending)| pending.job_of(key) == take));
+        let _ = chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_1"]})).await;
+        let turn = read(&chat, &take).await;
+        assert_eq!((turn.words(), turn.after.as_deref()), ("The second one too", Some(&*answer)));
+        assert_eq!((follows(&chat, &answer), chat.work()), (vec![(take.clone(), true)], vec![]), "asked once, and nothing by itself");
+        let was = chat.turn(&answer);
+        assert!(was.ended.is_empty() && was.undone().is_none() && !was.did["call_0"].failed && !was.did["call_2"].failed, "what's done at once was done: {:?}", was.did);
+        let line = chat.project.folder.walk_now().unwrap().walk.messages;
+        assert_eq!(line.iter().map(|message| (&*message.key, message.after.as_deref())).collect::<Vec<_>>(), [(&*later, Some(&*take))], "the next one waits for the next step");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// The questions chat `chat` has open, by their answers: what each would make.
+fn open_asks(chat: &Chat) -> Vec<(String, WorkAsks)> {
+    chat.work().into_iter().filter(|work| work.open).map(|work| (work.answer, work.asks.unwrap())).collect()
+}
+
+/// A question holds nothing up (cl-1946): what its person writes instead is read at once, and the question stays, each by itself, until it's answered.
+#[test]
+fn a_question_stays_open_as_the_talk_goes_on() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let render = |name: &str| [("render", json!({"names": [name]}))];
+        let first = chat.answers("Render it", &render("shot_1"));
+        chat.till(|chat| chat.asked().is_some()).await;
+        let take = lines(&chat, "What's the weather like?", &first).await;
+        assert_eq!(read(&chat, &take).await.words(), "What's the weather like?");
+        let shown = open_asks(&chat);
+        assert_eq!(shown.iter().map(|(answer, asks)| (&**answer, &*asks.what)).collect::<Vec<_>>(), [(&*first, "render shot_1")]);
+        let did = chat.turn(&first).did["call_0"].clone();
+        assert!(!did.failed && did.output == "The person was asked and hasn't answered yet: render shot_1.", "{did:?}");
+        let settle = |chat: &Chat| chat.project.folder.update_walk(|walk| { walk.walk.asks.clear(); walk.pending.clear(); }).unwrap();
+        settle(&chat);
+
+        // Another beside it, and a no to that one alone.
+        let second = chat.answers("And the other", &render("shot_2"));
+        chat.till(|chat| chat.work().iter().any(|work| !work.open && work.asks.is_some())).await;
+        let take = lines(&chat, "Later", &second).await;
+        read(&chat, &take).await;
+        settle(&chat);
+        assert_eq!(open_asks(&chat).iter().map(|(answer, _)| &**answer).collect::<Vec<_>>(), [&*first, &*second]);
+        assert_eq!(chat.says(json!({"say": "refuse", "answer": second, "call": "call_0"})).await.0, 200);
+        assert_eq!((open_asks(&chat).len(), chat.turn(&second).did["call_0"].refused.clone()), (1, vec!["shot_2".to_owned()]));
+
+        // Its box says something else by now: a yes shows what would be made, and the next one makes it.
+        chat.edits("shot_1", json!({"fields": {"prompt": "A fox at night"}})).await;
+        let going = |chat: &Chat| chat.project.folder.walk_now().unwrap().walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| take.asset == "shot_1").count() + chat.project.folder.walk_now().unwrap().pending.values().filter(|pending| pending.asset == "shot_1").count();
+        let yes = json!({"say": "agree", "answer": first, "asked": shown[0].1, "on": ["rental"]});
+        let (status, now) = chat.says(yes.clone()).await;
+        assert_eq!((status, &now[0]["open"], going(&chat)), (200, &json!(true), 0), "{now}");
+        assert_eq!(chat.says(yes.clone()).await.0, 200);
+        chat.till(|chat| going(chat) == 1).await;
+        let did = chat.turn(&first).did["call_0"].clone();
+        assert_eq!((&*did.said, did.made[0].takes.len(), open_asks(&chat).len()), ("Rendering shot_1", 1, 0));
+        assert_eq!(chat.says(yes).await.0, 409, "that's settled");
+        assert!(chat.work().is_empty(), "the chat waits for nothing there");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// What it asks or renders anew makes its earlier question about the same box needless, and a restart keeps the others.
+#[test]
+fn a_newer_question_takes_the_place_of_an_open_one() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        for (n, name) in [(1, "shot_1"), (2, "shot_2")] {
+            let answer = chat.answers("Render it", &[("render", json!({"names": [name]}))]);
+            chat.till(|chat| chat.work().iter().any(|work| !work.open && work.asks.is_some())).await;
+            read(&chat, &lines(&chat, "Something else", &answer).await).await;
+            chat.project.folder.update_walk(|walk| { walk.walk.asks.clear(); walk.pending.clear(); }).unwrap();
+            assert_eq!(open_asks(&chat).len(), n);
+        }
+        chat.answers("The first one twice", &[("render", json!({"names": ["shot_1"], "takes": 2}))]);
+        chat.till(|chat| chat.work().iter().any(|work| !work.open && work.asks.is_some())).await;
+        assert_eq!(open_asks(&chat).iter().map(|(_, asks)| &*asks.what).collect::<Vec<_>>(), ["render shot_2"]);
+
+        let Chat { root, api, http, .. } = chat;
+        api.down().await.unwrap();
+        let chat = opened(root, http).await;
+        assert_eq!(open_asks(&chat).len(), 1);
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Written while the model still answers, it's read once what that answer does at once is done. A render that hasn't begun isn't begun.
+#[test]
+fn a_message_during_the_work_is_never_a_yes() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let early = super::new_key();
+        let message = chat_line::Message { key: early.clone(), of: chat.project.folder.reading_boxes(|written| super::unseen::id_of(written.get("chat").unwrap()).to_owned()).unwrap(), text: "Without the fox".into(),
+            pasted: vec![], after: Some(id_of(1)), returned: vec![], target: chat_line::target(&chat.api, vec![On::Machine("rental".into())]).unwrap(), at: None, goes: chat_line::Goes::Next, failure: None };
+        let project = chat.project.clone();
+        let answer = project.folder.act(|| {
+            project.folder.update_walk(|walk| walk.walk.messages.push(message.clone()))?;
+            Ok(chat.answers("The second one at night", &[("write_box", json!({"name": "shot_2", "fields": {"prompt": "The fox sleeps at night"}})), ("render", json!({"names": ["shot_2"]}))]))
+        }).unwrap();
+        // It was looked for before that was written.
+        chat_work::go_on(&chat.api, &chat.project);
+        assert_eq!(read(&chat, &early).await.after, Some(answer.clone()));
+        assert_eq!((chat.field("shot_2", "prompt"), follows(&chat, &answer)), (json!("The fox sleeps at night"), vec![(early, true)]));
+        let did = chat.turn(&answer).did["call_1"].clone();
+        assert!(did.failed && did.made.is_empty(), "{did:?}");
+        assert_eq!(did.output, "Not done: the person wrote instead. The render of <shot_2> wasn't begun: call this again if it still stands.");
+        assert!(open_asks(&chat).is_empty(), "nobody was asked");
+        assert_eq!(functions::left_open("render", r#"{"names": ["Rain", "<Fog>", "Snow", "Sun"], "takes": 2}"#), "Not done: the person wrote instead. The renders of <Rain>, <Fog>, <Snow>, <Sun> weren't begun: call this again if it still stands.");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// The work goes on by itself past a message that can't be asked, and past one taken back.
+#[test]
+fn the_work_goes_on_without_a_message_that_is_held_or_taken_back() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let renders = [("render", json!({"names": ["shot_1"]}))];
+        // A call it never made can't have returned anything.
+        let wrong = json!([{"call": "call_9", "output": "Done"}]);
+        for (text, back) in [("It's done", false), ("And stars", true)] {
+            let answer = chat.answers("Render it", &renders);
+            chat.till(|chat| chat.asked().is_some()).await;
+            assert_eq!(chat.says(json!({"say": "agree", "answer": answer, "asked": chat.asked().unwrap()})).await.0, 200);
+            chat.till(|chat| chat.work().iter().any(|work| work.renders)).await;
+            let take = lines_with(&chat, text, &answer, if back { json!([]) } else { wrong.clone() }).await;
+            if back {
+                assert_eq!(chat.asks(reqwest::Method::POST, "cancel", json!({"takes": [take]})).await.0, 200);
+            }
+            let _ = chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_1"]})).await;
+            chat.till(|chat| !follows(chat, &answer).is_empty()).await;
+            assert!(follows(&chat, &answer).iter().all(|(of, asks)| *of != take && !asks), "{text}");
+            let line = chat.project.folder.walk_now().unwrap().walk.messages;
+            assert_eq!(line.iter().map(|message| message.failure.is_some()).collect::<Vec<_>>(), if back { vec![] } else { vec![true] }, "{text}");
+            chat.project.folder.update_walk(|walk| { walk.walk.asks.clear(); walk.pending.clear(); walk.walk.messages.clear(); }).unwrap();
+        }
         chat.api.down().await.unwrap();
     });
 }
@@ -1296,6 +1444,18 @@ fn an_apps_functions_wait_for_it() {
         chat.till(|chat| chat.work().is_empty()).await;
         assert_eq!(chat.field("after", "text"), "Rain");
         assert!(!chat.turn(&id_of(1)).did.contains_key("call_0") && !chat.went_on(&id_of(1)));
+
+        // A message in line waits for that too, and holds up nothing of Cozy's meanwhile.
+        let project = chat.project.clone();
+        let message = chat_line::Message { key: super::new_key(), of: project.folder.reading_boxes(|written| super::unseen::id_of(written.get("chat").unwrap()).to_owned()).unwrap(), text: "And snow".into(),
+            pasted: vec![], after: Some(id_of(2)), returned: vec![], target: chat_line::target(&chat.api, vec![On::Machine("rental".into())]).unwrap(), at: None, goes: chat_line::Goes::Next, failure: None };
+        let answer = project.folder.act(|| {
+            project.folder.update_walk(|walk| walk.walk.messages.push(message.clone()))?;
+            Ok(chat.answers("And render it", &[("weather", json!({"city": "Oslo"})), ("render", json!({"names": ["shot_1"]}))]))
+        }).unwrap();
+        chat_work::go_on(&chat.api, &chat.project);
+        chat.till(|chat| chat.asked().is_some()).await;
+        assert_eq!((follows(&chat, &answer), project.folder.walk_now().unwrap().walk.messages.len()), (vec![], 1));
         chat.api.down().await.unwrap();
     });
 }
@@ -2096,8 +2256,19 @@ fn the_assistant_writes_and_renders_without_asking_back() {
         let named: Vec<_> = stopped.did.values().filter(|did| did.said == "Stopped rendering").flat_map(|did| &did.made).map(|made| (&*made.name, made.takes.len())).collect();
         assert_eq!((named, &*stopped.ended), (vec![("shot_1", 1)], "You stopped it."));
 
+        // More than four wait for a yes. The shots of a film don't count.
+        let unasked = |chat: &Chat, answer: u8, takes: &[(&str, u32)]| {
+            let of = takes.iter().map(|(name, _)| (chat.project.folder.written().unwrap().get(name).unwrap().id.clone(), (*name).to_owned())).collect();
+            let wants = functions::Wants { takes: takes.iter().map(|(name, n)| ((*name).to_owned(), *n)).collect(), of, ..Default::default() };
+            super::assistant::unasked(&chat.api, &chat.project, "assistant", &id_of(answer), &wants).unwrap()
+        };
         chat.answers_after(None, "Five more", &[render(5)]);
         chat.till(|chat| chat.asked().is_some()).await;
+        let three = |n: u32| [("shot_1", n), ("shot_2", n)];
+        assert!(unasked(&chat, 2, &three(2)) && !unasked(&chat, 2, &three(3)));
+        make(&chat.api, &chat.project, json!({"name": "film", "exact": true, "kind": "video", "tool": "cozy/edit", "fields": {"tracks": [{"clips": [{"clip": "<shot_2>"}]}]}})).await;
+        assert!(unasked(&chat, 2, &[("shot_2", 5)]) && !unasked(&chat, 2, &[("shot_2", 1), ("shot_1", 5)]));
+        chat.asks(reqwest::Method::DELETE, "assets/film", json!({})).await;
         assert_eq!(chat.asked().unwrap().what, "render shot_1 (5 takes)");
 
         // One that failed without a word is no end to go on from.
@@ -2119,10 +2290,10 @@ fn the_assistant_writes_and_renders_without_asking_back() {
     });
 }
 
-/// A film's shots are made on one yes: rendered by its Timeline's name, all that have no take yet, and one of them again without asking, also after a message
-/// in between. Another box asks. The Timeline says how far each shot is.
+/// A film's shots are made without asking, rendered by its Timeline's name: all that have no take yet. What its person has said yes to takes of doesn't ask
+/// again, also after a message in between; another box does. The Timeline says how far each shot is.
 #[test]
-fn one_yes_is_enough_for_a_film() {
+fn a_film_is_made_without_asking() {
     crate::runs::tests::packages_are_asked();
     deep(async {
         let mut chat = Chat::new().await;
@@ -2135,25 +2306,29 @@ fn one_yes_is_enough_for_a_film() {
         chat.name = "assistant";
         let shots: Vec<Value> = ["One", "Two", "Three", "Four", "Five"].map(|name| shot(name, "Rain on a quay.", 5.0)).into();
         chat.answers_after(None, "A film of the rain", &[("plan_timeline", json!({"name": "Storm", "shots": shots})), ("render", json!({"names": ["Storm"]}))]);
-        chat.till(|chat| chat.asked().is_some()).await;
-        assert_eq!(chat.asked().unwrap().what, "render Five, Four, One, Three and Two");
+        chat.till(|chat| chat.work().iter().any(|work| work.renders)).await;
+        assert!(chat.asked().is_none());
 
-        // They say yes, and two of the takes land.
+        // Two of the takes land.
         let id = |chat: &Chat, name: &str| chat.project.folder.written().unwrap().get(name).unwrap().id.clone();
-        let made: Vec<_> = ["One", "Two", "Three", "Four", "Five"].map(|name| api::calcifer::project::Made { box_id: id(&chat, name), name: name.into(), takes: vec![format!("take-{name}")] }).into();
-        chat.project.folder.update_lock(|lock| {
-            let turn = chat_work::turn_of(lock, "assistant", &id_of(1)).unwrap();
-            turn.did.insert("call_1".into(), Did { output: "Done.".into(), said: "Rendered".into(), made, ..Did::default() });
-        }).unwrap();
         for (name, n, failed) in [("One", 5, false), ("Two", 6, true)] {
             let failure = failed.then(|| Error::new(api::error::Kind::Unavailable, "gone", "It went dark."));
             Walk::new(&chat.api, &chat.project).record(None, name, "video", Version { id: id_of(n), number: 1, failure, text: Some("Rain on a quay.".into()), ..Default::default() }, "take", false, |_, _, _| {}).unwrap();
         }
-        let wants = |chat: &Chat, name: &str| functions::Wants { what: format!("render {name}"), takes: [(name.to_owned(), 1)].into(), of: [(id(chat, name), name.to_owned())].into() };
-        let unasked = |chat: &Chat, answer: u8, name: &str| super::assistant::unasked(&chat.api, &chat.project, "assistant", &id_of(answer), &wants(chat, name)).unwrap();
-        assert!(unasked(&chat, 1, "Two") && !unasked(&chat, 1, "shot_1"));
+        // They have said yes to five of another box.
+        let made = vec![api::calcifer::project::Made { box_id: id(&chat, "shot_1"), name: "shot_1".into(), takes: (0..5).map(|n| format!("take-{n}")).collect() }];
+        chat.project.folder.update_lock(|lock| {
+            let turn = chat_work::turn_of(lock, "assistant", &id_of(1)).unwrap();
+            turn.did.insert("call_2".into(), Did { made, ..Did::default() });
+            turn.calls.push(api::calcifer::project::Called { id: "call_2".into(), name: "render".into(), arguments: "{}".into(), own: true, did: String::new(), failed: false, made: vec![] });
+        }).unwrap();
+        let unasked = |chat: &Chat, answer: u8, name: &str, n: u32| {
+            let wants = functions::Wants { what: format!("render {name}"), takes: [(name.to_owned(), n)].into(), of: [(id(chat, name), name.to_owned())].into() };
+            super::assistant::unasked(&chat.api, &chat.project, "assistant", &id_of(answer), &wants).unwrap()
+        };
+        assert!(unasked(&chat, 1, "Two", 1) && unasked(&chat, 1, "shot_1", 1) && !unasked(&chat, 1, "shot_2", 1));
         chat.project.folder.update_lock(|lock| lock.asset_mut("assistant", "text").list(super::chat_tests::turn(9, 9, Some(1), "Make it darker"))).unwrap();
-        assert!(unasked(&chat, 9, "Two"), "a message in between is no end of it");
+        assert!(unasked(&chat, 9, "shot_1", 5) && !unasked(&chat, 9, "shot_2", 5), "a message in between is no end of it");
 
         chat.edits("One", json!({"fields": {"prompt": "Snow on a quay."}})).await;
         let (film, _) = super::timeline_plan::state(&chat.project.folder, "Storm").unwrap().unwrap();

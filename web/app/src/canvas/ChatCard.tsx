@@ -219,6 +219,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                 name={name}
                 message={message}
                 first={message === inLine[0]}
+                renders={Boolean(work?.renders)}
                 onSend={() => {
                   doing.current++
                   atEnd.current = true
@@ -257,7 +258,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             onSave={() => void store.save(name)}
             onSubmit={send}
           />
-          {(!stops || ready) && <button type="button" className="run chat-send" aria-label="Send" title={behind ? "Send once this is done (Enter)" : "Send (Enter)"} disabled={!ready} onClick={send}><Icon name="play" />Send</button>}
+          {(!stops || ready) && <button type="button" className="run chat-send" aria-label="Send" title="Send (Enter)" disabled={!ready} onClick={send}><Icon name="play" />Send</button>}
           {stops && (
             <button type="button" className="run chat-send" aria-label="Stop" title="Stop" disabled={live ? stopping : talk.ending === (work?.answer ?? saying)} onClick={() => {
                 if (live) return store.stopAsking(name, live)

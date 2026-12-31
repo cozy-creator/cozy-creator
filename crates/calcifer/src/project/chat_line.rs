@@ -1,5 +1,5 @@
 //! What a person writes while their chat still answers (cl-1743): messages in line, each asked by itself once the answer before it is
-//! done. They're in the walk's record (`Owed::messages`), so no page need be open, and a restart goes on with them. Only a message's words
+//! there and what that called for is over, or between two steps of that (cl-1946, `chat_work::between`). They're in the walk's record (`Owed::messages`), so no page need be open, and a restart goes on with them. Only a message's words
 //! are kept: what they mention is read as it's asked, as of one sent then. The write that asks it takes it out of the line, so it's asked
 //! once, and never lost between the two.
 //!
@@ -31,7 +31,7 @@ use super::{
     PLAN_CHANGED, Project, Terms, Walk,
     apply::RACED,
     begin, chat,
-    chat_work::{Working, runs},
+    chat_work::{self, Working, runs},
     folder::{Ask, Lock, Target, WalkFile},
     graph, jobs::Told, keep_job, keyed, new_key, planned, takes_held, unseen, vault, written,
 };
@@ -71,7 +71,7 @@ pub(crate) struct Message {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Goes {
-    /// Once the turn before it is answered, and all that answer called for is done.
+    /// Once the turn before it is answered, and its work is over or between two steps.
     #[default]
     Next,
     /// Once its person says so.
@@ -180,7 +180,7 @@ pub(super) fn going(lock: &Lock, id: &str) -> bool {
 /// None: it opens a conversation.
 fn before(lock: &Lock, name: &str, message: &Message) -> Option<Before> {
     let at = come_to(lock, name, message.after.as_deref()?, message.goes == Goes::Now);
-    if going(lock, &at) {
+    if going(lock, &at) && !chat_work::between(lock, &at) {
         return Some(Before::Going);
     }
     let Some(version) = lock.asset(name).and_then(|held| held.by_id(&at)) else { return Some(Before::Over(None)) };
@@ -191,6 +191,21 @@ fn before(lock: &Lock, name: &str, message: &Message) -> Option<Before> {
     }
     let over = version.is_failed() || version.stopped() || turn.is_none_or(|turn| !turn.ended.is_empty());
     Some(if over { Before::Over(Some(version.number)) } else { Before::Done(version.number) })
+}
+
+/// Whether a message is asked now that goes on from answer `answer`, whose work is between two steps.
+pub(super) fn reads(project: &Project, answer: &str) -> Result<bool, Error> {
+    let lock = project.folder.lock()?;
+    if lock.walk.messages.is_empty() || !chat_work::between(&lock, answer) {
+        return Ok(false);
+    }
+    for message in lock.walk.messages.iter().filter(|message| message.goes != Goes::Held) {
+        let (Some(name), Some(after)) = (called(project, &message.of)?, &message.after) else { continue };
+        if come_to(&lock, &name, after, message.goes == Goes::Now) == answer {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The name box `of` has now.
@@ -224,6 +239,11 @@ async fn drive(api: Arc<Api>, project: Arc<Project>, key: String, mut working: W
         }
         walk.taken();
         if working.over() {
+            // Held or taken back, it's nothing that the work before it waits for.
+            let waits = project.folder.walk_now().is_ok_and(|walk| walk.walk.messages.iter().any(|message| message.key == key && message.goes != Goes::Held));
+            if !waits {
+                chat_work::go_on(&api, &project);
+            }
             return;
         }
     }

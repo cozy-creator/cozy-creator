@@ -5534,7 +5534,11 @@ asks?: WorkAsks | null,
 /**
  * It waits for a render they agreed to.
  */
-renders?: boolean, };
+renders?: boolean,
+/**
+ * Its chat went on without a word on what it asks, which stays open and holds nothing up.
+ */
+open?: boolean, };
 
 /**
  * `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as its calls are done, answered with what it's doing

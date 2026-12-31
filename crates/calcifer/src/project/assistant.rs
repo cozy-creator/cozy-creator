@@ -36,7 +36,7 @@ const UNASKED: usize = 4;
 /// What it's told first, in place of a chat box's `functions::HERE` and `ABLE`. The same from one message to the next, so that what's saved of the
 /// conversation still fits.
 pub(super) const HERE: &str = "You are the assistant of a project in Cozy Creator, a program that makes pictures, videos, sound and words with AI models. The project is a canvas of boxes, each with a name. One that makes something has a tool, a prompt, and takes: what it made so far. In a prompt, <name> stands for what the box of that name shows.";
-pub(super) const ABLE: &str = "Do what the person wants with your functions. They name a box in words of their own: find it, read it, then change it. If you can't tell what they mean, ask one short question. If they say no to something, stop there: tell them in a sentence what you'd have done, and don't ask for it again. Answer a question without changing anything. Write a prompt that says everything, as the model that draws sees nothing of this talk. Render a box once it says what they want, unless they want to see it first. Go on until what they asked for is done, and do no more than that. Look at what you made: if something isn't as asked, say in a sentence what and how you'd mend it, and offer to make it anew. Make it anew by yourself only if it failed, or if they've asked you to go on until it's right. Answer briefly, in their language.";
+pub(super) const ABLE: &str = "Do what the person wants with your functions. They name a box in words of their own: find it, read it, then change it. If you can't tell what they mean, ask one short question. If they say no to something, stop there: tell them in a sentence what you'd have done, and don't ask for it again. Answer a question without changing anything. Write a prompt that says everything, as the model that draws sees nothing of this talk. Render a box once it says what they want, unless they want to see it first. If they write while you're at work, answer or do that, then go on with the job, unless it changes or ends it. Go on until what they asked for is done, and do no more than that. Look at what you made: if something isn't as asked, say in a sentence what and how you'd mend it, and offer to make it anew. Make it anew by yourself only if it failed, or if they've asked you to go on until it's right. Answer briefly, in their language.";
 
 fn found(written: &Written) -> Option<&Boxed> {
     written.boxes.iter().find(|held| held.id == ID)
@@ -147,15 +147,18 @@ pub(super) fn looking(folder: &Folder, at: &LookedAt) -> Result<String, Error> {
 }
 
 /// Whether chat `name` may do the render that `wants` describes, for the message that answer `answer` belongs to, without asking: it's the assistant's, a
-/// machine is ready, and with those it has started for it they aren't too many, or its person has said yes to takes of all these boxes already.
+/// machine is ready, and with those it has started for it they aren't many, or its person has said yes to takes of all these boxes already. The shots of
+/// a film don't count: whoever wants the film wants them.
 pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &str, wants: &Wants) -> Result<bool, Error> {
     if !is(&project.folder, name)? {
         return Ok(false);
     }
+    let written = project.folder.written()?;
+    let counts = |name: &str| super::timeline_plan::films_of(&written, name).is_empty();
+    let more: usize = wants.takes.iter().filter(|(name, _)| counts(name)).map(|(_, n)| *n as usize).sum();
     let few = project.folder.reading_lock(|lock| {
         let Some(line) = lock.asset(name).and_then(|held| Some(chat::line(held, held.by_id(answer)?).0)) else { return false };
         let Some(began) = chat::began(&line) else { return false };
-        let more: usize = wants.takes.values().map(|n| *n as usize).sum();
         let (mut started, mut agreed) = (0, BTreeSet::new());
         // Oldest first: what went past the count, somebody has said yes to. That outlasts a message in between, which is counted anew.
         for (_, turn) in line[..=began].iter().rev() {
@@ -163,13 +166,14 @@ pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &st
                 started = 0;
             }
             for did in turn.own().filter_map(|call| turn.did.get(&call.id)) {
-                started += did.made.iter().map(|made| made.takes.len()).sum::<usize>();
+                let made = || did.made.iter().filter(|made| !made.takes.is_empty() && counts(&made.name));
+                started += made().map(|made| made.takes.len()).sum::<usize>();
                 if started > UNASKED {
-                    agreed.extend(did.made.iter().filter(|made| !made.takes.is_empty()).map(|made| &made.box_id));
+                    agreed.extend(made().map(|made| &made.box_id));
                 }
             }
         }
-        started + more <= UNASKED || wants.takes.keys().all(|name| wants.of.iter().any(|(id, of)| of == name && agreed.contains(id)))
+        started + more <= UNASKED || wants.takes.keys().filter(|name| counts(name)).all(|name| wants.of.iter().any(|(id, of)| of == name && agreed.contains(id)))
     })?;
     Ok(few && super::director_loop::ready_machine(api, project, &[])?.name.is_some())
 }

@@ -156,9 +156,10 @@ fn walk() -> WalkFile {
             asked: BTreeMap::from([("key-1".into(), "digest".into())]), renames: vec![("lamp".into(), BOX.into())],
             runs: BTreeMap::from([(6, Some(Coming { name: BOX.into(), id: "take-7".into(), number: 7, take: false }))]), landing: vec![landed],
             works: BTreeMap::from([
-                ("take-1".into(), work(chat_work::Waited::Yes { wants, given: json!({"box": "pier"}) })),
+                ("take-1".into(), work(chat_work::Waited::Yes { wants: wants.clone(), given: json!({"box": "pier"}) })),
                 ("take-2".into(), work(chat_work::Waited::End(started))),
             ]),
+            open: vec![chat_work::Open { answer: "take-3".into(), work: work(chat_work::Waited::Yes { wants, given: json!({"box": "pier"}) }), stood: BTreeMap::from([("box-2".into(), "\"e\"".into())]) }],
             sums: BTreeMap::from([("take-1".into(), chat_fit::Sum { name: BOX.into(), target: target() })]), messages: vec![message],
         },
         unread: vec![], anew: false,
