@@ -2410,6 +2410,9 @@ fn a_shot_says_how_it_follows() {
         let dotted = json!({"name": "Dots", "shots": [made("Pier", "A pier.", json!({"seconds": 6})), made("Pier.Night", "A pier at night.", json!({"follows": "meets", "after": "Pier.Dawn", "picture": "shot_2"}))], "film": [{"clip": "Pier"}, {"clip": "Pier.Night", "seconds": 9}]});
         assert!(!chat.does("Two piers", &[("plan_timeline", dotted)]).await[0].failed);
         assert_eq!((chat.field("Pier", "prompt"), chat.field("Pier", "duration_s").as_f64(), chat.field("Pier_Night", "duration_s").as_f64()), (json!("A pier."), Some(6.0), Some(9.0)));
+        let dusk = chat.does("At dusk", &[("plan_timeline", json!({"name": "Dots", "film": [{"clip": "Pier"}, {"clip": "Pier.Dusk", "seconds": 12}]}))]).await;
+        assert!(!dusk[0].failed && dusk[0].output.contains("leaves out Pier_Dusk"), "{dusk:?}");
+        assert_eq!(chat.field("Pier", "duration_s").as_f64(), Some(6.0));
         // Far off, it's said and what's right in the call stays.
         let short = chat.does("Two minutes", &[("plan_timeline", json!({"name": "Long", "length_s": 120, "shots": [made("Only", "A lamp.", json!({}))]}))]).await;
         assert!(!short[0].failed && short[0].output.contains("The film lasts 6.0 seconds and not 120: Only 6.0. Add shots, or make some longer."), "{short:?}");
