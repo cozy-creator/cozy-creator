@@ -216,19 +216,21 @@ impl Hubs {
     /// Adds the Hub's word to a recorded rental: its prices and times, whether its Hub answered
     /// the last listing, and what it's said as until its Hub names its host.
     pub(crate) fn describe(&self, machine: &mut Machine, asked: Option<&Ask>) {
-        let ordered = asked.and_then(|ask| RentBody::of(ask).ok()).map(|body| body.request);
+        let asked = asked.and_then(|ask| RentBody::of(ask).ok());
+        let ordered = asked.as_ref().map(|body| &body.request);
+        let ordered_label = asked.as_ref().and_then(|body| body.quote.display_name.as_deref());
         let listings = lock(&self.listings);
         let listing = listings.get(&machine.hub);
         // Signed out there, a listing kept from before says nothing of the rental now (cl-1010, #3618).
         let heard = listing.filter(|listing| !listing.signed_out);
         let rental = (machine.rental_id.as_ref()).and_then(|id| heard?.rentals.get(id));
-        machine.placeholder = placeholder(machine, rental, ordered.as_ref());
+        machine.placeholder = placeholder(machine, rental, ordered, ordered_label);
         let Some(listing) = listing else {
             return;
         };
         machine.unverified = listing.problem.is_some() || listing.signed_out;
         if let Some(rental) = rental {
-            machine.rental = Some(view(rental, ordered.map(|request| request.sku)));
+            machine.rental = Some(view(rental, ordered.map(|request| request.sku.clone()), ordered_label));
         }
     }
 
@@ -338,15 +340,25 @@ impl Machines {
     }
 
     /// `sku` as `hub`'s catalog spells it, in any case, with or without its hyphens (`RTX 4090`,
-    /// `rtx4090`); as written when the catalog has no such product, for the Hub to refuse by name.
-    pub(crate) async fn spelled_sku(&self, hub: &str, sku: &str) -> String {
+    /// `rtx4090`), plus its Hub-supplied `display_name` when present; as written with `None` when
+    /// the catalog has no such product, for the Hub to refuse by name.
+    pub(crate) async fn spelled_sku_and_name(&self, hub: &str, sku: &str) -> (String, Option<String>) {
         let plain = |text: &str| text.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
         let listed = match self.hubs.reader(hub) {
             Ok(reader) => reader.list_rental_skus().await.unwrap_or_default(),
             Err(_) => vec![],
         };
         let same = listed.into_iter().find(|listed| plain(&listed.name) == plain(sku));
-        same.map_or_else(|| sku.to_owned(), |listed| listed.name)
+        same.map_or_else(
+            || (sku.to_owned(), None),
+            |listed| (listed.name, clean_display_name(listed.display_name.as_deref())),
+        )
+    }
+
+    /// `sku` as `hub`'s catalog spells it, in any case, with or without its hyphens (`RTX 4090`,
+    /// `rtx4090`); as written when the catalog has no such product, for the Hub to refuse by name.
+    pub(crate) async fn spelled_sku(&self, hub: &str, sku: &str) -> String {
+        self.spelled_sku_and_name(hub, sku).await.0
     }
 
     /// An explicit ask for `gpus` of `sku` is honoured or refused, never widened to another card
@@ -421,8 +433,10 @@ impl Machines {
 
     /// The one rental of `gpus` of `sku` at `hub` for a render (cl-1066), as `rental_quote` quotes it, at most the price `agreed`: what
     /// the render's ask keeps, for its walk to order once the ask is committed. Nothing is ordered here.
-    pub(crate) async fn render_order(&self, hub: &str, sku: &str, gpus: Option<u32>, agreed: Agreed) -> RenderOrder {
-        RenderOrder { sku: self.spelled_sku(hub, sku).await, gpus, agreed }
+    /// Also returns the catalog's human-readable `display_name` when present, for user-facing wording.
+    pub(crate) async fn render_order(&self, hub: &str, sku: &str, gpus: Option<u32>, agreed: Agreed) -> (RenderOrder, Option<String>) {
+        let (sku, display_name) = self.spelled_sku_and_name(hub, sku).await;
+        (RenderOrder { sku, gpus, agreed }, display_name)
     }
 
     /// Render `order`'s rental under `key` (a render's walk asks it as it sends its first job: cl-1066), its machine once its Hub takes
@@ -481,10 +495,11 @@ impl Machines {
         let row = self.calcifer.machine_now(&machine).ok().flatten().filter(|row| row.kind == MachineKind::Rental && row.state == MachineState::Ended && !row.served)?;
         let why = row.reason.as_deref().filter(|why| *why != "owner_stop")?;
         let asked = self.store().rent_ask(&row.name).ok().flatten().and_then(|ask| RentBody::of(&ask).ok());
+        let display_name = asked.as_ref().and_then(|body| body.quote.display_name.clone());
         let (sku, gpus) = asked.map(|RentBody { request, .. }| (request.sku, request.accelerator_count.and_then(|count| u32::try_from(count).ok()))).unzip();
         let (sku, gpus): (Option<String>, Option<u32>) = (sku, gpus.flatten());
-        let card = sku.as_ref().map_or_else(|| "rental".to_owned(), |sku| cards(sku, gpus));
-        let why = sku.as_ref().map_or_else(|| why.to_owned(), |sku| unfilled(why, sku, gpus));
+        let card = sku.as_ref().map_or_else(|| "rental".to_owned(), |sku| cards_named(display_name.as_deref(), sku, gpus));
+        let why = sku.as_ref().map_or_else(|| why.to_owned(), |sku| unfilled(why, sku, gpus, display_name.as_deref()));
         let free = row.rental_id.as_deref().and_then(|id| self.hubs.rental(&row.hub, id)).is_some_and(|rental| rental.spend_usd_micros == 0);
         let line = format!("The new {card} didn't come up{}: {}.", if free { " and cost nothing" } else { "" }, why.trim_end_matches('.'));
         Some(::api::calcifer::project::MissedRental { line, sku, gpus })
@@ -979,8 +994,14 @@ impl Machines {
             tier: None,
         };
         let mut machine = Machine::from(&row);
-        machine.placeholder = placeholder(&machine, None, RentBody::of(ask).ok().map(|body| body.request).as_ref());
-        match RentBody::of(ask).is_ok_and(|body| body.stopped) {
+        let body = RentBody::of(ask).ok();
+        machine.placeholder = placeholder(
+            &machine,
+            None,
+            body.as_ref().map(|body| &body.request),
+            body.as_ref().and_then(|body| body.quote.display_name.as_deref()),
+        );
+        match body.is_some_and(|body| body.stopped) {
             true => {
                 machine.state = MachineState::Ending;
                 machine.ending = Some(format!("waiting for {} to answer, then ending whatever the order rented", ask.hub));
@@ -1058,10 +1079,10 @@ impl Machines {
                 }
                 ::api::calcifer::machine_set(&[On::New(sku.clone())])?;
                 let hub = run.hub.as_deref().unwrap_or_default();
-                let sku = me.spelled_sku(hub, &sku).await;
+                let (sku, display_name) = me.spelled_sku_and_name(hub, &sku).await;
                 let gpus = Some(run.spec.gpus).filter(|gpus| *gpus > 0);
                 // Until its machine is named, the run says what it rents.
-                me.calcifer.renting(&run.id, format!("renting {}", cards(&sku, gpus)));
+                me.calcifer.renting(&run.id, format!("renting {}", cards_named(display_name.as_deref(), &sku, gpus)));
                 let shape = Shape { gpus, agreed: run.agreed, ..Shape::default() };
                 let asked = me.ask_rent(&key, hub, &sku, shape, Some(run.id.clone()), false);
                 Ok(asked.await?.0)
@@ -1972,6 +1993,27 @@ impl RentBody {
     }
 }
 
+fn clean_display_name(label: Option<&str>) -> Option<String> {
+    label.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// Only fall back to the originally quoted SKU label when the rental did not fall back to a different SKU.
+fn fallback_display_name<'a>(
+    rental_sku: Option<&str>,
+    ordered_sku: Option<&str>,
+    ordered_label: Option<&'a str>,
+) -> Option<&'a str> {
+    let matches_ordered = match (
+        rental_sku.map(str::trim).filter(|s| !s.is_empty()),
+        ordered_sku.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (None, _) => true,
+        (Some(actual), Some(asked)) => actual.eq_ignore_ascii_case(asked),
+        (Some(_), None) => false,
+    };
+    matches_ordered.then_some(ordered_label).flatten()
+}
+
 fn quote_of(quote: &types::RentalQuote) -> Quote {
     let expected = &quote.expected_price;
     Quote {
@@ -1981,6 +2023,7 @@ fn quote_of(quote: &types::RentalQuote) -> Quote {
         expected_download_gb: u32::try_from(expected.download_gb).unwrap_or_default(),
         expected_total_usd_micros: expected.total_usd_micros,
         agreed: Agreed { usd_micros_per_hour: quote.price_usd_micros_per_hour },
+        display_name: clean_display_name(quote.display_name.as_deref()),
         warnings: quote.warnings.clone(),
         provider: quote.provider.clone().filter(|p| !p.is_empty()),
         datacenter: quote.datacenter.clone().filter(|d| !d.is_empty()),
@@ -2080,15 +2123,19 @@ fn ready_at(rental: &types::Rental, now: i64) -> Option<i64> {
     })
 }
 
-/// `gpus` cards `sku` as people read them, counted from two on: `RTX A4000`, `2× RTX 4090`.
-pub(crate) fn cards(sku: &str, gpus: Option<u32>) -> String {
+/// `gpus` cards `sku` as people read them, counted from two on (`RTX A4000`, `2× RTX 4090`),
+/// preferring the Hub's human-readable `display_name` when present.
+pub(crate) fn cards_named(display_name: Option<&str>, sku: &str, gpus: Option<u32>) -> String {
     let count = gpus.filter(|gpus| *gpus > 1).map(|gpus| format!("{gpus}× ")).unwrap_or_default();
-    count + &sku.replace(['-', '_'], " ").to_uppercase()
+    match clean_display_name(display_name) {
+        Some(name) => format!("{count}{name}"),
+        None => count + &sku.replace(['-', '_'], " ").to_uppercase(),
+    }
 }
 
 /// Why its Hub got none of `gpus` cards `sku` for an order, as people read it.
-fn unfilled(why: &str, sku: &str, gpus: Option<u32>) -> String {
-    let card = cards(sku, gpus);
+fn unfilled(why: &str, sku: &str, gpus: Option<u32>, display_name: Option<&str>) -> String {
+    let card = cards_named(display_name, sku, gpus);
     if !why.contains(' ') {
         return "its provider didn't get it started".to_owned();
     }
@@ -2133,7 +2180,12 @@ fn cause(rental: &types::Rental) -> String {
 /// What a rental is said as while its name is a handle (Paul 11-12: the GPU's name as soon as it has one, never the
 /// rental's id): booting or ending with the name it was ordered under, or adopted under its id, and booting on a host
 /// other than the one its name is (placed again, it's another machine). `Renting an RTX 4090…`, `Renting 2× H100…`.
-fn placeholder(machine: &Machine, rental: Option<&types::Rental>, ordered: Option<&types::RentalRequest>) -> Option<String> {
+fn placeholder(
+    machine: &Machine,
+    rental: Option<&types::Rental>,
+    ordered: Option<&types::RentalRequest>,
+    ordered_label: Option<&str>,
+) -> Option<String> {
     let handle = machine.name.starts_with(HANDLE) || machine.rental_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&machine.name));
     let elsewhere = rental.is_some_and(|rental| hub_name(rental).as_deref() != Some(machine.name.as_str()));
     let unnamed = match machine.state {
@@ -2148,10 +2200,18 @@ fn placeholder(machine: &Machine, rental: Option<&types::Rental>, ordered: Optio
         .or_else(|| ordered.map(|request| request.sku.clone()))
         .or_else(|| rental.map(|rental| rental.requested_accelerator_model.clone()))
         .filter(|sku| !sku.is_empty())?;
+    let label = clean_display_name(rental.and_then(|rental| rental.sku_display_name.as_deref()))
+        .or_else(|| {
+            clean_display_name(fallback_display_name(
+                rental.and_then(|rental| rental.sku.as_deref()),
+                ordered.map(|request| request.sku.as_str()),
+                ordered_label,
+            ))
+        });
     let gpus = (rental.map(|rental| rental.accelerator_count))
         .or_else(|| ordered.and_then(|request| request.accelerator_count))
         .unwrap_or(1);
-    let what = cards(&sku, None);
+    let what = cards_named(label.as_deref(), &sku, None);
     Some(match gpus {
         2.. => format!("Renting {gpus}× {what}…"),
         _ if what.starts_with(['A', 'E', 'F', 'H', 'I', 'L', 'M', 'N', 'O', 'R', 'S', 'X', '8']) => format!("Renting an {what}…"),
@@ -2268,10 +2328,18 @@ fn hourly(rental: &types::Rental) -> i64 {
     rental.hourly_rate_usd_micros
 }
 
-fn view(rental: &types::Rental, sku: Option<String>) -> Rental {
+fn view(rental: &types::Rental, ordered_sku: Option<String>, ordered_label: Option<&str>) -> Rental {
+    let display_name = clean_display_name(rental.sku_display_name.as_deref()).or_else(|| {
+        clean_display_name(fallback_display_name(
+            rental.sku.as_deref(),
+            ordered_sku.as_deref(),
+            ordered_label,
+        ))
+    });
     Rental {
-        sku: rental.sku.clone().filter(|s| !s.is_empty()).or(sku)
+        sku: rental.sku.clone().filter(|s| !s.is_empty()).or(ordered_sku)
             .unwrap_or_else(|| rental.requested_accelerator_model.clone()),
+        display_name,
         accelerator: rental.requested_accelerator_model.clone(),
         gpus: u32::try_from(rental.accelerator_count).unwrap_or_default(),
         usd_micros_per_hour: hourly(rental),
@@ -2888,6 +2956,7 @@ pub(crate) mod tests {
                     image: None,
                 },
                 quote: types::RentalQuote {
+                    display_name: None,
                     price_usd_micros_per_hour: 100,
                     container_disk_gb: 80,
                     expected_price: Default::default(),
@@ -3036,7 +3105,7 @@ pub(crate) mod tests {
 
     #[test]
     fn why_an_order_found_nothing_is_said_in_words() {
-        let said = |why: &str, gpus| unfilled(why, "rtx-4090", gpus);
+        let said = |why: &str, gpus| unfilled(why, "rtx-4090", gpus, None);
         assert_eq!(said("no rtx-4090 x1 is on sale from any provider", None), "no RTX 4090 is free anywhere right now");
         assert_eq!(said("every rtx-4090 x2 on sale was tried for this order: 1 had no capacity twice", Some(2)), "no 2× RTX 4090 is free anywhere right now");
         assert_eq!(
@@ -3044,6 +3113,24 @@ pub(crate) mod tests {
             "no RTX 4090 is on sale at the $1.00/h agreed; the cheapest that fits costs $1.25/h"
         );
         assert_eq!(said("boot_idle", None), "its provider didn't get it started");
+        assert_eq!(
+            unfilled("no rtx-pro-6000-standard x1 is on sale from any provider", "rtx-pro-6000-standard", Some(1), Some("RTX PRO 6000 (Standard 2×)")),
+            "no RTX PRO 6000 (Standard 2×) is free anywhere right now"
+        );
+        assert_eq!(cards_named(Some("RTX PRO 6000 (Standard 2×)"), "rtx-pro-6000-standard", Some(2)), "2× RTX PRO 6000 (Standard 2×)");
+        assert_eq!(cards_named(Some("   "), "rtx-pro-6000-standard", Some(1)), "RTX PRO 6000 STANDARD");
+        assert_eq!(
+            fallback_display_name(Some("rtx-pro-6000-standard"), Some("rtx-pro-6000-standard"), Some("RTX PRO 6000 (Standard 2×)")),
+            Some("RTX PRO 6000 (Standard 2×)")
+        );
+        assert_eq!(
+            fallback_display_name(Some("rtx-5090"), Some("rtx-pro-6000-standard"), Some("RTX PRO 6000 (Standard 2×)")),
+            None
+        );
+        assert_eq!(
+            fallback_display_name(None, Some("rtx-pro-6000-standard"), Some("RTX PRO 6000 (Standard 2×)")),
+            Some("RTX PRO 6000 (Standard 2×)")
+        );
     }
 
     /// The projects are looked through before the first answer: only for a project's order, and only until it's found (cl-1549).

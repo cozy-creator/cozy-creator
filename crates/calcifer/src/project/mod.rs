@@ -1597,13 +1597,37 @@ fn original(store: &crate::store::Store, id: &str, dir: &FsPath) -> Option<crate
 /// `original`, or the project open or let go here by `id` where it is now, which the index may have let go or not have followed: its name and folder.
 /// None for that project itself, moved to `dir`: what lies where it was is the copy.
 fn copied_from(api: &Api, id: &str, dir: &FsPath) -> Option<(String, PathBuf)> {
-    let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
-    let let_go = || api.projects.left.lock().expect("left lock").get(id).cloned().flatten().map(|(_, to)| to);
-    let now = open.as_ref().and_then(|open| moved_to(api, open)).or_else(|| let_go().filter(|at| holds(at, id)));
+    let (open, now) = followed_to(api, id);
     if now.as_ref().is_some_and(|at| same_folder(at, dir)) { return None; }
     if let Some(known) = original(api.calcifer.store(), id, dir) { return Some((known.name, known.path)); }
     let at = now.or_else(|| open.map(|open| open.root.clone()))?;
     (!same_folder(&at, dir) && holds(&at, id)).then(|| (folder_name(&at), at))
+}
+
+/// Refused: plain project `id`, in `dir`, which the index has in another folder that can't be read now. Opened as that one it would take its
+/// place, though it may be a copy; as a copy it would lose its id, though it may be that one. Asked once `copied_from` found no original: one
+/// that's there by now couldn't be read then.
+fn sure_of_original(api: &Api, id: &str, dir: &FsPath) -> Result<(), Error> {
+    let Some(known) = api.calcifer.store().known_project(id).map_err(|e| Error::internal("calcifer_store", e.to_string()))? else { return Ok(()) };
+    let at = &known.path;
+    // The project itself, moved: what lies where it was isn't touched.
+    if same_folder(at, dir) || known.seen.is_at(dir) || followed_to(api, id).1.is_some_and(|now| same_folder(&now, dir)) { return Ok(()); }
+    let ways = match known.seen.look(at) {
+        Look::Away => "Connect its drive. If it's gone for good, remove it from the list under Projects, then open this one.",
+        Look::There if (if vault::encrypted(at) { vault::kept_in_keybag(at) } else { kept_identity(at) }).is_none_or(|(held, _)| held == id) =>
+            "Open that one first, then this one again. Only if it can't be opened any more, move its folder away to go on with this one in its place.",
+        _ => return Ok(()),
+    };
+    let said = format!("This is a copy of the project in {}, which can't be read now.", at.display());
+    Err(Error::new(Kind::Conflict, "project_copy", said).remedy(ways))
+}
+
+/// Project `id` as it's open, if it is, and where it is now if it was moved while it was at work.
+fn followed_to(api: &Api, id: &str) -> (Option<Arc<Project>>, Option<PathBuf>) {
+    let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
+    let let_go = || api.projects.left.lock().expect("left lock").get(id).cloned().flatten().map(|(_, to)| to);
+    let now = open.as_ref().and_then(|open| moved_to(api, open)).or_else(|| let_go().filter(|at| holds(at, id)));
+    (open, now)
 }
 
 /// Whether `at` leads to `dir` itself: a symlink, a second mount, its name in another case.
@@ -1688,7 +1712,10 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     }
     let (id, copy_of) = match &kept {
         Some((id, _)) => match copied_from(api, id, &logical) {
-            None => (id.clone(), None),
+            None => {
+                if !encrypted { sure_of_original(api, id, &logical)?; }
+                (id.clone(), None)
+            }
             Some(original) => (fresh_id(), Some(original)),
         },
         None => return Err(Error::new(Kind::Validation, "project_identity", format!("{} has no project id, so Cozy can't open it as a project.", dir.join(db::DB).display()))),
@@ -3507,6 +3534,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
         Some(lines.join(" ")).filter(|why| !why.is_empty())
     };
     let withs: HashMap<&str, &With> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.with.as_ref()?))).collect();
+    let drafts: HashMap<&str, &str> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.draft.as_ref()?.id.as_str()))).collect();
     let numbers: HashMap<&str, u32> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| (take.key.as_str(), take.number)).collect();
     let upscales: HashMap<&str, &str> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.upscales()?))).collect();
     let times: HashMap<&str, i64> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.created_at_ms?))).collect();
@@ -3535,6 +3563,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 after,
                 character_look,
                 with: pending.and_then(|pending| pending.take.as_ref()?.with.clone()).or_else(|| withs.get(id).map(|with| (*with).clone())),
+                draft: pending.and_then(|pending| Some(pending.take.as_ref()?.draft.as_ref()?.id.clone())).or_else(|| drafts.get(id).map(|draft| (*draft).to_owned())),
                 why: held(id),
                 summing: sums.of(id),
                 summary: pending.and_then(|pending| chat::summary(&pending.version)),
@@ -4365,8 +4394,11 @@ async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) ->
                     let said = "A render that rents a machine needs the price you agreed to.";
                     return Err(Refusal(Error::new(Kind::Usage, "quote_unagreed", said).next(format!("cozy render {names} --on {}", On::New(sku.clone())))));
                 };
-                let order = api.machines.render_order(&plan.ask.target.hub, sku, gpus, agreed).await;
-                let message = format!("Renting {} for this render: it renders there once it's up.", crate::rentals::cards(&order.sku, order.gpus));
+                let (order, display_name) = api.machines.render_order(&plan.ask.target.hub, sku, gpus, agreed).await;
+                let message = format!(
+                    "Renting {} for this render: it renders there once it's up.",
+                    crate::rentals::cards_named(display_name.as_deref(), &order.sku, order.gpus)
+                );
                 plan.lines.push(Said { level: NoteLevel::Info, message, names: vec![] });
                 plan.ask.order = Some(order);
             }
@@ -4549,6 +4581,10 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         take_with::alone(&asked).map_err(Refusal)?;
         take_with::put(&api, &project.folder, &asked.names, with, &mut written).await.map_err(Refusal)?;
     }
+    if asked.draft.is_some() && (asked.with.is_some() || question.is_some() || target_shot.is_some() || asked.character_look.is_some()) {
+        return Err(Refusal(Error::new(Kind::Usage, "draft_alone", "A draft is rendered as it is, with no other tool, question, shot or Look.")));
+    }
+    let drafted = asked.draft.as_ref().map(|draft| draft_takes::ask(&mut written, &asked.names, draft)).transpose().map_err(Refusal)?;
     let (digest, snapshot, asks) = match (question, asked.character_look.as_deref()) {
         (None, None) if target_shot.is_some() => {
             video_timeline::prepare_snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, target_shot.as_deref()).map_err(Refusal)?;
@@ -4734,6 +4770,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             chat: chat.clone(),
             character_look: asked.character_look.clone(),
             with: asked.with.clone(),
+            draft: drafted.clone(),
             video_shot: asked.video_shot.clone(),
             video_span: asked.video_span.clone(),
             // Each upscale is a run of its own, a retried one too.
@@ -4952,9 +4989,20 @@ async fn retry(
     }
     // Another tool's take of a box: with that tool again, whatever the box is made with. One canceled left no version to read it from.
     let seed = crate::runs::asked(&row, &prompt).and_then(|sent| sent.input.get("seed")?.as_u64());
-    if let Some(asked) = prompt.asked.with {
+    let named = |box_id: &str| {
         let gone = || Refusal(Error::new(Kind::NotFound, "asset_unknown", format!("The box {name} was for isn't in this project any more.")));
-        let named = project.folder.written().map_err(Refusal)?.boxes.into_iter().find(|held| held.id == asked.box_id).ok_or_else(gone)?.name;
+        Ok::<_, Refusal>(project.folder.written().map_err(Refusal)?.boxes.into_iter().find(|held| held.id == box_id).ok_or_else(gone)?.name)
+    };
+    // Its own draft's again, whatever the box says. Is that gone, with what it said.
+    if let Some(asked) = prompt.asked.draft {
+        let named = named(&asked.box_id)?;
+        let there = project.folder.reading_boxes(|written| written.get(&named).is_some_and(|held| draft_takes::list(held).iter().any(|draft| draft.id == asked.draft))).map_err(Refusal)?;
+        let (draft, with) = if there { (Some(asked.draft), None) } else { (None, Some(asked.with)) };
+        let again = Runs { seeds: seed.into_iter().collect(), rewriter: prompt.asked.rewriter, draft, with, ..chat_work::runs(vec![named], 1, vec![]) };
+        return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, again).await?)).into_response());
+    }
+    if let Some(asked) = prompt.asked.with {
+        let named = named(&asked.box_id)?;
         let again = Runs { seeds: seed.into_iter().collect(), rewriter: prompt.asked.rewriter, with: Some(asked.with), ..chat_work::runs(vec![named], 1, vec![]) };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, again).await?)).into_response());
     }
@@ -4984,7 +5032,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false, with: None };
+        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false, with: None, draft: None };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -5201,6 +5249,7 @@ fn cancelled(api: &Arc<Api>, project: &Arc<Project>, names: &[String], takes: &[
     let takes = chat_work::with_next(&lock, takes);
     project.join(&lock);
     let (dropped, canceled) = stop_jobs(api, project, &wanted, why).map_err(Refusal)?;
+    draft_takes::settle(folder).map_err(Refusal)?;
     chat_work::stopped(folder, &lock, &wanted).map_err(Refusal)?;
     chat_fit::halted(api, project, &wanted).map_err(Refusal)?;
     chat_line::stopped(project, &lock, &takes, &wanted).map_err(Refusal)?;
@@ -8513,7 +8562,8 @@ impl Walk {
                         lock.failed(name, kind, upscale, failed);
                     }
                 }
-            })
+            })?;
+            draft_takes::settle(self.folder())
         });
         if let Err(error) = kept {
             crate::private_io::warn_of(&self.folder().dir, "that a box failed isn't kept", || format!("{name}: {error}"));
@@ -9136,6 +9186,7 @@ impl Walk {
                 omitted_references: omitted_references.clone(),
                 shot: None,
                 with: take_with::kept(doc, i, next.take.as_ref(), &model_key, active_enhanced.as_ref()),
+                draft: draft_takes::asked_of(doc, i, next.take.as_ref()),
             };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
@@ -11361,6 +11412,9 @@ impl Walk {
             if approve && let Some(sha256) = version.main() {
                 self.folder().edit(|written| written.selected_version(&name, number, (!version.id.is_empty()).then_some(version.id.as_str()), sha256))?;
             }
+            if let Some(drafted) = draft_takes::of_take(self.folder(), &version.id)? {
+                draft_takes::landed(self.folder(), &name, &version.id, &drafted)?;
+            }
             Ok((name, number))
         })?;
         version.number = number;
@@ -11408,9 +11462,11 @@ impl Walk {
             {
                 return Err(Error::new(Kind::Validation, CANCELED, "The interval render was canceled during assembly."));
             }
-            let mut character_look = None;
+            // One that no machine makes is in its ask alone, and leaves it here.
+            let (mut character_look, mut drafted) = (None, draft_takes::of_take(self.folder(), &version.id)?);
             self.folder().update_lock(|lock| {
                 let sent = key.and_then(|key| lock.lands(key));
+                drafted = sent.as_ref().and_then(|p| p.take.as_ref()?.draft.clone()).or(drafted.take());
                 character_look = sent.as_ref().and_then(|p| p.take.as_ref()?.character_look.clone());
                 let given = lock.number_for(name, kind, &version);
                 let mut listed = version.clone();
@@ -11428,6 +11484,9 @@ impl Walk {
                 self.folder().edit(|written| character::attach(written, name, &look, &version))?;
             } else if approve && let Some(sha256) = version.main() {
                 self.folder().edit(|written| written.selected_version(name, number.get(), version_id.borrow().as_deref(), sha256))?;
+            }
+            if let Some(drafted) = drafted {
+                draft_takes::landed(self.folder(), name, &version.id, &drafted)?;
             }
             Ok(true)
         })?;

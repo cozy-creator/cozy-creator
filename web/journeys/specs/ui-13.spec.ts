@@ -36,7 +36,7 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
           return route.fulfill({ json: { id: "ask", path: "", added: 1, queued: [] } })
         })
         await opens(page, scratch, ["Shot_1", "boat", "Shot_2", "Shot_3"])
-        const render = page.getByRole("button", { name: "Render", exact: true })
+        const render = page.getByRole("button", { name: "Render all", exact: true })
         const at = await render.boundingBox()
         await expect(page.locator(".tl-film-actions .render-time")).toHaveText(/^3 shots/)
         await expect(page.locator(".tl-clip.planned").first()).toContainText(words.Shot_1)
@@ -98,18 +98,33 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         await expect(panel.getByRole("note")).toContainText("Shot_1 isn't made yet")
         await shots.snap(page, "lacks_a_shot")
         expect(await saved(/^Export without Shot_1$/)).toBe("640,360,240")
+        // Exported while its size is still being saved, and the ask is on its way for longer than the page waits before it joins a changed cut itself.
+        let pressed = () => {}
+        const isPressed = new Promise<void>((done) => (pressed = done))
+        await page.route("**/v1/projects/*/assets/film", async (route) => {
+          if (route.request().method() === "PATCH") await isPressed
+          return route.fallback()
+        })
+        let asks = 0
+        await page.route("**/v1/projects/*/runs", async (route) => {
+          if (route.request().method() === "POST" && ++asks === 1) await page.waitForTimeout(3_000)
+          return route.fallback()
+        })
         await panel.getByLabel("Resolution").selectOption({ label: "720p" })
-        await expect.poll(() => node(scratch, "film")["cozy/edit"].resolution).toBe("720p")
         const shut = async () => {
+          pressed()
           await panel.getByRole("button", { name: "Close" }).click()
           await expect(panel).toHaveCount(0)
         }
         expect(await saved(/^Export without Shot_1$/, shut), "it goes on with its panel shut").toBe("1280,720,240")
+        expect(node(scratch, "film")["cozy/edit"].resolution).toBe("720p")
         // The page joins a changed timeline by itself as well: not the cut that an export has joined.
         await expect.poll(() => node(scratch, "film").takes[0].number).toBe(2)
         await page.waitForTimeout(2_000)
         const cuts = JSON.parse(runCozy(["get", "film", "--takes", "--json"], scratch.projectDir)).nodes.film.takes
         expect(cuts.map(({ width }: { width: number }) => width), "one cut for each size").toEqual([640, 1280])
+        await page.unroute("**/v1/projects/*/assets/film")
+        await page.unroute("**/v1/projects/*/runs")
 
         // Clip tools are a picked clip's. Taken out and brought back by Undo.
         await expect(page.getByRole("button", { name: "Delete clip" })).toHaveCount(0)
@@ -170,3 +185,52 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
     })
   })
 }
+
+test("UI-13: a shot's words written on the Timeline stand in its open draft, and in no other", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("ui-13-drafts", info)
+  const scratch = createScratchProject("ui13_drafts")
+  try {
+    const box = page.locator("section.focus-viewport")
+    const prompt = box.locator('[contenteditable][data-field="prompt"]')
+    const draft = (number: number) => box.locator(`[data-take-draft][data-draft-number="${number}"]`)
+    const second = "The old man waves from the quay."
+    await opens(page, scratch, ["Shot_1", "boat", "Shot_2"])
+    await page.goto(`${scratch.url}/nodes/Shot_2`)
+    await expect(prompt).toHaveText(words.Shot_2, { timeout: 20_000 })
+    await box.getByRole("button", { name: "New Take" }).click()
+    await prompt.click()
+    await page.keyboard.press("ControlOrMeta+a")
+    await page.keyboard.type(second)
+    await expect.poll(() => JSON.stringify(node(scratch, "Shot_2"))).toContain(second)
+    await expect(draft(2)).toHaveAttribute("aria-pressed", "true")
+
+    await page.goto(`${scratch.url}/nodes/film`)
+    await page.locator('.tl-clip[data-name="Shot_2"]').click()
+    const sheet = page.getByRole("region", { name: "Shot_2 isn't made yet" }).locator("[contenteditable]")
+    await expect(sheet).toHaveText(second)
+    await sheet.click()
+    await page.keyboard.press("ControlOrMeta+End")
+    await page.keyboard.type(" Gulls cry.")
+    await expect.poll(() => JSON.stringify(node(scratch, "Shot_2"))).toContain(`${second} Gulls cry.`)
+    await shots.snap(page, "typed")
+
+    await page.locator(".tl-picked").getByRole("button", { name: "Open", exact: true }).click()
+    await expect(prompt).toHaveText(`${second} Gulls cry.`)
+    await expect(draft(2)).toHaveAttribute("aria-pressed", "true")
+    await expect(draft(1)).toHaveAttribute("aria-pressed", "false")
+    await page.locator(".history").getByRole("button", { name: "Undo", exact: true }).click()
+    await expect(prompt).toHaveText(second)
+    await draft(1).click()
+    await expect(prompt).toHaveText(words.Shot_2)
+    await page.reload()
+    await expect(prompt).toHaveText(words.Shot_2)
+    await draft(2).click()
+    await expect(prompt).toHaveText(second)
+    await shots.snap(page, "both")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})

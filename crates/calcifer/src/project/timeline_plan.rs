@@ -32,8 +32,8 @@ use crate::{
 pub(super) const ABOUT: &str = include_str!("timeline_plan.md");
 /// How far the film may be from the length its person asked for, in seconds.
 const NEAR_S: f64 = 0.5;
-/// How long a new shot is that says nothing of it, in seconds.
-const USUAL_S: f64 = 5.0;
+/// How long a new shot is that says nothing of it, in seconds: the page's `SLOT_S`.
+const USUAL_S: f64 = 10.0;
 /// The slots of a shot's words that name the one it goes on from.
 const FOLLOWING: [&str; 2] = ["pickup", "first_frame"];
 /// What a shot that goes on from another carries in of it, of the longest that its model makes.

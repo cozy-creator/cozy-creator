@@ -530,11 +530,14 @@ pub(crate) fn address(conn: &Connection) -> Option<(String, Option<String>)> {
 
 const STORE_SECRET: &str = "store_secret";
 
-/// The secret of the project `id` for what it has on rentals (`hosted`). It's kept with the id, so that a copy, which has another, has none.
-/// One that can't be read is an error and never passes for none: what the project has there opens with nothing else.
+/// The secret of the project `id` for what it has on rentals (`hosted`). It's kept with the id, which a copy has another of, and loses it as
+/// it gets that one (`set_identity`). One that can't be read, or is another project's, is an error and never passes for none: what the
+/// project has there opens with nothing else.
 pub(crate) fn store_secret(conn: &Connection, id: &str) -> crate::store::Result<Option<Zeroizing<[u8; 32]>>> {
-    let kept = Zeroizing::new(try_meta(conn, STORE_SECRET)?.unwrap_or_default());
-    let Some(spelled) = kept.strip_prefix(id).and_then(|rest| rest.strip_prefix(' ')) else { return Ok(None) };
+    let Some(kept) = try_meta(conn, STORE_SECRET)?.map(Zeroizing::new) else { return Ok(None) };
+    let Some(spelled) = kept.strip_prefix(id).and_then(|rest| rest.strip_prefix(' ')) else {
+        return Err(crate::store::StoreError::ProjectKey("the secret that opens its files there is another project's".into()));
+    };
     let raw = Zeroizing::new(hex::decode(spelled).unwrap_or_default());
     raw.as_slice().try_into().map(|secret| Some(Zeroizing::new(secret))).map_err(|_| crate::store::StoreError::ProjectKey("the secret that opens its files there can't be read".into()))
 }
@@ -545,13 +548,16 @@ pub(crate) fn make_store_secret(tx: &rusqlite::Transaction<'_>, id: &str) -> cra
     let mut made = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *made).map_err(|error| crate::store::StoreError::ProjectKey(format!("the secret that opens its files there can't be made ({error})")))?;
     let kept = Zeroizing::new(format!("{id} {}", *Zeroizing::new(hex::encode(&*made))));
-    tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [STORE_SECRET, kept.as_str()])?;
+    tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", [STORE_SECRET, kept.as_str()])?;
     Ok(made)
 }
 
-/// Keeps the project's identity and optional public code in one transaction.
+/// Keeps the project's identity and optional public code in one transaction. One that gets another id is a copy: its original's secret goes.
 pub(crate) fn set_identity(conn: &mut Connection, at: &Path, id: &str, name: &str, code: Option<&str>) -> Result<(), Error> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| sql(at, e))?;
+    if try_meta(&tx, "id").map_err(|e| sql(at, e))?.is_some_and(|was| was != id) {
+        tx.execute("DELETE FROM meta WHERE key = ?1", [STORE_SECRET]).map_err(|e| sql(at, e))?;
+    }
     identity_rows(&tx, id, name).map_err(|e| sql(at, e))?;
     if let Some(code) = code {
         tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('code', ?1)", [code]).map_err(|e| sql(at, e))?;

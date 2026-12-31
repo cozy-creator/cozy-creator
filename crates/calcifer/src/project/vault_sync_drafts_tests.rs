@@ -46,7 +46,7 @@ struct Run<'a> {
     /// For each box, what was done to it, and the marks that somebody who had them took out.
     trails: Vec<Vec<String>>,
     gone: Vec<BTreeSet<String>>,
-    /// The marks of a text that didn't stand and that a person was told of (cl-1574). The note goes once the text that stood is changed.
+    /// The marks of a text that didn't stand and that a person was told of (cl-1574), and those that a take has. The note goes once the text that stood is changed.
     noted: BTreeSet<String>,
     /// The boxes that have had a draft. What becomes of a text where there's none is another test's (`three_computers_rewrite_one_text_in_any_order`).
     with_drafts: BTreeSet<usize>,
@@ -95,7 +95,7 @@ impl Run<'_> {
         let closed: Vec<(String, String)> = was.closed.clone().into_iter().collect();
         let any = (!closed.is_empty()).then(|| closed[self.dice.roll(closed.len())].clone());
         let shape = ["1:1", "3:2", "16:9"][self.dice.roll(3)];
-        let (what, asks): (String, Vec<(&str, String, Value)>) = match (self.dice.roll(15), any) {
+        let (what, asks): (String, Vec<(&str, String, Value)>) = match (self.dice.roll(16), any) {
             (0..=2, _) => {
                 let words = self.wrote(&was.says);
                 (format!("writes {words:?}"), vec![("PATCH", name, json!({"fields": {"prompt": words}}))])
@@ -130,6 +130,17 @@ impl Run<'_> {
             }
             // The open one, whose words are the box's own.
             (14, _) if was.open.is_some() => { let open = was.open.clone().unwrap(); (format!("deletes the open {open}"), vec![("DELETE", format!("{name}/drafts/{open}"), Value::Null)]) }
+            // A take of one is there: that one goes, if it isn't open and says no more than its take.
+            (15, _) => {
+                let ids: Vec<&String> = was.closed.keys().chain(&was.open).collect();
+                if ids.is_empty() { return }
+                let (id, folder) = (ids[self.dice.roll(ids.len())], &of.0.folder);
+                // Its words are the take's by now: the draft can go with any later change in the project, once it isn't open.
+                self.noted.extend(marks([was.closed.get(id).unwrap_or(&was.says)]));
+                let drafted = draft_takes::ask(&mut folder.written().unwrap(), &[format!("s{at}")], id).unwrap();
+                folder.act(|| draft_takes::landed(folder, &format!("s{at}"), &format!("take-{}", self.trails[at].len()), &drafted)).unwrap();
+                (format!("has a take of {id}"), vec![])
+            }
             _ => return,
         };
         let mut went = None;
@@ -237,7 +248,7 @@ async fn any_steps(seed: u64) -> Vec<String> {
     wrong
 }
 
-/// Whatever is written, set, opened, made, deleted and undone on two or three computers that sync in any order: they end with the same project, nothing
+/// Whatever is written, set, opened, made, deleted, rendered and undone on two or three computers that sync in any order: they end with the same project, nothing
 /// that was typed is gone but what somebody who had it took out, by Undo only what that step had brought, and no box is blank. Another seed: `any_steps(<seed>)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_written_in_a_draft_is_lost_whatever_is_done() {

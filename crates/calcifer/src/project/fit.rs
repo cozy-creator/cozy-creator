@@ -101,6 +101,9 @@ async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refu
     if let Some(with) = &asked.with {
         super::take_with::put(api, &project.folder, &asked.names, with, &mut written).await.map_err(Refusal)?;
     }
+    if let Some(draft) = &asked.draft {
+        super::draft_takes::ask(&mut written, &asked.names, draft).map_err(Refusal)?;
+    }
     let (targets, boxes, dir) = {
         let doc = super::workflows::asked(api, &project.folder, &written).map_err(Refusal)?;
         let mut targets: BTreeMap<String, Vec<(String, String, Map<String, Value>)>> = BTreeMap::new();
@@ -861,7 +864,7 @@ mod tests {
             }});
             let applied = crate::project::apply::apply(State(api.clone()), Path(film.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0;
             assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
-            let fit = judged(&api, &film, &FitAsk { names: vec!["line".into(), "picture".into()], with: None }).await.map_err(|refused| refused.0.into_message()).unwrap();
+            let fit = judged(&api, &film, &FitAsk { names: vec!["line".into(), "picture".into()], with: None, draft: None }).await.map_err(|refused| refused.0.into_message()).unwrap();
             let said: Vec<_> = fit.estimates.iter().map(|one| (one.name.as_str(), one.machine.as_str(), one.run_ms)).collect();
             assert_eq!(said, [("picture", "card", None)]);
             api.down().await.unwrap();

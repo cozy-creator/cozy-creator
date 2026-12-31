@@ -668,7 +668,8 @@ async fn the_first_drafts_of_two_computers_are_both_kept() {
 /// nobody wrote in it, or both took it out. The same for a box's only draft, and beside another one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_draft_taken_out_here_and_written_on_there_stays() {
-    for (b_first, beside, there) in [(false, false, "writes"), (true, false, "writes"), (false, true, "writes"), (true, true, "writes"), (false, true, "sets"), (false, false, ""), (true, true, ""), (false, true, "takes")] {
+    for (b_first, beside, there) in [(false, false, "writes"), (true, false, "writes"), (false, true, "writes"), (true, true, "writes"), (false, true, "sets"), (false, false, ""), (true, true, ""), (false, true, "takes"),
+        (false, true, "rewrites"), (true, false, "rewrites"), (false, true, "rewrites, writes")] {
         let f = Fixture::new().await;
         edit(&f.a, |_, written| written.boxes[0].set("prompt", json!(FOX)));
         f.replicas().await;
@@ -682,16 +683,42 @@ async fn a_draft_taken_out_here_and_written_on_there_stays() {
             "writes" => does(&b, "PATCH", "night", json!({"fields": {"prompt": "A lighthouse on a cliff at dawn, heavy rain, long exposure"}})).await,
             "sets" => does(&b, "PATCH", "night", json!({"fields": {"aspect_ratio": "3:2"}})).await,
             "takes" => does(&b, "DELETE", "night", Value::Null).await,
+            // What a machine wrote with it is nobody's words.
+            "rewrites" => does(&b, "PATCH", "night", json!({"fields": {"enhanced": {KLEIN: {"prompt": "A tall lighthouse, softly lit"}}}})).await,
+            "rewrites, writes" => does(&b, "PATCH", "night", json!({"fields": {"prompt": "A lighthouse on a cliff at dawn, heavy rain, long exposure", "enhanced": {KLEIN: {"prompt": "A tall lighthouse, softly lit"}}}})).await,
             _ => save(&b, "one", json!({"description": "The coast"})).await,
         }
         sync().await;
-        let night = match there { "writes" => Some("A lighthouse on a cliff at dawn, heavy rain, long exposure"), "sets" => Some(LIGHTHOUSE), _ => None };
+        let night = match there { "writes" | "rewrites, writes" => Some("A lighthouse on a cliff at dawn, heavy rain, long exposure"), "sets" => Some(LIGHTHOUSE), _ => None };
         let right: BTreeSet<(bool, String)> = night.into_iter().chain(beside.then_some(STORM)).map(|words| (false, words.to_owned())).collect();
         for of in [&a, &b] {
             let (drafts, says) = drafts_on(of);
             assert_eq!((drafts, &says[1]), (right.clone(), &json!(FOX)), "B first: {b_first}, beside another: {beside}, there: {there}");
         }
         if there == "sets" { assert_eq!(field(&b, "one", "drafts")["kept"]["night"]["fields"]["aspect_ratio"], "3:2"); }
+        if there == "rewrites, writes" { assert_eq!(field(&a, "one", "drafts")["kept"]["night"]["fields"]["enhanced"][KLEIN]["prompt"], "A tall lighthouse, softly lit"); }
+    }
+}
+
+/// A take of a draft that isn't open lands on one computer, and the draft goes there. The other has written on in it meanwhile: it stays, on both.
+/// If nobody did, it goes on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_written_on_elsewhere_stays_as_its_take_lands() {
+    use crate::project::{Folder, draft_takes};
+    for (b_first, wrote) in [(false, true), (true, true), (false, false)] {
+        let f = Fixture::new().await;
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        does(&a, "PUT", "night", picture(FOX, "1:1")).await;
+        for of in [&a, &b] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        let folder = Folder::at(&f.a);
+        let drafted = draft_takes::ask(&mut folder.written().unwrap(), &["one".to_owned()], "night").unwrap();
+        folder.act(|| draft_takes::landed(&folder, "one", "take-1", &drafted)).unwrap();
+        assert!(drafts_on(&a).0.is_empty());
+        if wrote { does(&b, "PATCH", "night", json!({"fields": {"aspect_ratio": "3:2"}})).await }
+        for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        let left: BTreeSet<(bool, String)> = wrote.then(|| (false, FOX.to_owned())).into_iter().collect();
+        assert_eq!([drafts_on(&a).0, drafts_on(&b).0], [left.clone(), left], "B first: {b_first}, wrote: {wrote}");
     }
 }
 

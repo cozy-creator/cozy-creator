@@ -166,6 +166,15 @@ next?: Array<string>,
 board: Board, };
 
 /**
+ * A take asked of one of a box's drafts (`project::Runs::draft`), as its run keeps it.
+ */
+export type AskedDraft = { box_id: string, draft: string,
+/**
+ * What the draft said, for when it's gone by then: another take of it is there, or somebody deleted it.
+ */
+with: With, };
+
+/**
  * How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).
  */
 export type AskedPrompt = {
@@ -196,7 +205,11 @@ shot?: string | null,
 /**
  * The box it makes a take of with another tool than that box's own: asked again there, with the same.
  */
-with?: AskedWith | null, };
+with?: AskedWith | null,
+/**
+ * The draft of a box that it makes a take of: asked again there, of the same.
+ */
+draft?: AskedDraft | null, };
 
 /**
  * A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.
@@ -1157,12 +1170,20 @@ at_ms: number, active: boolean,
 /**
  * The assistant's answer that wrote it. None: a person did.
  */
-from?: string | null, tool: string | null, fields: { [key in string]: JsonValue }, };
+from?: string | null,
+/**
+ * The take that was made of it (`Runs::draft`), as long as it says no more than that. Calcifer's to say.
+ */
+made?: string | null, tool: string | null, fields: { [key in string]: JsonValue }, };
 
 /**
  * `PATCH /v1/projects/{id}/assets/{name}/drafts/{draft}`: what it names of this draft, open or not, as `AssetPatch` does of a box.
  */
-export type DraftPatch = { fields?: { [key in string]: JsonValue }, tool?: string | null, typed?: Typed | null,
+export type DraftPatch = { fields?: { [key in string]: JsonValue }, tool?: string | null,
+/**
+ * As `AssetPatch::made_on` and `after`, of the draft.
+ */
+made_on?: { [key in string]: Array<string> }, after?: Unanswered | null, typed?: Typed | null,
 /**
  * True opens it: the box says this one from now, and what it said stays in the draft it was. False: the box has no open draft.
  */
@@ -1172,6 +1193,11 @@ active?: boolean | null, };
  * Its answer.
  */
 export type DraftPatched = { drafts: Drafts,
+/**
+ * What the draft says now, and what it said before: the box's own while it's open. The same if nothing changed; empty once it's gone, as one is that's
+ * left after its take.
+ */
+etag: string, was: string, warnings?: Array<string>,
 /**
  * Each field written, whole, as the draft has it at `heads`.
  */
@@ -3542,6 +3568,10 @@ usd_micros_per_hour: number, disk_gb: number, expected_hours: number, expected_d
  */
 agreed: Agreed,
 /**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null,
+/**
  * What the Hub changed of the ask to quote it.
  */
 warnings?: Array<string>,
@@ -3718,7 +3748,11 @@ export type Rental = {
 /**
  * The product asked for, or the card when another client rented it.
  */
-sku: string, accelerator: string, gpus: number, usd_micros_per_hour: number, spend_usd_micros?: number | null,
+sku: string,
+/**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null, accelerator: string, gpus: number, usd_micros_per_hour: number, spend_usd_micros?: number | null,
 /**
  * `charged`, `unmetered` or `estimate`.
  */
@@ -3761,7 +3795,11 @@ export type RentalPriceEstimate = { hours: number, download_gb: number, gpu_usd_
 /**
  * One product (a GPU card, or the CPU machine) with the widths buyable now.
  */
-export type RentalSku = { name: string, accelerator_model: string, base_worker_profile: string,
+export type RentalSku = { name: string,
+/**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null, accelerator_model: string, base_worker_profile: string,
 /**
  * major.minor; empty for the CPU product.
  */
@@ -4284,7 +4322,12 @@ no_enhance?: boolean,
 /**
  * Made with this tool and these fields in place of all the box's own, which stay as they are: one box's.
  */
-with?: With | null, };
+with?: With | null,
+/**
+ * One box's draft, by its id: its takes are made of this one, whichever is open. Once one of them has landed and none is on its way, the draft is
+ * gone, unless it was changed since. An open one goes when it's left.
+ */
+draft?: string | null, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -4555,6 +4598,10 @@ character_look?: string | null,
  * What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
  */
 with?: With | null,
+/**
+ * The draft it's made of (`Runs::draft`), which stays while it's on its way.
+ */
+draft?: string | null,
 /**
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */
