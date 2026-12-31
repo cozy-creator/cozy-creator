@@ -238,6 +238,11 @@ fn run_machine(
         identity: told,
         ..
     } = config;
+    if gpu_arbiter_socket.is_some() {
+        // Guarantee the arbiter-managed engine process never opens NVML or `/dev/nvidia*`
+        // (including via liveness samplers or fallback status paths); child workers exec fresh.
+        platform::gpu::disable_nvml();
+    }
     if allow_unpinned_kernels {
         tracing::warn!(
             target: crate::config::MACHINE,

@@ -7026,9 +7026,10 @@ impl Pool {
             None if self.has_arbiter() => None,
             None => platform::gpu::Peak::watch(gpu_entries.clone(), None),
         };
+        let observed_gpus: &[String] = if self.has_arbiter() { &[] } else { &gpu_entries };
         let reply = worker
             .executor
-            .command_observed(&invoke_cmd, &mut callbacks, &gpu_entries);
+            .command_observed(&invoke_cmd, &mut callbacks, observed_gpus);
         drop(invoke_lease_guard);
         worker.executor.set_immediate_kill_on_cancel(false);
         engine.set_liveness(id, None);
