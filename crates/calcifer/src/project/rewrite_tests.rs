@@ -1651,7 +1651,7 @@ fn a_rewrite_made_ahead_stays_its_drafts() {
             until("asked for", || !of().is_empty()).await;
             let at = || Path((project.id.clone(), "shot".to_owned(), id.clone()));
             let patch = async |body: Value| drop(draft_takes::patch(State(api.clone()), at(), Ok(Bytes::from(body.to_string()))).await.map_err(|refused| refused.0).unwrap());
-            if !matches!(case, "written by a chat" | "put") { patch(json!({"active": true})).await; }
+            if !matches!(case, "written by a chat" | "written open, typed and closed" | "put") { patch(json!({"active": true})).await; }
             match case {
                 "goes on" => {}
                 "goes on, closed again" => patch(json!({"active": false})).await,
