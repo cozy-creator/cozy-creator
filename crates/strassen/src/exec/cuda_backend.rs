@@ -51,9 +51,11 @@ use crate::exec::executor::{
 use crate::exec::graph::{
     AttentionMask, AttnBiasKind, AttnSegKind, CausalPadding, DType, ElementwiseOp, FfnAct,
     FramesBefore, GGML_WEIGHT_TAIL_BYTES, GateMode, GraphFingerprint, Layout, MoeExpertWeights,
-    NodeId, NormKind, Nvfp4ScaleOrder, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc,
+    NodeId, NormKind, Nvfp4ScaleOrder, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, SlotId, TensorDesc,
     ValId, WeightEncoding, WeightRef, causal_conv3d_shapes, nvfp4_scale_bytes, staged_bytes,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::graph::{Router, RouterScore};
 #[cfg(feature = "cuda")]
 use crate::exec::graphlets::{
     CapturedGraphlet, GraphletCache, GraphletKey, ScheduleSegment, digest_pinned_vas,
