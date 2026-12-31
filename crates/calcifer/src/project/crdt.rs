@@ -2395,6 +2395,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "inferred_params": version.inferred_params,
         "selected_references": version.selected_references,
         "omitted_references": version.omitted_references,
+        "request": version.request,
         "failure": version.failure,
     })
 }
@@ -2582,6 +2583,9 @@ fn known_version(
     }
     if !version.omitted_references.is_empty() {
         map.insert("omitted_references".into(), encoded(&version.omitted_references));
+    }
+    if version.request.is_some() {
+        map.insert("request".into(), encoded(&version.request));
     }
     map.insert("failure".into(), encoded(&version.failure));
     map.insert("discarded".into(), Value::Bool(discarded));

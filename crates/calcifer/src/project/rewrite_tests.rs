@@ -1403,6 +1403,46 @@ fn a_rewrite_holds_where_boxes_mention_each_other() {
     });
 }
 
+/// An expansion holds settings beside its words: each goes out while its person hasn't set it, and theirs goes before it. A take keeps all it was asked with.
+#[test]
+fn an_expansion_holds_settings_and_a_take_keeps_its_request() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let rewrites = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+        let asks = async |seed: u64| asked(&api, &project, json!({"seeds": [seed], "join": false})).await.unwrap().takes.remove(0);
+        let payload = async |take: &str| {
+            let run = store.run_by_number(sent(&project, take).await.run).unwrap().unwrap();
+            serde_json::from_str::<Map<String, Value>>(run.spec.payload.as_ref().unwrap().get()).unwrap()
+        };
+        let first = asks(1).await;
+        until("asked for", || !rewrites().is_empty()).await;
+        rewrite_ends(&api, &store, &rewrites()[0], Ok(json!({"prompt": "Slow push in on <Performer> under the station roof.", "references": ["Performer"], "params": {}})));
+        assert_ne!(payload(&first).await.get("turbo"), Some(&json!(false)));
+        let writes = |change: &dyn Fn(&mut super::written::Boxed)| project.folder.edit(|written| { change(written.get_mut("shot")?); Ok(()) }).unwrap();
+        writes(&|held| {
+            let mut kept = held.get("enhanced").unwrap().clone();
+            kept.as_object_mut().unwrap().values_mut().for_each(|kept| kept["inferred_params"] = json!({"turbo": false}));
+            held.set("enhanced", kept);
+        });
+        let second = asks(2).await;
+        let sent_with = payload(&second).await;
+        assert_eq!((&sent_with["turbo"], &sent_with["seed"]), (&json!(false), &json!(2)));
+        lands(&api, &project, &second).await;
+        let kept = project.folder.lock().unwrap().asset("shot").unwrap().versions.iter().find(|version| version.id == second).unwrap().clone();
+        assert_eq!(kept.request.as_ref(), Some(&sent_with));
+        assert_eq!(kept.inferred_params, BTreeMap::from([("turbo".to_owned(), json!(false))]));
+        writes(&|held| held.set("turbo", json!(true)));
+        let third = asks(3).await;
+        until("asked for anew", || rewrites().len() == 2).await;
+        rewrite_ends(&api, &store, rewrites().iter().max_by_key(|run| run.number).unwrap(), Ok(json!({"prompt": "Slow push in on <Performer> under the station roof.", "references": ["Performer"], "params": {}})));
+        assert_eq!(payload(&third).await["turbo"], json!(true));
+        api.down().await.unwrap();
+    });
+}
+
 /// A box that a rewrite mentions is called something else: the next render still sends its picture, by the name that its words have for it.
 #[test]
 fn a_rename_leaves_a_rewrite_its_pictures() {
