@@ -1004,7 +1004,8 @@ impl Document {
                             purged.extend(object(version, "file_exts").into_iter().flat_map(Map::keys).cloned());
                             purged.extend(object(version, "files").into_iter().flat_map(Map::values).filter_map(Value::as_str).map(str::to_owned));
                         }
-                        _ => used.push_str(&version.to_string()),
+                        // What it was asked with (`request`) needs no file to be there.
+                        _ => version.as_object().into_iter().flatten().filter(|(field, _)| *field != "request").for_each(|(_, value)| used.push_str(&value.to_string())),
                     }
                 }
             }

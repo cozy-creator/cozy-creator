@@ -641,7 +641,9 @@ pub(super) fn named_beside<'a>(folder: &Folder, gone: &[(String, String)], takes
     let written = folder.written()?;
     let Some(mut named) = named_in(folder.ops()?, &written, gone) else { return Ok(None) };
     written.boxes.iter().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value));
-    takes.for_each(|take| named.add("", &serde_json::to_string(take).unwrap_or_default().into()));
+    // What it was asked with needs no file to be there.
+    let made = |take: &super::folder::Version| super::folder::Version { request: None, ..take.clone() };
+    takes.for_each(|take| named.add("", &serde_json::to_string(&made(take)).unwrap_or_default().into()));
     Ok(Some(named))
 }
 

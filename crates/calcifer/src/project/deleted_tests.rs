@@ -279,6 +279,13 @@ async fn a_box_that_came_back_without_its_files_is_listed_as_it_goes_again() {
     assert!(page.sees("Performer").is_some());
 }
 
+/// A take of another picture that was asked with `file`.
+pub(super) fn made_with(file: &str) -> Version {
+    let request = json!({"prompt": {"text": "A lamp beside image 1", "references": [{"key": "Performer", "type": "image", "file": file}]}});
+    let made = [("image".to_owned(), api::ids::Digest::of(b"a lamp").to_string())].into();
+    Version { id: "take-lamp".into(), number: 1, files: made, request: request.as_object().cloned(), ..Default::default() }
+}
+
 /// Performer's picture is deleted for good, by the button or as its time ends, or was by a Cozy that left its copies: those go too, the uploaded one and the
 /// one a run had staged. Another picture keeps its own, as does a take that the document has as gone while its file is there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -298,6 +305,9 @@ async fn the_copies_of_a_deleted_picture_go_with_it() {
         };
         let (its, own, others) = (copies(&picture), copies(b"its own picture"), copies(b"another picture"));
         assert_eq!(copies::clear(&page.api, folder).unwrap(), copies::Left::Nothing, "{how}: nothing is deleted");
+        // A take that was made with it says so, and keeps nothing of it.
+        page.ask("POST", "assets", json!({"name": "clip", "exact": true, "kind": "image"})).await;
+        folder.update_lock(|lock| lock.asset_mut("clip", "image").list(made_with(&face))).unwrap();
         page.ask("DELETE", "assets/Performer", Value::Null).await;
         // It showed one of its own, too, which no take has.
         folder.update_lock(|lock| {
