@@ -4142,7 +4142,7 @@ mod tests {
     /// The thread that launches the card's work also copies weights, and waits in a copy until the block before has left the slot.
     /// So whatever else the card can compute meanwhile has to be launched by then.
     #[test]
-    fn the_next_streamed_block_is_launched_before_the_one_after_it_is_copied() {
+    fn all_blocks_before_are_launched_when_a_streamed_one_is_copied() {
         const MIB: u64 = 1024 * 1024;
         let mut gb = GraphBuilder::new();
         let mut cur = gb.input("x", TensorDesc::contiguous(vec![2, 16], DType::F32));
@@ -4184,11 +4184,10 @@ mod tests {
             let copied = |block: crate::exec::graph::BlockId| {
                 plan.schedule.iter().position(|op| matches!(op, ScheduleOp::WeightH2D { block: Some(at), .. } if *at == block))
             };
-            let streamed: Vec<_> = plan.streamed_blocks.iter().map(|&at| graph.blocks[at].id).collect();
-            for (at, &block) in streamed.iter().enumerate().skip(slots) {
-                let copied = copied(block);
-                assert!(copied > runs(streamed[at - 1], false), "block {at} is copied before the last one is launched");
-                assert!(copied < runs(block, true), "block {at} runs before it is copied");
+            for &at in &plan.streamed_blocks[slots..] {
+                let copied = copied(graph.blocks[at].id);
+                assert!(copied > runs(graph.blocks[at - 1].id, false), "block {at} is copied before the last one is launched");
+                assert!(copied < runs(graph.blocks[at].id, true), "block {at} runs before it is copied");
             }
         }
     }

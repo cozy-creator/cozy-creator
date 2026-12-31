@@ -2632,8 +2632,7 @@ fn emit_two_stream_schedule(
     }
 
     let mut explicit_slots: BTreeMap<SlotId, ExplicitSlotState> = BTreeMap::new();
-    let mut copied_after_next: Vec<ScheduleOp> = Vec::new();
-    let mut active_streamed_block: Option<(BlockId, SlotRef, EventId, usize)> = None;
+    let mut active_streamed_block: Option<(BlockId, SlotRef, EventId)> = None;
 
     for (node_idx, node) in graph.nodes.iter().enumerate() {
         let choice = &arena.kernel_choices[node_idx];
@@ -2725,13 +2724,38 @@ fn emit_two_stream_schedule(
             }
             OpKind::BlockEnter(block_id) => {
                 if let Some(plan) = streamed_blocks.get(block_id) {
+                    // Copied into the slot of one before. The thread that launches the card's work waits here until that has left it, so
+                    // all that the card can compute meanwhile is launched already.
+                    if let Some(left) = plan.at.checked_sub(ring_slots).map(|at| &streamed_blocks[&graph.blocks[streamed[at]].id]) {
+                        let block = &graph.blocks[streamed[plan.at]];
+                        schedule.push(ScheduleOp::WaitCopyFree {
+                            stream: StreamKind::Copy,
+                            event: left.free_event,
+                            slot: left.slot_ref,
+                        });
+                        schedule.push(ScheduleOp::WeightH2D {
+                            stream: StreamKind::Copy,
+                            node_id: None,
+                            block: Some(block.id),
+                            weights: block.weights.clone(),
+                            inputs: graph.block_takes(streamed[plan.at]),
+                            slot: plan.slot_ref,
+                            bytes: copied_bytes(graph, streamed[plan.at]),
+                        });
+                        schedule.push(ScheduleOp::SignalCopyReady {
+                            stream: StreamKind::Copy,
+                            event: plan.ready_event,
+                            slot: plan.slot_ref,
+                        });
+                        last_copy_ready_event = Some(plan.ready_event);
+                    }
                     schedule.push(ScheduleOp::WaitCopyReady {
                         stream: StreamKind::Compute,
                         event: plan.ready_event,
                         slot: plan.slot_ref,
                     });
                     active_streamed_block =
-                        Some((*block_id, plan.slot_ref, plan.free_event, plan.at));
+                        Some((*block_id, plan.slot_ref, plan.free_event));
                 }
                 schedule.push(ScheduleOp::ComputeNode {
                     stream: StreamKind::Compute,
@@ -2753,7 +2777,7 @@ fn emit_two_stream_schedule(
                     workspace_slice: None,
                     weight_slot: None,
                 });
-                if let Some((active_id, slot_ref, free_ev, at)) = active_streamed_block {
+                if let Some((active_id, slot_ref, free_ev)) = active_streamed_block {
                     if active_id == *block_id {
                         schedule.push(ScheduleOp::SignalCopyFree {
                             stream: StreamKind::Compute,
@@ -2761,41 +2785,6 @@ fn emit_two_stream_schedule(
                             slot: slot_ref,
                         });
                         active_streamed_block = None;
-
-                        // The slot is free for the streamed block that is next to use it.
-                        let mut copy = Vec::new();
-                        if let Some(&next) = streamed.get(at + ring_slots) {
-                            let next_block = &graph.blocks[next];
-                            let next_plan = &streamed_blocks[&next_block.id];
-                            copy = vec![
-                                ScheduleOp::WaitCopyFree {
-                                    stream: StreamKind::Copy,
-                                    event: free_ev,
-                                    slot: slot_ref,
-                                },
-                                ScheduleOp::WeightH2D {
-                                    stream: StreamKind::Copy,
-                                    node_id: None,
-                                    block: Some(next_block.id),
-                                    weights: next_block.weights.clone(),
-                                    inputs: graph.block_takes(next),
-                                    slot: next_plan.slot_ref,
-                                    bytes: copied_bytes(graph, next),
-                                },
-                                ScheduleOp::SignalCopyReady {
-                                    stream: StreamKind::Copy,
-                                    event: next_plan.ready_event,
-                                    slot: next_plan.slot_ref,
-                                },
-                            ];
-                            last_copy_ready_event = Some(next_plan.ready_event);
-                        }
-                        // A block larger than the staging keeps the launching thread until this one has left the card. With another
-                        // slot the block in it is launched first, so the card computes meanwhile.
-                        if ring_slots > 1 {
-                            std::mem::swap(&mut copy, &mut copied_after_next);
-                        }
-                        schedule.extend(copy);
                     }
                 }
             }
@@ -2838,7 +2827,7 @@ fn emit_two_stream_schedule(
                 let weight_slot = if let Some(slot_id) = matched_explicit_slot {
                     explicit_slots.get(&slot_id).map(|s| s.slot_ref)
                 } else if !node_weights.is_empty() {
-                    active_streamed_block.map(|(_, slot_ref, _, _)| slot_ref)
+                    active_streamed_block.map(|(_, slot_ref, _)| slot_ref)
                 } else {
                     None
                 };
