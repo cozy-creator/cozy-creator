@@ -3438,6 +3438,10 @@ busy: boolean,
  */
 absent: number,
 /**
+ * The files its chats were shown or looked at that were deleted for good since, by hash.
+ */
+deleted_files?: Array<string>,
+/**
  * How many files `cozy run`s left here, that belong to no asset.
  */
 run_files: number,

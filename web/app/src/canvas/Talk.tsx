@@ -1,7 +1,9 @@
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useQuery } from "@tanstack/react-query"
 import { useConnection } from "../app/Connection"
 import type { Called, ErrorBody, MessageNow, Question, Returned, RunEvent, SummaryNow, SumNow } from "../api/calcifer"
 import { holdThinking } from "../api/events"
+import { projectQuery } from "../api/queries"
 import { plain } from "../panels/common"
 import { follow } from "../panels/follow"
 import { settled } from "../panels/runs/words"
@@ -135,6 +137,14 @@ export function Calls({ calls, onReturn }: { calls: readonly Called[]; onReturn?
   )
 }
 
+/** A file as a chat shows it, or that it was deleted for good since (cl-1967). */
+function Shown({ sha256, width }: { sha256: string; width: number }) {
+  const { client, stream } = useConnection()
+  const id = useCanvasStore().projectId
+  const { data: deleted } = useQuery({ ...projectQuery(client, stream, id ?? ""), enabled: Boolean(id), select: (state) => state.deleted_files?.includes(sha256) })
+  return deleted ? <span className="media-note">Deleted</span> : <Thumb sha256={sha256} cardWidth={width} exact />
+}
+
 /** What was asked: its words, each mention a chip, and the files it mentions as they were sent. */
 export function Asked({ name, asked }: { name: string; asked: Pick<Question, "text" | "files" | "cut"> }) {
   const toolFields = useCanvasStore().toolFieldsOf(name)
@@ -142,7 +152,7 @@ export function Asked({ name, asked }: { name: string; asked: Pick<Question, "te
     <div className="chat-asked">
       {asked.files?.length ? (
         <div className="chat-files">
-          {asked.files.map((sha256, at) => <Thumb key={`${sha256}:${at}`} sha256={sha256} cardWidth={160} exact />)}
+          {asked.files.map((sha256, at) => <Shown key={`${sha256}:${at}`} sha256={sha256} width={160} />)}
         </div>
       ) : null}
       <p>
@@ -176,7 +186,7 @@ export function Summary({ text, unseen = [], shortOfRam }: SummaryNow & { shortO
     <Aside line={line} text={text} summary>
       {unseen.length > 0 && (
         <ul className="chat-unseen" aria-label="What the model no longer sees">
-          {unseen.map((file) => <li key={file.sha256}><Thumb sha256={file.sha256} cardWidth={72} exact />{file.name}</li>)}
+          {unseen.map((file) => <li key={file.sha256}><Shown sha256={file.sha256} width={72} />{file.name}</li>)}
         </ul>
       )}
     </Aside>

@@ -983,42 +983,53 @@ impl Document {
     pub(super) fn purged_files(&self, chunks: &[Vec<u8>]) -> Result<BTreeSet<String>, Error> {
         let mut merged = self.clone();
         merged.merge_incremental(chunks)?;
-        let (mut purged, mut media, mut used) = (BTreeSet::new(), BTreeSet::new(), String::new());
-        for (key, group) in merged.projection.iter().filter(|(key, _)| !matches!(key.as_str(), "history" | "director_chat")) {
+        merged.purged_among(|_| true)
+    }
+
+    /// Those of them that are `asked` for. A project is read with each change, so this looks through it where it stands and copies nothing.
+    pub(super) fn purged_among(&self, asked: impl Fn(&String) -> bool) -> Result<BTreeSet<String>, Error> {
+        let (mut purged, mut media, mut used) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+        // What chats saw: those that are gone, and the others.
+        let (mut saw, mut seen) = (BTreeSet::new(), Vec::new());
+        for (key, group) in self.projection.iter().filter(|(key, _)| !matches!(key.as_str(), "history" | "director_chat")) {
             let records = match group {
                 Group::Records(records) => records,
                 Group::Value(value) => {
-                    used.push_str(&value.to_string());
+                    used.push(&**value);
                     continue;
                 }
             };
             for record in records.values() {
                 if present(record) {
                     let own = record.as_object().into_iter().flatten().filter(|(field, _)| key != "assets" || !matches!(field.as_str(), "versions" | PURGED_MEDIA));
-                    own.for_each(|(_, value)| used.push_str(&value.to_string()));
+                    used.extend(own.map(|(_, value)| value));
                 }
-                if key == "assets" { media.extend(files_in(record, PURGED_MEDIA)); }
+                if key == "assets" { media.extend(files_in(record, PURGED_MEDIA).into_iter().filter(&asked)); }
                 for version in object(record, "versions").filter(|_| key == "assets").into_iter().flat_map(Map::values) {
                     match version["purged"].as_bool() {
                         Some(true) => {
-                            purged.extend(object(version, "file_exts").into_iter().flat_map(Map::keys).cloned());
-                            purged.extend(object(version, "files").into_iter().flat_map(Map::values).filter_map(Value::as_str).map(str::to_owned));
+                            let of = if version["turn"].is_object() { &mut saw } else { &mut purged };
+                            of.extend(object(version, "file_exts").into_iter().flat_map(Map::keys).filter(|file| asked(file)).cloned());
+                            purged.extend(object(version, "files").into_iter().flat_map(Map::values).filter_map(Value::as_str).map(str::to_owned).filter(&asked));
                         }
-                        // What it was asked with (`request`) needs no file to be there.
-                        _ => version.as_object().into_iter().flatten().filter(|(field, _)| *field != "request").for_each(|(_, value)| used.push_str(&value.to_string())),
+                        // What it was asked with (`request`) needs no file to be there, and what a chat saw goes with the box or take it's from.
+                        _ => {
+                            let chats = version["turn"].is_object();
+                            if chats { seen.push(&version["turn"]); }
+                            let holds = |field: &str| field != "request" && !(chats && ["turn", "file_exts"].contains(&field));
+                            version.as_object().into_iter().flatten().filter(|(field, _)| holds(field)).for_each(|(_, value)| used.push(value));
+                        }
                     }
                 }
             }
         }
-        // By their hash's prefix, as a box's `approved` has no more of it.
-        let wide = super::folder::PREFIX;
-        let prefixes: BTreeSet<String> = purged.iter().chain(&media).map(|file| super::folder::prefix_of(file).to_owned()).collect();
-        let hex = used.split(|c: char| !c.is_ascii_hexdigit()).flat_map(|run| (wide..=run.len()).map(|end| &run[end - wide..end]));
-        let named: BTreeSet<&str> = hex.filter(|at| prefixes.contains(*at)).collect();
+        let named = named_in_values(&seen, &saw);
+        purged.extend(saw.into_iter().filter(|file| !named.contains(super::folder::prefix_of(file))));
+        let named = named_in_values(&used, purged.iter().chain(&media));
         purged.retain(|file| !named.contains(super::folder::prefix_of(file)));
         media.retain(|file| !named.contains(super::folder::prefix_of(file)));
         if !media.is_empty() {
-            purged.extend(merged.unnamed_by_edits(media)?);
+            purged.extend(self.unnamed_by_edits(media)?);
         }
         Ok(purged)
     }
@@ -2671,6 +2682,51 @@ fn asset_doc_value(
     over(previous, |was| Some(only(was, &ASSET)), Value::Object(map))
 }
 
+/// Those of `files` that `values` name, by their hash's prefix, as a box's `approved` has no more of it.
+fn named_in_values<'a>(values: &[&Value], files: impl IntoIterator<Item = &'a String>) -> BTreeSet<String> {
+    let files: BTreeSet<&str> = files.into_iter().map(|file| super::folder::prefix_of(file)).collect();
+    let mut named = BTreeSet::new();
+    if files.is_empty() { return named; }
+    let begins: BTreeSet<u8> = files.iter().filter_map(|file| file.bytes().next()).collect();
+    let begins: [bool; 256] = std::array::from_fn(|byte| begins.contains(&(byte as u8)));
+    let mut look = |text: &str| hex_runs(text, super::folder::PREFIX, &mut |at| {
+        if begins[usize::from(at.as_bytes()[0])] && let Some(file) = files.get(at) { named.insert((*file).to_owned()); }
+    });
+    values.iter().for_each(|value| each_text(value, &mut look));
+    named
+}
+
+/// Each word in `value`, and each name of a field.
+fn each_text(value: &Value, look: &mut impl FnMut(&str)) {
+    match value {
+        Value::String(text) => look(text),
+        Value::Array(items) => items.iter().for_each(|item| each_text(item, look)),
+        Value::Object(fields) => fields.iter().for_each(|(field, value)| {
+            look(field);
+            each_text(value, look);
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Each stretch of `wide` hex digits in `text`. What has none is passed over about `wide` letters at a time.
+fn hex_runs(text: &str, wide: usize, found: &mut impl FnMut(&str)) {
+    let (bytes, mut from) = (text.as_bytes(), 0);
+    while from + wide <= bytes.len() {
+        if let Some(other) = (from..from + wide).rev().find(|at| !bytes[*at].is_ascii_hexdigit()) {
+            from = other + 1;
+            continue;
+        }
+        let mut end = from + wide;
+        found(&text[from..end]);
+        while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+            end += 1;
+            found(&text[end - wide..end]);
+        }
+        from = end + 1;
+    }
+}
+
 /// What this Cozy knows of an asset's record. Its versions are records of their own.
 const ASSET: [&str; 9] = ["present", "name", "kind", "deleted_ms", "held", "held_media", PURGED_MEDIA, "tombstone", "versions"];
 /// The files that a box named itself and that went for good with it (`held_media` until then), as its `purged` versions are kept. They only ever get more,
@@ -3277,6 +3333,18 @@ fn project_assets_from_doc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Passing over what has no hash finds what looking at each letter does.
+    #[test]
+    fn hex_runs_are_all_found() {
+        let hash = "0123456789abcdef".repeat(4);
+        for text in [String::new(), "decade".into(), "abcdefabcdef".into(), "abcdefabcde".into(), format!("sha256:{hash}"), format!("ü{hash}é {hash}"), format!("a faded façade {}x{hash}.png", &hash[..13]), hash.clone()] {
+            let mut found = vec![];
+            hex_runs(&text, 12, &mut |at| found.push(at.to_owned()));
+            let each = text.split(|c: char| !c.is_ascii_hexdigit()).flat_map(|run| (12..=run.len()).map(|end| run[end - 12..end].to_owned()));
+            assert_eq!(found, each.collect::<Vec<_>>(), "{text}");
+        }
+    }
 
     #[test]
     fn split_field_path_preserves_dot_containing_enhanced_model_keys() {
