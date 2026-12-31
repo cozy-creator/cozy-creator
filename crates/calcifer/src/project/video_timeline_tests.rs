@@ -834,7 +834,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
 
     // When remote latents are unreachable (`allow_latents = false`), even an exact carry match falls back to video pickup.
     let fallback = super::video_timeline::resolve_pickup_handoff(&prev_shot, &prev_take, &cf_56, &next_shot, false).unwrap();
-    assert_eq!(fallback.wire_pickup["take"]["file"], json!(prev_take.video_sha256));
+    assert_eq!((&fallback.wire_pickup["take"]["file"], &fallback.wire_pickup["take"]["own"]), (&json!(prev_take.video_sha256), &json!(true)), "the shot's film holds what's before it, as its offset says");
     assert!(fallback.wire_pickup["take"].get("latents").is_none());
     assert_eq!(fallback.expected_content_offset, 124);
 
@@ -1819,7 +1819,7 @@ fn pickup_on_box_with_v2_timeline_bypasses_timeline_executor() {
                 .unwrap();
         assert!(target.contains("minimax-h3/generate"), "{target}");
         assert_eq!(payload["pickup"]["take"]["file"], json!(clip_sha), "{payload}");
-        assert_eq!(payload["pickup"]["out_frame"], json!(120), "{payload}");
+        assert_eq!((&payload["pickup"]["out_frame"], &payload["pickup"]["take"]["own"]), (&json!(120), &json!(true)), "it holds the take before it: {payload}");
         let prompt_text = payload["prompt"]["text"]
             .as_str()
             .or_else(|| payload["prompt"].as_str())
