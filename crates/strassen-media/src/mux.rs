@@ -1688,6 +1688,10 @@ fn placed(clock: &str, from_s: f64, end_s: Option<f64>) -> String {
     format!("asetpts=round({clock}-({from_s:.9})/TB),atrim=start=0{end},aresample=async=1:first_pts=0")
 }
 
+/// Sound is read from this much before where it's wanted, and cut there: a packet of AAC needs the one before it, and FFmpeg doesn't read
+/// that where a key frame of the picture stands right at the place.
+pub(crate) const SOUND_AHEAD_S: f64 = 0.1;
+
 /// Probe an audio-bearing media file (video container or standalone audio file like WAV/MP3/FLAC/M4A/OGG)
 /// for audio presence, where its picture starts (ignoring embedded album art), and channel count.
 #[cfg(feature = "ffmpeg")]
@@ -2551,8 +2555,9 @@ impl Mp4Reader {
         } else {
             let start = start_secs.unwrap_or(0.0);
             cmd.arg("-copyts");
-            if probe.picture_from_s + start > 0.0 {
-                cmd.args(["-ss", &format!("{:.9}", probe.picture_from_s + start)]);
+            let from = probe.picture_from_s + start - SOUND_AHEAD_S;
+            if from > 0.0 {
+                cmd.args(["-ss", &format!("{from:.9}")]);
             }
             // `-t` cuts to the sample.
             placed("PTS", probe.picture_at_s + start, duration_secs.map(|dur| dur + 1.0))
