@@ -1963,6 +1963,18 @@ pub struct AutoRouteLora {
     pub strength: Option<f64>,
 }
 
+/// The model that would have suited a take better, where Auto took another: that one isn't on its computer, or has no room there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AutoBetter {
+    pub tool: String,
+    /// What a person reads of it: `MiniMax-H3-Image would suit this better and takes 57 GB.`
+    pub line: String,
+    /// Why it suits better, in the router's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+}
+
 /// Full routing provenance recorded on a take generated via `cozy/auto`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1981,6 +1993,8 @@ pub struct AutoRouteProvenance {
     pub negative_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub better: Option<AutoBetter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

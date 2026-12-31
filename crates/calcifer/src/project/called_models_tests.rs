@@ -283,7 +283,7 @@ fn stands(project: &Project) -> String {
     format!("{}\nsilent {:?}\nerrors {:?}", jobs.collect::<Vec<_>>().join("\n"), walker.silent, project.jobs.board().errors)
 }
 
-async fn comes<T>(project: &Project, what: &str, come: impl Future<Output = T>) -> T {
+pub(super) async fn comes<T>(project: &Project, what: &str, come: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(60), come).await.unwrap_or_else(|_| panic!("{what} didn't come\n{}", stands(project)))
 }
 
@@ -909,17 +909,16 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             }
             assert!(project.jobs.board().ended.is_none() && project.folder.lock().unwrap().asset("Shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
         }
-        // One that was asked on the new machine alone waits as well, for any machine: this computer, which has no GPU, is one now.
+        // One that was asked on the new machine alone waits as well, for any machine. This computer is one now, but has no GPU: the rental's room is what's said.
         let unnoted = api.calcifer.unnoted.lock().await;
         reached_by_nobody("for-boat-alone", 4);
         renders(&api, &project, json!({"names": ["Boat"], "on": ["for-boat-alone"], "no_enhance": true})).await;
         until("it goes there", &|| went("p-h3-image", "for-boat-alone")).await;
         ends("for-boat-alone", vec![]).await;
         drop(unnoted);
-        let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat").and_then(|row| Some(row.no_machine?.line));
-        until("it waits too", &|| held(&project).len() == 2 && line().is_some()).await;
-        assert_eq!(line().unwrap(), "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider. This computer has no GPU, and this needs one: \
-            render it on a new rental.");
+        until("it waits too", &|| held(&project).len() == 2 && missed("Boat").is_some()).await;
+        assert_eq!(missed("Boat").unwrap().line, "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider.");
+        assert_eq!(held(&project)[1], "This needs 6 GB of models, and rental has room for 2 GB.");
         free(&api, 60);
         until("it's sent once there's room", &|| went("minimax-h3", "rental")).await;
         assert!(missed("Shot").is_none());

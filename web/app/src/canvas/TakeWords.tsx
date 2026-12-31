@@ -122,6 +122,11 @@ export function TakeWords({ name, view, number, line }: { name: string; view: No
           )}
         </div>
       )}
+      {details?.routed?.better && (
+        <p className="muted tw-better" title={details.routed.better.rationale ?? undefined}>
+          {details.routed.better.line}
+        </p>
+      )}
       {!coming && details?.enhancedPrompt && (
         <div className="tw-plan">
           <div>

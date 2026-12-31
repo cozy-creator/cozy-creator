@@ -2,7 +2,7 @@
 //!
 //! Exercises:
 //! 1. `cozy run qwen4/ask` with strict JSON `schema` -> parses and validates response JSON.
-//! 2. `cozy route --kind image --style realistic --json` -> verifies routed model & positive prompt.
+//! 2. `cozy route --kind image --json` -> verifies routed model & positive prompt.
 //! 3. `cozy/auto` canvas render (including `--no-enhance` no-op compatibility) using a fixed seed,
 //!    verifying non-blank image output and that the user's raw prompt passes straight through cleanly
 //!    (Owner decision 2026-12-23, cl-1454 Phase 1A: legacy prompt rewriter hard-deleted).

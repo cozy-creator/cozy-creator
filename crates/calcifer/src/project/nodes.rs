@@ -716,6 +716,7 @@ mod tests {
             prompt: "masterpiece, best quality, hero portrait".into(),
             negative_prompt: Some("worst quality, blurry".into()),
             rationale: Some("Anime checkpoint matches stylized illustration request.".into()),
+            better: None,
             warnings: vec![],
         };
         let asset = lock.asset_mut("hero", "image");
