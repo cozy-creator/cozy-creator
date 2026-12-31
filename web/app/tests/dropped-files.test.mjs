@@ -305,6 +305,19 @@ describe("While a dropped file is on its way to Calcifer", () => {
         else drafts.delete(draft)
         return { rev: ++made, takes: [...drafts].map(([of, kept]) => ({ ...kept, id: of })) }
       },
+      // The open one's words are the box's.
+      patchDraft: async (project, name, draft, { active, fields, typed }) => {
+        const said = { ...fields, ...typed?.to }
+        const box = () => Object.fromEntries(Object.entries(held.get(name)).filter(([field]) => field !== "node_kind"))
+        if (active && !drafts.get(draft).active) {
+          for (const [of, kept] of drafts) if (kept.active) drafts.set(of, { ...kept, active: false, fields: box() })
+          drafts.set(draft, { ...drafts.get(draft), active: true })
+          held.set(name, { node_kind: held.get(name).node_kind, ...drafts.get(draft).fields })
+        }
+        const answer = drafts.get(draft).active && Object.keys(said).length ? await client.patchAsset(project, name, { fields, typed }) : { etag: `e${made}`, was: "other", fields: said, heads: [`h${made}`] }
+        if (!drafts.get(draft).active) drafts.set(draft, { ...drafts.get(draft), fields: { ...drafts.get(draft).fields, ...said } })
+        return { ...answer, drafts: { rev: ++made, takes: [...drafts].map(([of, kept]) => ({ ...kept, id: of })) } }
+      },
     }
     outbox = new Outbox()
     store = new CanvasStore(new Proxy(client, {

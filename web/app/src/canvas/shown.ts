@@ -295,6 +295,8 @@ export function watched(node: NodeRecord): { id: string; run?: number; number?: 
 }
 
 export interface Taking {
+  /** The draft it's made of. */
+  draft?: string
   id: string
   run?: number
   queued?: boolean
@@ -324,6 +326,7 @@ export function takingOf(node: NodeRecord): Taking[] {
         queued: take.queued,
         number: take.number ?? undefined,
         ...(createdAt != null ? { createdAt } : {}),
+        ...(take.draft ? { draft: take.draft } : {}),
         ...(take.character_look ? { characterLook: take.character_look } : {}),
         ...(take.with ? { with: take.with } : {}),
       }
@@ -356,8 +359,6 @@ export function activeTakeOf(node: NodeRecord, runNumber?: number): Taking | und
   }
   return pending.length === 1 ? pending[0] : undefined
 }
-
-export const isTakeId = (id: string): boolean => /^project-[0-9a-f]{32}$/.test(id)
 
 export function newTakeId(): string {
   return `project-${Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("")}`
