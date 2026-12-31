@@ -93,8 +93,8 @@ pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &m
     format::asset_type(asked.fields.get(format::ASSET_TYPE))?;
     format::enhanced_map(asked.fields.get(format::ENHANCED))?;
     format::rewriter_choice(asked.fields.get(format::REWRITER))?;
-    if asked.kind.as_deref().is_some_and(|kind| !format::KINDS.contains(&kind) && kind != format::TEXT) {
-        return Err(Error::new(Kind::Validation, "asset_kind", "A box's kind must be text, image, video or audio."));
+    if asked.kind.as_deref().is_some_and(|kind| format::node_kind(Some(&kind.into())).is_err()) {
+        return Err(Error::new(Kind::Validation, "asset_kind", "A box's kind must be text, image, video, audio or scene."));
     }
     if let Some(name) = asked.name.as_deref().filter(|_| asked.exact) {
         format::new_name(name)?;

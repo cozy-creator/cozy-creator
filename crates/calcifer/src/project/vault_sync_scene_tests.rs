@@ -8,8 +8,8 @@ fn scene(dir: &FsPath) -> Value {
     names::opened(dir).written.boxes[0].get("scene").cloned().unwrap()
 }
 
-/// One computer turns Orla and the other sends Bastian elsewhere, and each adds a shot. All of it stands on both, and Undo on one takes back its
-/// own last change alone.
+/// One computer turns Orla and the other sends Bastian elsewhere, and each adds a shot. All of it stands on both, and Undo takes back the
+/// newest change alone, whichever computer made it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_computers_move_two_people() {
     for b_first in [false, true] {
@@ -44,7 +44,7 @@ async fn two_computers_move_two_people() {
 
         let (status, said) = ask("POST", &a, "history/undo", json!({})).await;
         assert_eq!(status, 200, "{said}");
-        both["people"]["Orla"]["facing"] = json!("us");
+        both["people"]["Bastian"] = json!({});
         assert_eq!(scene(&a.1), both, "B first {b_first}");
     }
 }

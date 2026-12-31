@@ -18,11 +18,11 @@ pub(in crate::project) fn kiosk() -> Value {
             "umbrella": {"kind": "umbrella", "place": "Kiosk", "where": "held by", "of": "Bastian"},
         },
         "shots": {
-            "He comes": {"nth": 1, "place": "Kiosk", "seconds": 8, "view": {"shows": ["Orla", "Bastian"], "size": "wide"}, "does": [
+            "He comes": {"nth": 1.0, "place": "Kiosk", "seconds": 8, "view": {"shows": ["Orla", "Bastian"], "size": "wide"}, "does": [
                 {"do": "go", "who": "Bastian", "to": {"where": "in front of", "of": "counter", "facing": "Orla"}, "story": "Bastian comes in"},
                 {"do": "lay", "who": "Bastian", "thing": "umbrella", "to": {"where": "on", "of": "counter"}, "story": "He lays the umbrella down"},
             ]},
-            "He goes": {"nth": 2, "place": "Kiosk", "seconds": 6, "goes_on": true, "view": {"shows": ["umbrella"], "size": "close"}, "does": [
+            "He goes": {"nth": 2.0, "place": "Kiosk", "seconds": 6, "goes_on": true, "view": {"shows": ["umbrella"], "size": "close"}, "does": [
                 {"do": "leave", "who": "Bastian", "story": "Bastian leaves"},
                 {"do": "camera", "view": {"shows": ["Orla"], "size": "medium", "from": "face"}},
             ]},
