@@ -31,6 +31,7 @@ members = [
     "crates/models/qwen-image-2",
     "crates/models/qwen-lm",
     "crates/models/relayvsr",
+    "crates/models/sam3",
     "crates/models/seedvr2",
     "crates/needs",
     "crates/platform",

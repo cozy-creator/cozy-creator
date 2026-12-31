@@ -993,6 +993,13 @@ pub fn ffmpeg_passthrough_args() -> [&'static str; 2] {
     if ffmpeg_supports_fps_mode() { ["-fps_mode", "passthrough"] } else { ["-vsync", "0"] }
 }
 
+/// A key frame a second, for `libx264`, which writes one in 250 frames by itself. To show any frame, a player decodes from the key frame
+/// before it (cl-1948).
+#[cfg(feature = "ffmpeg")]
+pub fn key_frame_args(fps: f64) -> [String; 2] {
+    ["-g".into(), (fps.round().max(1.0) as u32).to_string()]
+}
+
 /// Returns `["-fps_mode", "vfr"]` on FFmpeg `>= 5.1`, else `["-vsync", "vfr"]`.
 #[cfg(feature = "ffmpeg")]
 pub fn ffmpeg_vfr_args() -> [&'static str; 2] {
@@ -1085,7 +1092,7 @@ pub struct Mp4StreamWriterConfig {
     /// emits `-r {num}/{den}` to `ffmpeg` so fractional rates never drift against audio.
     #[serde(default)]
     pub fps_rational: Option<(u32, u32)>,
-    /// Optional explicit H.264 GOP / keyframe interval (`Some(1)` for all-intra + `-bf 0`).
+    /// Optional explicit H.264 GOP / keyframe interval (`Some(1)` for all-intra + `-bf 0`). `None`: [`key_frame_args`].
     pub keyframe_interval: Option<u32>,
     /// `libx264` CRF quality target (default `18`).
     pub crf: u8,
@@ -1448,10 +1455,15 @@ impl Mp4StreamWriter {
             range_flag,
         ]);
 
-        if let Some(gop) = config.keyframe_interval {
-            cmd.args(["-g", &gop.to_string(), "-keyint_min", &gop.to_string()]);
-            if gop == 1 {
-                cmd.args(["-bf", "0"]);
+        match config.keyframe_interval {
+            Some(gop) => {
+                cmd.args(["-g", &gop.to_string(), "-keyint_min", &gop.to_string()]);
+                if gop == 1 {
+                    cmd.args(["-bf", "0"]);
+                }
+            }
+            None => {
+                cmd.args(key_frame_args(f64::from(config.fps)));
             }
         }
 
@@ -1675,6 +1687,10 @@ fn placed(clock: &str, from_s: f64, end_s: Option<f64>) -> String {
     // Cut before it's filled with silence: FFmpeg makes a whole pause at once, 3 GB for one of 90 minutes.
     format!("asetpts=round({clock}-({from_s:.9})/TB),atrim=start=0{end},aresample=async=1:first_pts=0")
 }
+
+/// Sound is read from this much before where it's wanted, and cut there: a packet of AAC needs the one before it, and FFmpeg doesn't read
+/// that where a key frame of the picture stands right at the place.
+pub(crate) const SOUND_AHEAD_S: f64 = 0.1;
 
 /// Probe an audio-bearing media file (video container or standalone audio file like WAV/MP3/FLAC/M4A/OGG)
 /// for audio presence, where its picture starts (ignoring embedded album art), and channel count.
@@ -2539,8 +2555,9 @@ impl Mp4Reader {
         } else {
             let start = start_secs.unwrap_or(0.0);
             cmd.arg("-copyts");
-            if probe.picture_from_s + start > 0.0 {
-                cmd.args(["-ss", &format!("{:.9}", probe.picture_from_s + start)]);
+            let from = probe.picture_from_s + start - SOUND_AHEAD_S;
+            if from > 0.0 {
+                cmd.args(["-ss", &format!("{from:.9}")]);
             }
             // `-t` cuts to the sample.
             placed("PTS", probe.picture_at_s + start, duration_secs.map(|dur| dur + 1.0))

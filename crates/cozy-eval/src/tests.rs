@@ -442,7 +442,7 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
 
     let expected_servable: Vec<String> = api::builtins::all()
         .iter()
-        .filter(|b| b.servable().is_ok() && !b.spec.slots.is_empty())
+        .filter(|b| b.servable().is_ok() && !b.spec.slots.is_empty() && !b.tools().is_empty())
         .map(api::builtins::BuiltinPackage::shown)
         .collect();
     assert_eq!(
