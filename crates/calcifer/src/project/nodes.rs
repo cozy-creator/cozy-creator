@@ -28,7 +28,7 @@ use super::{
     graph::name_key,
     written::{Boxed, Written},
 };
-use crate::api::{Api, Refusal};
+use crate::{api::{Api, Refusal}, store::RunJournal as _};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
 const OWN: [&str; 13] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, format::DRAFTS];
@@ -431,8 +431,8 @@ pub(super) async fn nodes_of(api: &Arc<Api>, project: &Arc<super::Project>, name
 async fn prompt_read(api: &Arc<Api>, project: &Arc<super::Project>, take: &Take<'_>) -> Result<Option<String>, Error> {
     let Some(id) = take.landed.and_then(|(version, _)| version.run_id.as_ref()) else { return Ok(None) };
     let store = api.projects.store(api, &project.id).await?;
-    let Some(run) = store.run(id.as_str())? else { return Ok(None) };
-    let result = api.calcifer.record(&run)?.result.filter(|result| result.get("shot").is_none());
+    let Some(run) = store.run(id.as_str()).map_err(|error| Refusal::from(error).0)? else { return Ok(None) };
+    let result = api.calcifer.record(&run).map_err(|error| Refusal::from(error).0)?.result.filter(|result| result.get("shot").is_none());
     Ok(result.as_ref().and_then(|result| result.get("prompt")?.as_str()).filter(|read| !read.trim().is_empty()).map(str::to_owned))
 }
 
