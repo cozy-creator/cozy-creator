@@ -2644,6 +2644,10 @@ fn a_shot_says_how_it_follows() {
         assert!(!met[0].failed && met[0].output.contains("Make it with write_box") && !met[1].failed && !met[2].failed, "{met:?}");
         assert_eq!((chat.field("Quay", "prompt"), chat.field("Back", "prompt")), (json!("<last-frame:shot_2> <shot_1> stands on a quay. <d>[English] Hello.</d>"), json!("<first-frame:shot_2> <shot_1> from behind.")));
         assert_eq!(chat.field("Roof", "prompt"), "<last-frame:shot_2> A roof.");
+        // A name with a dot is another box's, never that of the one it begins with.
+        let dotted = json!({"name": "Dots", "shots": [made("Pier", "A pier.", json!({"seconds": 6})), made("Pier.Night", "A pier at night.", json!({"follows": "meets", "after": "Pier.Dawn", "picture": "shot_2"}))], "film": [{"clip": "Pier"}, {"clip": "Pier.Night", "seconds": 9}]});
+        assert!(!chat.does("Two piers", &[("plan_timeline", dotted)]).await[0].failed);
+        assert_eq!((chat.field("Pier", "prompt"), chat.field("Pier", "duration_s").as_f64(), chat.field("Pier_Night", "duration_s").as_f64()), (json!("A pier."), Some(6.0), Some(9.0)));
         // Far off, it's said and what's right in the call stays.
         let short = chat.does("Two minutes", &[("plan_timeline", json!({"name": "Long", "length_s": 120, "shots": [made("Only", "A lamp.", json!({}))]}))]).await;
         assert!(!short[0].failed && short[0].output.contains("The film lasts 6.0 seconds and not 120: Only 6.0. Add shots, or make some longer."), "{short:?}");
