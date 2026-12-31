@@ -2322,6 +2322,53 @@ fn a_film_changed_in_part_keeps_the_rest() {
 }
 
 
+/// A prompt written in full goes to a model as it's written, with every picture it names: it gets the model it's for as it's written, and the short
+/// prompt names all that it names. `cozy/auto` that's there already stays, and then no full prompt is kept.
+#[test]
+fn a_full_prompt_reaches_its_model_with_every_picture_it_names() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let mut files = vec![];
+        for (n, name) in ["shot_1", "shot_2"].into_iter().enumerate() {
+            let file = chat.root.path().join(format!("{name}.png"));
+            std::fs::write(&file, [super::link_tests::picture(), vec![n as u8]].concat()).unwrap();
+            files.push(chat.project.folder.keep(&file).unwrap());
+            chat.project.folder.update_lock(|lock| lock.asset_mut(name, "image").versions.push(Version { number: 1, files: [("image".to_owned(), files[n].clone())].into(), ..Default::default() })).unwrap();
+        }
+        make(&chat.api, &chat.project, json!({"name": "sky", "exact": true, "kind": "image", "tool": "cozy/auto", "fields": {"prompt": "A sky."}})).await;
+        let full = "A photograph of the woman in <shot_1> on the left and the man in <shot_2> on the right. <Nobody> waits. <shot_2> laughs.";
+        let did = chat.does("A picture of both", &[
+            ("write_box", json!({"name": "Table", "kind": "image", "prompt": "<shot_1> at a table.", "expanded": full})),
+            ("write_box", json!({"name": "sky", "prompt": "A red sky.", "expanded": "A photograph of a red sky."})),
+            ("plan_timeline", json!({"name": "Film", "shots": [{"shot": "Walk", "prompt": "She walks.", "seconds": 6, "expanded": "summary:\n[reference generation] <Subject 1> walks.\n\nsubject_definitions:\n<Subject 1> is the woman in <shot_1>."}]})),
+        ]).await;
+        assert!(did.iter().all(|did| !did.failed), "{did:?}");
+        for said in ["Its model is qwen-image-2, as none was named.", "Only the full prompt named <shot_2>", "<Nobody> in the full prompt names no box"] {
+            assert!(did[0].output.contains(said), "{said}: {}", did[0].output);
+        }
+        assert_eq!((chat.field("Table", "tool"), chat.field("Table", "prompt")), (json!("qwen-image-2"), json!("<shot_1> at a table. <shot_2>")));
+        assert!(did[1].output.contains("so yours isn't kept"), "{}", did[1].output);
+        assert_eq!((chat.field("sky", "tool"), chat.field("sky", "enhanced")), (json!("cozy/auto"), Value::Null));
+        assert_eq!(chat.field("Walk", "prompt"), "She walks. <shot_1>", "{}", did[2].output);
+
+        super::render(&chat.api, &chat.project.id, serde_json::from_value(json!({"names": ["Table"], "on": ["rental"]})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let payload = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+                let (rows, ..) = store.runs(&crate::store::RunFilter { limit: 20, ..Default::default() }).unwrap();
+                assert!(rows.iter().all(|row| !row.target.contains("prompt-enhancer")), "it's written in full already");
+                if let Some(row) = rows.iter().find(|row| row.target.contains("qwen-image-2")) {
+                    return serde_json::from_str::<Value>(row.spec.payload.as_ref().unwrap().get()).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(payload["prompt"]["text"], "A photograph of the woman in <image1> on the left and the man in <image2> on the right. <Nobody> waits. <image2> laughs.");
+        assert_eq!(payload["prompt"]["references"].as_array().unwrap().iter().map(|held| held["file"].as_str().unwrap()).collect::<Vec<_>>(), files);
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// Each shot says how it follows another. That stands in its words, and the answer says what hangs together in the film.
 #[test]
 fn a_shot_says_how_it_follows() {
