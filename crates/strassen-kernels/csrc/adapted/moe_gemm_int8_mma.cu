@@ -64,7 +64,7 @@ __host__ cudaError_t sort_pairs(void* workspace, size_t& bytes, const uint16_t* 
 // ---- products ----
 
 // A tile: 64 rows by 256 columns, over 64 columns of the inputs at a time. A block of 256 threads makes one after the other and is alone on
-// its part of the card, as its sums take most of the registers there.
+// its part of the card, as its sums take most of the registers there: two at once spill on every card.
 constexpr int kM = 64, kThreads = 256;
 using Product = typename cutlass::gemm::threadblock::DefaultMma<
     int8_t, cutlass::layout::RowMajor, 16, int8_t, cutlass::layout::ColumnMajor, 16, int32_t, cutlass::layout::RowMajor,
