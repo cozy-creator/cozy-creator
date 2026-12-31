@@ -226,10 +226,10 @@ fn it_says_which_heads_and_things_are_seen_and_what_hides_them() {
     close(half.turned.unwrap(), 90. + (1.5_f64 / 5.).atan().to_degrees(), 0.1);
     assert!(boxed.seen == 0. && boxed.hidden_by == Some(What::Thing(1)) && boxed.turned.unwrap() < 0., "{boxed:?}");
 
-    // 9 m away a metre is 172.84 points: the ring is 3.5 points wide.
+    // 9 m away a metre is 172.84 points. The ring shows its front of 2 cm and, 3 m to the side, a third of its left side: 4.6 points.
     let [ring, lost, in_hand, table] = [2, 3, 5, 6].map(thing);
     close(ring.at[0], 0.5 + 3. * 172.84 / 1600., 0.001);
-    close(ring.size[0], 0.02 * 172.84 / 1600., 0.0001);
+    close(ring.size[0], 0.02 * 4. / 3. * 172.84 / 1600., 0.0001);
     assert!(ring.seen > 0.95 && ring.hidden_by.is_none() && ring.turned.is_none(), "{ring:?}");
     assert!(lost.seen == 0. && lost.hidden_by == Some(What::Person(0)), "{lost:?}");
     assert!(in_hand.seen > 0.5, "{in_hand:?}");
