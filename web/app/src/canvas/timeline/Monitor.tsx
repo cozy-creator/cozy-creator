@@ -13,16 +13,18 @@ import { fileOf, type Preview } from "./Preview"
 import { ShotSheet } from "./ShotSheet"
 
 const PICTURE_HEIGHT = 66
+/** How high the picture is in a clip `height` high (timeline.css): its sound has the rest. */
+export const pictureIn = (height: number) => Math.round(height * 0.66)
 /** More than this in one clip, zoomed far in, only the first are drawn. */
 const MOST_TILES = 400
 
 /** Its frames side by side, each in its own shape and as many as there's room for, where they fall in the source: a trim only moves the
  *  window on them. Zoomed in past a frame for each, one stands more than once. */
-export function Strip({ place, scale }: { place: Placed; scale: number }) {
+export function Strip({ place, scale, height = PICTURE_HEIGHT }: { place: Placed; scale: number; height?: number }) {
   const { clip } = place
   const sha256 = clip.sha256
   if (!sha256) return null
-  const tile = PICTURE_HEIGHT * (displayAspect(clip) ?? 16 / 9)
+  const tile = height * (displayAspect(clip) ?? 16 / 9)
   // A video has its one picture until its frames are there.
   const tiles = (
     <div className="tl-tiles">

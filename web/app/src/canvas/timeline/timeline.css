@@ -38,6 +38,37 @@
 .focus-card.edits.has-chat > .image-controls {
   grid-column: 1 / -1;
 }
+/* The border between the film and the timeline, pulled as the chat's is. */
+.tl-pull {
+  position: relative;
+  z-index: 4;
+  grid-column: 1;
+  grid-row: 1;
+  align-self: end;
+  height: 16px;
+  margin-bottom: -16px;
+  cursor: row-resize;
+  touch-action: none;
+}
+.focus-card.edits.has-chat > .tl-pull {
+  grid-column: 2;
+}
+.tl-pull::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  left: calc(50% - 22px);
+  width: 44px;
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--line2) 56%, transparent);
+}
+.tl-pull:is(:hover, :active, :focus-visible) {
+  outline: none;
+}
+.tl-pull:is(:hover, :active, :focus-visible)::after {
+  background: var(--ember);
+}
 .tl-assets {
   position: relative;
   grid-column: 2;
@@ -697,7 +728,8 @@
 }
 .tl-planned-words {
   margin: 28px 18px 0;
-  max-height: 63px;
+  /* Whole lines, as many as the clip has room for. */
+  max-height: max(21px, round(down, var(--tl-clips, 100px) - 37px, 21px));
   overflow: hidden;
   font: 15px / 1.4 var(--sans);
   text-align: left;
@@ -794,7 +826,7 @@
 }
 .tl-clips {
   position: relative;
-  height: 100px;
+  height: var(--tl-clips, 100px);
   margin-top: 8px;
   touch-action: none;
 }
@@ -803,7 +835,7 @@
   position: absolute;
   left: 0;
   top: 0;
-  height: 100px;
+  height: var(--tl-clips, 100px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -825,7 +857,7 @@
   position: absolute;
   left: 0;
   top: 0;
-  height: 100px;
+  height: var(--tl-clips, 100px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -880,7 +912,7 @@
 .tl-picture {
   position: relative;
   flex: none;
-  height: 66px;
+  height: calc(var(--tl-clips, 100px) * 0.66);
   overflow: hidden;
   background: var(--card2);
 }
@@ -945,7 +977,7 @@
 .tl-clip.offline {
   width: 26px;
   margin-left: -13px;
-  height: 66px;
+  height: calc(var(--tl-clips, 100px) * 0.66);
   align-items: center;
   justify-content: center;
   background: var(--bad);
@@ -994,7 +1026,7 @@
 }
 .tl-begins + .tl-planned-words {
   margin: 8px 18px 0 10px;
-  max-height: 84px;
+  max-height: round(down, var(--tl-clips, 100px) - 16px, 21px);
 }
 .tl-clip.planned::after {
   box-shadow: none;
@@ -1066,7 +1098,7 @@
   position: absolute;
   left: 0;
   top: 0;
-  height: 100px;
+  height: var(--tl-clips, 100px);
   padding: 0;
   border: 0;
   border-radius: 6px;
