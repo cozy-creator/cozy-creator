@@ -184,6 +184,15 @@ pub(super) fn slot_of(box_id: &str, draft: &str) -> String {
     format!("{box_id}/{draft}")
 }
 
+/// All that a plan of draft `id` can be made by, or of what the box says, to be stopped: while it's open the box's own, too, which is older than the
+/// draft where its words only then became one.
+pub(super) fn slots_of(held: &Boxed, id: Option<&str>) -> Vec<String> {
+    let its = id.is_some_and(|id| !is_open(held, id));
+    let mut slots = vec![slot(held, id)];
+    if !its && slots[0] != id_of(held) { slots.push(id_of(held)); }
+    slots
+}
+
 /// All that a plan of box `held` can be made by now: its own words', and each of its drafts'.
 pub(super) fn slots(held: &Boxed) -> Vec<String> {
     kept(held).into_iter().flat_map(Map::keys).map(|id| slot(held, Some(id))).chain([id_of(held)]).collect()
@@ -624,9 +633,9 @@ pub(super) async fn put(State(api): State<Arc<Api>>, Path((id, name, draft)): Pa
             (false, true) => *open = None,
             _ => {}
         });
-        Ok(anew.then(|| slot(held, Some(&draft))))
+        Ok(anew.then(|| slots_of(held, Some(&draft))))
     }).map_err(Refusal)?;
-    stale.map(|slot| api.enhancer.cancel_box(&project.id, &slot));
+    stale.iter().flatten().for_each(|slot| drop(api.enhancer.cancel_box(&project.id, slot)));
     Ok(Json(told(&project, &name).map_err(Refusal)?))
 }
 
@@ -718,7 +727,7 @@ pub(super) async fn patch(State(api): State<Arc<Api>>, Path((id, name, draft)): 
     let (fields, heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
     // A plan of what it said before isn't made to its end. One that's only opened or closed goes on, but for that of words that were the box's alone.
     let stale = folder.reading_boxes(|written| written.get(&name).map(|held| {
-        words.then(|| slot(held, Some(&draft))).into_iter().chain(asked.active.is_some().then(|| id_of(held))).collect::<Vec<_>>()
+        words.then(|| slots_of(held, Some(&draft))).into_iter().flatten().chain(asked.active.is_some().then(|| id_of(held))).collect::<Vec<_>>()
     })).map_err(Refusal)?;
     stale.iter().flatten().for_each(|slot| drop(api.enhancer.cancel_box(&project.id, slot)));
     Ok(Json(DraftPatched { drafts, etag, was, warnings, fields, heads }))

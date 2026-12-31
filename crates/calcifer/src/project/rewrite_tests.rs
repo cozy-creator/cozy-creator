@@ -1689,3 +1689,34 @@ fn a_rewrite_made_ahead_stays_its_drafts() {
         assert!(wrong.is_empty(), "{wrong:#?}");
     });
 }
+
+/// The box's own words are rewritten as they become its first draft. What stops a rewrite of that one stops this, too.
+#[test]
+fn a_first_drafts_words_are_rewritten_to_no_end_once_they_change() {
+    deep(async {
+        for stopped in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+            super::plain_tests::has_qwen4(&api);
+            project.folder.set_machines(&["rental".into()]).unwrap();
+            let words = "On the platform at night.";
+            applied(&api, &project, json!({TOOL: {"prompt": words}})).await;
+            let store = api.projects.store(&api, &project.id).await.unwrap();
+            let rewrites = || store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+            let whose = || Path((project.id.clone(), "shot".to_owned()));
+            tokio::spawn(vlm_routes::enhance_asset(State(api.clone()), whose(), Ok(Bytes::from(json!({"speculative": true}).to_string()))));
+            until("asked for", || !rewrites().is_empty()).await;
+            let body = json!({"tool": TOOL, "fields": {"prompt": words}, "active": true});
+            let _ = draft_takes::put(State(api.clone()), Path((project.id.clone(), "shot".into(), "first".into())), Ok(Bytes::from(body.to_string()))).await.map_err(|refused| refused.0).unwrap();
+            let over = || rewrites().iter().all(|run| run.cancel_requested || run.status.is_some());
+            assert!(!over(), "its words are the same");
+            match stopped {
+                true => drop(vlm_routes::cancel_enhance_asset(State(api.clone()), whose()).await.map_err(|refused| refused.0).unwrap()),
+                false => drop(assets::patch(State(api.clone()), whose(), Ok(Bytes::from(json!({"fields": {"prompt": "At dawn."}}).to_string()))).await.map_err(|refused| refused.0).unwrap()),
+            }
+            until("no longer rewritten", over).await;
+            api.down().await.unwrap();
+        }
+    });
+}

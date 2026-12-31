@@ -660,8 +660,8 @@ pub(super) async fn cancel_plan(State(api): State<Arc<Api>>, Path((id, name, dra
     let project = api.projects.get(&api, &id)?;
     let _access = vault::admit_root(project.folder_root()).await.map_err(Refusal)?;
     project.require_view().map_err(Refusal)?;
-    let slot = project.folder.reading_boxes(|written| written.get(&name).map(|held| draft_takes::slot(held, Some(&draft)))).map_err(Refusal)?;
-    slot.map(|slot| api.enhancer.cancel_box(&project.id, &slot));
+    let slots = project.folder.reading_boxes(|written| written.get(&name).map(|held| draft_takes::slots_of(held, Some(&draft)))).map_err(Refusal)?;
+    slots.iter().flatten().for_each(|slot| drop(api.enhancer.cancel_box(&project.id, slot)));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1132,8 +1132,8 @@ pub(super) async fn cancel_enhance_asset(
         .await
         .map_err(Refusal)?;
     project.require_view().map_err(Refusal)?;
-    let slot = project.folder.reading_boxes(|written| written.get(&name).map(|held| draft_takes::slot(held, None))).map_err(Refusal)?;
-    slot.map(|slot| api.enhancer.cancel_box(&project.id, &slot));
+    let slots = project.folder.reading_boxes(|written| written.get(&name).map(|held| draft_takes::slots_of(held, None))).map_err(Refusal)?;
+    slots.iter().flatten().for_each(|slot| drop(api.enhancer.cancel_box(&project.id, slot)));
     Ok(StatusCode::NO_CONTENT)
 }
 
