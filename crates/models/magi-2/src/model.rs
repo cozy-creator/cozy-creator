@@ -3,7 +3,7 @@
 //! From Sand.ai's `inference/model/magi2_preview.py`, with its names; an import stores a weight of each kind of row under the kind's name,
 //! the gates of an MLP before its other half, and each head's experts as a group. The rows lie by kind: picture, sound, text.
 
-use strassen::exec::graph::{FfnAct, Moe, MoeKeys, Router, RouterScore};
+use strassen::exec::graph::CanonicalF32;
 use strassen::prelude::*;
 
 use crate::config::{STREAMS, TransformerConfig};
@@ -150,6 +150,11 @@ fn experts<'g>(b: &Ops<'g>, c: &TransformerConfig, x: Value<'g>) -> Result<Value
     b.moe("", x, &Moe { experts: e.count, top_k: e.top_k, shared: 0, hidden: e.hidden, act: FfnAct::SwiGlu7, router, keys })
 }
 
+/// Something of each branch, in their order.
+fn each<'g>(branches: &[Branch<'g>], mut made: impl FnMut(usize, &Branch<'g>) -> Result<Value<'g>>) -> Result<Vec<Value<'g>>> {
+    branches.iter().enumerate().map(|(i, branch)| made(i, branch)).collect()
+}
+
 /// One step: the velocities of picture and sound of each branch, `[1, rows, channels]` in F32. `noise` is the step's, `[1]` in F32, 1 at the
 /// start. Weights are read once for all branches, and each head's experts are a block of their own, as a layer of them is large.
 pub fn transformer<'g>(
@@ -160,13 +165,12 @@ pub fn transformer<'g>(
     kernel: impl Fn(&Ops<'g>, Value<'g>, (Value<'g>, Value<'g>), Value<'g>) -> Result<Value<'g>>,
 ) -> Result<Vec<[Value<'g>; 2]>> {
     let all = STREAMS * c.width;
-    let each = |made: &mut dyn FnMut(usize, &Branch<'g>) -> Result<Value<'g>>| branches.iter().enumerate().map(|(i, branch)| made(i, branch)).collect::<Result<Vec<_>>>();
 
     let time = |noise: Value<'g>| ops.timestep_embedding(noise, c.time_channels, TimeEmbed::DIFFUSERS_X1000);
     // Words are never noisy.
     let times = [time(noise)?, time(ops.scale(noise, 0.0)?)?];
     let o = ops.sub("pre_adapter");
-    let mut streams = each(&mut |_, branch| {
+    let mut streams = each(branches, |_, branch| {
         let kinds = KINDS.iter().zip(branch.given).zip(branch.rows.by_kind()).enumerate().filter(|(_, (_, count))| *count > 0);
         let rows = kinds.map(|(kind, ((name, given), count))| {
             let wide = o.linear_bias(&format!("{name}_embedder"), given, all)?;
@@ -181,7 +185,7 @@ pub fn transformer<'g>(
         let part = |b, i: usize, name| Part { b, c, rows: &branches[i].rows, outer, name };
         let mut waiting = Vec::with_capacity(branches.len());
         streams = ops.block(layer, "block.layers", |b| {
-            each(&mut |i, branch| {
+            each(branches, |i, branch| {
                 let row = [1, branch.rows.total(), c.width];
                 let attention = part(b, i, "attn");
                 let read = attention.read(streams[i])?;
@@ -202,11 +206,11 @@ pub fn transformer<'g>(
         let slice = c.width / c.experts.heads;
         let mut heads = vec![Vec::with_capacity(c.experts.heads); branches.len()];
         for head in 0..c.experts.heads {
-            let made = ops.block(layer * c.experts.heads + head, "block.heads", |b| each(&mut |i, _| experts(b, c, b.slice(waiting[i].1[1], 2, head * slice, slice)?)))?;
+            let made = ops.block(layer * c.experts.heads + head, "block.heads", |b| each(branches, |i, _| experts(b, c, b.slice(waiting[i].1[1], 2, head * slice, slice)?)))?;
             heads.iter_mut().zip(made).for_each(|(heads, made)| heads.push(made));
         }
         streams = ops.block(layer, "block.merges", |b| {
-            each(&mut |i, _| {
+            each(branches, |i, _| {
                 let (read, [beside, _]) = &waiting[i];
                 let made = b.linear("merge_linear", b.concat(&heads[i], 2)?, c.width)?;
                 part(b, i, "mlp").write(streams[i], read, b.add(made, *beside)?)
