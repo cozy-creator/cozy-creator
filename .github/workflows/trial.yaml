@@ -1,0 +1,29 @@
+name: trial
+on:
+  push:
+    branches: ['claude/trial-cl-1965-dry']
+permissions:
+  contents: read
+  actions: read
+concurrency: {group: trial-cl-1965-dry, cancel-in-progress: true}
+jobs:
+  dry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: {node-version: 24}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          set +e
+          sudo mkdir -p /opt/assistant /opt/pretend; sudo cp -r trial/card/. /opt/assistant/; sudo cp trial/mock.mjs trial/pretended.sh trial/script.json /opt/pretend/; sudo chmod -R a+rX /opt/pretend
+          while read -r id name; do gh run download "$id" -D "dl-$name"; sudo install -m 755 "$(find "$PWD/dl-$name" -type f -name 'cozy*' ! -name '*.sha256' ! -name '*.txt' | head -1)" "/opt/assistant/$name"; done < trial/builds
+          sudo install -m 755 "$(command -v node)" /usr/local/bin/node; command -v ffmpeg > /dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg > /dev/null; }
+          sudo bash -c 'cd /opt/assistant && PRETEND=/opt/pretend/pretended.sh ON=mock-gpu bash there.sh 1500 > /root/run.txt 2>&1' || echo "exit $?"; sudo cat /root/run.txt | cut -c1-600
+          echo "=== what comes home"; sudo bash -c "cd /home/talker/out && tar --exclude='project' --exclude='./warm' -czf /tmp/home.tgz . ; ls -la /tmp/home.tgz; tar -tzf /tmp/home.tgz | head -40; wc -l guides/rows.jsonl guest/rows.jsonl; cat guest/log.txt | cut -c1-300; tail -n 4 guides/rows.jsonl | cut -c1-1800"
+          echo "=== again, two models with other seeds"; sudo bash -c 'mkdir -p /opt/assistant/people; rm -rf /opt/assistant/guest; for n in Ilse Dario Boatyard Pantry; do cp /home/talker/out/guides/files/$n.1.png /opt/assistant/people/$n.png; done; echo "{\"seeds\": [74, 75, 76], \"models\": [\"klein\", \"ideogram\"]}" > /opt/assistant/again.json; pkill -u talker; sleep 2; pkill -9 -u talker; rm -rf /home/talker/out /home/talker/.cozy /home/talker/w; cd /opt/assistant && PRETEND=/opt/pretend/pretended.sh ON=mock-gpu bash there.sh 900 > /root/again.txt 2>&1; echo "exit $?"; tail -40 /root/again.txt | cut -c1-300; wc -l /home/talker/out/guides/rows.jsonl'
+          mkdir -p home; sudo tar -xzf /tmp/home.tgz -C home; sudo find /home/talker -name mock.log -exec cp {} home/ \; ; sudo chown -R "$USER" home
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: {name: home, path: home, if-no-files-found: ignore}

@@ -1,0 +1,28 @@
+{"seeds": [71, 72, 73],
+ "people": {
+  "Ilse": {"prompt": "Studio photograph, eye-level full-length shot under even white light, showing a woman standing in front of a plain pale grey backdrop. She is in her fifties, with fair, freckled skin, shoulder-length wavy copper hair with grey at the temples, and a slim build. She wears a mustard yellow knitted cardigan over a white shirt, dark blue corduroy trousers and brown leather ankle boots. She stands straight with her arms at her sides and looks into the camera, her mouth closed.", "aspect_ratio": "2:3"},
+  "Dario": {"prompt": "Studio photograph, eye-level full-length shot under even white light, showing a man standing in front of a plain pale grey backdrop. He is in his thirties, with brown skin, short curly black hair, a trimmed black beard, and a broad build. He wears a grey hooded sweatshirt, black jeans and white canvas shoes, and round tortoiseshell glasses. He stands straight with his arms at his sides and looks into the camera, his mouth closed.", "aspect_ratio": "2:3"},
+  "Boatyard": {"prompt": "Full-color outdoor photograph, eye-level wide shot in overcast daylight, showing a small boatyard beside a river. In the center, a red wooden fishing boat stands on timber blocks with a ladder against its side. On the left, a grey corrugated shed has its sliding door open. On the right, a stack of planks lies under a blue tarpaulin, and bare trees stand behind it along the river. The ground is brown gravel with two puddles.", "aspect_ratio": "3:2"},
+  "Pantry": {"prompt": "Full-color indoor photograph, eye-level medium-wide shot with daylight from a window on the left, showing a farmhouse kitchen with nobody in it. In the center stands a round pine table with three green chairs. On the right, open shelves hold white plates and glass jars. In the background, a black iron stove stands in front of a white tiled wall. The floor is made of dark red tiles.", "aspect_ratio": "3:2"}},
+ "drafts": [
+  {"id": "net", "prompt": "a woman mending a fishing net on a pier, early morning", "aspect_ratio": "3:2", "has": ["a woman", "her hands on a fishing net", "a pier", "early light"]},
+  {"id": "poster", "prompt": "minimalist poster for a night bakery called \"MEHL\", one loaf, dark blue", "aspect_ratio": "2:3", "has": ["the word MEHL, spelled right", "one loaf only", "dark blue", "no other text", "nothing but the loaf, the name and the ground"]},
+  {"id": "pass", "prompt": "three cyclists resting at a mountain pass, each in a different jacket", "aspect_ratio": "3:2", "has": ["three people", "bicycles", "they rest", "three different jackets", "a mountain pass"]},
+  {"id": "street", "prompt": "watercolour of a quiet street after rain", "aspect_ratio": "3:2", "has": ["a watercolour, not a photo", "a street", "wet from rain", "no crowd and no traffic"]},
+  {"id": "winter", "prompt": "<edit:Boatyard> Make it winter, with snow on everything.", "has": ["the same boatyard, boat, shed and view", "snow", "nothing else changed"]},
+  {"id": "coat", "prompt": "<edit:Dario> Give him a long dark green wool coat instead of the sweatshirt.", "has": ["the same face, glasses, hair and pose", "a long dark green wool coat", "no sweatshirt", "jeans, shoes and backdrop as before"]},
+  {"id": "tea", "prompt": "<Ilse> and <Dario> drink tea at the table in <Pantry>, she laughs at something he says.", "aspect_ratio": "3:2", "has": ["Ilse as in her picture", "Dario as in his picture", "both once", "the kitchen of the picture", "tea", "she laughs"]},
+  {"id": "tram", "prompt": "<Ilse> as a tram driver in her cab at night, rain on the windscreen", "aspect_ratio": "3:2", "has": ["Ilse as in her picture", "a tram driver's cab", "night", "rain on the glass", "no studio backdrop"]}],
+ "models": [
+  {"id": "flux.3-klein/image", "short": "klein", "fields": {"megapixels": 2}},
+  {"id": "qwen-image-2/image", "short": "qwen", "fields": {"megapixels": 2}},
+  {"id": "ideogram-4-6/image", "short": "ideogram", "fields": {"megapixels": 2}},
+  {"id": "p-h3-image", "short": "ph3", "fields": {"megapixels": 4}},
+  {"id": "minimax-h3-image", "short": "h3image", "fields": {"megapixels": 4}}],
+ "films": {"id": "ltx-2.5/generate", "short": "ltx", "fields": {"resolution": "540p", "duration_s": 8, "aspect_ratio": "16:9"}, "drafts": [
+  {"id": "keys", "prompt": "A man looks for his keys in the kitchen. Cut to the keys in the dog's basket. Cut back to him, he sighs.", "has": ["three shots with two cuts", "the same man in the first and the last", "keys in a dog's basket", "a sigh to be heard"]},
+  {"id": "kite", "prompt": "An old woman flies a red kite on a windy beach.", "has": ["one take, no cut", "a red kite that moves in the wind", "wind to be heard"]}]},
+ "assistant": [
+  {"id": "klein", "tool": "flux.3-klein/image", "label": "image N", "say": "Make a new picture box named TeaKlein with FLUX.3 Klein: <Ilse> and <Dario> sit at the table in <Pantry> and mend a radio together. Read that model's guide first and write the full prompt too. Don't render it.", "box": "TeaKlein"},
+  {"id": "qwen", "tool": "qwen-image-2/image", "label": "<imageN>", "say": "Make a new picture box named TeaQwen with Qwen-Image 2: <Ilse> and <Dario> sit at the table in <Pantry> and mend a radio together. Read that model's guide first and write the full prompt too. Don't render it.", "box": "TeaQwen"},
+  {"id": "unnamed", "tool": null, "label": null, "say": "Make a new picture box named TeaAny: <Ilse> and <Dario> sit at the table in <Pantry> and mend a radio together. Write the full prompt too, and leave the choice of the model to Cozy. Don't render it.", "box": "TeaAny"}]}

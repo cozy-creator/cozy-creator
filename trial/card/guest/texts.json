@@ -1,0 +1,10 @@
+{"seeds": [71, 72], "tool": "ideogram-4-6/image", "fields": {"megapixels": 2},
+ "texts": [
+  {"id": "breakfast", "prompt": "a lighthouse keeper's breakfast on a wooden table, seen from above", "aspect_ratio": "3:2", "has": ["seen from above", "a wooden table", "a breakfast", "something that says lighthouse or sea"]},
+  {"id": "cover", "prompt": "book cover for a crime novel called \"Low Tide\", a single wet boot on the sand", "aspect_ratio": "2:3", "has": ["the words Low Tide, spelled right", "one boot only", "wet sand", "it looks like a book cover"]},
+  {"id": "violin", "prompt": "an old man repairing a violin in a cluttered workshop", "aspect_ratio": "3:2", "has": ["an old man", "a violin, whole and in shape", "he works on it", "a cluttered workshop"]},
+  {"id": "sign", "prompt": "hand-painted shop sign on a brick wall that says \"Bread & Nails\"", "aspect_ratio": "3:2", "has": ["the words Bread & Nails, spelled right", "hand-painted", "a brick wall", "no other words"]},
+  {"id": "station", "prompt": "isometric illustration of a tiny weather station on a glacier", "aspect_ratio": "3:2", "has": ["isometric, an illustration", "a weather station", "a glacier", "it's tiny in it"]},
+  {"id": "laundromat", "prompt": "two sisters arguing in a laundromat at night", "aspect_ratio": "3:2", "has": ["two women or girls", "they argue", "washing machines", "night"]},
+  {"id": "hippo", "prompt": "birthday card with a hippo on roller skates and the words \"Happy Birthday Noor\"", "aspect_ratio": "2:3", "has": ["the words Happy Birthday Noor, spelled right", "a hippo", "roller skates on its feet", "it looks like a card"]},
+  {"id": "beetle", "prompt": "macro photo of a green beetle on a rusty nail after rain", "aspect_ratio": "3:2", "has": ["a green beetle", "a rusty nail under it", "drops of water", "a macro photo"]}]}
