@@ -130,6 +130,8 @@ fn identified(spec: &v1::RunSpec, input: &Value, hub: Option<&v1::HubAccess>, te
     // Its priority says when it runs, not what it computes, and what may come for it isn't that either.
     identity.priority = v1::Priority::default();
     identity.downloads = v1::Allowed::default();
+    // Nor are the releases it may come to call: a list item's request is without them.
+    identity.calls = vec![];
     identity.hub = hub.map(|hub| v1::HubAccess {
         origin: if hub.name.is_empty() { &hub.origin } else { &hub.name }.trim_end_matches('/').into(),
         ..Default::default()
@@ -236,6 +238,7 @@ fn spec_of(mut spec: v1::RunSpec, by_owner: bool) -> Result<(crate::runs::Spec, 
         // Whoever else sends a run here can't say it for the person whose disk it is (cl-1762).
         downloads: if by_owner { spec.downloads } else { Default::default() },
         project_scope: spec.project_scope,
+        calls: spec.calls.into(),
         gpus: spec.gpus,
         lane: spec.lane,
         priority: spec.priority,

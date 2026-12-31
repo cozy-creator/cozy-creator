@@ -2648,10 +2648,20 @@ async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum
         let _making = api.projects.making.lock().expect("making lock");
         refuse_own_folder(&path).map_err(Refusal)?;
         refuse_encrypted_parent(&path).map_err(Refusal)?;
-        if Folder::is_project(&path) || vault::encrypted(&path) {
-            let said = format!("{} is already a project.", path.display());
-            return Err(Refusal(Error::new(Kind::Conflict, "project_exists", said).next("cozy status")));
+        for name in [db::DB, project_vault::KEYBAG_FILE] {
+            // One that can't be looked at may be there.
+            match path.join(name).try_exists() {
+                Ok(false) => {}
+                Ok(true) => return Err(Refusal(already_a_project(&path))),
+                // No folder can be made there, which is said below.
+                Err(why) if why.kind() == std::io::ErrorKind::NotADirectory => {}
+                Err(why) => {
+                    let said = format!("Cozy couldn't look into the folder {}, so it made no project there: {why}.", folder_name(&path));
+                    return Err(Refusal(Error::new(Kind::Unavailable, "project_io", said).remedy("Check that its drive is connected and that you may open it.")));
+                }
+            }
         }
+        if vault::encrypted(&path) { return Err(Refusal(already_a_project(&path))); }
         let made = !path.exists();
         std::fs::create_dir_all(&path).map_err(|e| Refusal(unmakeable(&path, e)))?;
         // A folder Calcifer makes is its account's alone: a plain project is otherwise open to other accounts straight from disk.
@@ -2722,6 +2732,10 @@ pub(crate) fn loosened(dir: &FsPath) -> Option<String> {
     None
 }
 
+fn already_a_project(dir: &FsPath) -> Error {
+    Error::new(Kind::Conflict, "project_exists", format!("{} is already a project.", dir.display())).next("cozy status")
+}
+
 /// A folder that can't be made, in a person's words: no permission there, or why not.
 fn unmakeable(path: &FsPath, e: std::io::Error) -> Error {
     match e.kind() {
@@ -2745,15 +2759,27 @@ pub(crate) fn made_new(api: &Api, dir: &FsPath, name: &str, starter: bool) -> Re
     let (id, name) = (fresh_id(), unique_name(api, "", &canonical, name.to_owned())?);
     // Its code and key are in it from its first moment. The index has them first, and keeps a folder that's changing.
     let _changing = vault::Converting::begin(&canonical);
-    new_database_with(&canonical, written, |conn, part| {
+    let store = api.calcifer.store();
+    let failed = |e: crate::store::StoreError| Error::internal("calcifer_store", e.to_string());
+    let (was, new) = (store.project_in(&canonical).map_err(failed)?, id.clone());
+    let made = new_database_with(&canonical, written, |conn, part| {
         // Its database has its name only once it's whole.
         identify_with(api, &canonical, Some((id, name)), None, vec![], false, &|| true, |keep| match keep {
             Keep::Identity { id, name, code } => db::set_identity(conn, part, id, name, Some(code)),
             Keep::Key { key, fresh } => db::set_key(conn, part, key, fresh),
         }).map(drop)
-    })?;
+    });
+    made.inspect_err(|_| not_made(api, &canonical, &new, was.as_ref()))?;
     crate::events::project_changed(&canonical);
     Ok(canonical)
+}
+
+/// Making project `id` in `dir` failed: the index is as it `was`, unless the project is there all the same, as when only its folder couldn't
+/// be flushed.
+fn not_made(api: &Api, dir: &FsPath, id: &str, was: Option<&crate::state::KnownProject>) {
+    if kept_identity(dir).is_some_and(|(there, _)| there == id) { return; }
+    if let Err(why) = api.calcifer.store().project_unmade(id, was) { warn!("the index has a project that wasn't made: {why}"); }
+    if let Some(was) = was.filter(|was| !was.id.starts_with(LOCKED)) { let _ = vault::register_plain_root(dir, &was.id); }
 }
 
 fn new_database(dir: &FsPath, id: &str, name: &str, written: written::Written) -> Result<(), Error> {
@@ -2768,7 +2794,11 @@ fn new_database_with(dir: &FsPath, mut written: written::Written, identified: im
     let io = |e: std::io::Error| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display()));
     let made = db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[], creation.as_ref())
         .and_then(|mut conn| identified(&mut conn, &part).and_then(|()| view::of_new(&conn, &part)).and_then(|()| db::whole(conn, &part)))
-        .and_then(|()| std::fs::rename(&part, dir.join(db::DB)).map_err(io));
+        .and_then(|()| platform::durable::rename_new(&part, &dir.join(db::DB)).map_err(|why| match why.kind() {
+            // It was there all along, or its drive is back.
+            std::io::ErrorKind::AlreadyExists => already_a_project(dir),
+            _ => io(why),
+        }));
     // One that couldn't be finished goes, so the folder can be tried again. One that was there before isn't this one's to remove.
     made.inspect_err(|error| if error.code != "project_db_exists" {
         for end in ["", "-wal", "-shm", "-journal"] {
@@ -6600,16 +6630,16 @@ impl Walk {
         }
     }
 
-    /// Build `v1::Source::Release` for `renderer`, staging a locally installed `.wasm` so Engine
+    /// The release that `renderer` runs from, staging a locally installed `.wasm` so Engine
     /// can run completely offline.
     fn release_source(
         &self,
         hub: &str,
         renderer: &Renderer,
         staged: &mut Vec<StagedInput>,
-    ) -> Result<v1::Source, Error> {
+    ) -> Result<v1::Release, Error> {
         let host_api = self.host.api();
-        if let Some(installed) = host_api.packages.resolve_installed(&renderer.package) {
+        if let Some(installed) = host_api.packages.installed_as(&renderer.package, &renderer.release) {
             // One's own changes as it's worked on; one from a Hub is held to what this project used first.
             let digest = match host_api.packages.own_version(&renderer.package) {
                 Some(_) => installed.digest.clone(),
@@ -6617,14 +6647,14 @@ impl Walk {
             };
             let (card_digest, wasm_inputs) = installed.stage_card()?;
             staged.extend(wasm_inputs);
-            return Ok(v1::Source::Release(v1::Release {
+            return Ok(v1::Release {
                 package: renderer.package.clone(),
                 release: installed.version,
                 digest,
                 card: card_digest,
-            }));
+            });
         }
-        Ok(v1::Source::Release(v1::Release::of(&renderer.package, &renderer.release, &self.pinned(hub, renderer)?)))
+        Ok(v1::Release::of(&renderer.package, &renderer.release, &self.pinned(hub, renderer)?))
     }
 
     /// What has landed, measured: a cut and a function read those sizes, and a film is judged by its frames.
@@ -10212,7 +10242,8 @@ impl Walk {
             }
             _ => soonest,
         };
-        let source = self.release_source(&hub, &renderer, &mut staged).map_err(named)?;
+        let source = v1::Source::Release(self.release_source(&hub, &renderer, &mut staged).map_err(named)?);
+        let calls = self.host.releases_called(&hub, &renderer, &placed, &mut staged, |callee, staged| self.release_source(&hub, callee, staged)).await.map_err(named)?;
         let mut spec = v1::RunSpec {
             kind: v1::RunKind::Call,
             source: Some(source),
@@ -10229,6 +10260,7 @@ impl Walk {
             On::Machine(machine) => self.host.api().machines.lists.predicted(machine, &self.folder().dir.to_string_lossy(), &name, key, &spec),
             _ => None,
         };
+        spec.calls = calls;
         let submit = SubmitRun { project: Some(self.project.id.clone()),
             on: placed,
             hub,

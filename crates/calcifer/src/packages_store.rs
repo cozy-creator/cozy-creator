@@ -841,6 +841,11 @@ impl PackagesStore {
         })
     }
 
+    /// `package` as it's installed here, if that's `release`. One's own is whatever version it's at.
+    pub(crate) fn installed_as(&self, package: &str, release: &str) -> Option<InstalledWasm> {
+        self.resolve_installed(package).filter(|installed| installed.version == release || self.own_version(package).is_some())
+    }
+
     /// Why `package`, installed here, isn't used. None: it is, or it isn't installed.
     pub(crate) fn refused(&self, package: &str) -> Option<Error> {
         let canonical = validate_package_name(package).ok()?;
@@ -1632,6 +1637,23 @@ mod tests {
         let r2 = store.uninstall("acme", "beta").unwrap();
         assert!(r2.removed_blob);
         assert!(!store.root().join(&sha).exists());
+    }
+
+    #[test]
+    fn one_from_a_hub_serves_only_as_the_release_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PackagesStore::new(dir.path().join("packages"));
+        for (package, origin) in [("acme/from-a-hub", None), ("acme/my-own", Some("local".to_owned()))] {
+            let mut interface_doc = sample_interface();
+            interface_doc["package"] = package.into();
+            store.install(InstallInput {
+                package: package.into(), version: "0.2.0".into(), summary: String::new(), wasm_bytes: sample_wasm(), expected_sha256: None,
+                interface_doc, wit_version: None, signature: None, origin,
+            }).unwrap();
+        }
+        let serves = |package: &str, release: &str| store.installed_as(package, release).map(|installed| installed.version);
+        assert_eq!((serves("acme/from-a-hub", "0.2.0").as_deref(), serves("acme/from-a-hub", "0.1.0")), (Some("0.2.0"), None));
+        assert_eq!(serves("acme/my-own", "0.1.0").as_deref(), Some("0.2.0"));
     }
 
     #[test]
