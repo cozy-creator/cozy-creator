@@ -1679,7 +1679,7 @@ fn a_canceled_render_lets_its_chat_go_on() {
     deep(async {
         for rewriting in [false, true] {
             let mut chat = Chat::new().await;
-            let answer = chat.answers("Render it", &[("render", json!({"names": ["shot_2"]}))]);
+            let answer = chat.answers("Render it", &[("render", json!({"names": ["shot_2"]})), ("render", json!({"names": ["shot_2"]}))]);
             chat.till(|chat| chat.asked().is_some()).await;
             let (status, now) = chat.says(json!({"say": "agree", "answer": answer, "asked": chat.asked()})).await;
             assert_eq!(status, 200, "{now}");
@@ -1692,7 +1692,9 @@ fn a_canceled_render_lets_its_chat_go_on() {
             assert_eq!((status, &canceled["dropped"]), (200, &json!(["shot_2"])), "{canceled}");
             chat.till(|chat| chat.went_on(&answer)).await;
             let did = chat.turn(&answer).did["call_0"].clone();
-            assert!(did.failed && did.output.starts_with("shot_2 was canceled. Don't start it again"), "{did:?}");
+            assert!(did.failed && did.output.starts_with("shot_2 was canceled. Don't start it again") && did.output.contains("Stop here") && did.refused == ["shot_2"], "{did:?}");
+            let again = chat.turn(&answer).did["call_1"].clone();
+            assert!(again.failed && again.output.contains("the person said no to this"), "until they write again: {again:?}");
             if rewriting {
                 chat.canceled(1).await;
             }

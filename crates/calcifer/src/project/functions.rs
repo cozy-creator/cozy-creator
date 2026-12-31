@@ -537,14 +537,16 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
             _ => format!("{} didn't render: {}", job.asset, why().unwrap_or_else(|| "it was never sent".into())),
         }
     };
-    let stopped = jobs.iter().any(|job| job.state == JobState::Canceled).then(|| super::chat_work::STOP.to_owned());
-    let lines: Vec<String> = jobs.iter().map(said).chain(started.said.iter().cloned()).chain(stopped).collect();
+    // What its person stops is a no, until they write again.
+    let refused: Vec<String> = jobs.iter().filter(|job| job.state == JobState::Canceled).map(|job| job.asset.clone()).collect();
+    let stop = (!refused.is_empty()).then(|| super::chat_work::STOP.to_owned());
+    let lines: Vec<String> = jobs.iter().map(said).chain(started.said.iter().cloned()).chain(stop).collect();
     let of = makes(folder, started)?;
     let mut made: Vec<&str> = jobs.iter().filter(|job| job.state == JobState::Done).map(|job| job.asset.as_str()).collect();
     made.dedup();
     Ok(Some(match made.is_empty() {
-        true => Did { made: of, ..Did::failed(lines.join("\n"), "Couldn't render") },
-        false => Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), made: of, ..Did::default() },
+        true => Did { made: of, refused, ..Did::failed(lines.join("\n"), "Couldn't render") },
+        false => Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), made: of, refused, ..Did::default() },
     }))
 }
 

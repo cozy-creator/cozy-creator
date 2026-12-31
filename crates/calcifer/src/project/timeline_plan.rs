@@ -33,7 +33,7 @@ pub(super) const ABOUT: &str = include_str!("timeline_plan.md");
 /// How far the film may be from the length its person asked for, in seconds.
 const NEAR_S: f64 = 0.5;
 /// How far off it may be, as a part of that length, for its shots to be made to fit.
-const FITS: f64 = 0.2;
+const FITS: f64 = 0.35;
 /// How long a new shot is that says nothing of it, in seconds: the page's `SLOT_S`.
 const USUAL_S: f64 = 10.0;
 /// The slots of a shot's words that name the one it goes on from.
