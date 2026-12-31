@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use strassen_media::fit::FrameFit;
+use strassen_media::timeline::materialize_audio_slice;
 use strassen_media::video::{decode_video_file_packed_rgb8_with_audio, decode_video_file_resampled_rgb8};
 use strassen_media::{MediaError, Mp4Reader, mux_video_with_source_audio};
 
@@ -299,4 +300,29 @@ fn the_video_carries_nothing_of_the_source_but_its_sound() {
     assert!(!["[CHAPTER]", "Theirs", "=deu"].iter().any(|theirs| now.contains(theirs)), "{now}");
     let bytes = std::fs::read(&out).unwrap();
     assert!(!bytes.windows(6).any(|text| text == b"Theirs"));
+}
+
+/// Sound read from a point is what's there in the film, from its first sample on, also where a key frame stands right there.
+#[test]
+fn sound_read_from_a_key_frame_is_whole_from_its_first_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let (made, film) = (clip(dir.path(), "made.mp4", 6.0, 6.0, "FL+FR"), dir.path().join("film.mp4"));
+    ffmpeg(&["-i", made.to_str().unwrap(), "-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-c:a", "copy"], &film);
+    let all = Mp4Reader::read_audio_stereo_f32(&film, 48_000, None, None).unwrap().left;
+    for from_s in [0.0, 0.04, 1.0, 2.0, 2.5, 3.0, 4.0] {
+        let there = &all[(from_s * 48_000.0) as usize..][..48_000];
+        let wrong = |read: &[f32]| {
+            assert!(read.len().abs_diff(48_000) < 48, "from {from_s} s: {} samples", read.len());
+            read.iter().zip(there).filter(|(read, there)| (*read - *there).abs() > 0.02).count()
+        };
+        let read = Mp4Reader::read_audio_stereo_f32(&film, 48_000, Some(from_s), Some(1.0)).unwrap().left;
+        assert!(wrong(&read) < 5, "from {from_s} s: {} samples are wrong", wrong(&read));
+        for silence_s in [0.0, 0.5] {
+            let slice = dir.path().join(format!("{from_s}-{silence_s}.wav"));
+            materialize_audio_slice(&film, from_s, from_s + 1.0, silence_s, &slice).unwrap();
+            let heard = Mp4Reader::read_audio_stereo_f32(&slice, 48_000, None, None).unwrap().left;
+            let wrong = wrong(&heard[(silence_s * 48_000.0) as usize..]);
+            assert!(wrong < 5, "a slice from {from_s} s behind {silence_s} s: {wrong} samples are wrong");
+        }
+    }
 }
