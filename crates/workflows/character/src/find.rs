@@ -12,16 +12,19 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use strassen::prelude::*;
 
-/// As many pictures as SAM 3 takes in one call, and how many a second are looked at if that's enough.
+/// As many pictures as SAM 3 takes in one call, how many a second are looked at if that's enough, and how many at least, though no more
+/// than `CLOSEST` a second.
 const MOST: usize = 64;
-const A_SECOND: f64 = 4.0;
+const LEAST: usize = 16;
+const A_SECOND: f64 = 2.0;
+const CLOSEST: f64 = 4.0;
 /// As many as the language model takes in one question.
 const SHOWN: usize = 16;
 /// How many it's shown of few people, some moments of each.
 const MOMENTS: usize = 8;
 /// The side of a head and shoulders, in pixels. A picture that is larger than this gives H3 no more.
 const SIDE: u32 = 768;
-const LARGE: f64 = 512.0;
+const LARGE: f64 = 384.0;
 /// Of what is smaller, nobody could say what it is.
 const SMALL: f64 = 48.0;
 /// How much of a picture's width a place needs that nobody is in.
@@ -189,10 +192,10 @@ fn worth(one: &[Hit], all: &[Hit], pictures: &[Pixels]) -> Vec<f64> {
     one.iter().zip(sharp).map(|(hit, sharp)| {
         let [width, height] = size(hit.bounds);
         if width.min(height) < SMALL { return 0.0 }
-        let large = (width.max(height) / LARGE).min(1.0);
+        let large = ((width * height).sqrt() / LARGE).min(1.0);
         // Another of its kind over it: which of the two is before the other, a box doesn't say.
         let over = all.iter().filter(|other| other.frame == hit.frame && other.name == hit.name && *other != hit).map(|other| common(other.bounds, hit.bounds) / area(hit.bounds)).fold(0.0, f64::max);
-        hit.score * large.sqrt() * (0.5 + 0.5 * pictures[hit.frame].whole(hit.bounds)) * (1.0 - 0.5 * over.min(1.0)) * (sharp / sharpest).sqrt()
+        hit.score * large * (0.5 + 0.5 * pictures[hit.frame].whole(hit.bounds)) * (1.0 - 0.5 * over.min(1.0)) * (sharp / sharpest).sqrt()
     }).collect()
 }
 
@@ -206,7 +209,7 @@ fn apart(ranked: &[(f64, Hit)], count: usize) -> Vec<(f64, Hit)> {
     taken
 }
 
-/// `MOST` moments at most, `A_SECOND` if that's enough, spread over the seconds in which something of `look` is to be found.
+/// `MOST` moments at most, `LEAST` at least, `A_SECOND` if that's between them, spread over the seconds in which something of `look` is to be found.
 fn moments(look: &[Look], ends: f64) -> Vec<f64> {
     let mut spans: Vec<(f64, f64)> = look.iter().map(|one| (one.from_s.max(0.0), one.until_s.unwrap_or(ends).min(ends))).filter(|(from, until)| until > from).collect();
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -218,7 +221,8 @@ fn moments(look: &[Look], ends: f64) -> Vec<f64> {
         }
     }
     let seconds: f64 = whole.iter().map(|(from, until)| until - from).sum();
-    let count = ((seconds * A_SECOND).ceil() as usize).min(MOST);
+    let many = |a_second: f64| (seconds * a_second).ceil() as usize;
+    let count = many(A_SECOND).max(LEAST).min(many(CLOSEST)).min(MOST);
     (0..count).filter_map(|n| {
         let mut at = seconds * (n as f64 + 0.5) / count as f64;
         whole.iter().find_map(|(from, until)| if at < until - from { Some(from + at) } else { at -= until - from; None })
@@ -415,7 +419,7 @@ async fn see(req: &mut Request<'_>, input: &FindInVideoInput, look: &[Look]) -> 
     Ok(Seen { frames, at_s, pictures, names, hits })
 }
 
-/// Which of `best` is the one that `looks` describes. None: none of them.
+/// Which of `best` is the one that `looks` describes: of its good pictures, the one that the language model likes best. None: none of them.
 async fn meant(req: &mut Request<'_>, seen: &Seen, best: &[(f64, Hit)], looks: &str, give: Give) -> Result<Option<usize>> {
     let mut shown = vec![];
     for (_, hit) in best.iter().take(SHOWN) {
@@ -425,18 +429,26 @@ async fn meant(req: &mut Request<'_>, seen: &Seen, best: &[(f64, Hit)], looks: &
         shown.push(req.spawn(CROP, CropInput { image, x, y, width, height, side: Some(width.max(height).min(SIDE)) }).await?.staged_ref());
     }
     let count = shown.len();
-    let clear = if give == Give::Head { "whose face is seen best" } else { "that shows most of them, with nothing before them" };
+    let first = if give == Give::Head { "the one whose face is seen best" } else { "the one that shows most of them, with nothing before them" };
     let question = format!(
-        "These {count} pictures are cut out of one video, numbered from 1, each around one of those in it, who fills its height. Which one is cut out around the one described here? \
-         0 if none is. Do not take somebody else for them, nor whoever stands beside them. Of several pictures of them, the one {clear}.\nThe one described: {looks}"
+        "These {count} pictures are cut out of one video, numbered from 1, each around one of those in it, who fills its height. Which are cut out around the one described here? \
+         None, if that one isn't there. Do not take somebody else for them, nor whoever stands beside them. Put {first} first.\nThe one described: {looks}"
     );
-    let schema = json!({"type": "object", "required": ["picture"], "additionalProperties": false, "properties": {"picture": {"type": "integer", "minimum": 0, "maximum": count}}});
+    let number = json!({"type": "integer", "minimum": 1, "maximum": count});
+    let schema = json!({"type": "object", "required": ["pictures"], "additionalProperties": false, "properties": {"pictures": {"type": "array", "items": number, "maxItems": count}}});
     #[derive(Deserialize)]
     struct Answer {
-        picture: usize,
+        pictures: Vec<usize>,
     }
     let answer: Answer = serde_json::from_str(&ask(req, &shown, &question, Some(schema)).await?).map_err(|_| invalid("The vision model's answer about the video can't be read. Try again."))?;
-    Ok(answer.picture.checked_sub(1).filter(|at| *at < count))
+    Ok(liked(best, &answer.pictures))
+}
+
+/// The first of `pictures`, numbers of `best` from 1, that isn't much worse than another of them: from far away a face is seen too.
+fn liked(best: &[(f64, Hit)], pictures: &[usize]) -> Option<usize> {
+    let of_it = || pictures.iter().filter_map(|number| number.checked_sub(1)).filter(|at| *at < best.len());
+    let most = of_it().map(|at| best[at].0).fold(0.0, f64::max);
+    of_it().find(|at| best[*at].0 >= 0.6 * most)
 }
 
 pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Result<Found> {
@@ -574,9 +586,9 @@ mod tests {
         assert_eq!(moments(&[look(0.0, 0.5)], 60.0), [0.125, 0.375]);
         assert!(moments(&[look(5.0, 5.0)], 60.0).is_empty() && moments(&[look(9.0, 12.0)], 8.0).is_empty());
         let two = moments(&[look(24.0, 36.0), look(0.0, 12.0), look(6.0, 12.0)], 60.0);
-        assert_eq!(two.len(), MOST);
+        assert_eq!((two.len(), moments(&[look(0.0, 5.0)], 60.0).len(), moments(&[look(0.0, 60.0)], 60.0).len()), (48, LEAST, MOST));
         assert!(two.iter().all(|at| (0.0..12.0).contains(at) || (24.0..36.0).contains(at)), "{two:?}");
-        assert_eq!(two.iter().filter(|at| **at < 12.0).count(), MOST / 2);
+        assert_eq!(two.iter().filter(|at| **at < 12.0).count(), 24);
     }
 
     #[test]
@@ -624,6 +636,8 @@ mod tests {
         let all = appearances(&[left(0), right(0), left(1), right(1), left(2), hit(3, [500.0, 0.0, 700.0, 300.0])]);
         assert_eq!(all.iter().map(Vec::len).collect::<Vec<_>>(), [3, 2, 1]);
         let ranked: Vec<(f64, Hit)> = [(0.9, 4), (0.8, 5), (0.7, 2), (0.6, 8), (0.5, 0)].map(|(worth, frame)| (worth, left(frame))).into();
+        assert_eq!(liked(&ranked, &[5, 3, 1]), Some(2), "the fifth is from too far away, and the third is liked better than the first");
+        assert_eq!((liked(&ranked, &[]), liked(&ranked, &[0, 9])), (None, None));
         assert_eq!(apart(&ranked, 3).iter().map(|one| one.1.frame).collect::<Vec<_>>(), [4, 8, 0]);
     }
 
