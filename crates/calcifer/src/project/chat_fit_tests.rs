@@ -936,6 +936,52 @@ fn a_picture_the_model_no_longer_sees_is_named() {
     });
 }
 
+/// A summary shows a picture whose box is deleted for good since. The chat got too long for one reading: it's summed up in parts, and no part, nor what
+/// comes after, is sent the picture. The next summary is told that it was deleted.
+#[test]
+fn a_chat_with_a_deleted_picture_is_still_summed_up() {
+    deep(async {
+        let chat = Chat::new(LARGE, 40_000).await;
+        let folder = &chat.project.folder;
+        let bytes = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==").unwrap();
+        let path = chat.root.path().join("sky.png");
+        std::fs::write(&path, &bytes).unwrap();
+        let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        let kept = folder.take_held(&path, &sha256).unwrap();
+        super::element(&chat.project, &chat.project.id, "sky", None, None, kept, true, BTreeMap::new(), &BTreeMap::new()).unwrap();
+        *chat.model.target.lock().unwrap() = Some(12_000);
+        chat.asks(&filler("Look at <sky>. My boat is called FACT-marigold and is moored at FACT-berth-14.")).await;
+        for n in 1..=9 { chat.asks(&filler(&format!("Point {n}."))).await; }
+        assert_eq!(chat.model.summaries(), 1);
+        *chat.model.target.lock().unwrap() = None;
+        chat.asks(&filler("Point 10.")).await;
+        folder.update_lock(|lock| {
+            let turns = lock.asset_mut("chat", "text").versions.iter_mut().rev().filter_map(|version| version.turn.as_mut());
+            let summary = turns.filter_map(|turn| turn.summed.as_mut()).map(|summed| &mut summed.summary).next().expect("it goes on from its summary");
+            summary.text += " [file 1] shows the sky.";
+            summary.files = vec![crate::compaction::File { n: 1, kind: "image".into(), sha256: sha256.clone(), name: "sky".into() }];
+            summary.unseen.clear();
+        }).unwrap();
+        for n in 11..=18 { chat.asks(&filler(&format!("Point {n}."))).await; }
+        assert!(json!(chat.model.heard().last().unwrap().messages()).to_string().contains(&sha256), "until then it's shown");
+
+        assert!(chat.http.delete(format!("{}/assets/sky", chat.at)).send().await.unwrap().status().is_success());
+        super::purge::purge(folder, super::now_ms() + super::purge::window_ms() + 1).unwrap();
+        let (before, summaries) = (chat.model.heard().len(), chat.model.summaries());
+        *chat.model.card.lock().unwrap() = Some(4_096);
+        for _ in 0..2 {
+            chat.asks("RECALL").await;
+            let (_, _, answer, _, failure) = chat.shown("chat").await.pop().unwrap();
+            assert_eq!((answer.as_str(), failure), (FACTS, None));
+        }
+        assert!(chat.model.summaries() > summaries + 1, "in parts");
+        let since: Vec<String> = chat.model.heard()[before..].iter().map(|heard| json!(heard.all()).to_string()).collect();
+        assert!(since.iter().all(|said| !said.contains(&sha256)) && since.iter().any(|said| said.contains("[file 1: The picture was deleted.]")), "{since:?}");
+        assert!(chat.shown("chat").await.pop().unwrap().3.is_some());
+        chat.down().await;
+    });
+}
+
 fn holds(dir: &std::path::Path, needle: &[u8], but: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path != but).find_map(|path| match path.is_dir() {
         true => holds(&path, needle, but),
