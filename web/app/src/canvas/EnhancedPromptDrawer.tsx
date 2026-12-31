@@ -135,6 +135,8 @@ export function describeEnhancedDrawerState(opts: {
   /** With the rewriter off: the settings that then go out unchosen (`madeAsWritten`). */
   asWritten?: string
   waits: boolean
+  /** It's another draft than the one the box says, which alone is rewritten ahead. */
+  aside?: boolean
   outdated: boolean
   hasPrompt: boolean
   serverToolMatches: boolean
@@ -143,8 +145,8 @@ export function describeEnhancedDrawerState(opts: {
   entryLabel?: string | null
   liveEnhancing: EnhancingNow | null
 }): EnhancedDrawerPresentation {
-  const { off, asWritten, waits, outdated, hasPrompt, serverToolMatches, localBusy, rewrite, entryLabel, liveEnhancing } = opts
-  const canInvoke = !off && !waits && serverToolMatches && hasPrompt
+  const { off, asWritten, waits, aside, outdated, hasPrompt, serverToolMatches, localBusy, rewrite, entryLabel, liveEnhancing } = opts
+  const canInvoke = !off && !waits && !aside && serverToolMatches && hasPrompt
   if (off) {
     return {
       phase: "off",
@@ -187,6 +189,8 @@ export function describeEnhancedDrawerState(opts: {
     badge: "",
     bodyNote: waits
       ? "This mentions a box that isn't made yet. Your prompt is rewritten once it is."
+      : aside
+        ? "This draft's prompt is rewritten when it's rendered."
       : outdated
         ? "Something the last rewrite was written from has changed. A render asks for a new one."
         : "The rewrite of your prompt appears here once it's ready.",
@@ -231,6 +235,7 @@ export function EnhancedPromptDrawer({
   )
   const rewrite = entry?.prompt ?? ""
   const waits = !off && readsUnmade(view.asset)
+  const aside = store.writesAside(name)
   const outdated = !rewrite && Boolean(activeRaw?.prompt)
   const draftId = store.activeDraftIdOf(name) ?? "live"
   const liveEnhancing = useMemo(
@@ -274,7 +279,7 @@ export function EnhancedPromptDrawer({
     async (opts: { speculative: boolean; force: boolean; takesPlace?: boolean; pinnedReferences?: string[] }) => {
       const projectId = store.projectId
       const trimmed = prompt.trim()
-      if (!projectId || !tool || serverTool !== tool || !trimmed || enhancerMode === "off" || waits) return
+      if (!projectId || !tool || serverTool !== tool || !trimmed || enhancerMode === "off" || waits || aside) return
       if (!opts.force && !opts.takesPlace && reqKey === lastRequestedRef.current) return
       clearIdleTimer()
       lastRequestedRef.current = reqKey
@@ -320,7 +325,7 @@ export function EnhancedPromptDrawer({
         }
       }
     },
-    [clearIdleTimer, store, name, tool, serverTool, reqKey, activeModelKey, prompt, enhancerMode, waits, client],
+    [clearIdleTimer, store, name, tool, serverTool, reqKey, activeModelKey, prompt, enhancerMode, waits, aside, client],
   )
 
   askRef.current = triggerEnhance
@@ -395,6 +400,7 @@ export function EnhancedPromptDrawer({
     off,
     asWritten,
     waits,
+    aside,
     outdated,
     hasPrompt: Boolean(prompt.trim()),
     serverToolMatches: serverTool === tool,
@@ -461,7 +467,7 @@ export function EnhancedPromptDrawer({
                       className="tb enhanced-drawer-include canvas-control"
                       aria-pressed="false"
                       data-pin-ref={refId}
-                      disabled={busy || waits || serverTool !== tool || !prompt.trim()}
+                      disabled={busy || waits || aside || serverTool !== tool || !prompt.trim()}
                       onClick={() =>
                         void triggerEnhance({
                           speculative: false,
@@ -490,7 +496,7 @@ export function EnhancedPromptDrawer({
                       aria-pressed="true"
                       data-unpin-ref={refId}
                       title="Unpin and let the rewriter decide"
-                      disabled={busy || waits || serverTool !== tool || !prompt.trim()}
+                      disabled={busy || waits || aside || serverTool !== tool || !prompt.trim()}
                       onClick={() =>
                         void triggerEnhance({
                           speculative: false,

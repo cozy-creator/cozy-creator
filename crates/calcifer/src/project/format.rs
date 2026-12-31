@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use api::{
     canonical_prompt::EnhancerMode,
     error::{Error, Kind},
-    calcifer::project::{Read, Timeline, Track, Warning},
+    calcifer::project::{Read, Timeline, Warning},
     calcifer::tool::EDIT,
 };
 use serde_json::{Map, Value, json};
@@ -917,9 +917,6 @@ impl Doc {
         // `null` is no value, and takes back what defaults gave.
         inputs.retain(|_, value| !value.is_null());
         made.retain(|_, value| !value.is_null());
-        if tool.as_deref() == Some(EDIT) && inputs.get("tracks").and_then(Value::as_array).is_some_and(|tracks| tracks.len() > 1) {
-            self.warn(name, format!("{name}: an edit uses only one track for now, so Cozy left out the others."));
-        }
         let hollow = body.is_empty() || tool.as_deref().is_none_or(|tool| made_here(tool) && kind_made_here(tool).is_none());
         self.index.insert(key, self.assets.len());
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
@@ -1443,7 +1440,7 @@ impl Doc {
             flat.insert(REWRITER.to_owned(), json!(rewriter));
         }
         if let Some(tracks) = flat.remove("tracks") {
-            let timeline = Timeline { tracks: vec![Track { clips: super::tools::clips_of(&tracks) }] };
+            let timeline = Timeline { tracks: super::tools::tracks_of(super::tools::clips_of(&tracks)) };
             flat.insert("timeline".to_owned(), serde_json::to_value(timeline).expect("clips serialize"));
         }
         flat

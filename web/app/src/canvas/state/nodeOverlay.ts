@@ -60,6 +60,10 @@ export type OverlayEvent =
       readonly type: "user_clear_write"
     }
   | {
+      /** Another draft shows from now: what was changed in the one before, on its way or not, doesn't lie over it. */
+      readonly type: "user_leave_draft"
+    }
+  | {
       readonly type: "user_delete"
       readonly serverName: string
       readonly snapshot: GoneSnapshot
@@ -187,6 +191,7 @@ function applyWriteMutation(
     | { type: "user_overlay_patch" }
     | { type: "user_prune_fields" }
     | { type: "user_clear_write" }
+    | { type: "user_leave_draft" }
     | { type: "server_ack" }
     | { type: "server_error" }
   >,
@@ -241,6 +246,8 @@ function applyWriteMutation(
         sentFields: {},
         seq: current.inFlightCount > 0 ? current.seq : -1,
       }
+    case "user_leave_draft":
+      return EMPTY_WRITE
     case "server_ack": {
       if (event.op === "write") {
         const remaining = Math.max(0, current.inFlightCount - 1)
@@ -358,6 +365,7 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
         case "user_overlay_patch":
         case "user_prune_fields":
         case "user_clear_write":
+        case "user_leave_draft":
           return { overlay: overlayFromWrite(applyWriteMutation(EMPTY_WRITE, event)), effects: [] }
         case "user_delete":
           return {
@@ -436,7 +444,8 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
         case "user_write":
         case "user_overlay_patch":
         case "user_prune_fields":
-        case "user_clear_write": {
+        case "user_clear_write":
+        case "user_leave_draft": {
           const nextPending = applyWriteMutation(toPendingWrite(overlay) ?? EMPTY_WRITE, event)
           return {
             overlay: { ...overlay, pendingWrite: isWriteStateEmpty(nextPending) ? undefined : nextPending },
@@ -597,7 +606,8 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
         case "user_write":
         case "user_overlay_patch":
         case "user_prune_fields":
-        case "user_clear_write": {
+        case "user_clear_write":
+        case "user_leave_draft": {
           const nextPending = applyWriteMutation(overlay.pendingWrite ?? EMPTY_WRITE, event)
           return {
             overlay: { ...overlay, pendingWrite: isWriteStateEmpty(nextPending) ? undefined : nextPending },
@@ -773,6 +783,7 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
         case "user_overlay_patch":
         case "user_prune_fields":
         case "user_clear_write":
+        case "user_leave_draft":
           return { overlay: overlayFromWrite(applyWriteMutation(overlay, event)), effects: [] }
         case "user_delete":
           return {
@@ -822,6 +833,7 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
         case "user_overlay_patch":
         case "user_prune_fields":
         case "user_clear_write":
+        case "user_leave_draft":
         case "user_delete":
           return { overlay, effects: [] }
         case "server_ack": {

@@ -931,6 +931,10 @@ framing?: Framing | null,
  */
 at?: number | null,
 /**
+ * On a version's clip: how many rows above the film's own it was, below it less than none. None: in the film's own.
+ */
+row?: number | null,
+/**
  * On a version's clip: the file it cut.
  */
 sha256?: string | null, };
@@ -979,6 +983,10 @@ framing?: Framing | null,
  * The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
  */
 at?: number | null,
+/**
+ * On a version's clip: how many rows above the film's own it was, below it less than none. None: in the film's own.
+ */
+row?: number | null,
 /**
  * On a version's clip: the file it cut.
  */
@@ -5045,7 +5053,11 @@ export type Tools = { tools: Array<Tool>, };
 /**
  * One track's clips as they read now.
  */
-export type TrackNow = { clips: Array<ClipNow>, };
+export type TrackNow = {
+/**
+ * The film's own row, where that isn't the lowest.
+ */
+main?: boolean, clips: Array<ClipNow>, };
 
 /**
  * Splices of a box's words, by where they are: a field, or words in one (`prompt`), made on the project document as it
