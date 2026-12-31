@@ -1445,6 +1445,33 @@ fn an_expansion_holds_settings_and_a_take_keeps_its_request() {
     });
 }
 
+/// A chat's answer keeps no request: each is sent the whole conversation, which its turns hold already.
+#[test]
+fn a_chats_answers_dont_keep_the_conversation_again() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let made = json!({"name": "chat", "exact": true, "kind": "text", "tool": super::chat_tests::TOOL, "fields": {}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        for (question, after) in [("Which lamp is it?", None), ("And at noon?", Some("<chat.1>"))] {
+            let mut ask = json!({"names": ["chat"], "on": ["rental"], "question": question, "join": false});
+            if let Some(take) = after { ask["pickup"] = json!({"take": take, "out_frame": 0}); }
+            let take = super::render(&api, &project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap().takes.remove(0);
+            let pending = sent(&project, &take).await;
+            let run = store.run_by_number(pending.run).unwrap().unwrap();
+            assert!(run.spec.payload.unwrap().get().contains("Which lamp is it?"), "{question}");
+            assert!(pending.version.turn.is_some() && pending.version.request.is_none(), "{question}: {:?}", pending.version.request);
+            let result = v1::Json::parse(r#"{"text": "The old one."}"#).unwrap();
+            ends(&api, &project, &take, v1::Outcome { status: "succeeded".into(), result: Some(result), ..Default::default() }).await;
+        }
+        let lock = project.folder.lock().unwrap();
+        let answers = &lock.asset("chat").unwrap().versions;
+        assert!(answers.len() == 2 && answers.iter().all(|answer| answer.turn.is_some() && answer.request.is_none()), "{answers:?}");
+        api.down().await.unwrap();
+    });
+}
+
 /// Of what a take of an encrypted project was asked with, nothing is written outside it: not while it's on its way, and not once it's there.
 #[test]
 fn an_encrypted_projects_request_stays_in_it() {
