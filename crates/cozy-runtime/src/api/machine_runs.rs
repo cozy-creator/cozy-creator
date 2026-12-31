@@ -27,8 +27,6 @@ fn visible(grant: &Grant, event: &mut v1::RunEvent) -> bool {
     }
 }
 
-/// A run's log after `cursor`, its current state first, until its outcome or the caller leaves;
-/// it holds no admission. An output-limited grant (`limit`) sees only what [`visible`] keeps.
 /// Says nothing and never ends by itself: the hold on run `id`'s GPU lasts as long as somebody has this open (`path::HOLD`).
 pub(crate) async fn hold<T>(runs: Arc<Runs>, actor: VerifiedActor, id: String) -> Result<impl futures_util::Stream<Item = T> + Send + 'static, Error> {
     let hold = blocking(&runs, move |runs| runs.hold(actor, &id)).await?;
@@ -38,6 +36,8 @@ pub(crate) async fn hold<T>(runs: Arc<Runs>, actor: VerifiedActor, id: String) -
     }))
 }
 
+/// A run's log after `cursor`, its current state first, until its outcome or the caller leaves;
+/// it holds no admission. An output-limited grant (`limit`) sees only what [`visible`] keeps.
 pub(crate) async fn follow(
     runs: Arc<Runs>,
     actor: VerifiedActor,
