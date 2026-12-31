@@ -9,7 +9,7 @@ use strassen::author::CheckpointWeightStore;
 use strassen::author::pipeline::compile_plan_for;
 use strassen::engine::EngineConfig;
 use strassen::exec::graph::{AttentionMask, AttentionParams, AttnBiasKind, AttnExtraMeta, OpGraph, OpKind, OperandQuantMask, PrecisionReq};
-use strassen::exec::{GraphBuilder, LiveExecBackend};
+use strassen::exec::{GraphBuilder, LiveBackendConfig, LiveExecBackend};
 use strassen::prelude::{DType, TensorDesc};
 use strassen::{Engine, HardwareBudget, SmArch};
 
@@ -72,7 +72,8 @@ fn budget() -> HardwareBudget {
 }
 
 fn run(engine: &Arc<Engine>, g: &OpGraph, x: &BTreeMap<strassen::exec::graph::ValId, Vec<u8>>, times: usize) -> (Vec<Vec<u8>>, Vec<f64>, u64) {
-    let mut be = LiveExecBackend::new(Arc::clone(engine));
+    let config = LiveBackendConfig { enable_cuda_graphs: engine.is_cuda(), ..LiveBackendConfig::default() };
+    let mut be = LiveExecBackend::with_config(Arc::clone(engine), config);
     be.bind_weight_source(Arc::new(CheckpointWeightStore::new()));
     let plan = compile_plan_for(g, &be, &budget()).unwrap().primary().unwrap().clone();
     println!("KERNEL {} peak {:.2} GiB", plan.arena.kernel_choices[0].kernel_id, plan.peak_total_vram_bytes as f64 / f64::from(1 << 30));
