@@ -745,12 +745,22 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
         }
     });
     let a = calcifer(&f, "ca", &f.a).await;
+    // Of the box, of a draft of it that isn't open, of that one open, and closed again.
+    for way in ["box", "closed", "open", "closed again"] {
+    for (name, tool) in [("one", "qwen-image-2/image"), ("cut", "cozy/edit")] {
+        if way == "closed" { assert_eq!(ask("PUT", &a, &format!("assets/{name}/drafts/other"), json!({"tool": tool, "fields": {}})).await.0, 200); }
+        if way == "open" { assert_eq!(ask("PATCH", &a, &format!("assets/{name}/drafts/other"), json!({"active": true})).await.0, 200); }
+        if way == "closed again" { assert_eq!(ask("PATCH", &a, &format!("assets/{name}/drafts/other"), json!({"active": false})).await.0, 200); }
+    }
+    let at = |name: &str| if way == "box" { format!("assets/{name}") } else { format!("assets/{name}/drafts/other") };
     let read = async |name: &str, field: &str| {
         let said: Value = serde_json::from_str(&ask("POST", &a, "read", json!({"names": [name]})).await.1).unwrap();
-        (said["found"][0]["fields"][field].clone(), said["heads"].clone())
+        let found = &said["found"][0];
+        let fields = if way.starts_with("closed") { &found["drafts"]["takes"].as_array().unwrap().iter().find(|draft| draft["id"] == "other").unwrap()["fields"] } else { &found["fields"] };
+        (fields[field].clone(), said["heads"].clone())
     };
     let save = async |name: &str, body: Value| {
-        let (status, said) = ask("PATCH", &a, &format!("assets/{name}"), body).await;
+        let (status, said) = ask("PATCH", &a, &at(name), body).await;
         assert_eq!(status, 200, "{name}: {said}");
         serde_json::from_str::<Value>(&said).unwrap()
     };
@@ -795,7 +805,9 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
         // Added by both.
         ("one", "lora", json!(null), json!([{"ref": "a", "strength": 0.4}]), json!([{"ref": "a", "strength": 0.8}]), json!([{"ref": "a", "strength": 0.8}])),
     ] {
-        let case = format!("{name}'s {field}: {was} to {theirs} and {mine}");
+        // Whose photos they are is the box's own.
+        if way != "box" && field == "character" { continue; }
+        let case = format!("{way}: {name}'s {field}: {was} to {theirs} and {mine}");
         save(name, json!({"fields": {field: was}})).await;
         let (_, heads) = read(name, field).await;
         save(name, json!({"fields": {field: theirs}})).await;
@@ -810,7 +822,7 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
             save(name, json!({"fields": {field: if done { theirs.clone() } else { was.clone() }}})).await;
             let (_, before) = read(name, field).await;
             if done {
-                let said = reqwest::Client::new().patch(format!("{}/assets/{name}", a.2)).header("idempotency-key", &key).json(&json!({"fields": {field: was}, "made_on": {field: before}})).send().await.unwrap();
+                let said = reqwest::Client::new().patch(format!("{}/{}", a.2, at(name))).header("idempotency-key", &key).json(&json!({"fields": {field: was}, "made_on": {field: before}})).send().await.unwrap();
                 assert_eq!(said.status(), 200);
             }
             save(name, json!({"fields": {field: theirs}})).await;
@@ -825,6 +837,39 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
             assert_eq!(read(name, field).await.0, as_read(field, mine.clone()), "{case}");
             save(name, json!({"fields": {field: theirs}})).await;
         }
+        let same = save(name, json!({"fields": {field: theirs}})).await;
+        assert_eq!(same["etag"], same["was"], "{case}, said again");
+        let changed = save(name, json!({"fields": {field: mine}})).await;
+        assert!(field == "character" || changed["etag"] != same["etag"] && changed["was"] == same["etag"], "{case}: {changed}");
+    }
+    }
+}
+
+/// A save made on what a page read before the draft was there is that draft's all the same: what the box said then was another draft's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_newer_than_what_a_save_was_made_on_takes_it_whole() {
+    for (opens, before) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (fox, lamps) = ("a red fox in the snow at dawn, soft light", "two brass lamps on a long workbench");
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| { written.boxes[0].set("tool", json!("qwen-image-2/image")); });
+        let a = calcifer(&f, "ca", &f.a).await;
+        let asks = async |method: &str, path: &str, body: Value| {
+            let (status, said) = ask(method, &a, path, body).await;
+            assert_eq!(status, 200, "{said}");
+            serde_json::from_str::<Value>(&said).unwrap()
+        };
+        let draft = |words: &str, shape: &str, active: bool| json!({"tool": "qwen-image-2/image", "fields": {"prompt": words, "aspect_ratio": shape}, "active": active});
+        asks("PATCH", "assets/one", json!({"fields": {"prompt": fox, "aspect_ratio": "16:9"}})).await;
+        if before { asks("PUT", "assets/one/drafts/a", draft(fox, "16:9", true)).await; }
+        let heads = asks("POST", "read", json!({"names": ["one"]})).await["heads"].clone();
+        asks("PUT", "assets/one/drafts/b", draft(lamps, "1:1", false)).await;
+        if opens { asks("PATCH", "assets/one/drafts/b", json!({"active": true})).await; }
+        asks("PATCH", "assets/one/drafts/b", json!({"fields": {"aspect_ratio": "16:9"}, "made_on": {"aspect_ratio": heads}})).await;
+        asks("PATCH", "assets/one/drafts/b", json!({"typed": {"heads": heads, "fields": {"prompt": [{"at": lamps.len(), "delete": 0, "insert": " at dusk"}]}}})).await;
+        let read = asks("POST", "read", json!({"names": ["one"]})).await;
+        let found = &read["found"][0];
+        let fields = if opens { &found["fields"] } else { &found["drafts"]["takes"].as_array().unwrap().iter().find(|draft| draft["id"] == "b").unwrap()["fields"] };
+        assert_eq!((&fields["aspect_ratio"], &fields["prompt"]), (&json!("16:9"), &json!(format!("{lamps} at dusk"))), "opened: {opens}, another open before: {before}");
     }
 }
 
