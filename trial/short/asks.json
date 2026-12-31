@@ -1,0 +1,4 @@
+{"goes": 2, "asks": [
+ {"id": "cards", "names": ["Ilse", "Dario", "Pantry"], "say": "Make a picture of <Ilse> and <Dario> playing cards at the table in <Pantry>, it's raining outside. Use FLUX.3 Klein. Don't render it yet."},
+ {"id": "dusk", "names": ["Dario", "Boatyard"], "say": "I want <Dario> waiting at <Boatyard> at dusk with a duffel bag over his shoulder, with Qwen-Image. Don't render yet."},
+ {"id": "paint", "names": ["Ilse", "Boatyard"], "say": "<Ilse> paints the red boat in <Boatyard>, her cardigan is full of paint. Don't render yet."}]}
