@@ -2460,6 +2460,10 @@ fn a_shot_says_how_it_follows() {
         // Far off, it's said and what's right in the call stays.
         let short = chat.does("Two minutes", &[("plan_timeline", json!({"name": "Long", "length_s": 120, "shots": [made("Only", "A lamp.", json!({}))]}))]).await;
         assert!(!short[0].failed && short[0].output.contains("The film lasts 6.0 seconds and not 120: Only 6.0. Add shots, or make some longer."), "{short:?}");
+        // A quarter off, they're made longer, as far as each is made in one go, and a second that's missing then is no matter.
+        let even = chat.does("Half a minute", &[("plan_timeline", json!({"name": "Even", "length_s": 43.5, "shots": [made("One", "A lamp.", json!({"seconds": 14})), made("Two", "A door.", json!({"seconds": 10})), made("Three", "She leaves.", json!({"seconds": 9, "follows": "goes_on"}))]}))]).await;
+        assert!(!even[0].failed && even[0].output.contains("so each was made longer") && !even[0].output.contains("The film lasts"), "{even:?}");
+        assert!(chat.field("One", "duration_s").as_f64() == Some(15.0) && chat.field("Three", "duration_s").as_f64().unwrap() <= 14.0, "{even:?}");
         // A shot may be written before its picture is made, and the film before a shot of it.
         let early = chat.does("Another end", &[("plan_timeline", json!({"name": "Early", "shots": [made("Gate", "A gate.", json!({"picture": "Gate_wide"}))], "film": [{"clip": "Gate"}, {"clip": "Later"}]}))]).await;
         assert!(!early[0].failed && early[0].output.contains("no image box called Gate_wide") && early[0].output.contains("leaves out Later"), "{early:?}");

@@ -653,7 +653,11 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         // What goes on carries some of the shot before in, and has that much less room of its own.
         let carried = if shot.follows == Some(Follows::GoesOn) { CARRIED_S } else { 0.0 };
         let most = length.longest.filter(|_| carried == 0.0).or(length.max).unwrap_or(f64::MAX) - carried;
-        let seconds = shot.seconds.filter(|seconds| *seconds > 0.0).or(there.is_none().then_some(USUAL_S)).map(|seconds| if fit == 1.0 || elsewhere(&name) { seconds } else { (seconds * fit * 10.0).round() / 10.0 });
+        let seconds = shot.seconds.filter(|seconds| *seconds > 0.0).or(there.is_none().then_some(USUAL_S)).map(|seconds| {
+            // What its model makes in one go isn't made longer than that.
+            let most = length.max.map(|max| max - carried).filter(|most| fit > 1.0 && seconds <= *most).unwrap_or(f64::MAX);
+            if fit == 1.0 || elsewhere(&name) { seconds } else { ((seconds * fit * 10.0).round() / 10.0).min(most) }
+        });
         if seconds.is_some_and(|seconds| seconds > most) {
             notes.push(format!("{name} is {most} s, the longest its model makes."));
         }
@@ -793,23 +797,27 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         }
     }
     let known = film_frames(&after, |clip| frames_of(clip, fps, written, lock, lasts));
+    // Once they're made to fit, a second or two in a minute isn't worth another call.
+    let near = |want: f64| if fit == 1.0 { NEAR_S } else { NEAR_S.max(want * 0.03) };
     let length = known.map(|frames| frames as f64 / fps);
     if let (Some(want), Some(length)) = (asked.length_s, length)
-        && (length - want).abs() > NEAR_S
+        && (length - want).abs() > near(want)
     {
         // Models can't add up: nearly right, the shots of this call are made to fit, each by the same part.
         let ours: f64 = after.iter().filter_map(|clip| of_call(shows(clip))?.1).sum::<u64>() as f64 / fps;
         if fit == 1.0 && wrongs.is_empty() && ours > 0.0 && (length - want).abs() <= want * FITS {
             // One that's as long as its model makes stays so, and the others take its part.
-            let mut fit = (ours + want - length) / ours;
+            let (mut fit, mut last) = ((ours + want - length) / ours, None);
             for _ in 0..6 {
                 let fitted = draft(api, folder, read, asked, fit)?;
                 let Some(length) = fitted.length_s else { break };
-                if (length - want).abs() <= NEAR_S {
-                    return Ok(fitted);
-                }
+                let there = (length - want).abs() <= NEAR_S;
+                last = Some(fitted);
+                if there { break }
                 fit += (want - length) / ours;
             }
+            // As near as its shots come: what's still missing is said.
+            if let Some(fitted) = last { return Ok(fitted) }
         }
         // The gaps as well, or it would shorten a shot for one.
         let mut end = 0;
@@ -886,7 +894,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         }
     }
     if fit != 1.0 {
-        notes.push(format!("The shots didn't add up to {} seconds, so each was made {} by the same part, and now they do.", asked.length_s.unwrap_or_default(), if fit > 1.0 { "longer" } else { "shorter" }));
+        notes.push(format!("The shots didn't add up to {} seconds, so each was made {}, by the same part or as far as its model goes.", asked.length_s.unwrap_or_default(), if fit > 1.0 { "longer" } else { "shorter" }));
     }
     Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
 }
