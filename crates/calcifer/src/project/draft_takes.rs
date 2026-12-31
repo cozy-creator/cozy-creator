@@ -1,7 +1,7 @@
 //! A box's drafts: what its next takes would be made of. They are the box's own field `drafts`, `{open?, kept: {<id>: draft}}`, so a sync, a rename,
 //! Undo and the project's encryption have them with it. The open one is what the box itself says now; its own `fields` are from when it was last left.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -9,7 +9,7 @@ use std::{
 };
 
 use api::{
-    calcifer::project::{AssetPatch, Draft, DraftPatch, DraftPatched, Drafts, Typed},
+    calcifer::{AskedDraft, project::{AssetPatch, Draft, DraftPatch, DraftPatched, Drafts, Typed, With}},
     error::{Error, Kind},
 };
 use axum::{
@@ -18,6 +18,7 @@ use axum::{
     extract::{Path, State, rejection::BytesRejection},
 };
 use rusqlite::{Connection, OptionalExtension as _, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -25,7 +26,7 @@ use super::{
     crdt::{Prose, split_field_path},
     edits::{Merged, merged},
     folder::Lock,
-    format::{ASSET_TYPE, DRAFTS, ENHANCED, NODE_KIND, PROMPT, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, VIDEO_TIMELINE, canonical, end_trimmed},
+    format::{ASSET_TYPE, DRAFTS, ENHANCED, NODE_KIND, PROMPT, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, VIDEO_TIMELINE, digest, end_trimmed},
     unseen::{id_of, key_of},
     written::{Boxed, TOOL, Written},
 };
@@ -39,6 +40,10 @@ pub(super) type Revs = BTreeMap<String, u64>;
 
 pub(super) const OPEN: &str = "open";
 pub(super) const KEPT: &str = "kept";
+/// What a draft said when a take was made of it that is there by now.
+const SAID: &str = "made_said";
+/// That take.
+const MADE: &str = "made";
 /// What a box holds whichever draft is open.
 pub(super) const OF_BOX: [&str; 11] = [NODE_KIND, ASSET_TYPE, "description", "character", VIDEO_TIMELINE, STARRED, "approved", SELECTED_VERSION, SELECTED_VERSION_ID, "face_identity", DRAFTS];
 
@@ -52,8 +57,13 @@ pub(super) fn rev() -> u64 {
 /// Its drafts, newest first. One that can't be read is left out, and stays kept.
 pub(super) fn list(held: &Boxed) -> Vec<Draft> {
     let open = open_of(held);
-    let read = |(id, said): (&String, &Value)| match serde_json::from_value::<Draft>(said.clone()) {
-        Ok(draft) => Some(Draft { id: id.clone(), active: open == Some(id), ..draft }),
+    let read = |(id, kept): (&String, &Value)| match serde_json::from_value::<Draft>(kept.clone()) {
+        Ok(draft) => {
+            let active = open == Some(id);
+            let still = || if active { let (tool, fields) = said(held); says(tool.as_deref(), &fields) } else { says(draft.tool.as_deref(), &draft.fields) };
+            let made = draft.made.clone().filter(|_| kept.get(SAID).and_then(Value::as_str).is_some_and(|said| said == still()));
+            Some(Draft { id: id.clone(), active, made, ..draft })
+        }
         Err(error) => {
             tracing::warn!(draft = %id, "a box's draft can't be read, so it isn't shown: {}", super::unparsed(&error));
             None
@@ -103,13 +113,97 @@ fn changed(held: &mut Boxed, change: impl FnOnce(&mut Option<String>, &mut Map<S
 fn stored(draft: &Draft) -> Value {
     let mut said = serde_json::to_value(draft).expect("a draft is JSON");
     let fields = said.as_object_mut().expect("a draft's fields");
-    ["id", "active"].map(|field| fields.remove(field));
+    ["id", "active", MADE].map(|field| fields.remove(field));
     fields.retain(|_, value| !value.is_null());
     said
 }
 
 fn put_in(held: &mut Boxed, draft: &Draft) {
-    changed(held, |_, drafts| drop(drafts.insert(draft.id.clone(), stored(draft))));
+    changed(held, |_, drafts| {
+        let mut said = stored(draft);
+        for part in [MADE, SAID] {
+            if let Some(made) = drafts.get(&draft.id).and_then(|was| was.get(part)) { said[part] = made.clone(); }
+        }
+        drafts.insert(draft.id.clone(), said);
+    });
+}
+
+/// The draft that a take is made of, and what it said then (`says`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Drafted {
+    pub(crate) id: String,
+    pub(crate) said: String,
+}
+
+/// `take`'s draft as its run keeps it, to be asked again of the same. Box `i` of `doc`, the render's own copy, says that one.
+pub(super) fn asked_of(doc: &super::Doc, i: usize, take: Option<&super::folder::Take>) -> Option<Box<AskedDraft>> {
+    let draft = take?.draft.as_ref()?.id.clone();
+    Some(Box::new(AskedDraft { box_id: doc.assets[i].id.clone(), draft, with: With { tool: doc.target(i), fields: doc.authoring_fields(i), of: None } }))
+}
+
+/// The one box in `names`, in `written`, a render's or an estimate's own copy of the project, says what its draft `id` does.
+pub(super) fn ask(written: &mut Written, names: &[String], id: &str) -> Result<Drafted, Error> {
+    let [name] = names else { return Err(Error::new(Kind::Usage, "draft_alone", "A draft is of one box, so name one.")) };
+    let held = written.get(name).ok_or_else(|| gone(name))?;
+    if is_open(held, id) {
+        let (tool, fields) = said(held);
+        return Ok(Drafted { id: id.to_owned(), said: says(tool.as_deref(), &fields) });
+    }
+    let draft = list(held).into_iter().find(|draft| draft.id == id).ok_or_else(|| unknown(name))?;
+    load(written, name, id)?;
+    Ok(Drafted { id: id.to_owned(), said: says(draft.tool.as_deref(), &draft.fields) })
+}
+
+/// What take `take` is made of a draft of, as its ask says while it's there.
+pub(super) fn of_take(folder: &Folder, take: &str) -> Result<Option<Drafted>, Error> {
+    Ok(folder.walk_now()?.walk.asks.iter().flat_map(|ask| &ask.takes).find(|asked| asked.key == take).and_then(|asked| asked.draft.clone()))
+}
+
+/// Take `take` of box `name` is there, made of `drafted`. In the act that lists it.
+pub(super) fn landed(folder: &Folder, name: &str, take: &str, drafted: &Drafted) -> Result<(), Error> {
+    folder.edit(|written| {
+        if let Ok(held) = written.get_mut(name) {
+            changed(held, |_, drafts| if let Some(Value::Object(draft)) = drafts.get_mut(&drafted.id) {
+                draft.insert(MADE.to_owned(), json!(take));
+                draft.insert(SAID.to_owned(), json!(drafted.said));
+            });
+        }
+        Ok(())
+    })?;
+    settled(folder, Some(take))
+}
+
+/// Each draft that a take was made of goes once it isn't open and none of its takes is on its way, unless it says something else by now. The open one
+/// stays until it's left: what's changed or typed in the box goes on being its.
+pub(super) fn settle(folder: &Folder) -> Result<(), Error> {
+    settled(folder, None)
+}
+
+/// [`settle`], where take `there` is there, though it's still in its ask.
+fn settled(folder: &Folder, there: Option<&str>) -> Result<(), Error> {
+    let done = |held: &Boxed, going: &BTreeSet<String>| -> Vec<String> {
+        let made = |(id, draft): (&String, &Value)| {
+            let made = draft.get(SAID)?.as_str()?;
+            let draft: Draft = serde_json::from_value(draft.clone()).ok()?;
+            (!is_open(held, id) && !going.contains(id) && says(draft.tool.as_deref(), &draft.fields) == made).then(|| id.clone())
+        };
+        kept(held).into_iter().flatten().filter_map(made).collect()
+    };
+    if !folder.reading_boxes(|written| written.boxes.iter().filter_map(kept).flat_map(Map::values).any(|draft| draft.get(MADE).is_some()))? {
+        return Ok(());
+    }
+    let walk = folder.walk_now()?;
+    let takes = walk.walk.asks.iter().flat_map(|ask| &ask.takes).chain(walk.pending.values().filter_map(|pending| pending.take.as_deref()));
+    let going: BTreeSet<String> = takes.filter(|take| Some(take.key.as_str()) != there).filter_map(|take| Some(take.draft.as_ref()?.id.clone())).collect();
+    folder.edit(|written| {
+        for held in &mut written.boxes {
+            let done = done(held, &going);
+            if !done.is_empty() {
+                changed(held, |_, drafts| drafts.retain(|id, _| !done.contains(id)));
+            }
+        }
+        Ok(())
+    })
 }
 
 /// The number that the next draft of `held` has: a take's, as it becomes one.
@@ -121,9 +215,15 @@ fn next_number(held: &Boxed, lock: &Lock) -> u32 {
 /// What a machine wrote beside a draft since is no change of it: `drafts` without that.
 fn bare(drafts: &Value) -> Value {
     let mut bare = drafts.clone();
-    let each = bare.get_mut(KEPT).and_then(Value::as_object_mut).into_iter().flat_map(Map::values_mut);
-    each.filter_map(|draft| draft.get_mut("fields")?.as_object_mut()).for_each(|fields| drop(fields.remove(ENHANCED)));
+    bare.get_mut(KEPT).and_then(Value::as_object_mut).into_iter().flat_map(Map::values_mut).for_each(by_hand);
     bare
+}
+
+/// One draft without that.
+pub(super) fn by_hand(draft: &mut Value) {
+    let Some(draft) = draft.as_object_mut() else { return };
+    [MADE, SAID].map(|part| draft.remove(part));
+    draft.get_mut("fields").and_then(Value::as_object_mut).map(|fields| fields.remove(ENHANCED));
 }
 
 /// A box's drafts `now` with the step from `found` to `wanted` taken, as `crdt::taken_back`: but a draft goes whole, or stays whole if somebody
@@ -137,8 +237,9 @@ pub(super) fn taken_back(prose: &Prose, found: &Value, wanted: &Value, now: &Val
         if changed_since && of(wanted, id).is_none() {
             if !back.is_object() { back = json!({ KEPT: {} }); }
             back[KEPT][id] = held.clone();
-        } else if let (Some(draft), Some(rewrites)) = (back.get_mut(KEPT).and_then(|kept| kept.get_mut(id)), held.get("fields").and_then(|fields| fields.get(ENHANCED))) {
-            draft["fields"][ENHANCED] = rewrites.clone();
+        } else if let Some(draft) = back.get_mut(KEPT).and_then(|kept| kept.get_mut(id)) {
+            if let Some(rewrites) = held.get("fields").and_then(|fields| fields.get(ENHANCED)) { draft["fields"][ENHANCED] = rewrites.clone(); }
+            for part in [MADE, SAID] { if let Some(made) = held.get(part) { draft[part] = made.clone(); } }
         }
     }
     // One that comes back has its rewrite with it.
@@ -152,13 +253,13 @@ pub(super) fn taken_back(prose: &Prose, found: &Value, wanted: &Value, now: &Val
 }
 
 /// What a draft's words and settings come to, whatever was rewritten of them since.
-fn says(tool: Option<&str>, fields: &Map<String, Value>) -> Value {
+fn says(tool: Option<&str>, fields: &Map<String, Value>) -> String {
     let mut fields = fields.clone();
     // As a box keeps them: none that's empty, and an Edit's timeline as its tracks.
     if let Some((written, _)) = fields.contains_key("timeline").then(|| super::tools::in_the_file(&fields).ok()).flatten() { fields = written; }
     fields.retain(|field, value| field != ENHANCED && !OF_BOX.contains(&field.as_str()) && !value.is_null());
     fields.values_mut().for_each(end_trimmed);
-    canonical(&json!([tool, fields]))
+    digest(&json!([tool, fields]))
 }
 
 /// Whether somebody wrote on in the box `held` since a step that opened another draft of it: `fields`, each as the step `found` it and wants it. The
@@ -204,17 +305,22 @@ fn said(held: &Boxed) -> (Option<String>, Map<String, Value>) {
     (tool, fields)
 }
 
-/// What the box says goes into its open draft. With none open, words that no take was made of become one.
+/// What the box says goes into its open draft. With none open, it becomes one, if it has words and no take was made of just that.
 fn leave(held: &mut Boxed, lock: &Lock) {
     let (tool, fields) = said(held);
     let open = list(held).into_iter().find(|draft| draft.active);
     let draft = match open {
         Some(open) => Draft { tool, fields, ..open },
         None => {
-            let words = |fields: &Map<String, Value>| fields.get(PROMPT).and_then(Value::as_str).map(|words| words.trim().to_owned()).filter(|words| !words.is_empty());
-            let Some(mine) = words(&fields) else { return };
-            let made = lock.asset(&held.name).is_some_and(|asset| asset.versions.iter().any(|take| take.fields.as_ref().and_then(words).as_ref() == Some(&mine)));
-            if made {
+            if fields.get(PROMPT).and_then(Value::as_str).is_none_or(|words| words.trim().is_empty()) {
+                return;
+            }
+            // A take says its function whole, `org/package/function@release`.
+            let of = tool.as_deref().unwrap_or_default();
+            let with = |by: &str| api::calcifer::tool::is_auto(of) || by.split('@').next().is_some_and(|by| by == of || by.strip_suffix(of).is_some_and(|org| org.ends_with('/')));
+            let mine = says(None, &fields);
+            let same = |take: &super::folder::Version| take.tool.as_deref().is_none_or(with) && take.fields.as_ref().is_some_and(|fields| says(None, fields) == mine);
+            if lock.asset(&held.name).is_some_and(|asset| asset.versions.iter().any(same)) {
                 return;
             }
             Draft { id: new_id(), number: next_number(held, lock), at_ms: super::now_ms(), tool, fields, ..Draft::default() }
@@ -264,6 +370,7 @@ fn act<R>(project: &Project, name: &str, change: impl FnOnce(&mut Written, &Lock
             let done = change(written, &lock)?;
             Ok((done, id_of(written.get_mut(name)?)))
         })?;
+        settle(folder)?;
         // Numbered once it's committed: a read meanwhile, or a refused act, has the drafts as they were.
         let revs = project.draft_revs.clone();
         folder.then(move |_| drop(revs.lock().expect("drafts lock").insert(id, rev())));
@@ -320,6 +427,7 @@ fn written_in(written: &mut Written, lock: &Lock, write: &DraftWrite) -> Result<
         at_ms: was.as_ref().map_or_else(super::now_ms, |was| was.at_ms),
         active: false,
         from: write.from.clone(),
+        made: None,
         tool: write.tool.clone(),
         fields: write.fields.clone(),
     };
@@ -617,7 +725,7 @@ fn beside(conn: &Connection) -> store::Result<Option<(Vec<(String, String, Draft
         };
         super::video_timeline::upgrade_fields_map(&mut fields);
         let own = if is_id(&id) { id.clone() } else { new_id() };
-        found.push((row.get(0)?, id, Draft { id: own, number: row.get(2)?, at_ms: row.get(3)?, active: row.get(4)?, from: None, tool, fields }));
+        found.push((row.get(0)?, id, Draft { id: own, number: row.get(2)?, at_ms: row.get(3)?, active: row.get(4)?, from: None, made: None, tool, fields }));
     }
     Ok(Some((found, unread)))
 }

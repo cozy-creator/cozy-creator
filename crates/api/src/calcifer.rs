@@ -743,6 +743,19 @@ pub struct AskedPrompt {
     /// The box it makes a take of with another tool than that box's own: asked again there, with the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with: Option<AskedWith>,
+    /// The draft of a box that it makes a take of: asked again there, of the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Box<AskedDraft>>,
+}
+
+/// A take asked of one of a box's drafts (`project::Runs::draft`), as its run keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AskedDraft {
+    pub box_id: String,
+    pub draft: String,
+    /// What the draft said, for when it's gone by then: another take of it is there, or somebody deleted it.
+    pub with: project::With,
 }
 
 /// A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.
@@ -762,6 +775,7 @@ impl AskedPrompt {
             && self.omitted_references.is_empty()
             && self.shot.is_none()
             && self.with.is_none()
+            && self.draft.is_none()
     }
 }
 

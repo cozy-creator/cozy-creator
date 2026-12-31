@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Project, apply, assets, db, folder, format::{self, Doc}, host::{Host, Member}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
+    Project, apply, assets, db, draft_takes, folder, format::{self, Doc}, host::{Host, Member}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
     vault::{locking_tests::{VAULT_TEST_SERIAL, open_test_vault}, start_tests::until}, vlm_routes,
 };
 use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, RunRow, Task}};
@@ -1438,6 +1438,118 @@ fn a_rename_leaves_a_rewrite_its_pictures() {
         }).unwrap();
         asks(3).await;
         until("asked for anew", || rewrites().len() == 2).await;
+        api.down().await.unwrap();
+    });
+}
+
+/// A draft is rendered as it is, open or not, and the box goes on saying what it did. It stays while a take of it is on its way, and after one that
+/// failed or was canceled; once one is there it's gone, unless its person wrote on in it. The open one goes when it's left.
+#[test]
+fn a_draft_goes_with_the_take_made_of_it() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let write = |words: &str| {
+            let fields = Map::from_iter([("prompt".to_owned(), json!(words)), ("rewriter".to_owned(), json!("off"))]);
+            let draft = draft_takes::DraftWrite { name: "shot".into(), tool: Some(TOOL.into()), fields, ..Default::default() };
+            draft_takes::write(&project, &[draft]).unwrap().remove(0).0
+        };
+        let drafts = || project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().map(|draft| (draft.id, draft.active)).collect::<BTreeMap<_, _>>()).unwrap();
+        let said = || project.folder.reading_boxes(|written| written.get("shot").unwrap().get("prompt").cloned()).unwrap();
+        let ask = async |draft: &str, seeds: &[u64]| asked(&api, &project, json!({"draft": draft, "join": false, "seeds": seeds})).await.unwrap().takes;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+
+        let night = write("The same platform at night.");
+        let mine = drafts().into_iter().find(|(_, open)| *open).unwrap().0;
+        let takes = ask(&night, &[1, 2]).await;
+        for take in &takes {
+            let run = store.run_by_number(sent(&project, take).await.run).unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"]["text"], "The same platform at night.");
+        }
+        let read = super::state(State(api.clone()), Path(project.id.clone()), Query(super::Read { assets: true })).await.unwrap().0;
+        let row = read.assets.into_iter().find(|row| row.name == "shot").unwrap();
+        assert!(row.takes.len() == 2 && row.takes.iter().all(|take| take.draft.as_ref() == Some(&night)), "{:?}", row.takes);
+        assert_eq!(said(), Some(json!(WORDS)));
+
+        lands(&api, &project, &takes[0]).await;
+        assert!(drafts().contains_key(&night), "the other is on its way");
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        let retried = async |run: u64| {
+            let path = Path((project.id.clone(), run.to_string()));
+            let answer = super::retry(State(api.clone()), path, crate::api::IdempotencyKey(format!("again {run}"))).await.map_err(|refusal| refusal.0).unwrap();
+            let again: Value = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap();
+            let again = again["takes"][0].as_str().unwrap().to_owned();
+            let run = store.run_by_number(sent(&project, &again).await.run).unwrap().unwrap();
+            let payload: Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+            (again, payload["prompt"]["text"].as_str().unwrap().to_owned(), payload["seed"].as_u64())
+        };
+        let failed = fails(&api, &project, &takes[1]).await;
+        assert_eq!(drafts(), BTreeMap::from([(mine.clone(), true)]), "gone with what's left of it");
+        // The one that failed is asked again with what the draft said, though that's gone.
+        let (again, words, seed) = retried(failed).await;
+        assert_eq!((words.as_str(), seed), ("The same platform at night.", Some(2)));
+        fails(&api, &project, &again).await;
+
+        let noon = write("The same platform at noon.");
+        let failed = fails(&api, &project, &ask(&noon, &[3]).await[0]).await;
+        // Again from its run: this draft's, though the box says another.
+        let (again, words, seed) = retried(failed).await;
+        assert_eq!((words.as_str(), seed), ("The same platform at noon.", Some(3)));
+        fails(&api, &project, &again).await;
+        let canceled = ask(&noon, &[4]).await.remove(0);
+        sent(&project, &canceled).await;
+        super::cancelled(&api, &project, &[], &[canceled], &|_| "canceled".into()).map_err(|refused| refused.0).unwrap();
+        assert!(drafts().contains_key(&noon), "none of it is there");
+        let take = ask(&noon, &[5]).await.remove(0);
+        sent(&project, &take).await;
+        let more = draft_takes::DraftWrite { name: "shot".into(), id: Some(noon.clone()), tool: Some(TOOL.into()), fields: Map::from_iter([("prompt".to_owned(), json!("At noon, in the rain."))]), ..Default::default() };
+        draft_takes::write(&project, &[more]).unwrap();
+        lands(&api, &project, &take).await;
+        assert!(drafts().contains_key(&noon), "written on since");
+
+        let take = ask(&mine, &[6]).await.remove(0);
+        sent(&project, &take).await;
+        lands(&api, &project, &take).await;
+        assert_eq!((drafts(), said()), (BTreeMap::from([(noon.clone(), false), (mine.clone(), true)]), Some(json!(WORDS))), "open as long as it isn't left");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}/v1/projects/{}/assets/shot", listener.local_addr().unwrap(), project.id);
+        let routes = super::routes(&api).with_state(api.clone());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let http = reqwest::Client::new();
+        let page = async |path: &str, body: Value| {
+            let answer = http.patch(format!("{at}{path}")).json(&body).send().await.unwrap();
+            assert!(answer.status().is_success(), "{path}: {}", answer.text().await.unwrap());
+        };
+        // A setting changed since is its own: it stays with it. As it was made, it goes once it's left.
+        let made = || project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().find(|draft| draft.id == mine).unwrap().made).unwrap();
+        assert_eq!(made().as_ref(), Some(&take));
+        page("", json!({"fields": {"duration_s": 7}})).await;
+        assert_eq!(made(), None, "it says more by now");
+        page(&format!("/drafts/{noon}"), json!({"active": true})).await;
+        assert_eq!(drafts(), BTreeMap::from([(noon.clone(), true), (mine.clone(), false)]));
+        let kept = project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().find(|draft| draft.id == mine).unwrap().fields).unwrap();
+        assert_eq!((&kept["prompt"], &kept["duration_s"]), (&json!(WORDS), &json!(7)));
+        page(&format!("/drafts/{mine}"), json!({"active": true, "fields": {"duration_s": null}})).await;
+        page(&format!("/drafts/{noon}"), json!({"active": true})).await;
+        assert_eq!(drafts(), BTreeMap::from([(noon.clone(), true)]), "a take says the same");
+        // What no machine makes, and a video put together from its shots, say it in their ask alone.
+        let walk = super::Walk::new(&api, &project);
+        for (key, together) in [("cut-1", false), ("film-1", true)] {
+            let draft = write(key);
+            let drafted = project.folder.written().map(|mut written| draft_takes::ask(&mut written, &["shot".to_owned()], &draft).unwrap()).unwrap();
+            let take = folder::Take { key: key.into(), asset: "shot".into(), draft: Some(drafted), ..Default::default() };
+            project.folder.update_walk(|walk| walk.walk.asks.push(folder::Ask { id: key.into(), takes: vec![take].into(), ..Default::default() })).unwrap();
+            let version = folder::Version { id: key.into(), files: folder::Files::from([("video".to_owned(), "sha256:00".into())]), ..Default::default() };
+            match together {
+                true => drop(walk.record(None, "shot", "video", version, "take", false, |lock, _, _| lock.leaves(key, super::owed::Left::Made)).unwrap()),
+                false => drop(walk.record_free("shot", "video", version, "version", false).unwrap()),
+            }
+            assert!(!drafts().contains_key(&draft), "{key}");
+        }
+        for wrong in [json!({"draft": "none"}), json!({"draft": noon, "names": ["shot", "Performer"]})] {
+            assert!(asked(&api, &project, wrong).await.is_err());
+        }
         api.down().await.unwrap();
     });
 }

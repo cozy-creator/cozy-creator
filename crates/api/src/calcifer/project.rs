@@ -425,6 +425,9 @@ pub struct TakeNow {
     /// What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with: Option<With>,
+    /// The draft it's made of (`Runs::draft`), which stays while it's on its way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
     /// Queued, and none of the machines it may go to can run it, or what it waits for: why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -1649,6 +1652,9 @@ pub struct Draft {
     /// The assistant's answer that wrote it. None: a person did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// The take that was made of it (`Runs::draft`), as long as it says no more than that. Calcifer's to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<String>,
     pub tool: Option<String>,
     #[serde(default)]
     pub fields: Map<String, Value>,
@@ -2081,6 +2087,10 @@ pub struct Runs {
     /// Made with this tool and these fields in place of all the box's own, which stay as they are: one box's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with: Option<With>,
+    /// One box's draft, by its id: its takes are made of this one, whichever is open. Once one of them has landed and none is on its way, the draft is
+    /// gone, unless it was changed since. An open one goes when it's left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
 }
 
 /// What one take of a box is made with in place of the box's own tool and fields (cl-1912).
@@ -2117,6 +2127,9 @@ pub struct FitAsk {
     /// As a render asked with it (`Runs.with`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with: Option<With>,
+    /// As a render asked with it (`Runs.draft`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
 }
 
 /// How this computer would do what a render asks: each tool it would do poorly. Empty: well enough, or nothing says otherwise.

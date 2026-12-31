@@ -2,7 +2,7 @@
 //! draft, or both opened one, the merge has put words of two drafts into the same fields. What each side's box says is taken here as the draft's
 //! that was open there; then each draft is put together by itself, and the box says the one that's open now. The same where the two sides keep their
 //! drafts in two maps, each made without knowing of the other, of which the merge has one alone.
-use super::super::{draft_takes::{KEPT, OF_BOX, OPEN}, edits::{Merged, anew as written_anew, merged}, format::PROMPT};
+use super::super::{draft_takes::{self, KEPT, OF_BOX, OPEN}, edits::{Merged, anew as written_anew, merged}, format::PROMPT};
 use super::two_tools::{Seen, all, said_in};
 use super::*;
 
@@ -10,12 +10,20 @@ use super::*;
 type Its = BTreeMap<String, Value>;
 const NONE: &str = "";
 
+/// `draft` as a person left it, without what a machine wrote beside it since.
+fn by_hand(draft: &Value) -> Value {
+    let mut draft = draft.clone();
+    draft_takes::by_hand(&mut draft);
+    draft
+}
+
 fn words(draft: &Value) -> &str {
     draft["fields"][PROMPT].as_str().unwrap_or_default().trim()
 }
 
-/// Whether both say the same, whichever is which.
+/// Whether a person left both the same, whichever is which.
 fn alike(one: &Value, other: &Value) -> bool {
+    let (one, other) = (by_hand(one), by_hand(other));
     one["tool"] == other["tool"] && one["fields"] == other["fields"]
 }
 
@@ -110,13 +118,13 @@ impl Document {
     }
 
     /// `now` with what `mine` made of `was`. A draft that one side took out and the other wrote on in, or opened (`opened`), stays. Where both wrote it anew, or gave it
-    /// another model each, both stay, each a draft of its own.
+    /// another model each, both stay, each a draft of its own. What a machine wrote in it alone brings none back.
     fn drafts_of_both(&self, was: &Its, mine: Its, mut now: Its, opened: &BTreeSet<String>) -> Result<Its, Error> {
-        now.retain(|id, held| mine.contains_key(id) || was.get(id) != Some(held) || opened.contains(id));
+        now.retain(|id, held| mine.contains_key(id) || was.get(id).map(by_hand) != Some(by_hand(held)) || opened.contains(id));
         for (id, mine) in mine {
             let base = was.get(&id);
             let Some(held) = now.get(&id).cloned() else {
-                if base != Some(&mine) || opened.contains(&id) { now.insert(id, mine); }
+                if base.map(by_hand) != Some(by_hand(&mine)) || opened.contains(&id) { now.insert(id, mine); }
                 continue;
             };
             if base == Some(&mine) || held == mine {

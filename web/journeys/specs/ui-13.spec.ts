@@ -170,3 +170,52 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
     })
   })
 }
+
+test("UI-13: a shot's words written on the Timeline stand in its open draft, and in no other", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("ui-13-drafts", info)
+  const scratch = createScratchProject("ui13_drafts")
+  try {
+    const box = page.locator("section.focus-viewport")
+    const prompt = box.locator('[contenteditable][data-field="prompt"]')
+    const draft = (number: number) => box.locator(`[data-take-draft][data-draft-number="${number}"]`)
+    const second = "The old man waves from the quay."
+    await opens(page, scratch, ["Shot_1", "boat", "Shot_2"])
+    await page.goto(`${scratch.url}/nodes/Shot_2`)
+    await expect(prompt).toHaveText(words.Shot_2, { timeout: 20_000 })
+    await box.getByRole("button", { name: "New Take" }).click()
+    await prompt.click()
+    await page.keyboard.press("ControlOrMeta+a")
+    await page.keyboard.type(second)
+    await expect.poll(() => JSON.stringify(node(scratch, "Shot_2"))).toContain(second)
+    await expect(draft(2)).toHaveAttribute("aria-pressed", "true")
+
+    await page.goto(`${scratch.url}/nodes/film`)
+    await page.locator('.tl-clip[data-name="Shot_2"]').click()
+    const sheet = page.getByRole("region", { name: "Shot_2 isn't made yet" }).locator("[contenteditable]")
+    await expect(sheet).toHaveText(second)
+    await sheet.click()
+    await page.keyboard.press("ControlOrMeta+End")
+    await page.keyboard.type(" Gulls cry.")
+    await expect.poll(() => JSON.stringify(node(scratch, "Shot_2"))).toContain(`${second} Gulls cry.`)
+    await shots.snap(page, "typed")
+
+    await page.locator(".tl-picked").getByRole("button", { name: "Open", exact: true }).click()
+    await expect(prompt).toHaveText(`${second} Gulls cry.`)
+    await expect(draft(2)).toHaveAttribute("aria-pressed", "true")
+    await expect(draft(1)).toHaveAttribute("aria-pressed", "false")
+    await page.locator(".history").getByRole("button", { name: "Undo", exact: true }).click()
+    await expect(prompt).toHaveText(second)
+    await draft(1).click()
+    await expect(prompt).toHaveText(words.Shot_2)
+    await page.reload()
+    await expect(prompt).toHaveText(words.Shot_2)
+    await draft(2).click()
+    await expect(prompt).toHaveText(second)
+    await shots.snap(page, "both")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})

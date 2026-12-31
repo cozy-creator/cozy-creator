@@ -166,6 +166,15 @@ next?: Array<string>,
 board: Board, };
 
 /**
+ * A take asked of one of a box's drafts (`project::Runs::draft`), as its run keeps it.
+ */
+export type AskedDraft = { box_id: string, draft: string,
+/**
+ * What the draft said, for when it's gone by then: another take of it is there, or somebody deleted it.
+ */
+with: With, };
+
+/**
  * How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).
  */
 export type AskedPrompt = {
@@ -196,7 +205,11 @@ shot?: string | null,
 /**
  * The box it makes a take of with another tool than that box's own: asked again there, with the same.
  */
-with?: AskedWith | null, };
+with?: AskedWith | null,
+/**
+ * The draft of a box that it makes a take of: asked again there, of the same.
+ */
+draft?: AskedDraft | null, };
 
 /**
  * A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.
@@ -1157,7 +1170,11 @@ at_ms: number, active: boolean,
 /**
  * The assistant's answer that wrote it. None: a person did.
  */
-from?: string | null, tool: string | null, fields: { [key in string]: JsonValue }, };
+from?: string | null,
+/**
+ * The take that was made of it (`Runs::draft`), as long as it says no more than that. Calcifer's to say.
+ */
+made?: string | null, tool: string | null, fields: { [key in string]: JsonValue }, };
 
 /**
  * `PATCH /v1/projects/{id}/assets/{name}/drafts/{draft}`: what it names of this draft, open or not, as `AssetPatch` does of a box.
@@ -4284,7 +4301,12 @@ no_enhance?: boolean,
 /**
  * Made with this tool and these fields in place of all the box's own, which stay as they are: one box's.
  */
-with?: With | null, };
+with?: With | null,
+/**
+ * One box's draft, by its id: its takes are made of this one, whichever is open. Once one of them has landed and none is on its way, the draft is
+ * gone, unless it was changed since. An open one goes when it's left.
+ */
+draft?: string | null, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -4555,6 +4577,10 @@ character_look?: string | null,
  * What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
  */
 with?: With | null,
+/**
+ * The draft it's made of (`Runs::draft`), which stays while it's on its way.
+ */
+draft?: string | null,
 /**
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */
