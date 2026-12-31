@@ -198,6 +198,8 @@ export type RenderOverlay =
 
 export interface TimelinePlace {
   readonly clip: number | null
+  /** The row that clip is in, from the lowest. */
+  readonly row: number | null
   readonly frame: number
   readonly zoom: number
   readonly left: number

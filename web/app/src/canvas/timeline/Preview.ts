@@ -12,6 +12,12 @@ const LET_GO_MS = 1500
 /** A frame's middle: exact at the edit's rate, and nearest at any other. */
 const timeOf = (place: Placed, frame: number, fps: number) => (place.in + (frame - place.at) + 0.5) / fps
 
+/** One that follows another plays a little faster or slower until they're level, and seeks only when it's further off than this, in seconds: a seek
+ *  takes longer than what it puts right (measured, cl-1913). */
+const FAR = 0.5
+/** So many frames can go by before it's noticed that a clip has begun. */
+const PASSED = 4
+
 /** What a frame kept of `clip` goes by. */
 export const fileOf = (clip: Placed["clip"]) => clip.path ?? clip.sha256 ?? ""
 
@@ -55,22 +61,62 @@ export class Preview {
   private ahead: Ahead | null = null
   private audioOff = new Map<HTMLVideoElement, () => void>()
 
-  constructor(client: Client, projectId: string | null) {
+  /** The player whose playhead this one follows, silent: what lies over a film's own row (`coverOf`). */
+  private lead: Preview | null
+
+  constructor(client: Client, projectId: string | null, lead: Preview | null = null) {
     this.client = client
     this.projectId = projectId
+    this.lead = lead
+    lead?.frame.subscribe(this.keepUp)
+    lead?.playing.subscribe(this.keepUp)
+  }
+
+  /** Shows what's due where the lead is. */
+  private keepUp = () => {
+    if (!this.lead || !this.holder) return
+    const at = this.lead.frame.get()
+    if (!this.lead.playing.get()) {
+      if (this.playing.get()) this.pause()
+      if (this.frame.get() !== at) this.seek(at)
+      return
+    }
+    clearTimeout(this.letting)
+    const place = clipAt(this.layout, at)
+    if (!this.playing.get() || place !== this.place()) {
+      this.playing.set(true)
+      // Come upon in passing, it's there from its first picture, which is ready.
+      if (place) return this.enter(place, at - place.at < PASSED ? place.at : at)
+      void this.prepare(this.nextFrom(at))
+      this.kept.set(null)
+      this.ready.set(false)
+      this.turn += 1
+      this.wanted = null
+      this.video?.pause()
+      this.showing.set(null)
+    }
+    this.frame.set(at)
+    const video = this.video
+    if (!place || !video || !place.clip.path || isStill(place.clip) || this.wanted !== null || video.seeking || video.paused) return
+    const late = timeOf(place, at, this.fps) - video.currentTime
+    if (Math.abs(late) > FAR) video.currentTime = timeOf(place, at, this.fps)
+    // A browser refuses to play slower than a sixteenth.
+    else video.playbackRate = Math.abs(late) < 0.5 / this.fps ? 1 : Math.max(0.25, 1 + late * 2)
   }
 
   attach(holder: HTMLElement | null, still: HTMLCanvasElement | null) {
     this.holder = holder
     this.still = still
     if (!holder) this.stop()
+    else if (this.lead) this.seek(this.lead.frame.get())
   }
 
   private element(holder: HTMLElement): HTMLVideoElement {
     const video = document.createElement("video")
     video.preload = "auto"
     video.playsInline = true
-    this.audioOff.set(video, bindPlayerAudio(video))
+    if (this.lead) video.muted = true
+    else this.audioOff.set(video, bindPlayerAudio(video))
     video.onseeked = () => this.seeked(video)
     video.onloadeddata = () => this.seeked(video)
     video.onplaying = () => {
@@ -81,7 +127,7 @@ export class Preview {
     video.onended = () => {
       if (video !== this.video) return
       const place = this.place()
-      if (this.playing.get() && place) this.after(place)
+      if (this.playing.get() && place && !this.lead) this.after(place)
     }
     video.onerror = () => {
       if (video !== this.video) return
@@ -206,18 +252,18 @@ export class Preview {
     const from = this.frame.get() >= this.layout.frames - 1 ? 0 : this.frame.get()
     const place = clipAt(this.layout, from)
     const next = place ? undefined : this.nextFrom(from)
-    if (!place && !next) return
+    if (!place && !next && from >= this.layout.frames - 1) return
     clearTimeout(this.letting)
     this.failed.set(null)
     this.playing.set(true)
     if (place) this.enter(place, from)
-    else this.black(next!, from)
+    else this.black(next, from)
   }
 
   private nextFrom = (frame: number) => this.layout.placed.find((held) => held.frames > 0 && held.at >= frame)
 
-  /** The gap from `from` on, black and silent, until `next` begins. */
-  private black(next: Placed, from: number) {
+  /** The gap from `from` on, black and silent, until `next` begins, or the film ends. */
+  private black(next: Placed | undefined, from: number) {
     this.kept.set(null)
     this.ready.set(false)
     this.turn += 1
@@ -231,7 +277,8 @@ export class Preview {
     const count = () => {
       if (!this.playing.get()) return
       const frame = from + Math.floor(((performance.now() - began) / 1000) * this.fps)
-      if (frame >= next.at) return this.enter(next, next.at)
+      if (next && frame >= next.at) return this.enter(next, next.at)
+      if (frame >= this.layout.frames) return this.ends()
       this.frame.set(frame)
       this.raf = requestAnimationFrame(count)
     }
@@ -278,7 +325,7 @@ export class Preview {
 
   private tick = () => {
     const place = this.place()
-    if (!place || !this.playing.get()) return
+    if (!place || !this.playing.get() || this.lead) return
     const frame = isStill(place.clip) || !place.clip.path
       ? place.at + Math.floor(((performance.now() - this.began) / 1000) * this.fps)
       : place.at + Math.floor((this.video?.currentTime ?? 0) * this.fps + 1e-3) - place.in
@@ -290,6 +337,12 @@ export class Preview {
   private after(place: Placed) {
     const next = this.following(place)
     if (next) return next.gap ? this.black(next, next.at - next.gap) : this.enter(next, next.at)
+    // Another row goes on.
+    if (this.layout.frames > place.at + place.frames) return this.black(undefined, place.at + place.frames)
+    this.ends()
+  }
+
+  private ends() {
     this.frame.set(Math.max(0, this.layout.frames - 1))
     this.pause()
   }
