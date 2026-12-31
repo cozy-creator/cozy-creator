@@ -190,17 +190,21 @@ impl Pixels {
     }
 }
 
-/// How good a picture of it each of `one`'s hits is: large, whole, with nobody before it, and sharp beside its other pictures.
-fn worth(one: &[Hit], all: &[Hit], pictures: &[Pixels]) -> Vec<f64> {
+/// How large something is in a picture, 1 if it could be no better.
+fn large(bounds: [f64; 4]) -> f64 {
+    (area(bounds).sqrt() / LARGE).min(1.0)
+}
+
+/// How good a picture of it each of `one`'s hits is: large by `large`, whole, with nobody before it, and sharp beside its other pictures.
+fn worth(one: &[Hit], all: &[Hit], pictures: &[Pixels], large: impl Fn(&Hit) -> f64) -> Vec<f64> {
     let sharp: Vec<f64> = one.iter().map(|hit| pictures[hit.frame].sharp(hit.bounds)).collect();
     let sharpest = sharp.iter().copied().fold(1e-6, f64::max);
     one.iter().zip(sharp).map(|(hit, sharp)| {
         let [width, height] = size(hit.bounds);
         if width.min(height) < SMALL { return 0.0 }
-        let large = ((width * height).sqrt() / LARGE).min(1.0);
         // Another of its kind over it: which of the two is before the other, a box doesn't say.
         let over = all.iter().filter(|other| other.frame == hit.frame && other.name == hit.name && *other != hit).map(|other| common(other.bounds, hit.bounds) / area(hit.bounds)).fold(0.0, f64::max);
-        hit.score * large * (0.5 + 0.5 * pictures[hit.frame].whole(hit.bounds)) * (1.0 - 0.5 * over.min(1.0)) * (sharp / sharpest).sqrt()
+        hit.score * large(hit) * (0.5 + 0.5 * pictures[hit.frame].whole(hit.bounds)) * (1.0 - 0.5 * over.min(1.0)) * (sharp / sharpest).sqrt()
     }).collect()
 }
 
@@ -348,12 +352,12 @@ impl Seen {
         let all = appearances(&hits);
         let of_each = if look.looks.is_some() { (SHOWN / all.len().max(1)).clamp(1, 6) } else { 1 };
         let mut best: Vec<(f64, Hit)> = all.iter().flat_map(|one| {
-            // Somebody is known by their face.
-            let faced = |hit: &Hit| match look.give() {
+            // Somebody is known by their face, however little is seen of the rest.
+            let large = |hit: &Hit| match look.give() {
                 Give::Head => self.face(hit).map_or(0.0, |face| area(face).sqrt() / FACE_SIDE).clamp(0.3, 1.0),
-                _ => 1.0,
+                _ => large(hit.bounds),
             };
-            let mut ranked: Vec<(f64, Hit)> = worth(one, &hits, &self.pictures).into_iter().zip(one).map(|(worth, hit)| (worth * faced(hit), *hit)).filter(|(worth, _)| *worth > 0.0).collect();
+            let mut ranked: Vec<(f64, Hit)> = worth(one, &hits, &self.pictures, large).into_iter().zip(one).map(|(worth, hit)| (worth, *hit)).filter(|(worth, _)| *worth > 0.0).collect();
             ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
             apart(&ranked, of_each)
         }).collect();
@@ -699,9 +703,10 @@ mod tests {
         let one = [hit(0, good), hit(1, good), hit(2, [0.0, 168.0, 400.0, 768.0]), hit(3, [600.0, 300.0, 680.0, 420.0]), hit(4, good)];
         let mut all = one.to_vec();
         all.push(hit(4, [500.0, 100.0, 900.0, 700.0]));
-        let worth = worth(&one, &all, &pictures);
+        let by_size = |hit: &Hit| large(hit.bounds);
+        let worth = worth(&one, &all, &pictures, by_size);
         assert!((1..5).all(|n| worth[n] < 0.9 * worth[0]), "{worth:?}");
-        assert_eq!(super::worth(&[hit(0, [10.0, 10.0, 40.0, 700.0])], &all, &pictures), [0.0]);
+        assert_eq!(super::worth(&[hit(0, [10.0, 10.0, 40.0, 700.0])], &all, &pictures, by_size), [0.0]);
     }
 
     #[test]
