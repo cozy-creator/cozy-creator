@@ -2266,7 +2266,7 @@ pub struct HeldPackage {
     pub machine: String,
     pub package: String,
     pub release: String,
-    /// The cozy-runtime in its environment.
+    /// The gpu-worker in its environment.
     pub runtime: String,
     pub level: String,
     pub hub: String,
@@ -2414,7 +2414,7 @@ pub struct Environment {
     pub release: String,
     #[serde(default)]
     pub hub: String,
-    /// The cozy-runtime installed in it: the machine's, or a newer one its package needs.
+    /// The gpu-worker installed in it: the machine's, or a newer one its package needs.
     #[serde(default)]
     pub runtime: String,
     /// What it holds now: `installed`, `downloaded`, `imported`, `host` or `gpu`.

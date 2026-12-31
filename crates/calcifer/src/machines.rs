@@ -127,7 +127,7 @@ pub(crate) struct Machines {
 }
 
 /// How long a rental may say nothing after an update restarted it before this computer calls it broken (cl-977). Its own
-/// restart past an engine before it that can't exit takes about 6 minutes at most (`engine::machine::stuck`: 10 s to exit, up
+/// restart past an engine before it that can't exit takes about 6 minutes at most (`runtime::machine::stuck`: 10 s to exit, up
 /// to 5 × 60 s killed while it still moves, then 60 s for a fresh process to open the GPUs).
 const UPDATE_RETURN_MS: i64 = 10 * 60_000;
 
@@ -223,7 +223,7 @@ impl Drop for LocalStart {
 impl Machines {
     /// Starts the primary serving Calcifer daemon's machine controller: defers ask resumption
     /// until unlocked projects have claimed their boot orders (`serve.rs`), and publishes its
-    /// local in-process Engine's [`engine::in_process::SharedStoreWriter`] into the
+    /// local in-process Engine's [`runtime::in_process::SharedStoreWriter`] into the
     /// process-global file store (`runs::files::store`) while live.
     pub(crate) fn start_serving(
         calcifer: Arc<Calcifer>,
@@ -1082,7 +1082,7 @@ impl Machines {
     fn put_local_in_process(
         self: &Arc<Self>,
         endpoint: Endpoint,
-        machine: engine::in_process::InProcessMachine,
+        machine: runtime::in_process::InProcessMachine,
     ) -> Result<(), Error> {
         let row = MachineRow {
             name: "local".into(),
@@ -1192,10 +1192,10 @@ impl Machines {
     }
 
     /// Takes what this computer's machine downloads for its graphics card: a row in the queue, as any download has (cl-1761), and its words.
-    pub(crate) fn for_the_card(self: &Arc<Self>) -> Arc<dyn Fn(Option<engine::ForTheCard>) + Send + Sync> {
+    pub(crate) fn for_the_card(self: &Arc<Self>) -> Arc<dyn Fn(Option<runtime::ForTheCard>) + Send + Sync> {
         let machines = Arc::downgrade(self);
         let row = Mutex::new(None);
-        Arc::new(move |files: Option<engine::ForTheCard>| {
+        Arc::new(move |files: Option<runtime::ForTheCard>| {
             let Some(me) = machines.upgrade() else { return };
             let mut row = lock(&row);
             let Some(now) = &files else {
@@ -1255,7 +1255,7 @@ impl Machines {
                 let _runtime = runtime.enter();
                 let task = me.clone();
                 me.spawn(async move {
-                    if code == engine::in_process::EXEC_EXIT {
+                    if code == runtime::in_process::EXEC_EXIT {
                         tracing::info!(
                             code,
                             generation,
@@ -1449,7 +1449,7 @@ impl Machines {
         })
     }
 
-    /// Pauses speculative prewarm and evicts idle GPU residency (idle `cozy-runtime`
+    /// Pauses speculative prewarm and evicts idle GPU residency (idle `gpu-worker`
     /// executors/daemons) on `text` without restarting the machine, or resumes
     /// speculative prewarm when `resume_prewarm` is true (`ev-025`).
     pub(crate) async fn evict(
@@ -4583,7 +4583,7 @@ mod fitting_tests {
     async fn join_uses_dedicated_link_key_and_end_removes_it_without_touching_owner() {
         use api::machine::capability::MlDsa65Keypair;
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use engine::in_process::{InProcessMachine, LocalBootOptions};
+        use runtime::in_process::{InProcessMachine, LocalBootOptions};
 
         let dir = tempfile::tempdir().unwrap();
 

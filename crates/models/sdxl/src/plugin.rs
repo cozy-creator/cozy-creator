@@ -2,7 +2,7 @@
 //!
 //! Architecture invariants:
 //! - Strictly `#![forbid(unsafe_code)]`, `#![deny(unused_variables)]`, and
-//!   `#![deny(clippy::rest_pat_in_fully_bound_structs)]`; ZERO `cozy-runtime` dependency.
+//!   `#![deny(clippy::rest_pat_in_fully_bound_structs)]`; ZERO `gpu-worker` dependency.
 //! - Every declared entrypoint (`generate`, `image`, `upscale`) parses a typed
 //!   `#[derive(ModelInputs)]` contract from `cozy_model_catalog::models::sdxl::*` and
 //!   refuses retired FaceID / FaceLoRA options loudly before strict deserialization (Rule #2).

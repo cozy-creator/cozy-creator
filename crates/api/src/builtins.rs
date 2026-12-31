@@ -3,7 +3,7 @@
 //!
 //! Every built-in Strassen and native LLM package declares its typed input/output/slot/prompting
 //! contract once in pure Rust inside `crates/cozy-model-catalog`. This module projects those
-//! specs directly for `api`, `cli`, `calcifer`, `engine`, `cozy-runtime`, and `cozy-eval` with
+//! specs directly for `api`, `cli`, `calcifer`, `runtime`, `gpu-worker`, and `cozy-eval` with
 //! zero static JSON copies.
 
 use std::collections::BTreeMap;
@@ -27,7 +27,7 @@ use crate::{
 /// Which native runtime executes a built-in package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinRuntime {
-    /// Native Strassen diffusion / video DiT / vision worker (`cozy-runtime`).
+    /// Native Strassen diffusion / video DiT / vision worker (`gpu-worker`).
     Strassen,
     /// Language / vision-language package (`strassen-llm` / `qwen-lm`).
     Llm,
@@ -42,7 +42,7 @@ impl BuiltinRuntime {
     }
 }
 
-/// Canonical Strassen package IDs compiled and registered in `cozy-runtime`'s
+/// Canonical Strassen package IDs compiled and registered in `gpu-worker`'s
 /// `PluginRegistry::default_builtin()`.
 ///
 /// Unmigrated Strassen models removed from the workspace build during `#5423` (`cr-446`) are
@@ -237,7 +237,7 @@ impl BuiltinPackage {
 
     /// Whether this build can run this specific built-in package natively.
     ///
-    /// Matches the exact packages compiled and registered in `cozy-runtime`'s
+    /// Matches the exact packages compiled and registered in `gpu-worker`'s
     /// `PluginRegistry::default_builtin()`: migrated `#[entrypoint]` Strassen models in
     /// [`SERVABLE_STRASSEN_PACKAGES`] and native LLMs in [`SERVABLE_LLM_PACKAGES`]. Unmigrated
     /// Strassen models refuse early with `model_unmigrated` and unimplemented LLM families
@@ -484,7 +484,7 @@ fn runtime_schema_hashes() -> &'static RwLock<SchemaHashes> {
 }
 
 /// Register verified runtime `OperationDescriptor::schema_hash` values (`(package, entrypoint,
-/// 16-hex hash)`) published by `cozy-runtime` (`OperationRegistration`) or parsed via
+/// 16-hex hash)`) published by `gpu-worker` (`OperationRegistration`) or parsed via
 /// [`crate::registry::Registry::from_describe`] (`GEMINI-NEXT-11` §4 #6, `cr-426`).
 pub fn register_schema_hashes<I>(entries: I) -> usize
 where

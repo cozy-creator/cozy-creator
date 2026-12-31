@@ -10,7 +10,7 @@
 //!   Hann-blended spatial tiling, [`Kandinsky6SRLatentUpscalerBank`], and original stereo audio
 //!   preservation.
 //! - Option B multi-GPU Ulysses Sequence Parallelism via [`strassen_model::UlyssesContext`]
-//!   (zero `cozy-runtime` dependency), [`StepYieldGate`] preemption on every step, [`TapRecorder`]
+//!   (zero `gpu-worker` dependency), [`StepYieldGate`] preemption on every step, [`TapRecorder`]
 //!   parity hooks, and structural [`GraphKey`].
 
 #![forbid(unsafe_code)]

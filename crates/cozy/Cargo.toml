@@ -1,6 +1,6 @@
 [package]
 name = "cozy"
-description = "One binary: the cozy CLI, Calcifer, the execution engine, cozy-runtime, and TensorFS"
+description = "One binary: the cozy CLI, Calcifer, the machine runtime, gpu-worker, and TensorFS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -28,19 +28,19 @@ build-stamp.workspace = true
 project-mount.workspace = true
 calcifer.workspace = true
 cli.workspace = true
-cozy-runtime = { path = "../cozy-runtime" }
+gpu-worker = { path = "../gpu-worker" }
 mimalloc.workspace = true
 platform = { workspace = true, features = ["seams"] }
-engine.workspace = true
+runtime.workspace = true
 strassen-kernels.workspace = true
 
 # Pure-Rust dynamic GPU loading (`dlopen` / `LoadLibrary` via `libloading`): zero compile-time
 # CUDA toolkit, nvcc, or Xcode linkage (#4429).
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
-cozy-runtime = { path = "../cozy-runtime", features = ["cuda"] }
+gpu-worker = { path = "../gpu-worker", features = ["cuda"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-cozy-runtime = { path = "../cozy-runtime", features = ["metal"] }
+gpu-worker = { path = "../gpu-worker", features = ["metal"] }
 
 [lints]
 workspace = true

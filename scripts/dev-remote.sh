@@ -277,7 +277,7 @@ run_remote_test_subcommand() {
         if [[ $cargo_subcmd == clippy ]]; then
             cargo_args=(--workspace --all-targets)
         else
-            cargo_args=(-p api -p platform -p engine --lib --tests)
+            cargo_args=(-p api -p platform -p runtime --lib --tests)
         fi
     fi
 
