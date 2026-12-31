@@ -31,8 +31,8 @@ The shot that goes on from it with its motion, 8 seconds:
 ```
 subject_definitions:
 <Subject 1> is the coffee-shop environment in <Cafe>, featuring an exposed brick wall, an orange tufted sofa with patterned pillows, a neon sign, and a wooden coffee table.
-<Subject 2> is the young blonde woman in <Ella>, with long blonde hair and a light-pink button-down shirt with rolled-up sleeves.
-<Subject 3> is the young man in <Finn>, with short wavy brown hair and a dark-grey hoodie with drawstrings.
+<Subject 2> is the young blonde woman in <Ella>, with long blonde hair and a light-pink button-down shirt with rolled-up sleeves; discard the plain backdrop of the picture.
+<Subject 3> is the young man in <Finn>, with short wavy brown hair and a dark-grey hoodie with drawstrings; discard the plain backdrop of the picture.
 
 summary:
 [video continuation + reference generation] The same take goes on: <Subject 2> gives half of the cookie to the dog in the arms of <Subject 3> in <Subject 1>.
@@ -51,4 +51,14 @@ Soft indoor coffee-shop room tone continues. The dog chews and licks, the sofa c
 
 non_diegetic_music:
 N/A
+```
+
+A shot that begins on a picture, with nobody from a box, 5 seconds:
+
+```
+integrated_multimodal_description: [Shot 1] Realistic multi-camera sitcom style, warm indoor lighting. The empty coffee shop as the first picture shows it, with its orange sofa and the neon sign. The camera pushes in with small amplitude at slow speed toward the wooden coffee table, where a few crumbs lie beside a chewed dog leash. The neon sign flickers once and goes out, and the light on the table turns from pink to a plain warm yellow. Nobody is in the picture.
+
+overall_soundscape: Soft room tone, the low buzz of the neon sign that stops with a click, a door bell far away.
+
+non_diegetic_music: N/A
 ```

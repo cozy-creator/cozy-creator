@@ -21,7 +21,7 @@ Render the storyboard before the shots, look at it, show it to the person and wa
 
 ## 3. The shots
 
-A shot is one camera without a cut, 5 to 15 seconds, 14 at most if it goes on from another. One thing done takes about 3 seconds, and speech one second for two words, with a second of quiet at its end. So two minutes are 9 to 15 shots, and together they last as long as was asked for.
+A shot is one camera without a cut, 5 to 15 seconds, 14 at most if it goes on from another. Only a talk between two in one place can be one box with cuts in it, `[Shot 2] At 00:06.000, the camera cuts to ...`: H3 keeps the place and the people by itself there. One thing done takes about 3 seconds, and speech one second for two words, with a second of quiet at its end. So two minutes are 9 to 15 shots, and together they last as long as was asked for.
 
 A shot is named by what happens in it, in two or three words, such as `Losing_control` or `First_light`. People and places have their own names.
 
@@ -29,7 +29,7 @@ Each shot names those of the storyboard that are in it, and is otherwise written
 
 - **goes_on:** the same take runs on, with its motion. For a scene that isn't cut. Its words begin with what was going on as the shot before ended.
 - **last_picture:** it begins on the last picture of an earlier shot.
-- **meets:** the shot before ends on this one's `picture`, and this one begins on it. It holds however often either is made anew. The movement begins afresh there, so let it come to rest in that moment.
+- **meets:** the shot before ends on this one's `picture`, so write that one so that it gets there, and this one begins on it. It holds however often either is made anew. The movement begins afresh there, so let it come to rest in that moment.
 - **same_place:** a cut to another angle. Its `picture` is that angle's, and its words name the same `<Place>` and people.
 - **new_place:** the story goes somewhere else.
 
@@ -43,25 +43,32 @@ One scene that runs on for two minutes is mostly goes_on, with a meets where it 
 
 Each shot has two texts, and you write both.
 
-**`prompt`, the short one,** a few sentences in the person's language. It's what they read and change, and the full one can be written anew from it at any time. So it holds everything that would be wrong if it came out differently next time: who and where by `<Name>`, who stands where, what happens and in which order, the words that are said, what's heard, the look. Everything the full one refers to is named in it too: each person, place, thing and picture, the shot it goes on from, the clip it edits. What may come out differently stands only in the full one.
+**`prompt`, the short one,** a few sentences in the person's language. It's what they read and change, and the full one can be written anew from it at any time. So it holds everything that would be wrong if it came out differently next time: who and where by `<Name>`, how near the camera is, who stands where, what happens and in which order, the words that are said and in what voice, what's heard, the look. Everybody and everything the full one refers to is named in it too. Its `picture` and the shot it goes on from are put into it for you, from `picture` and `after`. What may come out differently stands only in the full one.
 
 What the person wrote is an instruction to you, not a shot's text. Decide what it leaves open (who exactly, what they wear, where, who stands where, what happens first and last) and write down what you decided. What they said exactly (names, spoken words, a colour, a length) stays as they said it. The more exact they are, the closer you stay: whoever gives you shots, lines and positions gets those, and nothing that contradicts them.
 
-For example, "make a tense scene in a workshop" becomes: "<Workshop>, late evening, only the lamp over the bench is on. <Aylin>, in a grey apron, stands left at the bench and files a key. <Ruben>, in a wet black coat, comes in at the right through the iron door and stops there. She doesn't look up. He says: "They know." The filing stops. She lays the key on the bench, slowly, and covers it with her hand. Rain on the roof, the hum of the lamp, no music. Cold blue film picture, one warm lamp, still camera."
+For example, "make a tense scene in a workshop" becomes: "<Workshop>, late evening, only the lamp over the bench is on. <Aylin>, in a grey apron, stands left at the bench and files a key. <Ruben>, in a wet black coat, comes in at the right through the iron door and stops there. Medium shot of both. She doesn't look up. He says, hoarse, almost a whisper: "They know." The filing stops. She lays the key on the bench, slowly, and covers it with her hand. Rain on the roof, the hum of the lamp, no music. Cold blue film picture, one warm lamp, still camera."
 
-**`expanded`, the full one,** the same scene worked out in MiniMax H3's own form, by the guide below. It's sent to H3 as you write it. All of it is in English, but what's said and what's written in the picture stay in the film's language. With people or places that have a box, or a shot it goes on from, that's all six sections, long and in detail:
+**`expanded`, the full one,** the same scene worked out in MiniMax H3's own form, by the guide below. It's sent to H3 as you write it. All of it is in English, but what's said stays in the film's language, and what's written in the picture stands in double quotes as it is.
 
-- `subject_definitions` and `retention_analysis`: in every shot a line for each person, place and thing in it, by `<Name>`, and what stays the same. This keeps them the same from shot to shot.
-- `summary`: the tasks in brackets, then one line. For goes_on, `[video continuation + reference generation]`.
-- `detailed_description`: first the look, word for word as in every shot. Then `[Shot 1]`: how the camera sees it and moves, the place and its light, who is where and holds what, what happens in its order, what's said and by whom. Where someone first appears, say what's seen of them, as their box shows it. 200 to 500 words. A shot that goes on begins with "The same take goes on without a cut." and with what was going on.
-- `overall_soundscape`, and `non_diegetic_music`, which is `N/A` unless music was asked for.
+With people, places or things from boxes, or a shot it goes on from, it has six sections, long and in detail:
 
-Each shot is read alone, so nothing in either text says "as before". H3's numbering begins anew in each: always `[Shot 1]`, `<Subject 1>`, `(S1)`. A talk between two in one place can be one box with cuts inside it, `[Shot 2] At 00:06.000, the camera cuts to ...`: H3 keeps the place and the people by itself there.
+- `subject_definitions`: a line for each person, place and thing in it, `<Subject 1> is the woman in <Mara>, with ...`. From here on they're called `<Subject 1>`. None: `N/A`.
+- `summary`: the tasks in brackets, then one line. `[reference generation]`; if it begins or ends on a picture, `[keyframe completion + reference generation]`; if it goes on, `[video continuation + reference generation]`, without a `<Video 1>`.
+- `retention_analysis`: a line for each subject and what stays the same. `fully_preserved` is also for people who move and act.
+- `detailed_description`: first the look, word for word as in every shot. Then `[Shot 1]`: how near the camera is and how it moves, the place and its light, who is where and holds what, what happens in its order, what's said, by whom and in what voice. Where someone first appears, say what's seen of them, as their box shows it. 200 to 500 words. A shot that goes on begins with "The same take goes on without a cut." and with what was going on.
+- `overall_soundscape`, and `non_diegetic_music`, which is `N/A` unless music was asked for: then instruments, tempo and how it grows, no moods.
 
-If a shot changes, write both anew.
+A shot of a picture alone, with nobody from a box, has the three sections of the base form instead: `integrated_multimodal_description`, `overall_soundscape`, `non_diegetic_music`.
+
+H3 knows these camera moves: push in, pull out, pan, truck, tilt, pedestal up or down, arc shot, tracking shot, static shot, zoom, POV, roll, slight or strong shake; with small or large amplitude, at slow or fast speed.
+
+Each shot is read alone, so nothing in either text says "as before". H3's numbering begins anew in each: always `[Shot 1]`, `<Subject 1>`, `(S1)`.
+
+To change a shot that's there, use edit, and give its `expanded` anew with it.
 
 ## 5. Before you say it's done
 
 Read the Timeline with read_box. Is it as long as asked for? Does its `chain` hang together as the story does? Go through your list from step 1, and mend what's missing. Then tell the person in a few sentences what the film shows.
 
-What a shot needs beyond its length, such as keyframes or no sound, is set with write_box and `fields`: the settings below say what there is.
+What a shot needs beyond its length, such as keyframes or no sound at all, is set with write_box and `fields`: the settings below say what there is. How a clip is edited, made anew in part or made larger stands in the guide minimax-h3.

@@ -779,8 +779,8 @@ fn list_boxes(at: &At<'_>) -> Result<Doing, Error> {
 fn read_guide(args: &Args<'_>) -> Result<Doing, Error> {
     let name = args.name("name")?;
     let guide = match name.trim().eq_ignore_ascii_case("film") {
-        true => ::api::guides::whole("minimax-h3").map(|whole| format!("{}\n---\n\n{whole}", include_str!("film_guide.md"))),
-        false => ::api::guides::whole(name),
+        true => ::api::guides::whole("minimax-h3", Some("generate")).map(|whole| format!("{}\n---\n\n{whole}", include_str!("film_guide.md"))),
+        false => ::api::guides::whole(name, None),
     };
     let guide = guide.ok_or_else(|| wrong(format!("There's no guide for {name}. Write to it in plain sentences that say all that's seen.")))?;
     Ok(Doing::read(guide, format!("Read the guide for {name}")))
@@ -915,7 +915,9 @@ fn lines_of(words: &str, offset: Option<u32>, limit: Option<u32>) -> String {
     let asked = lines[from..].iter().take(limit.map_or(usize::MAX, |limit| limit as usize)).copied().collect::<Vec<_>>();
     let shown = asked.join("\n");
     let end = shown.floor_char_boundary(ONE);
-    let part = if asked.len() < lines.len() { format!("Showing lines {}-{} of {} total lines.\n\n---\n\n", from + 1, from + asked.len(), lines.len()) } else { String::new() };
+    let part = if asked.is_empty() && !lines.is_empty() {
+        format!("No lines from {from} on: it has {}.", lines.len())
+    } else if asked.len() < lines.len() { format!("Showing lines {}-{} of {} total lines.\n\n---\n\n", from + 1, from + asked.len(), lines.len()) } else { String::new() };
     let more = if end < shown.len() { format!("\n[{} characters truncated] ...", shown[end..].chars().count()) } else { String::new() };
     format!("{part}{}{more}", &shown[..end])
 }
@@ -1118,6 +1120,10 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let held = read.written.get(&name).expect("a box just named");
     let own = |field: &str| held.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
     let field = if own("tool").trim().is_empty() { TEXT } else { "prompt" };
+    let kind = nodes::view(held, &read.lock, &at.project.folder).kind;
+    if field == TEXT && kind != TEXT {
+        return Err(wrong(format!("Failed to edit. {name} is {kind} that was brought in and has no words. Make a new box that mentions it.")));
+    }
     let (now, etag) = (own(field), held.etag());
     drop(read);
     let occurrences = if old.is_empty() { usize::from(now.trim().is_empty()) } else { now.matches(old).count() };

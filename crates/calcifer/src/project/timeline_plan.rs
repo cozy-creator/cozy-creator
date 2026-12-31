@@ -258,8 +258,8 @@ fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str)>, tak
         Follows::LastPicture if !takes("first_frame") => return Err(format!("its model can't begin on a picture of {of}.")),
         // `draft` writes both of them.
         Follows::Meets => words.to_owned(),
-        Follows::GoesOn => format!("<pickup:{of}> {words}"),
-        Follows::LastPicture => format!("<first-frame:{of}:last> {words}"),
+        Follows::GoesOn => slotted(words, of, &format!("<pickup:{of}>")),
+        Follows::LastPicture => slotted(words, of, &format!("<first-frame:{of}:last>")),
         _ if shown_in(words, is_box).iter().any(|name| name_key(name) == name_key(of) || shown_in(theirs, is_box).iter().any(|other| name_key(other) == name_key(name))) => words.to_owned(),
         _ => return Err(format!("it names no box that {of} names too, so nothing keeps the place and the people the same. Name their boxes in both.")),
     })
@@ -269,6 +269,15 @@ fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str)>, tak
 fn without(words: &str, slots: &[&str]) -> String {
     let named = graph::mentions(words).into_iter().filter(|inner| graph::mention(inner).and_then(|read| read.slot_key()).is_some_and(|slot| slots.contains(&slot.as_str())));
     named.fold(words.to_owned(), |words, inner| words.replace(&format!("<{inner}>"), "")).trim().to_owned()
+}
+
+/// `words` with box `name` named once, for what `slot` says of it: where they name it plainly already, else before them. Named twice, it would be sent
+/// twice, as what the shot begins on and as somebody in it.
+fn slotted(words: &str, name: &str, slot: &str) -> String {
+    let plain: Vec<&str> = graph::mentions(words).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.slot_key().is_none() && name_key(read.name) == name_key(name))).collect();
+    let Some(first) = plain.first() else { return format!("{slot} {words}") };
+    let once = words.replacen(&format!("<{first}>"), slot, 1);
+    plain.iter().fold(once, |words, inner| words.replace(&format!("<{inner}>"), name))
 }
 
 /// What `field` says in the one block of `node`, as a call writes it.
@@ -488,9 +497,13 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         let mut block = Map::new();
         // What a shot that's there says, `edit` changes, so that nothing goes that somebody typed there.
         let said = there.and_then(|held| held.get(&words.field)?.as_str()).filter(|said| !said.trim().is_empty());
+        let mut stays = false;
         if let Some(prompt) = shot.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty() && said.is_none_or(|said| said.trim() != *prompt)) {
             match said {
-                Some(_) => notes.push(format!("{name}'s words stay as they are. edit changes them.")),
+                Some(_) => {
+                    notes.push(format!("{name}'s words stay as they are, in full too. edit changes them."));
+                    stays = true;
+                }
                 None => drop(block.insert(words.field.clone(), prompt.into())),
             }
         }
@@ -529,7 +542,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             }
         }
         let meets = shot.follows == Some(Follows::Meets);
-        if (meets || shot.picture.is_some()) && wrongs.is_empty() {
+        if meets || shot.picture.is_some() {
             let picture = shot.picture.as_deref().map(bare).and_then(|name| written.get(name)).filter(|held| kind_of(held, lock, folder) == "image");
             let Some(picture) = picture else {
                 wrongs.push(wrong(at("picture"), format!("There's no such image box for {name}. Make it with write_box first, and name it here.")));
@@ -539,8 +552,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             // What goes on from a shot has its beginning from there, so it ends on the picture.
             let now = block.get(&words.field).and_then(Value::as_str).or(said).unwrap_or_default();
             let on = match shot.follows {
-                Some(Follows::GoesOn | Follows::LastPicture) => format!("<last-frame:{}> {}", picture.name, without(now, &["last_frame"])),
-                _ => format!("<first-frame:{}> {}", picture.name, without(now, &FOLLOWING)),
+                Some(Follows::GoesOn | Follows::LastPicture) => slotted(&without(now, &["last_frame"]), &picture.name, &format!("<last-frame:{}>", picture.name)),
+                _ => slotted(&without(now, &FOLLOWING), &picture.name, &format!("<first-frame:{}>", picture.name)),
             };
             block.insert(words.field.clone(), on.into());
         }
@@ -570,7 +583,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             did.push(name.clone());
         }
         let mut node = Map::from_iter([(id, Value::Object(block))]);
-        if let Some(full) = shot.expanded.as_deref().map(str::trim).filter(|full| !full.is_empty()) {
+        if let Some(full) = shot.expanded.as_deref().map(str::trim).filter(|full| !full.is_empty() && !stays) {
             expanded.push((name.clone(), full.to_owned()));
         }
         if there.is_some() {
@@ -582,7 +595,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
     for (before, picture, usual, field) in ends {
         let held = written.get(&before);
         let now = nodes.get(&before).and_then(|node| words_of(node, &field)).or_else(|| held?.get(&field)?.as_str()).unwrap_or_default();
-        let now = format!("<last-frame:{picture}> {}", without(now, &["last_frame"]));
+        let now = slotted(&without(now, &["last_frame"]), &picture, &format!("<last-frame:{picture}>"));
         let of = held.and_then(|held| held.get("tool")?.as_str()).unwrap_or(&usual).trim().to_owned();
         let node = nodes.entry(before.clone()).or_insert_with(|| json!({ "rev": rev }));
         if let Some(node) = node.as_object_mut() {

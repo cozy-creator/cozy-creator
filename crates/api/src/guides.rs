@@ -396,11 +396,27 @@ pub fn find(lineage: &str) -> Option<&'static LineageGuide> {
 
 const IN_PLAIN_TEXT: &str = "**The finished prompt is plain text and no JSON:** each section's name as a heading with a colon, then its text (`overall_soundscape: Wind in the trees.`), a blank line between sections. In `subject_definitions` and `retention_analysis` each person or thing has a line of its own. `references` and `params` aren't part of it.\n\n";
 
+/// H3's guide without what only its rewriter is asked: the request it gets, the object it answers with, which pictures it picks and what it sets.
+fn without_envelope(guide: &str) -> String {
+    let sections = guide.split("\n## ").skip(1).filter(|section| !["Parameter Inference Rules", "Example Output"].iter().any(|own| section.starts_with(own)));
+    let whole = sections.map(|section| format!("## {section}")).collect::<Vec<_>>().join("\n");
+    let its_own = ["- **Reference judgement:**", "- **Follow instructions as director commands:**"];
+    let kept = whole.lines().filter(|line| !its_own.iter().any(|own| line.starts_with(own))).collect::<Vec<_>>().join("\n");
+    [
+        ("Write `prompt` as an object with exactly these three keys, in this order:", "Write exactly these three sections, in this order:"),
+        ("Write `prompt` as an object with exactly these six keys, in this order:", "Write exactly these six sections, in this order:"),
+        ("a list with one entry for each", "a line for each"),
+        ("never two in one entry; `[\"N/A\"]` where", "never two in one line; `N/A` where"),
+        ("use `partially_preserved` when a subject adapts into motion or receives requested changes", "use `partially_preserved` only when what's asked for changes a subject's looks, not when it moves or acts"),
+        ("(e.g., `<ashlyn>`, `<ashlyn.body>`, `<ashlyn.face>`, `<voice_clip>`)", "(a box's name: `<Mara>`)"),
+    ].iter().fold(kept, |text, (own, plain)| text.replace(own, plain))
+}
+
 /// `guide` for whoever writes `package`'s prompt itself, a person or a rewriter from outside. Qwen4 answers with an object of H3's sections,
 /// from which Cozy writes the text; these write the text.
 pub fn for_plain_text(package: &str, guide: String) -> String {
     match builtins::find(package).and_then(|builtin| builtin.spec.prompting.form) {
-        Some(PromptForm::H3Sections) => format!("{IN_PLAIN_TEXT}{guide}"),
+        Some(PromptForm::H3Sections) => format!("{IN_PLAIN_TEXT}{}", without_envelope(&guide)),
         _ => guide,
     }
 }
@@ -413,14 +429,14 @@ fn examples(package: &str) -> Option<&'static str> {
     }
 }
 
-/// All there is to know of a built-in model for whoever writes its boxes: how its prompts are written, what it can do and be set to, and whole
-/// examples. `asked` is its name, a tool of it, or another name it goes by. None: there's no such model.
-pub fn whole(asked: &str) -> Option<String> {
+/// All there is to know of a built-in model for whoever writes its boxes: how its prompts are written, what it can do and be set to, or what its
+/// `function` can alone, and whole examples. `asked` is its name, a tool of it, or another name it goes by. None: there's no such model.
+pub fn whole(asked: &str, function: Option<&str>) -> Option<String> {
     let plain = node::plain(asked.trim()).trim_start_matches("_/");
     let package = plain.split('/').next().unwrap_or(plain);
     let builtin = builtins::find(package).or_else(|| builtins::find(&package_query_for_lineage(canonical_lineage_id(package)?)))?;
     let form = resolve_prompt_guide(builtin.package, Some(&builtin.interface())).map(|guide| format!("## How its prompts are written\n\n{}", for_plain_text(builtin.package, guide)));
-    let settings = crate::calcifer::node::settings(builtin.package).map(|settings| format!("## What it can do, and its settings\n\n{settings}"));
+    let settings = crate::calcifer::node::settings(builtin.package, function).map(|settings| format!("## What it can do, and its settings\n\n{settings}"));
     let examples = examples(builtin.package).map(|examples| format!("## Whole examples\n\n{examples}"));
     let parts: Vec<String> = [form, settings, examples].into_iter().flatten().collect();
     (!parts.is_empty()).then(|| format!("# {}\n\n{}", builtin.title(), parts.join("\n\n")))
@@ -667,5 +683,18 @@ mod tests {
 
         assert_eq!(package_query_for_lineage("flux-3-klein"), "_/flux.3-klein");
         assert_eq!(package_query_for_lineage("acme/custom"), "acme/custom");
+    }
+
+    /// Whoever writes H3's prompt as text reads nothing of the object its rewriter answers with, and all of the form.
+    #[test]
+    fn a_guide_for_plain_text_asks_for_no_object() {
+        let guide = whole("minimax-h3", Some("generate")).unwrap();
+        for gone in ["JSON object", "human_prompt", "available_assets", "inferable", "\"references\"", "<ashlyn.body>", "exactly these three keys", "exactly these six keys", "a list with one entry"] {
+            assert!(!guide.contains(gone), "{gone}");
+        }
+        for there in ["exactly these three sections", "exactly these six sections", "`retention_analysis`", "`<d>[Language] ...</d>`", "### minimax-h3/generate", "`<Motion:Name>`", "## Whole examples"] {
+            assert!(guide.contains(there), "{there}: {guide}");
+        }
+        assert!(!guide.contains("### minimax-h3/retake") && whole("minimax-h3", None).unwrap().contains("### minimax-h3/retake"));
     }
 }

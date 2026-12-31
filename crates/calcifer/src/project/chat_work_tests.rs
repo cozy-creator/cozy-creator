@@ -2310,7 +2310,7 @@ fn a_film_changed_in_part_keeps_the_rest() {
         // A plan leaves the words of a shot that's there. `edit` finds the shot by them, also by the film's name.
         let edit = |old: &str| ("edit", json!({"name": "Storm", "old_string": old, "new_string": "Sun"}));
         let did = chat.does("Sun on the quay", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Sun.", 6.0)]})), edit("Fog"), edit("."), edit("Snow")]).await;
-        assert!(did[0].output.contains("Quay's words stay as they are. edit changes them.") && did[1].failed && did[2].output.contains("several shots of Storm: Quay, Crane"), "{did:?}");
+        assert!(did[0].output.contains("Quay's words stay as they are, in full too. edit changes them.") && did[1].failed && did[2].output.contains("several shots of Storm: Quay, Crane"), "{did:?}");
         assert_eq!((did[3].failed, chat.field("Quay", "prompt")), (false, json!("Sun.")), "{did:?}");
         for (way, words) in [("undo", "Snow."), ("redo", "Sun.")] {
             assert_eq!(chat.asks(reqwest::Method::POST, &format!("history/{way}"), json!({})).await.0, 200);
@@ -2360,6 +2360,11 @@ fn a_shot_says_how_it_follows() {
         assert_eq!(full(&chat, "Quay").as_deref(), Some("summary:\n[reference generation] She waits on the quay."));
         chat.edits("shot_1", json!({"fields": {"prompt": "A woman with red hair."}})).await;
         assert_eq!(full(&chat, "Quay"), None);
+        // A plan that gives a shot that's there other words, short and full, changes neither. Its picture isn't named a second time.
+        chat.edits("Quay", json!({"fields": {"prompt": "<shot_1> stands on a quay, seen from <shot_2>. <d>[English] Hello.</d>"}})).await;
+        chat.does("Another quay", &[plan(&json!([{"shot": "Quay", "prompt": "A storm.", "expanded": "summary:\nA storm.", "picture": "shot_2"}]))]).await;
+        assert_eq!((chat.field("Quay", "prompt"), full(&chat, "Quay")), (json!("<shot_1> stands on a quay, seen from <first-frame:shot_2>. <d>[English] Hello.</d>"), None));
+        chat.edits("Quay", json!({"fields": {"prompt": "<shot_1> stands on a quay. <d>[English] Hello.</d>"}})).await;
         let meets = |shots: Value| ("plan_timeline", json!({"name": "Storm", "shots": shots}));
         let met = chat.does("They meet", &[meets(json!([{"shot": "Back", "follows": "meets", "after": "Quay"}])), meets(json!([{"shot": "Back", "follows": "meets", "after": "Quay", "picture": "shot_2", "expanded": "summary:\nShe turns away."}])), meets(json!([made("End", "The end.", json!({"follows": "meets", "picture": "shot_2"}))]))]).await;
         assert!(met[0].failed && met[0].output.contains("Make it with write_box first") && !met[1].failed && !met[2].failed, "{met:?}");
@@ -2373,7 +2378,7 @@ fn a_shot_says_how_it_follows() {
         assert_eq!(chat.field("Walk", "prompt"), "<first-frame:Quay:last> summary:\nShe walks on.");
         assert!(did[3].output.contains("Walk: begins on the last picture of Quay") && did[5].failed, "{did:?}");
         // One guide: planning a film, H3's own form, all that H3 can be set to, by its package's own description, and whole examples.
-        for part in ["# A film", "## How its prompts are written", "`retention_analysis`", "`<first-frame:Name>`", "`<pickup:Name>`", "`<Motion:Name>`", "- `duration_s`: 5-", "- `end_s`", "at most 9 pictures, 3 videos", "## Whole examples"] {
+        for part in ["# A film", "## How its prompts are written", "exactly these six sections", "`retention_analysis`", "`<first-frame:Name>`", "`<pickup:Name>`", "`<Motion:Name>`", "- `duration_s`: 5-", "at most 9 pictures, 3 videos", "## Whole examples"] {
             assert!(did[4].output.contains(part), "{part}: {}", did[4].output);
         }
         chat.api.down().await.unwrap();

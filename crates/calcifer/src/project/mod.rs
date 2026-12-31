@@ -8918,8 +8918,12 @@ impl Walk {
                 let number = version.or_else(|| stand[j].version()).or_else(|| Some(lock.asset(&doc.assets[j].name)?.latest_succeeded()?.number))?;
                 let files = doc.version_files(j, number, lock)?;
                 let file = lock.files.get(folder::main_of(&files)?)?;
-                Some(api::calcifer::project::Pickup { take: format!("<{}.{number}>", doc.assets[j].name), out_frame: u32::try_from(file.frames).ok()? })
+                Some(api::calcifer::project::Pickup { take: format!("<{}.{number}>", doc.assets[j].name), out_frame: u32::try_from(file.frames).ok().filter(|frames| *frames > 0)? })
             });
+            if let Some((j, _)) = doc.picks_up(i, &callable).filter(|_| pickup.is_none()) {
+                let of = &doc.assets[j].name;
+                return Err(Error::new(Kind::Validation, "pickup_no_take", format!("{name} goes on from {of}, and there's no video of it to go on from.")).remedy(format!("Render {of} first, or take <pickup:{of}> out.")));
+            }
             let fields = match &auto_plan {
                 Some(plan) => build_auto_effective_fields(
                     &base_fields,
