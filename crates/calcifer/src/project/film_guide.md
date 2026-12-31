@@ -6,20 +6,20 @@
 
 List it for yourself: people, places, things, the look, what happens in which order, what's said, what's heard, how long, and what must not happen. In the end each of these stands in a box, in a shot, or in the order of the shots.
 
-## 2. The pictures first
+## 2. The storyboard
 
-A shot is made from its own words alone: only `<Name>` keeps a face, a room or where people sit the same. Make these with write_box, kind image, each from the ones before it, by naming them in its prompt. Leave out what's there already.
+A shot is made from its own words alone: only `<Name>` keeps a face, a room or where people sit the same. So make a storyboard first, with write_box, kind image, each picture from the ones before it by naming them in its prompt. Leave out what's there already.
 
 1. **Each person, place and thing** that's in more than one shot.
    - A person: alone, whole figure, plain background. Age, face, hair, build, every piece of clothing with its colour, what they carry.
    - A place: nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day.
    - A thing that matters, or that changes in the story and is seen again: alone, seen close.
-2. **Each scene as a whole,** such as `Kitchen_dinner` from `<Kitchen>`, `<Mara>` and `<Tom>`: the place with everybody in it, where they sit and stand, who's left and who's right, what's on the table, the light. Seen wide.
-3. **The key pictures,** where a shot begins or two shots meet, such as `Mara_gets_up`, made from the scene's picture: "The same scene as in <Kitchen_dinner>, seen closer from the left: ...". So everything keeps its place.
+2. **Each scene as a whole,** such as `Kitchen_dinner` from `<Kitchen>`, `<Mara>` and `<Tom>`: everybody where they sit and stand, who's left and who's right, what's on the table, the light. Seen wide.
+3. **One picture for each shot:** what it begins on, made from the scene's picture: "The same scene as in <Kitchen_dinner>, seen closer from the left: ...". So everything keeps its place. A shot that goes on from another needs none.
 
 What the film looks like (photographed or drawn, colours, light) stands in the same words in all of them.
 
-Render them and look at them before the shots, as a shot can only be as right as its pictures. For a film, show them to the person and wait for their word before you render the shots, unless they've said to just do it all.
+Render the storyboard before the shots, look at it, show it to the person and wait for their word, unless they've said to just do it all.
 
 ## 3. The shots
 
@@ -27,12 +27,12 @@ A shot is one camera without a cut, 5 to 15 seconds, 14 at most if it goes on fr
 
 A shot is named by what happens in it, in two or three words, such as `Losing_control` or `First_light`. People and places have their own names.
 
-Each shot after the first says how it follows, with `follows` and `after`:
+Each shot has its `picture` of the storyboard, and each after the first says how it follows, with `follows` and `after`:
 
 - **goes_on:** the same take runs on, with its motion. For a scene that isn't cut. Its words begin with what was going on as the shot before ended.
 - **last_picture:** it begins on the last picture of an earlier shot.
-- **meets:** two shots meet at a key picture. The shot before ends on it and this one begins on it. It holds however often either is made anew, and both can be made at the same time. The way to take where a scene is planned in several shots. The movement begins afresh there, so let it come to rest in that moment.
-- **same_place:** a cut to another angle. Its words name the scene's picture, or the same `<Place>` and people.
+- **meets:** the shot before ends on this one's picture, and this one begins on it. It holds however often either is made anew, and both can be made at the same time. The way to take where a scene is planned in several shots. The movement begins afresh there, so let it come to rest in that moment.
+- **same_place:** a cut to another angle. Its picture is made from the same scene's picture, and its words name the same `<Place>` and people.
 - **new_place:** the story goes somewhere else.
 
 One scene that runs on for two minutes is mostly goes_on, with a meets where it can come to rest, and a same_place now and then. In a story with several places, a new place opens wide, and coming back to one uses its `<Place>` again.

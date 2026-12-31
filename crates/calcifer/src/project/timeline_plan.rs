@@ -113,9 +113,9 @@ pub(super) fn parameters() -> Value {
                         "about": {"type": "string", "description": "What happens in it, in one short sentence, for the person to see at a glance"},
                         "prompt": {"type": "string", "description": "All that its model is told, in full, as the guide says. For a new shot"},
                         "seconds": {"type": "number", "description": "How long it is"},
-                        "follows": {"type": "string", "enum": ["goes_on", "last_picture", "meets", "same_place", "new_place"], "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. last_picture: begins on its last picture. meets: that one ends on a picture and this one begins on it, whichever is made anew; needs `picture`. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"},
+                        "follows": {"type": "string", "enum": ["goes_on", "last_picture", "meets", "same_place", "new_place"], "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. last_picture: begins on its last picture. meets: that one ends on this one's `picture`, so they meet there whichever is made anew. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"},
                         "after": {"type": "string", "description": "That other shot. Left out: the one before"},
-                        "picture": {"type": "string", "description": "For meets: the image box of the moment where they meet, made before with write_box"},
+                        "picture": {"type": "string", "description": "Its picture of the storyboard, an image box made before with write_box: it begins on it. With goes_on or last_picture it ends on it"},
                     },
                 },
             },
@@ -525,28 +525,34 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                 }
             }
         }
-        if shot.follows == Some(Follows::Meets) && wrongs.is_empty() {
+        let meets = shot.follows == Some(Follows::Meets);
+        if (meets || shot.picture.is_some()) && wrongs.is_empty() {
             let picture = shot.picture.as_deref().map(bare).and_then(|name| written.get(name)).filter(|held| kind_of(held, lock, folder) == "image");
-            let (Some(picture), Some(before)) = (picture, before_name.as_ref()) else {
-                wrongs.push(wrong(at("picture"), format!("{name} meets the other shot at a picture. Make that with write_box first, kind image, and name it here.")));
+            let Some(picture) = picture else {
+                wrongs.push(wrong(at("picture"), format!("There's no such image box for {name}. Make its picture of the storyboard with write_box first, and name it here.")));
                 continue;
             };
             // The one before ends on it, whether this call makes it or it's there already.
-            let held = written.get(before);
-            let now = nodes.get(before).and_then(|node| words_of(node, &words.field)).or_else(|| held?.get(&words.field)?.as_str()).unwrap_or_default();
-            let ends = format!("<last-frame:{}>\n{}", picture.name, without(now, &["last_frame"]));
-            let of = held.and_then(|held| held.get("tool")?.as_str()).unwrap_or(&tool.id).trim().to_owned();
-            let node = nodes.entry(before.clone()).or_insert_with(|| json!({ "rev": rev }));
-            if let Some(node) = node.as_object_mut() {
-                let block = node.entry(of).or_insert_with(|| json!({}));
-                block[&words.field] = ends.into();
+            if let Some(before) = before_name.as_ref().filter(|_| meets) {
+                let held = written.get(before);
+                let now = nodes.get(before).and_then(|node| words_of(node, &words.field)).or_else(|| held?.get(&words.field)?.as_str()).unwrap_or_default();
+                let ends = format!("<last-frame:{}>\n{}", picture.name, without(now, &["last_frame"]));
+                let of = held.and_then(|held| held.get("tool")?.as_str()).unwrap_or(&tool.id).trim().to_owned();
+                let node = nodes.entry(before.clone()).or_insert_with(|| json!({ "rev": rev }));
+                if let Some(node) = node.as_object_mut() {
+                    node.entry(of).or_insert_with(|| json!({}))[&words.field] = ends.into();
+                }
+                if held.is_some() && !changed.contains(before) {
+                    changed.push(before.clone());
+                }
             }
-            if held.is_some() && !changed.contains(before) {
-                changed.push(before.clone());
-            }
+            // What goes on from a shot has its beginning from there, so it ends on the picture.
             let now = block.get(&words.field).and_then(Value::as_str).or(said).unwrap_or_default();
-            let begins = format!("<first-frame:{}>\n{}", picture.name, without(now, &FOLLOWING));
-            block.insert(words.field.clone(), begins.into());
+            let on = match shot.follows {
+                Some(Follows::GoesOn | Follows::LastPicture) => format!("<last-frame:{}>\n{}", picture.name, without(now, &["last_frame"])),
+                _ => format!("<first-frame:{}>\n{}", picture.name, without(now, &FOLLOWING)),
+            };
+            block.insert(words.field.clone(), on.into());
         }
         // What goes on carries some of the shot before in, and has that much less room of its own.
         let carried = if shot.follows == Some(Follows::GoesOn) { CARRIED_S } else { 0.0 };

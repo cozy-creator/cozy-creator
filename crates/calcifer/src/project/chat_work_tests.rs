@@ -2353,7 +2353,7 @@ fn a_shot_says_how_it_follows() {
         assert_eq!((chat.field("Face", "prompt"), chat.field("Quay", "description")), (json!("<first-frame:Quay:last>\nHer face."), json!("She waits")));
         let meets = |shots: Value| ("plan_timeline", json!({"name": "Storm", "shots": shots}));
         let met = chat.does("They meet", &[meets(json!([{"shot": "Back", "follows": "meets", "after": "Quay"}])), meets(json!([{"shot": "Back", "follows": "meets", "after": "Quay", "picture": "shot_2"}])), meets(json!([made("End", "The end.", json!({"follows": "meets", "picture": "shot_2"}))]))]).await;
-        assert!(met[0].failed && met[0].output.contains("Make that with write_box first") && !met[1].failed && !met[2].failed, "{met:?}");
+        assert!(met[0].failed && met[0].output.contains("Make its picture of the storyboard") && !met[1].failed && !met[2].failed, "{met:?}");
         assert_eq!((chat.field("Quay", "prompt"), chat.field("Back", "prompt")), (json!("<last-frame:shot_2>\n<shot_1> stands on a quay. <d>[English] Hello.</d>"), json!("<first-frame:shot_2>\n<shot_1> from behind.")));
         assert_eq!(chat.field("Roof", "prompt"), "<last-frame:shot_2>\nA roof.");
         assert!(met[1].output.contains("Back: begins on <shot_2>, where a shot before ends"), "{met:?}");
