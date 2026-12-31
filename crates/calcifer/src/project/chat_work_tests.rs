@@ -772,6 +772,20 @@ fn a_call_that_doesnt_fit_its_schema_does_nothing() {
     });
 }
 
+/// Who looks for a word is shown where it stands, also far into a box's words.
+#[test]
+fn a_search_shows_what_it_found() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        chat.edits("shot_1", json!({"fields": {"prompt": "A fox at dawn stands in a wide garden while the snow falls. Es hält eine große Tasse."}})).await;
+        let did = chat.does("The cup should be blue", &[("list_boxes", json!({"find": "Tasse"})), ("list_boxes", json!({"find": "fox"}))]).await;
+        let read = |at: usize| serde_json::from_str::<Value>(&did[at].output).unwrap()["boxes"].clone();
+        assert!(read(0)[0]["holds"].as_str().unwrap().ends_with("Es hält eine große Tasse."), "{}", did[0].output);
+        assert_eq!((read(0).as_array().unwrap().len(), read(1)[0].get("holds")), (1, None));
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// A read leaves out whole what's too long, and says so.
 #[test]
 fn a_read_leaves_out_what_is_too_long() {

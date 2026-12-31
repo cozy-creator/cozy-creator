@@ -146,7 +146,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "write_box",
-            description: "Makes a new box, or changes one. For a film use plan_timeline. Only what you give changes. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2.",
+            description: "Makes a new box, or changes one. For a film use plan_timeline. Only what you give changes. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
             parameters: takes(
                 json!({
                     "name": name,
@@ -749,6 +749,9 @@ fn list_boxes(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         if !begins.is_empty() {
             row["begins"] = json!(begins);
         }
+        if let Some(holds) = found(words, &find) {
+            row["holds"] = json!(holds);
+        }
         if at.chat().is_some_and(|chat| name_key(chat) == name_key(&view.name)) {
             row["this_chat"] = json!(true);
         }
@@ -783,6 +786,14 @@ fn names_now(folder: &folder::Folder) -> Result<String, Error> {
 pub(super) fn words_of(view: &nodes::View) -> &str {
     let prompt = view.fields.get("prompt").and_then(Value::as_str);
     [view.text.as_deref(), prompt, Some(&view.description)].into_iter().flatten().find(|words| !words.trim().is_empty()).unwrap_or_default()
+}
+
+/// Where `words` hold `find`, in lower case, if that's further on than they're shown.
+fn found(words: &str, find: &str) -> Option<String> {
+    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let at = line.to_lowercase().find(find).filter(|at| *at > 0 && at + find.len() > BEGINS)?;
+    let from = line.floor_char_boundary(at.saturating_sub(BEGINS / 2));
+    Some(format!("…{}", begins(&line[from..])))
 }
 
 /// How `words` begin, on one line.

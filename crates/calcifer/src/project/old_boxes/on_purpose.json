@@ -230,7 +230,7 @@
    "/write/0/spec/payload/tools/functions/4/description": "Lists the settings of a model.",
    "/write/0/spec/payload/tools/functions/4/parameters/properties/field/description": "Only this one",
    "/write/0/spec/payload/tools/functions/4/parameters/properties/tool/description": "Its id",
-   "/write/0/spec/payload/tools/functions/5/description": "Makes a new box, or changes one. For a film use plan_timeline. Only what you give changes. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2.",
+   "/write/0/spec/payload/tools/functions/5/description": "Makes a new box, or changes one. For a film use plan_timeline. Only what you give changes. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
    "/write/0/spec/payload/tools/functions/5/parameters/properties/approved": null,
    "/write/0/spec/payload/tools/functions/5/parameters/properties/description": null,
    "/write/0/spec/payload/tools/functions/5/parameters/properties/fields/description": "Other settings by name, such as aspect_ratio",
