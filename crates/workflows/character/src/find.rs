@@ -460,7 +460,10 @@ pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Resu
                         Some(at) => best = vec![best[at]],
                         // A name fits what it's given for; by a description alone, nobody is better than somebody else.
                         None if one.told => best.clear(),
-                        None => req.warn("look_for", format!("Nothing found looks like \"{looks}\". The best \"{}\" was taken.", one.what.join("\", \""))),
+                        None => {
+                            best.truncate(1);
+                            req.warn("look_for", format!("Nothing found looks like \"{looks}\". The best \"{}\" was taken.", one.what.join("\", \"")));
+                        }
                     }
                 }
                 chosen.extend(best.iter().take(one.most.unwrap_or(1).max(1)).map(|(_, hit)| seen.chosen(of, one, hit)));
