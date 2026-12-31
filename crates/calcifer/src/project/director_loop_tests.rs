@@ -1733,7 +1733,7 @@ fn opt_in_toggle_default_off_omits_propose_tool_and_toggling_on_exposes_it() {
         );
         assert_eq!(
             off_tools,
-            vec!["list_boxes", "read_box", "look_at", "edit_video_timeline"]
+            vec!["list_boxes", "grep_search", "read_box", "look_at", "edit_video_timeline"]
         );
         assert!(
             reply_off.turns_added[0].calls[0].failed,
