@@ -2383,6 +2383,9 @@ fn a_shot_says_how_it_follows() {
         assert_eq!(["Hall", "Hall_wide"].map(|name| chat.field(name, "prompt")), [json!("The hall of <shot_2>, at night."), json!("The room as in <shot_2>, seen wide.")]);
         assert_eq!(full(&chat, "Hall").as_deref(), Some("summary:\nThe hall in <shot_2>."));
         assert!(!both[2].failed && both[2].output.contains("seen wide"), "{both:?}");
+        // A box that isn't made yet, and the Timeline itself, may be named in what's asked of it.
+        let asked = chat.does("What's <Gate>, and is it in <Early>?", &[("read_box", json!({"name": "Gate"}))]).await;
+        assert!(!asked[0].failed, "{asked:?}");
         // One that no box has is said, and what only counts or is spoken isn't one.
         let gone = chat.does("Somebody else", &[("plan_timeline", json!({"name": "Early", "shots": [made("Stairs", "<Old Tom> says <d>[English] Hello.</d>", json!({"expanded": "subject_definitions:\n<Subject 1> is <Old Tom>."}))]}))]).await;
         assert!(!gone[0].failed && gone[0].output.contains("Stairs names what no box is called: <Old Tom>."), "{gone:?}");

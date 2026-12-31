@@ -1817,6 +1817,12 @@ impl<'a> Binder<'a> {
         if carried_only && kind == TEXT {
             return PromptAction::Keep;
         }
+        // To the project's assistant a box that has nothing to show, or not what it can look at, is a name like any other: it reads the box itself.
+        if self.call.own.is_some_and(|i| self.call.doc.assets[i].id == super::assistant::ID)
+            && (self.unusable(inner, takes, &kind).is_some() || !self.box_has_takes(&mention) && self.named(&mention).flatten().is_none())
+        {
+            return PromptAction::Keep;
+        }
         if let Some(why) = self.unusable(inner, takes, &kind) {
             self.refused(at, inner, why);
             return PromptAction::Words(mention.name.to_owned());
