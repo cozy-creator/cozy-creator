@@ -5,7 +5,7 @@
 //! [--vram-gib N] [--host-gib N] [--fps 12.5] [--delete-source] [--states DIR]`
 //!
 //! `--states` writes the state after each layer there, and the chosen experts.
-//! `--delete-source` deletes the original's files while converting, for a disk that can't hold both.
+//! `--delete-source` deletes the original's files once the converted one is on the disk.
 //!
 //! Inputs: `video_latent [C,T,H,W]`, `audio_latent [L,C]`, `prompt_embeds`, `t` (0..1), and
 //! `null_prompt_embeds` for the models with guidance. Outputs each branch's velocity on its own.

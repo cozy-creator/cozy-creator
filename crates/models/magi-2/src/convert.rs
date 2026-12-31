@@ -24,9 +24,8 @@
 //!   (`<= 64 MiB`) via positioned `pread` slices at a time (`< 12 GiB` peak RAM even on 272 GB
 //!   checkpoints).
 //! - Pre-plans exact deterministic `cozytensors/2` chunk offsets (exploiting CBOR's fixed 32-byte
-//!   SHA-256 encoding) so the portable `.cozytensors` file is written in-place with zero 2× disk
-//!   duplication, and optionally deletes each source shard (`delete_source_shards = true`) the
-//!   instant its last tensor/slab finishes.
+//!   SHA-256 encoding) so the portable `.cozytensors` file is written in-place, and optionally deletes
+//!   the source shards (`delete_source_shards = true`) once it is on the disk under its name.
 //! - Packs each routed expert batch `(layer, head, expert_start..expert_end)` into a single
 //!   4 KiB-aligned `<= 64 MiB` paired slab (`W_gate_up` + `W_down` + scales) with
 //!   `GroupSlabSpan::direct_aligned == true`, ready for `DirectSlabReader` (`O_DIRECT`/`io_uring`).
@@ -256,8 +255,7 @@ pub struct Magi2ConvertOptions {
     pub rest_target: Magi2QuantTarget,
     /// Required BYO non-commercial attestation when `config.variant == Magi2Variant::Flagship482B`.
     pub attestation: Option<NonCommercialAttestation>,
-    /// Delete each source `.safetensors` shard as soon as every tensor/slab referencing it has
-    /// been written to the output `.cozytensors` file (prevents disk overflow on 300-500 GB pods).
+    /// Delete the source `.safetensors` shards once the finished output is on the disk under its name. Both have to fit there.
     pub delete_source_shards: bool,
     /// Maximum paired expert slab byte budget (default `64 MiB`; must be 4 KiB-aligned and
     /// `<= MAGI2_MAX_CHUNK_BYTES`).
@@ -1410,8 +1408,7 @@ pub fn convert_magi2_checkpoint(
     let chunk_file_offsets: Vec<u64> = chunk_layout.iter().map(|(off, _)| *off).collect();
     let header_padded_len = header_len.next_multiple_of(ALIGN);
 
-    // 4. Count remaining consumer references per source shard so `delete_source_shards` deletes
-    //    every shard the instant its last consumer finishes.
+    // 4. Count remaining consumer references per source shard, to close each after its last one.
     let mut shard_remaining_refs: BTreeMap<String, usize> = BTreeMap::new();
     for group in &planned_groups {
         match group {
@@ -1437,7 +1434,7 @@ pub fn convert_magi2_checkpoint(
             .map_err(|e| Magi2Error::Io(format!("create output dir {}: {e}", parent.display())))?;
     }
     let staging_path = staging_path_for(output_path);
-    let write_result: Result<(Vec<ObjectRef>, Vec<String>, QuantizationStats)> = (|| {
+    let write_result: Result<(Vec<ObjectRef>, QuantizationStats)> = (|| {
         let mut out_file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -1451,7 +1448,6 @@ pub fn convert_magi2_checkpoint(
         write_zeros(&mut out_file, header_padded_len)?;
 
         let mut real_chunks: Vec<Option<ObjectRef>> = vec![None; planned_chunk_lens.len()];
-        let mut deleted_shards: Vec<String> = Vec::new();
         let mut total_stats = QuantizationStats::default();
 
         for group in &planned_groups {
@@ -1501,9 +1497,7 @@ pub fn convert_magi2_checkpoint(
                             &mut reader,
                             &tensor.source_keys,
                             &mut shard_remaining_refs,
-                            options.delete_source_shards,
-                            &mut deleted_shards,
-                        )?;
+                        );
                     }
                     stream.finish(&mut real_chunks)?;
                 }
@@ -1573,21 +1567,7 @@ pub fn convert_magi2_checkpoint(
                         &mut reader,
                         &slab.source_keys,
                         &mut shard_remaining_refs,
-                        options.delete_source_shards,
-                        &mut deleted_shards,
-                    )?;
-                }
-            }
-        }
-
-        // Clean up any leftover zero-ref source shards (e.g., sidecar-only shards if any).
-        if options.delete_source_shards {
-            let all_shards: Vec<String> = reader.shard_names().to_vec();
-            for shard in all_shards {
-                if shard_remaining_refs.get(&shard).copied().unwrap_or(0) == 0
-                    && reader.close_and_delete_shard(&shard)?
-                {
-                    deleted_shards.push(shard);
+                    );
                 }
             }
         }
@@ -1646,10 +1626,10 @@ pub fn convert_magi2_checkpoint(
                 "staging file size {actual_len} != planned portable layout {total_file_len}"
             )));
         }
-        Ok((finalized_chunks, deleted_shards, total_stats))
+        Ok((finalized_chunks, total_stats))
     })();
 
-    let (finalized_chunks, deleted_source_shards, total_stats) = match write_result {
+    let (finalized_chunks, total_stats) = match write_result {
         Ok(res) => res,
         Err(err) => {
             let _ = fs::remove_file(&staging_path);
@@ -1665,6 +1645,18 @@ pub fn convert_magi2_checkpoint(
             output_path.display()
         ))
     })?;
+
+    // Only now are the weights safe without their source.
+    let mut deleted_source_shards = Vec::new();
+    if options.delete_source_shards {
+        let folder = output_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        platform::durable::sync_dir(folder).map_err(|e| Magi2Error::Io(format!("sync {}: {e}", folder.display())))?;
+        for shard in reader.shard_names().to_vec() {
+            if reader.close_and_delete_shard(&shard)? {
+                deleted_source_shards.push(shard);
+            }
+        }
+    }
 
     let mut non_routed_tensor_count = 0usize;
     let mut routed_slab_count = 0usize;
@@ -1865,28 +1857,20 @@ fn unique_shards_for_keys(reader: &ShardedSafetensorsReader, keys: &[String]) ->
     set.into_iter().collect()
 }
 
+/// Closes the source shards that nothing needs any more.
 fn release_source_shards(
     reader: &mut ShardedSafetensorsReader,
     keys: &[String],
     remaining_refs: &mut BTreeMap<String, usize>,
-    delete_source_shards: bool,
-    deleted: &mut Vec<String>,
-) -> Result<()> {
+) {
     for shard in unique_shards_for_keys(reader, keys) {
         if let Some(cnt) = remaining_refs.get_mut(&shard) {
             *cnt = cnt.saturating_sub(1);
             if *cnt == 0 {
-                if delete_source_shards {
-                    if reader.close_and_delete_shard(&shard)? {
-                        deleted.push(shard);
-                    }
-                } else {
-                    reader.close_shard(&shard);
-                }
+                reader.close_shard(&shard);
             }
         }
     }
-    Ok(())
 }
 
 // ============================================================================
@@ -5696,6 +5680,22 @@ mod tests {
             moe_spec.validate().unwrap();
             assert_eq!(moe_spec.moe_heads, 2);
             assert_eq!(moe_spec.experts_per_head, 4);
+        }
+    }
+
+    #[test]
+    fn source_shards_outlive_a_conversion_that_fails_at_its_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = synth_preview_config();
+        write_synth_preview_shards(tmp.path(), &cfg);
+        // A folder in the output's place: all is written, only the last step fails.
+        let output = tmp.path().join("taken.cozytensors");
+        fs::create_dir_all(output.join("something")).unwrap();
+        let mut opts = Magi2ConvertOptions::new(cfg, Magi2QuantTarget::Bf16);
+        opts.delete_source_shards = true;
+        assert!(convert_magi2_checkpoint(tmp.path(), &output, opts).is_err());
+        for i in 1..=4 {
+            assert!(tmp.path().join(format!("model-{i:05}-of-00004.safetensors")).exists(), "shard {i} is gone");
         }
     }
 
