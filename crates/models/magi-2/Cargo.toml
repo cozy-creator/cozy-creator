@@ -1,0 +1,30 @@
+[package]
+name = "magi-2"
+description = "MAGI-2 native Rust Strassen foundation: Preview 114B + 1080p Refiner (Apache 2.0) and BYO Flagship 482B (non-commercial attestation gated)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "magi_2"
+path = "src/lib.rs"
+
+[features]
+default = []
+cuda = ["strassen/cuda", "strassen-model/cuda", "qwen-lm/cuda"]
+
+[dependencies]
+qwen-lm = { path = "../qwen-lm" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+strassen = { path = "../../strassen" }
+strassen-media.workspace = true
+strassen-model.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[lints]
+workspace = true

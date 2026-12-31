@@ -2538,6 +2538,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
+name = "magi-2"
+version = "0.30.0-dev"
+dependencies = [
+ "qwen-lm",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
