@@ -1452,7 +1452,10 @@ fn an_encrypted_projects_request_stays_in_it() {
         const WORD: &str = "zinnia-lamplighter";
         let _serial = VAULT_TEST_SERIAL.lock().await;
         let root = tempfile::tempdir().unwrap();
-        let (api, project, _vault) = super::files_room_tests::stage(root.path(), 1 << 30);
+        let api = build_test_api(root.path());
+        let vault = open_test_vault(&api, root.path(), "film", "a passphrase");
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        super::plain_tests::rental(&api, root.path());
         applied(&api, &project, json!({TOOL: {"prompt": format!("A {WORD} crosses the square")}, "rewriter": "off"})).await;
         let take = asked(&api, &project, json!({"join": false})).await.unwrap().takes.remove(0);
         let has = |file: &std::path::PathBuf| std::fs::read(file).unwrap_or_default().windows(WORD.len()).any(|part| part == WORD.as_bytes());
