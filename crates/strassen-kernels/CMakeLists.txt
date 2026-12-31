@@ -234,7 +234,7 @@ set(TABLE_DEFINES "")
 set(EXACT_SOURCES "")
 foreach(_u norm adaln rope residual activation flash_attention window_attention
     conv1d conv2d conv3d resample elementwise layout
-    gemv_nvfp4 moe moe_expert_slots lora_bake qkv_norm_rope_quantize residual_rms_norm_adaln_quantize
+    gemv_nvfp4 moe_expert_slots lora_bake qkv_norm_rope_quantize residual_rms_norm_adaln_quantize
     flash_attention_fp16acc attention_quantize block_sparse_select block_sparse_merge
     attention_int8_mma attention_int8_fp8_wgmma attention_fp8_tcgen05 quantize_activations
     kv_fp8 qsa_sparse_attention)
@@ -300,6 +300,7 @@ endif()
 # Retain `csrc/adapted/gemm_int8_mma.cu` (full bias/ldo/out_half support) rather than swapping for comfy-kitchen's restricted INT8 GEMM.
 if(NOT STRASSEN_SM STREQUAL "103")
     sk_add_cutlass_unit("${CSRC_DIR}/adapted/gemm_int8_mma.cu" COZY_MMA_SYNC CUTLASS_ENABLE_GDC_FOR_SM90 CUTLASS_ENABLE_GDC_FOR_SM100)
+    sk_add_cutlass_unit("${CSRC_DIR}/adapted/moe_gemm_int8_mma.cu")
     list(APPEND TABLE_DEFINES HAVE_GEMM_INT8_MMA)
 endif()
 set(_cozy_family "")

@@ -27,6 +27,7 @@ pub mod heads;
 pub mod kernels;
 pub mod kv_cache;
 pub mod metric;
+mod moe_ref;
 pub mod parts;
 pub mod planner;
 pub mod schedule_opt;
