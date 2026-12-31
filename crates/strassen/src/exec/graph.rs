@@ -393,9 +393,15 @@ impl WeightEncoding {
     /// `Int8` is `int8.convrot` (rotation 256) and `Fp8` is `fp8.rowwise` (E4M3), each `weight`
     /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, an E4M3 `scale` per 16
     /// values in cuBLASLt's order ([`nvfp4_scale_at`]) and F32 `scale_2`; `W4a8` is `weight` `[n, k/2]`, E4M3 `group_scale` `[n, k/16]`, F32 `scale` per row
-    /// and the 16 levels of `codebook`. `None` for other encodings or a shape that is not `[n, k]`.
+    /// and the 16 levels of `codebook`. `None` for other encodings or a shape that is not `[n, k]` or
+    /// `[experts, n, k]`.
     pub fn quant_layout(self, shape: &[usize]) -> Option<QuantLayout> {
-        let &[n, k] = shape else { return None };
+        let (n, k) = match *shape {
+            [n, k] => (n, k),
+            // Experts behind one another are one matrix.
+            [experts, n, k] => (experts.checked_mul(n)?, k),
+            _ => return None,
+        };
         let (n, k) = (n as u64, k as u64);
         let (codes, groups, rows) = (n.checked_mul(k.div_ceil(2)), n.checked_mul(k.div_ceil(16)), n.checked_mul(4));
         let sizes: &[(&'static str, Option<u64>)] = match self {
@@ -1372,6 +1378,8 @@ pub enum FfnAct {
     GeluErf,
     SwiGlu,
     GeGlu,
+    /// `gate * sigmoid(1.702 * gate) * (up + 1)`, the gate at most 7 and up within 7 of 0.
+    SwiGlu7,
     Relu2,
 }
 
@@ -1487,6 +1495,14 @@ pub struct MoeExpertWeights {
     pub gate_proj: Option<WeightRef>,
     pub up_proj: WeightRef,
     pub down_proj: WeightRef,
+}
+
+impl MoeExpertWeights {
+    /// In 8 bits, or in 4 that become 8 before the product.
+    pub(crate) fn is_int8(&self) -> bool {
+        let int8 = |w: &WeightRef| matches!(w.encoding, WeightEncoding::Int8 | WeightEncoding::W4a8);
+        self.gate_proj.iter().chain([&self.up_proj, &self.down_proj]).all(int8)
+    }
 }
 
 impl MoeExpertWeights {
@@ -3589,6 +3605,7 @@ impl CanonicalHasher {
                     FfnAct::SwiGlu => 4,
                     FfnAct::GeGlu => 5,
                     FfnAct::Relu2 => 6,
+                    FfnAct::SwiGlu7 => 7,
                 });
                 self.write_str(router.dtype.as_str());
                 self.write_u8(match router.score {
