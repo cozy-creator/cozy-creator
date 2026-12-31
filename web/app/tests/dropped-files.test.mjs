@@ -161,15 +161,40 @@ describe("A Timeline's shape", () => {
     // Let go on another one, it takes the nearer side of it, and that one makes room.
     assert.deepEqual(both(letGo(film, 24, 2, 10).clips), ["c0 a48 b96", "- - -"])
     assert.deepEqual(both(letGo(film, 24, 0, 60).clips), ["a48 b96 c144", "48 - -"])
+    // Changing places in a row without gaps leaves none, whichever way.
+    assert.deepEqual(both(letGo(film, 24, 0, 80).clips), ["b0 a48 c96", "- - -"])
+    assert.deepEqual(both(letGo(film, 24, 0, 144).clips), ["b0 c48 a96", "- - -"])
+    assert.deepEqual(both(letGo(film, 24, 1, 5).clips), ["b0 a48 c96", "- - -"])
+    // It's the hand that counts: past the middle of the next, not before.
+    assert.deepEqual([letGo(film, 24, 0, 30, 74).index, letGo(film, 24, 0, 30, 70).index], [1, 0])
+    // Put into a gap, it takes that room, and what it had closes: 100 frames before c.
+    const wide = [a, b, { ...c, at: 196 }]
+    assert.deepEqual(both(letGo(wide, 24, 0, 96).clips), ["b0 a48 c148", "- - 148"], "behind the one before")
+    assert.deepEqual(both(letGo(wide, 24, 0, 148).clips), ["b0 a100 c148", "- 100 -"], "to the one after")
+    // Little that's left at its other side closes too; more stays.
+    const tight = [a, b, { ...c, at: 150 }]
+    assert.deepEqual(both(letGo(tight, 24, 0, 96, 96, 8).clips), ["b0 a48 c96", "- - -"])
+    assert.deepEqual(both(letGo(tight, 24, 0, 102, 102, 8).clips), ["b0 a48 c96", "- - -"])
+    assert.deepEqual(both(letGo(tight, 24, 0, 96, 96, 4).clips), ["b0 a48 c102", "- - 102"])
+    // In its own place: a little to the side it springs back, clearly away it stays.
+    assert.deepEqual(both(letGo(film, 24, 1, 52, 76, 8).clips), ["a0 b48 c96", "- - -"])
+    assert.deepEqual(both(letGo(film, 24, 1, 70, 94, 8).clips), ["a0 b70 c118", "- 70 -"])
     // Its ends meet the others' and the playhead.
-    assert.deepEqual([snapped(right.clips, 24, 2, 100, 0, 6), snapped(right.clips, 24, 2, 110, 0, 6), snapped(right.clips, 24, 2, 150, 200, 6)], [96, 110, 152])
-    // Taken out, shortened at either end: the room stays. Closed, what follows moves up.
-    assert.deepEqual(both(without(film, 24, 1)), ["a0 c96", "- 96"])
-    assert.deepEqual(both(closed(without(film, 24, 1), 24, 1)), ["a0 c48", "- -"])
+    assert.deepEqual([snapped(right.clips, 24, 2, 100, 0, 6), snapped(right.clips, 24, 2, 110, 0, 6), snapped(right.clips, 24, 2, 150, 200, 6)], [{ at: 96, line: 96 }, { at: 110 }, { at: 152, line: 200 }])
+    // Taken out, or shortened at either end, what follows moves up with its gaps. Across a gap it stays.
+    assert.deepEqual(both(without(film, 24, 1)), ["a0 c48", "- -"])
+    assert.deepEqual(both(without(wide, 24, 0)), ["b0 c148", "- 148"])
     const shorter = resized(film, 24, 0, "out", trimmedOut(a, 24, -20))
-    assert.deepEqual(both(shorter), ["a0 b48 c96", "- 48 -"])
-    assert.deepEqual(both(resized(film, 24, 1, "in", trimmedIn(b, 24, 10))), ["a0 b58 c96", "- 58 -"])
-    // Longer again it takes the gap first, then the others make room.
+    assert.deepEqual(both(shorter), ["a0 b28 c76", "- - -"])
+    assert.deepEqual(both(resized(film, 24, 1, "in", trimmedIn(b, 24, 10))), ["a0 b48 c86", "- - -"])
+    // In the hand its start stays under that, and the rest where it was.
+    assert.deepEqual(both(resized(film, 24, 1, "in", trimmedIn(b, 24, 10), true)), ["a0 b58 c96", "- 58 -"])
+    assert.deepEqual(both(resized(wide, 24, 0, "out", trimmedOut(a, 24, -20))), ["a0 b28 c176", "- - 176"])
+    const later = [a, { ...b, at: 100 }, c]
+    assert.deepEqual(both(resized(later, 24, 0, "out", trimmedOut(a, 24, -20))), ["a0 b100 c148", "- 100 -"])
+    assert.deepEqual(both(resized(later, 24, 1, "in", trimmedIn(b, 24, 10))), ["a0 b110 c148", "- 110 -"])
+    assert.deepEqual(both(closed(later, 24, 1)), ["a0 b48 c96", "- - -"])
+    // Longer again, the others make room.
     assert.ok(sameCut(resized(shorter, 24, 0, "out", trimmedOut(shorter[0], 24, 20)), film))
     const still = { clip: "<s>", sha256: "s", field: "image", frames: 24 }
     assert.deepEqual(both(resized([still, { ...b, at: 40 }, c], 24, 0, "out", { ...still, frames: 60 })), ["s0 b60 c108", "- - -"])

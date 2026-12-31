@@ -1093,6 +1093,29 @@
 .tl-clip.short .tl-handle.out {
   right: -14px;
 }
+.tl-lands {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 1;
+  height: var(--tl-clips, 100px);
+  box-sizing: border-box;
+  border: 2px dashed var(--select);
+  border-radius: 6px;
+  pointer-events: none;
+}
+/* Where an end meets another clip's, the film's start or the playhead. */
+.tl-snap {
+  position: absolute;
+  left: 0;
+  top: -4px;
+  bottom: -4px;
+  z-index: 7;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--select);
+  pointer-events: none;
+}
 /* Between two clips that stand apart: black in the film. */
 .tl-gap {
   position: absolute;
