@@ -5697,12 +5697,12 @@ export class CanvasStore {
   }
 
   /** Saves `fields` of box `name`, in its turn. What each was `drawn` from is what this changed: that goes onto the newest there is of it here by
-   *  then, a save of what it names (`oweNames`) included. One without goes whole. */
-  patchInTurn(name: string, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}): Promise<AssetPatched> {
+   *  then, a save of what it names (`oweNames`) included. One without goes whole. It's part of `step`, if that's given. */
+  patchInTurn(name: string, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}, step?: string): Promise<AssetPatched> {
     const rec = this.get(name)
     if (!rec) return Promise.reject(new Error(`Unknown box ${name}`))
     const { id } = rec
-    const edit = this.stepNode(rec.localName, `Set ${this.fieldLabels(fields)} on ${rec.localName}`)
+    const edit = step ?? this.stepNode(rec.localName, `Set ${this.fieldLabels(fields)} on ${rec.localName}`)
     const saying = this.saying(id, fields, drawn)
     let asked: AssetPatch | undefined
     const drawnOn = (field: string) => {
@@ -6310,6 +6310,13 @@ export class CanvasStore {
 
   newStep(words: string, names: string[] = [], edit?: string, scope: string = SCOPE_CANVAS, nodeId?: NodeId, touchesAsset: boolean = scope !== SCOPE_CANVAS): string {
     return this.step(words, names, edit, scope, nodeId, touchesAsset)
+  }
+
+  /** A step of box `name`'s page that changes `others` too, or them alone: Undo there takes it back. */
+  stepOn(name: string, others: string[], words: string): string {
+    const edit = this.step(words, [name, ...others], undefined, this.nodeScopeFor(name), this.idOf(name), true)
+    this.history.stepOf({ edit })!.apart = true
+    return edit
   }
 
   joinStep(edit: string, names: string[]) {

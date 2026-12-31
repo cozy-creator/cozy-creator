@@ -9,7 +9,7 @@ import { useCanvasStore } from "../context"
 import { fieldsOf, mainText } from "../controls"
 import { Preview, Thumb, usePreview } from "../Media"
 import { projectMediaCandidates } from "../mediaPicker"
-import { nameKey } from "../names"
+import { nameKey, readable } from "../names"
 import { onlyHere } from "../pageFiles"
 import { shownOf, type Shown, valueIn } from "../shown"
 import { clock } from "../text"
@@ -256,7 +256,7 @@ function One({ name, shown, lasts, used, onAdd, style }: Held & { onAdd: Add; st
         {used > 0 && <span className="tl-used" title={`On the timeline ${used === 1 ? "once" : `${used} times`}`}>{used}×</span>}
         {lasts ? <span className="tl-lasts">{clock(lasts)}</span> : null}
       </span>
-      <span className="tl-one-name">{name}</span>
+      <span className="tl-one-name">{readable(name)}</span>
     </button>
   )
 }

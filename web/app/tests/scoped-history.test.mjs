@@ -125,6 +125,48 @@ describe("PageHistory scoped undo/redo (cl-1842)", () => {
     assert.ok(fetched.includes("node:box-42"))
   })
 
+  it("keeps a step that Calcifer files with another box, whatever it lists of this one", async () => {
+    let listed = { entries: [] }
+    const history = new PageHistory({ history: async () => listed }, () => "proj-1", () => new Set())
+    history.setScope("node:film")
+    await settle()
+    const did = (edit, words, apart) => history.did({ edit, words, scope: "node:film", apart, before: [] })
+    const read = async (...entries) => { listed = { entries, undo: entries[0]?.id }; history.read(); await settle() }
+    // A shot is pulled on its film: its own box's history has it.
+    did("pull", "Made Shot_1 13 s long", true)
+    await read()
+    did("move", "Moved a clip")
+    await read(entry("m", "Moved a clip", "node:film", { edits: ["move"] }))
+    // One that changes the film and the shot is the film's until its second write, and nobody's box's then.
+    did("both", "Made Shot_1 8 s long", true)
+    await read(entry("b", "Set timeline", "node:film", { edits: ["both"], at_ms: 2000 }), entry("m", "Moved a clip", "node:film", { edits: ["move"] }))
+    await read(entry("m", "Moved a clip", "node:film", { edits: ["move"] }))
+    const back = []
+    for (let next = history.nextUndo(); next; next = history.nextUndo()) {
+      back.push(next.words)
+      history.mark(next.target, true)
+    }
+    assert.deepEqual(back, ["Made Shot_1 8 s long", "Moved a clip", "Made Shot_1 13 s long"])
+  })
+
+  it("takes back what the assistant did since before a pull that's filed with its shot", async () => {
+    let listed = { entries: [entry("old", "Added two clips", "node:film", { by: { via: "chat" } })], undo: "old" }
+    const history = new PageHistory({ history: async () => listed }, () => "proj-1", () => new Set())
+    history.setScope("node:film")
+    await settle()
+    history.did({ edit: "pull", words: "Made Shot_1 13 s long", scope: "node:film", apart: true, before: [] })
+    assert.equal(history.nextUndo()?.words, "Made Shot_1 13 s long", "an older one stays behind it")
+    listed = { entries: [entry("new", "Planned the film", "node:film", { by: { via: "chat" }, at_ms: 2000 }), ...listed.entries], undo: "new" }
+    history.read()
+    await settle()
+    const back = []
+    for (let next = history.nextUndo(); next; next = history.nextUndo()) {
+      back.push(next.words)
+      history.mark(next.target, true)
+    }
+    assert.deepEqual(back, ["Planned the film", "Made Shot_1 13 s long", "Added two clips"])
+  })
+
   it("keeps cross-scope chat entries reachable via entryOf while focused on a chat node", async () => {
     const client = {
       history: async (_id, _limit, scope) => ({

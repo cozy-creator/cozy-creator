@@ -84,7 +84,8 @@ export class Preview {
   /** Which picture belongs at the playhead: a file, and its second. */
   private due(): string {
     const place = clipAt(this.layout, this.frame.get())
-    return place ? `${fileOf(place.clip)} ${isStill(place.clip) ? "" : timeOf(place, this.frame.get(), this.fps)}` : ""
+    if (!place) return this.layout.frames ? "black" : ""
+    return `${fileOf(place.clip)} ${isStill(place.clip) ? "" : timeOf(place, this.frame.get(), this.fps)}`
   }
 
   /** The cut is `layout` now. With `at`, it's this frame of it that's shown: an end that's pulled, by the cut it makes and not the one before. */
@@ -121,6 +122,8 @@ export class Preview {
     this.showing.set(place?.index ?? null)
     this.failed.set(null)
     clearTimeout(this.letting)
+    // What was there before a gap doesn't stand in for what comes after it.
+    if (!place) this.kept.set(null)
     if (!place?.clip.path || isStill(place.clip)) return this.letGoSoon()
     this.wanted = timeOf(place, at, this.fps)
     void this.load(place.clip.path).then((ready) => {
@@ -139,11 +142,36 @@ export class Preview {
     if (!this.layout.frames) return
     const from = this.frame.get() >= this.layout.frames - 1 ? 0 : this.frame.get()
     const place = clipAt(this.layout, from)
-    if (!place) return
+    const next = place ? undefined : this.nextFrom(from)
+    if (!place && !next) return
     clearTimeout(this.letting)
     this.failed.set(null)
     this.playing.set(true)
-    this.enter(place, from)
+    if (place) this.enter(place, from)
+    else this.black(next!, from)
+  }
+
+  private nextFrom = (frame: number) => this.layout.placed.find((held) => held.frames > 0 && held.at >= frame)
+
+  /** The gap from `from` on, black and silent, until `next` begins. */
+  private black(next: Placed, from: number) {
+    this.kept.set(null)
+    this.ready.set(false)
+    this.turn += 1
+    this.wanted = null
+    this.video?.pause()
+    this.showing.set(null)
+    this.frame.set(from)
+    cancelAnimationFrame(this.raf)
+    const began = performance.now()
+    const count = () => {
+      if (!this.playing.get()) return
+      const frame = from + Math.floor(((performance.now() - began) / 1000) * this.fps)
+      if (frame >= next.at) return this.enter(next, next.at)
+      this.frame.set(frame)
+      this.raf = requestAnimationFrame(count)
+    }
+    this.raf = requestAnimationFrame(count)
   }
 
   pause() {
@@ -195,7 +223,7 @@ export class Preview {
 
   private after(place: Placed) {
     const next = this.layout.placed.slice(place.index + 1).find((held) => held.frames > 0)
-    if (next) return this.enter(next, next.at)
+    if (next) return next.gap ? this.black(next, next.at - next.gap) : this.enter(next, next.at)
     this.frame.set(Math.max(0, this.layout.frames - 1))
     this.pause()
   }
