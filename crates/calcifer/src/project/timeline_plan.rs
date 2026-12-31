@@ -507,7 +507,9 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         // What a shot that's there says, `edit` changes, so that nothing goes that somebody typed there.
         let said = there.and_then(|held| held.get(&words.field)?.as_str()).filter(|said| !said.trim().is_empty());
         let mut stays = false;
-        if let Some(prompt) = shot.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty() && said.is_none_or(|said| said.trim() != *prompt)) {
+        // Given again as they were first written, they lack only what this function has put into them since.
+        let plain = |words: &str| without(words, &["pickup", "first_frame", "last_frame"]);
+        if let Some(prompt) = shot.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty() && said.is_none_or(|said| plain(said) != plain(prompt))) {
             match said {
                 Some(_) => {
                     notes.push(format!("{name}'s words stay as they are, in full too. edit changes them."));

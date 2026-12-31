@@ -2209,8 +2209,9 @@ fn a_chat_plans_a_film() {
             ("plan_timeline", json!({"name": "Storm", "length_s": 60, "aspect_ratio": "9:16", "shots": two})),
             ("plan_timeline", json!({"name": "Storm", "length_s": 60, "aspect_ratio": "9:16", "shots": three})),
         ]).await;
-        assert!(did[0].failed && did[0].output.starts_with("Not done") && did[0].output.contains("57.0 seconds"), "{did:?}");
-        assert_eq!((did[1].failed, &*did[1].said), (false, "Made Storm: made Quay, Crane_at_dawn and Ship"), "{did:?}");
+        // The length that doesn't fit yet is said, and what's right in the call stays.
+        assert!(!did[0].failed && did[0].output.contains("The film lasts 57.0 seconds and not 60"), "{did:?}");
+        assert_eq!((did[1].failed, &*did[1].said, did[1].output.contains("The film lasts")), (false, "Changed Storm: made Ship", false), "{did:?}");
         let film = json!([{"video": "<Quay>", "out": 408}, {"video": "<Crane_at_dawn>", "out": 960}, {"video": "<Ship>", "out": 72}]);
         assert_eq!(chat.field("Storm", "tracks")[0]["clips"], film);
         assert_eq!(chat.field("Crane_at_dawn", "prompt"), "A crane falls, seen from <Quay:last>.");
