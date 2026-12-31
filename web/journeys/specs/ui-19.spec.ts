@@ -2,6 +2,12 @@ import { expect, type Page, test } from "@playwright/test"
 import { CHAT_TOOL, createScratchProject, filed, PageHealthGuard, runCozy, StepScreenshots } from "../harness"
 
 const asked = (page: Page) => page.locator("section.focus-viewport .chat .chat-asked")
+/** The chat is there to be seen, no more on its way in. */
+const opened = async (page: Page) => {
+  await expect(asked(page).locator(".chat-files")).toBeVisible()
+  const top = async () => (await asked(page).boundingBox())?.y
+  await expect.poll(async () => { const was = await top(); await page.waitForTimeout(300); return was !== undefined && was === (await top()) }).toBe(true)
+}
 
 test("UI-19: a chat says that a picture it was shown was deleted for good, and still shows the others", async ({ page }, testInfo) => {
   const health = new PageHealthGuard(page)
@@ -64,6 +70,7 @@ test("UI-19: a chat says that a picture it was shown was deleted for good, and s
     await page.waitForFunction(() => sessionStorage.getItem("lamp") && sessionStorage.getItem("pier"))
     await page.goto(`${proj.url}/nodes/chat`)
     await expect(asked(page).locator(".chat-files img")).toHaveCount(2)
+    await opened(page)
     await shots.snap(page, "both")
 
     await page.goto(proj.url)
@@ -79,6 +86,7 @@ test("UI-19: a chat says that a picture it was shown was deleted for good, and s
     await expect(asked(page).locator(".chat-files")).toHaveText("Deleted")
     await expect(asked(page).locator(".chat-files img")).toHaveCount(1)
     await expect(asked(page).locator("p")).toContainText("Which is brighter")
+    await opened(page)
     await shots.snap(page, "one_deleted")
     health.assertClean("at the end")
   } finally {
