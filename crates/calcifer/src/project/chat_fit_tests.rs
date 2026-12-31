@@ -953,8 +953,8 @@ fn a_chat_with_a_deleted_picture_is_still_summed_up() {
         chat.asks(&filler("Look at <sky>. My boat is called FACT-marigold and is moored at FACT-berth-14.")).await;
         for n in 1..=9 { chat.asks(&filler(&format!("Point {n}."))).await; }
         assert_eq!(chat.model.summaries(), 1);
-        *chat.model.target.lock().unwrap() = None;
         chat.asks(&filler("Point 10.")).await;
+        *chat.model.target.lock().unwrap() = None;
         folder.update_lock(|lock| {
             let turns = lock.asset_mut("chat", "text").versions.iter_mut().rev().filter_map(|version| version.turn.as_mut());
             let summary = turns.filter_map(|turn| turn.summed.as_mut()).map(|summed| &mut summed.summary).next().expect("it goes on from its summary");
