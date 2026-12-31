@@ -61,6 +61,7 @@ pub(crate) fn settle<'a>(api: &'a Arc<Api>, hub: &'a str, on: &'a [On], ranked: 
 
 async fn settled(api: &Arc<Api>, hub: &str, on: &[On], ranked: Ranked, boxed: Option<Boxed<'_>>) -> AutoRoutePlan {
     let Ranked { mut plans, judged } = ranked;
+    let named: Vec<String> = plans.iter().map(|plan| plan.tool.clone()).collect();
     if judged && on.iter().any(|on| !on.is_local()) {
         common_first(&mut plans);
     }
@@ -71,27 +72,40 @@ async fn settled(api: &Arc<Api>, hub: &str, on: &[On], ranked: Ranked, boxed: Op
         all.extend(futures_util::future::join_all(others).await.into_iter().map(Option::unwrap_or_default));
     }
     let at = first(&all);
-    let better = match at > 0 && judged {
-        true => Some(AutoBetter { tool: plans[0].tool.clone(), line: better(&plans[0].title, lacks(api, &hub, &all[0]).await), rationale: plans[0].provenance.rationale.take() }),
-        false => None,
-    };
+    // Not Qwen4's order, but the fixed one: that says nothing of what suits better.
+    if !judged {
+        return plans.swap_remove(at);
+    }
+    let takes = if suits_better(&plans, &named, at) { lacks(api, &hub, &all[0]).await } else { 0 };
+    taken(plans, &named, at, takes)
+}
+
+/// Of models that all suit, Cozy's own go before another's package, unless the person's words name that.
+fn common_first(plans: &mut [AutoRoutePlan]) {
+    plans.sort_by_key(|plan| {
+        let package = plan.tool.rsplit_once('/').map_or(plan.tool.as_str(), |(package, _)| package);
+        let words = plan.prompt.to_lowercase();
+        !(api::builtins::is_builtin(package) || [&plan.title, package.rsplit('/').next().unwrap_or(package)].iter().any(|name| words.contains(&name.to_lowercase())))
+    });
+}
+
+/// `plans[at]` as its take says it, where Qwen4 `named` them in that order. The first of `plans` suits better if Qwen4 named it before that one
+/// too, and `takes` this much. One that went before a package that Qwen4 had named first says so.
+fn taken(mut plans: Vec<AutoRoutePlan>, named: &[String], at: usize, takes: u64) -> AutoRoutePlan {
+    let first = plans.iter().position(|plan| plan.tool == named[0]).unwrap_or(0);
+    let better = suits_better(&plans, named, at).then(|| AutoBetter { tool: plans[0].tool.clone(), line: better(&plans[0].title, takes), rationale: plans[0].provenance.rationale.clone() });
+    let passed = (first > at).then(|| format!("Common models go first on another machine. Qwen4 had named {}: {}", plans[first].title, plans[first].provenance.rationale.as_deref().unwrap_or_default()));
     let mut plan = plans.swap_remove(at);
     plan.provenance.better = better;
+    if passed.is_some() {
+        plan.provenance.rationale = passed;
+    }
     plan
 }
 
-/// Of models that all suit, Cozy's own go before another's package, unless the person's words name that. The first keeps what Qwen4 said.
-pub(super) fn common_first(plans: &mut Vec<AutoRoutePlan>) {
-    let goes_first = |plan: &AutoRoutePlan| {
-        let package = plan.tool.rsplit_once('/').map_or(plan.tool.as_str(), |(package, _)| package);
-        let words = plan.prompt.to_lowercase();
-        api::builtins::is_builtin(package) || [&plan.title, package.rsplit('/').next().unwrap_or(package)].iter().any(|name| words.contains(&name.to_lowercase()))
-    };
-    let Some(at) = plans.iter().position(goes_first).filter(|at| *at > 0) else { return };
-    let said = plans[0].provenance.rationale.take().unwrap_or_default();
-    let mut plan = plans.remove(at);
-    plan.provenance.rationale = Some(format!("Common models go first on another machine. Qwen4 had named {}: {said}", plans[0].title));
-    plans.insert(0, plan);
+fn suits_better(plans: &[AutoRoutePlan], named: &[String], at: usize) -> bool {
+    let place = |plan: &AutoRoutePlan| named.iter().position(|tool| *tool == plan.tool);
+    place(&plans[0]) < place(&plans[at])
 }
 
 fn better(title: &str, bytes: u64) -> String {
@@ -149,10 +163,13 @@ async fn built_in<'a>(api: &Arc<Api>, hub: &str, tools: &'a [CatalogTool]) -> Ve
     found
 }
 
-/// Reads what the Hub says of the models of `tools`, so that whichever is chosen is quoted without waiting for it.
-pub(crate) async fn read_ahead(api: &Arc<Api>, hub: &str, tools: &[CatalogTool], prompt: &str) {
+/// Reads what the Hub says of the models of `tools`, so that whichever is chosen is quoted without waiting for it. Nothing of those that are
+/// installed where only the person's own computer may make it.
+pub(crate) async fn read_ahead(api: &Arc<Api>, hub: &str, tools: &[CatalogTool], prompt: &str, on: &[On]) {
     let (request, made) = (json!({"prompt": prompt}), Map::new());
-    let tools = built_in(api, hub, tools).await;
+    let own = api.machines.frame("local").filter(|_| on.iter().all(On::is_local));
+    let mut tools = built_in(api, hub, tools).await;
+    tools.retain(|(_, package, function)| !own.as_ref().is_some_and(|own| fit::all_on(package, function, &made, &request, own)));
     let each = tools.iter().map(|(_, package, function)| fit::checkpoints(api, hub, package, function, &made, Some(&request), None));
     futures_util::future::join_all(each).await;
 }
@@ -232,5 +249,55 @@ impl Walk {
         walker.routes.insert(key.to_owned(), plan);
         walker.again.insert(key.to_owned());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THEIRS: (&str, &str) = ("acme/photo-xl/generate", "Photo XL");
+    const KLEIN: (&str, &str) = ("flux.3-klein/image", "FLUX.3 Klein");
+    const IDEOGRAM: (&str, &str) = ("ideogram-4-6/image", "Ideogram 4.6");
+
+    /// What Qwen4 named for `words`, best first, ordered for another machine; and that order's tools.
+    fn ordered(words: &str, tools: &[(&str, &str)]) -> (Vec<AutoRoutePlan>, Vec<String>, Vec<String>) {
+        let mut plans: Vec<AutoRoutePlan> = tools.iter().enumerate().map(|(at, (tool, title))| {
+            let provenance = json!({"tool": tool, "prompt": words, "rationale": (at == 0).then(|| format!("{title} suits."))});
+            serde_json::from_value(json!({"model_key": tool, "tool": tool, "title": title, "prompt_field": "prompt", "models_override": null, "lora_override": null, "params": {}, "prompt": words, "negative_prompt": null, "provenance": provenance})).unwrap()
+        }).collect();
+        let named = plans.iter().map(|plan| plan.tool.clone()).collect();
+        common_first(&mut plans);
+        let order = plans.iter().map(|plan| plan.tool.clone()).collect();
+        (plans, named, order)
+    }
+
+    /// Of models that all suit, all of Cozy's own go before somebody else's package, in Qwen4's order, unless the person names that one.
+    #[test]
+    fn common_models_go_first_unless_another_is_named() {
+        assert_eq!(ordered("a kettle", &[THEIRS, KLEIN, IDEOGRAM]).2, [KLEIN.0, IDEOGRAM.0, THEIRS.0]);
+        assert_eq!(ordered("a kettle", &[IDEOGRAM, THEIRS, KLEIN]).2, [IDEOGRAM.0, KLEIN.0, THEIRS.0]);
+        assert_eq!(ordered("a kettle", &[THEIRS]).2, [THEIRS.0]);
+        for named in ["a fox, made with photo xl", "a fox by acme/photo-xl"] {
+            assert_eq!(ordered(named, &[THEIRS, KLEIN]).2, [THEIRS.0, KLEIN.0]);
+        }
+    }
+
+    /// What suits better is Qwen4's word, whatever goes first.
+    #[test]
+    fn a_take_says_what_qwen4_said_of_it() {
+        let says = |tools: &[(&str, &str)], at: usize| {
+            let (plans, named, _) = ordered("a kettle", tools);
+            let AutoRoutePlan { tool, provenance, .. } = taken(plans, &named, at, 11_000_000_000);
+            (tool, provenance.rationale, provenance.better.map(|better| (better.line, better.rationale)))
+        };
+        let passed = Some("Common models go first on another machine. Qwen4 had named Photo XL: Photo XL suits.".to_owned());
+        assert_eq!(says(&[THEIRS, KLEIN], 0), (KLEIN.0.into(), passed.clone(), None));
+        // Klein has no room: the one that Qwen4 had named first makes it after all.
+        assert_eq!(says(&[THEIRS, KLEIN], 1), (THEIRS.0.into(), Some("Photo XL suits.".into()), None));
+        // Klein has none, and Ideogram makes it, which Qwen4 had named after both.
+        assert_eq!(says(&[THEIRS, KLEIN, IDEOGRAM], 1), (IDEOGRAM.0.into(), passed, Some(("FLUX.3 Klein would suit this better and takes 11 GB.".into(), None))));
+        assert_eq!(says(&[KLEIN, IDEOGRAM], 1), (IDEOGRAM.0.into(), None, Some(("FLUX.3 Klein would suit this better and takes 11 GB.".into(), Some("FLUX.3 Klein suits.".into())))));
+        assert_eq!(says(&[KLEIN, IDEOGRAM], 0), (KLEIN.0.into(), Some("FLUX.3 Klein suits.".into()), None));
     }
 }

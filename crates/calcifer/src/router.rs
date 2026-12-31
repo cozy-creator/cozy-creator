@@ -1598,7 +1598,7 @@ pub(crate) async fn route(
         biased;
         answered = vlm::complete_chat_with_execution(backend, chat_req) => answered,
         () = async {
-            crate::project::auto::read_ahead(api, &prepared.hub, &prepared.candidates, &prepared.input.original_prompt).await;
+            crate::project::auto::read_ahead(api, &prepared.hub, &prepared.candidates, &prepared.input.original_prompt, &prepared.input.on).await;
             std::future::pending().await
         } => unreachable!("it only reads beside the question"),
     };

@@ -334,25 +334,3 @@ fn a_lora_that_one_machine_has_is_used() {
         }
     });
 }
-
-/// Of models that all suit, Cozy's own go before somebody else's package, unless the person names that. What Qwen4 said stays with the take.
-#[test]
-fn common_models_go_first_unless_another_is_named() {
-    let plan = |tool: &str, title: &str, words: &str| -> crate::router::AutoRoutePlan {
-        let provenance = json!({"tool": tool, "prompt": words, "rationale": format!("{title} suits.")});
-        serde_json::from_value(json!({"model_key": tool, "tool": tool, "title": title, "prompt_field": "prompt", "models_override": null, "lora_override": null, "params": {}, "prompt": words, "negative_prompt": null, "provenance": provenance})).unwrap()
-    };
-    let first = |words: &str, tools: &[(&str, &str)]| {
-        let mut plans: Vec<_> = tools.iter().map(|(tool, title)| plan(tool, title, words)).collect();
-        super::auto::common_first(&mut plans);
-        assert_eq!(plans.len(), tools.len());
-        (plans[0].tool.clone(), plans[0].provenance.rationale.clone().unwrap())
-    };
-    let (theirs, klein, ideogram) = (("acme/photo-xl/generate", "Photo XL"), ("flux.3-klein/image", "FLUX.3 Klein"), ("ideogram-4-6/image", "Ideogram 4.6"));
-    assert_eq!(first("a kettle", &[theirs, klein, ideogram]), ("flux.3-klein/image".into(), "Common models go first on another machine. Qwen4 had named Photo XL: Photo XL suits.".into()));
-    assert_eq!(first("a kettle", &[ideogram, theirs]).0, "ideogram-4-6/image");
-    for named in ["a fox, made with photo xl", "a fox by acme/photo-xl"] {
-        assert_eq!(first(named, &[theirs, klein]), ("acme/photo-xl/generate".into(), "Photo XL suits.".into()));
-    }
-    assert_eq!(first("a kettle", &[theirs]).0, "acme/photo-xl/generate", "nothing else suits");
-}
