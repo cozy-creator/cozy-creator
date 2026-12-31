@@ -1,0 +1,18 @@
+name: cr-805-moe-speed
+# Lives on this check branch only: two small programs that time and compare expert layers on a card.
+on:
+  push:
+    branches: [check/cr-805-moe-speed]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked --release -p strassen --features cuda,strassen-kernels/dev-unpinned-kernels --example moe_speed --example moe_router
+      - run: target/release/examples/moe_speed cpu
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: moe-speed, path: "target/release/examples/moe_*" }
