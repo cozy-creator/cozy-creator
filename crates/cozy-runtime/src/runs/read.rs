@@ -180,6 +180,11 @@ impl Runs {
             ..Default::default()
         })
     }
+    /// None: there's no GPU to keep, or none is kept for that run.
+    pub(crate) fn hold(&self, actor: VerifiedActor, id: &str) -> Result<Option<crate::scheduler::shell::Hold>, Error> {
+        let record = self.record(actor, id)?;
+        Ok(self.service.gpu().and_then(|gpu| gpu.keep_gpu(&self.service.engine, &record)))
+    }
     /// `actor`'s run `id` now.
     pub(crate) fn state(&self, actor: VerifiedActor, id: &str) -> Result<v1::RunState, Error> {
         self.state_of(&self.record(actor, id)?)

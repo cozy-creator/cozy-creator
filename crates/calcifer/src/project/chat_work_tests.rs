@@ -2447,3 +2447,49 @@ fn a_film_changed_in_part_keeps_the_rest() {
     });
 }
 
+/// Between two asks of a message its machine keeps the GPU, and for nothing else: neither while it waits for its person, nor once it's through.
+#[test]
+fn a_gpu_is_kept_only_while_a_message_goes_on_by_itself() {
+    deep(async {
+        let chat = Chat::new().await;
+        let is_kept = |waits: Option<Option<chat_work::Waits>>| {
+            chat.project.folder.update_walk(|walk| {
+                walk.walk.works.clear();
+                if let Some(waits) = waits {
+                    walk.walk.works.insert(id_of(1), chat_work::Work { name: "chat".into(), target: Default::default(), waits });
+                }
+            }).unwrap();
+            chat.project.holds.lock().unwrap().insert("chat".into(), ("local".into(), chat.api.calcifer.hold(&api::ids::RunId::mint([1; 12]))));
+            super::chat_hold::settle(&chat.project);
+            chat.project.holds.lock().unwrap().contains_key("chat")
+        };
+        assert!(is_kept(Some(None)), "it owes a call");
+        let yes = chat_work::Waited::Yes { wants: Default::default(), given: Value::Null };
+        assert!(!is_kept(Some(Some(chat_work::Waits { call: "call_1".into(), what: yes }))), "its person is asked");
+        assert!(!is_kept(None), "it's through");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A chat that names a box with no take yet asks once that's made: meanwhile no GPU is kept from the render.
+#[test]
+fn a_question_that_waits_for_a_render_keeps_no_gpu_from_it() {
+    deep(async {
+        let chat = Chat::new().await;
+        chat.edits("chat", json!({"fields": {"system": "You know <shot_1>."}})).await;
+        // Nothing has its turn until all of it is there.
+        *chat.project.walking.lock().unwrap() = true;
+        for asked in [json!({"names": ["shot_1"], "on": ["rental"]}), json!({"names": ["chat"], "on": ["rental"], "question": "Is it dawn?"})] {
+            let (status, said) = chat.asks(reqwest::Method::POST, "runs", asked).await;
+            assert_eq!(status, 202, "{said}");
+        }
+        chat.project.holds.lock().unwrap().insert("chat".into(), ("rental".into(), chat.api.calcifer.hold(&api::ids::RunId::mint([1; 12]))));
+        let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+        *chat.project.walking.lock().unwrap() = false;
+        super::take_up(&chat.api, &store).unwrap();
+        chat.till(|chat| !chat.project.holds.lock().unwrap().contains_key("chat")).await;
+        let walk = chat.project.folder.walk_now().unwrap().walk;
+        assert!(walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.asset == "chat"), "it waits");
+        chat.api.down().await.unwrap();
+    });
+}

@@ -134,7 +134,12 @@ pub struct AllocationContext {
     pub max_coalesce_batch: usize,
     pub max_starve_skips: usize,
     pub max_starve_age_ms: u64,
+    /// GPUs whose last ask has more to come (`Event::HoldOpened`): only interactive jobs start there.
+    pub kept: BTreeSet<PhysicalGpuId>,
 }
+
+/// Stands for no job, where a kept GPU is closed to all that aren't interactive.
+const KEPT: JobId = JobId(u64::MAX);
 
 /// Reason a running job is asked to yield at its next step boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +351,10 @@ pub fn plan_allocation(
                 }
             }
         }
+    }
+
+    for gpu in ctx.kept.iter().filter(|gpu| gpu_by_id.get(*gpu).is_some_and(|slot| slot.idle) && !gpu_owner.contains_key(*gpu)) {
+        drained_for_same_or_lower.insert(gpu.clone(), (KEPT, Priority::Normal));
     }
 
     // Helper: check if GPU `g` is free for a job of tier `prio` (respecting drain barriers from same/higher tier).
@@ -574,6 +583,8 @@ pub fn plan_allocation(
                         }
                     }
                 }
+                // It may lack what a paused job holds, which goes on only where nothing is kept.
+                drained_for_same_or_lower.retain(|_, (job, _)| *job != KEPT);
                 tried.insert(job.id);
             }
             continue;
@@ -803,7 +814,7 @@ pub fn plan_allocation(
     plan.short_of_ram.retain(|id| !placed.contains(id));
 
     // Copy soft drains from Step 2d/2e.
-    for (g, (jid, _)) in drained_for_same_or_lower {
+    for (g, (jid, _)) in drained_for_same_or_lower.into_iter().filter(|(_, (job, _))| *job != KEPT) {
         plan.drains.entry(g).or_insert(jid);
     }
 
@@ -1753,6 +1764,7 @@ mod tests {
             max_coalesce_batch: 4,
             max_starve_skips: 4,
             max_starve_age_ms: 60_000,
+            kept: BTreeSet::new(),
             ..Default::default()
         }
     }

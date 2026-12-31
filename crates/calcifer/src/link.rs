@@ -228,6 +228,11 @@ impl Link {
         Ok(Box::pin(self.machine.events(id.as_str(), after).await?.map_err(LinkError::from)))
     }
 
+    /// Keeps the GPU of run `id`'s project free for its next ask, until it's dropped (`path::HOLD`).
+    pub(crate) async fn hold(&self, id: &store::Sent) -> Result<Live<()>, LinkError> {
+        Ok(Box::pin(self.machine.hold(id.as_str()).await?.map_err(LinkError::from)))
+    }
+
     /// This key's upcoming jobs there, nearest first (cl-967).
     pub(crate) async fn upcoming(&self, list: &v1::Upcoming) -> Result<(), LinkError> {
         Ok(self.machine.upcoming(list).await?)

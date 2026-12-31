@@ -1502,6 +1502,16 @@ impl InProcessMachine {
         .await
     }
 
+    /// Keeps the GPU of run `id`'s project free for its next ask, until it's dropped (`path::HOLD`).
+    pub async fn hold(&self, id: &str) -> Result<InProcessStream<()>, InProcessError> {
+        let (id, actor) = (id.to_owned(), self.actor);
+        self.scoped(move |live| async move {
+            let held: InProcessStream<()> = Box::pin(machine_runs::hold(live.runs.clone(), actor, id).await?);
+            Ok(held)
+        })
+        .await
+    }
+
     /// Replaces the upcoming jobs list.
     pub async fn upcoming(&self, list: v1::Upcoming) -> Result<(), InProcessError> {
         self.listed(crate::ahead::UPCOMING, list.jobs).await

@@ -130,6 +130,11 @@ impl Work {
         Self { name: pending.asset.clone(), target, waits: None }
     }
 
+    /// Whether it waits for nobody: neither its person nor what it started.
+    pub(super) fn goes_on(&self) -> bool {
+        self.waits.is_none()
+    }
+
     pub(super) fn renamed(&mut self, from: &str, to: &str) {
         let renamed = |name: &mut String| if name_key(name) == name_key(from) { to.clone_into(name) };
         renamed(&mut self.name);

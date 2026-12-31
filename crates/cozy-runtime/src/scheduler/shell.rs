@@ -40,7 +40,7 @@ use crate::device_executor::{self, DeviceExecutor};
 use crate::sealed_vault::{RootKey, RunKey};
 use crate::seam;
 use crate::storage::SharedStoreWriter;
-use executor_api::{JobId, PhysicalGpuId};
+use executor_api::{JobId, PhysicalGpuId, ScopeId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SchedulerReleaseOutcome { NotManaged, Confirmed, Unconfirmed }
@@ -1234,6 +1234,18 @@ pub(crate) struct NodeScheduler {
     reactor_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// See [`NodeScheduler::hold`].
+pub(crate) struct Hold {
+    scheduler: Arc<NodeScheduler>,
+    hold: u64,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let _ = self.scheduler.inbox.send(InboxMsg::CoreEvent(CoreEvent::HoldClosed { hold: self.hold }));
+    }
+}
+
 impl NodeScheduler {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn boot(gpus: Vec<GpuDeviceInfo>, topology: PairwiseTopology, host_budget: Arc<HostRamBudget>, spawner: Arc<dyn WorkerSpawner>) -> io::Result<Arc<Self>> {
@@ -2222,6 +2234,12 @@ impl NodeScheduler {
         let gone = (pending.gpu.clone(), pending.constructions.clone());
         self.confirm_unloads(vec![pending]);
         Some(gone)
+    }
+
+    /// Between `scope`'s interactive jobs their GPU stays free of less urgent work, as long as what this gives is held.
+    pub(crate) fn hold(self: &Arc<Self>, hold: u64, scope: ScopeId) -> Hold {
+        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::HoldOpened { hold, scope }));
+        Hold { scheduler: Arc::clone(self), hold }
     }
 
     /// The folder in memory that runs' files are kept in has room for `bytes`.
