@@ -38,12 +38,18 @@ it("places the first box where it can be seen", async () => {
 
 const does = (name, args, more) => ({ id: `${name} ${JSON.stringify(args)}`, name, arguments: JSON.stringify(args), own: true, did: "Done", ...more })
 
-it("says only what the assistant was to do and in the end didn't", () => {
-  const said = (...calls) => assistant.leftUndone(calls).map((call) => call.did)
+it("says what the assistant did, and what it was to do and in the end didn't", () => {
+  const said = (...calls) => assistant.whatItDid(calls)
+  const changed = does("write_box", { name: "Ferry" }, { did: "Changed Ferry: prompt" })
   const wrong = does("write_box", { name: "Ferry" }, { failed: true, did: "Couldn't change Ferry" })
   assert.deepEqual(said(does("read_box", { name: "Ferry" }), does("read_box", { name: "Nets" }, { failed: true })), [])
-  assert.deepEqual(said(wrong, does("read_box", { name: "Ferry" }), does("write_box", { name: "Ferry" })), [])
-  assert.deepEqual(said(wrong, does("write_box", { name: "Nets" })), ["Couldn't change Ferry"])
+  assert.deepEqual(said(wrong, does("read_box", { name: "Ferry" }), changed), ["Changed Ferry: prompt"])
+  assert.deepEqual(said(changed, wrong), ["Changed Ferry: prompt", "Couldn't change Ferry"])
+  assert.deepEqual(said(wrong, does("write_box", { name: "Nets" }, { did: "Made Nets: prompt" })), ["Couldn't change Ferry", "Made Nets: prompt"])
+  // Its words may say otherwise.
+  assert.deepEqual(said(does("write_box", { name: "Ferry" }, { did: "Left Ferry as it was" })), ["Left Ferry as it was"])
+  assert.deepEqual(said(does("write_box", { name: "Ferry" }, { did: "" })), [])
+  assert.deepEqual(said(does("render", { names: ["Ferry"] }, { did: "Rendered Ferry" })), [])
   // A render that failed stands on its take, and a no is the person's own.
   assert.deepEqual(said(does("write_box", { name: "Ferry" }, { failed: true, asks: true, did: "Asks first: it could be Ferry or Ferry_2" })), [])
   assert.deepEqual(said(does("render", { names: ["Nets"], takes: 6 }, { failed: true, did: "You said no" })), [])
