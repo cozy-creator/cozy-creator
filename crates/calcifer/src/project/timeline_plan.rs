@@ -301,7 +301,7 @@ fn chain<'a>(shots: impl Iterator<Item = (&'a str, &'a str)>, is_box: &dyn Fn(&s
         let by = if known.is_empty() { "nothing from the shots before".to_owned() } else { format!("{} as before", known.join(", ")) };
         lines.push(match (slot("pickup"), slot("first_frame")) {
             (Some(from), _) => format!("{name}: goes on from {}", from.name),
-            (_, Some(from)) if from.span.is_none() => format!("{name}: begins on <{}>{}", from.name, if ended.iter().any(|on| name_key(on) == name_key(from.name)) { ", where a shot before ends" } else { "" }),
+            (_, Some(from)) if from.span.is_none() => format!("{name}: begins on <{}>{}, {by}", from.name, if ended.iter().any(|on| name_key(on) == name_key(from.name)) { ", where a shot before ends" } else { "" }),
             (_, Some(from)) => format!("{name}: begins on the last picture of {}, {by}", from.name),
             _ if seen.is_empty() => format!("{name}: the first, shows {}", if shows.is_empty() { "no box".into() } else { shows.iter().map(|one| format!("<{one}>")).collect::<Vec<_>>().join(", ") }),
             _ => format!("{name}: a cut, {by}"),
