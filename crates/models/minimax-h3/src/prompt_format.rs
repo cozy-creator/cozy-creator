@@ -1008,9 +1008,12 @@ fn apply_author_subject_def_edits(
                 }
             }
         }
-        for (from, outside) in [(0, &work[..sd.header_start]), (sd.body_end, &work[sd.body_end..])] {
+        // Everywhere else, in the other definitions too, the box's name means who was made of it.
+        let done: BTreeSet<usize> = edits.iter().map(|edit| edit.0).collect();
+        for (from, outside) in [(0, &work[..sd.header_start]), (sd.body_start, &work[sd.body_start..sd.body_end]), (sd.body_end, &work[sd.body_end..])] {
             for (start, end, inner) in find_mentions(outside) {
-                if parse_media_label(&name_key(inner)).is_none()
+                if !done.contains(&(from + start))
+                    && parse_media_label(&name_key(inner)).is_none()
                     && let Some(idx) = index.lookup(inner)
                     && let Some(subjects) = subjects_of.get(&idx)
                     && let Some(&(slot_kind, slot_num)) = slot_for_idx.get(&idx)
@@ -1621,6 +1624,11 @@ detailed_description:
         let couple = "subject_definitions:\n<Subject 1> is the woman in <Couple>.\n<Subject 2> is the man in <Couple>.\n\nsummary:\n[reference generation] <Couple> dance.\n\nretention_analysis:\n<Couple>: fully_preserved - both of them.\n\ndetailed_description:\n[Shot 1] <Couple> dance, <Subject 2> leads.\n\nnon_diegetic_music:\nN/A";
         let call = segment_call(couple, &[PromptReference::new("Couple", PromptReferenceKind::Subject)], &SegmentCallOptions::default());
         assert_eq!(call.prompt.trim(), couple.replace("<Couple>", "<Picture 1>"));
+
+        // A name in another definition means who was made of it.
+        let coat = "subject_definitions:\n<Subject 1> is the woman in <Ella>.\n<Subject 2> is the coat of <Ella>, as in <Coat>.\n\nsummary:\n[reference generation] <Ella> waits.\n\nretention_analysis:\n<Subject 1>: fully_preserved - her face.\n<Subject 2>: fully_preserved - the coat.\n\ndetailed_description:\n[Shot 1] <Ella> waits in <Subject 2>.\n\nnon_diegetic_music:\nN/A";
+        let call = segment_call(coat, &[PromptReference::new("Ella", PromptReferenceKind::Subject), PromptReference::new("Coat", PromptReferenceKind::Subject)], &SegmentCallOptions::default());
+        assert!(call.prompt.contains("<Subject 2> is the coat of <Subject 1>, as in <") && !call.prompt.contains("<Ella>"), "{}", call.prompt);
 
         // A voice is said to be of the subject, too.
         let voiced = [PromptReference::new("Ella", PromptReferenceKind::Subject), PromptReference::new("Her voice", PromptReferenceKind::Audio).with_voice_owner("Ella")];
