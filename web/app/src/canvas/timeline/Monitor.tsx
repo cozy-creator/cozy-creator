@@ -1,4 +1,6 @@
 import { useLayoutEffect, useRef } from "react"
+import { useConnection } from "../../app/Connection"
+import { useAskedImage } from "../../app/media"
 import { useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 import { Thumb } from "../Media"
@@ -10,17 +12,21 @@ import { fileOf, type Preview } from "./Preview"
 import { ShotSheet } from "./ShotSheet"
 
 const PICTURE_HEIGHT = 66
-const STRIP_FRAMES = [1, 2, 4, 8, 16, 32]
+/** One row of frames for a video, whatever its length and the zoom: another would have to be made first, and the clip be empty meanwhile. */
+const ROW_FRAMES = 16
+const ROW_WIDTH = 256
+/** More than this in one clip, zoomed far in, only the first are drawn. */
+const MOST_TILES = 400
 
-/** Its frames side by side, each where it falls in the source: a trim only moves the window on them. */
+/** Its frames side by side, each in its own shape and as many as there's room for, where they fall in the source: a trim only moves the
+ *  window on them. Zoomed in past a frame for each, one stands more than once. */
 export function Strip({ place, scale }: { place: Placed; scale: number }) {
-  const { files } = useCanvasStore()
   const { clip } = place
   const sha256 = clip.sha256
   if (!sha256) return null
   const tile = PICTURE_HEIGHT * (displayAspect(clip) ?? 16 / 9)
-  // A video dropped here has the one picture until its frames are made.
-  const tiles = (isStill(clip) || files.drawn(sha256)) && (
+  // A video has its one picture until its frames are there.
+  const tiles = (
     <div className="tl-tiles">
       {Array.from({ length: Math.min(32, Math.max(1, Math.ceil(place.w / tile))) }, (_, n) => (
         <div key={n} className="tl-tile" style={{ width: tile }}>
@@ -31,14 +37,31 @@ export function Strip({ place, scale }: { place: Placed; scale: number }) {
   )
   if (isStill(clip) || onlyHere(sha256)) return tiles
   const whole = (clip.holds ?? place.frames) * scale
-  const strip = STRIP_FRAMES.find((frames) => frames >= Math.round(whole / tile)) ?? 32
   return (
     <>
       {tiles}
-      <div className="tl-frames" style={{ left: -place.in * scale, width: whole }}>
-        <Thumb sha256={sha256} cardWidth={128} strip={strip} exact />
-      </div>
+      <Frames sha256={sha256} left={-place.in * scale} whole={whole} tile={tile} />
     </>
+  )
+}
+
+function Frames({ sha256, left, whole, tile }: { sha256: string; left: number; whole: number; tile: number }) {
+  const { client } = useConnection()
+  const { projectId } = useCanvasStore()
+  const count = Math.min(MOST_TILES, Math.max(1, Math.ceil(whole / tile)))
+  const image = useAskedImage(projectId, sha256, projectId ? client.thumb(projectId, sha256, ROW_WIDTH, ROW_FRAMES) : undefined)
+  if (image.failed || !image.src) return null
+  return (
+    <div className="tl-frames" style={{ left, width: whole }}>
+      {Array.from({ length: count }, (_, n) => {
+        const frame = Math.min(ROW_FRAMES - 1, Math.floor((((n + 0.5) * tile) / whole) * ROW_FRAMES))
+        return (
+          <div key={n} className="tl-tile" style={{ width: tile }}>
+            <img src={image.src} alt="" draggable={false} style={{ transform: `translateX(${(-frame * 100) / ROW_FRAMES}%)` }} onLoad={n ? undefined : image.onLoad} onError={n ? undefined : image.onError} />
+          </div>
+        )
+      })}
+    </div>
   )
 }
 
