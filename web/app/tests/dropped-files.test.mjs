@@ -202,6 +202,10 @@ describe("A Timeline's shape", () => {
     assert.equal(opened.length, before)
     assert.deepEqual([31, 100, 290, 5000].map((frames) => inSteps(frames, 24, { min: 5, max: 60, step: 1 })), [5, 5, 12, 60])
   })
+  it("says a name as people read it", async () => {
+    const { readable } = await load("canvas/names")
+    assert.deepEqual(["Losing_control", "shot_the_door", "Shot_2", "Shot", "pier"].map(readable), ["Losing control", "the door", "Shot 2", "Shot", "pier"])
+  })
   it("says a time as people read it", async () => {
     const { clockAt, rulerLabel } = await load("canvas/timeline/model")
     assert.deepEqual([0, 47, 1512].map((frame) => clockAt(frame, 24)), ["0:00", "0:01", "1:03"])

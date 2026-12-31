@@ -693,7 +693,7 @@
   opacity: 1;
 }
 .tl-planned-words {
-  margin: 31px 18px 0;
+  margin: 28px 18px 0;
   max-height: 63px;
   overflow: hidden;
   font: 15px / 1.4 var(--sans);
@@ -890,15 +890,13 @@
 }
 .tl-name {
   position: absolute;
-  left: 4px;
+  left: 7px;
   top: 4px;
-  max-width: calc(100% - 8px);
-  padding: 1px 6px;
+  max-width: calc(100% - 14px);
   overflow: hidden;
-  border-radius: 4px;
-  background: var(--scrim);
-  color: var(--ink);
-  font: 600 17px / 1.4 var(--sans);
+  color: #fff;
+  font: 600 14px / 1.4 var(--sans);
+  text-shadow: 0 0 3px #000c, 0 1px 2px #000c;
   text-overflow: ellipsis;
   white-space: nowrap;
   pointer-events: none;
@@ -963,6 +961,10 @@
 .tl-clip.planned {
   background: none;
   color: var(--mute);
+}
+.tl-clip.planned .tl-name {
+  color: var(--ink);
+  text-shadow: none;
 }
 .tl-clip.planned::after {
   box-shadow: none;

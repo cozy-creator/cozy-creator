@@ -14,6 +14,7 @@ import type { CanvasStore } from "../CanvasStore"
 import { useCanvasStore, useElement } from "../context"
 import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
+import { readable } from "../names"
 import { displayAspect, isRatio, valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
 import { AssetsPanel } from "./AssetsPanel"
@@ -35,6 +36,8 @@ const OPEN_S = 30
 const SLOT_S = 10
 /** Narrower than this, a clip's handles stand outside it. */
 const NARROW = 56
+/** Narrower than this, a clip's name wouldn't show a few letters: it's in its tooltip. */
+const NAMELESS = 44
 /** A dragged clip's ends meet another one's within so many pixels. */
 const SNAPS = 8
 /** A pull this near the end of the line rolls it on. */
@@ -132,7 +135,7 @@ const Clip = memo(function Clip({
   if (plannedOf(clip)) {
     return (
       <div className={`tl-clip planned ${short} ${selected ? "on" : ""} ${lifted ? "lifted" : ""}`} style={{ transform: `translateX(${x}px)`, width: place.w }} title={`${name} isn't made yet. The film goes on without it.`} {...common}>
-        <span className="tl-name">{name}</span>
+        {place.w >= NAMELESS && <span className="tl-name">{readable(name)}</span>}
         <PlannedWords clip={clip} />
         {handles}
       </div>
@@ -150,7 +153,7 @@ const Clip = memo(function Clip({
     <div className={`tl-clip ${short} ${selected ? "on" : ""} ${lifted ? "lifted" : ""}`} style={{ transform: `translateX(${x}px)`, width: place.w }} title={`${name} · ${clockAt(place.frames, fps)}`} {...common}>
       <div className="tl-picture">
         <Strip place={place} scale={scale} />
-        <span className="tl-name">{name}</span>
+        {place.w >= NAMELESS && <span className="tl-name">{readable(name)}</span>}
       </div>
       <div className="tl-sound">
         <Sound place={place} scale={scale} />
@@ -928,7 +931,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   }
   const [playAt, setPlayAt] = useState<HTMLElement | null>(null)
   const picked = selected === null ? undefined : clips[selected]
-  const pickedSaid = picked && (picked.name ?? named(picked))
+  const pickedSaid = picked && readable(picked.name ?? named(picked))
   const lost = picked?.missing && !plannedOf(picked) ? (picked.missing === GONE ? `${pickedSaid} isn't in the project any more` : `${pickedSaid} is missing (${picked.missing})`) : ""
   const liftedTo = lifted?.index
   const pulled = trim ? layout.placed[trim.index] : undefined
@@ -977,7 +980,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       <div ref={box} className="tl canvas-control" tabIndex={0} aria-label="Timeline" aria-description="Up and Down pick a clip, Enter opens it" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
         <div className="tl-bar" role="toolbar" aria-label="Timeline tools">
           <div className="tl-picked">
-            <span role="status" className={lost ? "tl-lost" : "tl-picked-name"} title={lost || pickedSaid || undefined}>
+            <span role="status" className={lost ? "tl-lost" : "tl-picked-name"} title={lost || (picked && (picked.name ?? named(picked))) || undefined}>
               {lost || (gapNow ? `Gap, ${tenths(gapNow.gap, fps)} s` : pickedSaid)}
             </span>
             {gapNow && (

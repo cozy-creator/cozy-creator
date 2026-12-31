@@ -5,6 +5,7 @@ import type { CanvasStore } from "../CanvasStore"
 import { useCanvasStore, useElement } from "../context"
 import { fieldsOf, mainText } from "../controls"
 import { ControlRow } from "../AssetEdit"
+import { readable } from "../names"
 import { RenderTime } from "../RenderTime"
 import { valueIn } from "../shown"
 import { Status } from "../card/FocusFooter"
@@ -49,7 +50,7 @@ export function ShotSheet({ clip }: { clip: ClipNow }) {
   return (
     <section className="tl-sheet canvas-control" aria-label={`${view.localName} isn't made yet`} onClick={(event) => event.stopPropagation()}>
       <header>
-        <b>{view.localName}</b>
+        <b title={view.localName}>{readable(view.localName)}</b>
         {is === "making" ? <span className="muted">Being made</span> : is !== "waiting" && words && <RenderTime name={view.localName} view={view} />}
         {is !== "making" && is !== "waiting" && (
           <button type="button" className="run canvas-control" disabled={!words} title={words ? undefined : "Say what's to be seen first"} onClick={(event) => event.detail < 2 && store.run(view.localName)}>
