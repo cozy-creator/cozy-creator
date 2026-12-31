@@ -182,15 +182,14 @@ pub fn transformer<'g>(
 
     for layer in 0..c.layers {
         let outer = !c.has_experts(layer);
-        let part = |b, i: usize, name| Part { b, c, rows: &branches[i].rows, outer, name };
         let mut waiting = Vec::with_capacity(branches.len());
         streams = ops.block(layer, "block.layers", |b| {
             each(branches, |i, branch| {
                 let row = [1, branch.rows.total(), c.width];
-                let attention = part(b, i, "attn");
+                let attention = Part { b, c, rows: &branch.rows, outer, name: "attn" };
                 let read = attention.read(streams[i])?;
                 let streams = attention.write(streams[i], &read, attention.attention(b.reshape(read.x, row)?, branch.turns, &kernel)?)?;
-                let mlp = part(b, i, "mlp");
+                let mlp = Part { b, c, rows: &branch.rows, outer, name: "mlp" };
                 let read = mlp.read(streams)?;
                 let x = b.reshape(read.x, row)?;
                 if outer {
@@ -210,10 +209,10 @@ pub fn transformer<'g>(
             heads.iter_mut().zip(made).for_each(|(heads, made)| heads.push(made));
         }
         streams = ops.block(layer, "block.merges", |b| {
-            each(branches, |i, _| {
+            each(branches, |i, branch| {
                 let (read, [beside, _]) = &waiting[i];
                 let made = b.linear("merge_linear", b.concat(&heads[i], 2)?, c.width)?;
-                part(b, i, "mlp").write(streams[i], read, b.add(made, *beside)?)
+                Part { b, c, rows: &branch.rows, outer, name: "mlp" }.write(streams[i], read, b.add(made, *beside)?)
             })
         })?;
     }
