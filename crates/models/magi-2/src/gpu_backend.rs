@@ -1381,7 +1381,6 @@ mod cuda_impl {
                 exec.warm_connect_nccl().map_err(map_strassen)?;
             }
 
-            let max_layer_slab = store.max_layer_slab_bytes();
             let max_routed_slab_u64 = store
                 .all_slab_layouts()
                 .iter()
