@@ -12,6 +12,7 @@ import { CornerResize } from "../card/CornerResize"
 import { TakesRail } from "../card/TakesRail"
 import type { CanvasStore } from "../CanvasStore"
 import { useCanvasStore, useElement } from "../context"
+import { useHasRoom } from "../FocusColumn"
 import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
 import { readable } from "../names"
@@ -836,6 +837,9 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     saveAssetsOpen(!assetsOpen)
     setAssetsOpen(!assetsOpen)
   }
+  const assetsRoom = useHasRoom(assetsOpen)
+  const pulls = Boolean(lift || trim)
+  useEffect(() => (pulls ? store.holdStill() : undefined), [store, pulls])
   const assets = useRef<HTMLElement>(null)
 
   const setFraming = (way: Framing | null) => (from ? commit(clips, { framing: way }) : void store.setField(name, "framing", way))
@@ -977,8 +981,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   return (
     <>
       {asset && actions && <FilmActions name={name} asset={asset} clips={clips} film={older && version?.main ? version : undefined} settled={!draft && !Object.keys(sentFieldsOf(view) ?? {}).length} settings={settings} slot={actions} onShow={show} />}
-      <AssetsPanel name={name} clips={clips} cuts={view && asset && (asset.prefixes ?? []).filter((held) => held.main).length > 1 ? <TakesRail view={view} name={name} width={160} /> : undefined} open={assetsOpen} toggle={toggleAssets} panel={assets} onKeyDown={keyInAssets} onAdd={addHeld} onNewShot={() => addShot(selected, SLOT_S)} />
-      <FocusFrame aspect={aspect} zooms={false} under={<Transport playback={preview} frames={layout.frames} fps={fps} said={clockAt} />} underIn={playAt}>
+      <AssetsPanel name={name} clips={clips} cuts={view && asset && (asset.prefixes ?? []).filter((held) => held.main).length > 1 ? <TakesRail view={view} name={name} width={160} /> : undefined} open={assetsOpen} room={assetsRoom} toggle={toggleAssets} panel={assets} onKeyDown={keyInAssets} onAdd={addHeld} onNewShot={() => addShot(selected, SLOT_S)} />
+      <FocusFrame aspect={aspect} zooms={false} side={assetsRoom} under={<Transport playback={preview} frames={layout.frames} fps={fps} said={clockAt} />} underIn={playAt}>
         <div className="tl-player" style={{ aspectRatio: aspect }} tabIndex={-1} onKeyDown={key}>
           <Monitor preview={preview} layout={layout} empty={!clips.length} framing={framing} aspect={aspect} />
           {view && (

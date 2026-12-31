@@ -89,9 +89,10 @@ export function listed(all: Held[], typed: string, view: AssetsView): Held[] {
 type Add = (name: string, pointed: boolean) => void
 
 /** `cuts`: the film as it was cut before, on a tab of its own.
+ *  `room`: folded, it keeps its width for now.
  *  What the project has for the Timeline `name`: dragged onto it, or put behind the selected clip by a click. Files from the computer come in here
  *  too, each a box of its own. */
-export function AssetsPanel({ name, clips, cuts, open, toggle, panel, onKeyDown, onAdd, onNewShot }: { name: string; clips: ClipNow[]; cuts?: ReactNode; open: boolean; toggle(): void; panel: RefObject<HTMLElement | null>; onKeyDown(event: KeyboardEvent): void; onAdd: Add; onNewShot(): void }) {
+export function AssetsPanel({ name, clips, cuts, open, room, toggle, panel, onKeyDown, onAdd, onNewShot }: { name: string; clips: ClipNow[]; cuts?: ReactNode; open: boolean; room: boolean; toggle(): void; panel: RefObject<HTMLElement | null>; onKeyDown(event: KeyboardEvent): void; onAdd: Add; onNewShot(): void }) {
   const store = useCanvasStore()
   const landed = useSignal(store.filesChanged)
   const state = useSyncExternalStore(store.sceneRevision.subscribe, () => (open ? stateOf(store, name) : ""))
@@ -114,10 +115,10 @@ export function AssetsPanel({ name, clips, cuts, open, toggle, panel, onKeyDown,
   }
   // What stands beside it makes room by its width (timeline.css).
   useLayoutEffect(() => {
-    const card = open ? panel.current?.parentElement : null
+    const card = open || room ? panel.current?.parentElement : null
     card?.style.setProperty("--assets-w", `${view.width}px`)
     return () => void card?.style.removeProperty("--assets-w")
-  }, [open, panel, view.width])
+  }, [open, room, panel, view.width])
   const widen = (event: PointerEvent<HTMLElement>) => {
     const [from, was] = [event.clientX, panel.current?.offsetWidth ?? view.width]
     const handle = event.currentTarget
@@ -131,7 +132,7 @@ export function AssetsPanel({ name, clips, cuts, open, toggle, panel, onKeyDown,
   }
   if (!open)
     return (
-      <div className="tl-assets folded canvas-control" onKeyDown={onKeyDown}>
+      <div ref={panel as RefObject<HTMLDivElement | null>} className="tl-assets folded canvas-control" style={room ? { width: view.width } : undefined} onKeyDown={onKeyDown}>
         <button type="button" className="tb" aria-expanded={false} aria-label="Assets" title="Assets" onClick={toggle}>
           <Icon name="picture" />
         </button>

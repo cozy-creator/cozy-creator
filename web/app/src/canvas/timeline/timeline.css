@@ -23,7 +23,7 @@
   --assets-most: max(240px, calc(100vw - 624px));
   grid-template-columns: minmax(240px, var(--chat-w)) minmax(min(520px, calc(100vw - 304px - min(var(--assets-w, 48px), var(--assets-most)))), 1fr) auto;
 }
-.focus-card.edits.has-chat > .tl-assets:not(.folded) {
+.focus-card.edits.has-chat > .tl-assets {
   max-width: var(--assets-most);
 }
 .focus-card.edits > .focus-column {
@@ -53,6 +53,7 @@
   font-size: var(--body);
 }
 .tl-assets.folded {
+  align-items: flex-end;
   padding: 0;
   border: 0;
   background: none;

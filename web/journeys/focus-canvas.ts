@@ -679,6 +679,73 @@ test("a shot comes into the film and among the assets once it has its take, and 
   }
 })
 
+test("a side that's folded leaves its room to the picture, and the timeline stays where it is", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("folded-sides", info)
+  const scratch = createScratchProject("folded_sides")
+  try {
+    const clip = (name: string, color: string) => filed(scratch, name, "video", `color=c=${color}:size=640x360:rate=24`)
+    const picture = filed(scratch, "Plum", "image", "color=c=0x703060:size=640x360:rate=24")
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip("Brick", "0xb03020")}${clip("Lagoon", "0x208080")}${picture}film:\n  kind: edit\n  cozy/edit:\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<Brick>"\n            - clip: "<Lagoon>"\n`)
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const film = page.locator('section.focus-viewport[data-focused-asset="film"]')
+    const rect = async (of: string) => (await page.locator(of).first().boundingBox())!
+    const width = async (of = ".focus-frame") => Math.round((await rect(of)).width)
+    // At rest: its new size, and no movement any more.
+    const rests = async () => {
+      let was = ""
+      await expect.poll(async () => { const is = JSON.stringify(await rect(".focus-frame")); const same = is === was; was = is; return same }, { intervals: [150] }).toBe(true)
+      return width()
+    }
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(film.locator(".tl-clip")).toHaveCount(2)
+    await expect(page.locator(".assistant[data-open]")).toBeVisible()
+    const [both, line] = [await rests(), await rect(".tl")]
+    await shots.snap(page, "both_open")
+
+    // While it plays, the picture stays as it is; then it grows. In a narrow window too, where the chat has given way to the film.
+    const foldedWhilePlaying = async () => {
+      const was = await rests()
+      await film.getByRole("button", { name: "Play" }).click()
+      await film.getByRole("button", { name: "Hide assets" }).click()
+      await expect(film.getByRole("region", { name: "Assets" })).toBeHidden()
+      await page.waitForTimeout(500)
+      expect(await width()).toBe(was)
+      await film.getByRole("button", { name: "Pause" }).click()
+      await expect.poll(rests).toBeGreaterThan(was + 60)
+    }
+    await page.setViewportSize({ width: 1000, height: 900 })
+    await foldedWhilePlaying()
+    await film.getByRole("button", { name: "Assets", exact: true }).click()
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await expect.poll(rests).toBe(both)
+    await foldedWhilePlaying()
+    const folded = await width()
+    await shots.snap(page, "assets_folded")
+    await page.getByRole("button", { name: "Hide the assistant" }).click()
+    await expect.poll(rests).toBeGreaterThanOrEqual(folded)
+    expect(await rect(".tl")).toEqual(line)
+    await shots.snap(page, "both_folded")
+    await page.getByRole("button", { name: /^Show the assistant/ }).click()
+    await film.getByRole("button", { name: "Assets", exact: true }).click()
+    await expect.poll(rests).toBe(both)
+    expect(await rect(".tl")).toEqual(line)
+
+    // A picture's takes fold the same way, for every box, and stay folded.
+    await page.goto(`${scratch.url}/nodes/Plum`)
+    await expect(page.locator(".focus-frame")).toBeVisible()
+    const open = await rests()
+    await page.getByRole("button", { name: "Collapse takes" }).click()
+    await expect.poll(rests).toBeGreaterThan(open + 60)
+    await shots.snap(page, "takes_folded")
+    await page.reload()
+    await expect(page.getByRole("button", { name: "Expand takes" })).toBeVisible()
+    health.assertClean("at the end")
+  } finally {
+    scratch.cleanup()
+  }
+})
+
 test("a Timeline in an empty project takes a file from the computer", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("timeline-first-file", info)
