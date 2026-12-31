@@ -1,5 +1,5 @@
 import { expect, type Page, test } from "@playwright/test"
-import { CHAT_TOOL, createScratchProject, filed, PageHealthGuard, runCozy, StepScreenshots } from "../harness"
+import { CHAT_TOOL, createScratchProject, filed, layOver, PageHealthGuard, runCozy, StepScreenshots } from "../harness"
 
 const asked = (page: Page) => page.locator("section.focus-viewport .chat .chat-asked")
 /** The chat is there to be seen, no more on its way in. */
@@ -16,8 +16,7 @@ test("UI-19: a chat says that a picture it was shown was deleted for good, and s
   try {
     runCozy(["apply", "-f", "-"], proj.projectDir, `${filed(proj, "lamp", "image", "testsrc=size=512x384")}${filed(proj, "pier", "image", "color=c=teal:size=512x384")}chat:\n  kind: text\n  ${CHAT_TOOL}:\n    prompt: ""\n`)
     // No model answers here, so the question about both pictures is put on what Calcifer says of the chat, and that one is gone once the test says so.
-    await page.addInitScript(() => {
-      const own = window.fetch
+    await layOver(page, () => {
       const kept = (name: string) => sessionStorage.getItem(name) ?? ""
       type Row = { name?: string; kind?: string; prefixes?: { main?: { sha256: string } }[]; busy?: boolean; absent?: number; deleted_files?: string[] }
       const each = (value: unknown, look: (row: Row) => void): void => {
@@ -26,8 +25,7 @@ test("UI-19: a chat says that a picture it was shown was deleted for good, and s
         look(value as Row)
         Object.values(value).forEach((one) => each(one, look))
       }
-      const marked = (json: string) => {
-        const said = JSON.parse(json)
+      return (said) => {
         each(said, (row) => {
           const sha256 = row.prefixes?.[0]?.main?.sha256
           if (sha256 && (row.name === "lamp" || row.name === "pier")) sessionStorage.setItem(row.name, sha256)
@@ -39,30 +37,7 @@ test("UI-19: a chat says that a picture it was shown was deleted for good, and s
           }
           if (kept("gone") && "busy" in row && "absent" in row) row.deleted_files = [kept("lamp")]
         })
-        return JSON.stringify(said)
-      }
-      // Its rows come with the answers and with the events.
-      const told = (body: ReadableStream<Uint8Array>) => {
-        let rest = ""
-        const line = (one: string) => (one.startsWith("data:") && one.slice(5).trim().startsWith("{") ? `data: ${marked(one.slice(5))}` : one)
-        const lines = new TransformStream<string, string>({
-          transform(text, to) {
-            const all = (rest + text).split("\n")
-            rest = all.pop() ?? ""
-            if (all.length) to.enqueue(`${all.map(line).join("\n")}\n`)
-          },
-          flush(to) { if (rest) to.enqueue(line(rest)) },
-        })
-        return body.pipeThrough(new TextDecoderStream() as TransformStream<Uint8Array, string>).pipeThrough(lines).pipeThrough(new TextEncoderStream())
-      }
-      window.fetch = async (...sent) => {
-        const answer = await own(...sent)
-        const type = answer.headers.get("Content-Type") ?? ""
-        if (!answer.ok) return answer
-        if (type.includes("text/event-stream") && answer.body) return new Response(told(answer.body), answer)
-        if (!answer.url.includes("/v1/projects/") || !type.includes("application/json")) return answer
-        const body = await answer.text()
-        return new Response(body ? marked(body) : null, answer)
+        return said
       }
     })
     // The first event about the chat can come before the pictures' hashes are known, so they're learned first.
