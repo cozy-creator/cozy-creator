@@ -1,5 +1,5 @@
-//! The best picture of a thing, somebody or a place out of a video (`cl-1580`, `cr-580`). SAM 3 says where they are in four pictures a
-//! second, a few measures choose the picture, and Qwen4 is asked only which one is meant if several fit.
+//! The best picture of a thing, somebody or a place out of a video (`cl-1580`, `cr-580`). SAM 3 says where they are in some pictures of
+//! it, a few measures choose the best, and Qwen4 is asked only about a description: what the one described is called, and which one it is.
 use super::{CROP, CropRect, FRAMES, ask, invalid};
 use cozy_model_catalog::models::{
     birefnet::RemoveBackgroundInput,
@@ -15,8 +15,8 @@ use strassen::prelude::*;
 /// As many pictures as SAM 3 takes in one call, how many a second are looked at if that's enough, and how many at least, though no more
 /// than `CLOSEST` a second.
 const MOST: usize = 64;
-const LEAST: usize = 16;
-const A_SECOND: f64 = 2.0;
+const LEAST: usize = 10;
+const A_SECOND: f64 = 4.0 / 3.0;
 const CLOSEST: f64 = 4.0;
 /// As many as the language model takes in one question.
 const SHOWN: usize = 16;
@@ -29,7 +29,7 @@ const LARGE: f64 = 384.0;
 const SMALL: f64 = 48.0;
 /// How much of a picture's width a place needs that nobody is in.
 const ENOUGH: f64 = 0.25;
-/// Whoever moves is still the same one a quarter of a second later if this much of the two boxes is common.
+/// Whoever moves is still the same one in the next picture if this much of the two boxes is common.
 const SAME: f64 = 0.3;
 /// Above the first it's there, by SAM 3's makers.
 const SURE: f64 = 0.5;
@@ -87,6 +87,8 @@ impl Look {
             Some(give) => give,
             None if self.place => Give::Empty,
             None if self.what.is_empty() => Give::Head,
+            // Several things are asked for to be seen together.
+            None if self.what.len() > 1 => Give::Whole,
             None => Give::Crop,
         }
     }
@@ -159,12 +161,12 @@ fn appearances(hits: &[Hit]) -> Vec<Vec<Hit>> {
 struct Pixels {
     width: usize,
     height: usize,
-    grey: Vec<f32>,
+    grey: Vec<u8>,
 }
 
 impl Pixels {
     fn new(width: usize, height: usize, rgb: &[u8]) -> Self {
-        let grey = rgb.chunks_exact(3).map(|p| 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])).collect();
+        let grey = rgb.chunks_exact(3).map(|p| (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])).round() as u8).collect();
         Self { width, height, grey }
     }
 
@@ -176,8 +178,8 @@ impl Pixels {
         for i in 0..POINTS {
             for j in 0..POINTS {
                 let n = at(i, top, bottom, self.height) * self.width + at(j, left, right, self.width);
-                let around = self.grey[n - 1] + self.grey[n + 1] + self.grey[n - self.width] + self.grey[n + self.width];
-                sum += f64::from(4.0 * self.grey[n] - around).powi(2);
+                let grey = |n: usize| f64::from(self.grey[n]);
+                sum += (4.0 * grey(n) - grey(n - 1) - grey(n + 1) - grey(n - self.width) - grey(n + self.width)).powi(2);
             }
         }
         (sum / (POINTS * POINTS) as f64).sqrt()
@@ -208,12 +210,12 @@ fn worth(one: &[Hit], all: &[Hit], pictures: &[Pixels], large: impl Fn(&Hit) -> 
     }).collect()
 }
 
-/// The first `count` of `ranked` that aren't a moment from one before them: two pictures a quarter of a second apart show the same.
+/// The first `count` of `ranked` that aren't the very next picture to one before them, which shows nearly the same.
 fn apart(ranked: &[(f64, Hit)], count: usize) -> Vec<(f64, Hit)> {
     let mut taken: Vec<(f64, Hit)> = vec![];
     for one in ranked {
         if taken.len() == count { break }
-        if taken.iter().all(|held| held.1.frame.abs_diff(one.1.frame) > 2) { taken.push(*one) }
+        if taken.iter().all(|held| held.1.frame.abs_diff(one.1.frame) > 1) { taken.push(*one) }
     }
     taken
 }
@@ -341,7 +343,8 @@ impl Seen {
         let best = (0..self.frames.len()).filter_map(shown).max_by(|a, b| a.0.total_cmp(&b.0));
         best.map(|(_, frame, bounds, score)| {
             let (width, height) = self.sides(frame);
-            Chosen { of, frame, bounds, score, name: 0, part: CropRect { x: 0, y: 0, width, height } }
+            let part = if look.give() == Give::Crop { part(width, height, with_room(bounds)) } else { CropRect { x: 0, y: 0, width, height } };
+            Chosen { of, frame, bounds, score, name: 0, part }
         })
     }
 
@@ -479,7 +482,7 @@ pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Resu
     for (of, one) in look.iter().enumerate() {
         match one.give() {
             Give::Empty => chosen.extend(seen.empty(of, one)),
-            Give::Whole if one.what.len() > 1 => chosen.extend(seen.together(of, one)),
+            Give::Whole | Give::Crop if one.what.len() > 1 => chosen.extend(seen.together(of, one)),
             give => {
                 let mut best = seen.each(one);
                 let looks = one.looks.as_deref().filter(|looks| !looks.trim().is_empty() && !best.is_empty() && (best.len() > 1 || give == Give::Head));
@@ -634,9 +637,9 @@ mod tests {
         assert!(moments(&[last], 5.0).iter().all(|at| (3.0..5.0).contains(at)), "the last two seconds");
         assert!(moments(&[look(5.0, 5.0)], 60.0).is_empty() && moments(&[look(9.0, 12.0)], 8.0).is_empty());
         let two = moments(&[look(24.0, 36.0), look(0.0, 12.0), look(6.0, 12.0)], 60.0);
-        assert_eq!((two.len(), moments(&[look(0.0, 5.0)], 60.0).len(), moments(&[look(0.0, 60.0)], 60.0).len()), (48, LEAST, MOST));
+        assert_eq!((two.len(), moments(&[look(0.0, 5.0)], 60.0).len(), moments(&[look(0.0, 60.0)], 60.0).len()), (32, LEAST, MOST));
         assert!(two.iter().all(|at| (0.0..12.0).contains(at) || (24.0..36.0).contains(at)), "{two:?}");
-        assert_eq!(two.iter().filter(|at| **at < 12.0).count(), 24);
+        assert_eq!(two.iter().filter(|at| **at < 12.0).count(), 16);
     }
 
     #[test]
@@ -645,6 +648,7 @@ mod tests {
         assert_eq!(give(json!({"looks": "Mara: grey hair", "place": false, "from_s": 1.0, "until_s": 5.0})), Give::Head);
         assert_eq!(give(json!({"looks": "a workshop", "place": true, "from_s": 1.0, "until_s": 5.0})), Give::Empty);
         assert_eq!(give(json!({"what": ["robot"]})), Give::Crop);
+        assert_eq!(give(json!({"what": ["table", "lamp"]})), Give::Whole);
     }
 
     /// A search by a name alone doesn't bring 36 GB of Qwen4, and only heads bring BiRefNet.
@@ -687,7 +691,7 @@ mod tests {
         let ranked: Vec<(f64, Hit)> = [(0.9, 4), (0.8, 5), (0.7, 2), (0.6, 8), (0.5, 0)].map(|(worth, frame)| (worth, left(frame))).into();
         assert_eq!(liked(&ranked, &[5, 3, 1]), Some(2), "the fifth is from too far away, and the third is liked better than the first");
         assert_eq!((liked(&ranked, &[]), liked(&ranked, &[0, 9])), (None, None));
-        assert_eq!(apart(&ranked, 3).iter().map(|one| one.1.frame).collect::<Vec<_>>(), [4, 8, 0]);
+        assert_eq!(apart(&ranked, 3).iter().map(|one| one.1.frame).collect::<Vec<_>>(), [4, 2, 8]);
     }
 
     /// Stripes, and the same stripes washed out.

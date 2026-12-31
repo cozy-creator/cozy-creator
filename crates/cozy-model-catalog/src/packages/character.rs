@@ -50,10 +50,10 @@ pub struct CropInput {
 /// What to look for, from which second of the video until which, and what of it to give.
 ///
 /// - `what`: a short name with one or two features, such as "robot" or "man in a striped apron". Several: a picture that shows them together.
-///   Left out: a person or an animal.
+///   Left out: what the language model calls the one that `looks` describes.
 /// - `looks`: all that's known of them, to choose by if several fit the name.
 /// - `give`: `head` and shoulders on white; `cut_out` whole, on white; `crop`; the `whole` picture; or `empty`, the widest part of it with
-///   nobody in it. Left out: `head` without a name, else `crop`.
+///   nobody in it. Left out: `head` without a name, `crop` of one thing, `whole` for several.
 /// - `most`: so many finds, the best picture of each.
 const LOOK_FOR: &str = r#"{"list":{"fields":[{"default":[],"name":"what","type":{"list":"str"},"wire":"optional"},{"name":"looks","type":"str","wire":"optional"},{"name":"give","type":{"literal":["head","cut_out","crop","whole","empty"]},"wire":"optional"},{"default":false,"name":"place","type":"bool","wire":"optional"},{"default":0.0,"name":"from_s","type":"float","wire":"optional"},{"name":"until_s","type":"float","wire":"optional"},{"default":1,"name":"most","type":"int","wire":"optional"}]}}"#;
 
@@ -95,7 +95,7 @@ const CROP: CallSpec = call("character", "crop", false);
 const FRAMES: CallSpec = call("character", "frames", false);
 const CUT_OUT: CallSpec = call("birefnet", "remove_background", true);
 const SEGMENT: CallSpec = call("sam3", "segment", true);
-/// Asked only which of several is meant, and heads alone are cut out by hand.
+/// Asked only about a description, and heads alone are cut out by hand.
 const CHOOSE: CallSpec = CallSpec { needs: Some("request.look_for.exists(one, has(one.looks) && one.looks != null && one.looks != \"\" && !(has(one.give) && one.give != null ? one.give == \"empty\" : one.place))"), ..ASK };
 const CUT_HEAD: CallSpec = CallSpec { needs: Some("request.look_for.exists(one, has(one.give) && one.give != null ? one.give == \"head\" : !one.place && size(one.what) == 0)"), ..CUT_OUT };
 const FOUND: &str = r#"{"fields":[{"name":"pictures","type":{"list":{"asset":"image"}}},{"name":"of","type":{"list":"int"}},{"name":"at_s","type":{"list":"float"}},{"name":"scores","type":{"list":"float"}},{"name":"boxes","type":{"list":{"list":"float"}}}]}"#;
