@@ -51,9 +51,9 @@ struct Answers {
     answers: Vec<Answer>,
 }
 
-/// The numbers of `count` frames, spread over the seconds from `from` until `until`, both among them, of a video whose frames are shown at `times`.
+/// The numbers of `count` frames, spread over the seconds from `from` until `until` of a video whose frames are shown at `times`.
 fn spread(times: &[f64], from: f64, until: f64, count: usize) -> Vec<usize> {
-    let at = |n: usize| from + (until - from) * n as f64 / (count - 1) as f64;
+    let at = |n: usize| from + (until - from) * (n as f64 + 0.5) / count as f64;
     (0..count).map(|n| times.partition_point(|time| *time <= at(n)).saturating_sub(1)).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
@@ -229,9 +229,9 @@ mod tests {
     fn frames_are_spread_over_the_seconds_asked_for() {
         let times: Vec<f64> = (0..124).map(|n| f64::from(n) / 24.0).collect();
         let all = spread(&times, 0.0, 124.0 / 24.0, LOOKED_AT);
-        assert_eq!((all.len(), all[0], all[15]), (16, 0, 123), "how the film begins and how it ends");
+        assert_eq!((all.len(), all[0], all[15]), (16, 3, 120));
         let last = spread(&times, 3.2, 124.0 / 24.0, LOOKED_AT);
-        assert!(last.len() == 16 && last[15] == 123 && last.iter().all(|n| times[*n] >= 3.1), "{last:?}");
+        assert!(last.len() == 16 && last[15] == 122 && last.iter().all(|n| times[*n] >= 3.1), "{last:?}");
         assert_eq!(spread(&times, 1.0, 1.1, CLOSER), [24, 25, 26], "each frame once");
     }
 
