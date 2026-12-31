@@ -692,6 +692,13 @@ test("a Timeline in an empty project takes a file from the computer", async ({ p
     await (await chooser).setFiles(file)
     await expect(film.locator(".tl-clip")).toHaveCount(1)
     await shots.snap(page, "placed")
+    // Past what the line shows, it goes along with the clips.
+    for (let n = 2; n < 7; n++) {
+      await film.locator(".tl-slot").click()
+      await expect(film.locator(".tl-clip")).toHaveCount(n)
+      await expect(film.locator(".tl-slot")).toBeInViewport({ ratio: 0.9 })
+    }
+    await shots.snap(page, "six_shots")
     health.assertClean("at the end")
   } finally {
     await page.close()

@@ -447,6 +447,32 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     return () => held.removeEventListener("wheel", wheel)
   }, [xAt])
 
+  /** The line scrolled to clip `index`, the last one with the place for the next behind it. */
+  const bring = useCallback((index: number) => {
+    const held = scroller.current
+    const { placed } = place.current
+    const to = placed[index]
+    if (!held || !to) return
+    const end = to.x + to.w + (index === placed.length - 1 ? SLOT : 0)
+    if (to.x < held.scrollLeft) held.scrollLeft = to.x
+    else if (end > held.scrollLeft + held.clientWidth) held.scrollLeft = Math.min(to.x, end - held.clientWidth)
+  }, [])
+  // One that's just been put there, or was left for its box, once it's laid out.
+  const bringing = useRef(leftAt?.clip ?? null)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new layout is what it waits for
+  useLayoutEffect(() => {
+    if (bringing.current === null || !room) return
+    bring(bringing.current)
+    bringing.current = null
+  }, [layout, room, bring])
+  /** The line pages along with the playhead. */
+  const seePlayhead = useCallback(() => {
+    const held = scroller.current
+    const x = xOf(place.current, preview.frame.get())
+    if (held && (x < held.scrollLeft || x > held.scrollLeft + held.clientWidth)) held.scrollLeft = x
+  }, [preview])
+  useEffect(() => preview.frame.subscribe(() => { if (preview.playing.get()) seePlayhead() }), [preview, seePlayhead])
+
   /** The clip before or behind the picked one, else the one under the playhead, with the playhead on its first frame. */
   const step = useCallback(
     (by: 1 | -1) => {
@@ -457,10 +483,9 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       pressed.current = null
       setSelected(to.index)
       preview.seek(to.at)
-      const held = scroller.current
-      if (held && (to.x < held.scrollLeft || to.x + to.w > held.scrollLeft + held.clientWidth)) held.scrollLeft = to.x
+      bring(to.index)
     },
-    [preview, selected],
+    [bring, preview, selected],
   )
 
   const scrub = useCallback(
@@ -612,6 +637,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     (clip: ClipNow, after: number | null) => {
       const now = current.current
       const at = after === null || !now[after] ? now.length : after + 1
+      bringing.current = at
       commit([...now.slice(0, at), clip, ...now.slice(at)])
       setSelected(at)
     },
@@ -713,6 +739,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
         commit(pull(clips, index, side, by))
       } else {
         preview.seek(preview.frame.get() + by)
+        seePlayhead()
       }
     } else if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !command) {
       held()
@@ -751,6 +778,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     if (!at) return
     setSelected(at.index)
     preview.seek(at.at)
+    bring(at.index)
   }
   const [playAt, setPlayAt] = useState<HTMLElement | null>(null)
   const picked = selected === null ? undefined : clips[selected]
