@@ -92,6 +92,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::gated_stream_sum" => (OpTag::GatedStreamSum, BF16_F32),
         "cuda_backend::gated_stream_add" => (OpTag::GatedStreamAdd, BF16_F32),
         "cuda_backend::qsa_index_blocks" => (OpTag::QsaIndexBlocks, DENSE),
+        "cuda_backend::int8_attention_key_bias" => (OpTag::MaskedAttention, BF16),
         "cuda_backend::masked_sdpa_dense"
         | "cuda_backend::masked_sdpa_causal"
         | "cuda_backend::masked_sdpa_block" => (OpTag::MaskedAttention, DENSE),
@@ -259,6 +260,18 @@ pub(crate) fn valid_mod_param_dtype(x_dtype: DType, param_dtype: DType) -> bool 
 
 fn descs<'g>(graph: &'g OpGraph, ids: &[ValId]) -> Option<Vec<&'g TensorDesc>> {
     ids.iter().map(|&v| graph.value_desc(v)).collect()
+}
+
+/// From one batch's and one head's biases to the next's, in numbers; 0 where they share them.
+pub(crate) fn key_bias_strides(bias: &[usize], batch: usize, heads: usize, keys: usize) -> Option<(i64, i64)> {
+    let (b, h) = match *bias {
+        [k] if k == keys => (1, 1),
+        [b, k] if k == keys => (b, 1),
+        [b, h, k] | [b, h, 1, k] if k == keys => (b, h),
+        _ => return None,
+    };
+    let step = |n: usize, all: usize, step: usize| (n == 1 || n == all).then_some(if n == 1 { 0 } else { step as i64 });
+    Some((step(b, batch, h * keys)?, step(h, heads, keys)?))
 }
 
 fn ensure(ok: bool, why: impl FnOnce() -> String) -> Result<(), String> {
@@ -1112,6 +1125,16 @@ fn check_operands(
             ensure(has_workspace, || {
                 format!("{kernel_id} needs an F32 masked score workspace")
             })?;
+            if kernel_id == "cuda_backend::int8_attention_key_bias" {
+                let bias = extra.bias_input.filter(|(_, kind)| *kind == crate::exec::graph::AttnBiasKind::Key).and_then(|(at, _)| ins.get(at));
+                let fits = bias.is_some_and(|bias| bias.dtype == DType::F32 && key_bias_strides(&bias.shape, b, h, sk).is_some());
+                ensure(fits, || format!("{kernel_id} needs one F32 bias for each key, for all heads or for each"))?;
+                ensure(
+                    p.mask == AttentionMask::Dense && extra.key_len_input.is_none() && extra.q_segments.is_empty() && extra.k_segments.is_empty(),
+                    || format!("{kernel_id} lets every query see every key"),
+                )?;
+                ensure(!node.sequence_parallel && !node.sequence_partitioned && node.ulysses_meta.is_none(), || format!("{kernel_id} runs on one card"))?;
+            }
             if let Some(kl_idx) = extra.key_len_input {
                 ensure(kl_idx < ins.len(), || {
                     format!(
@@ -2848,6 +2871,38 @@ mod tests {
             scale: None,
         };
         net.attention(ins[0], ins[1], ins[2], params)
+    }
+
+    /// 64 query heads over 8 key heads in 8 bits, with a score of its own for one key of each head, as MAGI-2 has it.
+    #[test]
+    fn eight_bit_attention_takes_a_bias_for_each_key_and_fewer_key_heads() {
+        use crate::exec::graph::{AttnBiasKind, AttnExtraMeta, OperandQuantMask, PrecisionReq};
+        let kernel = |bias: TensorDesc| {
+            let mut b = crate::exec::GraphBuilder::new();
+            let (q, kv) = (bf16(&[1, 2000, 64, 128]), bf16(&[1, 2001, 8, 128]));
+            let inputs = vec![b.input("q", q.clone()), b.input("k", kv.clone()), b.input("v", kv), b.input("bias", bias)];
+            let params = AttentionParams { heads: 64, kv_heads: 8, head_dim: 128, mask: AttentionMask::Dense, scale: None };
+            let extra = AttnExtraMeta { q_segments: vec![], k_segments: vec![], key_len_input: None, bias_input: Some((3, AttnBiasKind::Key)) };
+            let precision = PrecisionReq::exact_dense().with_operand_quant(OperandQuantMask::INT8);
+            let out = b.push_op("attn", OpKind::MaskedAttention { params, extra }, inputs, vec![("out".into(), q)], precision, &[], &[]);
+            b.mark_output(out[0]);
+            let graph = b.finish().unwrap();
+            let plan = plan_on_sm120(&graph).unwrap();
+            let choice = &plan.arena.kernel_choices[0];
+            assert!(choice.capture_safe);
+            (choice.kernel_id.clone(), bind_cuda_plan(&graph, &plan).map(|_| ()))
+        };
+        for shape in [vec![2001], vec![1, 64, 1, 2001], vec![1, 1, 2001]] {
+            let (id, bound) = kernel(f32_desc(&shape));
+            assert_eq!(id, "cuda_backend::int8_attention_key_bias");
+            bound.unwrap();
+        }
+        // Eight biases for 64 heads, a bias for another number of keys, one for each query too, and one in 16 bits.
+        for bias in [f32_desc(&[1, 8, 1, 2001]), f32_desc(&[2000]), f32_desc(&[1, 64, 2000, 2001]), bf16(&[2001])] {
+            assert!(kernel(bias).1.is_err());
+        }
+        assert_eq!(key_bias_strides(&[1, 64, 1, 2001], 2, 64, 2001), Some((0, 2001)));
+        assert_eq!(key_bias_strides(&[2, 64, 2001], 2, 64, 2001), Some((64 * 2001, 2001)));
     }
 
     /// #5290 MF1/MF2: each of these plans on sm_120, and each used to launch a kernel that read

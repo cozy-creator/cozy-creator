@@ -989,7 +989,7 @@ inline int int8_attn_workspace_bytes_impl(
                           ? ck_block_sparse_attention_workspace_bytes(
                                 batch, heads, seq_q, seq_k, head_dim, &ck_bytes)
                           : ck_attention_int8_workspace_bytes(
-                                batch, heads, heads, seq_q, seq_k, head_dim, &ck_bytes);
+                                batch, heads, heads, seq_q, seq_k, head_dim, 0, &ck_bytes);
     if (ck_rc == static_cast<int>(cudaSuccess)) {
         if (ck_bytes > total) {
             total = ck_bytes;
@@ -1083,7 +1083,7 @@ STRASSEN_EXPORT int attention_forward(
                     desc->batch, desc->heads, desc->heads, desc->seq_q, desc->seq_k,
                     desc->head_dim, desc->q_start_row,
                     desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
-                    desc->scale, stream);
+                    desc->scale, nullptr, 0, 0, stream);
                 if (ck_rc != static_cast<int>(cudaErrorNotSupported)) {
                     return ck_rc;
                 }
@@ -1223,7 +1223,7 @@ STRASSEN_EXPORT int attention_int8_mma(
             q, k, v, out, workspace, workspace_bytes,
             batch, heads, heads, seq_q, seq_k, head_dim, 0,
             q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
-            scale, stream);
+            scale, nullptr, 0, 0, stream);
         if (ck_rc != static_cast<int>(cudaErrorNotSupported)) {
             return ck_rc;
         }
