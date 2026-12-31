@@ -18,6 +18,7 @@ const MAX_FACTS_BYTES: usize = 64 << 10;
 pub(crate) struct Readiness {
     path: Option<PathBuf>,
     rental: bool,
+    arbiter_managed: bool,
     state: Mutex<State>,
     proved: Condvar,
 }
@@ -29,7 +30,13 @@ struct State {
 
 impl Readiness {
     /// `path` None keeps the facts in memory (development front doors).
-    pub(crate) fn open(path: Option<PathBuf>, rental: bool) -> io::Result<Arc<Self>> {
+    /// When `arbiter_managed` is `true` (`--gpu-arbiter-socket`), physical GPU reassignment across
+    /// park/wake restarts is expected and logged at INFO instead of WARN.
+    pub(crate) fn open(
+        path: Option<PathBuf>,
+        rental: bool,
+        arbiter_managed: bool,
+    ) -> io::Result<Arc<Self>> {
         let facts = match &path {
             Some(path) => match fs::read(path) {
                 Ok(raw) if !raw.is_empty() && raw.len() <= MAX_FACTS_BYTES => Some(raw),
@@ -39,7 +46,13 @@ impl Readiness {
             },
             None => None,
         };
-        Ok(Arc::new(Self { path, rental, state: Mutex::new(State { facts, proved: false }), proved: Condvar::new() }))
+        Ok(Arc::new(Self {
+            path,
+            rental,
+            arbiter_managed,
+            state: Mutex::new(State { facts, proved: false }),
+            proved: Condvar::new(),
+        }))
     }
 
     /// Persisted facts belong to a real machine, which measures its GPUs. Development front doors
@@ -58,7 +71,7 @@ impl Readiness {
     pub(crate) fn seal(&self, payload: Vec<u8>) -> io::Result<bool> {
         let mut state = self.state.lock().unwrap();
         if let Some(kept) = &state.facts {
-            if same_attestation(kept, &payload, !self.rental)? {
+            if same_attestation(kept, &payload, !self.rental, self.arbiter_managed)? {
                 state.proved = true;
                 self.proved.notify_all();
                 return Ok(false);
@@ -317,7 +330,12 @@ impl Measured<'_> {
 }
 
 /// The attested facts, as compared across a same-boot restart.
-fn same_attestation(before: &[u8], after: &[u8], refresh_local_gpu: bool) -> io::Result<bool> {
+fn same_attestation(
+    before: &[u8],
+    after: &[u8],
+    refresh_local_gpu: bool,
+    arbiter_managed: bool,
+) -> io::Result<bool> {
     fn facts(raw: &[u8]) -> io::Result<BTreeMap<&'static str, String>> {
         #[derive(serde::Deserialize)]
         struct Uuid {
@@ -343,8 +361,13 @@ fn same_attestation(before: &[u8], after: &[u8], refresh_local_gpu: bool) -> io:
     let after = facts(after).map_err(|_| invalid("current readiness facts are unreadable"))?;
     let same_gpus = before.get("gpus") == after.get("gpus");
     // A rental's facts are served as measured: a GPU lost since costs that GPU, and Status says so.
+    // Under `--gpu-arbiter-socket`, waking onto a different physical GPU is expected.
     if !same_gpus && !refresh_local_gpu {
-        tracing::warn!(target: crate::config::MACHINE, "this machine's GPUs differ from what this boot attested");
+        if arbiter_managed {
+            tracing::info!(target: crate::config::MACHINE, "this machine's GPUs differ from what this boot attested");
+        } else {
+            tracing::warn!(target: crate::config::MACHINE, "this machine's GPUs differ from what this boot attested");
+        }
     }
     let different: Vec<_> = before.iter().filter_map(|(key, value)|
         (after.get(key) != Some(value) && *key != "gpus").then_some(*key)).collect();

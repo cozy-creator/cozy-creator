@@ -2782,6 +2782,7 @@ mod tests {
             true,
             true,
             super::super::lifecycle::IDLE_GRACE_MS,
+            false,
         )
         .unwrap();
         let paths = Paths::new(&engine_dir, dir.path());
@@ -3196,6 +3197,7 @@ mod tests {
             true,
             true,
             super::super::lifecycle::IDLE_GRACE_MS,
+            false,
         )
         .unwrap();
         let paths = Paths::new(&engine_dir, dir.path());
