@@ -279,6 +279,20 @@ fn undo_brings_back_what_a_chat_wrote_over() {
     });
 }
 
+/// A piece of a box's words is changed and the rest stays, whatever stands there by now. Words that aren't there are told, with those that are.
+#[test]
+fn a_piece_of_the_words_is_changed_alone() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        chat.edits("shot_2", json!({"fields": {"prompt": "The fox sleeps. Bells ring."}})).await;
+        let piece = |old: &str, new: &str| ("write_box", json!({"name": "shot_2", "old": old, "new": new}));
+        let did = chat.does("A red fox, in snow, and no owl", &[piece("The fox", "The red fox"), ("write_box", json!({"name": "shot_2", "new": "Snow falls."})), piece("An owl", "")]).await;
+        assert_eq!(chat.field("shot_2", "prompt"), "The red fox sleeps. Bells ring. Snow falls.");
+        assert!(did[2].failed && did[2].output.contains("doesn't stand in shot_2. It says: The red fox sleeps."), "{}", did[2].output);
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// A write is taken as it's meant: its words at the top or among the settings, a model named by what it makes or nearly, a setting by its usual name, a
 /// name with other letters, and what's left out as usual. Only a model that isn't here is refused, with those that are.
 #[test]

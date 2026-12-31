@@ -146,11 +146,13 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "write_box",
-            description: "Makes a new box, or changes one. For a film use plan_timeline. Only what you give changes. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
+            description: "Makes a new box, or changes one. For a film use plan_timeline. Only what you give changes: for a small change of the words give `old` and `new`, and the rest stays as it is. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
             parameters: takes(
                 json!({
                     "name": name,
-                    "prompt": {"type": "string", "description": "What it shows, or a text's own words"},
+                    "prompt": {"type": "string", "description": "What it shows, or a text's own words, all of them"},
+                    "old": {"type": "string", "description": "To change only a piece of its words: that piece, just as it stands there"},
+                    "new": {"type": "string", "description": "What is to stand there instead. Without `old` it's added at the end"},
                     "kind": kinds,
                     "tool": {"type": "string", "description": "The model, only if the person names one"},
                     "fields": {"type": "object", "description": "Other settings by name, such as aspect_ratio"},
@@ -1107,7 +1109,10 @@ async fn usually<'a>(at: &At<'_>, args: &Args<'a>) -> Result<(Args<'a>, String),
     given.insert("name".into(), name.into());
     let text = given.remove(TEXT);
     let its_text = text.is_some();
-    let words = given.remove("prompt").or(text);
+    let (old, new) = (given.remove("old"), given.remove("new"));
+    let piece = new.as_ref().and_then(Value::as_str).filter(|_| !given.contains_key("prompt") && !its_text);
+    let piece = piece.map(|new| replaced(held.map(|held| words_of(&nodes::view(held, &read.lock, &at.project.folder)).to_owned()).unwrap_or_default(), old.as_ref().and_then(Value::as_str).unwrap_or_default(), new, named)).transpose()?;
+    let words = given.remove("prompt").or(text).or(piece.map(Value::from));
     let has = held.and_then(|held| held.get("tool")?.as_str()).map(str::trim).filter(|tool| !tool.is_empty()).map(str::to_owned);
     let kind = held.map(|held| nodes::view(held, &read.lock, &at.project.folder).kind.to_string()).or_else(|| given.get("kind")?.as_str().map(str::to_owned)).or(its_text.then(|| TEXT.to_owned()));
     let said = given.get("tool").and_then(Value::as_str).map(str::to_owned);
@@ -1156,6 +1161,16 @@ async fn usually<'a>(at: &At<'_>, args: &Args<'a>) -> Result<(Args<'a>, String),
     }
     let left_out = if left_out.is_empty() { String::new() } else { format!("\n{} has no setting {}, so that was left out.", tool.id, left_out.join(", ")) };
     Ok((args(given), left_out))
+}
+
+/// `now`, the words of box `name`, with `new` in place of `old`, or behind them if that's empty.
+fn replaced(now: String, old: &str, new: &str, name: &str) -> Result<String, Error> {
+    let (old, new) = (old.trim(), new.trim());
+    match old {
+        "" => Ok(format!("{} {new}", now.trim_end()).trim().to_owned()),
+        old if now.contains(old) => Ok(now.replacen(old, new, 1)),
+        _ => Err(wrong(format!("{old:?} doesn't stand in {name}. It says: {now}"))),
+    }
 }
 
 /// `write_box` of the project as `read`, which others may have changed by the time a tool is found and the write is worked out.
