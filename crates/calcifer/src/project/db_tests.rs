@@ -770,4 +770,94 @@ fn of_two_that_make_a_projects_secret_at_once_one_does() {
         each.into_iter().map(|one| one.join().unwrap()).collect()
     });
     assert_eq!(made.len(), 1);
+
+    // Another project's is never replaced, nor taken for none.
+    let mut conn = open(path).unwrap();
+    let kept = |conn: &Connection| meta(conn, "store_secret");
+    let before = kept(&conn);
+    let tx = conn.transaction().unwrap();
+    assert!(store_secret(&tx, "project-another").is_err() && make_store_secret(&tx, "project-another").is_err());
+    tx.commit().unwrap();
+    assert!(before.is_some() && kept(&conn) == before);
+    // Renamed, it keeps it. A copy, which gets another id, has its original's no more.
+    let id = identity(&conn).unwrap().0;
+    set_identity(&mut conn, path, &id, "renamed", None).unwrap();
+    assert_eq!(kept(&conn), before);
+    set_identity(&mut conn, path, "project-another", "copy", None).unwrap();
+    assert_eq!(kept(&conn), None);
+}
+
+/// `ROWS_FORM` changes with what a build reads in a document, or a later one would take rows for all there is that lack what it knows: here
+/// each kind of thing a project holds is read, with something unknown in each, a value and a draft changed twice at once, two takes of one number, and a
+/// deleted box with a take that's gone for good and one that can't be read.
+#[test]
+fn the_rows_form_is_what_a_document_reads_as() {
+    use automerge::{ActorId, AutoCommit, ObjId, ObjType, ROOT, ReadDoc as _};
+    fn put(doc: &mut AutoCommit, within: &ObjId, key: &str, value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                let made = doc.put_object(within, key, ObjType::Map).unwrap();
+                map.iter().for_each(|(key, value)| put(doc, &made, key, value));
+            }
+            serde_json::Value::Array(items) => {
+                let made = doc.put_object(within, key, ObjType::List).unwrap();
+                items.iter().enumerate().for_each(|(at, item)| doc.insert(&made, at, item.as_str().unwrap()).unwrap());
+            }
+            serde_json::Value::String(text) => doc.put(within, key, text.as_str()).unwrap(),
+            serde_json::Value::Bool(is) => doc.put(within, key, *is).unwrap(),
+            other => doc.put(within, key, other.as_i64().unwrap()).unwrap(),
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    super::super::newer_tests::full(temp.path());
+    super::super::newer_tests::new_everywhere(temp.path());
+    let path = temp.path().join(DB);
+    let conn = open(&path).unwrap();
+    let mut here = read_document(&conn, &path).unwrap().doc.with_actor(ActorId::from(&[1u8][..]));
+    let sha = |digit: &str| format!("sha256:{}", digit.repeat(64));
+    let assets = here.get(ROOT, "assets").unwrap().unwrap().1;
+    put(&mut here, &assets, "box-9", &serde_json::json!({
+        "present": true, "name": "mooring", "kind": "image", "deleted_ms": 5, "held": sha("7"), "held_media": [sha("8")], "purged_media": [sha("9")],
+        "versions": {
+            "take-7": {"original_number": 1, "files": {"still-1": sha("7")}, "execution_ms": 3},
+            "take-8": {"original_number": 2, "files": {"still-1": sha("9")}, "purged": true},
+            "take-9": {"original_number": 2, "files": ["in another shape"]},
+        },
+    }));
+    let within = |doc: &AutoCommit, path: &[&str]| path.iter().fold(ROOT, |held, key| doc.get(&held, *key).unwrap().unwrap().1);
+    let fields = within(&here, &["boxes", "box-1", "fields"]);
+    let draft = |number: i64| serde_json::json!({"number": number, "at_ms": 7, "tool": "painter/image", "fields": {"prompt": "A lamp at noon", "from_a_newer_cozy": true}});
+    put(&mut here, &fields, "drafts", &serde_json::json!({"open": "draft-2", "kept": {"draft-1": draft(3), "draft-2": draft(4)}}));
+    let mut there = here.fork().with_actor(ActorId::from(&[2u8][..]));
+    for (doc, tone) in [(&mut here, "warm"), (&mut there, "dim")] {
+        let (take, draft) = (within(doc, &["assets", "box-1", "versions", "take-2"]), within(doc, &["boxes", "box-1", "fields", "drafts", "kept", "draft-1", "fields"]));
+        doc.put(&fields, "tone-1", tone).unwrap();
+        doc.put(&take, "original_number", 1).unwrap();
+        doc.put(&draft, "prompt", tone).unwrap();
+    }
+    here.merge(&mut there).unwrap();
+    set_document(&conn, &mut here);
+    conn.execute("DELETE FROM meta WHERE key = ?1", [ROWS_AT]).unwrap();
+
+    let read = load(&conn, &path).unwrap();
+    assert!(!read.conflicts.is_empty() && read.lock.assets["lantern"].discarded[0].number == 2, "{:?}", read.conflicts);
+    let (deleted, mooring) = read.lock.assets.iter().find(|(_, held)| held.id == "box-9").unwrap();
+    assert!(deleted.contains(TOMBSTONE) && mooring.versions.len() == 1 && mooring.unread[0].number == 3, "{deleted}: {mooring:?}");
+    let tx = conn.unchecked_transaction().unwrap();
+    all_rows(&tx, &path, &read).unwrap();
+    // What can't be read isn't in a record.
+    let unread: Vec<_> = read.lock.assets.values().flat_map(|held| &held.unread).map(|take| (&take.id, take.number, take.discarded, &take.hashes)).collect();
+    assert!(unread.len() == 1, "all but take-9 can be read: {unread:?}");
+    let mut said = format!("{:?}\n{}\n{unread:?}\n", read.conflicts, json(&read.lock.assets));
+    for table in [HEAD, BOXES, FIELDS, CANVAS] {
+        let mut rows = tx.prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2")).unwrap();
+        said += &format!("{table} {:?}\n", rows.column_names().collect::<Vec<_>>());
+        let columns = rows.column_count();
+        for row in rows.query_map([], |row| (0..columns).map(|at| row.get::<_, Sql>(at)).collect::<rusqlite::Result<Vec<_>>>()).unwrap() {
+            said += &format!("{:?}\n", row.unwrap());
+        }
+    }
+    assert!(said.contains("draft-1"));
+    let form = &hex::encode(Sha256::digest(&said))[..16];
+    assert_eq!(ROWS_FORM, form, "what a document reads as has changed: write this into ROWS_FORM. It read:\n{said}");
 }

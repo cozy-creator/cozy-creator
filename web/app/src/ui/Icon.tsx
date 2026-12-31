@@ -20,6 +20,10 @@ const STROKES = {
   download: "M10 3v10M5.5 8.8L10 13.3l4.5-4.5M4 16.5h12",
   upload: "M10 13V3M5.5 7.2L10 2.7l4.5 4.5M4 16.5h12",
   package: "M10 2.8l6.5 3.4v7.6L10 17.2l-6.5-3.4V6.2zM3.5 6.2L10 9.6l6.5-3.4M10 9.6v7.6M6.8 4.5l6.5 3.4",
+  /** The assistant (Paul, 12-30): a talk, and the spark at its corner (`SPARK`). */
+  assistant: "M10.8 3H4.8A1.8 1.8 0 0 0 3 4.8v7a1.8 1.8 0 0 0 1.8 1.8h.7v3.3l3.8-3.3h5.9a1.8 1.8 0 0 0 1.8-1.8V10M6.2 7h3.4M6.2 9.9h6.3",
+  /** Send. */
+  up: "M10 16V4.5M5 9.2l5-5 5 5",
   undo: "M7.5 4.5L4 8l3.5 3.5M4 8h7.5a4.5 4.5 0 010 9H8",
   redo: "M12.5 4.5L16 8l-3.5 3.5M16 8H8.5a4.5 4.5 0 000 9H12",
   history: "M10 3.5a6.5 6.5 0 110 13 6.5 6.5 0 010-13zM10 6.5V10l2.5 1.6",
@@ -44,6 +48,11 @@ const STROKES = {
   volumeMute: "M3 7.8h3l4.2-3.3v11L6 12.2H3zM13 7.9l4.2 4.2M17.2 7.9l-4.2 4.2",
 } as const
 
+/** What of a drawn one is filled. */
+const SPARK: Partial<Record<string, string>> = {
+  assistant: "M15.7 .7Q16.28 3.72 19.3 4.3 16.28 4.88 15.7 7.9 15.12 4.88 12.1 4.3 15.12 3.72 15.7 .7z",
+}
+
 const FILLS = {
   /** What more can be done with it. */
   more: "M4 8.5a1.5 1.5 0 110 3 1.5 1.5 0 010-3zM10 8.5a1.5 1.5 0 110 3 1.5 1.5 0 010-3zM16 8.5a1.5 1.5 0 110 3 1.5 1.5 0 010-3z",
@@ -59,6 +68,7 @@ export function Icon({ name }: { name: IconName }) {
   return (
     <svg className="icon" data-icon={name} viewBox="0 0 20 20" width="14" height="14" aria-hidden="true" fill={stroke ? "none" : "currentColor"} stroke={stroke ? "currentColor" : "none"} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
       <path d={stroke ?? FILLS[name as keyof typeof FILLS]} />
+      {SPARK[name] && <path d={SPARK[name]} fill="currentColor" stroke="none" />}
     </svg>
   )
 }

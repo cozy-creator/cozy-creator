@@ -7,7 +7,7 @@
 //!   - `module.wasm` (immutable; verified `\0asm` magic, `<= 32 MiB`, SHA-256 == `<sha256>`)
 //!   - `packages/<org>/<name>/`: per-package metadata isolated even when multiple packages share
 //!     identical `module.wasm` bytes:
-//!     - `interface.json` (validated `cozy.package/1` JSON)
+//!     - `release.json` (its release: its list of files and its `cozy.package/1` manifest, `hub::release`)
 //!     - `manifest.json` (package metadata)
 //!     - `signature.json` (optional publisher signature document)
 //!
@@ -33,7 +33,7 @@ use api::{
         tool::{self, InstalledPackage, PackageSource, Tool, UninstalledPackage},
     },
     error::Error,
-    hub::cards::Card,
+    hub::{cards::{self, Card}, release::{Checked, Module, Release}},
     ids::Digest,
     interface::Interface,
     names::{ROOT, shown},
@@ -46,7 +46,7 @@ use sha2::{Digest as _, Sha256};
 
 /// Maximum permitted size of a single `.wasm` package module (32 MiB).
 pub(crate) const MAX_WASM_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum permitted size of `interface.json`, `manifest.json`, or `signature.json` (4 MiB).
+/// Maximum permitted size of `release.json`, `manifest.json`, or `signature.json` (4 MiB).
 const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 /// Standard WebAssembly binary magic header (`\0asm`).
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
@@ -56,9 +56,12 @@ pub(crate) const DEFAULT_WIT_VERSION: &str = "cozy:package@0.3.0";
 const INDEX_FILE: &str = "installed.json";
 const MODULE_FILE: &str = "module.wasm";
 const PACKAGES_SUBDIR: &str = "packages";
-const INTERFACE_FILE: &str = "interface.json";
+const RELEASE_FILE: &str = "release.json";
 const MANIFEST_FILE: &str = "manifest.json";
 const SIGNATURE_FILE: &str = "signature.json";
+
+/// Of a package that was installed before each one was checked, or whose files have changed since.
+const UNCHECKED: &str = "Cozy checks each package against its release before using it, and can't check this one. Install it again.";
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -103,9 +106,11 @@ pub(crate) struct InstalledWasm {
     pub size_bytes: u64,
     pub wit_version: String,
     pub wasm_path: PathBuf,
+    /// What it's sent as, and its digest.
+    pub release: Release,
+    pub digest: String,
     pub interface_doc: Value,
     pub interface: Interface,
-    pub signature: Option<Value>,
 }
 
 impl InstalledWasm {
@@ -116,9 +121,7 @@ impl InstalledWasm {
         Card::from_wasm(
             self.version.clone(),
             &self.summary,
-            &self.sha256,
-            &self.wit_version,
-            self.size_bytes,
+            &self.digest,
             self.interface_doc.clone(),
             interface,
         )
@@ -128,18 +131,7 @@ impl InstalledWasm {
     /// containing BOTH the card object and `module.wasm` for `CarriedObject` / `PUT /v1/objects`
     /// delivery to local or remote machines.
     pub(crate) fn stage_card(&self) -> Result<(String, Vec<StagedInput>), Error> {
-        let card_doc = serde_json::json!({
-            "interface": self.interface_doc,
-            "digest": format!("sha256:{}", self.sha256),
-            "wasm": {
-                "sha256": self.sha256,
-                "length": self.size_bytes,
-                "wit_version": self.wit_version,
-                "url": "",
-                "signature": self.signature,
-            }
-        });
-        let card_bytes = serde_json::to_vec(&card_doc)
+        let card_bytes = serde_json::to_vec(&self.release)
             .map_err(|e| Error::internal("wasm_card_encode", e.to_string()))?;
         // A project's own package is held with that project's files, and so is what it says of itself.
         let project = crate::private_io::current().filter(|_| self.package.starts_with("local/")).map(|project| project.storage);
@@ -215,30 +207,20 @@ impl InstalledWasm {
             sanitized_name
         };
         let package = format!("local/{pkg_name}");
-        let (interface_doc, interface) = match sibling_interface {
+        let doc = match sibling_interface {
             Some(path) => {
                 let mut doc = PackagesStore::read_local_interface(path)?;
                 default_weightless_wasm_accelerator(&mut doc);
-                let iface = validate_interface(&doc)?;
-                (doc, iface)
+                doc
             }
-            None => match describe_local_wasm(&bytes, &sha256, &pkg_name, size_bytes)? {
-                Some(doc) => {
-                    let iface = validate_interface(&doc)?;
-                    (doc, iface)
-                }
-                None => {
-                    let fn_name = requested_function
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("run");
-                    let doc =
-                        synthesize_local_wasm_interface(&pkg_name, fn_name, &sha256, size_bytes);
-                    let iface = validate_interface(&doc)?;
-                    (doc, iface)
-                }
-            },
+            None => describe_local_wasm(&bytes, &sha256, &pkg_name, size_bytes)?.unwrap_or_else(|| {
+                let fn_name = requested_function.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("run");
+                synthesize_local_wasm_interface(&pkg_name, fn_name, &sha256, size_bytes)
+            }),
         };
+        let release = Release::own(&doc, Some(&Module { sha256: sha256.clone(), length: size_bytes }));
+        let Checked { digest, interface: interface_doc, .. } = checked(&release, &package, "local", &sha256)?;
+        let interface = validate_interface(&interface_doc)?;
         Ok(Self {
             package,
             version: "local".to_owned(),
@@ -247,10 +229,21 @@ impl InstalledWasm {
             size_bytes,
             wit_version: DEFAULT_WIT_VERSION.to_owned(),
             wasm_path: wasm_path.to_path_buf(),
+            release,
+            digest,
             interface_doc,
             interface,
-            signature: None,
         })
+    }
+}
+
+/// What `release` of `package` says, held to its list of files, with `sha256` its module.
+fn checked(release: &Release, package: &str, version: &str, sha256: &str) -> Result<Checked, Error> {
+    let unfit = |why: &str| cards::unfit(&shown(package), version, why);
+    let checked = release.check("").map_err(|why| unfit(&why))?;
+    match &checked.module {
+        Some(module) if module.sha256 == sha256 => Ok(checked),
+        _ => Err(unfit("its module.wasm isn't the one in its list of files")),
     }
 }
 
@@ -479,8 +472,15 @@ impl PackagesStore {
         &self.root
     }
 
-    /// Validate and atomically install a `.wasm` package under `~/.cozy/packages/<sha256>/`.
+    /// Validate and atomically install one's own `.wasm` package under `~/.cozy/packages/<sha256>/`.
     pub(crate) fn install(&self, input: InstallInput) -> Result<InstalledPackage, Error> {
+        let sha256 = validate_wasm_bytes(&input.wasm_bytes, input.expected_sha256.as_deref())?;
+        let release = Release::own(&input.interface_doc, Some(&Module { sha256, length: input.wasm_bytes.len() as u64 }));
+        self.install_release(input, release)
+    }
+
+    /// The same for one as it was published, `release`.
+    pub(crate) fn install_release(&self, input: InstallInput, release: Release) -> Result<InstalledPackage, Error> {
         let package = validate_package_name(&input.package)?;
         if builtins::is_builtin(&package) {
             return Err(Error::conflict(
@@ -495,8 +495,9 @@ impl PackagesStore {
 
         let version = normalize_version(&input.version)?;
         let sha256 = validate_wasm_bytes(&input.wasm_bytes, input.expected_sha256.as_deref())?;
-        let interface = validate_interface(&input.interface_doc)?;
-        fits_this_cozy(&package, &version, &input.interface_doc)?;
+        let interface_doc = checked(&release, &package, &version, &sha256)?.interface;
+        let interface = validate_interface(&interface_doc)?;
+        fits_this_cozy(&package, &version, &interface_doc)?;
         let tools: Vec<String> = tool::tools_of(&package, &version, &interface, &input.summary)
             .into_iter()
             .map(|t| t.id)
@@ -511,9 +512,9 @@ impl PackagesStore {
             ));
         }
 
-        let interface_bytes = serde_json::to_vec_pretty(&input.interface_doc)
+        let release_bytes = serde_json::to_vec(&release)
             .map_err(|e| Error::internal("package_interface_encode", e.to_string()))?;
-        if interface_bytes.len() > MAX_META_BYTES {
+        if release_bytes.len() > MAX_META_BYTES {
             return Err(Error::validation(
                 "package_interface_too_large",
                 format!("package interface exceeds {} bytes", MAX_META_BYTES),
@@ -612,7 +613,7 @@ impl PackagesStore {
             self.write_package_metadata(
                 &blob_dir,
                 &package,
-                &interface_bytes,
+                &release_bytes,
                 &manifest_bytes,
                 signature_bytes.as_deref(),
             )?;
@@ -628,7 +629,7 @@ impl PackagesStore {
                 self.write_package_metadata(
                     &staging,
                     &package,
-                    &interface_bytes,
+                    &release_bytes,
                     &manifest_bytes,
                     signature_bytes.as_deref(),
                 )?;
@@ -726,6 +727,10 @@ impl PackagesStore {
         for record in index.packages.values() {
             if self.verify_entry_present(record) {
                 let mut held = record.to_installed_package();
+                if self.load(record).is_none() {
+                    held.tools.clear();
+                    held.summary = UNCHECKED.into();
+                }
                 if builtins::is_own(&record.package) {
                     held.tools.clear();
                     held.summary = "It doesn't run any more: its name belongs to a package of Cozy's own now. Install it under another name.".into();
@@ -806,7 +811,7 @@ impl PackagesStore {
     }
 
     /// Resolve a locally installed `.wasm` package (`~/.cozy/packages/<sha256>/`) with its verified
-    /// `module.wasm` path, `interface.json`, and optional `signature.json` for execution.
+    /// `module.wasm` path and its release for execution.
     pub(crate) fn resolve_installed(&self, package: &str) -> Option<InstalledWasm> {
         let canonical = validate_package_name(package).ok()?;
         let index = self.named().ok()?;
@@ -814,21 +819,9 @@ impl PackagesStore {
         if !self.verify_entry_present(record) {
             return None;
         }
-        let dir = self.blob_dir(&record.sha256).ok()?;
-        let meta_dir = self.package_meta_dir(&dir, &record.package).ok()?;
-        let wasm_path = dir.join(MODULE_FILE);
-        let iface_bytes =
-            read_bounded_nofollow(&meta_dir.join(INTERFACE_FILE), MAX_META_BYTES).ok()?;
-        let interface_doc: Value = serde_json::from_slice(&iface_bytes).ok()?;
+        let (release, Checked { digest, interface: interface_doc, .. }) = self.load(record)?;
         let interface = Interface::parse(&interface_doc).ok()?;
-        let sig_path = meta_dir.join(SIGNATURE_FILE);
-        let signature = if is_regular_nofollow(&sig_path) {
-            read_bounded_nofollow(&sig_path, MAX_META_BYTES)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-        } else {
-            None
-        };
+        let wasm_path = self.blob_dir(&record.sha256).ok()?.join(MODULE_FILE);
         let actual_size = fs::symlink_metadata(&wasm_path).ok()?.len();
         Some(InstalledWasm {
             package: record.package.clone(),
@@ -841,10 +834,25 @@ impl PackagesStore {
                 .clone()
                 .unwrap_or_else(|| DEFAULT_WIT_VERSION.to_owned()),
             wasm_path,
+            release,
+            digest,
             interface_doc,
             interface,
-            signature,
         })
+    }
+
+    /// `package` as it's installed here, if that's `release`. One's own is whatever version it's at.
+    pub(crate) fn installed_as(&self, package: &str, release: &str) -> Option<InstalledWasm> {
+        self.resolve_installed(package).filter(|installed| installed.version == release || self.own_version(package).is_some())
+    }
+
+    /// Why `package`, installed here, isn't used. None: it is, or it isn't installed.
+    pub(crate) fn refused(&self, package: &str) -> Option<Error> {
+        let canonical = validate_package_name(package).ok()?;
+        let index = self.named().ok()?;
+        let record = index.packages.get(&canonical)?;
+        (self.verify_entry_present(record) && self.load(record).is_none())
+            .then(|| Error::conflict("package_unchecked", format!("{}: {UNCHECKED}", shown(&canonical))).remedy("Install it again."))
     }
 
     /// Read a local `.wasm` file from `path` safely (never following symlinks, capped at 32 MiB).
@@ -952,7 +960,7 @@ impl PackagesStore {
         &self,
         blob_dir: &Path,
         canonical_package: &str,
-        interface_bytes: &[u8],
+        release_bytes: &[u8],
         manifest_bytes: &[u8],
         signature_bytes: Option<&[u8]>,
     ) -> Result<(), Error> {
@@ -970,7 +978,7 @@ impl PackagesStore {
         check_not_symlink(&pkgs_dir)?;
         check_not_symlink(&org_dir)?;
         check_not_symlink(&meta_dir)?;
-        write_atomic_file(&meta_dir.join(INTERFACE_FILE), interface_bytes)?;
+        write_atomic_file(&meta_dir.join(RELEASE_FILE), release_bytes)?;
         write_atomic_file(&meta_dir.join(MANIFEST_FILE), manifest_bytes)?;
         let sig_path = meta_dir.join(SIGNATURE_FILE);
         match signature_bytes {
@@ -1030,8 +1038,16 @@ impl PackagesStore {
             return false;
         }
         let module = dir.join(MODULE_FILE);
-        let iface = meta_dir.join(INTERFACE_FILE);
-        is_regular_nofollow(&module) && is_regular_nofollow(&iface)
+        is_regular_nofollow(&module) && is_regular_nofollow(&meta_dir.join(MANIFEST_FILE))
+    }
+
+    /// `record`'s release, if it's what its digest says and has this module.
+    fn load(&self, record: &InstalledRecord) -> Option<(Release, Checked)> {
+        let meta_dir = self.package_meta_dir(&self.blob_dir(&record.sha256).ok()?, &record.package).ok()?;
+        let bytes = read_bounded_nofollow(&meta_dir.join(RELEASE_FILE), MAX_META_BYTES).ok()?;
+        let release: Release = serde_json::from_slice(&bytes).ok()?;
+        let checked = checked(&release, &record.package, &record.version, &record.sha256).ok()?;
+        Some((release, checked))
     }
 
     fn load_interface(&self, record: &InstalledRecord) -> Option<Interface> {
@@ -1043,11 +1059,7 @@ impl PackagesStore {
             );
             return None;
         }
-        let dir = self.blob_dir(&record.sha256).ok()?;
-        let meta_dir = self.package_meta_dir(&dir, &record.package).ok()?;
-        let bytes = read_bounded_nofollow(&meta_dir.join(INTERFACE_FILE), MAX_META_BYTES).ok()?;
-        let doc: Value = serde_json::from_slice(&bytes).ok()?;
-        Interface::parse(&doc).ok()
+        Interface::parse(&self.load(record)?.1.interface).ok()
     }
 
     /// The installed packages that a name finds: one from before its name was a package of Cozy's own isn't any more.
@@ -1465,10 +1477,23 @@ mod tests {
 
         store.install(needs(">=0.1.0")).unwrap();
         assert_eq!(store.tools()[0].lacks_cozy, None);
+        let at = walkdir(store.root()).into_iter().find(|path| path.ends_with(RELEASE_FILE)).unwrap();
+        let written = fs::read_to_string(&at).unwrap();
+        let after = |text: String| {
+            fs::write(&at, text).unwrap();
+            PackagesStore::new(dir.path().join("packages"))
+        };
+        // Its manifest was changed, or it was installed before each package was checked: it's listed with why, and not used.
+        for text in [written.replace(">=0.1.0", ">=0.2.0"), "{}".into()] {
+            let store = after(text);
+            assert!(store.tools().is_empty() && store.resolve_installed("acme/lantern").is_none() && store.interface_of("acme/lantern").is_none());
+            assert_eq!(store.refused("acme/lantern").unwrap().code, "package_unchecked");
+            assert!(store.list_installed().unwrap().iter().any(|held| held.package == "acme/lantern" && held.summary == UNCHECKED && held.tools.is_empty()));
+        }
         // As after going back to an older cozy than the one it was installed with.
-        let interface = walkdir(store.root()).into_iter().find(|path| path.ends_with(INTERFACE_FILE)).unwrap();
-        fs::write(&interface, fs::read_to_string(&interface).unwrap().replace(">=0.1.0", ">=99.0.0")).unwrap();
-        let store = PackagesStore::new(dir.path().join("packages"));
+        let module = Module { sha256: compute_sha256(&sample_wasm()), length: sample_wasm().len() as u64 };
+        let store = after(serde_json::to_string(&Release::own(&needs(">=99.0.0").interface_doc, Some(&module))).unwrap());
+        assert!(store.refused("acme/lantern").is_none());
         assert_eq!(store.tools()[0].lacks_cozy.as_deref(), Some("Cozy 99.0.0 or newer"));
         assert!(store.resolve_installed("acme/lantern").is_some());
     }
@@ -1513,7 +1538,7 @@ mod tests {
         let blob_dir = store.root().join(&expected_sha);
         let meta_dir = blob_dir.join(PACKAGES_SUBDIR).join("acme").join("demo-filter");
         assert!(blob_dir.join(MODULE_FILE).is_file());
-        assert!(meta_dir.join(INTERFACE_FILE).is_file());
+        assert!(meta_dir.join(RELEASE_FILE).is_file());
         assert!(meta_dir.join(MANIFEST_FILE).is_file());
         assert!(meta_dir.join(SIGNATURE_FILE).is_file());
 
@@ -1612,6 +1637,23 @@ mod tests {
         let r2 = store.uninstall("acme", "beta").unwrap();
         assert!(r2.removed_blob);
         assert!(!store.root().join(&sha).exists());
+    }
+
+    #[test]
+    fn one_from_a_hub_serves_only_as_the_release_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PackagesStore::new(dir.path().join("packages"));
+        for (package, origin) in [("acme/from-a-hub", None), ("acme/my-own", Some("local".to_owned()))] {
+            let mut interface_doc = sample_interface();
+            interface_doc["package"] = package.into();
+            store.install(InstallInput {
+                package: package.into(), version: "0.2.0".into(), summary: String::new(), wasm_bytes: sample_wasm(), expected_sha256: None,
+                interface_doc, wit_version: None, signature: None, origin,
+            }).unwrap();
+        }
+        let serves = |package: &str, release: &str| store.installed_as(package, release).map(|installed| installed.version);
+        assert_eq!((serves("acme/from-a-hub", "0.2.0").as_deref(), serves("acme/from-a-hub", "0.1.0")), (Some("0.2.0"), None));
+        assert_eq!(serves("acme/my-own", "0.1.0").as_deref(), Some("0.2.0"));
     }
 
     #[test]

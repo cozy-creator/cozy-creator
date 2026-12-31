@@ -677,14 +677,9 @@ impl LocalDatasetCas {
         tmp.as_file()
             .sync_all()
             .map_err(|e| format!("sync CAS temp file: {e}"))?;
-        match tmp.persist_noclobber(&dest) {
-            Ok(_) => Ok(dest),
-            Err(e) if dest.is_file() => {
-                drop(e);
-                Ok(dest)
-            }
-            Err(e) => Err(format!("persist CAS blob {}: {}", dest.display(), e.error)),
-        }
+        platform::durable::put_once(tmp.into_temp_path(), &dest)
+            .map_err(|e| format!("persist CAS blob {}: {e}", dest.display()))?;
+        Ok(dest)
     }
 
     /// Reads and strictly validates a `cozy.dataset.tree/1` blob from local CAS (verifying its SHA-256).
@@ -1150,18 +1145,9 @@ async fn download_blob_to_cas(
         )));
     }
 
-    match tmp.persist_noclobber(&dest) {
-        Ok(_) => Ok(written),
-        Err(e) if dest.is_file() => {
-            drop(e);
-            Ok(written)
-        }
-        Err(e) => Err(Error::Call(format!(
-            "persist CAS blob {}: {}",
-            dest.display(),
-            e.error
-        ))),
-    }
+    platform::durable::put_once(tmp.into_temp_path(), &dest)
+        .map_err(|e| Error::Call(format!("persist CAS blob {}: {e}", dest.display())))?;
+    Ok(written)
 }
 
 /// Options controlling `push_directory`.

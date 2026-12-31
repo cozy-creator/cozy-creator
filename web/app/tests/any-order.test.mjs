@@ -213,6 +213,7 @@ const WRITES = {
   unpin: (client, write) => client.unpin("p", "hero", write),
   render: (client, write) => client.render("p", ["hero"], [], "key", {}, write),
   chatWork: (client, write) => client.chatWork("p", "hero", { say: "go_on", answer: "a", on: [] }, write),
+  tellAssistant: (client, write) => client.tellAssistant("p", { take: "t", text: "And then?" }, write),
   lineUp: (client, write) => client.lineUp("p", "chat", { take: "t", text: "And then?" }, write),
   changeMessage: (client, write) => client.changeMessage("p", "chat", "t", { text: "Then what?" }, write),
   sendDirectorMessage: (client, write) => client.sendDirectorMessage("p", "hero", { message: "Add a shot", on: [] }, write),

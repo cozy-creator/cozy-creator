@@ -356,7 +356,7 @@ async fn words_typed_in_a_field_taken_out_meanwhile_stay_whole() {
     }
 }
 
-/// Three computers change and rewrite one text, and sync in any order: at the end it's the same on all, no text has words of two that were written
+/// Three computers change and rewrite one text, and now and then another box, and sync in any order: at the end it's the same on all, no text has words of two that were written
 /// anew, and each that didn't stand is told of or in the history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_computers_rewrite_one_text_in_any_order() {
@@ -371,6 +371,7 @@ async fn three_computers_rewrite_one_text_in_any_order() {
         edit(&f.a, |_, written| {
             written.stamp_vocab();
             written.boxes[0].set("description", json!(first));
+            written.added("two", KLEIN, json!({"node_kind": "image", "prompt": "two"}).as_object().unwrap()).unwrap();
         });
         f.replicas().await;
         let c = f.home.path().join("C");
@@ -382,7 +383,7 @@ async fn three_computers_rewrite_one_text_in_any_order() {
             let at = dice.roll(3);
             let of = &computers[at];
             let is = field(of, "one", "description").as_str().unwrap().to_owned();
-            match dice.roll(5) {
+            match dice.roll(6) {
                 0 => {
                     saved.push(anew());
                     save(of, "one", json!({"description": saved.last()})).await;
@@ -393,6 +394,7 @@ async fn three_computers_rewrite_one_text_in_any_order() {
                     words.insert(dice.roll(words.len() + 1), format!("{text}w{}", 100 + step));
                     save(of, "one", json!({"description": words.join(" ")})).await;
                 }
+                2 => save(of, "two", json!({"prompt": format!("Gulls, {step}")})).await,
                 _ => drop(f.sync_open(&of.1, &of.0).await.unwrap()),
             }
             let now = field(of, "one", "description").as_str().unwrap().to_owned();
@@ -666,7 +668,8 @@ async fn the_first_drafts_of_two_computers_are_both_kept() {
 /// nobody wrote in it, or both took it out. The same for a box's only draft, and beside another one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_draft_taken_out_here_and_written_on_there_stays() {
-    for (b_first, beside, there) in [(false, false, "writes"), (true, false, "writes"), (false, true, "writes"), (true, true, "writes"), (false, true, "sets"), (false, false, ""), (true, true, ""), (false, true, "takes")] {
+    for (b_first, beside, there) in [(false, false, "writes"), (true, false, "writes"), (false, true, "writes"), (true, true, "writes"), (false, true, "sets"), (false, false, ""), (true, true, ""), (false, true, "takes"),
+        (false, true, "rewrites"), (true, false, "rewrites"), (false, true, "rewrites, writes")] {
         let f = Fixture::new().await;
         edit(&f.a, |_, written| written.boxes[0].set("prompt", json!(FOX)));
         f.replicas().await;
@@ -680,15 +683,149 @@ async fn a_draft_taken_out_here_and_written_on_there_stays() {
             "writes" => does(&b, "PATCH", "night", json!({"fields": {"prompt": "A lighthouse on a cliff at dawn, heavy rain, long exposure"}})).await,
             "sets" => does(&b, "PATCH", "night", json!({"fields": {"aspect_ratio": "3:2"}})).await,
             "takes" => does(&b, "DELETE", "night", Value::Null).await,
+            // What a machine wrote with it is nobody's words.
+            "rewrites" => does(&b, "PATCH", "night", json!({"fields": {"enhanced": {KLEIN: {"prompt": "A tall lighthouse, softly lit"}}}})).await,
+            "rewrites, writes" => does(&b, "PATCH", "night", json!({"fields": {"prompt": "A lighthouse on a cliff at dawn, heavy rain, long exposure", "enhanced": {KLEIN: {"prompt": "A tall lighthouse, softly lit"}}}})).await,
             _ => save(&b, "one", json!({"description": "The coast"})).await,
         }
         sync().await;
-        let night = match there { "writes" => Some("A lighthouse on a cliff at dawn, heavy rain, long exposure"), "sets" => Some(LIGHTHOUSE), _ => None };
+        let night = match there { "writes" | "rewrites, writes" => Some("A lighthouse on a cliff at dawn, heavy rain, long exposure"), "sets" => Some(LIGHTHOUSE), _ => None };
         let right: BTreeSet<(bool, String)> = night.into_iter().chain(beside.then_some(STORM)).map(|words| (false, words.to_owned())).collect();
         for of in [&a, &b] {
             let (drafts, says) = drafts_on(of);
             assert_eq!((drafts, &says[1]), (right.clone(), &json!(FOX)), "B first: {b_first}, beside another: {beside}, there: {there}");
         }
         if there == "sets" { assert_eq!(field(&b, "one", "drafts")["kept"]["night"]["fields"]["aspect_ratio"], "3:2"); }
+        if there == "rewrites, writes" { assert_eq!(field(&a, "one", "drafts")["kept"]["night"]["fields"]["enhanced"][KLEIN]["prompt"], "A tall lighthouse, softly lit"); }
+    }
+}
+
+/// A take of a draft that isn't open lands on one computer, and the draft goes there. The other has written on in it meanwhile: it stays, on both.
+/// If nobody did, it goes on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_written_on_elsewhere_stays_as_its_take_lands() {
+    use crate::project::{Folder, draft_takes};
+    for (b_first, wrote) in [(false, true), (true, true), (false, false)] {
+        let f = Fixture::new().await;
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        does(&a, "PUT", "night", picture(FOX, "1:1")).await;
+        for of in [&a, &b] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        let folder = Folder::at(&f.a);
+        let drafted = draft_takes::ask(&mut folder.written().unwrap(), &["one".to_owned()], "night").unwrap();
+        folder.act(|| draft_takes::landed(&folder, "one", "take-1", &drafted)).unwrap();
+        assert!(drafts_on(&a).0.is_empty());
+        if wrote { does(&b, "PATCH", "night", json!({"fields": {"aspect_ratio": "3:2"}})).await }
+        for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        let left: BTreeSet<(bool, String)> = wrote.then(|| (false, FOX.to_owned())).into_iter().collect();
+        assert_eq!([drafts_on(&a).0, drafts_on(&b).0], [left.clone(), left], "B first: {b_first}, wrote: {wrote}");
+    }
+}
+
+/// Two computers have the words that a third wrote in the box, and changed other boxes since. One more, that hasn't heard of any of it, opens a draft:
+/// those words become a draft on all, in whatever order the merge takes the three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_that_two_computers_have_stay_as_a_third_opens_a_draft() {
+    for round in 0..6 {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.boxes[0].set("prompt", json!(FOX));
+            for name in ["two", "three"] { written.added(name, KLEIN, json!({"node_kind": "image", "prompt": name}).as_object().unwrap()).unwrap(); }
+        });
+        f.replicas().await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        let (a, b, c) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await, calcifer(&f, "cc", &c).await);
+        save(&b, "one", json!({"prompt": LIGHTHOUSE})).await;
+        for of in [&b, &c] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        save(&b, "two", json!({"prompt": format!("Two brass lamps, {round}")})).await;
+        save(&c, "three", json!({"prompt": format!("Gulls over a grey sea, {round}")})).await;
+        for of in [&b, &c] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        does(&a, "PUT", "night", picture(STORM, "1:1")).await;
+        does(&a, "PATCH", "night", json!({"active": true})).await;
+        for of in [&a, &b, &c, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        for of in [&a, &b, &c] {
+            let (drafts, says) = drafts_on(of);
+            assert_eq!((drafts, &says[1]), ([(false, FOX.to_owned()), (false, LIGHTHOUSE.to_owned()), (true, STORM.to_owned())].into(), &json!(STORM)), "round {round}");
+        }
+    }
+}
+
+/// One computer opens a draft while the other takes out the only one it knows of: the first stays open, on both, and isn't there twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_just_opened_stays_open_as_another_computer_takes_out_its_last() {
+    for b_first in [false, true] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.boxes[0].set("prompt", json!(FOX)));
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        does(&a, "PUT", "noon", picture(STORM, "4:3")).await;
+        for of in [&a, &b] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        does(&a, "PUT", "night", picture(LIGHTHOUSE, "1:1")).await;
+        does(&a, "PATCH", "night", json!({"active": true})).await;
+        does(&b, "DELETE", "noon", Value::Null).await;
+        for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        for of in [&a, &b] {
+            assert_eq!(drafts_on(of), ([(false, FOX.to_owned()), (true, LIGHTHOUSE.to_owned())].into(), json!([KLEIN, LIGHTHOUSE, "1:1"])), "B first: {b_first}");
+        }
+    }
+}
+
+/// The open draft is a box's last, and one computer takes it out while the other writes on in it: it stays, open, with what was written. If nobody
+/// wrote, it goes, and the box says its words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_open_draft_stays_open_where_its_written_on() {
+    for (b_first, wrote) in [(false, true), (true, true), (false, false), (true, false)] {
+        let f = Fixture::new().await;
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        does(&a, "PUT", "night", picture(FOX, "1:1")).await;
+        does(&a, "PATCH", "night", json!({"active": true})).await;
+        for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        for draft in names::opened(&a.1).written.get("one").unwrap().get("drafts").unwrap()["kept"].as_object().unwrap().keys().filter(|id| *id != "night") { does(&a, "DELETE", draft, Value::Null).await; }
+        for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        does(&b, "DELETE", "night", Value::Null).await;
+        if wrote { save(&a, "one", json!({"prompt": "a red fox in the snow at dawn, soft light, seen from above"})).await } else { save(&a, "one", json!({"description": "The coast"})).await }
+        for of in if b_first { [&b, &a, &b] } else { [&a, &b, &a] } { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        let right = match wrote {
+            true => ([(true, "a red fox in the snow at dawn, soft light, seen from above".to_owned())].into(), json!([KLEIN, "a red fox in the snow at dawn, soft light, seen from above", "1:1"])),
+            false => (BTreeSet::new(), json!([KLEIN, FOX, "1:1"])),
+        };
+        assert_eq!([drafts_on(&a), drafts_on(&b)], [right.clone(), right], "B first: {b_first}, wrote: {wrote}");
+    }
+}
+
+/// Two computers wrote one text apart, and each has only seen its own; a third has both, and has written on since. The one that still has the first text
+/// takes the last, in whatever order the merge takes the three: with none, and with a draft opened by the third.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_written_last_stands_over_what_two_sides_settled_before() {
+    for (round, opens) in (0..8).map(|round| (round, round % 2 == 1)) {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.boxes[0].set("prompt", json!(FOX));
+            written.added("two", KLEIN, json!({"node_kind": "image", "prompt": "two"}).as_object().unwrap()).unwrap();
+        });
+        f.replicas().await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        let (a, b, c) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await, calcifer(&f, "cc", &c).await);
+        save(&a, "one", json!({"prompt": LIGHTHOUSE})).await;
+        save(&b, "one", json!({"prompt": STORM})).await;
+        for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        // B goes on in another box, which A gets beside its own next words.
+        save(&b, "two", json!({"prompt": format!("Gulls, {round}")})).await;
+        let last = "two brass lamps on a long workbench";
+        if opens {
+            does(&a, "PUT", "night", picture(last, "1:1")).await;
+            does(&a, "PATCH", "night", json!({"active": true})).await;
+        } else {
+            save(&a, "one", json!({"prompt": last})).await;
+        }
+        save(&c, "two", json!({"aspect_ratio": "3:2"})).await;
+        for of in [&b, &a, &c, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+        for of in [&a, &b, &c] {
+            let (drafts, says) = drafts_on(of);
+            assert_eq!((says[1].as_str(), drafts.iter().any(|(open, _)| *open)), (Some(last), opens), "round {round}: {drafts:?}");
+        }
     }
 }

@@ -247,6 +247,31 @@ impl User<'_> {
         self.runner.run_ok("a picture on the rental", &[&["run", &function, &given, "--file", &file, "--on", self.on, "--json"], more].concat(), &self.folder).map(drop)
     }
 
+    /// A package that calls another, which this computer installed: it comes to the rental with the run, as there's no Hub to ask.
+    async fn has_one_that_calls(&self) -> Result<(), JourneyError> {
+        self.package_with(include_str!("echo.wat"), &[("answer", "input", "str")], "[functions.tool]\nlabel = \"Answer\"\nnamed = \"answer\"\n")?;
+        let called = format!("journeys/answer-{}", self.package);
+        let module = self.folder.join(format!("answer-{}/module.wasm", self.package));
+        let (at, token) = calcifer(self.runner)?;
+        let asked = http_client()?.post(format!("{at}/v1/packages/install")).bearer_auth(&token).json(&json!({"package": called, "path": module}));
+        let answer = asked.send().await.map_err(|e| failed(e.to_string()))?;
+        if !answer.status().is_success() {
+            return Err(failed(format!("installing {called}: {}", answer.text().await.unwrap_or_default())));
+        }
+        let target = format!("{called}/answer");
+        let module = include_str!("asks.wat").replace("@LENGTH@", &target.len().to_string()).replace("@TARGET@", &target);
+        self.package_with(&module, &[("asks", "input", "str")], &format!("[[calls]]\npackage = \"{called}\"\nfunction = \"answer\"\n"))
+    }
+
+    fn calls(&self, words: &str) -> Result<(), JourneyError> {
+        let said = format!("{} {words}", self.marker);
+        let run = self.cozy(&["run", &format!("./asks-{}/asks", self.package), &format!("input={said}"), "--on", self.on])?;
+        match run["run"]["result"].to_string().contains(&said) {
+            true => Ok(()),
+            false => Err(failed(format!("the package that was called didn't answer: {run}"))),
+        }
+    }
+
     /// A preview of a run on the rental comes as a page asks for it, and is this project's.
     pub(super) async fn previewed(&self) -> Result<(), JourneyError> {
         self.package(include_str!("draw.wat"), &[("draw", "input", "str")])?;
@@ -365,6 +390,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         if sent < size { return Err(failed(format!("{sent} B went to the rental for a file of {size} B: the count is wrong"))); }
         std::fs::copy(&file, to.join("given.png"))?;
         user.previewed().await?;
+        user.has_one_that_calls().await?;
+        user.calls("asked")?;
         began.push(json!({"file": size, "sent": sent, "preview": true}));
     }
 
@@ -440,11 +467,19 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     turn(config)?;
     way.becomes(Is::Cut);
     rental.kill();
+    // It starts after a long pause on another host, with all of its folders: it had let itself go as nobody used it, and had another card.
+    let (state, facts) = (at.join("root/var/lib/cozy/machine/idle.json"), at.join("root/run/cozy/bootstrap/readiness.json"));
+    std::fs::write(&state, json!({"idle_since_ms": 1, "last_job_ended_ms": 1, "released": true}).to_string())?;
+    let mut said: Value = serde_json::from_slice(&std::fs::read(&facts)?).map_err(|e| failed(format!("{}: {e}", facts.display())))?;
+    *said.pointer_mut("/runtime_gpus/0/device_uuid").ok_or_else(|| failed("no card in the readiness facts"))? = "GPU-of-another-host".into();
+    std::fs::remove_file(&facts)?;
+    std::fs::write(&facts, said.to_string())?;
     rental.start()?;
     // Seen by the second computer, so that what it says of them from now on is of this engine.
     within(Duration::from_secs(120), "the rental, started anew", || Ok(closed()? == all))?;
     way.becomes(Is::Open);
     let mut uses = vec![opens()?];
+    if std::fs::read_to_string(&facts)?.contains("GPU-of-another-host") { return Err(failed("it goes on naming the card it had before")); }
     // A package's picture is made at once, so without a card there's no line.
     let line: Vec<_> = (0..if has_card() { 4 } else { 0 }).map(|n| {
         let user = &users[n % users.len()];
@@ -500,12 +535,47 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         user.makes(&file, "rgba", &["-o", &out(user, "rgba").to_string_lossy()])?;
         let (size, sent) = (std::fs::metadata(&file)?.len(), way.sent() - before);
         if sent > size / 4 { return Err(failed(format!("{sent} B went to the rental again for a file of {size} B it had"))); }
+        // Neither package is there any more: both come from what the project kept, or with the run.
+        user.calls("asked again")?;
         again.push(json!({"file": size, "sent": sent}));
     }
     clean("after a new start")?;
 
-    // An ordinary project's own packages are among the rental's, as every machine keeps them.
-    let packages = scan_dir_for_plaintext(&at, users[0].package.as_bytes())?.len();
+    // Nobody uses it for long, and no Hub answers: it leaves by itself, and what the projects have there stays. The computer that's
+    // connected takes that for sleep, not for the rental's end, so its next runs go there.
+    rental.kill();
+    let settings = std::fs::read_to_string(at.join(".cozy/config.toml"))?;
+    std::fs::write(at.join(".cozy/config.toml"), format!("dev = true\n{settings}idle_seconds = 20\n"))?;
+    rental.start()?;
+    let leaves_after = within(Duration::from_secs(180), "the end of a rental that nobody uses", || Ok(match &mut rental.engine {
+        Some(engine) => engine.try_wait()?.is_some(),
+        None => true,
+    }))?;
+    std::fs::write(at.join(".cozy/config.toml"), settings)?;
+    way.becomes(Is::Cut);
+    rental.kill();
+    rental.start()?;
+    within(Duration::from_secs(120), "the rental after it left", || Ok(closed()? == all))?;
+    way.becomes(Is::Open);
+    for user in &users {
+        turn(config)?;
+        let (file, before) = (user.folder.join(format!("{}.png", user.marker)), way.sent());
+        user.makes(&file, "white", &["-o", &out(user, "left").to_string_lossy()])?;
+        let (size, sent) = (std::fs::metadata(&file)?.len(), way.sent() - before);
+        if sent > size / 4 { return Err(failed(format!("{sent} B went to the rental for a file of {size} B it had before it left"))); }
+    }
+    clean("after it left by itself")?;
+
+    // Nothing that it runs lies in its folders: not even an ordinary project's own package, though it ran here.
+    let packages = scan_dir_for_plaintext(&at, users[0].package.as_bytes())?;
+    let mut folders = vec![at.clone()];
+    while let Some(folder) = folders.pop() {
+        for path in std::fs::read_dir(&folder)?.flatten().map(|entry| entry.path()).filter(|path| path.is_dir() && !path.is_symlink()) {
+            if path.ends_with("generations") || ["kernels", "home", "jit"].iter().any(|made| path.ends_with(Path::new("gpu").join(made))) { return Err(failed(format!("what it runs lies in {}", path.display()))); }
+            folders.push(path);
+        }
+    }
+    if !packages.is_empty() { return Err(failed(format!("an ordinary project's package lies in {packages:#?}"))); }
 
     // Another machine in its place is refused.
     let sent = way.sent();
@@ -527,7 +597,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     plain.mark_succeeded();
     Ok(json!({
         "card": its_card, "volume_runs_programs": runs_programs, "searched": searched, "first": began, "after_a_new_start": again, "projects": all, "line": line.len(), "uses_until_open": uses, "unfinished_at_the_cut": before,
-        "began_while_cut_off": meanwhile, "began_afterwards": afterwards, "closed_after_a_cut_s": closes_after_a_cut, "closed_after_silence_s": closes_after_silence,
-        "sent_to_another_machine": way.sent() - sent, "files_with_the_ordinary_projects_package": packages,
+        "began_while_cut_off": meanwhile, "began_afterwards": afterwards, "closed_after_a_cut_s": closes_after_a_cut, "closed_after_silence_s": closes_after_silence, "left_unused_after_s": leaves_after,
+        "sent_to_another_machine": way.sent() - sent,
     }))
 }

@@ -234,7 +234,7 @@ pub mod path {
     pub const OUTPUTS_SAVED: &str = "/v1/outputs/saved";
     /// `POST`: unlocks or initializes an encrypted worker vault scope (`project:<opaque_id>` or `scratch:<opaque_id>`).
     pub const VAULT_SCOPE_UNLOCK: &str = "/v1/vault-scopes/{scope}/unlock";
-    /// `POST`: locks an encrypted worker vault scope, flushing `journal.czvb1`, dropping SQLite, and zeroizing RAM keys.
+    /// `POST`: locks an encrypted worker vault scope, flushing `journal.sealed`, dropping SQLite, and zeroizing RAM keys.
     pub const VAULT_SCOPE_LOCK: &str = "/v1/vault-scopes/{scope}/lock";
     /// `GET` with `Range` and `If-Match`; `?index=&member=`.
     pub const OUTPUT: &str = "/v1/runs/{id}/outputs/{output}";
@@ -879,6 +879,11 @@ pub struct RunSpec {
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
+    /// The releases that its package's manifest lists as called, and those that they list in turn, as the caller knows them: with their
+    /// digests, and their cards where it holds them. A call that names no digest takes the one here, and one that names no release the first of
+    /// its package: those that some call names without a release stand first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Release>,
 }
 
 /// The caller's provider tokens, for models a run makes from a provider source.
@@ -909,10 +914,9 @@ pub struct Release {
     /// keeps (xs-196). Empty: none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub digest: String,
-    /// The release's install card from its controller, which holds it (cl-1127): `sha256:<hex>` of a JSON object written with `PUT
-    /// /v1/objects`, `{interface, python, pyproject, lock, wheels: [{url, sha256, name, length}], digest}`, each wheel (and each its
-    /// lock takes from a Hub index) written too. The machine installs from it and reads nothing of the release at its Hub. Empty:
-    /// it reads the Hub's install plan.
+    /// The release's install card from its controller, which holds it (cl-1127): `sha256:<hex>` of a `hub::release::Release` as JSON, written
+    /// with `PUT /v1/objects`, its `module.wasm` too. The machine checks it, installs from it and reads nothing of the release at its Hub.
+    /// Empty: it reads the Hub's install plan.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub card: String,
 }

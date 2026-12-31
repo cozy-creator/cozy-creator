@@ -3083,6 +3083,7 @@ mod tests {
             api::config::EncryptObjects::Ephemeral,
             false,
             crate::sealed_vault::no_swap,
+            false,
         )
         .unwrap();
         let engine = service.engine.clone();

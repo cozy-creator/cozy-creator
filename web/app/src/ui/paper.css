@@ -29,6 +29,7 @@
     box-shadow: none;
   }
   .tb,
+  .brand[data-assistant],
   .mtabs,
   .zoom {
     background: none;

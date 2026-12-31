@@ -166,6 +166,15 @@ next?: Array<string>,
 board: Board, };
 
 /**
+ * A take asked of one of a box's drafts (`project::Runs::draft`), as its run keeps it.
+ */
+export type AskedDraft = { box_id: string, draft: string,
+/**
+ * What the draft said, for when it's gone by then: another take of it is there, or somebody deleted it.
+ */
+with: With, };
+
+/**
  * How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).
  */
 export type AskedPrompt = {
@@ -196,7 +205,11 @@ shot?: string | null,
 /**
  * The box it makes a take of with another tool than that box's own: asked again there, with the same.
  */
-with?: AskedWith | null, };
+with?: AskedWith | null,
+/**
+ * The draft of a box that it makes a take of: asked again there, of the same.
+ */
+draft?: AskedDraft | null, };
 
 /**
  * A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.
@@ -416,7 +429,11 @@ enhancing?: EnhancingNow | null,
 /**
  * Its chat with Qwen4 about its timeline, once somebody has written there.
  */
-director?: DirectorNow | null, };
+director?: DirectorNow | null,
+/**
+ * The project's conversation with its assistant, which the canvas doesn't show.
+ */
+assistant?: boolean, };
 
 /**
  * What `DELETE /v1/projects/{id}/assets/{name}` took, and where its box sat: undo puts it back, its versions with it.
@@ -498,6 +515,41 @@ seq: number,
  * These boxes are at least as new as this event; what a later one says of them is newer.
  */
 covered?: ProjectEventCursor | null, };
+
+/**
+ * `GET /v1/projects/{id}/assistant`.
+ */
+export type AssistantNow = {
+/**
+ * Its box, once somebody has written to it: the row marked `assistant`.
+ */
+name?: string | null, tool: string,
+/**
+ * What a person calls it: `Qwen4`.
+ */
+title: string,
+/**
+ * Why it can't answer now, and what helps. A message sent all the same waits in line until it can.
+ */
+cannot?: ErrorBody | null, };
+
+/**
+ * `POST /v1/projects/{id}/assistant`: a message to the project's assistant, answered with all that wait in line (`MessageNow`). It goes on from
+ * the end of the one conversation there is, once what's before it is done.
+ */
+export type AssistantSay = {
+/**
+ * The id its asker makes for the take that will answer it (`Runs::takes`).
+ */
+take: string, text: string,
+/**
+ * What of it was pasted, as `Runs::pasted`.
+ */
+pasted?: Array<[number, number]>, at?: LookedAt | null,
+/**
+ * The machines that may answer it, as `Runs::on`. It rents none.
+ */
+on: Array<On>, };
 
 /**
  * A booting rental's acquisition attempt: the first is 1. `state` is the Hub's: obligated or
@@ -751,7 +803,7 @@ did?: string,
 /**
  * It did nothing: `did` says so.
  */
-failed?: boolean, };
+failed?: boolean, made?: Array<Made>, };
 
 /**
  * `GET /v1/projects/{id}/canvas`: each element's row, by name. A name with no row isn't listed, and the page places it.
@@ -1131,7 +1183,11 @@ at_ms: number, active: boolean,
 /**
  * The assistant's answer that wrote it. None: a person did.
  */
-from?: string | null, tool: string | null, fields: { [key in string]: JsonValue }, };
+from?: string | null,
+/**
+ * The take that was made of it (`Runs::draft`), as long as it says no more than that. Calcifer's to say.
+ */
+made?: string | null, tool: string | null, fields: { [key in string]: JsonValue }, };
 
 /**
  * `PATCH /v1/projects/{id}/assets/{name}/drafts/{draft}`: what it names of this draft, open or not, as `AssetPatch` does of a box.
@@ -1870,7 +1926,11 @@ name: string, path: string, used_at_ms: number,
 /**
  * Its runs are being made, or asked and not yet sent.
  */
-busy?: boolean, };
+busy?: boolean,
+/**
+ * Its folder can't be seen now: its drive is away, or may not be read. It's listed until it's back or taken off the list.
+ */
+away?: boolean, };
 
 /**
  * One of them: its path in the project, what it is, and the run that made it.
@@ -1943,6 +2003,27 @@ export type LocalCode = { tree: Digest,
  * The package's folder or `.wasm` module in the tree, `/`-separated; empty: the tree itself.
  */
 at?: string, };
+
+/**
+ * What a person was looking at as they wrote to the assistant, all of it by id.
+ */
+export type LookedAt = {
+/**
+ * The box in sight. None: the canvas, or one of a kind of its own.
+ */
+box?: string | null,
+/**
+ * A take of it, or a draft.
+ */
+take?: string | null,
+/**
+ * From 0.
+ */
+segment?: number | null,
+/**
+ * Boxes chosen on the canvas.
+ */
+selected?: Array<string>, };
 
 /**
  * One machine as Calcifer knows it: its kind, state, address, rental, latest status and runs.
@@ -2304,6 +2385,23 @@ gpu_memory_limit?: number | null,
 mode?: MachineMode | null, };
 
 /**
+ * A box that a chat's call made or changed, or rendered.
+ */
+export type Made = {
+/**
+ * Its id, which a rename leaves.
+ */
+box: string,
+/**
+ * What it was called then.
+ */
+name: string,
+/**
+ * The takes it started, by id.
+ */
+takes?: Array<string>, };
+
+/**
  * The file people mean by a version, and what is measured of it so far.
  */
 export type MainFile = {
@@ -2412,6 +2510,10 @@ cut?: boolean,
  * The turn it goes on from: an answer's id, there or under way, or the take of the message before it.
  */
 after?: string | null,
+/**
+ * What its person was looking at.
+ */
+at?: LookedAt | null,
 /**
  * It isn't asked until a person says so (`MessageChange::send`): what it waited for was stopped or failed, or the project was locked.
  */
@@ -3349,12 +3451,20 @@ export type ProjectView = { viewport: ProjectViewport | null, selection: Array<s
 /**
  * The takes that cards show in place of the one that stands, as a person looked at them last, by id.
  */
-viewed: Array<string>, };
+viewed: Array<string>,
+/**
+ * The chat with the assistant is shut in this project. A new project says that it's open; none, one from before there was a chat: it's shut.
+ */
+assistant_shut?: boolean | null,
+/**
+ * The assistant's takes that a person stopped and then asked for after all: each with the take they got.
+ */
+retaken?: { [key in string]: string }, };
 
 /**
  * Supplied view fields replace the corresponding saved fields.
  */
-export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, viewed?: Array<string> | null, };
+export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, viewed?: Array<string> | null, assistant_shut?: boolean | null, retaken?: { [key in string]: string } | null, };
 
 /**
  * A canvas position and zoom level.
@@ -3412,7 +3522,11 @@ pasted?: Array<[number, number]>,
 /**
  * What the calls of the answer it goes on from returned.
  */
-returned?: Array<Returned>, };
+returned?: Array<Returned>,
+/**
+ * What its person was looking at.
+ */
+at?: LookedAt | null, };
 
 /**
  * One thing a project has to do: running, with its run's number once it has one, else queued.
@@ -4200,7 +4314,12 @@ no_enhance?: boolean,
 /**
  * Made with this tool and these fields in place of all the box's own, which stay as they are: one box's.
  */
-with?: With | null, };
+with?: With | null,
+/**
+ * One box's draft, by its id: its takes are made of this one, whichever is open. Once one of them has landed and none is on its way, the draft is
+ * gone, unless it was changed since. An open one goes when it's left.
+ */
+draft?: string | null, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -4230,6 +4349,10 @@ use_ssh: boolean,
  * Global prompt enhancement mode (`"qwen4"`, `"official"`, or `"off"`).
  */
 prompt_enhancer: string,
+/**
+ * The model that answers in every project's one conversation (`"qwen4"`).
+ */
+assistant: string,
 /**
  * Full list of effective configuration keys known to this build (`cozy config`).
  */
@@ -4467,6 +4590,10 @@ character_look?: string | null,
  * What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
  */
 with?: With | null,
+/**
+ * The draft it's made of (`Runs::draft`), which stays while it's on its way.
+ */
+draft?: string | null,
 /**
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */

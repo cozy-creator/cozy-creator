@@ -401,6 +401,7 @@ impl InProcessHost {
                 encrypt_objects,
                 false,
                 crate::sealed_vault::swap,
+                false,
             )?;
             service.configure_store_writer(store_writer.clone());
             let mut service_guard = ServiceGuard(Some(service.clone()));
@@ -1299,10 +1300,9 @@ impl InProcessMachine {
         Ok(())
     }
 
-    /// As it starts: forgets the encrypted projects of which `gone` says that no folder holds them any more. This machine's journal
-    /// doesn't say where they were.
+    /// As it starts: forgets the projects of which `gone` says that no folder holds them any more.
     pub fn forget_gone(&self, gone: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
-        if let Ok(live) = self.live() { live.runs.service.engine.forget_gone_projects(Some(gone)); }
+        if let Ok(live) = self.live() { live.runs.service.engine.forget_gone_projects(gone); }
     }
 
     /// `waited_for` says what the renders waiting for this machine read, whenever an old model may go for another (`reclaim::share`).
@@ -2397,6 +2397,7 @@ impl SealedVaultWorkerServer {
             encrypt_objects,
             false,
             crate::sealed_vault::no_swap,
+            false,
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
         if let (Some(_), Some(vault)) = (&own, service.engine.sealed_vault()) {
@@ -3235,8 +3236,8 @@ mod tests {
         let sha = tensorfs::sha256::hex_digest(&wasm);
         let interface = serde_json::json!({"format": "cozy.package/1", "package": format!("{MARK}/package"), "release": "0.1.0", "module": {"sha256": sha, "length": wasm.len(), "world": "cozy:package@0.3.0"}, "functions": [{"name": MARK, "accelerator": false,
             "request": {"fields": [{"name": "prompt", "type": "str"}, {"name": MARK, "type": "str"}]}, "result": {"fields": []}, "models": [], "calls": [{"function": format!("{MARK}/package/{MARK}"), "needs": "request.nowhere == 1"}]}]});
-        let card = serde_json::json!({"interface": interface, "digest": format!("sha256:{sha}"), "wasm": {"sha256": sha, "length": wasm.len(), "wit_version": "cozy:package@0.3.0", "url": ""}});
-        let card = serde_json::to_vec(&card).unwrap();
+        let module = ::api::hub::release::Module { sha256: sha, length: wasm.len() as u64 };
+        let card = serde_json::to_vec(&::api::hub::release::Release::own(&interface, Some(&module))).unwrap();
         let mut objects = vec![];
         for bytes in [wasm, card] {
             let (digest, path) = (format!("sha256:{}", tensorfs::sha256::hex_digest(&bytes)), dir.path().join(format!("object-{}", objects.len())));
@@ -3738,12 +3739,8 @@ mod tests {
                 "models": []
             }]
         });
-        let card = serde_json::to_vec(&serde_json::json!({
-            "interface": iface,
-            "digest": format!("sha256:{sha}"),
-            "wasm": { "sha256": sha, "length": wasm.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
-        }))
-        .unwrap();
+        let module = ::api::hub::release::Module { sha256: sha.clone(), length: wasm.len() as u64 };
+        let card = serde_json::to_vec(&::api::hub::release::Release::own(&iface, Some(&module))).unwrap();
         let card_digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&card));
         (format!("sha256:{sha}"), wasm, card_digest, card)
     }

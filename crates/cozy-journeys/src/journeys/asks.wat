@@ -1,0 +1,37 @@
+;; Hands its request to another package's function, `@TARGET@`, and that one's answer back.
+(component
+  (import "cozy:package/host@0.3.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+    (export "artifact" (type $artifact (sub resource)))
+    (type $spec_t (record (field "target" string) (field "input-json" string) (field "memo-key" (option string))))
+    (export "call-spec" (type $spec (eq $spec_t)))
+    (type $out_t (record (field "result-json" string) (field "artifacts" (list (own $artifact)))))
+    (export "call-output" (type $out (eq $out_t)))
+    (export "call" (func (param "spec" $spec) (result (result $out (error $err)))))))
+  (alias export $host "error" (type $error))
+  (alias export $host "call" (func $call))
+  (core module $memory
+    (memory (export "memory") 4)
+    (global $next (mut i32) (i32.const 1024))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $at i32)
+      (local.set $at (global.get $next))
+      (global.set $next (i32.and (i32.add (i32.add (local.get $at) (local.get 3)) (i32.const 7)) (i32.const -8)))
+      (local.get $at)))
+  (core instance $mem (instantiate $memory))
+  (alias core export $mem "memory" (core memory $m))
+  (alias core export $mem "realloc" (core func $realloc))
+  (core func $call_core (canon lower (func $call) (memory $m) (realloc $realloc)))
+  (core module $code
+    (import "mem" "memory" (memory 1))
+    (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 256) "@TARGET@")
+    ;; What a call answers begins as what `invoke` does: whether it failed, then the words, or the error.
+    (func (export "invoke") (param $name i32) (param $name_len i32) (param $request i32) (param $request_len i32) (result i32)
+      (call $call (i32.const 256) (i32.const @LENGTH@) (local.get $request) (local.get $request_len) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 512))
+      (i32.const 512)))
+  (core instance $host_core (export "call" (func $call_core)))
+  (core instance $run (instantiate $code (with "mem" (instance $mem)) (with "host" (instance $host_core))))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $error)))
+    (canon lift (core func $run "invoke") (memory $m) (realloc $realloc))))

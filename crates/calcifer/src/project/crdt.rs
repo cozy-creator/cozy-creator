@@ -1098,7 +1098,7 @@ impl Document {
         written_of(&self.projection)
     }
 
-    pub(super) fn into_stored(self) -> Result<Stored, Error> {
+    pub(super) fn into_stored(self: Arc<Self>) -> Result<Stored, Error> {
         let written = written_of(&self.projection);
         let mut canvas = BTreeMap::new();
         for (_, record) in record_entries(&self.projection, "canvas").filter(|(_, record)| present(record)) {
@@ -1108,7 +1108,7 @@ impl Document {
         Ok(Stored {
             written: Arc::new(written),
             canvas: Arc::new(canvas),
-            crdt: Some(Arc::new(self)),
+            crdt: Some(self),
             ..Default::default()
         })
     }

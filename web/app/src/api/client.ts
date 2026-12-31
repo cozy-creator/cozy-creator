@@ -1,3 +1,4 @@
+import type { AssistantNow } from "../canvas/assistant"
 import type {
   Asks,
   Account,
@@ -759,6 +760,15 @@ export class Client {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/messages`, said, undefined, write)
   }
 
+  assistant(id: string, signal?: AbortSignal): Promise<AssistantNow> {
+    return this.json(`${project(id)}/assistant`, { signal })
+  }
+
+  /** Says something to the project's assistant, which answers it once it's done with what was said before. */
+  tellAssistant(id: string, said: object, write: WriteInTurn): Promise<MessageNow[]> {
+    return this.write("POST", `${project(id)}/assistant`, said, undefined, write)
+  }
+
   /** All of a message in line. */
   message(id: string, name: string, take: string): Promise<MessageNow> {
     return this.json(`${project(id)}/assets/${encodeURIComponent(name)}/messages/${take}`)
@@ -838,6 +848,11 @@ export class Client {
   /** Its folder moved to the trash (cl-1097). */
   deleteProject(id: string): Promise<ProjectMoved> {
     return this.write("DELETE", project(id), undefined)
+  }
+
+  /** One that isn't reachable now goes from the list; its folder is left as it is. */
+  unlistProject(id: string): Promise<ProjectMoved> {
+    return this.write("DELETE", `${project(id)}/listing`, undefined)
   }
 
   /** What a render of `names` on this computer alone would do poorly, a line a tool. */

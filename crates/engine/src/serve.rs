@@ -113,6 +113,11 @@ fn run(flags: &Flags) -> io::Result<()> {
     let paths = update::Paths::new_in_home(&grant.layout.engine(), &grant.home).fixed(config.fixed_build);
     // An engine before this one that can't exit (cl-977) holds nothing this one waits on.
     identity::hold(&grant.layout, &crate::machine::stuck::current(&paths))?;
+    // Told who it is, it starts anew each time, on this computer or another one: neither the cards it had nor its idle clock are of this
+    // start. Here and not in the service, whose restart after a crash is the same start going on.
+    if config.identity.is_some() {
+        crate::machine::receipt::forget(&grant.layout.bootstrap.join("readiness.json"))?;
+    }
     if let Some(key) = grant.developer_key.as_deref().filter(|_| !config.fixed_build) {
         if let Err(error) = ssh::start(key) {
             tracing::warn!("{error}");
@@ -322,12 +327,9 @@ fn run_machine(
         encrypt_objects,
         true,
         crate::sealed_vault::swap,
+        hosted,
     )?;
     service.configure_store_writer(store_writer.clone());
-    if hosted {
-        let needs = || io::Error::new(io::ErrorKind::InvalidInput, "--identity needs encrypted projects (machine.encrypt_objects)");
-        service.engine.sealed_vault().ok_or_else(needs)?.keep();
-    }
     let sealed_boot = service.engine.sealed_vault().is_some();
     if !sealed_boot {
         crate::objects::restore(&service.engine)?;
@@ -452,7 +454,11 @@ fn run_machine(
     boot.at("pool");
     {
         let devices: Vec<String> = gpus.iter().map(|g| g.device_index.to_string()).collect();
-        let home = if zero_trace {
+        // Where nothing that lies in the machine's folders is run: the card's compiled programs begin anew with each start too.
+        let programs = service.engine.memory_root().filter(|_| hosted).map(|memory| memory.join("programs"));
+        let home = if let Some(programs) = &programs {
+            programs.join("executor-home")
+        } else if zero_trace {
             service.engine.run_data_root().join("executor-home")
         } else {
             engine.join("executor-home")
@@ -481,6 +487,7 @@ fn run_machine(
             "zero_trace": zero_trace,
             "ephemeral_root": zero_trace.then(|| service.engine.run_data_root().to_path_buf()),
             "memory_root": service.engine.memory_root(),
+            "programs_root": programs,
         });
         let config = serde_json::from_value::<crate::gpu_service::GpuConfig>(config)
             .map_err(io::Error::other)?
@@ -675,7 +682,7 @@ fn run_machine(
                     )
                     .await;
                 });
-                // The Hub accepted the release, or the rental ended itself: wipe ephemeral run data and exit.
+                // The Hub accepted the release, or the rental ended itself: wipe ephemeral run data and exit. One that keeps projects closes them.
                 service.engine.wipe_ephemeral();
                 crate::machine::supervise::leave(0);
             })?;

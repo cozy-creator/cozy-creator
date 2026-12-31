@@ -461,6 +461,93 @@ async fn a_lock_goes_on_past_a_request_that_waits() {
     asks.await.unwrap();
 }
 
+/// A project that nothing else holds stays open till a request to it is answered (cl-1915), and a lock goes past that request at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_lock_goes_past_a_request_that_keeps_its_project_open() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "answers", "secret-passphrase-answers");
+    let open = || api.projects.now_open().iter().any(|project| project.id == vault.id);
+    let (asked, answer) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    let (asks, waits) = (asked.clone(), answer.clone());
+    let route = axum::Router::new()
+        .route("/v1/projects/{id}/slow", axum::routing::get(move || async move { asks.notify_one(); waits.notified().await; "said" }))
+        .route_layer(axum::middleware::from_fn_with_state(api.clone(), super::super::keyed::answered));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/projects/{}/slow", listener.local_addr().unwrap(), vault.id);
+    let served = tokio::spawn(async move { axum::serve(listener, route).await });
+    assert!(!open());
+    let slow = tokio::spawn(async move { reqwest::get(url).await.unwrap().text().await.unwrap() });
+    asked.notified().await;
+    assert!(open(), "it's open while the request is answered");
+    let began = Instant::now();
+    let changed = operated(&api, &vault, "lock", None).and_then(|changed| tokio::task::block_in_place(|| once_locked(&vault.root, changed)));
+    assert_eq!(changed.unwrap_or_else(|refused| panic!("{refused:?}")).vault.state, "locked");
+    assert!(began.elapsed() < LOCK_DRAIN / 2 && !vault.mount.forced_end.load(Ordering::Acquire), "{:?}", began.elapsed());
+    assert!(!open() && !slow.is_finished());
+    answer.notify_one();
+    assert_eq!(slow.await.unwrap(), "said");
+    served.abort();
+}
+
+/// After an update a project is read from another build's rows. What a lock writes down of the work it ends needs nothing of the document, which
+/// takes seconds to read in a large project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_never_reads_the_document() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "unread", "secret-passphrase-unread");
+    let at = vault.mount.view.join(db::DB);
+    let read = || db::DECODED.lock().unwrap().iter().filter(|its| **its == at).count();
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    project.folder.document().unwrap();
+    assert!(read() > 0);
+    drop(project);
+    while api.projects.now_open().iter().any(|project| project.id == vault.id) { tokio::time::sleep(Duration::from_millis(20)).await; }
+    let theirs = "UPDATE meta SET value = json_set(value, '$.by', substr(json_extract(value, '$.by'), 1, 17) || 'another build') WHERE key = 'rows_at'";
+    assert_eq!(rusqlite::Connection::open(&at).unwrap().execute(theirs, []).unwrap(), 1);
+    let before = read();
+    let _open = api.projects.open(&api, &vault.root).unwrap();
+    let changed = operated(&api, &vault, "lock", None).and_then(|changed| tokio::task::block_in_place(|| once_locked(&vault.root, changed)));
+    assert_eq!(changed.unwrap_or_else(|refused| panic!("{refused:?}")).vault.state, "locked");
+    assert_eq!(read(), before);
+}
+
+/// A run that a lock ended may land only once the lock has the project, as in a large one: the walk ends then, as the lock waits for that, and the
+/// landing stays owed to the next one (cl-1940).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_walk_ends_as_a_lock_has_its_project() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "walks", "one");
+    clocks_off(&vault.root);
+    let (run, number, driving) = insert_active_here_run(&api, &vault);
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    super::super::chat_tests::make(&api, &project, serde_json::json!({"name": "shot", "exact": true, "kind": "image", "tool": "qwen-image-2/image", "fields": {"prompt": "A fox"}})).await;
+    let key = format!("idem-{}", run.as_str());
+    let pending = super::super::folder::Pending {
+        kind: "image".into(), job: key.clone(), ask: String::new(), asset: "shot".into(), version: super::super::folder::Version { id: key.clone(), number: 1, ..Default::default() }, run: number,
+        take: None, words: None, target: Default::default(), stopped: false, box_id: String::new(),
+    };
+    project.folder.update_walk(|walk| drop(walk.pending.insert(key.clone(), pending))).unwrap();
+    super::super::walk_under(&api, &project, &mut project.walking.lock().unwrap());
+    while !project.jobs.board().jobs.iter().any(|job| job.asset == "shot") { tokio::time::sleep(Duration::from_millis(10)).await; }
+
+    let ended = tokio::task::block_in_place(|| {
+        let turn = transition(&api, &vault.root, Closing::Closes, Instant::now() + LOCK_DRAIN).unwrap_or_else(|why| panic!("{why:?}"));
+        let store = api.projects.transition_store(&api, &vault.id, &turn).unwrap();
+        let outcome = api::machine::Outcome { status: "canceled".into(), ..Default::default() };
+        api.calcifer.publish(&run, store.settle(run.as_str(), &outcome, 1).unwrap());
+        drop(driving);
+        stirred_until(Instant::now() + LOCK_DRAIN / 2, || project.walking.try_lock().is_ok_and(|walking| !*walking))
+    });
+    assert!(ended, "the walk goes on under a lock that waits for its end");
+    assert!(project.folder.walk_now().unwrap().pending.contains_key(&key));
+}
+
 /// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

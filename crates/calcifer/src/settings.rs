@@ -22,6 +22,11 @@ impl Machines {
         self.calcifer.machine_changed();
     }
 
+    /// The model every project's assistant answers with from its next message on (`calcifer.assistant`).
+    pub(crate) fn assistant(&self) -> String {
+        lock(&self.assistant).clone().unwrap_or_else(|| config::ASSISTANT.to_owned())
+    }
+
     /// The most that Cozy's models may take of this computer (`machine.models_budget`). None: nobody has said yet.
     pub(crate) fn models_budget(&self) -> Option<u64> {
         *lock(&self.models_budget)
@@ -47,11 +52,13 @@ impl Machines {
         cfg.dev = dev;
         cfg.calcifer.use_ssh = use_ssh;
         cfg.calcifer.prompt_enhancer = Some(prompt_enhancer.clone());
+        cfg.calcifer.assistant = lock(&self.assistant).clone();
         let entries = config::list_entries(&self.home, &cfg, false);
         Settings {
             dev,
             use_ssh,
             prompt_enhancer: prompt_enhancer.as_str().to_owned(),
+            assistant: self.assistant(),
             entries,
         }
     }
@@ -63,6 +70,10 @@ impl Machines {
         match entry.key.as_str() {
             "calcifer.prompt_enhancer" => {
                 self.rewrites_with(parsed.calcifer.prompt_enhancer.unwrap_or_default());
+                applied_live = true;
+            }
+            "calcifer.assistant" => {
+                *lock(&self.assistant) = parsed.calcifer.assistant;
                 applied_live = true;
             }
             "machine.models_budget" => {
@@ -89,6 +100,9 @@ pub(crate) async fn patch(
     axum::extract::State(api): axum::extract::State<Arc<crate::api::Api>>,
     axum::Json(ask): axum::Json<ConfigSetRequest>,
 ) -> Result<axum::Json<ConfigSetResponse>, crate::api::Refusal> {
+    if let (Some("calcifer.assistant"), Some(model)) = (config::key_spec(&ask.key).map(|spec| spec.key), &ask.value) {
+        crate::project::answers_with(&api, model).map_err(crate::api::Refusal)?;
+    }
     let machines = api.machines.clone();
     let updated = tokio::task::spawn_blocking(move || machines.patch_setting(&ask))
         .await

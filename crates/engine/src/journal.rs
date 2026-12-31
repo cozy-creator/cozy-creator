@@ -1294,7 +1294,7 @@ impl Journal {
     }
 
     /// Opens a standalone in-memory SQLite journal for an encrypted worker vault scope
-    /// (`journal.czvb1`), with `PRAGMA temp_store=MEMORY` so zero plaintext SQLite files ever
+    /// (`journal.sealed`), with `PRAGMA temp_store=MEMORY` so zero plaintext SQLite files ever
     /// touch disk.
     pub(crate) fn open_sealed_memory() -> io::Result<Self> {
         let connection = Connection::open_in_memory().map_err(db_error)?;
@@ -1316,7 +1316,7 @@ impl Journal {
         })
     }
 
-    /// Loads an in-memory SQLite journal from decrypted `journal.czvb1` bytes using SQLite's
+    /// Loads an in-memory SQLite journal from decrypted `journal.sealed` bytes using SQLite's
     /// `sqlite3_deserialize` (`read_only = false`, `FREEONCLOSE | RESIZEABLE`).
     pub(crate) fn open_from_serialized(bytes: &[u8]) -> io::Result<Self> {
         let mut connection = Connection::open_in_memory().map_err(db_error)?;
@@ -1348,7 +1348,7 @@ impl Journal {
     }
 
     /// Serializes the in-memory SQLite database (`MAIN_DB`) to a contiguous byte buffer for
-    /// `CZVB1` sealing into `journal.czvb1`.
+    /// `CZVB1` sealing into `journal.sealed`.
     pub(crate) fn serialize_db(&mut self) -> io::Result<rusqlite::serialize::Data<'_>> {
         self.connection.serialize(rusqlite::MAIN_DB).map_err(db_error)
     }

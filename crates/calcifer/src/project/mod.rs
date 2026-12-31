@@ -8,13 +8,14 @@
 mod actions;
 mod apply;
 mod assets;
+mod assistant;
 pub(crate) mod auto;
 mod canvas;
 mod copies;
 mod chat;
-mod chat_asked;
 mod chat_fit;
 mod check_files;
+pub(crate) use assistant::answers_with;
 pub(crate) use check_files::put_right;
 mod chat_line;
 mod chat_work;
@@ -135,9 +136,11 @@ mod update_tests;
 #[cfg(all(test, unix))]
 mod power_loss_tests;
 mod nodes;
+mod timeline_plan;
 mod owed;
 mod remote;
 mod render_plan;
+pub(crate) mod seen;
 mod thumbs;
 pub(crate) mod binder;
 pub(crate) use binder::Inline;
@@ -207,6 +210,7 @@ use format::{ALL, Doc, Standing, State as Stand, Tool};
 use graph::name_key;
 pub(crate) use host::Package;
 use owed::Left;
+use seen::{Look, Seen};
 use host::{Host, Renderer};
 use jobs::{Going, Jobs, Told};
 use walker::{End, Frozen, Graph, Kind as JobKind, Named, Node, Turn};
@@ -236,9 +240,12 @@ pub(crate) struct Projects {
     submits:Mutex<HashMap<PathBuf,usize>>,
 }
 
-pub(super) struct RequestActivity {api:Arc<Api>,root:PathBuf,submit:bool}
+pub(super) struct RequestActivity {api:Arc<Api>,root:PathBuf,submit:bool,
+    /// Open till the answer: a project that closes with its last user would open again for each step of one request (cl-1915).
+    project:Option<Arc<Project>>}
 impl Drop for RequestActivity {
     fn drop(&mut self) {
+        drop(self.project.take());
         let projects=&self.api.projects;
         let mut requests=if self.submit { projects.submits.lock() } else { projects.requests.lock() }.expect("project requests");
         let Some(count)=requests.get_mut(&self.root) else { return };
@@ -257,13 +264,13 @@ impl Projects {
     fn track_request(&self,api:&Arc<Api>,root:&FsPath)->RequestActivity {
         let root=vault::logical(root);
         *self.requests.lock().expect("project requests").entry(root.clone()).or_default()+=1;
-        RequestActivity {api:api.clone(),root,submit:false}
+        RequestActivity {api:api.clone(),root,submit:false,project:None}
     }
     /// A run submission being answered: it may wait for its run's machine, so it's no request a vault's lock waits for (cl-1082).
     fn track_submit(&self,api:&Arc<Api>,root:&FsPath)->RequestActivity {
         let root=vault::logical(root);
         *self.submits.lock().expect("project requests").entry(root.clone()).or_default()+=1;
-        RequestActivity {api:api.clone(),root,submit:true}
+        RequestActivity {api:api.clone(),root,submit:true,project:None}
     }
 }
 
@@ -439,6 +446,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/view", get(view::read).patch(view::patch))
         .route("/v1/projects/{id}/thumbs/{sha256}", get(thumbs::thumb))
         .route("/v1/projects/{id}/runs", post(runs).get(crate::api::project_list))
+        .route("/v1/projects/{id}/assistant", get(assistant::now).post(assistant::say))
         .route("/v1/projects/{id}/functions", get(functions::list))
         .route("/v1/projects/{id}/functions/{name}", post(functions::call))
         .route("/v1/projects/{id}/render-actions", post(actions::submit))
@@ -521,6 +529,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         // A project's folder renamed or trashed (cl-1097): outside the layers, as nothing of it may stay open, and a locked one moves too.
         .route("/v1/projects/{id}/name", put(name))
         .route("/v1/projects/{id}", delete(delete_project))
+        .route("/v1/projects/{id}/listing", delete(unlist))
         .route("/v1/projects/{id}/key", get(key::read).put(key::change))
 }
 
@@ -999,6 +1008,7 @@ pub(crate) fn named(api: &Api, text: &str) -> Result<PathBuf, Error> {
             return Err(Error::new(Kind::Usage, "project_path", said).remedy("Use the project's name, id or code, or the absolute path of its folder."));
         }
         let path = &vault::of_a_project(path)?;
+        in_reach(api, path)?;
         vault::recover_opening(path)?;
         let root = match path.ancestors().find(|root| vault::encrypted(root)) {
             Some(root) => { let root = vault::real(root); vault::end_moved(api, &root).err().unwrap_or(root) }
@@ -1016,28 +1026,44 @@ pub(crate) fn readable(api: &Api, id: &str) -> bool {
     api.calcifer.store().known_project(id).ok().flatten().is_some_and(|known| vault::require_path(&known.path).is_ok())
 }
 
-/// The index, last used first: each project opened here whose folder still holds it. One whose folder is gone (deleted, moved, on a
-/// drive that isn't there) leaves the index as it's found so, and its name is free. Its `project.db` keeps its id and name: opened
-/// again by its path it is back as it was, or as `<name>_2` if another took the name meanwhile.
-/// Where project `id` was, if its folder is gone: it leaves the index as `indexed` lets it go. None while it's there, or can't be told.
+/// Where project `id` was, if its folder can't be found: gone for good, it leaves the index as `indexed` lets it go. None while it's there.
 pub(crate) fn gone(api: &Api, id: &str) -> Option<PathBuf> {
-    match api.calcifer.store().known_project(id) {
-        Ok(Some(entry)) if !vault::keeps_index(&entry.path) => {
+    let entry = api.calcifer.store().known_project(id).ok().flatten()?;
+    match entry.seen.look(&entry.path) {
+        Look::There => None,
+        Look::Away => Some(entry.path),
+        Look::Gone => {
             let gone = (entry.id, entry.path);
             let_go(api, std::slice::from_ref(&gone)).is_ok_and(|left| left).then_some(gone.1)
         }
-        _ => None,
     }
+}
+
+/// What is said of a project whose folder can't be seen: never that it's no project, or none of this computer's.
+fn out_of_reach(path: &FsPath) -> Error {
+    Error::new(Kind::Conflict, "project_out_of_reach", format!("The project in {} isn't reachable now.", path.display()))
+        .remedy("Connect its drive, or put its folder back. If it's gone for good, remove it from the list under Projects.")
+}
+
+/// Refused if the index has a project in `path` that can't be seen now.
+fn in_reach(api: &Api, path: &FsPath) -> Result<(), Error> {
+    let entry = api.calcifer.store().project_in(path).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
+    match entry { Some(entry) if entry.seen.look(&entry.path) == Look::Away => Err(out_of_reach(&entry.path)), _ => Ok(()) }
 }
 
 /// Whether no folder this computer knows of holds encrypted project `id` any more: a locked one's index row has its folder and not its id,
 /// which its keybag says. One that can't be read may hold it.
 pub(crate) fn nowhere(store: &crate::store::Store, id: &str) -> bool {
-    let another = |path: &FsPath| !vault::keeps_index(path) || !vault::encrypted(path) || vault::project_id(path).is_some_and(|its| its != id);
-    store.project_roots().is_ok_and(|known| known.iter().all(|(its, path)| its != id && another(path)))
+    let another = |entry: &crate::state::KnownProject| match entry.seen.look(&entry.path) {
+        Look::Gone => true,
+        _ if entry.id == id => false,
+        Look::Away => !entry.id.starts_with(LOCKED),
+        Look::There => !vault::encrypted(&entry.path) || vault::project_id(&entry.path).is_some_and(|its| its != id),
+    };
+    store.project_rows().is_ok_and(|known| known.iter().all(another))
 }
 
-/// Projects whose folders are gone (deleted, moved, on a drive that isn't there) leave this computer (cl-1031): Calcifer keeps
+/// Projects whose folders are gone (deleted or moved), or that a person took off the list, leave this computer (cl-1031): Calcifer keeps
 /// nothing of them, their runs' routes go, and the local machine retires every record of it: now, as its last run there ends, or, when it isn't running, as it
 /// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db. Each of `gone` is a
 /// project's id and the folder that isn't there; one opened somewhere else meanwhile stays. Whether all of them left.
@@ -1063,6 +1089,9 @@ fn went(api: &Api, ids: &[String]) {
     }
 }
 
+/// The index, last used first. A project whose folder was deleted or moved leaves it as it's found so, and its name is free. Its
+/// `project.db` keeps its id and name: opened again by its path it is back as it was, or as `<name>_2` if another took the name
+/// meanwhile. One that only can't be seen, as its drive is away, stays, and is `away`.
 fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
     let store = api.calcifer.store();
     let failed = |e: crate::store::StoreError| Error::internal("calcifer_store", e.to_string());
@@ -1075,7 +1104,16 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
             true
         }
     }).map(|entry| entry.id.clone()).collect();
-    let (mut here, gone): (Vec<_>, Vec<_>) = known.into_iter().partition(|entry| stuck.contains(&entry.id) || vault::keeps_index(&entry.path));
+    let (mut here, mut gone) = (vec![], vec![]);
+    for mut entry in known {
+        match entry.seen.look(&entry.path) {
+            Look::Gone if !stuck.contains(&entry.id) => gone.push(entry),
+            look => {
+                entry.away = look == Look::Away;
+                here.push(entry);
+            }
+        }
+    }
     // One that was moved and opened there since this began is looked for again, where it is now.
     if !gone.is_empty() && !let_go(api, &gone.into_iter().map(|entry| (entry.id, entry.path)).collect::<Vec<_>>())? {
         return indexed(api);
@@ -1084,7 +1122,7 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
     here.retain(|entry| !own_folder(&entry.path));
     // Every project has a code, its only address (cl-1171): a plain one with none in the index gets one now; an encrypted one's is its
     // keybag's (`as_named`). One whose decryption finished only now has its own.
-    for entry in &mut here {
+    for entry in here.iter_mut().filter(|entry| !entry.away) {
         if entry.id.starts_with(LOCKED) {
             if let Some(plain) = plain_again(store, entry) { *entry = plain; }
         } else if entry.code.is_empty() && !vault::encrypted(&entry.path) {
@@ -1147,9 +1185,15 @@ const LOCKED: &str = "locked-";
 
 /// The project the index knows by `text`, its id, public code or its name (in any case). A locked one by its keybag's (`as_named`).
 fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
+    let entry = listed_as(api, text)?;
+    if entry.away { Err(out_of_reach(&entry.path)) } else { Ok(entry) }
+}
+
+/// [`known`], also one that isn't reachable now.
+fn listed_as(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
     let mut indexed: Vec<_> = indexed(api)?.into_iter().map(as_named).collect();
     // Copies of an encrypted project share its id and code, also with one that was decrypted: they name the one that can be read.
-    indexed.sort_by_key(|entry| vault::locked_now(&entry.path));
+    indexed.sort_by_key(|entry| (entry.away, vault::locked_now(&entry.path)));
     if let Some(at) = indexed.iter().position(|entry| entry.id == text) {
         return Ok(indexed.swap_remove(at));
     }
@@ -1556,13 +1600,37 @@ fn original(store: &crate::store::Store, id: &str, dir: &FsPath) -> Option<crate
 /// `original`, or the project open or let go here by `id` where it is now, which the index may have let go or not have followed: its name and folder.
 /// None for that project itself, moved to `dir`: what lies where it was is the copy.
 fn copied_from(api: &Api, id: &str, dir: &FsPath) -> Option<(String, PathBuf)> {
-    let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
-    let let_go = || api.projects.left.lock().expect("left lock").get(id).cloned().flatten().map(|(_, to)| to);
-    let now = open.as_ref().and_then(|open| moved_to(api, open)).or_else(|| let_go().filter(|at| holds(at, id)));
+    let (open, now) = followed_to(api, id);
     if now.as_ref().is_some_and(|at| same_folder(at, dir)) { return None; }
     if let Some(known) = original(api.calcifer.store(), id, dir) { return Some((known.name, known.path)); }
     let at = now.or_else(|| open.map(|open| open.root.clone()))?;
     (!same_folder(&at, dir) && holds(&at, id)).then(|| (folder_name(&at), at))
+}
+
+/// Refused: plain project `id`, in `dir`, which the index has in another folder that can't be read now. Opened as that one it would take its
+/// place, though it may be a copy; as a copy it would lose its id, though it may be that one. Asked once `copied_from` found no original: one
+/// that's there by now couldn't be read then.
+fn sure_of_original(api: &Api, id: &str, dir: &FsPath) -> Result<(), Error> {
+    let Some(known) = api.calcifer.store().known_project(id).map_err(|e| Error::internal("calcifer_store", e.to_string()))? else { return Ok(()) };
+    let at = &known.path;
+    // The project itself, moved: what lies where it was isn't touched.
+    if same_folder(at, dir) || known.seen.is_at(dir) || followed_to(api, id).1.is_some_and(|now| same_folder(&now, dir)) { return Ok(()); }
+    let ways = match known.seen.look(at) {
+        Look::Away => "Connect its drive. If it's gone for good, remove it from the list under Projects, then open this one.",
+        Look::There if (if vault::encrypted(at) { vault::kept_in_keybag(at) } else { kept_identity(at) }).is_none_or(|(held, _)| held == id) =>
+            "Open that one first, then this one again. Only if it can't be opened any more, move its folder away to go on with this one in its place.",
+        _ => return Ok(()),
+    };
+    let said = format!("This is a copy of the project in {}, which can't be read now.", at.display());
+    Err(Error::new(Kind::Conflict, "project_copy", said).remedy(ways))
+}
+
+/// Project `id` as it's open, if it is, and where it is now if it was moved while it was at work.
+fn followed_to(api: &Api, id: &str) -> (Option<Arc<Project>>, Option<PathBuf>) {
+    let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
+    let let_go = || api.projects.left.lock().expect("left lock").get(id).cloned().flatten().map(|(_, to)| to);
+    let now = open.as_ref().and_then(|open| moved_to(api, open)).or_else(|| let_go().filter(|at| holds(at, id)));
+    (open, now)
 }
 
 /// Whether `at` leads to `dir` itself: a symlink, a second mount, its name in another case.
@@ -1647,7 +1715,10 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     }
     let (id, copy_of) = match &kept {
         Some((id, _)) => match copied_from(api, id, &logical) {
-            None => (id.clone(), None),
+            None => {
+                if !encrypted { sure_of_original(api, id, &logical)?; }
+                (id.clone(), None)
+            }
             Some(original) => (fresh_id(), Some(original)),
         },
         None => return Err(Error::new(Kind::Validation, "project_identity", format!("{} has no project id, so Cozy can't open it as a project.", dir.join(db::DB).display()))),
@@ -2642,10 +2713,21 @@ async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum
         let _making = api.projects.making.lock().expect("making lock");
         refuse_own_folder(&path).map_err(Refusal)?;
         refuse_encrypted_parent(&path).map_err(Refusal)?;
-        if Folder::is_project(&path) || vault::encrypted(&path) {
-            let said = format!("{} is already a project.", path.display());
-            return Err(Refusal(Error::new(Kind::Conflict, "project_exists", said).next("cozy status")));
+        in_reach(&api, &path).map_err(Refusal)?;
+        for name in [db::DB, project_vault::KEYBAG_FILE] {
+            // One that can't be looked at may be there.
+            match path.join(name).try_exists() {
+                Ok(false) => {}
+                Ok(true) => return Err(Refusal(already_a_project(&path))),
+                // No folder can be made there, which is said below.
+                Err(why) if why.kind() == std::io::ErrorKind::NotADirectory => {}
+                Err(why) => {
+                    let said = format!("Cozy couldn't look into the folder {}, so it made no project there: {why}.", folder_name(&path));
+                    return Err(Refusal(Error::new(Kind::Unavailable, "project_io", said).remedy("Check that its drive is connected and that you may open it.")));
+                }
+            }
         }
+        if vault::encrypted(&path) { return Err(Refusal(already_a_project(&path))); }
         let made = !path.exists();
         std::fs::create_dir_all(&path).map_err(|e| Refusal(unmakeable(&path, e)))?;
         // A folder Calcifer makes is its account's alone: a plain project is otherwise open to other accounts straight from disk.
@@ -2716,6 +2798,10 @@ pub(crate) fn loosened(dir: &FsPath) -> Option<String> {
     None
 }
 
+fn already_a_project(dir: &FsPath) -> Error {
+    Error::new(Kind::Conflict, "project_exists", format!("{} is already a project.", dir.display())).next("cozy status")
+}
+
 /// A folder that can't be made, in a person's words: no permission there, or why not.
 fn unmakeable(path: &FsPath, e: std::io::Error) -> Error {
     match e.kind() {
@@ -2739,15 +2825,27 @@ pub(crate) fn made_new(api: &Api, dir: &FsPath, name: &str, starter: bool) -> Re
     let (id, name) = (fresh_id(), unique_name(api, "", &canonical, name.to_owned())?);
     // Its code and key are in it from its first moment. The index has them first, and keeps a folder that's changing.
     let _changing = vault::Converting::begin(&canonical);
-    new_database_with(&canonical, written, |conn, part| {
+    let store = api.calcifer.store();
+    let failed = |e: crate::store::StoreError| Error::internal("calcifer_store", e.to_string());
+    let (was, new) = (store.project_in(&canonical).map_err(failed)?, id.clone());
+    let made = new_database_with(&canonical, written, |conn, part| {
         // Its database has its name only once it's whole.
         identify_with(api, &canonical, Some((id, name)), None, vec![], false, &|| true, |keep| match keep {
             Keep::Identity { id, name, code } => db::set_identity(conn, part, id, name, Some(code)),
             Keep::Key { key, fresh } => db::set_key(conn, part, key, fresh),
         }).map(drop)
-    })?;
+    });
+    made.inspect_err(|_| not_made(api, &canonical, &new, was.as_ref()))?;
     crate::events::project_changed(&canonical);
     Ok(canonical)
+}
+
+/// Making project `id` in `dir` failed: the index is as it `was`, unless the project is there all the same, as when only its folder couldn't
+/// be flushed.
+fn not_made(api: &Api, dir: &FsPath, id: &str, was: Option<&crate::state::KnownProject>) {
+    if kept_identity(dir).is_some_and(|(there, _)| there == id) { return; }
+    if let Err(why) = api.calcifer.store().project_unmade(id, was) { warn!("the index has a project that wasn't made: {why}"); }
+    if let Some(was) = was.filter(|was| !was.id.starts_with(LOCKED)) { let _ = vault::register_plain_root(dir, &was.id); }
 }
 
 fn new_database(dir: &FsPath, id: &str, name: &str, written: written::Written) -> Result<(), Error> {
@@ -2761,8 +2859,12 @@ fn new_database_with(dir: &FsPath, mut written: written::Written, identified: im
     let creation=keyed::claimed();
     let io = |e: std::io::Error| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display()));
     let made = db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[], creation.as_ref())
-        .and_then(|mut conn| identified(&mut conn, &part).and_then(|()| db::whole(conn, &part)))
-        .and_then(|()| std::fs::rename(&part, dir.join(db::DB)).map_err(io));
+        .and_then(|mut conn| identified(&mut conn, &part).and_then(|()| view::of_new(&conn, &part)).and_then(|()| db::whole(conn, &part)))
+        .and_then(|()| platform::durable::rename_new(&part, &dir.join(db::DB)).map_err(|why| match why.kind() {
+            // It was there all along, or its drive is back.
+            std::io::ErrorKind::AlreadyExists => already_a_project(dir),
+            _ => io(why),
+        }));
     // One that couldn't be finished goes, so the folder can be tried again. One that was there before isn't this one's to remove.
     made.inspect_err(|error| if error.code != "project_db_exists" {
         for end in ["", "-wal", "-shm", "-journal"] {
@@ -2862,7 +2964,13 @@ struct Page {
 /// The index, last used first: each project's name, where it is and its last use, and whether it is rendering. A locked one by its
 /// keybag's id and code (`as_named`).
 async fn list(State(api): State<Arc<Api>>, Query(page): Query<Page>) -> Result<Json<Listed>, Refusal> {
-    let mut known: Vec<_> = indexed(&api).map_err(Refusal)?.into_iter().map(as_named).collect();
+    let known = indexed(&api).map_err(Refusal)?;
+    let seen: Vec<_> = known.iter().filter(|entry| !entry.away).filter_map(|entry| {
+        let now = Seen::of(&entry.path);
+        (now != entry.seen && now != Seen::default()).then(|| (entry.path.clone(), now))
+    }).collect();
+    if !seen.is_empty() && let Err(why) = api.calcifer.store().projects_seen(&seen) { warn!("where the projects lie isn't kept: {why}"); }
+    let mut known: Vec<_> = known.into_iter().map(as_named).collect();
     if let Some(before) = &page.before {
         let at = known.iter().position(|entry| &entry.id == before).map_or(known.len(), |at| at + 1);
         known.drain(..at);
@@ -2877,6 +2985,7 @@ async fn list(State(api): State<Arc<Api>>, Query(page): Query<Page>) -> Result<J
             busy: open.get(&entry.id).is_some_and(|project| *project.walking.lock().expect("walking lock")),
             path: entry.path,
             used_at_ms: entry.used_at_ms,
+            away: entry.away,
             id: entry.id,
             code: entry.code,
         })
@@ -3428,6 +3537,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
         Some(lines.join(" ")).filter(|why| !why.is_empty())
     };
     let withs: HashMap<&str, &With> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.with.as_ref()?))).collect();
+    let drafts: HashMap<&str, &str> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.draft.as_ref()?.id.as_str()))).collect();
     let numbers: HashMap<&str, u32> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| (take.key.as_str(), take.number)).collect();
     let upscales: HashMap<&str, &str> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.upscales()?))).collect();
     let times: HashMap<&str, i64> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.created_at_ms?))).collect();
@@ -3456,6 +3566,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 after,
                 character_look,
                 with: pending.and_then(|pending| pending.take.as_ref()?.with.clone()).or_else(|| withs.get(id).map(|with| (*with).clone())),
+                draft: pending.and_then(|pending| Some(pending.take.as_ref()?.draft.as_ref()?.id.clone())).or_else(|| drafts.get(id).map(|draft| (*draft).to_owned())),
                 why: held(id),
                 summing: sums.of(id),
                 summary: pending.and_then(|pending| chat::summary(&pending.version)),
@@ -3487,7 +3598,7 @@ fn questions(project: &Project, walk: &folder::WalkFile) -> HashMap<String, (api
         let (Some(next), Some(doc)) = (&take.chat, project.read_for(ask)) else { continue };
         let Some(i) = doc.find(&take.asset) else { continue };
         let words = doc.authoring_fields(i).get(&next.field).and_then(Value::as_str).unwrap_or_default().to_owned();
-        asked.insert(take.key.clone(), (chat::question(&doc, &lock, words, next.pasted.clone(), next.returned.clone()), next.after.clone()));
+        asked.insert(take.key.clone(), (chat::question(&doc, &lock, words, next), next.after.clone()));
     }
     asked
 }
@@ -3646,6 +3757,7 @@ fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
         drafts: None,
         enhancing: None,
         director: None,
+        assistant: false,
     };
     (row, broken)
 }
@@ -3983,6 +4095,18 @@ async fn delete_project(State(api): State<Arc<Api>>, Path(named): Path<String>) 
     Ok(Json(ProjectMoved { id, name: folder_name(&root), path: root, trashed, kept }))
 }
 
+/// `DELETE /v1/projects/{id}/listing`: a project that isn't reachable is taken off the list. Its folder isn't touched: opened again from
+/// it, the project is back. One that is reachable stays listed.
+async fn unlist(State(api): State<Arc<Api>>, Path(named): Path<String>) -> Result<Json<ProjectMoved>, Refusal> {
+    let entry = listed_as(&api, named.trim()).map_err(Refusal)?;
+    let back = || Refusal(Error::new(Kind::Conflict, "project_reachable", format!("{} is reachable again, so it stays on the list.", entry.name)));
+    if !entry.away { return Err(back()); }
+    if !let_go(&api, &[(entry.id.clone(), entry.path.clone())]).map_err(Refusal)? { return Err(back()); }
+    crate::events::project_deleted(&entry.id, &entry.path);
+    crate::events::projects_changed();
+    Ok(Json(ProjectMoved { id: entry.id, name: entry.name, path: entry.path, trashed: None, kept: vec![] }))
+}
+
 /// Asset `from` called `to`, as `POST rename` has it, in one transaction.
 fn rename_now(project: &Arc<Project>, id: &str, asked: Rename) -> Result<Renamed, Refusal> {
     // Under `walking`, as a walk's end is: it is over, or it follows this. Taken before the transaction, as every writer takes it.
@@ -4238,6 +4362,8 @@ struct Terms<'a> {
     whole: bool,
     /// A chat's, going on from an answer by what its calls did (`chat_work`), and whether a person let it.
     goes_on: Option<bool>,
+    /// What a message's person was looking at.
+    at: Option<&'a api::calcifer::project::LookedAt>,
     /// Written with its ask, in its transaction, or neither is.
     with: Option<&'a (dyn Fn(&Ask) -> Result<(), Error> + Send + Sync)>,
     /// Keeps what a keyed request that asked it answers, in that transaction: None, this render's own answer.
@@ -4455,6 +4581,10 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         take_with::alone(&asked).map_err(Refusal)?;
         take_with::put(&api, &project.folder, &asked.names, with, &mut written).await.map_err(Refusal)?;
     }
+    if asked.draft.is_some() && (asked.with.is_some() || question.is_some() || target_shot.is_some() || asked.character_look.is_some()) {
+        return Err(Refusal(Error::new(Kind::Usage, "draft_alone", "A draft is rendered as it is, with no other tool, question, shot or Look.")));
+    }
+    let drafted = asked.draft.as_ref().map(|draft| draft_takes::ask(&mut written, &asked.names, draft)).transpose().map_err(Refusal)?;
     let (digest, snapshot, asks) = match (question, asked.character_look.as_deref()) {
         (None, None) if target_shot.is_some() => {
             video_timeline::prepare_snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, target_shot.as_deref()).map_err(Refusal)?;
@@ -4626,7 +4756,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
                 let after = pickup.as_ref().map(|pickup| chat::answer(&lock, &name, &pickup.take)).transpose().map_err(Refusal)?;
                 chat::returns(&name, after, &asked.returned).map_err(Refusal)?;
                 let said = asked.question.as_deref().is_some_and(|question| !question.trim().is_empty());
-                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), pasted: asked.pasted.clone(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
+                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), pasted: asked.pasted.clone(), returned: asked.returned.clone(), at: how.at.cloned(), again: how.goes_on == Some(true), refused: None })
             }
             None => None,
         };
@@ -4640,6 +4770,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             chat: chat.clone(),
             character_look: asked.character_look.clone(),
             with: asked.with.clone(),
+            draft: drafted.clone(),
             video_shot: asked.video_shot.clone(),
             video_span: asked.video_span.clone(),
             // Each upscale is a run of its own, a retried one too.
@@ -4858,9 +4989,20 @@ async fn retry(
     }
     // Another tool's take of a box: with that tool again, whatever the box is made with. One canceled left no version to read it from.
     let seed = crate::runs::asked(&row, &prompt).and_then(|sent| sent.input.get("seed")?.as_u64());
-    if let Some(asked) = prompt.asked.with {
+    let named = |box_id: &str| {
         let gone = || Refusal(Error::new(Kind::NotFound, "asset_unknown", format!("The box {name} was for isn't in this project any more.")));
-        let named = project.folder.written().map_err(Refusal)?.boxes.into_iter().find(|held| held.id == asked.box_id).ok_or_else(gone)?.name;
+        Ok::<_, Refusal>(project.folder.written().map_err(Refusal)?.boxes.into_iter().find(|held| held.id == box_id).ok_or_else(gone)?.name)
+    };
+    // Its own draft's again, whatever the box says. Is that gone, with what it said.
+    if let Some(asked) = prompt.asked.draft {
+        let named = named(&asked.box_id)?;
+        let there = project.folder.reading_boxes(|written| written.get(&named).is_some_and(|held| draft_takes::list(held).iter().any(|draft| draft.id == asked.draft))).map_err(Refusal)?;
+        let (draft, with) = if there { (Some(asked.draft), None) } else { (None, Some(asked.with)) };
+        let again = Runs { seeds: seed.into_iter().collect(), rewriter: prompt.asked.rewriter, draft, with, ..chat_work::runs(vec![named], 1, vec![]) };
+        return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, again).await?)).into_response());
+    }
+    if let Some(asked) = prompt.asked.with {
+        let named = named(&asked.box_id)?;
         let again = Runs { seeds: seed.into_iter().collect(), rewriter: prompt.asked.rewriter, with: Some(asked.with), ..chat_work::runs(vec![named], 1, vec![]) };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, again).await?)).into_response());
     }
@@ -4890,7 +5032,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false, with: None };
+        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false, with: None, draft: None };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -5071,7 +5213,7 @@ async fn cancel(
     let project = api.projects.get(&api, &id)?;
     let told = {
         let lock = project.folder.lock().map_err(Refusal)?;
-        stop_at_machines(&api, &project, &lock, &wanted(&lock, &asked.names, &asked.takes))
+        stop_at_machines(&api, &project, &lock, &wanted(&project.folder, &lock, &asked.names, &asked.takes).map_err(Refusal)?)
     };
     // One transaction: what the walk owes dropped, and its answer with its key (cl-885). Its runs are asked to end inside it, before it
     // commits: a resend of one that never committed asks them again, which ends nothing twice.
@@ -5086,13 +5228,16 @@ async fn cancel(
     Ok(Json(done.map_err(Refusal)?))
 }
 
-/// Whether a job of a box is `names`' or one of `takes`: a box's work, or one take of it by its id (cl-945). With `all` everything is.
-fn wanted(lock: &folder::Lock, names: &[String], takes: &[String]) -> impl Fn(&str, &str) -> bool + use<> {
+/// Whether a job of a box is `names`' or one of `takes`: a box's work, or one take of it by its id (cl-945), and with the assistant's what it
+/// began. With `all` everything is.
+fn wanted(folder: &Folder, lock: &folder::Lock, names: &[String], takes: &[String]) -> Result<impl Fn(&str, &str) -> bool + use<>, Error> {
     let all = matches!(names, [only] if name_key(only) == name_key(ALL));
     let keys: BTreeSet<String> = names.iter().map(|name| name_key(name)).collect();
     // What a chat has asked of itself since, too (`chat_work`).
     let takes = chat_work::with_next(lock, takes);
-    move |name, take| all || keys.contains(&name_key(name)) || takes.iter().any(|id| id == take)
+    let named = move |name: &str, take: &str| all || keys.contains(&name_key(name)) || takes.iter().any(|id| id == take);
+    let started = chat_work::started(folder, lock, &named)?;
+    Ok(move |name: &str, take: &str| named(name, take) || started.iter().any(|id| id == take))
 }
 
 /// `names`' queued work dropped, its rows saying `why`, and their runs canceled, or with `all` everything's.
@@ -5100,10 +5245,11 @@ fn cancelled(api: &Arc<Api>, project: &Arc<Project>, names: &[String], takes: &[
     let folder = &project.folder;
     let lock = folder.lock().map_err(Refusal)?;
     let all = matches!(names, [only] if name_key(only) == name_key(ALL));
-    let wanted = wanted(&lock, names, takes);
+    let wanted = wanted(folder, &lock, names, takes).map_err(Refusal)?;
     let takes = chat_work::with_next(&lock, takes);
     project.join(&lock);
     let (dropped, canceled) = stop_jobs(api, project, &wanted, why).map_err(Refusal)?;
+    draft_takes::settle(folder).map_err(Refusal)?;
     chat_work::stopped(folder, &lock, &wanted).map_err(Refusal)?;
     chat_fit::halted(api, project, &wanted).map_err(Refusal)?;
     chat_line::stopped(project, &lock, &takes, &wanted).map_err(Refusal)?;
@@ -6569,7 +6715,11 @@ impl Walk {
                 Err(Error::new(Kind::Conflict, "release_changed", said).remedy("Use another release of this tool, and let its publisher know."))
             }
             (Some(recorded), _) => Ok(recorded),
-            (None, "") => Ok(String::new()),
+            (None, "") if api::builtins::is_builtin(&renderer.package) => Ok(String::new()),
+            (None, "") => {
+                let said = format!("Cozy doesn't know which files {}@{} has, so it can't check them.", renderer.package, renderer.release);
+                Err(Error::new(Kind::Conflict, "release_unpinned", said).remedy("Install the tool again."))
+            }
             (None, card) => {
                 self.folder().update_lock(|lock| drop(lock.releases.insert(key, card.to_owned())))?;
                 Ok(card.to_owned())
@@ -6577,26 +6727,31 @@ impl Walk {
         }
     }
 
-    /// Build `v1::Source::Release` for `renderer`, staging a locally installed `.wasm` so Engine
+    /// The release that `renderer` runs from, staging a locally installed `.wasm` so Engine
     /// can run completely offline.
     fn release_source(
         &self,
         hub: &str,
         renderer: &Renderer,
         staged: &mut Vec<StagedInput>,
-    ) -> Result<v1::Source, Error> {
+    ) -> Result<v1::Release, Error> {
         let host_api = self.host.api();
-        if let Some(installed) = host_api.packages.resolve_installed(&renderer.package) {
+        if let Some(installed) = host_api.packages.installed_as(&renderer.package, &renderer.release) {
+            // One's own changes as it's worked on; one from a Hub is held to what this project used first.
+            let digest = match host_api.packages.own_version(&renderer.package) {
+                Some(_) => installed.digest.clone(),
+                None => self.pinned(hub, renderer)?,
+            };
             let (card_digest, wasm_inputs) = installed.stage_card()?;
             staged.extend(wasm_inputs);
-            return Ok(v1::Source::Release(v1::Release {
+            return Ok(v1::Release {
                 package: renderer.package.clone(),
                 release: installed.version,
-                digest: format!("sha256:{}", installed.sha256),
+                digest,
                 card: card_digest,
-            }));
+            });
         }
-        Ok(v1::Source::Release(v1::Release::of(&renderer.package, &renderer.release, &self.pinned(hub, renderer)?)))
+        Ok(v1::Release::of(&renderer.package, &renderer.release, &self.pinned(hub, renderer)?))
     }
 
     /// What has landed, measured: a cut and a function read those sizes, and a film is judged by its frames.
@@ -6787,6 +6942,8 @@ impl Walk {
         }
         loop {
             self.in_place()?;
+            // A lock that has the project waits for this walk to end. A landing that it refuses stays owed, and would be tried again at once, for ever.
+            drop(vault::read_gate(&self.project.root).await?);
             self.deletions()?;
             self.joined(&mut first).await?;
             self.arrivals(&mut first)?;
@@ -8422,7 +8579,8 @@ impl Walk {
                         lock.failed(name, kind, upscale, failed);
                     }
                 }
-            })
+            })?;
+            draft_takes::settle(self.folder())
         });
         if let Err(error) = kept {
             crate::private_io::warn_of(&self.folder().dir, "that a box failed isn't kept", || format!("{name}: {error}"));
@@ -8442,7 +8600,7 @@ impl Walk {
         let (Some(next), Some(doc)) = (&take.chat, self.project.read_for(ask)) else { return Ok(()) };
         let Some(i) = doc.find(&take.asset) else { return Ok(()) };
         let fields = doc.authoring_fields(i);
-        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), field: chat::other(&next.field), pasted: next.pasted.clone(), returned: next.returned.clone(), again: next.again, ..Default::default() };
+        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), field: chat::other(&next.field), pasted: next.pasted.clone(), returned: next.returned.clone(), at: next.at.clone(), again: next.again, ..Default::default() };
         if vault::hidden(&self.project.root) && chat_line::is_kept(&self.project, name, &turn)? {
             return Ok(());
         }
@@ -8966,6 +9124,7 @@ impl Walk {
                 omitted_references: omitted_references.clone(),
                 shot: None,
                 with: take_with::kept(doc, i, next.take.as_ref(), &model_key, active_enhanced.as_ref()),
+                draft: draft_takes::asked_of(doc, i, next.take.as_ref()),
             };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
@@ -8983,11 +9142,16 @@ impl Walk {
                     let returned = asked.map_or(&[][..], |asked| &asked.returned);
                     let (mut turn, view) = chat::turn(self.folder(), &now, &name, prompt, &input, after, returned)?;
                     turn.again = asked.is_some_and(|asked| asked.again);
+                    turn.at = asked.and_then(|asked| asked.at.clone());
                     turn.pasted = pasted.to_vec();
-                    turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks());
+                    turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks(), doc.assets[i].id == assistant::ID);
                     if turn.asks() {
-                        let told = functions::told(self.folder(), &turn.functions)?;
-                        chat::tells(&now, &name, prompt, &mut input, &mut turn, told);
+                        let is_assistant = doc.assets[i].id == assistant::ID && !turn.functions.is_empty();
+                        let told = if is_assistant { String::new() } else { functions::told(self.folder(), &turn.functions)? };
+                        let boxes = if is_assistant { assistant::boxes(self.folder(), &name, turn.after.as_ref())? } else { String::new() };
+                        let looks = turn.at.as_ref().map(|at| assistant::looking(self.folder(), at)).transpose()?.unwrap_or_default();
+                        let looks = [boxes, looks].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+                        chat::tells(&now, &name, prompt, &mut input, &mut turn, told, looks);
                     }
                     // A range cut for this question is a file of the project's from here, as later turns send it again.
                     for file in turn.files().filter(|file| !now.files.contains_key(*file)) {
@@ -10110,7 +10274,8 @@ impl Walk {
             }
             _ => soonest,
         };
-        let source = self.release_source(&hub, &renderer, &mut staged).map_err(named)?;
+        let source = v1::Source::Release(self.release_source(&hub, &renderer, &mut staged).map_err(named)?);
+        let calls = self.host.releases_called(&hub, &renderer, &placed, &mut staged, |callee, staged| self.release_source(&hub, callee, staged)).await.map_err(named)?;
         let mut spec = v1::RunSpec {
             kind: v1::RunKind::Call,
             source: Some(source),
@@ -10127,6 +10292,7 @@ impl Walk {
             On::Machine(machine) => self.host.api().machines.lists.predicted(machine, &self.folder().dir.to_string_lossy(), &name, key, &spec),
             _ => None,
         };
+        spec.calls = calls;
         let submit = SubmitRun { project: Some(self.project.id.clone()),
             on: placed,
             hub,
@@ -11183,6 +11349,9 @@ impl Walk {
             if approve && let Some(sha256) = version.main() {
                 self.folder().edit(|written| written.selected_version(&name, number, (!version.id.is_empty()).then_some(version.id.as_str()), sha256))?;
             }
+            if let Some(drafted) = draft_takes::of_take(self.folder(), &version.id)? {
+                draft_takes::landed(self.folder(), &name, &version.id, &drafted)?;
+            }
             Ok((name, number))
         })?;
         version.number = number;
@@ -11230,9 +11399,11 @@ impl Walk {
             {
                 return Err(Error::new(Kind::Validation, CANCELED, "The interval render was canceled during assembly."));
             }
-            let mut character_look = None;
+            // One that no machine makes is in its ask alone, and leaves it here.
+            let (mut character_look, mut drafted) = (None, draft_takes::of_take(self.folder(), &version.id)?);
             self.folder().update_lock(|lock| {
                 let sent = key.and_then(|key| lock.lands(key));
+                drafted = sent.as_ref().and_then(|p| p.take.as_ref()?.draft.clone()).or(drafted.take());
                 character_look = sent.as_ref().and_then(|p| p.take.as_ref()?.character_look.clone());
                 let given = lock.number_for(name, kind, &version);
                 let mut listed = version.clone();
@@ -11250,6 +11421,9 @@ impl Walk {
                 self.folder().edit(|written| character::attach(written, name, &look, &version))?;
             } else if approve && let Some(sha256) = version.main() {
                 self.folder().edit(|written| written.selected_version(name, number.get(), version_id.borrow().as_deref(), sha256))?;
+            }
+            if let Some(drafted) = drafted {
+                draft_takes::landed(self.folder(), name, &version.id, &drafted)?;
             }
             Ok(true)
         })?;

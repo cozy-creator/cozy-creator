@@ -92,3 +92,43 @@ it("keeps every answer that comes late, and a locked project's go with it", asyn
   assert.deepEqual(answers.get().map(({ words }) => words), ["A file wasn't saved"])
   closeAnswers(() => true)
 })
+
+it("says nothing of the assistant's own takes while its chat is open, done or failed, but all of what a person made", () => {
+  const FAILURE = { kind: "internal", code: "out_of_memory", message: "ran out of memory" }
+  const talk = { id: "a", name: "assistant", kind: "text", assistant: true, etag: "a", versions: 1, version: 1, takes: [], making: [], fields: {}, prefixes: [{ number: 1, id: "a1", calls: [
+    { id: "c", name: "render", own: true, did: "Rendered pier and boat", arguments: JSON.stringify({ names: ["pier", "boat"] }), made: ["pier", "boat"].map((name) => ({ box: name, name, takes: [`${name}-1`] })) }] }] }
+  const told = (open, changed, retaken) => {
+    const { store } = page("pier", "boat", "gull")
+    store.assistantOpen.set(open)
+    if (retaken) store.retaken.set(new Map([["stopped", retaken]]))
+    const row = (name, i, more) => ({ id: name, name, kind: "image", noun: "take", etag: JSON.stringify(more), versions: 1, version: 1, pinned: false, takes: [], making: [], fields: {}, prefixes: [], ...more })
+    const read = (rows, seq) => store.applyState({ id: "p", name: "p", assets: [...rows, talk], queue: [], entities: [], heads: ["h"], seq })
+    const boxes = ["pier", "boat", "gull"]
+    read(boxes.map((name, i) => row(name, i, { making: [i + 1] })), 10)
+    const landed = (name, i) => ({ number: 1, id: `${name}-1`, run: i + 1, ...(name === "boat" ? { failure: FAILURE } : { main }) })
+    read(boxes.map((name, i) => row(name, i, { prefixes: [landed(name, i)] })), 11)
+    // Somebody asks for the assistant's take larger, and that fails: its chat doesn't show it.
+    if (changed) read(boxes.map((name, i) => row(name, i, { prefixes: [{ ...landed(name, i), ...(name === "pier" ? { upscale_failed: { id: "u", error: FAILURE } } : {}) }] })), 12)
+    return notes.past.get().flatMap((note) => note.all).map((one) => `${one.at.name()} ${one.what}`).sort()
+  }
+  assert.deepEqual(told(true), ["gull done"])
+  // Stopped and asked for again on its card, it shows there too.
+  assert.deepEqual(told(true, false, "gull-1"), [])
+  assert.deepEqual(told(false), ["boat failed", "gull done", "pier done"])
+  assert.deepEqual(told(true, true), ["gull done", "pier failed"])
+})
+
+it("tells a person of their own take of a box that the assistant is rendering too", () => {
+  const { store } = page("pier")
+  store.assistantOpen.set(true)
+  const talk = { id: "a", name: "assistant", kind: "text", assistant: true, etag: "a", versions: 1, version: 1, takes: [], making: [], fields: {}, work: [{ answer: "a1", renders: true }],
+    prefixes: [{ number: 1, id: "a1", calls: [{ id: "c", name: "render", own: true, arguments: JSON.stringify({ names: ["pier"] }) }] }] }
+  const read = (seq, more) => store.applyState({ id: "p", name: "p", assets: [{ id: "pier", name: "pier", kind: "image", noun: "take", etag: `${seq}`, versions: 0, version: 0, pinned: false, takes: [], making: [], fields: {}, prefixes: [], ...more }, talk], queue: [], entities: [], heads: ["h"], seq })
+  read(10, { making: [7, 8] })
+  store.run("pier", { take: "mine", on: "gpu" })
+  const [its, mine] = [{ number: 1, id: "its", run: 7, main }, { number: 2, id: "mine", run: 8, main }]
+  read(11, { making: [8], versions: 1, version: 1, prefixes: [its] })
+  assert.deepEqual(said(), [])
+  read(12, { versions: 2, version: 2, prefixes: [its, mine] })
+  assert.deepEqual(said(), ["pier is done"])
+})

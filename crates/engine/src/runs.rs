@@ -84,6 +84,8 @@ pub(crate) struct Spec {
     pub downloads: api::machine::Allowed,
     /// Project authority scope for isolating cross-request KV prefix caches across projects.
     pub project_scope: Option<String>,
+    /// `RunSpec::calls`; a child has its root's.
+    pub calls: Arc<[api::machine::Release]>,
     pub gpus: u32,
     /// The main model's lane; empty, and every other slot: the Hub's pick for the hardware. A
     /// model-only upload's commit lane.
@@ -202,6 +204,9 @@ impl Runs {
                 let _ = self.service.engine.reconcile();
                 let _ = crate::objects::restore(&self.service.engine);
                 self.service.engine.finish_purges();
+                if let Err(error) = self.service.bring_back_installed() {
+                    tracing::warn!("what a project had installed here is installed again: {}", crate::private_io::kind(&error));
+                }
                 if let Some(pool) = self.service.pool() {
                     let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(&self.service.engine, Some(scope));
                 }
@@ -495,6 +500,8 @@ pub(crate) struct RunContext {
     pub(crate) attention_kernel: String,
     pub(crate) attention_capture: String,
     pub(crate) project_scope: Option<String>,
+    /// `RunSpec::calls`.
+    pub(crate) releases: Arc<[api::machine::Release]>,
     pub(crate) gpus: u32,
     pub(crate) lane: String,
     pub(crate) models: Vec<stored::ModelChoice>,
@@ -915,12 +922,34 @@ fn canonical_child_package(raw: &str) -> String {
         .unwrap_or(norm)
 }
 
+/// What `caller`'s manifest `interface` lists of its `function`'s call of `package`/`entrypoint`. A package calls its own functions and those
+/// it lists (`calls`), nothing else: what it doesn't is refused here, before anybody is asked for it. None: it's its own.
+/// `caller` is its package and release. A `release` that it asks for has to be its own or the listed one; a built-in has none.
+fn listed_call<'a>(interface: &'a Value, caller: (&str, &str), function: &str, package: &str, release: Option<&str>, entrypoint: &str) -> Result<Option<&'a Value>, Refused> {
+    let listed = api::interface::entrypoint(interface, function).and_then(|entry| entry.get("calls")).and_then(Value::as_array);
+    let named = |call: &&Value| {
+        call["function"].as_str() == Some(entrypoint) && call["package"].as_str().is_some_and(|named| canonical_child_package(named) == package)
+    };
+    let asks = |known: &str| release.is_none_or(|asked| asked.trim().is_empty() || asked.trim() == known);
+    match listed.and_then(|calls| calls.iter().find(named)) {
+        None if canonical_child_package(caller.0) == package && asks(caller.1) => Ok(None),
+        Some(call) if api::builtins::is_builtin(package) || asks(call["release"].as_str().unwrap_or_default().trim()) => Ok(Some(call)),
+        _ => {
+            let (caller, package) = (api::names::shown(caller.0), api::names::shown(package));
+            let at = release.map(|release| format!("@{release}")).unwrap_or_default();
+            Err(refused("child_undeclared", format!("{caller}/{function} doesn't list {package}/{entrypoint}{at} among its calls, so it can't call it. Its author can add it to `calls` in the package's manifest.")))
+        }
+    }
+}
+
 /// Choose the child `Source` for an in-process `.wasm` `child_package_call`: prefer an active
 /// local installation, otherwise use `Source::Release`. A built-in is this Cozy's own, whatever release is asked.
 fn child_package_call_source(
     matching_install: Option<Installation>,
     package: &str,
     release: Option<&str>,
+    digest: Option<&str>,
+    card: &str,
 ) -> Source {
     match matching_install {
         Some(inst) => Source::Installation(inst.alias),
@@ -932,11 +961,17 @@ fn child_package_call_source(
             Source::Release {
                 package: package.to_owned(),
                 release: release.to_owned(),
-                digest: String::new(),
-                card: String::new(),
+                digest: digest.unwrap_or_default().to_owned(),
+                card: card.to_owned(),
             }
         }
     }
+}
+
+/// The release of `package` that its run came with (`RunSpec::calls`), where a call names no other `release` or `digest`.
+fn came_with<'a>(calls: &'a [api::machine::Release], package: &str, release: Option<&str>, digest: Option<&str>) -> Option<&'a api::machine::Release> {
+    let same = |asked: Option<&str>, came: &str| asked.is_none_or(|asked| asked == came);
+    calls.iter().find(|came| canonical_child_package(&came.package) == package && same(release, &came.release) && same(digest, &came.digest))
 }
 
 impl Runs {
@@ -1167,10 +1202,12 @@ impl Runs {
             }
         }
         // A release's install card its controller sent, and the wheels it names (cl-1127).
-        if let Source::Release { card, .. } = &spec.source {
-            if !card.is_empty() {
-                references.extend(crate::published::card_objects(&self.objects, actor, card)?);
-            }
+        let own = match &spec.source {
+            Source::Release { card, .. } => Some(card),
+            _ => None,
+        };
+        for card in own.into_iter().chain(spec.calls.iter().map(|called| &called.card)).filter(|card| !card.is_empty()) {
+            references.extend(crate::published::card_objects(&self.objects, actor, card)?);
         }
         // cr-359 / N6: refuse retired fields loudly, fold/validate aliases, and enforce staged-input
         // allowlist synchronously at admission whenever the callable's interface is already locally
@@ -1255,10 +1292,8 @@ impl Runs {
             Source::Release { package, card, .. } => {
                 if !card.is_empty() {
                     if let Ok(Some(bytes)) = self.sent_card(actor, card) {
-                        if let Ok(card_val) = serde_json::from_slice::<Value>(&bytes) {
-                            if let Some(iface) = card_val.get("package_interface").cloned() {
-                                return Ok(Some(iface));
-                            }
+                        if let Some(interface) = crate::published::card_interface(&bytes) {
+                            return Ok(Some(interface));
                         }
                     }
                 }
@@ -2353,6 +2388,7 @@ impl Runs {
                 attention_kernel: spec.attention_kernel.clone(),
                 attention_capture: spec.attention_capture.clone(),
                 project_scope: spec.project_scope.clone(),
+                releases: spec.calls.clone(),
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
                 models: spec.models.clone(),
@@ -2846,6 +2882,12 @@ impl Runs {
         stop: Option<&Stop>,
     ) -> Result<crate::published::Prepared, Refused> {
         let card = release.as_ref().map(|(_, _, _, card)| card.clone()).unwrap_or_default();
+        let unpinned = |(package, _, digest, _): &&Published| held.is_none() && digest.is_empty() && !api::builtins::is_builtin(package);
+        if let Some((package, version, ..)) = release.as_ref().filter(unpinned).filter(|_| self.service.begins_empty()) {
+            let named = api::machine::Release { package: api::names::shown(package), release: version.clone(), ..Default::default() }.name();
+            let said = format!("This machine runs a package only by its digest, and none came for {named}. The computer that sent the run couldn't read the package, or its Cozy is older. Try again once its Hub can be reached, or update Cozy there.");
+            return Err(refused("release_unpinned", said));
+        }
         let mut request = self.request(id, held, release, hub, asker, entrypoint, choices, lane, input);
         request.card = self.sent_card(actor, &card)?;
         request.module = request.card.as_deref().and_then(|card| self.sent_module(actor, card));
@@ -3187,41 +3229,31 @@ impl Runs {
         let parent_key = self.service.engine.run_key(&parent.id);
         let context = self.contexts.lock().unwrap().get(&parent_key).cloned();
 
+        let canonical_pkg = canonical_child_package(package);
+        let held = self.service.catalog.resolve(&parent.invocation.generation)?;
+        let caller = (held.record.package.as_str(), held.record.version.as_str());
+        let listed = listed_call(&held.record.interface, caller, &parent.invocation.entrypoint, &canonical_pkg, release, entrypoint)?;
+        let said = |key: &str| listed.and_then(|call| call[key].as_str()).map(str::trim).filter(|said| !said.is_empty());
+        let releases = context.as_ref().map(|c| c.releases.clone()).unwrap_or_default();
+        let came = came_with(&releases, &canonical_pkg, said("release"), said("release_digest"));
+        let release = said("release").or(came.map(|came| came.release.as_str()));
+        let digest = said("release_digest").or(came.map(|came| came.digest.as_str()).filter(|digest| !digest.is_empty()));
+
         // Prefer a matching local actor installation if present (enabling `.wasm` -> `.wasm`
         // and offline local-package child calls without requiring a Hub round-trip).
-        let matching_install = self
-            .service
-            .engine
-            .installations(&actor)
-            .ok()
-            .and_then(|list| {
-                list.into_iter().find(|inst| {
-                    inst.package == package
-                        && release.is_none_or(|rel| rel.is_empty() || inst.release == rel)
-                        && !self.is_builtin(inst)
-                })
-            });
-        let source = child_package_call_source(matching_install, package, release);
-
-        let canonical_pkg = canonical_child_package(package);
-        let expected_schema_hash = (!parent.invocation.generation.is_empty())
-            .then(|| self.service.catalog.resolve(&parent.invocation.generation).ok())
-            .flatten()
-            .and_then(|held| {
-                api::interface::entrypoint(&held.record.interface, &parent.invocation.entrypoint)
-                    .and_then(|entry| entry.get("calls"))
-                    .and_then(Value::as_array)
-                    .and_then(|list| {
-                        list.iter().find(|c| {
-                            c.get("function").and_then(Value::as_str) == Some(entrypoint)
-                                && c.get("package")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|p| canonical_child_package(p) == canonical_pkg)
-                        })
-                    })
-                    .and_then(|c| c.get("schema_hash").and_then(Value::as_str))
-                    .and_then(api::registry::normalize_schema_hash)
-            });
+        let matching_install = match listed {
+            // Its own is the one that calls.
+            None => Some(self.service.engine.installation_for_generation(&actor, &parent.invocation.generation)?
+                .ok_or_else(|| refused("child_call_refused", "The parent run's package installation is no longer available. Retry the run."))?),
+            Some(_) => self.service.engine.installations(&actor)?.into_iter().find(|inst| {
+                inst.package == package
+                    && release.is_none_or(|rel| rel.is_empty() || inst.release == rel)
+                    && !self.is_builtin(inst)
+                    && self.is_pinned(inst, digest)
+            }),
+        };
+        let source = child_package_call_source(matching_install, package, release, digest, came.map_or("", |came| &came.card));
+        let expected_schema_hash = said("schema_hash").and_then(api::registry::normalize_schema_hash);
 
         let spec = Spec {
             local_private: self.service.engine.private_storage(&parent.id)?,
@@ -3244,6 +3276,7 @@ impl Runs {
                 .unwrap_or_default(),
             downloads: Default::default(),
             project_scope: context.as_ref().and_then(|c| c.project_scope.clone()),
+            calls: releases.clone(),
             gpus: context.as_ref().map_or(0, |c| c.gpus),
             lane: String::new(),
             priority: parent.invocation.priority,
@@ -3413,42 +3446,38 @@ impl Runs {
             }
         }
 
-        // Enforce declared manifest `calls` allowlist/policy whenever the parent entrypoint
-        // declares a `calls` array (explicit `"calls": []` permits 0 child calls; omit `"calls"`
-        // for unrestricted actor-installed / built-in calls, `P2-1`).
-        let parent_fn_entry =
-            api::interface::entrypoint(&parent_interface, &parent_exec.invocation.entrypoint);
-        let declared_calls = parent_fn_entry
-            .and_then(|entry| entry.get("calls"))
-            .and_then(Value::as_array);
-        let matched_declared_call = declared_calls.and_then(|list| {
-            list.iter().find(|c| {
-                c.get("function").and_then(Value::as_str) == Some(entrypoint)
-                    && c.get("package")
-                        .and_then(Value::as_str)
-                        .is_some_and(|p| canonical_child_package(p) == requested_pkg)
-            })
-        });
-        if declared_calls.is_some() && matched_declared_call.is_none() {
-            return Err(refused(
-                "child_undeclared",
-                format!(
-                    "{requested_pkg}/{entrypoint} is not allowed by {caller}/{}'s declared manifest calls",
-                    parent_exec.invocation.entrypoint
-                ),
-            ));
+        // Enforce general nesting depth and call-chain cycle invariants before resolution.
+        self.enforce_child_chain_limits(&parent_exec, &requested_pkg, entrypoint)?;
+
+        // One of Cozy's own is held to its compiled declarations above, and its list, if it has one.
+        let function = &parent_exec.invocation.entrypoint;
+        let own = api::builtins::find(&caller_pkg).is_some();
+        let unlisted = api::interface::entrypoint(&parent_interface, function).is_none_or(|entry| !entry["calls"].is_array());
+        let matched_declared_call = match own && unlisted {
+            true => None,
+            false => {
+                // The caller names a function alone: `target.release` is of what's installed (`calls::invocables`).
+                let caller = (caller.as_str(), installed_parent.release.as_str());
+                listed_call(&parent_interface, caller, function, &requested_pkg, None, entrypoint)?
+            }
+        };
+        // Nor does a package name a model that it wasn't given: it hands on its own by their checkpoints.
+        let names = |choice: &stored::ModelChoice| {
+            !choice.model.is_empty() || !choice.source.is_empty() || choice.adapters.iter().any(|adapter| !adapter.model.is_empty() || !adapter.source.is_empty())
+        };
+        if !own && passed.iter().any(names) {
+            let caller = api::names::shown(&caller);
+            return Err(refused("child_undeclared", format!("{caller}/{function} names a model for {requested_pkg}/{entrypoint}. A package can only hand on a model it was given.")));
         }
 
-        let pinned_release = matched_declared_call
-            .and_then(|c| c.get("release").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .or_else(|| target.release.clone().filter(|s| !s.trim().is_empty()));
-        let pinned_digest = matched_declared_call
-            .and_then(|c| c.get("digest").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .or_else(|| target.digest.clone().filter(|s| !s.trim().is_empty()));
+        // As the caller's manifest lists it, else as its run came with it, else as it's installed.
+        let listed = |key: &str| matched_declared_call.and_then(|call| call[key].as_str()).map(str::trim).filter(|said| !said.is_empty());
+        let came = came_with(&context.releases, &requested_pkg, listed("release"), listed("release_digest")).cloned().unwrap_or_default();
+        let first = |listed: Option<&str>, came: &str, target: &Option<String>| {
+            listed.into_iter().chain([came]).chain(target.as_deref()).find(|said| !said.trim().is_empty()).map(str::to_owned)
+        };
+        let pinned_release = first(listed("release"), &came.release, &target.release);
+        let pinned_digest = first(listed("release_digest"), &came.digest, &target.digest);
         let expected_schema_hash = matched_declared_call
             .and_then(|c| c.get("schema_hash").and_then(Value::as_str))
             .and_then(api::registry::normalize_schema_hash)
@@ -3458,9 +3487,6 @@ impl Runs {
                     .as_deref()
                     .and_then(api::registry::normalize_schema_hash)
             });
-
-        // Enforce general nesting depth and call-chain cycle invariants before resolution.
-        self.enforce_child_chain_limits(&parent_exec, &requested_pkg, entrypoint)?;
 
         // Resolve child uniformly across: (1) own package, (2) actor-installed package (`.wasm` or
         // native), (3) built-in package (using pre-cached descriptor, `cl-1495`), and (4) declared
@@ -3480,6 +3506,7 @@ impl Runs {
                 entrypoint,
                 target.installation.as_deref(),
                 pinned_release.as_deref(),
+                pinned_digest.as_deref(),
             )?
         };
         let (installed_package, callee_interface, child_source, child_application) = if same_package {
@@ -3532,7 +3559,7 @@ impl Runs {
                 package: requested_pkg.clone(),
                 release: pinned_release.unwrap_or_default(),
                 digest: pinned_digest.unwrap_or_default(),
-                card: String::new(),
+                card: came.card,
             };
             (
                 requested_pkg,
@@ -3568,6 +3595,7 @@ impl Runs {
             attention_capture: context.attention_capture,
             downloads: Default::default(),
             project_scope: context.project_scope,
+            calls: context.releases,
             // The caller's count caps a child's group, else the GPUs its root took; the child's own
             // declaration picks within it.
             gpus: match context.gpus {
@@ -3628,6 +3656,12 @@ impl Runs {
         self.service.catalog.record(&installed.generation).is_ok_and(|held| held.builtin())
     }
 
+    /// Whether `installed` is the release that a call pins, by the checked release beside it.
+    fn is_pinned(&self, installed: &Installation, digest: Option<&str>) -> bool {
+        let released = || crate::published::release_digest(&self.service.catalog.directory(&installed.generation).ok()?);
+        digest.is_none_or(|digest| released().as_deref() == Some(digest))
+    }
+
     /// Resolve an actor-owned installed package matching `requested_pkg` and optional
     /// `pinned_release`, verifying the target `entrypoint` exists and is public (`!internal`).
     fn resolve_actor_installed_callee(
@@ -3637,6 +3671,7 @@ impl Runs {
         entrypoint: &str,
         preferred_alias: Option<&str>,
         pinned_release: Option<&str>,
+        pinned_digest: Option<&str>,
     ) -> Result<Option<Installation>, Refused> {
         let mut candidates: Vec<Installation> = Vec::new();
         if let Some(alias) = preferred_alias.filter(|a| !a.is_empty()) {
@@ -3658,7 +3693,7 @@ impl Runs {
                     continue;
                 }
             }
-            if self.is_builtin(&inst) {
+            if self.is_builtin(&inst) || !self.is_pinned(&inst, pinned_digest) {
                 continue;
             }
             let Ok(iface) = serde_json::from_slice::<Value>(&inst.interface) else {
@@ -4221,7 +4256,7 @@ mod model_need_tests {
         Spec {
             local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
             entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
-            attention_capture: String::new(), downloads: Default::default(), project_scope: None, gpus: 0, lane: String::new(),
+            attention_capture: String::new(), downloads: Default::default(), project_scope: None, calls: Default::default(), gpus: 0, lane: String::new(),
             priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: destination.into(),
             owner: String::new(), by_owner, application: String::new(), expected_schema_hash: None, digest: String::new(), journaled: vec![],
         }
@@ -5889,6 +5924,40 @@ mod model_need_tests {
         fetch_stopped_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_machine_that_keeps_projects_runs_a_package_only_by_its_digest() {
+        for keeps in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::storage::open(&dir.path().join("store")).unwrap();
+            let machine = crate::origin::Machine::new(store.clone(), None).unwrap();
+            let service = crate::service::Service::open_with_options(
+                &dir.path().join("engine"), &dir.path().join("gens"), 1, store, true, api::config::EncryptObjects::Ephemeral, false, crate::sealed_vault::no_swap, keeps,
+            ).unwrap();
+            service.engine.sealed_vault().unwrap().unlock_scope("project:a", [1; 32], "actor").unwrap();
+            let runs = Runs {
+                objects: Arc::new(crate::objects::Objects::new(service.engine.clone())),
+                publisher: crate::published::Publisher::new(machine),
+                service,
+                own_hub: None,
+                contexts: Default::default(),
+                projection: Default::default(),
+                wasm_memo: Default::default(),
+                need_fetches: Default::default(),
+            };
+            let asker = Asker { owner: String::new(), providers: Default::default(), gpus: 0, order: 0 };
+            let refused = |digest: &str| {
+                let release = ("acme/tool".to_owned(), "1.0.0".to_owned(), digest.to_owned(), String::new());
+                crate::sealed_vault::within_scope("project:a".into(), || {
+                    runs.resolve("actor", "a-run", None, Some(release), None, &asker, "run", &[], "", &json!({}), None, None).err().unwrap().code
+                })
+            };
+            assert_eq!(refused("") == "release_unpinned", keeps);
+            // With one it's asked for at its Hub, which this run has none of.
+            assert_ne!(refused(&format!("sha256:{}", "a".repeat(64))), "release_unpinned");
+        }
+    }
+
     #[test]
     fn cl1497_wasm_to_wasm_child_spec_resolution_cycle_depth_allowlist_and_actor_isolation() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5938,6 +6007,8 @@ mod model_need_tests {
                 serde_json::to_vec(&rec).unwrap(),
             )
             .unwrap();
+            let module = ::api::hub::release::Module { sha256: "a".repeat(64), length: 8 };
+            std::fs::write(gen_dir.join("release.json"), serde_json::to_vec(&::api::hub::release::Release::own(iface, Some(&module))).unwrap()).unwrap();
         };
 
         let parent_iface = json!({
@@ -5952,7 +6023,7 @@ mod model_need_tests {
                 "result": { "fields": [{ "name": "text", "type": "str" }] },
                 "calls": [
                     { "package": "acme/child-filter", "function": "apply" },
-                    { "package": "acme/remote-pkg", "function": "render", "release": "0.3.0", "digest": format!("sha256:{}", "b".repeat(64)), "schema_hash": "aabbccddeeff0011" },
+                    { "package": "acme/remote-pkg", "function": "render", "release": "0.3.0", "release_digest": format!("sha256:{}", "b".repeat(64)), "schema_hash": "aabbccddeeff0011" },
                     { "package": "_/flux.3-klein", "function": "image", "release": "0.13.2" }
                 ]
             },
@@ -5974,7 +6045,8 @@ mod model_need_tests {
                     "name": "apply",
                     "accelerator": false,
                     "request": { "fields": [{ "name": "strength", "type": "float", "wire": "optional", "default": 0.5 }] },
-                    "result": { "fields": [{ "name": "text", "type": "str" }] }
+                    "result": { "fields": [{ "name": "text", "type": "str" }] },
+                    "calls": [{ "package": "_/flux.3-klein", "function": "image" }]
                 },
                 {
                     "name": "secret_internal",
@@ -6140,6 +6212,62 @@ mod model_need_tests {
         let spec = runs.child_spec("alice", &root_a.id, &klein, "image", json!({}), vec![], "d-klein", &[]).expect("Cozy's own has it");
         assert!(matches!(spec.source, Source::Release { ref package, .. } if package == "_/flux.3-klein"));
 
+        // The same for a call from a package that runs in the engine itself, whatever it puts into the name.
+        let words = [("acme/some-words", None, "run"), ("_/flux.3-klein", None, "edit"), ("_/qwen3.5", None, "ask"), ("acme/parent-wf", Some("0.0.9"), "locked_down"),
+            ("acme/child-filter", Some("0.2.0-some-words"), "apply"), ("acme/remote-pkg", Some("0.3.1"), "render")];
+        for (package, release, function) in words {
+            let refused = runs.child_package_call(&root_a, "a-request", "an-intent", package, release, function, json!({}), vec![]).err().unwrap();
+            assert_eq!(refused.code, "child_undeclared", "{package}/{function}");
+        }
+        // From what's installed to the call: a package that's listed without a release is found, whichever release of it is here.
+        let held = runs.service.catalog.resolve(&gen_parent).unwrap();
+        let target = crate::calls::target_of(&held.record, "orchestrate", &runs.service.engine.installations("alice").unwrap(), "acme/child-filter", "apply").unwrap();
+        assert_eq!(target.release.as_deref(), Some("0.2.0"));
+        let spec = runs.child_spec("alice", &root_a.id, &target, "apply", json!({}), vec![], "d-found", &[]).unwrap();
+        assert!(matches!(spec.source, Source::Installation(ref alias) if alias == "inst-child"));
+
+        // What's installed serves a call that pins a digest only if it's that release.
+        let child = runs.service.engine.installation("alice", "inst-child").unwrap().unwrap();
+        let released = crate::published::release_digest(&gens_dir.join(&child.generation)).unwrap();
+        assert!(runs.is_pinned(&child, None) && runs.is_pinned(&child, Some(&released)) && !runs.is_pinned(&child, Some(&format!("sha256:{}", "b".repeat(64)))));
+
+        // What its run came with fills in what the list leaves out: the installed one serves only if it's that release.
+        let key = service.engine.run_key(&root_a.id);
+        let came = |package: &str, release: &str, digest: &str| {
+            let card = format!("sha256:{}", "c".repeat(64));
+            let release = api::machine::Release { package: package.into(), release: release.into(), digest: digest.into(), card };
+            runs.contexts.lock().unwrap().get_mut(&key).unwrap().releases = Arc::new([release]);
+        };
+        let spec_of = |target: &ChildTarget, function: &str| runs.child_spec("alice", &root_a.id, target, function, json!({}), vec![], "d-came", &[]).unwrap();
+        let (listed, other) = (format!("sha256:{}", "b".repeat(64)), format!("sha256:{}", "d".repeat(64)));
+        came("acme/child-filter", "0.2.0", &released);
+        assert!(matches!(spec_of(&target, "apply").source, Source::Installation(ref alias) if alias == "inst-child"));
+        came("acme/child-filter", "0.3.0", &other);
+        let spec = spec_of(&target, "apply");
+        assert!(matches!(&spec.source, Source::Release { release, digest, card, .. } if release == "0.3.0" && *digest == other && card.ends_with("cc")));
+        assert_eq!(spec.calls.len(), 1, "a call has its run's");
+        // What the list says itself stays.
+        came("acme/remote-pkg", "0.3.0", &other);
+        assert!(matches!(&spec_of(&remote_target, "render").source, Source::Release { digest, card, .. } if *digest == listed && card.is_empty()));
+        came("acme/remote-pkg", "0.3.0", &listed);
+        assert!(matches!(&spec_of(&remote_target, "render").source, Source::Release { digest, card, .. } if *digest == listed && card.ends_with("cc")));
+        runs.contexts.lock().unwrap().get_mut(&key).unwrap().releases = Default::default();
+
+        // A model is handed on by its checkpoint, never named: not here, nor as a LoRA or a source.
+        let choice = |set: fn(&mut stored::ModelChoice)| {
+            let mut choice = stored::ModelChoice { parameter: "image.models.model".into(), ..Default::default() };
+            set(&mut choice);
+            choice
+        };
+        for named in [
+            choice(|choice| choice.model = "acme/some-model".into()),
+            choice(|choice| choice.source = "hf://acme/some-model@main".into()),
+            choice(|choice| choice.adapters = vec![stored::DownloadAdapterRef { model: "acme/some-lora".into(), ..Default::default() }]),
+        ] {
+            let refused = runs.child_spec("alice", &root_a.id, &klein, "image", json!({}), vec![], "d-named", &[named]).err().unwrap();
+            assert_eq!(refused.code, "child_undeclared");
+        }
+
         // Verify post-fetch `verify_resolved_schema_hash` enforces exact pinned hash match (`P1-2`).
         let fetched_fn = &child_iface["functions"][0];
         let real_hash = api::interface::function_schema_hash("acme/child-filter", fetched_fn).unwrap();
@@ -6284,28 +6412,28 @@ mod model_need_tests {
             _ => panic!("expected Source::Release for unpinned _/flux.3-klein child"),
         }
 
-        match child_package_call_source(None, "_/flux.3-klein", None) {
+        match child_package_call_source(None, "_/flux.3-klein", None, None, "") {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
                 assert_eq!(release, api::release());
             }
             _ => panic!("expected Source::Release for unpinned built-in child_package_call"),
         }
-        match child_package_call_source(None, "flux.3-klein", Some("  ")) {
+        match child_package_call_source(None, "flux.3-klein", Some("  "), None, "") {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
                 assert_eq!(release, api::release());
             }
             _ => panic!("expected blank release on built-in alias to default to embedded release"),
         }
-        match child_package_call_source(None, "_/flux.3-klein", Some("9.9.9")) {
+        match child_package_call_source(None, "_/flux.3-klein", Some("9.9.9"), None, "") {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
                 assert_eq!(release, api::release());
             }
             _ => panic!("a built-in is this Cozy's own, whatever release is asked"),
         }
-        match child_package_call_source(None, "acme/custom-pkg", None) {
+        match child_package_call_source(None, "acme/custom-pkg", None, None, "") {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "acme/custom-pkg");
                 assert!(release.is_empty());
@@ -6319,6 +6447,8 @@ mod model_need_tests {
             }),
             "_/flux.3-klein",
             None,
+            None,
+            "",
         ) {
             Source::Installation(alias) => assert_eq!(alias, "inst-local"),
             _ => panic!("local installation must win over Source::Release"),
