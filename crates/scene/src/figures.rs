@@ -71,8 +71,8 @@ impl Mesh {
     }
 
     fn block(&mut self, at: V, [w, d, h]: V, turn: f64, what: What, colour: Rgb) {
-        let (ahead, right) = ways(turn);
-        let corner = |i: f64, j: f64, z: f64| add(add(add(at, right, i * w / 2.), ahead, -j * d / 2.), [0., 0., 1.], z);
+        let (ahead, left) = ways(turn);
+        let corner = |i: f64, j: f64, z: f64| add(add(add(at, left, i * w / 2.), ahead, -j * d / 2.), [0., 0., 1.], z);
         let ring = |z| [corner(-1., -1., z), corner(1., -1., z), corner(1., 1., z), corner(-1., 1., z)];
         let (low, high) = (ring(0.), ring(h));
         for i in 0..4 {
@@ -124,10 +124,10 @@ impl Mesh {
     /// `k`: how large the figure is, beside one of 1.72 m.
     fn person(&mut self, i: usize, body: &Body, k: f64, grip: Option<V>, colour: Rgb) {
         let Stance { at, z, turn, pose, .. } = body.stance;
-        let (ahead, right) = ways(turn);
+        let (ahead, left) = ways(turn);
         let sits = pose == Pose::Sits;
         let ground = if sits { 0. } else { z };
-        let p = |side: f64, fwd: f64, up: f64| add(add([at[0], at[1], ground + up], right, side * k), ahead, fwd * k);
+        let p = |side: f64, fwd: f64, up: f64| add(add([at[0], at[1], ground + up], left, side * k), ahead, fwd * k);
         let (skin, head) = (What::Body(i), What::Head(i));
         let mut limb = |a: (V, f64), b: (V, f64)| self.limb(a, b, 12, skin, colour);
 
@@ -166,7 +166,7 @@ impl Mesh {
             limb((knee, 0.06 * k), (foot, 0.045 * k));
             limb((foot, 0.045), (add(foot, ahead, 0.14), 0.04));
             let shoulder = p(m * 0.19, 0., neck - 0.03);
-            let (elbow, hand) = if let Some(grip) = grip.filter(|_| m > 0.) {
+            let (elbow, hand) = if let Some(grip) = grip.filter(|_| m < 0.) {
                 let to = sub(grip, shoulder);
                 let hand = add(shoulder, unit(to), length(to).min(0.64 * k));
                 (add(mix3(shoulder, hand, 0.5), [0., 0., -1.], 0.08 * k), hand)
@@ -189,8 +189,8 @@ impl Mesh {
 
     /// On the plan: an arrow in front of somebody, which shows where they look.
     pub(crate) fn arrow(&mut self, person: usize, body: &Body, colour: Rgb) {
-        let (at, (ahead, right)) = (body.stance.at, ways(body.stance.turn));
-        let p = |side: f64, fwd: f64| add(add([at[0], at[1], 2.5], right, side), ahead, fwd);
+        let (at, (ahead, left)) = (body.stance.at, ways(body.stance.turn));
+        let p = |side: f64, fwd: f64| add(add([at[0], at[1], 2.5], left, side), ahead, fwd);
         self.triangles.push(Triangle { corners: [p(-0.17, 0.42), p(0.17, 0.42), p(0., 0.72)], what: What::Body(person), colour });
     }
 }

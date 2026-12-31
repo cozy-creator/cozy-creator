@@ -38,7 +38,7 @@ pub(crate) fn ease(k: f64) -> f64 {
     k * k * (3. - 2. * k)
 }
 
-/// Turned by `turn`: ahead, and to the right.
+/// Somebody turned by `turn`: ahead of them, and to their left.
 pub(crate) fn ways(turn: f64) -> (V, V) {
     let (s, c) = turn.to_radians().sin_cos();
     ([s, -c, 0.], [c, s, 0.])

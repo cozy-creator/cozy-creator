@@ -166,6 +166,14 @@ fn a_camera_sees_things_where_they_are_by_hand() {
     close(middle(|i| i / 1600), 450. + 0.45 * 311.11, 1.);
     close((red.len() as f64).sqrt(), 31.1, 1.);
 
+    // Somebody who looks at us holds it in the right hand: on the left of the picture, 0.12 m, and 0.36 m nearer than they stand.
+    let mut held = scene;
+    held.people.push(placed([0., 0.], 0.));
+    held.things[0].steps = vec![(0., Rests::HeldBy(0))];
+    let picture = held.draw(0, 0., &camera, 1600, 900);
+    let red: Vec<_> = (0..1600 * 900).filter(|i| picture.data[i * 3] > 0 && picture.data[i * 3 + 1] == 0).collect();
+    close(red.iter().map(|i| (i % 1600) as f64 + 0.5).sum::<f64>() / red.len() as f64, 800. - 0.12 * 311.11 * 5. / 4.64, 1.);
+
     // Travelling 4 m in 4 s: after one second an eased way is 5/32 done, an even one a quarter.
     let far = Camera { pos: [4., -5., 1.6], aim: [4., 0., 1.6], lens: 70. };
     let mut shot = Shot { room: 0, from: 10., to: 16., camera: vec![(0., camera), (4., far)], even: false };

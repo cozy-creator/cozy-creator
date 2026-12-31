@@ -37,13 +37,13 @@ impl Scene {
                 Rests::At { room: there, at, z, turn } => (there == room).then_some(Laid { at: [at[0], at[1], z], turn }),
                 Rests::HeldBy(who) => {
                     let (stance, k) = (people[who]?.stance, self.people[who].scale());
-                    let (ahead, right) = ways(stance.turn);
+                    let (ahead, left) = ways(stance.turn);
                     let up = match stance.pose {
                         Pose::Stands => 1.02,
                         Pose::Sits => 0.42,
                         Pose::Lies => 0.3,
                     };
-                    let hand = add(add([stance.at[0], stance.at[1], stance.z + up * k], ahead, 0.36 * k), right, 0.12 * k);
+                    let hand = add(add([stance.at[0], stance.at[1], stance.z + up * k], ahead, 0.36 * k), left, -0.12 * k);
                     grips[who] = Some(hand);
                     Some(Laid { at: add(hand, [0., 0., 1.], -(thing.size[2] / 2.).min(0.3)), turn: stance.turn })
                 }
