@@ -819,7 +819,7 @@ export interface CharacterCropRequest {
 /** Request payload for `character/find_in_video`: Find things, people and places in a video by a short name or a description, and get the best picture of each: a crop, cut out on white, head and shoulders, the whole picture, or a part of the place with nobody in it. */
 export interface CharacterFindInVideoRequest {
   video: ModelMediaInput;
-  look_for: Array<{ what?: string[]; looks?: string; as?: "head" | "cut_out" | "crop" | "whole" | "empty"; place?: boolean; from_s?: number; until_s?: number; most?: number }>;
+  look_for: Array<{ what?: string[]; looks?: string; give?: "head" | "cut_out" | "crop" | "whole" | "empty"; place?: boolean; from_s?: number; until_s?: number; most?: number }>;
 }
 
 /** Request payload for `character/frames`: The pictures that a video shows at some of its seconds, in order. */

@@ -842,7 +842,7 @@ class CharacterCropRequest(TypedDict, total=False):
 class CharacterFindInVideoLookForItem(TypedDict, total=False):
     what: Sequence[str]
     looks: str
-    as: Literal["head", "cut_out", "crop", "whole", "empty"]
+    give: Literal["head", "cut_out", "crop", "whole", "empty"]
     place: bool
     from_s: float
     until_s: float

@@ -237,8 +237,8 @@ pub struct CharacterFindInVideoLookForItem {
     pub what: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub looks: Option<String>,
-    #[serde(rename = "as", default, skip_serializing_if = "Option::is_none")]
-    pub r#as: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub give: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
