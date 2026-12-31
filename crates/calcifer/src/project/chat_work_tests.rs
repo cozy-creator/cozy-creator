@@ -2462,6 +2462,48 @@ fn a_plan_that_is_too_long_hears_of_the_gaps() {
     });
 }
 
+/// A clip that covers the film in a row of its own is read apart from it. A plan that names it with the film's own neither moves it nor puts it into
+/// the film as well, and the film is as long as the row that ends last.
+#[test]
+fn a_plan_leaves_the_other_rows_alone() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let shots = [shot("Quay", "Rain.", 6.0), shot("Crane", "Wind.", 6.0), shot("Seal", "A seal.", 6.0)];
+        chat.does("Rain and wind", &[("plan_timeline", json!({"name": "Storm", "shots": shots}))]).await;
+        let seal = |out: u64| json!({"clips": [{"video": "<Seal>", "out": out, "at": 24}]});
+        chat.project.folder.edit(|written| {
+            let held = written.boxes.iter_mut().find(|held| held.name == "Storm").unwrap();
+            held.set("tracks", json!([{"clips": [{"video": "<Quay>", "out": 144}, {"video": "<Crane>", "out": 144}]}, seal(144)]));
+            Ok(())
+        }).unwrap();
+        let plan = |more: Value| ("plan_timeline", [json!({"name": "Storm"}), more].iter().flat_map(|part| part.as_object().unwrap().clone()).collect::<Map<_, _>>().into());
+        let did = chat.does("The crane first", &[
+            ("read_box", json!({"name": "Storm"})),
+            plan(json!({"length_s": 12, "film": [{"clip": "Crane"}, {"clip": "Quay"}, {"clip": "Seal"}]})),
+        ]).await;
+        assert!(did.iter().all(|did| !did.failed), "{did:?}");
+        let read: Value = serde_json::from_str(did[0].output.split("\n---\n").next().unwrap()).unwrap();
+        assert_eq!((&read["length_s"], &read["film"]), (&json!(12.0), &json!([{"clip": "Quay", "to_s": 6.0}, {"clip": "Crane", "to_s": 6.0}])), "{read}");
+        assert_eq!(read["in_other_rows"], json!([{"clip": "Seal", "to_s": 6.0, "begins_at_s": 1.0, "rows_above_the_film": 1}]));
+        assert!(did[1].output.contains("Seal lies in another row and stays there"), "{}", did[1].output);
+        let own = json!({"clips": [{"video": "<Crane>", "out": 144}, {"video": "<Quay>", "out": 144}]});
+        assert_eq!(chat.field("Storm", "tracks"), json!([own, seal(144)]));
+
+        // Its own length can change. It counts in no length that's asked for, and isn't evened out with the film's own.
+        let did = chat.does("A longer seal", &[
+            plan(json!({"length_s": 12, "shots": [shot("Seal", "A seal.", 15.0)]})),
+            plan(json!({"length_s": 13, "aspect_ratio": "9:16", "shots": [shot("Quay", "Rain.", 6.0), shot("Seal", "A seal.", 15.0)]})),
+            plan(json!({"film": [{"clip": "Seal", "seconds": 3}]})),
+        ]).await;
+        assert!(did.iter().all(|did| !did.failed), "{did:?}");
+        assert!(did[0].output.contains("A clip in another row goes on for 4.0 seconds after the film's own.") && !did[0].output.contains("The film lasts"), "{}", did[0].output);
+        let evened = json!({"clips": [{"video": "<Crane>", "out": 144}, {"video": "<Quay>", "out": 168}]});
+        assert_eq!(chat.field("Storm", "tracks"), json!([evened, seal(360)]), "{did:?}");
+        assert_eq!((chat.field("Seal", "aspect_ratio"), chat.field("Seal", "duration_s").as_f64()), (json!("9:16"), Some(15.0)));
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// A plan is taken as it's meant: a shot called as the film gets a name of its own, what the person brought in is shown as it is, a clip's length is its
 /// shot's, longer than before too, and a new shot that the film doesn't name comes at its end.
 #[test]

@@ -1072,7 +1072,7 @@ pub struct CanvasPatched {
     pub kept: BTreeMap<String, Option<Card>>,
 }
 
-/// An Edit's `fields.timeline`: its tracks, each of clips. One for now, V1; a higher one takes priority, later.
+/// An Edit's `fields.timeline`: its tracks, each a row of clips, from the lowest. Where two have a clip, the higher one's is seen.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Timeline {
     #[serde(default)]
@@ -1082,6 +1082,9 @@ pub struct Timeline {
 /// One track of an Edit's timeline: its clips in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Track {
+    /// The film's own row, whose sound the film has. Where none says so, it's the lowest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main: bool,
     #[serde(default)]
     pub clips: Vec<Clip>,
 }
@@ -1118,6 +1121,9 @@ pub struct Clip {
     /// The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
+    /// On a version's clip: how many rows above the film's own it was, below it less than none. None: in the film's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<i32>,
     /// On a version's clip: the file it cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
@@ -1142,6 +1148,9 @@ pub struct TimelineNow {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TrackNow {
+    /// The film's own row, where that isn't the lowest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main: bool,
     pub clips: Vec<ClipNow>,
 }
 

@@ -33,6 +33,7 @@ cuda = [
     "qwen-image-2/cuda",
     "qwen-lm/cuda",
     "relayvsr/cuda",
+    "sam3/cuda",
     "seedvr2/cuda",
 ]
 # Real Apple Silicon Metal / MPS GPU execution.
@@ -67,6 +68,7 @@ prompt-enhancer = { path = "../models/prompt-enhancer" }
 qwen-image-2 = { path = "../models/qwen-image-2" }
 qwen-lm = { path = "../models/qwen-lm" }
 relayvsr = { path = "../models/relayvsr" }
+sam3 = { path = "../models/sam3" }
 seedvr2 = { path = "../models/seedvr2" }
 serde.workspace = true
 serde_json.workspace = true

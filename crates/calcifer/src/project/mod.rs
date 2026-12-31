@@ -497,6 +497,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/versions/{number}/upscale", post(upscales::pick))
         .route("/v1/projects/{id}/assets/{name}/upscales/{upscale}", delete(upscales::discard).post(upscales::bring_back))
         .route("/v1/projects/{id}/assets/{name}/drafts/{draft}", put(draft_takes::put).patch(draft_takes::patch).delete(draft_takes::delete))
+        .route("/v1/projects/{id}/assets/{name}/drafts/{draft}/plan", post(vlm_routes::plan_draft).delete(vlm_routes::cancel_plan))
         .route("/v1/projects/{id}/files/{file}", get(file))
         .route("/v1/projects/{id}/cuts/{cut}", get(cut))
         .route("/v1/projects/{id}/nodes", get(nodes::read))
@@ -9089,7 +9090,7 @@ impl Walk {
                                 cancel,
                                 in_line: Some(in_line),
                                 box_label: Some(crate::enhance::BoxLabel {
-                                    box_id: asset.id.clone(),
+                                    box_id: self.folder().reading_boxes(|written| written.get(&name).map(|held| draft_takes::slot(held, next.take.as_ref().and_then(|take| Some(take.draft.as_ref()?.id.as_str())))))?.unwrap_or_else(|| asset.id.clone()),
                                     box_name: name.clone(),
                                     generation: None,
                                 }),
@@ -9112,13 +9113,16 @@ impl Walk {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
                                     if !pickup_adds_inferable && next.take.as_ref().is_none_or(|take| take.with.is_none()) {
-                                        let _ = vlm_routes::persist_enhanced_prompt(
-                                            self.folder(),
-                                            &name,
-                                            &model_key,
-                                            standing.basis.as_deref(),
-                                            ep.clone(),
-                                        );
+                                        let _ = match next.take.as_ref().and_then(|take| take.draft.as_ref()) {
+                                            Some(drafted) => draft_takes::keep_rewrite(self.folder(), &name, drafted, &model_key, standing.basis.as_deref(), ep.clone()),
+                                            None => vlm_routes::persist_enhanced_prompt(
+                                                self.folder(),
+                                                &name,
+                                                &model_key,
+                                                standing.basis.as_deref(),
+                                                ep.clone(),
+                                            ),
+                                        };
                                     }
                                     active_enhanced = Some(ep);
                                 }
