@@ -28,7 +28,7 @@ use super::{
     graph::name_key,
     written::{Boxed, Written},
 };
-use crate::api::{Api, Refusal};
+use crate::{api::{Api, Refusal}, store::RunJournal as _};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
 const OWN: [&str; 13] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, format::DRAFTS];
@@ -117,6 +117,8 @@ pub(super) struct Take<'a> {
     landed: Option<(&'a folder::Version, &'a Lock)>,
     /// Each with its size, which of that size it is, what made it, its file and whether it's picked.
     upscales: Vec<Value>,
+    /// The prompt as its model read it (`prompt_read`).
+    prompt_read: Option<String>,
 }
 
 /// A remote location is a record of custody, not a fresh liveness check.
@@ -166,6 +168,7 @@ impl Take<'_> {
                     f
                 });
                 take.insert("fields".to_owned(), json!(fields));
+                if let Some(request) = &version.request { take.insert("request".to_owned(), json!(request)); }
                 if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
                 if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
             }
@@ -195,6 +198,8 @@ impl Take<'_> {
                 f
             });
             take.insert("fields".to_owned(), json!(fields));
+            if let Some(request) = &version.request { take.insert("request".to_owned(), json!(request)); }
+            if let Some(read) = &self.prompt_read { take.insert("prompt_read".to_owned(), json!(read)); }
             take.insert("outputs".to_owned(), json!(version.files));
             if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
             if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
@@ -220,7 +225,7 @@ pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [Ta
             })).collect();
             Take {
                 number: Some(version.number), state: if version.is_failed() { "failed" } else { "done" }, file, id: &version.id,
-                run: version.run, why: None, landed: Some((version, lock)), upscales,
+                run: version.run, why: None, landed: Some((version, lock)), upscales, prompt_read: None,
             }
         })
         .collect();
@@ -232,7 +237,7 @@ pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [Ta
     let (running, queued): (Vec<&TakeNow>, Vec<&TakeNow>) = pending.partition(|take| !take.queued);
     takes.extend(running.into_iter().chain(queued).map(|take| Take {
         number: take.number, state: if take.queued { "queued" } else { "running" }, file: None,
-        id: &take.id, run: take.run, why: take.why.as_deref(), landed: None, upscales: vec![],
+        id: &take.id, run: take.run, why: take.why.as_deref(), landed: None, upscales: vec![], prompt_read: None,
     }));
     takes
 }
@@ -424,6 +429,17 @@ pub(super) async fn nodes_of(api: &Arc<Api>, project: &Arc<super::Project>, name
     project_nodes(api, project, names, which, false).await
 }
 
+/// The prompt as `take`'s model read it, without the frame that its text encoder puts around every prompt. Some write it into their own form first, as MiniMax H3
+/// does with its sections, and each says in its run's result what it read, so there's no second copy of its rules here. None is "not known": the run isn't in this
+/// copy of the project, as after a sync, it ended without a result, its model doesn't say, or the shot was made in several goes, each with its own words.
+async fn prompt_read(api: &Arc<Api>, project: &Arc<super::Project>, take: &Take<'_>) -> Result<Option<String>, Error> {
+    let Some(id) = take.landed.and_then(|(version, _)| version.run_id.as_ref()) else { return Ok(None) };
+    let store = api.projects.store(api, &project.id).await?;
+    let Some(run) = store.run(id.as_str()).map_err(|error| Refusal::from(error).0)? else { return Ok(None) };
+    let result = api.calcifer.record(&run).map_err(|error| Refusal::from(error).0)?.result.filter(|result| result.get("shot").is_none());
+    Ok(result.as_ref().and_then(|result| result.get("prompt")?.as_str()).filter(|read| !read.trim().is_empty()).map(str::to_owned))
+}
+
 async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[String], which: Shown, full: bool) -> Result<Nodes, Error> {
     let folder = &project.folder;
     let folder::NodeSnapshot { written, heads, lock, walk, canvas, .. } = {
@@ -468,7 +484,11 @@ async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[S
         let which = one.map_or(which, Shown::One);
         let going = going.get(&name_key(&view.name)).map(Vec::as_slice).unwrap_or_default();
         let card = canvas.get(&name_key(&view.name)).map(|row| &row.card);
-        let (value, older) = node(view, card, tool, &takes(&view.name, &lock, &folder.dir, going), which, &rev, full);
+        let mut listed = takes(&view.name, &lock, &folder.dir, going);
+        if full && let Some(take) = listed.iter_mut().find(|take| one.is_some() && take.number == *one) {
+            take.prompt_read = prompt_read(api, project, take).await?;
+        }
+        let (value, older) = node(view, card, tool, &listed, which, &rev, full);
         if older > 0 {
             answer.older.insert(view.name.clone(), older);
         }
@@ -720,6 +740,7 @@ mod tests {
             prompt: "masterpiece, best quality, hero portrait".into(),
             negative_prompt: Some("worst quality, blurry".into()),
             rationale: Some("Anime checkpoint matches stylized illustration request.".into()),
+            better: None,
             warnings: vec![],
         };
         let asset = lock.asset_mut("hero", "image");

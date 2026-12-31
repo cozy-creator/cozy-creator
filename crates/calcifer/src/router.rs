@@ -7,11 +7,13 @@
 //! 2. **Compact expert catalog digest** (`build_catalog_digest`): packs candidate tools into
 //!    one-line summaries and selects the Top-K (`K <= 12`) compatible checkpoints and LoRAs by
 //!    lightweight keyword/tag/style overlap so the routing prompt stays compact (< ~2,000 tokens).
-//! 3. **Structured Qwen4-35B JSON call + deterministic validation** (`route_with_api_options` /
-//!    `validate_and_finalize_plan`): reuses `crate::vlm::VlmBackend` (temperature `0.2`,
+//! 3. **Structured Qwen4-35B JSON call + deterministic validation** (`route` /
+//!    `validate_and_finalize_plans`): reuses `crate::vlm::VlmBackend` (temperature `0.2`,
 //!    `max_tokens: 4096`, vision thumbnails), strips `<think>` / code fences, validates tool,
 //!    checkpoint family, LoRA family/strength/triggers, whitelisted parameters, user-set framing
 //!    overrides and negative-prompt support. Project references are bound from Original.
+//!
+//! Qwen4 names up to three tools that suit. Which of them makes it is `project::auto::settle`'s.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
@@ -19,6 +21,7 @@ use std::{
 
 use api::{
     calcifer::{
+        On,
         project::{AutoRouteLora, AutoRouteProvenance},
         tool::{
             self, CatalogCheckpoint, CatalogLora, CatalogTool, CatalogToolField, FieldType, Tool,
@@ -31,6 +34,7 @@ use api::{
     model_ref::{self, ModelRef},
     names::shown,
 };
+use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
@@ -220,6 +224,10 @@ fn replace_cozy_mentions(prompt: &str, mentions: &[RouteMention]) -> String {
 pub(crate) const MAX_DIGEST_CHECKPOINTS: usize = 12;
 /// Maximum number of compatible LoRAs included in the compact routing digest.
 pub(crate) const MAX_DIGEST_LORAS: usize = 12;
+/// How many tools Qwen4 may name.
+const MAX_NAMED: usize = 3;
+/// What it chooses for one of them that suits the others too.
+const FRAMING: [&str; 4] = ["aspect_ratio", "megapixels", "duration", "duration_s"];
 /// Maximum LoRAs accepted from a single routing decision.
 const MAX_SELECTED_LORAS: usize = 12;
 /// Sampling temperature for structured JSON routing calls.
@@ -244,6 +252,16 @@ pub(crate) struct RouteInput {
     pub(crate) user_params: Map<String, Value>,
     /// Optional reference image thumbnails attached as VLM vision context.
     pub(crate) images: Vec<VlmImage>,
+    /// The machines that may make it.
+    pub(crate) on: Vec<On>,
+}
+
+/// The tools that suit, best first, each ready to be made with. Never empty.
+#[derive(Clone, Debug)]
+pub(crate) struct Ranked {
+    pub(crate) plans: Vec<AutoRoutePlan>,
+    /// Qwen4 ranked them by what's asked. Else they're in the fixed order, which says nothing of what suits better.
+    pub(crate) judged: bool,
 }
 
 /// Compact Stage-2 digest passed to Qwen4-35B.
@@ -263,6 +281,9 @@ pub(crate) struct AutoRoutePlan {
     pub(crate) model_key: String,
     /// Concrete installed tool ID (e.g. `"flux-2/image"`, `"sdxl/image"`, `"minimax-h3/generate"`).
     pub(crate) tool: String,
+    /// What a person calls it: `MiniMax-H3-Image`.
+    #[serde(default)]
+    pub(crate) title: String,
     /// Primary prompt field name declared by the chosen tool (e.g. `"prompt"`).
     pub(crate) prompt_field: String,
     /// Optional `models` envelope override (`{ "<primary_slot>": { "ref": ..., "lora": [...] } }`).
@@ -277,6 +298,17 @@ pub(crate) struct AutoRoutePlan {
     pub(crate) negative_prompt: Option<String>,
     /// Full take provenance persisted onto `Version.routed`.
     pub(crate) provenance: AutoRouteProvenance,
+    /// Qwen4 couldn't be asked: a box that has to wait with it is asked about anew once there's room.
+    #[serde(default)]
+    pub(crate) unasked: bool,
+}
+
+impl AutoRoutePlan {
+    /// The models and LoRAs it chose, as a box's fields say them.
+    pub(crate) fn made(&self) -> Map<String, Value> {
+        let chosen = [("models", &self.models_override), ("lora", &self.lora_override)];
+        chosen.into_iter().filter_map(|(field, value)| Some((field.to_owned(), value.clone()?))).collect()
+    }
 }
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -305,6 +337,8 @@ struct RawRouteDecision {
     negative_prompt: Option<String>,
     #[serde(default)]
     rationale: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    others: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -935,6 +969,9 @@ pub(crate) fn build_catalog_digest(
 }
 
 /// Builds the `(system, user)` messages sent to Qwen4-35B for structured Auto routing.
+///
+/// Nothing in them says how large a model is or where it's installed: told that, Qwen4 names the smallest or the installed one first, whatever
+/// is asked. Calcifer weighs both itself (`project::auto`).
 pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) -> (String, String) {
     let images = ordered_image_refs(&input.mentions);
     let draft = replace_cozy_mentions(&input.original_prompt, &input.mentions);
@@ -949,14 +986,17 @@ pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) 
            \"checkpoint\": \"<exact slug from COMPATIBLE CHECKPOINTS matching tool fam, or null for tool default>\",\n\
            \"loras\": [{\"model\": \"<exact slug from COMPATIBLE LORAS matching tool fam>\", \"strength\": 0.8}],\n\
            \"params\": {\"<whitelisted param>\": <value>},\n\
-           \"rationale\": \"<1-2 concise sentences explaining why this tool/checkpoint/LoRAs fit the intent>\"\n\
+           \"rationale\": \"<1-2 concise sentences explaining why this tool/checkpoint/LoRAs fit the intent>\",\n\
+           \"others\": [\"<up to 2 more ids from CANDIDATE TOOLS that would suit too, the better first>\"]\n\
          }\n\n\
          HARD RULES:\n\
          - `tool` MUST be copied verbatim from CANDIDATE TOOLS.\n\
          - `checkpoint` MUST be null or copied verbatim from COMPATIBLE CHECKPOINTS with the SAME `fam:` as `tool`.\n\
          - `loras` MUST only include entries copied verbatim from COMPATIBLE LORAS with the SAME `fam:` as `tool` (empty array [] if none needed).\n\
          - Do NOT rewrite, expand, or replace the user's prompt — their exact box text is sent verbatim at render time.\n\
-         - Respect all USER-LOCKED PARAMETERS; never contradict them.\n",
+         - Respect all USER-LOCKED PARAMETERS; never contradict them.\n\
+         - `tool` is the one that suits the intent best. `others` stand in where it can't run: leave out any that couldn't do what is asked.\n\
+         - Use a checkpoint or LoRA from the lists only if the person asks for it by name or it plainly fits.\n",
     );
     system.push('\n');
     system.push_str(&digest.text);
@@ -1006,27 +1046,26 @@ fn parse_raw_route_json(raw: &str) -> Result<RawRouteDecision, String> {
         .map_err(|_| "Router output was not a valid JSON object.".to_owned())
 }
 
-/// Picks the deterministic top-ranked fallback tool from `candidates`.
+/// The order of `candidates` that counts where Qwen4 can't be asked or named none of them.
 ///
 /// Built-in catalog tools always outrank untrusted third-party `.wasm` packages and use their
 /// declarative `router_priority`; untrusted third-party manifests cannot hijack `cozy/auto`
 /// fallback routing by declaring an arbitrary `router_priority`.
-fn default_candidate<'a>(candidates: &'a [CatalogTool], _node_kind: &str) -> &'a CatalogTool {
-    candidates
-        .iter()
-        .max_by(|a, b| {
-            let a_builtin = api::builtins::is_builtin(&a.package);
-            let b_builtin = api::builtins::is_builtin(&b.package);
-            let a_priority = if a_builtin { a.router_priority } else { 0 };
-            let b_priority = if b_builtin { b.router_priority } else { 0 };
-            a_builtin
-                .cmp(&b_builtin)
-                .then_with(|| a_priority.cmp(&b_priority))
-                .then_with(|| (a.role == ToolRole::Generate).cmp(&(b.role == ToolRole::Generate)))
-                .then_with(|| a.expert.is_some().cmp(&b.expert.is_some()))
-                .then_with(|| b.id.cmp(&a.id))
-        })
-        .expect("default_candidate requires at least one candidate")
+fn fixed_order(candidates: &[CatalogTool]) -> Vec<&CatalogTool> {
+    let mut order: Vec<&CatalogTool> = candidates.iter().collect();
+    order.sort_by(|b, a| {
+        let a_builtin = api::builtins::is_builtin(&a.package);
+        let b_builtin = api::builtins::is_builtin(&b.package);
+        let a_priority = if a_builtin { a.router_priority } else { 0 };
+        let b_priority = if b_builtin { b.router_priority } else { 0 };
+        a_builtin
+            .cmp(&b_builtin)
+            .then_with(|| a_priority.cmp(&b_priority))
+            .then_with(|| (a.role == ToolRole::Generate).cmp(&(b.role == ToolRole::Generate)))
+            .then_with(|| a.expert.is_some().cmp(&b.expert.is_some()))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    order
 }
 
 fn primary_slot_name(tool: &CatalogTool) -> Option<String> {
@@ -1069,7 +1108,8 @@ use api::param_inference::sanitize_tool_param_value as sanitize_param_value;
 /// **Stage 3 — Deterministic Validation & Sanitization.**
 ///
 /// Validates raw Qwen4-35B output against `candidates`, `catalog`, `full_tools`, and `input`:
-/// 1. `tool` must be in `candidates` (else falls back to top-ranked default tool + warning).
+/// 1. `tool` must be in `candidates` (else all of them count, in the fixed order, + warning). `others`
+///    that are follow it, with no more of it than the size and length it chose.
 /// 2. `checkpoint` must match an available `CatalogCheckpoint` (`role == "model"`) with a
 ///    compatible `family` for the chosen tool (else dropped to tool default + warning).
 /// 3. `loras` keeps only available `CatalogLora`s (`role == "lora"`) with matching `family`,
@@ -1079,60 +1119,81 @@ use api::param_inference::sanitize_tool_param_value as sanitize_param_value;
 ///    `megapixels` / `duration` / `seed`).
 /// 5. Owner decision (2026-12-18, xs-261 A8): keep `input.original_prompt` strictly verbatim
 ///    at render time and never silently rewrite or synthesize `negative_prompt`.
-pub(crate) fn validate_and_finalize_plan(
+pub(crate) fn validate_and_finalize_plans(
     raw_output: &str,
     router_model: Option<String>,
     input: &RouteInput,
     candidates: &[CatalogTool],
     catalog: &ToolCatalog,
     full_tools: &[Tool],
-) -> Result<AutoRoutePlan, Error> {
+) -> Result<Ranked, Error> {
     if candidates.is_empty() {
-        return Err(Error::new(
-            Kind::Unavailable,
-            "auto_no_candidate_tools",
-            format!(
-                "No installed tools are available for Auto routing on a {} box.",
-                input.node_kind
-            ),
-        ));
+        return Err(no_candidates(&input.node_kind));
     }
-
     let mut warnings = Vec::new();
-    let raw = match parse_raw_route_json(raw_output) {
-        Ok(parsed) => parsed,
-        Err(why) => {
-            warnings.push(format!(
-                "{why} Falling back to the default {} tool with your original prompt.",
-                input.node_kind
-            ));
-            RawRouteDecision {
-                prompt: input.original_prompt.trim().to_owned(),
-                ..Default::default()
+    let raw = parse_raw_route_json(raw_output).unwrap_or_else(|why| {
+        warnings.push(format!("{why} Falling back to the default {} tool with your original prompt.", input.node_kind));
+        RawRouteDecision::default()
+    });
+    let named = |id: &str| candidates.iter().find(|held| canonical_tool_id(&held.id) == canonical_tool_id(id));
+    let first = named(&raw.tool);
+    let mut ranked: Vec<&CatalogTool> = first.into_iter().collect();
+    match first {
+        Some(_) => {
+            for other in raw.others.iter().filter_map(|id| named(id)) {
+                if ranked.len() < MAX_NAMED && !ranked.iter().any(|held| held.id == other.id) {
+                    ranked.push(other);
+                }
             }
         }
-    };
-
-    // 1. Validate `tool` against filtered candidates.
-    let asked_tool_norm = canonical_tool_id(&raw.tool);
-    let chosen = if !asked_tool_norm.is_empty()
-        && let Some(found) = candidates
-            .iter()
-            .find(|c| canonical_tool_id(&c.id) == asked_tool_norm)
-    {
-        found
-    } else {
-        let fallback = default_candidate(candidates, &input.node_kind);
-        if !raw.tool.trim().is_empty() {
-            warnings.push(format!(
-                "Router picked unavailable tool `{}`; fell back to `{}`.",
-                raw.tool.trim(),
-                fallback.id
-            ));
+        None => {
+            ranked = fixed_order(candidates);
+            if !raw.tool.trim().is_empty() {
+                warnings.push(format!("Router picked unavailable tool `{}`; falling back to the default order.", raw.tool.trim()));
+            }
         }
-        fallback
-    };
+    }
+    let plans = (ranked.into_iter().enumerate())
+        .map(|(at, chosen)| {
+            // Its checkpoint, LoRAs, reason and speed are the first one's own; the size and length of what's asked aren't.
+            let raw = match at {
+                0 => raw.clone(),
+                _ => RawRouteDecision { params: raw.params.clone().into_iter().filter(|(field, _)| FRAMING.contains(&field.as_str())).collect(), ..Default::default() },
+            };
+            finalized(raw, if at == 0 || first.is_none() { warnings.clone() } else { vec![] }, router_model.clone(), input, chosen, catalog, full_tools)
+        })
+        .collect();
+    Ok(Ranked { plans, judged: first.is_some() })
+}
 
+/// All of `prepared`'s candidates in the fixed order: Qwen4 couldn't be asked, for `why`.
+pub(crate) fn unasked(prepared: &PreparedAutoRoute, why: &Error) -> Ranked {
+    let warning = format!("Qwen4 couldn't be asked which model suits: {}", why.message);
+    let plans = fixed_order(&prepared.candidates).into_iter()
+        .map(|chosen| AutoRoutePlan { unasked: true, ..finalized(RawRouteDecision::default(), vec![warning.clone()], None, &prepared.input, chosen, &prepared.catalog, &prepared.full_tools) })
+        .collect();
+    Ranked { plans, judged: false }
+}
+
+/// Whether `code` says that no machine can run Qwen4 now, or that it isn't on one and can't be downloaded.
+pub(crate) fn cant_be_asked(code: &str) -> bool {
+    crate::placement::cant_run(code) || matches!(code, "hub_unreachable" | "model_needs_connection" | "model_fetch_failed" | "model_download_failed" | "machines_unavailable")
+}
+
+fn no_candidates(node_kind: &str) -> Error {
+    Error::new(Kind::Unavailable, "auto_no_candidate_tools", format!("No installed tools are available for Auto routing on a {node_kind} box."))
+}
+
+/// What `raw` says, as `chosen` takes it.
+fn finalized(
+    raw: RawRouteDecision,
+    mut warnings: Vec<String>,
+    router_model: Option<String>,
+    input: &RouteInput,
+    chosen: &CatalogTool,
+    catalog: &ToolCatalog,
+    full_tools: &[Tool],
+) -> AutoRoutePlan {
     let chosen_families = families_of_tool(chosen);
     let primary_slot = primary_slot_name(chosen);
     let default_ckpt_slug = chosen.default_model.as_deref().map(canonical_model_slug);
@@ -1346,6 +1407,7 @@ pub(crate) fn validate_and_finalize_plan(
         prompt: prompt.clone(),
         negative_prompt: negative_prompt.clone(),
         rationale,
+        better: None,
         warnings,
     };
 
@@ -1357,9 +1419,10 @@ pub(crate) fn validate_and_finalize_plan(
         .map(|f| f.field.clone())
         .unwrap_or_else(|| "prompt".to_owned());
 
-    Ok(AutoRoutePlan {
+    AutoRoutePlan {
         model_key,
         tool: chosen.id.clone(),
+        title: if chosen.package_title.is_empty() { chosen.id.clone() } else { chosen.package_title.clone() },
         prompt_field,
         models_override,
         lora_override,
@@ -1367,7 +1430,8 @@ pub(crate) fn validate_and_finalize_plan(
         prompt,
         negative_prompt,
         provenance,
-    })
+        unasked: false,
+    }
 }
 
 fn router_model_name(backend: &VlmBackend) -> Option<String> {
@@ -1382,41 +1446,9 @@ fn sanitize_digest_token(raw: &str) -> String {
     raw.replace(['\r', '\n'], " ").trim().to_owned()
 }
 
-/// High-level entry point used by `project/mod.rs::send()`:
-/// refreshes the TensorHub expert catalog cache (bounded TTL with offline fallback), fetches
-/// benchmark routing scores + keyword-matched LoRAs, builds the installed [`ToolCatalog`], and
-/// runs Qwen4-35B routing via `backend`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn route_with_api(
-    api: &Arc<Api>,
-    backend: &VlmBackend,
-    project_id: &str,
-    hub: &str,
-    input: RouteInput,
-    refresh_catalog: bool,
-    downloads: ::api::machine::Allowed,
-    cancel: Option<watch::Receiver<bool>>,
-) -> Result<AutoRoutePlan, Error> {
-    route_with_api_options(
-        api,
-        backend,
-        (!project_id.is_empty()).then_some(project_id),
-        hub,
-        None,
-        None,
-        None,
-        input,
-        refresh_catalog,
-        ::api::machine::Priority::Normal,
-        downloads,
-        cancel,
-    )
-    .await
-    .map(|(plan, _)| plan)
-}
-
 /// Prepared Stage-1 + Stage-2 routing context (no VLM inference executed yet).
 pub(crate) struct PreparedAutoRoute {
+    pub(crate) hub: String,
     pub(crate) catalog: ToolCatalog,
     pub(crate) full_tools: Vec<Tool>,
     pub(crate) candidates: Vec<CatalogTool>,
@@ -1452,17 +1484,23 @@ pub(crate) async fn scoped_candidates_with_api(
 
 /// Runs Stages 1 and 2 of the Auto router (candidate filtering, catalog digest, Hub routing
 /// context, and router prompt construction) without executing Qwen4-35B inference yet (cl-1368).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn prepare_route_with_api(
+pub(crate) fn prepare_route_with_api<'a>(
+    api: &'a Arc<Api>,
+    project_id: Option<&'a str>,
+    hub: &'a str,
+    input: RouteInput,
+    refresh_catalog: bool,
+) -> BoxFuture<'a, Result<Box<PreparedAutoRoute>, Error>> {
+    Box::pin(prepared_route(api, project_id, hub, input, refresh_catalog))
+}
+
+async fn prepared_route(
     api: &Arc<Api>,
     project_id: Option<&str>,
     hub: &str,
-    capability: Option<&str>,
-    style: Option<&str>,
-    max_vram_gb: Option<u32>,
     input: RouteInput,
     refresh_catalog: bool,
-) -> Result<PreparedAutoRoute, Error> {
+) -> Result<Box<PreparedAutoRoute>, Error> {
     if input.original_prompt.trim().is_empty() {
         return Err(Error::new(
             Kind::Validation,
@@ -1471,7 +1509,6 @@ pub(crate) async fn prepare_route_with_api(
         ));
     }
     let resolved_hub = crate::runs::hub(api, hub);
-    let _ = (capability, style, max_vram_gb);
 
     // It chooses by what the Hub last said, and waits for it only as the person wants it read again (cr-798). Zero prompt text is sent to it
     // (`th-447`).
@@ -1484,7 +1521,21 @@ pub(crate) async fn prepare_route_with_api(
 
     let full_tools = runnable_tools(api, project_id, &resolved_hub).await?;
     let entries = api.machines.hubs.model_tags.entries_for_hub(&resolved_hub);
-    let catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(&input.node_kind));
+    let mut catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(&input.node_kind));
+    // The machines that can make it: a checkpoint that lies on one without a GPU isn't there for it.
+    let frames: Vec<_> = (input.on.iter().filter_map(|on| api.machines.frame(&on.to_string())))
+        .filter(|frame| !frame.gpus.is_empty() && frame.node.gpu_problems.is_empty())
+        .collect();
+    // Auto chooses a checkpoint only if one of them has it, and a LoRA, which is small, if this computer or one of them has it. The quotes
+    // count the download elsewhere, as if a person had named it.
+    let whole = |frame: &::api::machine::StatusFrame, slug: &str| {
+        (frame.models.iter().filter(|model| canonical_model_slug(&model.model) == slug).flat_map(|model| &model.checkpoints))
+            .any(|held| held.complete == Some(true) || held.bytes > 0 && held.held_bytes >= held.bytes)
+    };
+    let held = |model: &str| frames.iter().any(|frame| whole(frame, &canonical_model_slug(model)));
+    let own = api.machines.frame("local");
+    catalog.checkpoints.retain(|checkpoint| held(&checkpoint.model));
+    catalog.loras.retain(|lora| held(&lora.model) || own.as_ref().is_some_and(|own| whole(own, &canonical_model_slug(&lora.model))));
 
     let candidates = filter_candidate_tools(
         &catalog,
@@ -1493,14 +1544,7 @@ pub(crate) async fn prepare_route_with_api(
         &input.mentions,
     );
     if candidates.is_empty() {
-        return Err(Error::new(
-            Kind::Unavailable,
-            "auto_no_candidate_tools",
-            format!(
-                "No installed tools are available for Auto routing on a {} box.",
-                input.node_kind
-            ),
-        ));
+        return Err(no_candidates(&input.node_kind));
     }
 
     let digest = build_catalog_digest(
@@ -1512,47 +1556,28 @@ pub(crate) async fn prepare_route_with_api(
         &input.mentions,
     );
     let (system, user) = build_router_messages(&input, &digest);
-    Ok(PreparedAutoRoute {
+    Ok(Box::new(PreparedAutoRoute {
+        hub: resolved_hub,
         catalog,
         full_tools,
         candidates,
         system,
         user,
         input,
-    })
+    }))
 }
 
-/// Extended Auto routing entry point supporting standalone `POST /v1/prompts/route`, explicit
-/// `(capability, style, max_vram_gb)` hints, and optional project scope.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn route_with_api_options(
-    api: &Arc<Api>,
+/// Asks Qwen4 which tools suit `prepared`'s request; where it can't be asked, they're in the fixed order.
+pub(crate) async fn route(
     backend: &VlmBackend,
-    project_id: Option<&str>,
-    hub: &str,
-    capability: Option<&str>,
-    style: Option<&str>,
-    max_vram_gb: Option<u32>,
-    input: RouteInput,
-    refresh_catalog: bool,
+    prepared: &PreparedAutoRoute,
     priority: ::api::machine::Priority,
     downloads: ::api::machine::Allowed,
     cancel: Option<watch::Receiver<bool>>,
-) -> Result<(AutoRoutePlan, vlm::ChatExecution), Error> {
-    let prepared = prepare_route_with_api(
-        api,
-        project_id,
-        hub,
-        capability,
-        style,
-        max_vram_gb,
-        input,
-        refresh_catalog,
-    )
-    .await?;
+) -> Result<(Ranked, vlm::ChatExecution), Error> {
     let chat_req = ChatRequest {
-        system: prepared.system,
-        user: prepared.user,
+        system: prepared.system.clone(),
+        user: prepared.user.clone(),
         plain: false,
         images: prepared.input.images.clone(),
         max_edge: None,
@@ -1568,8 +1593,20 @@ pub(crate) async fn route_with_api_options(
         downloads,
         cancel,
     };
-    let (raw_output, execution) = vlm::complete_chat_with_execution(backend, chat_req).await?;
-    let plan = validate_and_finalize_plan(
+    let VlmBackend::CalciferRun { api, .. } = backend;
+    let answered = tokio::select! {
+        biased;
+        answered = vlm::complete_chat_with_execution(backend, chat_req) => answered,
+        () = async {
+            crate::project::auto::read_ahead(api, &prepared.hub, &prepared.candidates, &prepared.input.original_prompt, &prepared.input.on).await;
+            std::future::pending().await
+        } => unreachable!("it only reads beside the question"),
+    };
+    let (raw_output, execution) = match answered {
+        Err(why) if cant_be_asked(&why.code) => return Ok((unasked(prepared, &why), Default::default())),
+        answered => answered?,
+    };
+    let ranked = validate_and_finalize_plans(
         &raw_output,
         router_model_name(backend),
         &prepared.input,
@@ -1577,7 +1614,7 @@ pub(crate) async fn route_with_api_options(
         &prepared.catalog,
         &prepared.full_tools,
     )?;
-    Ok((plan, execution))
+    Ok((ranked, execution))
 }
 
 #[cfg(test)]
@@ -1657,6 +1694,11 @@ mod tests {
                 }),
             },
         ]
+    }
+
+    /// The first of what `raw` comes to.
+    fn validated(raw: &str, model: Option<String>, input: &RouteInput, candidates: &[CatalogTool], catalog: &ToolCatalog, tools: &[Tool]) -> Result<AutoRoutePlan, Error> {
+        Ok(validate_and_finalize_plans(raw, model, input, candidates, catalog, tools)?.plans.remove(0))
     }
 
     fn builtin_tools_with_cozy() -> Vec<Tool> {
@@ -1842,9 +1884,10 @@ mod tests {
                 ("megapixels".into(), json!(2)),
             ]),
             images: vec![],
+            on: vec![],
         };
 
-        let plan = validate_and_finalize_plan(
+        let plan = validated(
             raw_json,
             Some("openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into()),
             &input,
@@ -1898,9 +1941,10 @@ mod tests {
             mentions: vec![],
             user_params: Map::new(),
             images: vec![],
+            on: vec![],
         };
 
-        let plan = validate_and_finalize_plan(
+        let plan = validated(
             raw_bad,
             Some("qwen4".into()),
             &input,
@@ -1963,8 +2007,9 @@ mod tests {
             mentions: vec![],
             user_params: Map::new(),
             images: vec![],
+            on: vec![],
         };
-        let video_plan = validate_and_finalize_plan(
+        let video_plan = validated(
             raw_h3,
             Some("qwen4".into()),
             &video_input,
@@ -1998,8 +2043,9 @@ mod tests {
             mentions: vec![],
             user_params: Map::new(),
             images: vec![],
+            on: vec![],
         };
-        let edit_plan = validate_and_finalize_plan(
+        let edit_plan = validated(
             raw_edit,
             Some("qwen4".into()),
             &edit_input,
@@ -2092,6 +2138,7 @@ mod tests {
             mentions: unknown_style,
             user_params: Map::new(),
             images: vec![],
+            on: vec![],
         };
         let (_, user) = build_router_messages(&input, &digest);
         assert!(!user.contains("<style>"), "router draft must strip deleted <style>: {user}");
@@ -2142,7 +2189,7 @@ mod tests {
         // Plain prompt excludes third-party RemoveBackground tool and ranks deterministically.
         let plain = filter_candidate_tools(&catalog, "image", "a mountain lake at dawn", &[]);
         assert!(!plain.iter().any(|t| t.id == "acme/cutout/run"));
-        assert_eq!(default_candidate(&plain, "image").id, "acme/editor/render");
+        assert_eq!(fixed_order(&plain)[0].id, "acme/editor/render");
 
         // An untrusted third-party `.wasm` declaring `router_priority: i32::MAX` must never
         // hijack `cozy/auto` fallback routing ahead of a built-in catalog tool.
@@ -2168,7 +2215,7 @@ mod tests {
             ..Default::default()
         });
         let mixed_plain = filter_candidate_tools(&mixed, "image", "a mountain lake at dawn", &[]);
-        assert_eq!(default_candidate(&mixed_plain, "image").id, "flux.3-klein/image");
+        assert_eq!(fixed_order(&mixed_plain)[0].id, "flux.3-klein/image");
 
         // Explicit bg removal admits the third-party RemoveBackground tool.
         let bg = filter_candidate_tools(&catalog, "image", "remove the background from <hero>", &[]);
@@ -2189,5 +2236,44 @@ mod tests {
         );
         assert_eq!(edit.len(), 1);
         assert_eq!(edit[0].id, "acme/editor/render");
+    }
+
+    #[test]
+    fn up_to_three_named_tools_are_ranked_and_only_the_first_has_the_checkpoint() {
+        let tools = builtin_tools_with_cozy();
+        let catalog = crate::toolbox::build_tool_catalog(&tools, &sample_entries(), Some("image"));
+        let candidates = filter_candidate_tools(&catalog, "image", "a shop sign", &[]);
+        let input = RouteInput { node_kind: "image".into(), original_prompt: "a shop sign".into(), mentions: vec![], user_params: Map::new(), images: vec![], on: vec![] };
+        let ranked = |raw: &str| {
+            let ranked = validate_and_finalize_plans(raw, None, &input, &candidates, &catalog, &tools).unwrap();
+            (ranked.judged, ranked.plans.iter().map(|plan| plan.model_key.clone()).collect::<Vec<_>>(), ranked.plans)
+        };
+        let (judged, keys, plans) = ranked(r#"{"tool":"flux.3-klein/image","checkpoint":"studio/anime-klein","params":{"aspect_ratio":"16:9","turbo":false},"rationale":"Crisp.",
+            "others":["flux.3-klein/image","none/such","ideogram-4-6/image","qwen-image-2/image","p-h3-image/generate"]}"#);
+        assert_eq!((judged, keys), (true, vec!["flux.3-klein/image@studio/anime-klein".to_owned(), "ideogram-4-6/image".into(), "qwen-image-2/image".into()]));
+        assert!(plans.iter().all(|plan| plan.params["aspect_ratio"] == "16:9"));
+        assert_eq!(plans.iter().map(|plan| plan.params.contains_key("turbo")).collect::<Vec<_>>(), [true, false, false]);
+        assert_eq!((plans[1].provenance.rationale.as_deref(), &plans[1].provenance.warnings), (None, &vec![]));
+
+        for unread in ["I would take a good one.", r#"{"tool":"none/such","others":["flux.3-klein/image"]}"#] {
+            let (judged, keys, plans) = ranked(unread);
+            assert_eq!((judged, &keys[..3]), (false, &["qwen-image-2/image".to_owned(), "flux.3-klein/image".into(), "ideogram-4-6/image".into()][..]));
+            assert_eq!((keys.len(), plans[0].provenance.warnings.len()), (candidates.len(), 1));
+        }
+    }
+
+    /// What has no tool on the canvas is never offered, such as SAM 3.1, which only finds things in pictures, whatever the words ask for.
+    #[test]
+    fn a_package_without_a_tool_is_never_offered() {
+        assert!(api::builtins::find("sam3").is_some_and(|sam| sam.tools().is_empty()));
+        let tools = builtin_tools_with_cozy();
+        for kind in ["image", "video", "audio"] {
+            let catalog = crate::toolbox::build_tool_catalog(&tools, &sample_entries(), Some(kind));
+            for words in ["a boat", "find every bottle in <edit:shelf> and cut it out", "segment the man in a striped apron with sam3"] {
+                let offered = filter_candidate_tools(&catalog, kind, words, &[]);
+                assert!(!offered.iter().any(|tool| tool.package.contains("sam3")), "{kind}, {words}");
+                assert!(offered.iter().all(|offered| api::builtins::tool_of(&offered.id).is_some()), "{kind}, {words}");
+            }
+        }
     }
 }

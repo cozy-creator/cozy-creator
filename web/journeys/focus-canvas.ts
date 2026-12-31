@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process"
 import path from "node:path"
-import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_MODEL, VIDEO_TOOL, waitForCanvasReady } from "./harness"
+import { expect, type Locator, type Page, test } from "@playwright/test"
+import { createScratchProject, filed, IMAGE_MODEL, layOver, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_MODEL, VIDEO_TOOL, waitForCanvasReady } from "./harness"
 import { AS_WRITTEN } from "./video-verify"
 
 const OTHER_IMAGE_MODEL = "qwen-image-2"
@@ -254,6 +254,91 @@ test("each draft keeps its own words, after a reload too", async ({ page }, info
     await expect(prompt).toHaveText(WORDS)
     health.assertClean("at the end")
   } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("two windows on one box: each word stands in the draft its person saw, also if the other window deletes it", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("two-windows", info)
+  const scratch = createScratchProject("two_windows")
+  const other = await page.context().newPage()
+  const otherHealth = new PageHealthGuard(other)
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, box("shore"))
+    await page.goto(scratch.url)
+    await waitForCanvasReady(page)
+    const here = await opened(page, "shore")
+    const draft = (focus: Locator, n: number) => focus.locator(`[data-take-draft][data-draft-number="${n}"]`)
+    const write = async (on: Page, prompt: Locator, words: string) => {
+      await prompt.click()
+      await on.keyboard.press("ControlOrMeta+a")
+      await on.keyboard.type(words)
+    }
+    await here.focus.getByRole("button", { name: "New Take" }).click()
+    await write(page, here.prompt, "Two.")
+    await expect.poll(() => said(scratch, "shore")).toContain("Two.")
+    await other.goto(page.url())
+    const there = { focus: other.locator('section.focus-viewport[data-focused-asset="shore"]'), prompt: other.locator('section.focus-viewport[data-focused-asset="shore"] .in-frame [contenteditable="plaintext-only"]').first() }
+    await expect(there.prompt).toHaveText("Two.")
+
+    // One types on while the other opens the first draft.
+    await here.prompt.click()
+    await page.keyboard.press("End")
+    await Promise.all([page.keyboard.type(" A lighthouse in fog, typed all the while.", { delay: 15 }), draft(there.focus, 1).click()])
+    await write(other, there.prompt, "One, written in the other window.")
+    await expect(here.prompt).toHaveText("Two. A lighthouse in fog, typed all the while.")
+    await expect.poll(() => said(scratch, "shore")).toContain("One, written in the other window.")
+    await page.keyboard.type(" And more.")
+    await page.waitForTimeout(1500)
+    expect(said(scratch, "shore")).not.toContain("lighthouse")
+    await expect(here.prompt).toHaveText("Two. A lighthouse in fog, typed all the while. And more.")
+    await shots.snap(page, "here")
+    await shots.snap(other, "there")
+    // Each window sees the other's draft as it is by now.
+    await draft(there.focus, 2).click()
+    await expect(there.prompt).toHaveText("Two. A lighthouse in fog, typed all the while. And more.")
+    await draft(there.focus, 1).click()
+    await expect(there.prompt).toHaveText("One, written in the other window.")
+
+    // Undo here takes back what was typed here.
+    await here.focus.locator(".fc-head").click()
+    await page.keyboard.press("ControlOrMeta+z")
+    await expect(here.prompt).not.toHaveText(/And more/)
+    await expect(there.prompt).toHaveText("One, written in the other window.")
+    await page.keyboard.press("ControlOrMeta+Shift+z")
+    await expect(here.prompt).toHaveText(/And more\.$/)
+
+    // The draft that's typed in here is deleted there.
+    await here.prompt.click()
+    await page.keyboard.press("End")
+    await page.keyboard.type(" Not lost.")
+    // What this window asks of it at that moment, how long it takes say, is asked of a draft that's gone.
+    await health.expectHttpStatus(404, async () => {
+      await there.focus.getByRole("button", { name: "Discard v2 Draft" }).click()
+      await expect(here.focus.getByText(/was deleted in another window\. What you typed is in a new draft/).or(page.getByText(/was deleted in another window\. What you typed is in a new draft/)).first()).toBeVisible()
+      await expect(here.prompt).toHaveText("Two. A lighthouse in fog, typed all the while. And more. Not lost.")
+      await shots.snap(page, "deleted_there")
+      await page.waitForTimeout(1500)
+    })
+    await page.reload()
+    await expect(here.focus.locator("[data-take-draft]")).toHaveCount(2)
+    await here.focus.locator("[data-take-draft]").first().click()
+    await expect(here.prompt).toHaveText("Two. A lighthouse in fog, typed all the while. And more. Not lost.")
+    // Words that came with a file are in no draft: New Take makes one of them, not a second beside it.
+    runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "pier", "image", "color=c=teal:size=640x360").replace("  takes:", `  ${IMAGE_MODEL}:\n    prompt: "A pier."\n  takes:`))
+    await page.goto(`${scratch.url}/nodes/pier`)
+    const pier = page.locator('section.focus-viewport[data-focused-asset="pier"]')
+    await pier.getByRole("button", { name: "New Take" }).click()
+    await expect(pier.locator('.in-frame [contenteditable="plaintext-only"]').first()).toHaveText("A pier.")
+    await page.waitForTimeout(1500)
+    await page.reload()
+    await expect(pier.locator("[data-take-draft]")).toHaveCount(1)
+    health.assertClean("here")
+    otherHealth.assertClean("there")
+  } finally {
+    await other.close()
     await page.close()
     scratch.cleanup()
   }
@@ -874,7 +959,7 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
     await page.keyboard.press("Enter")
     await expect(words).toBeVisible()
     expect(((await words.textContent()) ?? "").match(/Edit|Self|shore/g)).toEqual(["Edit"])
-    await expect(focus.locator(".focus-below .enhanced-drawer")).toBeVisible()
+    await expect(focus.locator(".focus-below .full-call")).toBeVisible()
     // What the words mention is in the list, what's edited first and with its sign.
     await expect(focus.locator(".focus-ref-name")).toHaveText(["shore.1", "Dusk"])
     await expect(focus.locator(".focus-ref-row").first().locator(".focus-ref-sign")).toBeVisible()
@@ -890,21 +975,49 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
       await shots.snap(page, `draft_chat_${size.width}`)
     }
     await page.getByRole("button", { name: "Hide the assistant" }).click()
+    const wide = async () => Math.round((await focus.locator(".focus-frame").boundingBox())!.width)
+    const shutWide: number[] = []
     for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
       await apart(size)
+      shutWide.push(await wide())
       await shots.snap(page, `draft_${size.width}`)
     }
-    const opener = focus.locator(".enhanced-drawer-toggle")
+    // Opened, all that the model gets has the room below the words, which stay whole.
+    const opener = focus.locator(".fc-toggle")
+    const shut = (await focus.locator(".focus-below").boundingBox())!
     await opener.click()
+    for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
+      await apart(size)
+      const [sheet, written, pills] = (await Promise.all([focus.locator(".focus-frame"), words, focus.locator(".set-pills")].map((one) => one.boundingBox()))) as { y: number; height: number }[]
+      expect(written!.y + written!.height, "the pills stand below the words").toBeLessThanOrEqual(pills!.y + 1)
+      expect(pills!.y + pills!.height).toBeLessThan(sheet!.y + sheet!.height)
+      expect(await wide(), "as wide as shut, in a window that was made narrower too").toBe(shutWide[size.width === 1440 ? 0 : 1])
+      await shots.snap(page, `in_full_${size.width}`)
+    }
+    // In its room beside the assistant's chat as well, and as one comes to the draft from the canvas with it open.
+    await page.getByRole("button", { name: "Show the assistant" }).click()
     await apart({ width: 1280, height: 720 })
-    expect((await opener.boundingBox())!.y, "what opens it stays beside Settings").toBe((await focus.locator(".fs-panel > b").boundingBox())!.y)
+    await page.getByRole("button", { name: "Hide the assistant" }).click()
+    await page.getByRole("button", { name: "Up to the canvas" }).click()
+    await waitForCanvasReady(page)
+    await opened(page, "shore")
+    // The box opens on its chosen take, a file that nobody knows the making of: there's no call to it. The draft waits beside it.
+    await expect(opener).toHaveCount(0)
+    await focus.locator("[data-take-draft]").first().click()
+    await expect(opener).toHaveAttribute("aria-expanded", "true")
+    await apart({ width: 1280, height: 720 })
+    expect(await wide(), "come to with it open").toBe(shutWide[1])
+    expect((await focus.locator(".focus-below").boundingBox())!.height).toBeGreaterThan(shut.height * 1.5)
     await focus.getByRole("button", { name: /^Model:/ }).click()
     await expect(focus.locator(".tool-switcher-menu")).toBeInViewport({ ratio: 1 })
     await focus.getByRole("button", { name: /Checkpoint and LoRAs/ }).click()
     await expect(focus.locator(".model-picker")).toBeInViewport({ ratio: 1 })
     await page.keyboard.press("Escape")
-    await focus.locator(".enhanced-drawer-toggle").click()
-    await focus.getByLabel("Shape").selectOption("9:16")
+    await opener.click()
+    await focus.getByRole("button", { name: "Set", exact: true }).click()
+    await focus.getByLabel("Shape", { exact: true }).selectOption("9:16")
+    await page.keyboard.press("Escape")
+    await expect(focus.locator('[data-set="aspect_ratio"]')).toContainText("9:16")
     await apart({ width: 1280, height: 720 })
     await shots.snap(page, "tall")
     // The model with the most sizes, in the narrowest panel.
@@ -916,7 +1029,7 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
 
     // A take let go on the settings goes into the words, as on the picture.
     await page.setViewportSize({ width: 1440, height: 900 })
-    const onto = await still(focus.locator(".fs-panel > b"))
+    const onto = await still(focus.locator(".fc-head"))
     const from = await still(focus.locator('.take[data-take="2"]'))
     await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2)
     await page.mouse.down()
@@ -945,9 +1058,8 @@ test("one more of an older take is asked for with its own words, a double click 
   try {
     const [red, teal] = ["red", "teal"].map((color) => filed(scratch, color, "image", `color=c=${color}:size=1280x720`).split("takes:\n")[1])
     runCozy(["apply", "-f", "-"], scratch.projectDir, `boat:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: "A green boat."\n  takes:\n${red}${teal}`)
-    // Nothing is rendered here, so what its takes were made with, and that a third one failed, is put on what Calcifer answers.
-    await page.addInitScript(() => {
-      const own = window.fetch
+    // Nothing is rendered here, so what its takes were made with, and that a third one failed, is put on what Calcifer says.
+    await layOver(page, () => {
       const says = (number: number) => ["A red boat.", "A green boat.", "A gold boat."][number - 1]
       const held = sessionStorage.getItem("hold") ? new Promise<void>((done) => Object.assign(window, { letGo: done })) : undefined
       const marked = (value: unknown): unknown => {
@@ -955,17 +1067,14 @@ test("one more of an older take is asked for with its own words, a double click 
         if (!value || typeof value !== "object") return value
         const held = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, marked(inner)])) as Record<string, unknown>
         if (Array.isArray(held.versions)) held.versions = [1, 2, 3].map((number) => ({ ...(held.versions as { number: number }[]).find((take) => take.number === number), number, fields: { seed: 7, prompt: says(number) } }))
-        if (Array.isArray(held.takes)) held.takes = held.takes.map((take: { number: number }) => ("origin" in take ? { ...take, origin: "rendered", tool: "flux.3-klein/image", fields: { seed: 7, prompt: says(take.number) } } : take))
+        if (Array.isArray(held.takes)) held.takes = held.takes.map((take: { number: number }) => ("origin" in take ? { ...take, origin: "rendered", tool: "flux.3-klein/image", fields: { seed: 7, prompt: says(take.number) }, ...(take.number === 2 ? { request: { prompt: { text: "A green boat on flat water." }, aspect_ratio: "9:16", seed: 7 }, prompt_read: "summary: A green boat, as its model wrote it." } : {}) } : take))
         if (held.name === "boat" && Array.isArray(held.prefixes) && !held.prefixes.some((take: { number: number }) => take.number === 3))
           held.prefixes = [...held.prefixes, { number: 3, id: "project-0123456789abcdef0123456789abcdef", prefix: "", run: 7, failure: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory." } }]
         return held
       }
-      window.fetch = async (...asked) => {
-        const answer = await own(...asked)
-        if (!answer.ok || !answer.url.includes("/v1/projects/") || !answer.headers.get("Content-Type")?.includes("application/json")) return answer
-        const body = await answer.text()
-        if (held && body.includes('"versions":[')) await held
-        return new Response(body ? JSON.stringify(marked(JSON.parse(body))) : null, answer)
+      return async (said, json) => {
+        if (held && json.includes('"versions":[')) await held
+        return marked(said)
       }
     })
     // An ask that's sent twice under one key is one render.
@@ -1024,8 +1133,34 @@ test("one more of an older take is asked for with its own words, a double click 
     await tile(1).click()
     const own = focus.getByRole("region", { name: "Take 1" })
     await expect(own.locator(".tw-prompt > p")).toHaveText("A red boat.")
-    await expect(own.locator('[data-fact="Seed"]')).toContainText("7")
+    await expect(own.locator('[data-param="seed"]')).toContainText("7")
     await shots.snap(page, "take_with_its_words")
+    // All that its model got: the picture gets smaller as a whole for it, and has its size again.
+    const frame = async () => {
+      await page.waitForTimeout(400)
+      return (await focus.locator(".focus-frame").boundingBox())!
+    }
+    const large = await frame()
+    await own.locator(".fc-toggle").click()
+    await expect(own.getByRole("group", { name: "The prompt in full" })).toHaveText("A red boat.")
+    await expect(own.locator('[data-param="model"]')).toContainText("FLUX.3 Klein")
+    await expect(own.locator(".fc-body button:not(.fc-refs button)")).toHaveCount(0)
+    const small = await frame()
+    expect(small.height).toBeLessThan(large.height)
+    expect(small.width / small.height).toBeCloseTo(large.width / large.height, 1)
+    const under = (await focus.locator(".focus-below").boundingBox())!
+    expect(small.y + small.height).toBeLessThanOrEqual(under.y)
+    expect(under.y + under.height).toBeLessThanOrEqual(720)
+    await shots.snap(page, "take_in_full")
+    // One that kept what its model was asked with shows that, to the word, and what nobody had set.
+    await tile(2).click()
+    await expect(other.getByRole("group", { name: "The prompt in full" })).toContainText("A green boat, as its model wrote it.")
+    await expect(other.locator('[data-param="aspect_ratio"][data-by="expander"]')).toContainText("9:16")
+    await expect(other.locator(".tw-prompt > p")).toHaveText("A green boat.")
+    await shots.snap(page, "take_as_it_was_asked")
+    await tile(1).click()
+    await own.locator(".fc-toggle").click()
+    expect(await frame()).toEqual(large)
     const size = async () => {
       await page.waitForTimeout(400)
       const { y, height } = (await focus.locator(".focus-frame").boundingBox())!
@@ -1033,9 +1168,10 @@ test("one more of an older take is asked for with its own words, a double click 
     }
     const asTake = await size()
     await focus.getByRole("button", { name: "New Take" }).click()
-    await expect(focus.getByRole("region", { name: "Settings" })).toBeVisible()
+    await expect(focus.getByRole("region", { name: "What it's made with" })).toBeVisible()
     expect(await size()).toEqual(asTake)
-    await focus.locator(".take-draft-close").click({ force: true })
+    // What the box said and no take has is a draft of its own beside it.
+    await noDrafts()
 
     await tile(1).click()
     await render.dblclick()
@@ -1043,7 +1179,7 @@ test("one more of an older take is asked for with its own words, a double click 
     await expect(focus.locator(".making-words")).toHaveText("A red boat.")
     // What it's asked with stands below it, where its draft had its settings.
     const said = focus.getByRole("region", { name: "What it's asked with" })
-    await expect(said.locator('[data-fact="Model"]')).toContainText("FLUX.3 Klein")
+    await expect(said.locator(".fc-toggle")).toContainText("for FLUX.3 Klein")
     await expect.poll(() => runs.size).toBe(1)
     await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/A red boat\./)
     expect(runCozy(["get", "boat"], scratch.projectDir)).not.toMatch(/seed: 7/)
@@ -1054,7 +1190,7 @@ test("one more of an older take is asked for with its own words, a double click 
     await focus.locator('[data-tool-option]:not([aria-selected="true"]):not([data-auto-option])').first().click()
     await expect(focus.getByRole("button", { name: "Model: FLUX.3 Klein" })).toHaveCount(0)
     await focus.locator(".take.making").click()
-    await expect(said.locator('[data-fact="Model"]')).toContainText("FLUX.3 Klein")
+    await expect(said.locator(".fc-toggle")).toContainText("for FLUX.3 Klein")
     await stop.dblclick()
     await expect(stop).toHaveCount(0)
     await page.waitForTimeout(1500)
@@ -1084,6 +1220,57 @@ test("one more of an older take is asked for with its own words, a double click 
   }
 })
 
+
+test("what's typed over the words of a take that's gone on from stays as it's typed, however late those are saved, and over a change from elsewhere", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("typed-over", info)
+  const scratch = createScratchProject("typed_over")
+  let release = () => {}
+  try {
+    const [red, teal] = ["red", "teal"].map((color) => filed(scratch, color, "image", `color=c=${color}:size=1280x720`).split("takes:\n")[1])
+    const boat = (words: string) => `boat:\n  kind: image\n  ${IMAGE_MODEL}:\n    prompt: "${words}"\n`
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${boat("A red boat.")}  takes:\n${red}${teal}`)
+    // What the box itself says is saved only once the test says so.
+    const saved = new Promise<void>((done) => (release = done))
+    await page.route(/\/v1\/projects\/[^/]+\/assets\/boat$/, async (route) => {
+      if (route.request().method() === "PATCH") await saved
+      await route.continue()
+    })
+    await page.goto(`${scratch.url}/nodes/boat`)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="boat"]')
+    await focus.locator('.take[data-take="2"]').click()
+    await focus.locator(".focus-frame").hover()
+    await focus.getByRole("button", { name: "Go on" }).click()
+    const words = focus.locator(".in-frame .mention-text")
+    await expect(words).toHaveText(/v2 A red boat\.$/)
+    await words.click()
+    await page.keyboard.press("ControlOrMeta+a")
+    await page.waitForTimeout(1500)
+    await expect(words, "nothing goes back to what was there before").toHaveText(/v2 A red boat\.$/)
+    await page.keyboard.type("A paper boat.")
+    await expect(words).toHaveText("A paper boat.")
+    release()
+    await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/prompt: "?A paper boat\."?\n/)
+    await page.waitForTimeout(1000)
+    await expect(words).toHaveText("A paper boat.")
+    await shots.snap(page, "as_typed")
+
+    // Changed from elsewhere under a selection, all of it is still selected.
+    await page.keyboard.press("ControlOrMeta+a")
+    const rev = /^ *rev: .*$/m.exec(runCozy(["get", "boat"], scratch.projectDir))![0]
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${boat("A paper boat at night.")}${rev}\n`)
+    await expect(words).toHaveText("A paper boat at night.")
+    await page.keyboard.type("A kite.")
+    await expect(words).toHaveText("A kite.")
+    await expect.poll(() => runCozy(["get", "boat"], scratch.projectDir)).toMatch(/prompt: "?A kite\."?\n/)
+    await expect(words).toHaveText("A kite.")
+    health.assertClean("at the end")
+  } finally {
+    release()
+    await page.close()
+    scratch.cleanup()
+  }
+})
 
 test("a video's Focus: its line sets how long it gets, what it begins and ends with, which part is changed and from where it goes on", async ({ page }, info) => {
   const health = new PageHealthGuard(page)

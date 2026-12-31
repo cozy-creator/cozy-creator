@@ -537,6 +537,9 @@ fn fields_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> output::Record
                 .collect();
             summary.push_str(&format!(" + [{}]", loras.join(", ")));
         }
+        if let Some(better) = &routed.better {
+            summary.push_str(&format!(". {}", better.line));
+        }
         record = record.field("routed", summary);
     }
     if let Some(prompt) = run.request.as_ref().map(|r| &r.prompt)

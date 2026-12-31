@@ -2,7 +2,7 @@ import { type PointerEvent, useEffect, useRef, useState } from "react"
 import type { ToolField } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
-import { autoWords, shapeFallback, shortAutoWords } from "../cardViewModel"
+import { autoWords, isFramed, shapeFallback, shortAutoWords } from "../cardViewModel"
 import { useCanvasStore } from "../context"
 import { fieldsOf, shapeNear } from "../controls"
 import { type FocusResizeStage, useFocusResize } from "../FocusFrame"
@@ -27,7 +27,7 @@ export function CornerResize({ name, view, width, shape, onShape }: { name: stri
   const held = control ? store.valueOf(name, control.field) : undefined
   const override = isRatio(held) ? held : null
   const hasOverride = held !== undefined && held !== null && held !== ""
-  const badge = Boolean(control && (shape || (view.ui.hereWords && (view.asset?.kind === "image" || view.asset?.kind === "video"))))
+  const badge = Boolean(control && (shape || (view.ui.hereWords && (view.asset?.kind === "image" || view.asset?.kind === "video") && !isFramed(view.asset))))
 
   type ActiveDrag = {
     pointerId: number

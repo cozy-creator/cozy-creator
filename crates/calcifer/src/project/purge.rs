@@ -306,11 +306,14 @@ pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
             return Ok((next_due(&lock, window), BTreeSet::new(), vec![], vec![]));
         }
         let doc = Doc::load(folder)?;
-        let kept = kept(&doc, &lock, &gone, &stray);
+        let (kept, seen) = kept_and_seen(&doc, &lock, &gone, &stray);
         let strays = lock.runs.iter().filter(|row| stray.contains(&row_key(row))).map(|row| row.sha256.clone());
-        let mut freed: BTreeSet<String> = gone.iter().flat_map(|key| lock.assets[key].files().cloned()).chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
+        let went = || gone.iter().map(|key| &lock.assets[key]);
+        // What a chat that's gone saw is still another chat's, if it was given to both.
+        let its = went().flat_map(super::folder::Asset::seen).filter(|sha256| !seen.contains(*sha256));
+        let mut freed: BTreeSet<String> = went().flat_map(super::folder::Asset::made).chain(its).cloned().chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
         // What a box had only named itself, now or earlier, another's edit or draft can name too: its Undo puts it back.
-        let made: BTreeSet<&String> = gone.iter().flat_map(|key| lock.assets[key].on_record()).flat_map(super::folder::Version::kept).collect();
+        let made: BTreeSet<&String> = gone.iter().flat_map(|key| lock.assets[key].on_record()).flat_map(super::folder::Version::made).collect();
         if gone.iter().any(|key| !lock.assets[key].held_media.is_empty()) {
             let (over, stay): (Vec<_>, Vec<_>) = lock.assets.iter().partition(|(key, held)| set_aside(key) && held.lapsed(now));
             // Undo can have brought one back since, without its files and beside this row: what it names counts again.
@@ -394,22 +397,32 @@ fn row_key(row: &RunFile) -> RowKey {
 }
 
 pub(super) fn kept(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>) -> BTreeSet<String> {
+    let (mut kept, seen) = kept_and_seen(doc, lock, gone, stray);
+    kept.extend(seen);
+    kept
+}
+
+/// The same, and apart from them what only a chat saw, which holds no file whose own box or take is gone for good.
+fn kept_and_seen(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>) -> (BTreeSet<String>, BTreeSet<String>) {
     let live = |key: &str| doc.find(key).is_some();
-    let mut kept: BTreeSet<String> = lock.named(live).into_iter().map(str::to_owned).collect();
+    // A question on its way is still sent what it names.
+    let mut kept: BTreeSet<String> = lock.pending.values().flat_map(|pending| pending.version.kept()).cloned().collect();
+    let mut seen = BTreeSet::new();
     kept.extend(doc.assets.iter().filter_map(|asset| asset.pin.clone()));
     media_refs::retain(doc, lock, &mut kept);
     for (key, held) in &lock.assets {
         // One that Undo can bring back, or that a render still uses.
         let stays = key.contains(TOMBSTONE) && !gone.contains(key);
         if live(key) || stays {
-            kept.extend(held.files().chain(held.unread.iter().flat_map(|unread| &unread.hashes)).cloned());
+            kept.extend(held.made().chain(held.unread.iter().flat_map(|unread| &unread.hashes)).cloned());
+            seen.extend(held.seen().cloned());
             kept.extend(held.on_record().flat_map(|version| &version.clips).filter_map(|clip| clip.sha256.clone()));
         }
     }
     kept.extend(lock.runs.iter().filter(|row| !stray.contains(&row_key(row))).map(|row| row.sha256.clone()));
     // What a run on its way landed already.
     kept.extend(lock.walk.landing.iter().map(|row| row.sha256.clone()));
-    kept
+    (kept, seen)
 }
 
 /// When the next box set aside in `lock` is due to go. One that's due by `now` and still there waits for a render.

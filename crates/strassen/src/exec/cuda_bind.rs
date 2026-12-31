@@ -1510,6 +1510,7 @@ fn check_operands(
             router,
             router_weight,
             router_bias,
+            pick_bias,
             expert_weights,
             packed_experts,
             shared_weights,
@@ -1540,9 +1541,14 @@ fn check_operands(
             )?;
             ensure(has_workspace, || "moe needs a workspace".to_owned())?;
             check_weight_any_dense(router_weight, experts * dim)?;
-            if let Some(rb) = router_bias {
-                check_weight_any_dense(rb, *experts)?;
+            for bias in router_bias.iter().chain(pick_bias) {
+                check_weight_any_dense(bias, *experts)?;
             }
+            let ggml = packed_experts.as_ref().is_some_and(|pe| pe.up_proj.encoding.is_ggml());
+            ensure(pick_bias.is_none() || ggml, || "a bias for the choice of experts needs them in a GGML format so far".to_owned())?;
+            // The biases are widened where the sum goes later.
+            let biased = router_bias.is_some() || pick_bias.is_some();
+            ensure(!(ggml && biased) || numel(ins[0])? >= *experts as u64, || "fewer numbers in the moe's input than experts".to_owned())?;
             if let Some(pe) = packed_experts {
                 let check_packed_mat = |w: &WeightRef, rows_per_exp: usize, cols: usize| {
                     let total_rows = experts

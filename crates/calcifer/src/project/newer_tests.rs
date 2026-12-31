@@ -86,7 +86,7 @@ fn version(number: u32) -> Version {
     };
     let routed = AutoRouteProvenance {
         router_model: Some("router".into()), tool: "painter/image".into(), checkpoint: Some("ink".into()), loras: vec![AutoRouteLora { model: "fog".into(), strength: Some(0.5) }],
-        params: BTreeMap::from([("steps".into(), json!(8))]), prompt: "A lamp".into(), negative_prompt: Some("rain".into()), rationale: Some("ink suits it".into()), warnings: vec!["slow".into()],
+        params: BTreeMap::from([("steps".into(), json!(8))]), prompt: "A lamp".into(), negative_prompt: Some("rain".into()), rationale: Some("ink suits it".into()), better: None, warnings: vec!["slow".into()],
     };
     Version {
         id: format!("take-{number}"), number, original_number: Some(number), created_at_ms: Some(1_000 + i64::from(number)), inputs: "0011223344556677".into(), files: BTreeMap::from([("still-1".into(), sha('1'))]),
@@ -94,7 +94,8 @@ fn version(number: u32) -> Version {
         run: Some(4), run_id: Some(run_id()), execution_ms: 12, tool: Some("painter/image".into()), pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }), turn: Some(turn()),
         clips: vec![Clip { clip: "<pier>".into(), first: Some(0), out: Some(9), frames: Some(9), framing: Some(Framing::Fit), at: Some(4), row: Some(1), sha256: Some(sha('2')) }], fps: 24.0,
         without: vec![Without { piece: "part_2".into(), why: "no version yet".into(), absent: true }], warnings: vec!["Soft.".into()], text: Some(format!("A lamp, {number}")),
-        fields: Some(Map::from_iter([("prompt".into(), json!("A lamp"))])), with: Some("painter/upscale".into()), routed: Some(routed), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()], failure: Some(refusal()),
+        fields: Some(Map::from_iter([("prompt".into(), json!("A lamp"))])), with: Some("painter/upscale".into()), routed: Some(routed), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()],
+        request: Some(Map::from_iter([("prompt".into(), json!({"text": "A lamp"})), ("steps".into(), json!(8))])), failure: Some(refusal()),
     }
 }
 

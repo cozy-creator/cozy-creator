@@ -371,3 +371,36 @@ export async function still(on: Locator) {
   }, { intervals: [150] }).toBeGreaterThanOrEqual(3)
   return JSON.parse(was) as { x: number; y: number; width: number; height: number }
 }
+
+/** Lays what Calcifer can't make here over what `page` hears of a project: each answer, and each event, goes through what `maker`, run in the page before
+ *  anything else, gives back. A row comes with an answer and with an event, and the newer one counts: laid over answers alone, it's gone with the next
+ *  event. `maker` can use nothing from outside itself. */
+export async function layOver(page: Page, maker: () => (said: unknown, json: string) => unknown) {
+  const install = (mark: ReturnType<typeof maker>) => {
+    const own = window.fetch
+    const marked = async (json: string) => JSON.stringify(await mark(JSON.parse(json), json))
+    const line = async (one: string) => (one.startsWith("data:") && one.slice(5).trim().startsWith("{") ? `data: ${await marked(one.slice(5))}` : one)
+    const events = (body: ReadableStream<Uint8Array>) => {
+      let rest = ""
+      const lines = new TransformStream<string, string>({
+        async transform(text, to) {
+          const all = (rest + text).split("\n")
+          rest = all.pop() ?? ""
+          for (const one of all) to.enqueue(`${await line(one)}\n`)
+        },
+        flush(to) { if (rest) to.enqueue(rest) },
+      })
+      return body.pipeThrough(new TextDecoderStream() as TransformStream<Uint8Array, string>).pipeThrough(lines).pipeThrough(new TextEncoderStream())
+    }
+    window.fetch = async (...asked) => {
+      const answer = await own(...asked)
+      const type = answer.headers.get("Content-Type") ?? ""
+      if (!answer.ok) return answer
+      if (type.includes("text/event-stream") && answer.body) return new Response(events(answer.body), answer)
+      if (!answer.url.includes("/v1/projects/") || !type.includes("application/json")) return answer
+      const body = await answer.text()
+      return new Response(body ? await marked(body) : null, answer)
+    }
+  }
+  await page.addInitScript({ content: `(${install})((${maker})())` })
+}

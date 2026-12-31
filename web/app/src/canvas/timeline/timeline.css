@@ -300,6 +300,13 @@
   height: 100%;
   object-fit: cover;
 }
+.tl-monitor.covers {
+  background: #000;
+  pointer-events: none;
+}
+.tl-monitor.covers.off {
+  visibility: hidden;
+}
 /* Whole, with black beside it, as its film has it. */
 .tl-monitor[data-framing="fit"] {
   background: #000;
@@ -788,8 +795,9 @@
   justify-content: center;
 }
 .tl-scroll {
-  overflow-x: auto;
-  overflow-y: hidden;
+  /* Many rows scroll under the ruler. The film keeps its room. */
+  max-height: max(200px, 46vh);
+  overflow: auto;
   background: var(--well);
 }
 .tl-track {
@@ -798,7 +806,9 @@
   padding-bottom: 10px;
 }
 .tl-rail {
-  position: relative;
+  position: sticky;
+  top: 0;
+  z-index: 5;
   height: 30px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
@@ -829,6 +839,43 @@
   height: var(--tl-clips, 100px);
   margin-top: 8px;
   touch-action: none;
+}
+.tl-clips + .tl-clips {
+  margin-top: 4px;
+}
+/* Over the film's own row, or under it: seen, not heard. */
+.tl-clips.thin :is(.tl-picture, .tl-clip.offline),
+.tl-floats.thin .tl-picture {
+  height: 100%;
+}
+.tl-clips.thin .tl-sound,
+.tl-floats.thin .tl-sound {
+  display: none;
+}
+/* A clip on its way to another row, under the hand. */
+.tl-floats {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 9;
+  height: 0;
+  pointer-events: none;
+}
+/* Let go here, it gets a row of its own. */
+.tl-new-row {
+  position: absolute;
+  top: -6px;
+  left: 0;
+  right: 0;
+  z-index: 8;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--select);
+  pointer-events: none;
+}
+.tl-new-row.under {
+  top: auto;
+  bottom: -6px;
 }
 /* Where the next clip goes: an invitation, part of no film. */
 .tl-slot {
@@ -869,11 +916,12 @@
   /* Clips slide into place as they're reordered, staying end to end. */
   transition:
     transform 0.18s ease-out,
-    width 0.18s ease-out;
-  animation: tl-in 0.18s ease-out;
+    width 0.18s ease-out,
+    opacity 0.18s ease-out;
 }
-@keyframes tl-in {
-  from {
+/* A new one comes up softly. Not the one in the hand, which is drawn anew in every row it comes to. */
+@starting-style {
+  .tl-clip:not(.on) {
     opacity: 0;
   }
 }
@@ -1108,8 +1156,8 @@
 .tl-snap {
   position: absolute;
   left: 0;
-  top: -4px;
-  bottom: -4px;
+  top: 34px;
+  bottom: 0;
   z-index: 7;
   width: 2px;
   margin-left: -1px;
@@ -1204,6 +1252,5 @@
 @media (prefers-reduced-motion: reduce) {
   .tl-clip {
     transition: none;
-    animation: none;
   }
 }

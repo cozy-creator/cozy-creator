@@ -936,6 +936,10 @@ fn take_said(take: &Value) -> Value {
     if let Some(why) = take["error"]["message"].as_str() {
         said.insert("error".into(), why.into());
     }
+    if let Some(tool) = take["routed"]["tool"].as_str() {
+        let better = take["routed"]["better"]["line"].as_str().map_or_else(String::new, |line| format!(" {line}"));
+        said.insert("chosen_by_auto".into(), format!("{tool}.{better}").into());
+    }
     Value::Object(said)
 }
 

@@ -363,7 +363,8 @@ export class PageHistory<S> {
     return Boolean(next && this.editsOf(next).includes(step.edit))
   }
 
-  /** What Undo takes now in `scope`: this page's newest in `scope`, while it isn't an entry yet, else what Calcifer's Undo for `scope` would. */
+  /** What Undo takes now in `scope`: this page's newest in `scope`, while it isn't an entry yet or another window's is newer, else what Calcifer's
+   *  Undo for `scope` would. */
   nextUndo(scope: string = this.activeScope): Next | undefined {
     const entries = this.entriesFor(scope)
     const undoHead = this.heads.get(scope)?.undo
@@ -376,7 +377,9 @@ export class PageHistory<S> {
     const since = own?.apart && top && top.at_ms > (own.seen ?? 0) && !this.stepOf({ entry: top.id })
     if (own && !entry && !since) return { target: { edit: own.edit, scope }, words: own.words }
     const later = entry && top && this.stepOf({ entry: top.id }) && entries.indexOf(top) < entries.indexOf(entry)
-    const next = later ? entry : top
+    // What another window did to the box meanwhile, in another draft of it maybe, is that window's to take back.
+    const theirs = entry && top?.by.via === "page" && top.by.client !== entry.by.client
+    const next = later || theirs ? entry : top
     return next && { target: { entry: next.id, scope }, words: next.words, by: next.by }
   }
 

@@ -373,9 +373,9 @@ async fn prepare_h3_upscale_on_request<'r>(
 
     let [_, _, latent_frames, target_lat_h, target_lat_w] = lat_shape;
     req.stage("encoding prompt");
-    let encoder_prompt = h3_prompt::encoder_prompt(true, &effective_prompt);
+    effective_prompt = h3_prompt::encoder_prompt(true, &effective_prompt);
     let (hs_dev, token_tags) =
-        encode_h3_qwen3vl_on_request(req, &encoder_prompt, &[], &[], cfg.text_dim as usize).await?;
+        encode_h3_qwen3vl_on_request(req, &effective_prompt, &[], &[], cfg.text_dim as usize).await?;
 
     let low_rows = patchify_video_latents(&lat_vals, v_channels, latent_frames, target_lat_h, target_lat_w)
         .map_err(|e| invalid_op("patchify_video_latents", e))?;

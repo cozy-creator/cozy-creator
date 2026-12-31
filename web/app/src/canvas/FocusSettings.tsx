@@ -10,6 +10,7 @@ import { FocusStatus } from "./card/FocusFooter"
 import { autoWords, type CardViewModel, partsMade, shapeFallback } from "./cardViewModel"
 import { useCanvasStore } from "./context"
 import { fieldsOf } from "./controls"
+import { DraftCall, SetPills } from "./DraftCall"
 import { useFocusLayer } from "./FocusFrame"
 import { ComingLine, DraftLine } from "./FocusLine"
 import { ratioBoundsOf } from "./focusResizeMath"
@@ -33,7 +34,7 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
 )
 
 /** The model, and in its list this model's checkpoint and LoRAs and where others are found. */
-function ModelRow({ name, view }: { name: string; view: NodeRecord }) {
+function Model({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const to = useTo()
@@ -44,30 +45,28 @@ function ModelRow({ name, view }: { name: string; view: NodeRecord }) {
   const slots = visibleSlotsOf(tool).length > 0
   return (
     <div ref={own} className="fs-model">
-      <Row label="Model">
-        <ToolName name={name}>
-          {(close) => (
-            <>
-              {slots && (
-                <button
-                  type="button"
-                  className="tool-switcher-option canvas-control"
-                  onClick={() => {
-                    close()
-                    setPicking(true)
-                  }}
-                >
-                  <span>Checkpoint and LoRAs</span>
-                  <span className="muted">{set.length ? `${set.length} set` : "Standard"}</span>
-                </button>
-              )}
-              <Link className="tool-switcher-option" to={`${to("packages")}?tab=browse`} onClick={close}>
-                Find other models
-              </Link>
-            </>
-          )}
-        </ToolName>
-      </Row>
+      <ToolName name={name}>
+        {(close) => (
+          <>
+            {slots && (
+              <button
+                type="button"
+                className="tool-switcher-option canvas-control"
+                onClick={() => {
+                  close()
+                  setPicking(true)
+                }}
+              >
+                <span>Checkpoint and LoRAs</span>
+                <span className="muted">{set.length ? `${set.length} set` : "Standard"}</span>
+              </button>
+            )}
+            <Link className="tool-switcher-option" to={`${to("packages")}?tab=browse`} onClick={close}>
+              Find other models
+            </Link>
+          </>
+        )}
+      </ToolName>
       {picking && <ModelPicker name={name} onClose={() => setPicking(false)} />}
     </div>
   )
@@ -120,13 +119,26 @@ export function FocusSettings({ name, view, vm, onToggleCrop }: { name: string; 
         {status}
       </>
     )
+  const line = view.asset?.kind === "video" && (store.editTargetOf(name) ? <div ref={layer?.setPart} className="fs-part" /> : <DraftLine name={name} view={view} />)
+  // A file with no model yet has only that to choose.
+  if (!view.asset?.tool)
+    return (
+      <>
+        <section className="fs-panel" aria-label="Settings">
+          <b>Settings</b>
+          <div className="fs-rows">
+            <Row label="Model">
+              <Model name={name} view={view} />
+            </Row>
+          </div>
+        </section>
+        {status}
+      </>
+    )
   return (
     <>
-      <section className="fs-panel" aria-label="Settings">
-        {view.asset?.kind === "video" && (store.editTargetOf(name) ? <div ref={layer?.setPart} className="fs-part" /> : <DraftLine name={name} view={view} />)}
-        <b>Settings</b>
+      <SetPills name={name} view={view} vm={vm} model={<Model name={name} view={view} />}>
         <div className="fs-rows">
-          <ModelRow name={name} view={view} />
           <ShapeRow name={name} view={view} />
           <MegapixelsBarControl name={name} view={view} row={(label, control) => <Row label={label}>{control}</Row>} />
           {vm.canCrop && (
@@ -137,9 +149,14 @@ export function FocusSettings({ name, view, vm, onToggleCrop }: { name: string; 
               </button>
             </Row>
           )}
-          {vm.showAssetEdit && <AssetEdit name={name} view={view} editing={vm.editing} />}
+          {vm.showAssetEdit && <AssetEdit name={name} view={view} editing={vm.editing} only="settings" />}
         </div>
         <ModelConfig name={name} />
+      </SetPills>
+      <section className="fs-panel" aria-label="What it's made with">
+        {line}
+        {vm.showAssetEdit && <AssetEdit name={name} view={view} editing={vm.editing} only="inputs" />}
+        <DraftCall name={name} view={view} />
         {vm.showAssetEdit && <RunsLine name={name} view={view} />}
       </section>
       {status}

@@ -552,6 +552,8 @@ pub fn schema(tools: &[Tool]) -> Value {
             "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
             "selected_references": {"type": "array", "items": {"type": "string"}, "readOnly": true, "description": "Semantic reference IDs included in the model invocation"},
             "omitted_references": {"type": "array", "items": {"type": "string"}, "readOnly": true, "description": "Semantic reference IDs omitted by the prompt enhancer"},
+            "request": {"type": "object", "readOnly": true, "description": "All that its function was asked with: the prompt as it was sent, each file by its hash, and every setting. A chat's answer has none, nor a take from before this was kept"},
+            "prompt_read": {"type": "string", "readOnly": true, "description": "The prompt as its model read it, the same as in its request or rewritten into the model's own form, without the frame its text encoder puts around every prompt. For one take by its number, with --full. Missing where that isn't known: its run isn't in this copy of the project, as after a sync, or it was made in several goes, whose words are in `shot`"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
             "shot": {"type": "object", "readOnly": true, "description": "The segments of a take made in several goes and their words, with --full"},

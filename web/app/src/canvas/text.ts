@@ -14,9 +14,9 @@ export const rowsIn = (value: unknown): Row[] => (Array.isArray(value) ? value.f
 
 /** What an Edit holds, in order, as its `timeline` says: the names in `<>`. */
 export function piecesOf(text?: Record<string, unknown>): string[] {
-  const clips = (text?.timeline as { tracks?: { clips?: { clip?: unknown }[] }[] } | undefined)?.tracks?.[0]?.clips
-  if (!Array.isArray(clips)) return []
-  return clips.flatMap((clip) => {
+  const tracks = (text?.timeline as { tracks?: { clips?: { clip?: unknown }[] }[] } | undefined)?.tracks
+  if (!Array.isArray(tracks)) return []
+  return tracks.flatMap((track) => (Array.isArray(track?.clips) ? track.clips : [])).flatMap((clip) => {
     const held = string(clip?.clip)?.match(/<([^<>\s]+)>/)
     return held ? [held[1]] : []
   })

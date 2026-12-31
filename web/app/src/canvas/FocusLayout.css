@@ -118,17 +118,8 @@
 .focus-below > div > * {
   flex: none;
 }
-.focus-below > div > .focus-below-end {
-  flex: 0 1 auto;
-  min-height: 46px;
-  overflow-y: auto;
-}
 .focus-below .active-models {
   max-height: 124px;
-  overflow-y: auto;
-}
-.focus-below .enhanced-drawer-body {
-  max-height: 160px;
   overflow-y: auto;
 }
 /* The references: a picture and a name each. */
@@ -233,6 +224,9 @@
   background: var(--panel);
   color: var(--ink);
   font: 16.5px / 1 var(--sans);
+  gap: 5px;
+  padding: 0 4px;
+  white-space: nowrap;
 }
 .framed .here-side.media-history .media-version-entry {
   position: relative;
@@ -367,37 +361,8 @@
     font-size: 18px;
   }
 }
-.focus-below-end:empty {
-  display: none;
-}
-/* What opens it stands beside "Settings": shut, it takes no room of its own. */
 .focus-below > div {
   position: relative;
-}
-.focus-below-end > .enhanced-drawer {
-  width: auto;
-  margin: 10px 0 0;
-  /* A blur would hold its opener here. */
-  backdrop-filter: none;
-}
-.focus-below:has(.enhanced-drawer-toggle[aria-expanded="true"]) .active-models {
-  max-height: 62px;
-}
-.focus-below-end > .enhanced-drawer > .enhanced-drawer-toggle {
-  position: absolute;
-  top: 11px;
-  right: 18px;
-  width: auto;
-  height: 27px;
-}
-.focus-below:has(.fl-line, .fs-part) .focus-below-end > .enhanced-drawer > .enhanced-drawer-toggle {
-  top: 47px;
-}
-.focus-below-end:has(.enhanced-drawer-toggle[aria-expanded="false"]) {
-  min-height: 0;
-}
-.focus-below-end > .enhanced-drawer:has(> .enhanced-drawer-toggle[aria-expanded="false"]) {
-  display: contents;
 }
 /* A tall sheet is narrow: its words get what room there is. */
 @container focus-frame (max-width: 360px) {
@@ -489,5 +454,12 @@
 @media (max-width: 1399px) {
   .framed .focus-frame .making-words {
     font-size: 18px;
+  }
+}
+@media (max-width: 1399px) {
+  .framed .here-side .take-new-btn {
+    gap: 3px;
+    padding: 0;
+    font-size: 14.5px;
   }
 }

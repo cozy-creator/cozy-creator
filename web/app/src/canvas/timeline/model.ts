@@ -1,5 +1,5 @@
-// An Edit as the box holds it: clips end to end on one track, every point a whole frame at the edit's rate. No gaps and no overlaps
-// can be written, since a clip has no place of its own: where it sits is the sum of what's before it. Time runs left to right at one scale.
+// An Edit as the box holds it: rows of clips, a higher one covering the lower, every point a whole frame at the edit's rate. In its row a clip
+// follows the one before it or begins later, at a frame of its own, so none overlap. Time runs left to right at one scale.
 import type { Asset, Clip, ClipNow, Framing, MainFile, TimelineNow, VersionPrefix } from "../../api/calcifer"
 import type { CanvasStore } from "../CanvasStore"
 import { lookupTool } from "../autoRoute"
@@ -44,6 +44,31 @@ export interface Placed {
   w: number
 }
 
+/** A row of clips. `main`: the film's own, which gives it its sound and its shape. Without it that's the lowest. */
+export interface Row {
+  main?: boolean
+  clips: ClipNow[]
+}
+const EMPTY: Row[] = [{ clips: [] }]
+/** The rows of a cut, from the lowest. */
+export const rowsOf = (cut: { tracks: Row[] } | null | undefined): Row[] => (cut?.tracks.length ? cut.tracks : EMPTY)
+/** Which of them is the film's own. */
+export const ownOf = (rows: Row[]) => Math.max(0, rows.findIndex((row) => row.main))
+export const ownClips = (rows: Row[]) => rows[ownOf(rows)].clips
+/** All clips of a cut, those of the film's own row first. */
+export const allClips = (rows: Row[]) => [...ownClips(rows), ...rows.filter((_, n) => n !== ownOf(rows)).flatMap(({ clips }) => clips)]
+
+/** `rows` as they're kept: one that's empty goes, unless it's the film's own, and that says so only where another is below it. `row`: where the
+ *  one that was at `row` is then, else the film's own. */
+export function tidied(rows: Row[], row = 0): { rows: Row[]; row: number } {
+  const own = ownOf(rows)
+  const kept = rows.map((_, n) => n).filter((n) => n === own || rows[n].clips.length)
+  return {
+    rows: kept.map((n, at) => ({ ...(n === own && at > 0 ? { main: true } : {}), clips: rows[n].clips })),
+    row: Math.max(0, kept.indexOf(kept.includes(row) ? row : own)),
+  }
+}
+
 /** The first clip whose size is known: what a cut's own size is read from. */
 const measured = (clips: ClipNow[]) => clips.find((clip) => displayAspect(clip) !== undefined)
 
@@ -56,8 +81,8 @@ export function cutShape(clips: ClipNow[]): string {
 
 /** What's written as a cut goes from `before` to `after`. With no shape of its own yet (`shape`), its first clip gives it one, once:
  *  from then on clips come and go in it, and only the person changes it. */
-export function cutFields(before: ClipNow[], after: ClipNow[], shape: unknown): { timeline: ReturnType<typeof wire>; aspect_ratio?: string } {
-  const gives = isRatio(shape) ? undefined : [before, after].find(measured)
+export function cutFields(before: Row[], after: Row[], shape: unknown): { timeline: ReturnType<typeof wire>; aspect_ratio?: string } {
+  const gives = isRatio(shape) ? undefined : [before, after].map(ownClips).find(measured)
   return { timeline: wire(after), ...(gives ? { aspect_ratio: cutShape(gives) } : {}) }
 }
 
@@ -124,11 +149,11 @@ export function lay(clips: ClipNow[], fps: number, scale: number): Layout {
   return { placed, frames: end, scale, width: end * scale }
 }
 
-/** The clip showing frame `frame`, the last for one past the end. None: it's in a gap. */
+/** The clip showing frame `frame`, the last for one past the end. None: it's in a gap, or in the black behind the last while another row goes on. */
 export function clipAt(layout: Layout, frame: number): Placed | undefined {
   const showing = layout.placed.filter((place) => place.frames > 0)
   const place = showing.filter((held) => held.at <= frame).at(-1)
-  return place && (frame < place.at + place.frames || place === showing.at(-1)) ? place : undefined
+  return place && (frame < place.at + place.frames || (place === showing.at(-1) && frame >= layout.frames)) ? place : undefined
 }
 
 /** A clip, and the frame it's to begin at. */
@@ -211,12 +236,52 @@ export function letGo(clips: ClipNow[], fps: number, index: number, to: number, 
   return { clips: inRow(puts, fps), index: among }
 }
 
-/** Frame `to` for the clip at `index`, or, within `near` frames of that, where one of its ends meets another clip's, the film's start or the
- *  playhead: at `line`. */
-export function snapped(clips: ClipNow[], fps: number, index: number, to: number, playhead: number, near: number): { at: number; line?: number } {
+/** `rows` without the clip at `index` of row `row`, which may be empty then. */
+export const takenOut = (rows: Row[], fps: number, row: number, index: number): Row[] =>
+  rows.map((held, n) => (n === row ? { ...held, clips: without(held.clips, fps, index) } : held))
+
+/** `clip` let go in row `into` as `letGo` does it, and where it is then. Below the lowest (-1) or above the highest, that's a row of its own. */
+export function putInto(rows: Row[], fps: number, into: number, clip: ClipNow, to: number, hand = to, near = 0): { rows: Row[]; row: number; index: number } {
+  const own = ownOf(rows)
+  const all = rows.map((row, n): Row => ({ main: n === own, clips: row.clips }))
+  if (into < 0) all.unshift({ clips: [] })
+  else if (into >= all.length) all.push({ clips: [] })
+  const row = Math.max(0, Math.min(into, all.length - 1))
+  const { at: _, ...free } = clip
+  const { clips, index } = letGo([...all[row].clips, free], fps, all[row].clips.length, to, hand, near)
+  all[row] = { ...all[row], clips }
+  return { rows: all, row, index }
+}
+
+/** What's seen of `layouts`, the rows' from the lowest, but for the film's own at `own`: a piece of a clip wherever a higher row covers that, or a
+ *  lower one shows in its gaps and behind its end. Where the film's own is seen there's a gap, and a shot that isn't made yet covers nothing. */
+export function coverOf(layouts: Layout[], own: number, frames: number): Layout {
+  const shows = (row: number, from: number) => layouts[row].placed.find((place) => (row === own || !place.clip.missing) && place.frames > 0 && from >= place.at && from < place.at + place.frames)
+  const edges = [...new Set([0, frames, ...layouts.flatMap(({ placed }) => placed.flatMap(({ at, frames: long }) => (long ? [at, at + long] : [])))])].filter((at) => at <= frames).sort((a, b) => a - b)
+  const placed: Placed[] = []
+  let end = 0
+  for (const [n, at] of edges.slice(0, -1).entries()) {
+    const row = [...layouts.keys()].reverse().find((held) => shows(held, at))
+    if (row === undefined || row === own) continue
+    const place = shows(row, at)!
+    const before = placed.at(-1)
+    const long = edges[n + 1] - at
+    const from = place.in + at - place.at
+    if (before && before.clip === place.clip && end === at && before.out === from) {
+      before.frames += long
+      before.out += long
+    } else placed.push({ clip: place.clip, index: placed.length, at, frames: long, gap: at - end, in: from, out: from + long, x: 0, w: 0 })
+    end = at + long
+  }
+  return { placed, frames, scale: 1, width: frames }
+}
+
+/** Frame `to` for the clip at `index`, or, within `near` frames of that, where one of its ends meets another clip's, the film's start, the
+ *  playhead or one of `others`, the ends in the other rows: at `line`. */
+export function snapped(clips: ClipNow[], fps: number, index: number, to: number, playhead: number, near: number, others: number[] = []): { at: number; line?: number } {
   const placed = lay(clips, fps, 1).placed
   const long = placed[index].frames
-  const ends = [0, playhead, ...placed.filter((held) => held.index !== index).flatMap(({ at, frames }) => [at, at + frames])]
+  const ends = [0, playhead, ...others, ...placed.filter((held) => held.index !== index).flatMap(({ at, frames }) => [at, at + frames])]
   const best = ends.flatMap((line) => [{ at: line, line }, { at: line - long, line }]).filter(({ at }) => at >= 0).sort((a, b) => Math.abs(a.at - to) - Math.abs(b.at - to))[0]
   return best && Math.abs(best.at - to) <= near ? best : { at: Math.max(0, to) }
 }
@@ -263,21 +328,19 @@ export function split(clips: ClipNow[], fps: number, frame: number): { clips: Cl
   return { clips: [...clips.slice(0, place.index), ...pieces, ...clips.slice(place.index + 1)], index: place.index + 1 }
 }
 
-/** What `PATCH` writes: `<name>`, and only what says which part of it. Its place in the list is its place on the track. */
-export const wire = (clips: ClipNow[]) => ({
-  tracks: [
-    {
-      clips: clips.map((clip): Clip => {
-        const more = { ...(clip.framing ? { framing: clip.framing } : {}), ...(clip.at ? { at: clip.at } : {}) }
-        if (isStill(clip)) return { clip: clip.clip, ...(clip.frames == null ? {} : { frames: clip.frames }), ...more }
-        return { clip: clip.clip, ...(clip.in ? { in: clip.in } : {}), ...(clip.out == null ? {} : { out: clip.out }), ...more }
-      }),
-    },
-  ],
-})
+const written = (clip: ClipNow): Clip => {
+  const more = { ...(clip.framing ? { framing: clip.framing } : {}), ...(clip.at ? { at: clip.at } : {}) }
+  if (isStill(clip)) return { clip: clip.clip, ...(clip.frames == null ? {} : { frames: clip.frames }), ...more }
+  return { clip: clip.clip, ...(clip.in ? { in: clip.in } : {}), ...(clip.out == null ? {} : { out: clip.out }), ...more }
+}
+
+/** What `PATCH` writes of each clip: `<name>`, and only what says which part of it. Its place in the list is its place in the row. */
+export const wire = (rows: Row[]) => ({ tracks: tidied(rows).rows.map(({ clips, ...row }) => ({ ...row, clips: clips.map(written) })) })
 
 /** Whether two rows of clips are written alike. */
-export const sameCut = (one: ClipNow[], other: ClipNow[]) => JSON.stringify(wire(one)) === JSON.stringify(wire(other))
+export const sameCut = (one: ClipNow[], other: ClipNow[]) => JSON.stringify(one.map(written)) === JSON.stringify(other.map(written))
+
+export const sameRows = (one: Row[], other: Row[]) => JSON.stringify(wire(one)) === JSON.stringify(wire(other))
 
 /** SMPTE timecode, non-drop: `HH:MM:SS:FF`, where people read time. A trim is read in frames. */
 export function timecode(frame: number, fps: number): string {
@@ -334,7 +397,7 @@ export function clipOf(store: CanvasStore, name: string, fps: number): ClipNow |
 export const lookOf = (cut: TimelineNow | null | undefined) =>
   JSON.stringify([
     cut?.fps, cut?.aspect_ratio ?? null, cut?.resolution ?? null, cut?.framing ?? "fill",
-    (cut?.tracks[0]?.clips ?? []).flatMap((clip) => (clip.missing ? [] : [[clip.sha256, clip.in || 0, clip.out ?? null, clip.frames ?? null, clip.framing ?? null, clip.at || 0]])),
+    tidied(rowsOf(cut)).rows.map(({ main, clips }) => [Boolean(main), clips.flatMap((clip) => (clip.missing ? [] : [[clip.sha256, clip.in || 0, clip.out ?? null, clip.frames ?? null, clip.framing ?? null, clip.at || 0]]))]),
   ])
 
 /** Whether a film of `cut` is one of the Timeline as `asset` has it now. */
@@ -351,7 +414,7 @@ export function filmOf(asset: Asset, look: string): Film | undefined {
 
 /** The clips a film was put together without though each has a take, as one whose file can't be read: a sentence each. */
 export function leftOut(film: VersionPrefix | undefined, asset: Asset): string[] {
-  const missing = new Set((asset.timeline?.tracks[0]?.clips ?? []).filter((clip) => clip.missing).map((clip) => nameKey(named(clip))))
+  const missing = new Set(allClips(rowsOf(asset.timeline)).filter((clip) => clip.missing).map((clip) => nameKey(named(clip))))
   return (film?.without ?? []).map((line) => /^(.+?): (.+)$/s.exec(line)).flatMap((said) => (said && !missing.has(nameKey(said[1])) ? [`${said[1]} was left out: ${said[2]}`] : []))
 }
 
@@ -379,19 +442,19 @@ export function heldToTakes(store: CanvasStore, clips: ClipNow[]): { clips: Clip
 /** How long the film of a Timeline is, with the shots that aren't made yet as long as their boxes ask for: the one length it's said to have. */
 export function filmMs(store: CanvasStore, asset: Asset): number {
   const fps = asset.timeline?.fps ?? 24
-  return (lay(withPlans(store, asset.timeline?.tracks[0]?.clips ?? [], fps), fps, 1).frames / fps) * 1000
+  return (Math.max(...rowsOf(asset.timeline).map(({ clips }) => lay(withPlans(store, clips, fps), fps, 1).frames)) / fps) * 1000
 }
 
 /** The files the film of `asset`'s cut would be put together from now, when its newest film is of others: a shot has got its take, a clip another one.
  *  Empty: that film is what the Timeline plays, or it's being made. */
 export function filmOwed(asset: Asset | undefined): string {
-  const files = (clips: ClipNow[] | undefined) => (clips ?? []).flatMap((clip) => (clip.missing ? [] : (clip.sha256 ?? []))).join(" ")
-  const now = files(asset?.timeline?.tracks[0]?.clips)
+  const files = (clips: ClipNow[]) => clips.flatMap((clip) => (clip.missing ? [] : (clip.sha256 ?? []))).join(" ")
+  const now = files(allClips(rowsOf(asset?.timeline)))
   if (!now || asset?.standing === "making") return ""
   const newest = (asset?.prefixes ?? []).filter((version) => version.main).sort((a, b) => b.number - a.number)[0]
-  const made = newest?.timeline?.tracks[0]?.clips
+  const made = allClips(rowsOf(newest?.timeline))
   // A file that couldn't be read then would be left out again.
-  if (made?.some((clip) => clip.missing && clip.missing !== UNMADE && clip.missing !== GONE)) return ""
+  if (made.some((clip) => clip.missing && clip.missing !== UNMADE && clip.missing !== GONE)) return ""
   return files(made) === now ? "" : now
 }
 

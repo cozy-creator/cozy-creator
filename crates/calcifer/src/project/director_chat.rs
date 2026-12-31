@@ -764,6 +764,13 @@ pub(super) fn load_turns(
     Ok(parsed)
 }
 
+/// `turns` as its model is sent them again: without the files that were deleted for good since (cl-1967).
+pub(super) fn as_sent(project: &Project, mut turns: Vec<(DirectorTurnRow, DirectorTurnRecord)>) -> Result<Vec<(DirectorTurnRow, DirectorTurnRecord)>, Error> {
+    let gone = project.folder.gone(&project.folder.lock()?, turns.iter().flat_map(|(_, held)| held.turn.kept()))?;
+    if !gone.is_empty() { turns.iter_mut().for_each(|(_, held)| held.turn.without(&gone)); }
+    Ok(turns)
+}
+
 /// RAII guard preventing concurrent Director Chat turns on the same `box_id`, carrying the
 /// per-`(project, box_id)` Stop channel and notifying `done` on drop.
 struct ActiveGuard {
@@ -872,7 +879,7 @@ async fn prepare_director_turn(
     let loop_enabled = director_loop::is_loop_enabled(project, &box_id)?;
     let first_turn_id = new_key();
     let (active_guard, user_cancel) = ActiveGuard::acquire(project, &box_id, &first_turn_id)?;
-    let existing = load_turns(project, &box_id)?;
+    let existing = as_sent(project, load_turns(project, &box_id)?)?;
     let first_ord = existing.last().map_or(1, |(row, _)| row.ord + 1);
     let first_after_id = existing.last().map(|(row, _)| row.turn_id.clone());
     let prev_cursor = existing.last().map(|(_, rec)| &rec.sync_cursor);

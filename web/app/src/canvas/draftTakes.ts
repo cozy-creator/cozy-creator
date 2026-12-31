@@ -1,3 +1,4 @@
+import type { Asset, Draft } from "../api/calcifer"
 import { isAutoTool } from "./autoRoute"
 import { BOX_METADATA_FIELDS } from "./platformFields"
 import { madeHere } from "./shown"
@@ -18,7 +19,7 @@ export interface DraftTake {
   readonly tool: string | null
   /** Deep-cloned snapshot of editable fields (prompt, parameters, models, lora, etc.). */
   readonly fields: Readonly<Record<string, unknown>>
-  /** Creation timestamp in epoch milliseconds. Its editor is known by it: the id changes once if it's written on after a cancel. */
+  /** Creation timestamp in epoch milliseconds. */
   readonly createdAt: number
 }
 
@@ -138,6 +139,26 @@ export function asksSame(draft: DraftSeed, seed: DraftSeed): boolean {
   return saysSame(asked(draft), asked(seed))
 }
 
+export const draftOfSaid = (said: Draft): DraftTake => ({ id: said.id, number: said.number, createdAt: said.at_ms, tool: said.tool ?? null, fields: snapshotDraftFields(said.fields) })
+
+/**
+ * Box `asset` saying draft `draft`, which isn't the one Calcifer has it say. What Calcifer found out about the box's words says nothing of these.
+ */
+export function asDraft(asset: Asset, draft: DraftSeed): Asset {
+  const own = Object.entries(asset.fields ?? {}).filter(([field]) => BOX_LEVEL_FIELDS.has(field))
+  return {
+    ...asset,
+    tool: draft.tool ?? undefined,
+    fields: { ...Object.fromEntries(own), ...draft.fields } as Asset["fields"],
+    missing: undefined,
+    unused: undefined,
+    reads: undefined,
+    basis: undefined,
+    chosen: undefined,
+    enhancing: undefined,
+  }
+}
+
 export function newDraftId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return `draft-${crypto.randomUUID()}`
@@ -221,17 +242,6 @@ export function updateDraftTake(
   return { ...state, drafts }
 }
 
-/**
- * The active draft says what the box does (`live`), whoever wrote that. If those are another one's words, and not what the active one
- * was `kept` as, the box went back to that other one (an Undo of the switch): then it's the active one, and this one keeps its own.
- */
-export function followBox(state: NodeDraftState, live: DraftSeed, kept?: DraftSeed): NodeDraftState {
-  const active = state.drafts.find((draft) => draft.id === state.activeDraftId)
-  if (!active || saysSame(active, live)) return state
-  const back = kept && saysSame(kept, live) ? undefined : state.drafts.find((draft) => saysSame(draft, live))
-  return back ? { ...state, activeDraftId: back.id } : updateDraftTake(state, active.id, live)
-}
-
 /** Selects `draftId` as active if it exists in `state.drafts`. */
 export function selectDraftTake(state: NodeDraftState, draftId: string): NodeDraftState {
   if (state.activeDraftId === draftId) return state
@@ -293,27 +303,6 @@ export function removeDraftTake(
     removed,
     wasActive: true,
     nextDraft,
-  }
-}
-
-/**
- * A draft sent to render is kept under its take's id, among `sent`: while that take is on its way (`going`) it's no draft, and once it's there
- * (`landed`, a failed one too) it's gone. Whose take is neither was canceled or never came, and is a draft again: `back`.
- */
-export function settleSent(state: NodeDraftState, sent: readonly DraftTake[], going: ReadonlySet<string>, landed: ReadonlySet<string>): { state: NodeDraftState; sent: DraftTake[]; back: DraftTake[] } {
-  const isOne = (draft: DraftTake) => !going.has(draft.id) && !landed.has(draft.id)
-  const stay = state.drafts.filter(isOne)
-  const back = sent.filter((draft) => isOne(draft) && !stay.some((one) => one.id === draft.id))
-  if (!back.length && stay.length === state.drafts.length && !sent.some((draft) => !going.has(draft.id))) return { state, sent: [...sent], back }
-  const drafts = [...stay, ...back].sort((a, b) => (b.createdAt - a.createdAt) || (b.number - a.number))
-  return {
-    state: {
-      drafts,
-      nextNumber: drafts.reduce((max, draft) => Math.max(max, draft.number), 0) + 1,
-      activeDraftId: stay.some((draft) => draft.id === state.activeDraftId) ? state.activeDraftId : null,
-    },
-    sent: [...sent, ...state.drafts].filter((draft, at, all) => going.has(draft.id) && all.findIndex((one) => one.id === draft.id) === at),
-    back,
   }
 }
 

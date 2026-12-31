@@ -448,7 +448,7 @@ fn is_auto_run_request(ask: &RunRequest) -> bool {
 }
 
 /// The fields of an `input` that aren't the chosen tool's.
-const AUTO_FIELDS: &[&str] = &["model", "kind", "capability", "style", "max_vram_gb", "prompt", "negative_prompt"];
+const AUTO_FIELDS: &[&str] = &["model", "kind", "capability", "prompt", "negative_prompt"];
 
 /// A request term that names its field: the field (the routing's own in any case, as a tool's are), its value and whether
 /// that is JSON (`key:=json`). Bare text is `None`, also when it holds an `=` (`a sign saying E=mc2`).
@@ -643,6 +643,9 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
     {
         summary.push_str(&format!(" — {rationale}"));
     }
+    if let Some(better) = &plan.provenance.better {
+        summary.push_str(&format!(". {}", better.line));
+    }
     Note {
         level: NoteLevel::Info,
         message: summary,
@@ -652,9 +655,6 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
 /// Parsed fields from an opt-in `model == "auto"` / `target == "auto"` / `cozy/auto` request.
 struct ParsedAutoAsk {
     original_prompt: String,
-    capability: Option<String>,
-    style: Option<String>,
-    max_vram_gb: Option<u32>,
     node_kind: String,
     user_params: serde_json::Map<String, serde_json::Value>,
 }
@@ -663,15 +663,10 @@ fn parse_auto_request(ask: &RunRequest) -> Result<ParsedAutoAsk, Error> {
     let input = auto_input(ask)?;
     let original_prompt = auto_prompt(&input)?;
     let word = |field: &str| input.get(field).and_then(serde_json::Value::as_str).map(str::to_owned);
-    let (capability, style) = (word("capability"), word("style"));
-    let max_vram_gb = input.get("max_vram_gb").and_then(serde_json::Value::as_u64).and_then(|v| u32::try_from(v).ok());
-    let node_kind = crate::prompts_route::infer_kind(word("kind").as_deref(), capability.as_deref())?;
+    let node_kind = crate::prompts_route::infer_kind(word("kind").as_deref(), word("capability").as_deref())?;
     let user_params = input.into_iter().filter(|(k, v)| !v.is_null() && !AUTO_FIELDS.contains(&k.as_str())).collect();
     Ok(ParsedAutoAsk {
         original_prompt,
-        capability,
-        style,
-        max_vram_gb,
         node_kind,
         user_params,
     })
@@ -859,82 +854,67 @@ async fn resolve_or_prepare_auto_run(
         Some(project) => Some(api.projects.store(api, project).await?.project_id().to_owned()),
         None => None,
     };
+    let may_go = |ask: &RunRequest| Ok::<_, Error>(crate::placement::candidates(api, &crate::placement::Work::named(ask.project.as_deref(), &ask.on))?.machines);
     let route_input = crate::router::RouteInput {
         node_kind: parsed.node_kind.clone(),
         original_prompt: parsed.original_prompt.clone(),
         mentions: Vec::new(),
         user_params: parsed.user_params.clone(),
         images: Vec::new(),
+        on: may_go(ask)?,
     };
-    let prepared = crate::router::prepare_route_with_api(
-        api,
-        project_id.as_deref(),
-        &ask.hub,
-        parsed.capability.as_deref(),
-        parsed.style.as_deref(),
-        parsed.max_vram_gb,
-        route_input,
-        false,
-    )
-    .await?;
+    let prepared = crate::router::prepare_route_with_api(api, project_id.as_deref(), &ask.hub, route_input, false).await?;
 
     let route_key = auto_route_run_key(key);
     let existing = routing_run(api, ask.project.as_deref(), key).await?;
 
-    let route_run = match existing {
-        Some(ref row) => api.calcifer.record(row).map_err(refused)?,
+    let route_run = match &existing {
+        Some(row) => Ok(api.calcifer.record(row).map_err(refused)?),
         None => {
             let route_ask = build_routing_ask(ask, &prepared.system, &prepared.user);
-            let submitted = Box::pin(request(api, &route_key, route_ask)).await?;
-            if submitted.preparing {
-                return Ok(AutoStep::Preparing(submitted));
+            match Box::pin(request(api, &route_key, route_ask)).await {
+                Ok(submitted) if submitted.preparing => return Ok(AutoStep::Preparing(submitted)),
+                Err(why) if !crate::router::cant_be_asked(&why.code) => return Err(why),
+                sent => sent.map(|submitted| submitted.run),
             }
-            submitted.run
         }
     };
-
-    match route_run.status {
-        api::calcifer::Status::Queued
-        | api::calcifer::Status::InProgress
-        | api::calcifer::Status::Unknown => {
+    let ranked = match route_run {
+        Err(why) => crate::router::unasked(&prepared, &why),
+        Ok(run) if matches!(run.status, api::calcifer::Status::Queued | api::calcifer::Status::InProgress | api::calcifer::Status::Unknown) => {
             return Ok(AutoStep::Preparing(Submitted {
-                run: route_run,
+                run,
                 replay: existing.is_some(),
-                notes: vec![Note {
-                    level: NoteLevel::Info,
-                    message: "Routing with Qwen4 to choose the best tool…".into(),
-                }],
+                notes: vec![Note { level: NoteLevel::Info, message: "Routing with Qwen4 to choose the best tool…".into() }],
                 preparing: true,
             }));
         }
-        api::calcifer::Status::Failed | api::calcifer::Status::Canceled => {
-            let detail = route_run
-                .reason
-                .as_ref()
-                .map(|r| r.message.clone())
-                .unwrap_or_else(|| "Auto routing run did not complete.".to_owned());
-            return Err(Error::new(Kind::Unavailable, "auto_route_failed", detail));
-        }
-        api::calcifer::Status::Completed => {}
-    }
+        Ok(run) => ranked_by(&prepared, run)?,
+    };
+    let as_new = onto_routing_machine(api, key, ask).await?;
+    let plan = crate::project::auto::settle(api, &ask.hub, &may_go(ask)?, ranked, None).await;
 
-    let raw_text = crate::vlm::extract_qwen_result_text(route_run.result.as_ref())
-        .or_else(|| route_run.text.first().map(|t| t.text.clone()))
-        .unwrap_or_default();
-    let cleaned = crate::vlm::strip_think_blocks(&raw_text);
-    let plan = crate::router::validate_and_finalize_plan(
-        &cleaned,
+    save_bound_auto_plan(api, ask.project.as_deref(), key, req_digest, &plan).await?;
+    let note = apply_auto_plan_to_request(ask, &plan);
+    Ok(AutoStep::Routed(plan, note, as_new))
+}
+
+/// What `run`, a routing run that has ended, ranked for `prepared`'s request.
+fn ranked_by(prepared: &crate::router::PreparedAutoRoute, run: api::calcifer::Run) -> Result<crate::router::Ranked, Error> {
+    if run.status != api::calcifer::Status::Completed {
+        let (code, said) = run.reason.map_or_else(|| (String::new(), "Auto routing run did not complete.".to_owned()), |reason| (reason.code, reason.message));
+        let why = Error::new(Kind::Unavailable, "auto_route_failed", said);
+        return if crate::router::cant_be_asked(&code) { Ok(crate::router::unasked(prepared, &why)) } else { Err(why) };
+    }
+    let answered = crate::vlm::extract_qwen_result_text(run.result.as_ref()).or_else(|| run.text.first().map(|text| text.text.clone())).unwrap_or_default();
+    crate::router::validate_and_finalize_plans(
+        &crate::vlm::strip_think_blocks(&answered),
         Some(crate::vlm::default_qwen4_checkpoint().to_owned()),
         &prepared.input,
         &prepared.candidates,
         &prepared.catalog,
         &prepared.full_tools,
-    )?;
-
-    save_bound_auto_plan(api, ask.project.as_deref(), key, req_digest, &plan).await?;
-    let note = apply_auto_plan_to_request(ask, &plan);
-    let as_new = onto_routing_machine(api, key, ask).await?;
-    Ok(AutoStep::Routed(plan, note, as_new))
+    )
 }
 
 /// The routing run recorded for the auto request under `key`, if it was sent.
@@ -1765,7 +1745,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             // or fewer GPUs in service than explicitly asked): refused before anything downloads, with the rental its asker may choose instead.
             // So is a run that names its machine: no model runs on a CPU, and it would say so only after its download (cr-760).
             if let Err(e) = &chosen
-                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | "machine_gpu_unusable" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
+                && crate::placement::cant_run(&e.code)
                 && !estimates
             {
                 // A new driver costs nothing, a rental does.
@@ -2604,7 +2584,6 @@ pub(crate) mod tests {
             input: Some(serde_json::Map::from_iter([
                 ("model".into(), serde_json::json!("auto")),
                 ("prompt".into(), serde_json::json!("wushu fighter in rain")),
-                ("style".into(), serde_json::json!("anime")),
                 ("negative_prompt".into(), serde_json::json!("stale negative")),
             ])),
             input_text: Some("stale: text".into()),
@@ -2621,6 +2600,7 @@ pub(crate) mod tests {
         let plan = crate::router::AutoRoutePlan {
             model_key: "sdxl/image@person-a/pony-mix".into(),
             tool: "sdxl/image".into(),
+            title: "SDXL".into(),
             prompt_field: "prompt".into(),
             models_override: Some(serde_json::json!({
                 "model": {
@@ -2644,8 +2624,10 @@ pub(crate) mod tests {
                 negative_prompt: None,
                 rationale: Some("Highest anime routing score with wushu LoRA".into()),
                 router_model: Some("qwen4-35b".into()),
+                better: None,
                 warnings: Vec::new(),
             },
+            unasked: false,
         };
 
         // As the CLI sends them, every spelling of one prompt reads the same, and only what the routing read is kept from the tool.
@@ -2690,7 +2672,6 @@ pub(crate) mod tests {
         assert!(model_auto.loras.contains(&"model=kungfu/wushu-action,0.8".to_owned()));
         let input = model_auto.input.as_ref().unwrap();
         assert!(input.get("model").is_none());
-        assert!(input.get("style").is_none());
         assert!(input.get("instructions").is_none());
         // Stale negative_prompt is removed when plan.negative_prompt is None.
         assert!(input.get("negative_prompt").is_none());
@@ -3971,8 +3952,8 @@ pub(crate) mod tests {
             // That one card isn't all that Auto chooses by: it reads the catalog beside its first choice, and never again.
             let reads = || heard.lock().unwrap().iter().filter(|path| *path == "/v1/models").count();
             for _ in 0..3 {
-                let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![] };
-                crate::router::prepare_route_with_api(&api, None, "", None, None, None, input, false).await.unwrap();
+                let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![], on: vec![] };
+                crate::router::prepare_route_with_api(&api, None, "", input, false).await.unwrap();
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 assert_eq!(reads(), 1);
             }
@@ -4592,12 +4573,13 @@ pub(crate) mod tests {
     /// A routing's choice: FLUX.3 Klein, for a picture of a cat.
     fn a_cat() -> crate::router::AutoRoutePlan {
         crate::router::AutoRoutePlan {
-            model_key: "flux-3-klein/image".into(), tool: "flux-3-klein/image".into(), prompt_field: "prompt".into(),
+            model_key: "flux-3-klein/image".into(), tool: "flux-3-klein/image".into(), title: "FLUX.3 Klein".into(), prompt_field: "prompt".into(),
             models_override: None, lora_override: None, params: BTreeMap::new(), prompt: "a cat".into(), negative_prompt: None,
             provenance: ::api::calcifer::project::AutoRouteProvenance {
                 router_model: None, tool: "flux-3-klein/image".into(), checkpoint: None, loras: vec![], params: BTreeMap::new(),
-                prompt: "a cat".into(), negative_prompt: None, rationale: None, warnings: vec![],
+                prompt: "a cat".into(), negative_prompt: None, rationale: None, better: None, warnings: vec![],
             },
+            unasked: false,
         }
     }
 
@@ -4714,8 +4696,8 @@ pub(crate) mod tests {
             "target": "auto", "project": id, "terms": ["prompt=a cat"], "on": ["new:rtx-5090"], "gpus": 2, "agreed": {"usd_micros_per_hour": 5_000_000},
         })).unwrap();
         let quoted = crate::router::scoped_candidates_with_api(&api, None, "", "image", "a cat", &[]).await.unwrap();
-        let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![] };
-        let routed = crate::router::prepare_route_with_api(&api, None, "", None, None, None, input, false).await.unwrap().candidates;
+        let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![], on: vec![] };
+        let routed = crate::router::prepare_route_with_api(&api, None, "", input, false).await.unwrap().candidates;
         for tools in [quoted, routed] {
             let cannot: Vec<_> = tools.iter().filter(|tool| api::builtins::servable(&tool.id).is_err()).map(|tool| &tool.id).collect();
             assert!(!tools.is_empty() && cannot.is_empty(), "routing may choose tools this build can't run: {cannot:?}");
@@ -4782,6 +4764,7 @@ pub(crate) mod tests {
         let plan = AutoRoutePlan {
             model_key: "flux-2/image".into(),
             tool: "flux-2/image".into(),
+            title: "FLUX.2".into(),
             prompt_field: "prompt".into(),
             models_override: None,
             lora_override: None,
@@ -4797,8 +4780,10 @@ pub(crate) mod tests {
                 prompt: "A tabby cat on a sunlit windowsill".into(),
                 negative_prompt: None,
                 rationale: Some("Best photorealistic image model".into()),
+                better: None,
                 warnings: vec![],
             },
+            unasked: false,
         };
         save_bound_auto_plan(&api, None, "key-standalone-1", "sha256:abc", &plan).await.unwrap();
         let loaded = load_bound_auto_plan(&api, None, "key-standalone-1", "sha256:abc")

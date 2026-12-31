@@ -80,7 +80,7 @@ describe("A Timeline's shape", () => {
   it("comes from its first clip once, and no clip changes it after that", async () => {
     const { cutFields, cutShape } = await load("canvas/timeline/model")
     const [tall, wide, odd] = [clip(720, 1280), clip(1344, 768), clip(1000, 700)]
-    const shape = (before, after, own) => cutFields(before, after, own).aspect_ratio
+    const shape = (before, after, own) => cutFields([{ clips: before }], [{ clips: after }], own).aspect_ratio
     assert.equal(cutShape([]), "16:9")
     assert.deepEqual([tall, wide, odd].map((one) => cutShape([one])), ["9:16", "16:9", "3:2"])
     assert.equal(shape([], [tall, wide], undefined), "9:16")
@@ -151,7 +151,7 @@ describe("A Timeline's shape", () => {
     const [a, b, c] = ["a", "b", "c"].map((name) => ({ clip: `<${name}>`, sha256: name, path: name, field: "video", holds: 48 }))
     const film = [a, b, c]
     const at = (clips) => lay(clips, 24, 1).placed.map((held) => `${held.clip.sha256}${held.at}`).join(" ")
-    const says = (clips) => wire(clips).tracks[0].clips.map((clip) => clip.at ?? "-").join(" ")
+    const says = (clips) => wire([{ clips }]).tracks[0].clips.map((clip) => clip.at ?? "-").join(" ")
     const both = (clips) => [at(clips), says(clips)]
     // Dragged into the open it stays there, and the others where they were.
     const right = letGo(film, 24, 2, 120)
@@ -206,6 +206,51 @@ describe("A Timeline's shape", () => {
     assert.deepEqual([10, 30, 80, 120, 500].map((frame) => clipAt(apart, frame)?.clip.sha256), [undefined, "a", undefined, "b", "b"])
     assert.deepEqual(both(split([{ ...a, at: 24 }, b], 24, 34).clips), ["a24 a34 b72", "24 - -"])
   })
+  it("has rows: a clip let go over or under them all makes one, an empty one goes, and the film's own is known", async () => {
+    const { allClips, coverOf, lay, lookOf, ownOf, putInto, sameRows, snapped, takenOut, tidied, wire } = await load("canvas/timeline/model")
+    // 48 frames each: a at 0, b at 48, c at 96.
+    const [a, b, c] = ["a", "b", "c"].map((name) => ({ clip: `<${name}>`, sha256: name, path: name, field: "video", holds: 48 }))
+    const film = [{ clips: [a, b, c] }]
+    const says = (rows) => rows.map((row) => `${row.main ? "own: " : ""}${lay(row.clips, 24, 1).placed.map((held) => `${held.clip.sha256}${held.at}`).join(" ")}`)
+    const moved = (rows, row, index, into, to, hand = to, near = 0) => {
+      const next = putInto(takenOut(rows, 24, row, index), 24, into, rows[row].clips[index], to, hand, near)
+      return { ...tidied(next.rows, next.row), index: next.index }
+    }
+    // Over the first two. What followed it moves up, as when it's deleted.
+    const over = moved(film, 0, 1, 1, 24)
+    assert.deepEqual([says(over.rows), over.row, over.index], [["a0 c48", "b24"], 1, 0])
+    assert.deepEqual(wire(over.rows), { tracks: [{ clips: [{ clip: "<a>" }, { clip: "<c>" }] }, { clips: [{ clip: "<b>", at: 24 }] }] })
+    // Under them, the film's own row says that it is.
+    const under = moved(film, 0, 2, -1, 0)
+    assert.deepEqual([says(under.rows), under.row, ownOf(under.rows)], [["c0", "own: a0 b48"], 0, 1])
+    assert.deepEqual(wire(under.rows).tracks[1], { main: true, clips: [{ clip: "<a>" }, { clip: "<b>" }] })
+    assert.deepEqual(allClips(under.rows).map(({ sha256 }) => sha256), ["a", "b", "c"], "the film's own first")
+    // Back into it, its row is gone, and the mark with it.
+    const back = moved(under.rows, 0, 0, 1, 96)
+    assert.deepEqual([says(back.rows), back.row, back.index], [["a0 b48 c96"], 0, 2])
+    assert.ok(sameRows(back.rows, film))
+    // On another clip, that makes the room there isn't before it.
+    assert.deepEqual(says(moved(over.rows, 0, 0, 1, 30, 40).rows), ["c0", "a0 b48"])
+    // The film's own stays when it's empty.
+    assert.deepEqual(says(moved([{ clips: [a] }], 0, 0, -1, 0).rows), ["a0", "own: "])
+    // The only one of the highest row, pulled above that, is where it was.
+    assert.ok(sameRows(moved(over.rows, 1, 0, 2, 24).rows, over.rows))
+    assert.notEqual(lookOf({ fps: 24, tracks: over.rows }), lookOf({ fps: 24, tracks: [{ clips: [...over.rows[0].clips, ...over.rows[1].clips] }] }))
+    assert.deepEqual(snapped([b], 24, 0, 45, 200, 6, [48]), { at: 48, line: 48 }, "to an end in another row")
+
+    // Seen: the highest there is, else the film's own, else what's under it.
+    const seen = (rows) => {
+      const layouts = rows.map((clips) => lay(clips, 24, 1))
+      const cover = coverOf(layouts, 1, Math.max(...layouts.map(({ frames }) => frames)))
+      return cover.placed.map((held) => `${held.clip.sha256} ${held.at}+${held.frames} from ${held.in}, black ${held.gap}`)
+    }
+    assert.deepEqual(seen([[], [a, b], [{ ...c, at: 24 }]]), ["c 24+48 from 0, black 24"], "over a seam it's one piece")
+    assert.deepEqual(seen([[{ ...c, at: 24 }], [a, { ...b, at: 60 }], []]), ["c 48+12 from 24, black 48"], "in a gap")
+    assert.deepEqual(seen([[{ ...c, at: 100 }], [a], []]), ["c 100+48 from 0, black 100"], "past its end")
+    const top = [{ ...c, sha256: "d", at: 30, out: 12 }]
+    assert.deepEqual(seen([[], [a, b], [{ ...c, at: 24 }], top]), ["c 24+6 from 0, black 24", "d 30+12 from 0, black 0", "c 42+30 from 18, black 0"])
+    assert.deepEqual(seen([[], [a, b], [{ ...c, at: 24, missing: "no version yet", planned: 48 }]]), [], "one that isn't made yet covers nothing")
+  })
   it("shows the frame an end is pulled to by the cut that makes, and never opens the clip beside it", async () => {
     const { Preview } = await load("canvas/timeline/Preview")
     const { inSteps, lay } = await load("canvas/timeline/model")
@@ -239,7 +284,7 @@ describe("A Timeline's shape", () => {
   it("keeps a clip's own way as the clip is cut in two and written", async () => {
     const { split, wire } = await load("canvas/timeline/model")
     const cut = split([clip(720, 1280, { framing: "fit" }), clip(1344, 768)], 24, 20)
-    assert.deepEqual(wire(cut.clips).tracks[0].clips, [{ clip: "<c720>", out: 20, framing: "fit" }, { clip: "<c720>", in: 20, framing: "fit" }, { clip: "<c1344>" }])
+    assert.deepEqual(wire([{ clips: cut.clips }]).tracks[0].clips, [{ clip: "<c720>", out: 20, framing: "fit" }, { clip: "<c720>", in: 20, framing: "fit" }, { clip: "<c1344>" }])
   })
 })
 
@@ -304,6 +349,19 @@ describe("While a dropped file is on its way to Calcifer", () => {
         if (body) drafts.set(draft, body)
         else drafts.delete(draft)
         return { rev: ++made, takes: [...drafts].map(([of, kept]) => ({ ...kept, id: of })) }
+      },
+      // The open one's words are the box's.
+      patchDraft: async (project, name, draft, { active, fields, typed }) => {
+        const said = { ...fields, ...typed?.to }
+        const box = () => Object.fromEntries(Object.entries(held.get(name)).filter(([field]) => field !== "node_kind"))
+        if (active && !drafts.get(draft).active) {
+          for (const [of, kept] of drafts) if (kept.active) drafts.set(of, { ...kept, active: false, fields: box() })
+          drafts.set(draft, { ...drafts.get(draft), active: true })
+          held.set(name, { node_kind: held.get(name).node_kind, ...drafts.get(draft).fields })
+        }
+        const answer = drafts.get(draft).active && Object.keys(said).length ? await client.patchAsset(project, name, { fields, typed }) : { etag: `e${made}`, was: "other", fields: said, heads: [`h${made}`] }
+        if (!drafts.get(draft).active) drafts.set(draft, { ...drafts.get(draft), fields: { ...drafts.get(draft).fields, ...said } })
+        return { ...answer, drafts: { rev: ++made, takes: [...drafts].map(([of, kept]) => ({ ...kept, id: of })) } }
       },
     }
     outbox = new Outbox()

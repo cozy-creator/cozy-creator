@@ -1390,6 +1390,9 @@ pub struct Router {
     pub score: RouterScore,
     pub renorm: bool,
     pub combine: DType,
+    /// What the experts' weights are multiplied by in the end.
+    #[serde(default = "Router::unscaled")]
+    pub scale: CanonicalF32,
 }
 
 impl Default for Router {
@@ -1399,7 +1402,36 @@ impl Default for Router {
             score: RouterScore::Softmax,
             renorm: true,
             combine: DType::F32,
+            scale: Self::unscaled(),
         }
+    }
+}
+
+impl Router {
+    fn unscaled() -> CanonicalF32 {
+        CanonicalF32::new(1.0)
+    }
+
+    /// The `top_k` experts of a token by its `logits`, the best first and of two alike the first, each with the weight of its
+    /// output. `pick_bias` is added to the scores for the choice only.
+    pub(crate) fn picks(&self, logits: &[f32], pick_bias: Option<&[f32]>, top_k: usize) -> Vec<(usize, f32)> {
+        let scores: Vec<f32> = match self.score {
+            RouterScore::Softmax => {
+                let largest = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let powers: Vec<f32> = logits.iter().map(|&l| (l - largest).exp()).collect();
+                let sum: f32 = powers.iter().sum();
+                let inverse = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                powers.into_iter().map(|p| p * inverse).collect()
+            }
+            RouterScore::Sigmoid => logits.iter().map(|&l| (1.0 / (1.0 + (-f64::from(l)).exp())) as f32).collect(),
+        };
+        let chosen_by = |e: usize| scores[e] + pick_bias.map_or(0.0, |bias| bias[e]);
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        order.sort_by(|&a, &b| chosen_by(b).total_cmp(&chosen_by(a)).then(a.cmp(&b)));
+        order.truncate(top_k);
+        let sum: f32 = order.iter().map(|&e| scores[e]).sum();
+        let sum = if self.renorm && sum > 0.0 { sum } else { 1.0 };
+        order.into_iter().map(|e| (e, scores[e] / sum * self.scale.to_f32())).collect()
     }
 }
 
@@ -1417,6 +1449,9 @@ pub struct MoeKeys {
     /// separate `{expert_prefix}.{e}.{proj}.weight` tensors (GGUF Qwen4 / Qwen3.5-MoE layout).
     #[serde(default)]
     pub packed_experts: bool,
+    /// One number for each expert that steers the choice only ([`Router`]), if the model has them.
+    #[serde(default)]
+    pub pick_bias: Option<String>,
 }
 
 impl Default for MoeKeys {
@@ -1429,6 +1464,7 @@ impl Default for MoeKeys {
             up_proj: "up_proj".to_owned(),
             down_proj: "down_proj".to_owned(),
             packed_experts: false,
+            pick_bias: None,
         }
     }
 }
@@ -2139,6 +2175,9 @@ pub enum OpKind {
         router: Router,
         router_weight: WeightRef,
         router_bias: Option<WeightRef>,
+        /// `[experts]`, added to the scores for the choice only.
+        #[serde(default)]
+        pick_bias: Option<WeightRef>,
         expert_weights: Vec<MoeExpertWeights>,
         /// Optional packed 3D `[experts, out, in]` routed expert weights (GGUF MoE layout).
         #[serde(default)]
@@ -2575,6 +2614,7 @@ impl OpKind {
             Self::Moe {
                 router_weight,
                 router_bias,
+                pick_bias,
                 expert_weights,
                 packed_experts,
                 expert_slots,
@@ -2582,9 +2622,8 @@ impl OpKind {
                 ..
             } => {
                 out.push(router_weight);
-                if let Some(b) = router_bias {
-                    out.push(b);
-                }
+                out.extend(router_bias);
+                out.extend(pick_bias);
                 if let Some(slots) = expert_slots {
                     out.push(&slots.room);
                 }
@@ -3532,6 +3571,7 @@ impl CanonicalHasher {
                 router,
                 router_weight,
                 router_bias,
+                pick_bias,
                 expert_weights,
                 packed_experts,
                 expert_slots,
@@ -3559,6 +3599,8 @@ impl CanonicalHasher {
                 self.write_str(router.combine.as_str());
                 self.write_weight_ref(router_weight);
                 self.write_opt_weight(router_bias.as_ref());
+                self.write_opt_weight(pick_bias.as_ref());
+                self.write_u32(router.scale.to_bits());
                 self.write_usize(expert_weights.len());
                 for ew in expert_weights {
                     self.write_opt_weight(ew.gate_proj.as_ref());

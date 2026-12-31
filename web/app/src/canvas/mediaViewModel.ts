@@ -7,6 +7,7 @@ import { onlyHere, type PageFiles } from "./pageFiles"
 import { faceOf, makes, makingRun, orbitOf, shownOf, valuesOf, watched, type Orbit, type Shown } from "./shown"
 import { clearWatchOverlay, glimpseOf, isOnItsWay, type GlimpseFrame, type NodeRecord } from "./state"
 import { lineOf } from "./text"
+import { allClips, rowsOf } from "./timeline/model"
 
 export { orbitOf as readOrbitMeta, type Orbit as OrbitMeta }
 
@@ -222,8 +223,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
 
   const words = lineOf(valuesOf(view), asset ? fieldsOf(asset, tools) : [])
   // An Edit with no film yet is its first clip, and with no clip, what it's for.
-  const clips = asset?.timeline?.tracks[0]?.clips
-  const firstClip = clips?.find((clip) => clip.sha256 && !clip.missing)?.sha256 ?? undefined
+  const firstClip = allClips(rowsOf(asset?.timeline)).find((clip) => clip.sha256 && !clip.missing)?.sha256 ?? undefined
   const hasTimeline = Boolean(asset?.timeline)
   const canMake = makes(view)
   const blank = !shown && !firstClip
@@ -314,8 +314,8 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
       primary = { kind: "blank_words", words }
     } else {
       const emptyBlank = blank && !words
-      const note = emptyBlank ? (clips ? "Drag videos and images here" : field === "file" ? "A file" : undefined) : undefined
-      const glyph = emptyBlank && !clips && faceOf(view) === "edit" && !making && field ? GLYPHS[field] : undefined
+      const note = emptyBlank ? (hasTimeline ? "Drag videos and images here" : field === "file" ? "A file" : undefined) : undefined
+      const glyph = emptyBlank && !hasTimeline && faceOf(view) === "edit" && !making && field ? GLYPHS[field] : undefined
       primary = { kind: "blank_empty", note, glyph }
     }
   }

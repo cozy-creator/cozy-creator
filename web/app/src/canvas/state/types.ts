@@ -30,6 +30,8 @@ export interface GlimpseFrame {
 
 /** What goes with one render: a pickup, its take's id, and optional new rental: its card, count and agreed price. */
 export interface Also {
+  /** The draft it's made of. */
+  readonly draft?: string
   readonly characterLook?: string
   readonly videoShot?: string
   readonly videoSpan?: string
@@ -196,6 +198,8 @@ export type RenderOverlay =
 
 export interface TimelinePlace {
   readonly clip: number | null
+  /** The row that clip is in, from the lowest. */
+  readonly row: number | null
   readonly frame: number
   readonly zoom: number
   readonly left: number
@@ -269,7 +273,12 @@ export interface NodeRecord {
   readonly id: NodeId
   readonly localName: string
   readonly serverName: string | null
+  /** Its row, as the draft says that's written in here. */
   readonly serverAsset?: Asset
+  /** The draft whose words it shows: the one written in here, or else the one the box says. */
+  readonly says?: string
+  /** The one written in here. */
+  readonly draft?: string
   /** The project document's heads `serverAsset` was read at. */
   readonly serverHeads?: string[]
   readonly serverEntity?: Entity

@@ -3285,15 +3285,14 @@ fn collect_op_weights<'a>(
             hidden,
             router_weight,
             router_bias,
+            pick_bias,
             expert_weights,
             packed_experts,
             shared_weights,
             ..
         } => {
             out.push((router_weight, vec![*experts, *in_features]));
-            if let Some(b) = router_bias {
-                out.push((b, vec![*experts]));
-            }
+            out.extend(router_bias.iter().chain(pick_bias).map(|b| (b, vec![*experts])));
             if let Some(pe) = packed_experts {
                 if let Some(g) = &pe.gate_proj {
                     out.push((g, vec![*experts, *hidden, *in_features]));

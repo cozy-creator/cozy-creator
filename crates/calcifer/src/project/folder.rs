@@ -461,6 +461,10 @@ pub(crate) struct Version {
     /// Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted_references: Vec<String>,
+    /// All that its function was asked with: its words as they were sent, each file by its hash, and every setting. Private as its words are.
+    /// None for a chat's answer: that would be the whole conversation again (`turn`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<serde_json::Map<String, serde_json::Value>>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,
@@ -494,8 +498,15 @@ impl Version {
 
     /// Every file it needs: its own, and a chat's turn's.
     pub(crate) fn kept(&self) -> impl Iterator<Item = &String> {
-        self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::kept))
+        self.made().chain(self.seen())
     }
+
+    /// Those that are its own.
+    pub(crate) fn made(&self) -> impl Iterator<Item = &String> { self.files.values() }
+
+    /// Those that its chat was shown or looked at. Where they're from decides about them: one that's deleted for good goes, whatever chat saw it (cl-1967).
+    /// One that came from nowhere else stays with the chat.
+    pub(crate) fn seen(&self) -> impl Iterator<Item = &String> { self.turn.iter().flat_map(super::chat::Turn::kept) }
 
     /// Whether it's a chat's answer, which the chat can go on from: one that failed partway too, with the words it had got to.
     pub(crate) fn answers(&self) -> bool {
@@ -760,8 +771,15 @@ impl Asset {
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
     pub(crate) fn files(&self) -> impl Iterator<Item = &String> {
-        self.on_record().flat_map(Version::kept).chain(&self.held).chain(&self.held_media)
+        self.made().chain(self.seen())
     }
+
+    /// Those but what its chat saw.
+    pub(crate) fn made(&self) -> impl Iterator<Item = &String> {
+        self.on_record().flat_map(Version::made).chain(&self.held).chain(&self.held_media)
+    }
+
+    pub(crate) fn seen(&self) -> impl Iterator<Item = &String> { self.on_record().flat_map(Version::seen) }
 
     /// A delete set it aside and its undo window ended by `now`: nothing brings it back.
     pub(crate) fn lapsed(&self, now: i64) -> bool {
@@ -3456,6 +3474,13 @@ impl Folder {
         snapshot
     }
 
+    /// Those of `seen`, files that a chat was shown or looked at, that are gone for good: the document says so, and neither `files/` nor a machine has them.
+    pub(super) fn gone<'a>(&self, lock: &Lock, seen: impl Iterator<Item = &'a String>) -> Result<BTreeSet<String>, Error> {
+        let away: BTreeSet<&String> = seen.filter(|sha256| lock.files.get(*sha256).is_none_or(|file| self.missing(file))).collect();
+        if away.is_empty() { return Ok(BTreeSet::new()); }
+        Ok(self.document()?.map(|doc| doc.purged_among(|file| away.contains(file))).transpose()?.unwrap_or_default())
+    }
+
     /// The project document an act began from: what words typed on an older one merge into (`crdt::Document::typed`).
     pub(super) fn document(&self) -> Result<Option<Arc<super::crdt::Document>>, Error> {
         match acting(self.id()) {
@@ -5218,6 +5243,7 @@ mod audit_tests {
             prompt: "masterpiece, best quality, ranger, ink_lines".into(),
             negative_prompt: Some("worst quality, blurry".into()),
             rationale: Some("Selected anime SDXL checkpoint with ink LoRA.".into()),
+            better: None,
             warnings: vec![],
         };
         let auto_ver = Version {
