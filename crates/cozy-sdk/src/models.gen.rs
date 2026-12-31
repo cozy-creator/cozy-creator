@@ -233,14 +233,23 @@ impl ModelRequest for CharacterCropRequest {
 /// Structured field payload for `CharacterFindInVideoLookForItem`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CharacterFindInVideoLookForItem {
-    pub looks: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub what: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looks: Option<String>,
+    #[serde(rename = "as", default, skip_serializing_if = "Option::is_none")]
+    pub r#as: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<bool>,
-    pub from_s: f64,
-    pub until_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<i64>,
 }
 
-/// Request payload for `character/find_in_video`: Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it.
+/// Request payload for `character/find_in_video`: Find things, people and places in a video by a short name or a description, and get the best picture of each: a crop, cut out on white, head and shoulders, the whole picture, or a part of the place with nobody in it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CharacterFindInVideoRequest {
     pub video: MediaInput,

@@ -48,7 +48,7 @@ pub struct Frames {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum As {
+enum Give {
     Head,
     CutOut,
     Crop,
@@ -61,8 +61,7 @@ struct Look {
     #[serde(default)]
     what: Vec<String>,
     looks: Option<String>,
-    #[serde(rename = "as")]
-    shape: Option<As>,
+    give: Option<Give>,
     #[serde(default)]
     place: bool,
     #[serde(default)]
@@ -72,18 +71,18 @@ struct Look {
 }
 
 impl Look {
-    fn shape(&self) -> As {
-        match self.shape {
-            Some(shape) => shape,
-            None if self.place => As::Empty,
-            None if self.what.is_empty() => As::Head,
-            None => As::Crop,
+    fn give(&self) -> Give {
+        match self.give {
+            Some(give) => give,
+            None if self.place => Give::Empty,
+            None if self.what.is_empty() => Give::Head,
+            None => Give::Crop,
         }
     }
 
     /// The names it's looked for by.
     fn names(&self) -> Vec<&str> {
-        match self.what.is_empty() || self.shape() == As::Empty {
+        match self.what.is_empty() || self.give() == Give::Empty {
             true => vec![PERSON, ANIMAL],
             false => self.what.iter().map(|name| name.trim()).collect(),
         }
@@ -314,7 +313,7 @@ impl Seen {
         let mut best: Vec<(f64, Hit)> = appearances(&hits).iter().filter_map(|one| {
             let worth = worth(one, &hits, &self.pictures);
             // Somebody is known by their face.
-            let faced = |hit: &Hit| if look.shape() == As::Head && self.face(hit).is_none() { 0.3 } else { 1.0 };
+            let faced = |hit: &Hit| if look.give() == Give::Head && self.face(hit).is_none() { 0.3 } else { 1.0 };
             worth.into_iter().zip(one).map(|(worth, hit)| (worth * faced(hit), *hit)).max_by(|a, b| a.0.total_cmp(&b.0))
         }).filter(|(worth, _)| *worth > 0.0).collect();
         best.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -330,10 +329,10 @@ impl Seen {
 
     fn chosen(&self, of: usize, look: &Look, hit: &Hit) -> Chosen {
         let (width, height) = self.sides(hit.frame);
-        let part = match look.shape() {
-            As::Head => head(width, height, hit.bounds, self.face(hit)),
-            As::Whole | As::Empty => CropRect { x: 0, y: 0, width, height },
-            As::Crop | As::CutOut => part(width, height, with_room(hit.bounds)),
+        let part = match look.give() {
+            Give::Head => head(width, height, hit.bounds, self.face(hit)),
+            Give::Whole | Give::Empty => CropRect { x: 0, y: 0, width, height },
+            Give::Crop | Give::CutOut => part(width, height, with_room(hit.bounds)),
         };
         Chosen { of, frame: hit.frame, bounds: hit.bounds, score: hit.score, name: hit.name, part }
     }
@@ -355,7 +354,7 @@ async fn see(req: &mut Request<'_>, input: &FindInVideoInput, look: &[Look]) -> 
     let shown: BTreeSet<usize> = at_s.iter().map(|at| times.partition_point(|time| time <= at).saturating_sub(1)).collect();
     let at_s: Vec<f64> = shown.into_iter().map(|n| times[n]).collect();
     let mut names: Vec<String> = vec![];
-    for name in look.iter().flat_map(Look::names).chain(look.iter().any(|one| one.shape() == As::Head).then_some(FACE)) {
+    for name in look.iter().flat_map(Look::names).chain(look.iter().any(|one| one.give() == Give::Head).then_some(FACE)) {
         if !names.iter().any(|held| held == name) { names.push(name.to_owned()) }
     }
     if names.len() > 8 {
@@ -403,12 +402,12 @@ pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Resu
     let mut chosen = vec![];
     // All questions first: what cuts out may need the memory that the language model is in.
     for (of, one) in look.iter().enumerate() {
-        match one.shape() {
-            As::Empty => chosen.extend(seen.empty(of, one)),
-            As::Whole if one.what.len() > 1 => chosen.extend(seen.together(of, one)),
-            shape => {
+        match one.give() {
+            Give::Empty => chosen.extend(seen.empty(of, one)),
+            Give::Whole if one.what.len() > 1 => chosen.extend(seen.together(of, one)),
+            give => {
                 let mut best = seen.each(one);
-                if let Some(looks) = one.looks.as_deref().filter(|looks| !looks.trim().is_empty() && (best.len() > 1 || shape == As::Head) && !best.is_empty()) {
+                if let Some(looks) = one.looks.as_deref().filter(|looks| !looks.trim().is_empty() && (best.len() > 1 || give == Give::Head) && !best.is_empty()) {
                     match meant(req, &seen, &best, looks).await? {
                         Some(at) => best = vec![best[at]],
                         // A name fits what it's given for; by a description alone, nobody is better than somebody else.
@@ -429,15 +428,15 @@ pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Resu
         let CropRect { x, y, width, height } = one.part;
         let frame = &seen.frames[one.frame];
         let image = StagedMedia::new(frame.staged_ref()).map_err(invalid)?;
-        let picture = match look[one.of].shape() {
-            As::Whole => frame.clone(),
-            As::Crop | As::Empty => req.spawn(CROP, CropInput { image, x, y, width, height, side: None }).await?,
-            As::Head => {
+        let picture = match look[one.of].give() {
+            Give::Whole => frame.clone(),
+            Give::Crop | Give::Empty => req.spawn(CROP, CropInput { image, x, y, width, height, side: None }).await?,
+            Give::Head => {
                 let head = req.spawn(CROP, CropInput { image, x, y, width, height, side: Some(SIDE) }).await?;
                 let cut = RemoveBackgroundInput::from_wire_value(json!({"image": head.staged_ref(), "output_mode": "white"})).map_err(invalid)?;
                 req.spawn(birefnet::REMOVE_BACKGROUND, cut).await?
             }
-            As::CutOut => cut_out(req, &seen, &one).await?,
+            Give::CutOut => cut_out(req, &seen, &one).await?,
         };
         found.pictures.push(picture);
         found.of.push(one.of as i64);
@@ -458,7 +457,8 @@ async fn cut_out(req: &mut Request<'_>, seen: &Seen, one: &Chosen) -> Result<Ima
     let (picture, mask) = (req.open_image(frame).await?, req.open_image(&outlines.masks[at]).await?);
     let (rgb, mask) = (picture.to_rgb8()?, mask.to_rgb8()?);
     let CropRect { x, y, width, height } = one.part;
-    let row = |line: u32| (x..x + width).map(move |column| ((line * picture.width() + column) * 3) as usize);
+    let across = picture.width();
+    let row = |line: u32| (x..x + width).map(move |column| ((line * across + column) * 3) as usize);
     let made = (y..y + height).flat_map(row).flat_map(|n| if mask[n] > 127 { [rgb[n], rgb[n + 1], rgb[n + 2]] } else { [255; 3] }).collect();
     req.image_from_host(HostImage::from_rgb8(width, height, made)?, &ImageEncode::png()).await
 }
@@ -498,10 +498,10 @@ mod tests {
 
     #[test]
     fn what_was_asked_before_names_existed_means_the_same() {
-        let shape = |asked: Value| serde_json::from_value::<Look>(asked).unwrap().shape();
-        assert_eq!(shape(json!({"looks": "Mara: grey hair", "place": false, "from_s": 1.0, "until_s": 5.0})), As::Head);
-        assert_eq!(shape(json!({"looks": "a workshop", "place": true, "from_s": 1.0, "until_s": 5.0})), As::Empty);
-        assert_eq!(shape(json!({"what": ["robot"]})), As::Crop);
+        let give = |asked: Value| serde_json::from_value::<Look>(asked).unwrap().give();
+        assert_eq!(give(json!({"looks": "Mara: grey hair", "place": false, "from_s": 1.0, "until_s": 5.0})), Give::Head);
+        assert_eq!(give(json!({"looks": "a workshop", "place": true, "from_s": 1.0, "until_s": 5.0})), Give::Empty);
+        assert_eq!(give(json!({"what": ["robot"]})), Give::Crop);
     }
 
     fn hit(frame: usize, bounds: [f64; 4]) -> Hit {

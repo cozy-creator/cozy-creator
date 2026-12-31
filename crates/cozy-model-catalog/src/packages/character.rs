@@ -52,10 +52,10 @@ pub struct CropInput {
 /// - `what`: a short name with one or two features, such as "robot" or "man in a striped apron". Several: a picture that shows them together.
 ///   Left out: a person or an animal.
 /// - `looks`: all that's known of them, to choose by if several fit the name.
-/// - `as`: `head` and shoulders on white; `cut_out` whole, on white; `crop`; the `whole` picture; or `empty`, the widest part of it with
+/// - `give`: `head` and shoulders on white; `cut_out` whole, on white; `crop`; the `whole` picture; or `empty`, the widest part of it with
 ///   nobody in it. Left out: `head` without a name, else `crop`.
 /// - `most`: so many finds, the best picture of each.
-const LOOK_FOR: &str = r#"{"list":{"fields":[{"name":"what","type":{"list":"str"},"wire":"optional"},{"name":"looks","type":"str","wire":"optional"},{"name":"as","type":{"literal":["head","cut_out","crop","whole","empty"]},"wire":"optional"},{"default":false,"name":"place","type":"bool","wire":"optional"},{"default":0.0,"name":"from_s","type":"float","wire":"optional"},{"name":"until_s","type":"float","wire":"optional"},{"default":1,"name":"most","type":"int","wire":"optional"}]}}"#;
+const LOOK_FOR: &str = r#"{"list":{"fields":[{"default":[],"name":"what","type":{"list":"str"},"wire":"optional"},{"name":"looks","type":"str","wire":"optional"},{"name":"give","type":{"literal":["head","cut_out","crop","whole","empty"]},"wire":"optional"},{"default":false,"name":"place","type":"bool","wire":"optional"},{"default":0.0,"name":"from_s","type":"float","wire":"optional"},{"name":"until_s","type":"float","wire":"optional"},{"default":1,"name":"most","type":"int","wire":"optional"}]}}"#;
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
@@ -95,6 +95,9 @@ const CROP: CallSpec = call("character", "crop", false);
 const FRAMES: CallSpec = call("character", "frames", false);
 const CUT_OUT: CallSpec = call("birefnet", "remove_background", true);
 const SEGMENT: CallSpec = call("sam3", "segment", true);
+/// Asked only which of several is meant, and heads alone are cut out by hand.
+const CHOOSE: CallSpec = CallSpec { needs: Some("request.look_for.exists(one, one.looks != null && one.looks != \"\")"), ..ASK };
+const CUT_HEAD: CallSpec = CallSpec { needs: Some("request.look_for.exists(one, one.give == \"head\" || (one.give == null && !one.place && size(one.what) == 0))"), ..CUT_OUT };
 const FOUND: &str = r#"{"fields":[{"name":"pictures","type":{"list":{"asset":"image"}}},{"name":"of","type":{"list":"int"}},{"name":"at_s","type":{"list":"float"}},{"name":"scores","type":{"list":"float"}},{"name":"boxes","type":{"list":{"list":"float"}}}]}"#;
 const PICTURES: &str = r#"{"fields":[{"name":"frames","type":{"list":{"asset":"image"}}}]}"#;
 const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"description","type":"str"}]}"#;
@@ -108,7 +111,7 @@ const ENTRIES: &[EntrypointSpec] = &[
     entrypoint_spec::<FindInVideoInput>(OutputKind::Multi)
         .with_module("character")
         .with_accelerator(false)
-        .with_calls(&[ASK, FRAMES, CROP, CUT_OUT, SEGMENT])
+        .with_calls(&[CHOOSE, FRAMES, CROP, CUT_HEAD, SEGMENT])
         .with_result_json(FOUND),
     entrypoint_spec::<FramesInput>(OutputKind::Multi)
         .with_module("character")
