@@ -822,7 +822,7 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::FLOAT, workspace: WorkspaceRule::Prepared { query: "gdn_decay_gate_workspace_bytes" }, ..backend("cuda_backend::gdn_decay_gate", OpTag::GdnDecayGate, EncodingMatch::DenseFloat) },
     KernelRow { activation: DTypeMask::FLOAT, workspace: WorkspaceRule::Prepared { query: "ple_gate_value_workspace_bytes" }, ..backend("cuda_backend::ple_gate_value", OpTag::PleGateValue, NO_W) },
     KernelRow { activation: BF16_F32, ..backend("cuda_backend::gated_stream_sum", OpTag::GatedStreamSum, NO_W) },
-    KernelRow { activation: BF16_F32, ..backend("cuda_backend::gated_stream_add", OpTag::GatedStreamAdd, NO_W) },
+    KernelRow { activation: BF16_F32, workspace: WorkspaceRule::Prepared { query: "gated_stream_add_workspace_bytes" }, ..backend("cuda_backend::gated_stream_add", OpTag::GatedStreamAdd, NO_W) },
     KernelRow { activation: DTypeMask::FLOAT, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "qsa_index_blocks_workspace_bytes" }, ..backend("cuda_backend::qsa_index_blocks", OpTag::QsaIndexBlocks, EncodingMatch::DenseFloat) },
     cpu("cpu_ref_timestep_embedding", OpTag::TimestepEmbedding, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_tap", OpTag::Tap, EXACT) },

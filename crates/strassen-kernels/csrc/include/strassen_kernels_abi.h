@@ -1083,7 +1083,7 @@ STRASSEN_KERNEL(fn_type = "FnCozySvdqQuantize", unit = "custom/svdquant.cu", gro
 STRASSEN_EXPORT CuResult svdquant_quantize(const void* x, bool x_half, const float* p, const float* g, const void* down, void* act, void* ascales, void* la, int m, int k, int r, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenSiluMulBf16", unit = "custom/activation.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16")
-STRASSEN_EXPORT CuResult swiglu_bf16(const void* gate_up, const void* up, void* out, int64_t rows, int inner_dim, int64_t in_row_stride, int64_t out_row_stride, int gate_first, cudaStream_t stream);
+STRASSEN_EXPORT CuResult swiglu_bf16(const void* gate_up, const void* up, void* out, int64_t rows, int inner_dim, int64_t in_row_stride, int64_t out_row_stride, int gate_first, int clamped, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenFusedTanhGateResidualBf16", unit = "custom/residual.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16")
 STRASSEN_EXPORT CuResult tanh_gated_residual_bf16(void* out, const void* residual, const void* x, const void* gate, int64_t rows, int cols, int64_t rows_per_gate, cudaStream_t stream);
@@ -1099,6 +1099,12 @@ STRASSEN_EXPORT CuResult unary_activation_f16(const void* src, void* dst, int op
 
 STRASSEN_KERNEL(fn_type = "FnStrassenUnary", unit = "custom/activation.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "f32")
 STRASSEN_EXPORT CuResult unary_activation_f32(const void* src, void* dst, int op, float param, int64_t count, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenStreamMixAddBf16", unit = "custom/stream_mix.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16")
+STRASSEN_EXPORT CuResult stream_mix_add_bf16(const void* x, const void* y, const float* gate, const float* mix, float* matrices, void* out, int64_t rows, int dim, float scale, int iterations, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenStreamSumBf16", unit = "custom/stream_mix.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16")
+STRASSEN_EXPORT CuResult stream_sum_bf16(const void* x, const float* gate, void* out, int64_t rows, int dim, float scale, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenUpsampleNearest2xBf16", unit = "custom/resample.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "bf16")
 STRASSEN_EXPORT CuResult upsample_nearest_2x_bf16(const void* src, void* dst, int batch, int channels, int h_in, int w_in, cudaStream_t stream);
@@ -1210,6 +1216,8 @@ STRASSEN_BUNDLE_FIELD(rms_norm_bf16, rms_norm_bf16, true)
 STRASSEN_BUNDLE_FIELD(qk_rms_norm_bf16, qk_rms_norm_bf16, true)
 STRASSEN_BUNDLE_FIELD(silu_bf16, silu_bf16, true)
 STRASSEN_BUNDLE_FIELD(silu_mul_bf16, swiglu_bf16, true)
+STRASSEN_BUNDLE_FIELD(stream_mix_add_bf16, stream_mix_add_bf16, true)
+STRASSEN_BUNDLE_FIELD(stream_sum_bf16, stream_sum_bf16, true)
 STRASSEN_BUNDLE_FIELD(gelu_tanh_bf16, gelu_tanh_bf16, true)
 STRASSEN_BUNDLE_FIELD(rope_4d_bf16, rope_4d_bf16, true)
 STRASSEN_BUNDLE_FIELD(flash_sdpa_bf16, flash_attention_d128, true)

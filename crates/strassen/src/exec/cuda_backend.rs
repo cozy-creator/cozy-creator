@@ -12460,6 +12460,10 @@ impl LiveExecBackend {
                         Error::Config("single_head_sdpa_tiled workspace overflow".into())
                     })
             }
+            ("gated_stream_add_workspace_bytes", OpKind::GatedStreamAdd { mix_iterations, .. }) => Ok(match mix_iterations {
+                Some(_) => (input(0, 1)?.shape[0] as u64 * 64).next_multiple_of(256),
+                None => 0,
+            }),
             ("quick_gelu_workspace_bytes", OpKind::QuickGelu) => {
                 let x = input(0, 1)?;
                 let numel = x.numel().map_err(|e| refuse(e.to_string()))?;
@@ -17284,7 +17288,7 @@ impl LiveExecBackend {
                     }),
                 }
             }
-            OpKind::SwiGluPacked { gate_first } => {
+            OpKind::SwiGluPacked { gate_first, clamped } => {
                 let out_desc = output_descs[0];
                 let dim = *out_desc.shape.last().unwrap_or(&1);
                 let numel = out_desc.numel().map_err(|e| ExecError::Backend {
@@ -17295,6 +17299,9 @@ impl LiveExecBackend {
                 let in_ptr = ptr_of(&input_slices[0].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
                 match out_desc.dtype {
+                    DType::Bf16 if *clamped => {
+                        cuda.ops().clamped_swiglu_bf16(in_ptr, out_ptr, rows, dim as i32, *gate_first, stream).map_err(|e| map_strassen_err(&node.name, 0, e))
+                    }
                     DType::Bf16 => cuda
                         .ops()
                         .silu_mul_bf16(
@@ -21473,6 +21480,12 @@ impl LiveExecBackend {
                     Ok(())
                 }
             }
+            OpKind::GatedStreamSum { scale } if input_descs[1].shape.len() == 2 => {
+                let [t, d] = [input_descs[0].shape[0], input_descs[0].shape[2]];
+                cuda.ops()
+                    .stream_sum_bf16(in_ptr(0)?, in_ptr(1)?, ptr_of(&output_slices[0].1)?, t as i64, d as i32, scale.to_f32(), stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
             OpKind::GatedStreamSum { scale } => {
                 let desc = input_descs[0];
                 let [t, s, d] = [desc.shape[0], desc.shape[1], desc.shape[2]].map(|n| n as i32);
@@ -21491,7 +21504,15 @@ impl LiveExecBackend {
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e))
             }
-            OpKind::GatedStreamAdd { scale } => {
+            OpKind::GatedStreamAdd { scale, mix_iterations: Some(iterations) } => {
+                let [t, d] = [input_descs[0].shape[0], input_descs[0].shape[2]];
+                let room = workspace_slice.ok_or_else(|| ExecError::Backend { context: node.name.clone(), detail: "no room for the matrices".to_owned() })?;
+                let at = [in_ptr(0)?, in_ptr(1)?, in_ptr(2)?, in_ptr(3)?, ptr_of(room)?, ptr_of(&output_slices[0].1)?];
+                cuda.ops()
+                    .stream_mix_add_bf16(at, t as i64, d as i32, scale.to_f32(), *iterations as i32, stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::GatedStreamAdd { scale, mix_iterations: None } => {
                 let desc = input_descs[0];
                 let [t, s, d] = [desc.shape[0], desc.shape[1], desc.shape[2]].map(|n| n as i32);
                 let dt = ggml_float_type(&node.name, desc.dtype)?;
@@ -25874,7 +25895,7 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
-            OpKind::SwiGluPacked { gate_first } => {
+            OpKind::SwiGluPacked { gate_first, clamped } => {
                 let in_desc = input_descs[0];
                 let in_off = input_slices[0].1.offset as usize;
                 let out_desc = output_descs[0];
@@ -25892,8 +25913,8 @@ impl LiveExecBackend {
                         let a = read_elem_f32(&self.cpu_arena, in_off, in_row + c, in_desc.dtype)?;
                         let b = read_elem_f32(&self.cpu_arena, in_off, in_row + dim + c, in_desc.dtype)?;
                         let (g, u) = if *gate_first { (a, b) } else { (b, a) };
-                        let silu_g = g / (1.0_f32 + (-g).exp());
-                        write_elem_f32(&mut self.cpu_arena, out_off, out_row + c, out_desc.dtype, silu_g * u)?;
+                        let act = if *clamped { crate::exec::graph::FfnAct::SwiGlu7 } else { crate::exec::graph::FfnAct::SwiGlu };
+                        write_elem_f32(&mut self.cpu_arena, out_off, out_row + c, out_desc.dtype, crate::exec::moe_ref::activation(act, g, u))?;
                     }
                 }
                 Ok(())
@@ -29168,33 +29189,15 @@ impl LiveExecBackend {
                 Ok(())
             }
             OpKind::GatedStreamSum { scale } => {
-                let desc = input_descs[0];
-                let at = [&input_slices[0], &input_slices[1], &output_slices[0]]
-                    .map(|s| s.1.offset as usize);
-                super::executor::gated_stream_sum_ref(
-                    &mut self.cpu_arena,
-                    at,
-                    &desc.shape,
-                    desc.dtype,
-                    scale.to_f32(),
-                )
+                let (desc, gate) = (input_descs[0], input_descs[1]);
+                let at = [&input_slices[0], &input_slices[1], &output_slices[0]].map(|s| s.1.offset as usize);
+                super::executor::gated_stream_sum_ref(&mut self.cpu_arena, at, &desc.shape, [desc.dtype, gate.dtype], gate.shape.len() == 2, scale.to_f32())
             }
-            OpKind::GatedStreamAdd { scale } => {
-                let desc = input_descs[0];
-                let at = [
-                    &input_slices[0],
-                    &input_slices[1],
-                    &input_slices[2],
-                    &output_slices[0],
-                ]
-                .map(|s| s.1.offset as usize);
-                super::executor::gated_stream_add_ref(
-                    &mut self.cpu_arena,
-                    at,
-                    &desc.shape,
-                    desc.dtype,
-                    scale.to_f32(),
-                )
+            OpKind::GatedStreamAdd { scale, mix_iterations } => {
+                let (desc, gate) = (input_descs[0], input_descs[2]);
+                let at = [&input_slices[0], &input_slices[1], &input_slices[2], &output_slices[0]].map(|s| s.1.offset as usize);
+                let mix = mix_iterations.map(|n| (input_slices[3].1.offset as usize, n));
+                super::executor::gated_stream_add_ref(&mut self.cpu_arena, at, &desc.shape, [desc.dtype, gate.dtype], scale.to_f32(), mix)
             }
             OpKind::PleGateValue => {
                 let k_desc = input_descs[0];

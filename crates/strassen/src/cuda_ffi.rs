@@ -7310,6 +7310,39 @@ impl StrassenKernelOps {
         self.fused_gate_residual_f16(x, x, sub, gate, rows, dim, rows_per_batch, stream)
     }
 
+    /// [`crate::exec::graph::FfnAct::SwiGlu7`] on `[rows, 2 * dim]`, gate and up side by side.
+    pub(crate) fn clamped_swiglu_bf16(&self, gate_up: CuDevicePtr, out: CuDevicePtr, rows: i64, dim: i32, gate_first: bool, stream: StreamHandle) -> Result<()> {
+        // SAFETY: Caller supplies valid device buffers of these shapes.
+        check_cu("swiglu_bf16", unsafe {
+            (self.ew().silu_mul_bf16)(gate_up as _, std::ptr::null(), out as _, rows, dim, 2 * i64::from(dim), i64::from(dim), i32::from(gate_first), 1, stream.raw())
+        })
+    }
+
+    /// Four streams a row into one, `scale * sum_s(sigmoid(gate[s]) * x[s])`: `x` `[rows, 4, dim]` BF16, `gate` `[rows, 4]` F32.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stream_sum_bf16(&self, x: CuDevicePtr, gate: CuDevicePtr, out: CuDevicePtr, rows: i64, dim: i32, scale: f32, stream: StreamHandle) -> Result<()> {
+        // SAFETY: Caller supplies valid device buffers of these shapes.
+        check_cu("stream_sum_bf16", unsafe { (self.ew().stream_sum_bf16)(x as _, gate as _, out as _, rows, dim, scale, stream.raw()) })
+    }
+
+    /// Four streams a row mixed by a doubly stochastic matrix, with `scale * sigmoid(gate[s]) * y` into each: `mix` `[rows, 4, 4]` F32,
+    /// its logits, and `matrices` room for as many. `out` may be `x`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stream_mix_add_bf16(
+        &self,
+        [x, y, gate, mix, matrices, out]: [CuDevicePtr; 6],
+        rows: i64,
+        dim: i32,
+        scale: f32,
+        iterations: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        // SAFETY: Caller supplies valid device buffers of these shapes.
+        check_cu("stream_mix_add_bf16", unsafe {
+            (self.ew().stream_mix_add_bf16)(x as _, y as _, gate as _, mix as _, matrices as _, out as _, rows, dim, scale, iterations, stream.raw())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn silu_mul_bf16(
         &self,
@@ -7335,6 +7368,7 @@ impl StrassenKernelOps {
                 in_row_stride,
                 out_row_stride,
                 i32::from(gate_first),
+                0,
                 stream.raw(),
             )
         })

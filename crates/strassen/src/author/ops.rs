@@ -1402,7 +1402,8 @@ impl<'g> Ops<'g> {
     }
 
     /// `scale * sum_s(x[t, s] * sigmoid(gate[t, s]))`: `S` parallel streams `[T, S, D]` into `[T, D]`,
-    /// under a gate per element (`[T, S, D]`, its values before the sigmoid). The read side of gated hyper-connections.
+    /// under a gate per element (`[T, S, D]`, its values before the sigmoid) or per stream (`[T, S]` in F32). The read side of gated
+    /// hyper-connections.
     pub fn gated_stream_sum(
         &self,
         x: Value<'g>,
@@ -1422,6 +1423,12 @@ impl<'g> Ops<'g> {
         scale: f32,
     ) -> AuthorResult<Value<'g>> {
         self.net.gated_stream_add(x, y, gate, scale)
+    }
+
+    /// As [`Self::gated_stream_add`], with the streams mixed first: `sum_j(M[t, s, j] * x[t, j]) + scale * sigmoid(gate[t, s]) * y[t]`.
+    /// `M[t]` is doubly stochastic, by `iterations` of Sinkhorn-Knopp from `mix: [T, S, S]`, its logits. Gate and logits are F32.
+    pub fn mixed_stream_add(&self, x: Value<'g>, y: Value<'g>, gate: Value<'g>, mix: Value<'g>, scale: f32, iterations: u32) -> AuthorResult<Value<'g>> {
+        self.net.mixed_stream_add(x, y, gate, mix, scale, iterations)
     }
 
     /// QSA sparse lightning-indexer cache update + compact `[seq_q, top_k_blocks + 2]` `I32`
@@ -2000,6 +2007,10 @@ impl<'g> Ops<'g> {
     pub fn swiglu_packed(&self, proj: Value<'g>, gate_first: bool) -> AuthorResult<Value<'g>> {
         self.net.swiglu_packed(proj, gate_first)
     }
+    /// As [`Self::swiglu_packed`] with GPT-OSS's clamps: `min(g, 7) * sigmoid(1.702 * min(g, 7)) * (clamp(u, -7, 7) + 1)`.
+    pub fn clamped_swiglu_packed(&self, proj: Value<'g>, gate_first: bool) -> AuthorResult<Value<'g>> {
+        self.net.clamped_swiglu_packed(proj, gate_first)
+    }
     pub fn swiglu_linear(
         &self,
         name: &str,
@@ -2531,6 +2542,34 @@ mod tests {
     use super::*;
     use crate::author::net::MemoryWeightResolver;
     use crate::exec::graph::OpKind;
+
+    /// Wanted are the numbers of MAGI-2's own formulas (`_apply_hpre`, `_sinkhorn_knopp`, `_hyper_connect`) in 64 bits, for the second row.
+    #[test]
+    fn streams_are_read_and_mixed_as_in_magi_2() {
+        use crate::exec::kernels::ExecTarget;
+        use crate::exec::planner::compile_plan_ladder;
+        use crate::exec::{LiveExecBackend, execute_plan};
+        const ROWS: usize = 3;
+        const DIM: usize = 2;
+        let desc = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
+        let inputs = [("x", desc(&[ROWS, 4, DIM])), ("y", desc(&[ROWS, DIM])), ("gate", desc(&[ROWS, 4])), ("mix", desc(&[ROWS, 4, 4]))];
+        let graph = Ops::record_multi(&inputs, &MemoryWeightResolver::new(), |ops, v| {
+            Ok(vec![ops.gated_stream_sum(v[0], v[2], 1.0)?, ops.mixed_stream_add(v[0], v[1], v[2], v[3], 2.0, 20)?])
+        })
+        .unwrap();
+        let some = |n: usize, step: usize, size: f32| -> Vec<u8> { (0..n).flat_map(|i| ((((i * step + 3) % 17) as f32 / 8.0 - 1.0) * size).to_le_bytes()).collect() };
+        let feed = [some(ROWS * 4 * DIM, 5, 1.0), some(ROWS * DIM, 7, 1.0), some(ROWS * 4, 11, 1.0), some(ROWS * 16, 13, 2.0)];
+        let feed = graph.inputs.iter().copied().zip(feed).collect();
+        let plan = compile_plan_ladder(&graph, ExecTarget::CpuRef, &crate::exec::expert_slots::tests::budget()).unwrap().primary().unwrap().clone();
+        let out = execute_plan(&graph, &plan, &mut LiveExecBackend::new(crate::Engine::cpu(crate::SmArch::Sm120)), &feed).unwrap();
+        let row = |at: usize, n: usize| -> Vec<f32> { out.outputs[&graph.outputs[at]][n * 4..2 * n * 4].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect() };
+
+        let want = [vec![-0.356_488_38, 0.291_317_18], vec![-0.953_891, -0.928_508, -1.220_523, 0.096_362, -0.871_371, 0.140_006, -1.527_86, 0.057_944]];
+        for (at, want) in want.iter().enumerate() {
+            let got = row(at, want.len());
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5), "{got:?} for {want:?}");
+        }
+    }
 
     #[test]
     fn linear_auto_cast_and_cast_if_needed_match_dense_weight_encoding() {

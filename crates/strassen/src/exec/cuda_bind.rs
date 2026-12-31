@@ -261,6 +261,11 @@ fn descs<'g>(graph: &'g OpGraph, ids: &[ValId]) -> Option<Vec<&'g TensorDesc>> {
     ids.iter().map(|&v| graph.value_desc(v)).collect()
 }
 
+/// What the kernels for one gate a stream and for mixed streams take.
+fn four_streams(x: &TensorDesc) -> bool {
+    x.shape[1] == 4 && x.shape[2].is_multiple_of(2) && x.dtype == DType::Bf16
+}
+
 fn ensure(ok: bool, why: impl FnOnce() -> String) -> Result<(), String> {
     if ok { Ok(()) } else { Err(why()) }
 }
@@ -2626,8 +2631,13 @@ fn check_operands(
         }
         OpKind::GatedStreamSum { .. } => {
             arity(ins, outs, 2, 1)?;
-            same(ins[0], ins[1], "gated_stream_sum gate")?;
             let [t, s, d] = dims::<3>(ins[0], "gated_stream_sum input")?;
+            if ins[1].shape.len() == 2 {
+                ensure(four_streams(ins[0]), || format!("one gate a stream needs 4 streams in BF16, got {:?} {}", ins[0].shape, ins[0].dtype))?;
+                shaped(ins[1], Some(&[t, s]), DType::F32, "gated_stream_sum gate")?;
+            } else {
+                same(ins[0], ins[1], "gated_stream_sum gate")?;
+            }
             ensure(t > 0 && s > 0 && d > 0, || {
                 format!("gated_stream_sum input is empty: {:?}", ins[0].shape)
             })?;
@@ -2638,8 +2648,8 @@ fn check_operands(
                 "gated_stream_sum output",
             )
         }
-        OpKind::GatedStreamAdd { .. } => {
-            arity(ins, outs, 3, 1)?;
+        OpKind::GatedStreamAdd { mix_iterations, .. } => {
+            arity(ins, outs, if mix_iterations.is_some() { 4 } else { 3 }, 1)?;
             same(ins[0], outs[0], "gated_stream_add output")?;
             let [t, s, d] = dims::<3>(ins[0], "gated_stream_add input")?;
             ensure(t > 0 && s > 0 && d > 0, || {
@@ -2651,7 +2661,12 @@ fn check_operands(
                 ins[0].dtype,
                 "gated_stream_add addend",
             )?;
-            shaped(ins[2], Some(&[t, s]), ins[0].dtype, "gated_stream_add gate")
+            if mix_iterations.is_none() {
+                return shaped(ins[2], Some(&[t, s]), ins[0].dtype, "gated_stream_add gate");
+            }
+            ensure(four_streams(ins[0]) && has_workspace, || format!("mixing needs 4 streams in BF16 and room for the matrices, got {:?} {}", ins[0].shape, ins[0].dtype))?;
+            shaped(ins[2], Some(&[t, s]), DType::F32, "gated_stream_add gate")?;
+            shaped(ins[3], Some(&[t, s, s]), DType::F32, "gated_stream_add matrices")
         }
         OpKind::QsaIndexBlocks {
             n_idx_heads,
