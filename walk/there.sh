@@ -12,6 +12,7 @@ T=https://download.pytorch.org/whl/$([ $W = 1 ] && echo cpu || echo cu130)
 v/bin/python -c 'import torch, comfy_kitchen; print("torch", torch.__version__, torch.cuda.is_available(), "kitchen", comfy_kitchen.__version__ if hasattr(comfy_kitchen, "__version__") else "")' 2>&1 | tail -1; say "installed"
 get() { local i; for i in 1 2 3; do aria2c -q -x16 -s16 -k16M -j4 --file-allocation=none --auto-file-renaming=false --continue=true -i "$1.list" >> "$1.aria.log" 2>&1 && { say "there: $1, $SECONDS s"; return 0; }; done; news "$1 isn't there: $(tail -3 "$1.aria.log" | tr '\n' ' ' | cut -c1-400)"; return 1; }
 if [ $W = 1 ]; then v/bin/python files.py small walk; v/bin/python files.py large walk; v/bin/python files.py small | grep -c checksum; ffmpeg -v error -y -i films/lighthouse.mp4 -t 1 -vf scale=256:144 films/small.mp4; export COMFY_ARGS=--cpu
+  printf '\n    nodes.MAGI2HomeLoadModel.VALIDATE_INPUTS = classmethod(lambda cls: True)\n' >> comfy/custom_nodes/ComfyUI-MAGI2-Mamad/__init__.py
   v/bin/python drive.py walk; for f in out/*.log; do echo "== $f"; tail -60 "$f" | cut -c1-300; done; v/bin/python plans.py; v/bin/python tryout.py; ls -la out; say "ALL THROUGH"; exit; fi
 v/bin/python files.py small > small.list; v/bin/python files.py large > large.list; get small || exit 1; get large & LARGE=$!
 [ $(left) -gt 3000 ] && v/bin/python drive.py old

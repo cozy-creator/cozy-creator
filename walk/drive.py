@@ -55,12 +55,12 @@ def graphs(run):
         return [("walk", lambda: {"v": node("VAELoader", vae_name=VAE), **from_file("small"), "f": node("MAGI2HomeSaveLatent", samples=["e", 0], filename_prefix="cozy/walk", keep_workflow=False), **end(["e", 0], "walk")}),
                 ("walk-again", lambda: {"v": node("VAELoader", vae_name=VAE), "o": node("MAGI2HomeLoadLatent", file=f"cozy/{max((C / 'output/latents/cozy').glob('walk_*.latent')).name}"), **end(["o", 0], "walk-again")}),
                 ("lighthouse-refined", lambda: refined("lighthouse-refined", "lighthouse", ["e", 0], from_file("lighthouse"))),
-                ("trumpet-sparse", lambda: film("trumpet-sparse", "trumpet", 30, "sol", FULL)), ("probe", graphs("probe")[0][1]), ("greenhouse-dense", graphs("greenhouse-dense")[0][1]),
+                ("trumpet-sparse", lambda: film("trumpet-sparse", "trumpet", 30, "sol", FULL, tau=1.)), ("probe", graphs("probe")[0][1]), ("greenhouse-dense", graphs("greenhouse-dense")[0][1]),
                 ("walk-refined", lambda: again("walk", "greenhouse"))]
     if run == "probe":
         return [(run, lambda: film(run, "pancake", 5, "kitchen (8-bit)", PROBED, first_step=1, full_layers=""))]
     scene, way = run.split("-")
-    return [(run, lambda: film(run, scene, 30, {"dense": "full", "sparse": "sol"}[way], FULL)), (f"{run}-refined", lambda: again(run, scene))]
+    return [(run, lambda: film(run, scene, 30, {"dense": "full", "sparse": "sol"}[way], FULL, tau=1.)), (f"{run}-refined", lambda: again(run, scene))]
 
 
 def peaks(rows, a, b):
@@ -80,10 +80,10 @@ def tree(pid):
 
 async def watch(pid, rows):
     while True:
-        p = await asyncio.create_subprocess_exec("nvidia-smi", "--query-gpu=memory.used,utilization.gpu,power.draw", "--format=csv,noheader,nounits", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
+            p = await asyncio.create_subprocess_exec("nvidia-smi", "--query-gpu=memory.used,utilization.gpu,power.draw", "--format=csv,noheader,nounits", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             v = [float(x) for x in (await p.communicate())[0].decode().split("\n")[0].split(",")]
-        except ValueError:
+        except (OSError, ValueError):
             v = [0., 0., 0.]
         rows.append((time.time(), *v, tree(pid))); await asyncio.sleep(.5)
 
