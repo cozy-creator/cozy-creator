@@ -74,9 +74,27 @@ pub(super) fn list(held: &Boxed) -> Vec<Draft> {
     drafts
 }
 
+/// Its drafts as a page reads them: an Edit's tracks as its timeline.
+fn shown(held: &Boxed) -> Vec<Draft> {
+    let mut drafts = list(held);
+    for fields in drafts.iter_mut().map(|draft| &mut draft.fields).filter(|fields| fields.contains_key("tracks")) {
+        let timeline = super::tools::on_the_wire(fields, "timeline");
+        fields.remove("tracks");
+        fields.insert("timeline".to_owned(), timeline);
+    }
+    drafts
+}
+
+/// `fields` as a box keeps them: a timeline as its tracks, and none that's empty. One that isn't right stays as it's written, and is refused where it's opened.
+fn as_kept(mut fields: Map<String, Value>) -> Map<String, Value> {
+    if let Some((written, _)) = fields.contains_key("timeline").then(|| super::tools::in_the_file(&fields).ok()).flatten() { fields = written; }
+    fields.retain(|_, value| !value.is_null());
+    fields
+}
+
 /// The drafts of a row whose box holds `held`, once it was `prev`: None where it has none and had none.
 pub(super) fn row(held: &Boxed, prev: Option<&Drafts>, written: Option<u64>, read_at: u64) -> Option<Drafts> {
-    let takes = list(held);
+    let takes = shown(held);
     if takes.is_empty() && prev.is_none() && written.is_none() {
         return None;
     }
@@ -120,7 +138,7 @@ fn stored(draft: &Draft) -> Value {
 
 fn put_in(held: &mut Boxed, draft: &Draft) {
     changed(held, |_, drafts| {
-        let mut said = stored(draft);
+        let mut said = stored(&Draft { fields: as_kept(draft.fields.clone()), ..draft.clone() });
         for part in [MADE, SAID] {
             if let Some(made) = drafts.get(&draft.id).and_then(|was| was.get(part)) { said[part] = made.clone(); }
         }
@@ -257,10 +275,8 @@ pub(super) fn taken_back(prose: &Prose, found: &Value, wanted: &Value, now: &Val
 
 /// What a draft's words and settings come to, whatever was rewritten of them since.
 fn says(tool: Option<&str>, fields: &Map<String, Value>) -> String {
-    let mut fields = fields.clone();
-    // As a box keeps them: none that's empty, and an Edit's timeline as its tracks.
-    if let Some((written, _)) = fields.contains_key("timeline").then(|| super::tools::in_the_file(&fields).ok()).flatten() { fields = written; }
-    fields.retain(|field, value| field != ENHANCED && !OF_BOX.contains(&field.as_str()) && !value.is_null());
+    let mut fields = as_kept(fields.clone());
+    fields.retain(|field, _| field != ENHANCED && !OF_BOX.contains(&field.as_str()));
     fields.values_mut().for_each(end_trimmed);
     digest(&json!([tool, fields]))
 }
@@ -391,7 +407,7 @@ fn acted(project: &Project, id: String) -> Result<(), Error> {
 fn told(project: &Project, name: &str) -> Result<Drafts, Error> {
     let id = project.folder.reading_boxes(|written| written.get(name).map(id_of))?.ok_or_else(|| gone(name))?;
     let rev = project.draft_revs.lock().expect("drafts lock").get(&id).copied().unwrap_or_default();
-    let takes = project.folder.reading_boxes(|written| written.get(name).map(list))?.ok_or_else(|| gone(name))?;
+    let takes = project.folder.reading_boxes(|written| written.get(name).map(shown))?.ok_or_else(|| gone(name))?;
     Ok(Drafts { rev, takes })
 }
 
@@ -517,11 +533,16 @@ pub(super) async fn patch(State(api): State<Arc<Api>>, Path((id, name, draft)): 
                 }
                 None if !was_open => {
                     let held = folder.reading_boxes(|written| written.get(&name).cloned())?.ok_or_else(|| gone(&name))?;
-                    let away = list(&held).into_iter().find(|away| away.id == draft).ok_or_else(|| unknown(&name))?;
+                    let mut away = list(&held).into_iter().find(|away| away.id == draft).ok_or_else(|| unknown(&name))?;
+                    away.fields = as_kept(away.fields);
                     let own = onto(folder, &held, &away, &own)?;
-                    // Open where they were typed, its words were the box's own.
                     let then = match (&own.typed, folder.document()?) {
-                        (Some(typed), Some(document)) if document.open_draft_at(&held.id, &typed.heads).as_ref() == Some(&draft) => document.fields_at(&held.id, &typed.heads)?,
+                        (Some(typed), Some(document)) => match own_then(&document, &held, &draft, &typed.heads)? {
+                            // Open where they were typed, its words were the box's own.
+                            Then::Open => document.fields_at(&held.id, &typed.heads)?.filter(|_| document.open_draft_at(&held.id, &typed.heads).as_ref() == Some(&draft)),
+                            Then::Kept(_) => None,
+                            Then::New => Some(Value::Object(away.fields.clone())),
+                        },
                         _ => None,
                     };
                     write_away(folder, &name, away, &own, then.as_ref())?;
@@ -543,7 +564,7 @@ pub(super) async fn patch(State(api): State<Arc<Api>>, Path((id, name, draft)): 
             }
             let etag = tag(folder, &name, &draft)?;
             // Its answer is kept with it, in its transaction (cl-885): one that's said again is no newer than any.
-            let (takes, fields) = folder.reading_boxes(|written| (written.get(&name).map(list).unwrap_or_default(), came(written)))?;
+            let (takes, fields) = folder.reading_boxes(|written| (written.get(&name).map(shown).unwrap_or_default(), came(written)))?;
             let said = DraftPatched { drafts: Drafts { rev: 0, takes }, etag: etag.clone(), was: was.clone(), warnings: warnings.clone(), fields, heads: vec![] };
             super::keyed::answering_at(axum::http::StatusCode::OK, move |_, heads| DraftPatched { heads: heads.to_vec(), ..said.clone() });
             Ok(Some((etag, was, warnings)))
@@ -570,12 +591,24 @@ fn tag(folder: &Folder, name: &str, id: &str) -> Result<String, Error> {
     })?.unwrap_or_default())
 }
 
-/// The fields that draft `id` of box `held` had at `heads`, its own: not what the box said while it was open. None: it was open, or wasn't there.
-fn own_then(document: &super::crdt::Document, held: &Boxed, id: &str, heads: &[String]) -> Result<Option<Value>, Error> {
+/// Where a draft was when something was written in it.
+enum Then {
+    /// Open, so its fields were the box's own. Also where there's nothing older to look at.
+    Open,
+    /// Not open: what it said.
+    Kept(Value),
+    /// Not there yet: what the box said then was another's.
+    New,
+}
+
+/// Draft `id` of the box `held` at `heads`.
+fn own_then(document: &super::crdt::Document, held: &Boxed, id: &str, heads: &[String]) -> Result<Then, Error> {
     if document.open_draft_at(&held.id, heads).as_deref() == Some(id) {
-        return Ok(None);
+        return Ok(Then::Open);
     }
-    Ok(document.fields_at(&held.id, heads)?.and_then(|then| then[DRAFTS][KEPT].get(id)?.get("fields").cloned()))
+    let Some(then) = document.fields_at(&held.id, heads)? else { return Ok(Then::Open) };
+    let own = then[DRAFTS][KEPT].get(id).and_then(|kept| kept.get("fields")?.as_object().cloned());
+    Ok(own.map_or(Then::New, |own| Then::Kept(Value::Object(as_kept(own)))))
 }
 
 /// `asked` with each field that says what it was made on put onto what `draft` of box `held` says now, as `assets::patched` does of a box's.
@@ -595,8 +628,9 @@ fn onto(folder: &Folder, held: &Boxed, draft: &Draft, asked: &AssetPatch) -> Res
             Some(said) => said.clone(),
             None => {
                 let then = match own_then(&document, held, &draft.id, heads)? {
-                    None => document.fields_at(&held.id, heads)?.filter(|_| document.open_draft_at(&held.id, heads).as_ref() == Some(&draft.id)),
-                    own => own,
+                    Then::Open => document.fields_at(&held.id, heads)?.filter(|_| document.open_draft_at(&held.id, heads).as_ref() == Some(&draft.id)),
+                    Then::Kept(own) => Some(own),
+                    Then::New => None,
                 };
                 let Some(Value::Object(then)) = then else { continue };
                 super::tools::on_the_wire(&then, field)
@@ -620,7 +654,7 @@ fn made_while_closed(folder: &Folder, held: &Boxed, id: &str, asked: &AssetPatch
     let mut draft = Draft { tool, fields, ..draft };
     let mut closed = AssetPatch { fields: Map::new(), tool: None, made_on: BTreeMap::new(), after: asked.after.clone(), typed: None };
     for (field, heads) in std::mem::take(&mut asked.made_on) {
-        if own_then(&document, held, id, &heads)?.is_none() {
+        if matches!(own_then(&document, held, id, &heads)?, Then::Open) {
             asked.made_on.insert(field, heads);
         } else if let Some(value) = asked.fields.remove(&field) {
             closed.fields.insert(field.clone(), value);
@@ -628,7 +662,11 @@ fn made_while_closed(folder: &Folder, held: &Boxed, id: &str, asked: &AssetPatch
         }
     }
     asked.fields.extend(onto(folder, held, &draft, &closed)?.fields);
-    let Some(then) = asked.typed.as_ref().map(|typed| own_then(&document, held, id, &typed.heads)).transpose()?.flatten() else { return Ok((asked, None)) };
+    let then = match asked.typed.as_ref().map(|typed| own_then(&document, held, id, &typed.heads)).transpose()? {
+        None | Some(Then::Open) => return Ok((asked, None)),
+        Some(Then::Kept(then)) => then,
+        Some(Then::New) => Value::Object(draft.fields.clone()),
+    };
     let typed = asked.typed.take().expect("typed on that");
     let beside = type_in(folder, held, &mut draft, &typed, Some(&then))?;
     for path in typed.fields.keys() {
@@ -651,10 +689,11 @@ fn write_away(folder: &Folder, name: &str, mut draft: Draft, asked: &AssetPatch,
     if let Some(tool) = &asked.tool {
         draft.tool = Some(tool.clone()).filter(|tool| !tool.is_empty());
     }
-    for (field, value) in &asked.fields {
+    // A timeline that isn't right is refused, as the box refuses it.
+    for (field, value) in super::tools::in_the_file(&asked.fields)?.0 {
         match value.is_null() {
-            true => drop(draft.fields.remove(field)),
-            false => drop(draft.fields.insert(field.clone(), value.clone())),
+            true => drop(draft.fields.remove(&field)),
+            false => drop(draft.fields.insert(field, value)),
         }
     }
     let mut beside = None;
