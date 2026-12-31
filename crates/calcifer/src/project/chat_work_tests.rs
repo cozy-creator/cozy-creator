@@ -2272,6 +2272,9 @@ fn a_plan_is_taken_as_it_is_meant() {
         assert_eq!((chat.field("Walk_2", "duration_s").as_f64(), chat.field("shot_1", "prompt")), (Some(12.0), json!("A fox at dawn")));
         assert!(did[2].output.contains("shot_1 is no shot, so it stays as it is"), "{}", did[2].output);
         assert_eq!(clips(&chat), json!([{"image": "<shot_1>", "frames": 72}, {"video": "<Walk_2>", "out": 288}, {"video": "<Door>", "out": 240}]));
+        // Called as the film is once more, it's the same shot and no copy.
+        let again = chat.does("In full", &[("plan_timeline", json!({"name": "Walk", "shots": [{"shot": "Walk", "expanded": "summary:\nA walk."}]}))]).await;
+        assert!(!again[0].failed && chat.field("Walk_3", "tool").is_null() && clips(&chat).as_array().unwrap().len() == 3, "{again:?}");
         chat.api.down().await.unwrap();
     });
 }
@@ -2386,6 +2389,8 @@ fn a_shot_says_how_it_follows() {
         // A box that isn't made yet, and the Timeline itself, may be named in what's asked of it.
         let asked = chat.does("What's <Gate>, and is it in <Early>?", &[("read_box", json!({"name": "Gate"}))]).await;
         assert!(!asked[0].failed, "{asked:?}");
+        let plainly = chat.does("In the rain", &[("write_box", json!({"name": "Rain", "kind": "image", "prompt": "shot_2 in the rain, beside <shot_1>."}))]).await;
+        assert!(!plainly[0].failed && plainly[0].output.contains("shot_2 is named without < >") && !plainly[0].output.contains("shot_1 is"), "{plainly:?}");
         // One that no box has is said, and what only counts or is spoken isn't one.
         let gone = chat.does("Somebody else", &[("plan_timeline", json!({"name": "Early", "shots": [made("Stairs", "<Old Tom> says <d>[English] Hello.</d>", json!({"expanded": "subject_definitions:\n<Subject 1> is <Old Tom>."}))]}))]).await;
         assert!(!gone[0].failed && gone[0].output.contains("Stairs names what no box is called: <Old Tom>."), "{gone:?}");

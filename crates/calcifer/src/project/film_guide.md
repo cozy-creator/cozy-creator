@@ -14,7 +14,7 @@ List it for yourself: people, places, things, the look, what happens in which or
 
 ## The storyboard
 
-It holds what's locked in for the whole film, and only that. A shot is made from its own words alone, so only what the storyboard has stays the same. Make a box of each, kind image, before the shots, and name in its prompt the ones it's made from. Places and scenes get the film's shape, `aspect_ratio` in `fields`. Leave out what's there already. A picture's `prompt` alone is enough: its full text is written from it before the render.
+It holds what's locked in for the whole film, and only that. A shot is made from its own words alone, so only what the storyboard has stays the same. Make a box of each, kind image, before the shots, and name in its prompt the ones it's made from, always as `<Mara>`: without the brackets a stranger comes out. Places and scenes get the film's shape, `aspect_ratio` in `fields`. Leave out what's there already. A picture's `prompt` alone is enough: its full text is written from it before the render.
 
 - **Each person:** alone, whole figure, empty hands, plain background. Age, face, hair, build, every piece of clothing with its colour. All that's in this picture comes along into every shot, so what belongs to one scene, a newspaper or a chair, stands in the scene's picture.
 - **Each place:** nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day.

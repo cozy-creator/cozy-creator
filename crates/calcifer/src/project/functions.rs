@@ -1095,6 +1095,16 @@ pub(super) fn spelled(words: &str, is_box: &dyn Fn(&str) -> bool) -> String {
     boxes.fold(words.to_owned(), |words, (inner, name)| words.replace(&format!("<{inner}>"), &format!("<{name}>")))
 }
 
+/// What's said of each of `pictures`, boxes' names, that stands in `words` as a plain word only: Qwen4 writes "Marta sits at the table", and a stranger does.
+pub(super) fn plainly_named<'a>(words: &str, pictures: impl Iterator<Item = &'a str>) -> Option<String> {
+    let bare = graph::bracketed(words).into_iter().fold(words.to_owned(), |bare, inner| bare.replace(&format!("<{inner}>"), "<>"));
+    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    let stands = |name: &str| bare.match_indices(name).any(|(at, _)| edge(bare[..at].chars().next_back()) && edge(bare[at + name.len()..].chars().next()));
+    let bracketed: Vec<String> = graph::bracketed(words).into_iter().filter_map(graph::mention).map(|read| name_key(read.name)).collect();
+    let left: Vec<&str> = pictures.filter(|name| !bracketed.contains(&name_key(name)) && stands(name)).collect();
+    (!left.is_empty()).then(|| format!("{} named without < >, so the model doesn't get to see them and draws others. Whoever or whatever is in it, write as {}.", if left.len() == 1 { format!("{} is", left[0]) } else { format!("{} are", left.join(", ")) }, left.iter().map(|name| format!("<{name}>")).collect::<Vec<_>>().join(", ")))
+}
+
 /// The names in `words` that no box has, each once: nobody is left out without a word.
 pub(super) fn unfound<'a>(words: &'a str, is_box: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
     let mut found: Vec<&str> = vec![];
@@ -1331,7 +1341,11 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
         node.insert("rev".into(), match at.by { By::Client(Some(rev)) => rev.to_owned(), _ => now }.into());
     }
     let id = held.map(|held| held.id.clone());
-    let unnamed = unnamed(args.given.get("fields"), read.written.boxes.iter().map(|held| held.name.as_str()).chain(id.is_none().then_some(name.as_str())));
+    let mut unnamed = unnamed(args.given.get("fields"), read.written.boxes.iter().map(|held| held.name.as_str()).chain(id.is_none().then_some(name.as_str())));
+    if let Some(words) = args.given.get("fields").and_then(|fields| fields.get("prompt")?.as_str()) {
+        let pictures = read.written.boxes.iter().filter(|held| name_key(&held.name) != name_key(&name) && nodes::view(held, &read.lock, folder).kind == "image");
+        unnamed.extend(plainly_named(words, pictures.map(|held| held.name.as_str())).map(|said| format!("\n{said}")));
+    }
     drop(read);
     let worked = apply::worked(at.api, at.project, &Apply { nodes: Map::from_iter([(name.clone(), Value::Object(node))]), ..Apply::default() }).await?;
     // The box it was worked out on, which its write holds for: a person may have changed it since `read`.

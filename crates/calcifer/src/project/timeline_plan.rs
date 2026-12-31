@@ -437,7 +437,11 @@ fn meant(api: &Api, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<
     let NodeSnapshot { written, lock, .. } = read;
     let (mut shots, mut film, mut notes) = (asked.shots.clone(), asked.film.clone(), vec![]);
     let same = |a: &str, b: &str| name_key(&as_name(a)) == name_key(&as_name(b));
-    let free = format::free_of(|name| written.get(name).is_some() || same(name, timeline) || asked.shots.iter().any(|shot| same(&shot.shot, name)), lock, timeline);
+    // Once it has one, that's meant from then on.
+    let had = written.get(timeline).map(clips_of).unwrap_or_default().iter().map(|clip| shows(clip).to_owned()).find(|name| {
+        name_key(name).strip_prefix(&name_key(timeline)).and_then(|rest| rest.strip_prefix('_')).is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let free = had.unwrap_or_else(|| format::free_of(|name| written.get(name).is_some() || same(name, timeline) || asked.shots.iter().any(|shot| same(&shot.shot, name)), lock, timeline));
     for name in shots.iter_mut().map(|shot| &mut shot.shot).chain(film.iter_mut().flatten().map(|clip| &mut clip.clip)).filter(|name| same(name, timeline)) {
         *name = free.clone();
     }
@@ -742,6 +746,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         (name, short, full)
     }).collect();
     for shot in shots.iter() {
+        let pictures = written.boxes.iter().filter(|held| kind_of(held, lock, folder) == "image").map(|held| held.name.as_str());
+        notes.extend(shot.prompt.as_deref().and_then(|words| functions::plainly_named(words, pictures)).map(|said| format!("{}: {said}", shot.shot)));
         let gone = [&shot.prompt, &shot.expanded].into_iter().flatten().flat_map(|words| functions::unfound(words, &is_box)).map(|name| format!("<{name}>")).collect::<BTreeSet<_>>();
         if !gone.is_empty() {
             notes.push(format!("{} names what no box is called: {}. Nobody sees it so: make it, or name a box that's there.", shot.shot, gone.into_iter().collect::<Vec<_>>().join(", ")));
