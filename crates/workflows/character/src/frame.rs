@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 use strassen::prelude::*;
-use strassen_media::{Mp4Reader, RoundingMode, resize_lanczos3_rgb8};
+use strassen_media::{Mp4Reader, RoundingMode, letters::glyph_5x7, resize_lanczos3_rgb8};
 
 /// How many frames are looked at, and their longer side.
 const LOOKED_AT: usize = 16;
@@ -49,9 +49,9 @@ struct Answers {
     answers: Vec<Answer>,
 }
 
-/// The numbers of `count` frames, spread over the seconds from `from` until `until` of a video whose frames are shown at `times`.
+/// The numbers of `count` frames, spread over the seconds from `from` until `until`, both among them, of a video whose frames are shown at `times`.
 fn spread(times: &[f64], from: f64, until: f64, count: usize) -> Vec<usize> {
-    let at = |n: usize| from + (until - from) * (n as f64 + 0.5) / count as f64;
+    let at = |n: usize| from + (until - from) * n as f64 / (count - 1) as f64;
     (0..count).map(|n| times.partition_point(|time| *time <= at(n)).saturating_sub(1)).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
@@ -165,20 +165,13 @@ pub(super) fn smaller(width: u32, height: u32, rgb: Vec<u8>, side: u32) -> Resul
     Ok((w, h, scaled))
 }
 
-/// The digits from 0 to 9, five by seven, a row a byte.
-const DIGITS: [[u8; 7]; 10] = [
-    [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e], [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e], [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f], [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
-    [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02], [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e], [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e], [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-    [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e], [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
-];
-
 /// Writes `number` into the upper left corner of a picture, white on black.
 pub(super) fn number(width: u32, height: u32, rgb: &mut [u8], number: usize) {
-    let digits: Vec<usize> = number.to_string().bytes().map(|digit| usize::from(digit - b'0')).collect();
+    let digits: Vec<[u8; 7]> = number.to_string().chars().map(glyph_5x7).collect();
     let (width, height, dot) = (width as usize, height as usize, (width.max(height) as usize).div_ceil(150));
     let white = |column: usize, line: usize| {
         let (Some(column), Some(line)) = (column.checked_sub(1), line.checked_sub(1)) else { return false };
-        line < 7 && column % 6 < 5 && digits.get(column / 6).is_some_and(|digit| DIGITS[*digit][line] >> (4 - column % 6) & 1 == 1)
+        line < 7 && column % 6 < 5 && digits.get(column / 6).is_some_and(|digit| digit[line] >> (4 - column % 6) & 1 == 1)
     };
     for line in 0..(9 * dot).min(height) {
         for column in 0..((6 * digits.len() + 1) * dot).min(width) {
@@ -196,9 +189,9 @@ mod tests {
     fn frames_are_spread_over_the_seconds_asked_for() {
         let times: Vec<f64> = (0..124).map(|n| f64::from(n) / 24.0).collect();
         let all = spread(&times, 0.0, 124.0 / 24.0, LOOKED_AT);
-        assert_eq!((all.len(), all[0], all[15]), (16, 3, 120));
+        assert_eq!((all.len(), all[0], all[15]), (16, 0, 123), "how the film begins and how it ends");
         let last = spread(&times, 3.2, 124.0 / 24.0, LOOKED_AT);
-        assert!(last.len() == 16 && last.iter().all(|n| times[*n] >= 3.1), "{last:?}");
+        assert!(last.len() == 16 && last[15] == 123 && last.iter().all(|n| times[*n] >= 3.1), "{last:?}");
         assert_eq!(spread(&times, 1.0, 1.1, CLOSER), [24, 25, 26], "each frame once");
     }
 
