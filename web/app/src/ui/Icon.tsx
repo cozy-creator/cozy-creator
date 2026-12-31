@@ -19,6 +19,11 @@ const STROKES = {
   picture: "M3.5 4.5h13v11h-13zM3.5 13l3.8-3.6 2.8 2.6 2.3-1.9 4.1 3.6",
   video: "M3.5 5h13v10h-13zM6.5 5v10M13.5 5v10M3.5 8.3h3M3.5 11.7h3M13.5 8.3h3M13.5 11.7h3",
   sound: "M4 8.5v3M7.3 6v8M10.6 3.5v13M13.9 6v8M17 8.5v3",
+  /** A picture a video begins with, and one it ends with. */
+  first: "M5 5v10M8.5 5.8v8.4l6.5-4.2z",
+  last: "M15 5v10M5 5.8v8.4l6.5-4.2z",
+  /** From its end on. */
+  goOn: "M3 10h9.5M9 6l4 4-4 4M16.5 5v10",
   touch: "M10 3.5l1.5 4.9 5 1.6-5 1.6L10 16.5l-1.5-4.9-5-1.6 5-1.6z",
   download: "M10 3v10M5.5 8.8L10 13.3l4.5-4.5M4 16.5h12",
   upload: "M10 13V3M5.5 7.2L10 2.7l4.5 4.5M4 16.5h12",

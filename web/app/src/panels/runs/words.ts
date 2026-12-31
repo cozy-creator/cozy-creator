@@ -241,6 +241,13 @@ export function stageLine(progress: Progress, model?: string): string {
   return count ? `${words} ${count}` : words
 }
 
+/** Which part of a long video is being made: `Part 2 of 3`. */
+export function partOf(run: Run): string | undefined {
+  const parts = run.video_progress?.segments ?? []
+  const at = parts.findIndex((part) => part.status === "in_progress")
+  return parts.length > 1 && at >= 0 ? `Part ${at + 1} of ${parts.length}` : undefined
+}
+
 /** `stageLine`'s two halves: its words, `Segment 2 of 2: Decoding the video,`, which give way to a narrow box, and how far within it,
  *  `frame 3 of 12`, which never does (cl-953). A scope of one (`Segment 1 of 1`) says nothing. */
 export function stageParts(progress: Progress, model?: string): { words: string; count?: string } {

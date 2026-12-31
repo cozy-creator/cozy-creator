@@ -5,7 +5,7 @@ import { useConnection } from "../app/Connection"
 import { incompleteFraction, percentOf } from "../panels/format"
 import { boxWaitWords, useWaitsOn, waits } from "../panels/machines/activity"
 import { called } from "../panels/machines/words"
-import { bytesKind, countsOf, phaseOf, stageName } from "../panels/runs/words"
+import { bytesKind, countsOf, partOf, phaseOf, stageName } from "../panels/runs/words"
 import { glimpseOf, type GlimpseFrame, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { useHeldMedia } from "./Media"
@@ -48,6 +48,8 @@ export function takeNow(run: Run | undefined, on: Operation | undefined, machine
   if (phase === "paused") return { phase: "Paused", share: counted ?? stage }
   if (phase && phase !== "working") return { phase: "Preparing", share: counted ?? stage }
   // A count of anything but steps is its stage's alone: under one name for all of them it would fill several times over.
+  const part = partOf(run)
+  if (part) return { phase: part, share: counted ?? stage }
   if (counts === "share" || counts === "frame" || (progress.unit && counts !== "token")) return { phase: stageName(progress.stage), share: counted }
   return { phase: "Rendering", share: counted ?? stage ?? progress.fraction ?? progress.done_fraction ?? undefined }
 }

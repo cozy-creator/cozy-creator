@@ -543,7 +543,7 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vmRest.showTakesRail, false)
   })
 
-  it("8. video_editing enables Corner, AssetEdit, and 320px footerRoom without legacy pickup controls", () => {
+  it("8. video_editing enables Corner and AssetEdit in the frame, its settings below, without legacy pickup controls", () => {
     const node = makeNode({
       asset: makeAsset({ kind: "video", tool: VIDEO_TOOL.id }),
       ui: { here: true, hereWords: true },
@@ -558,7 +558,7 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vm.showToolLine, true)
     assert.equal(vm.showAssetEdit, true)
     assert.equal(vm.showUnder, true)
-    assert.equal(vm.footerRoom, 320)
+    assert.deepEqual([vm.framed, vm.footerRoom], [true, 0])
     assert.ok(!classesOf(vm).has("plays"))
   })
 
@@ -902,7 +902,7 @@ describe("deriveCardViewModel: footerRoom, showApproved, cardClassName, and orth
       ui: { here: true },
     })
     const vm = derive(videoPlaying, { hasRefs: true })
-    assert.equal(vm.cardClassName, "card focus-card has-refs showing-approved here plays")
+    assert.equal(vm.cardClassName, "card focus-card has-refs showing-approved here framed plays")
 
     const quietNote = makeNode({
       asset: makeAsset({ kind: "text" }),

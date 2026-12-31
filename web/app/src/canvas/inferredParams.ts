@@ -120,6 +120,23 @@ export function madeAsWritten(fields: readonly ToolField[], values: Readonly<Rec
   ].filter(Boolean).join(", ")
 }
 
+/** How long a video is asked to be, and by whom: set on its line, read out of its words (`chosen`), or its tool's own where nobody reads
+ *  them (`asWritten`). None: they aren't read yet. */
+export function lengthAsked(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>, chosen: unknown, asWritten: boolean): { field: ToolField; seconds?: number; by?: "set" | "words" | "tool" } | undefined {
+  const field = fields.find((held) => LENGTH.test(held.field) && held.type === "number")
+  if (!field) return undefined
+  const { [field.field]: set } = values
+  if (typeof set === "number") return { field, seconds: set, by: "set" }
+  // An edit is as long as its clip.
+  if (field.hidden && !isHiddenInferableField(field)) return undefined
+  const read = isPlainObject(chosen) ? chosen[field.field] : undefined
+  if (typeof read === "number" && !asWritten) return { field, seconds: read, by: "words" }
+  return typeof field.default === "number" && (asWritten || !isHiddenInferableField(field)) ? { field, seconds: field.default, by: "tool" } : { field }
+}
+
+/** Whether `name` is a video's length, which its line in Focus has. */
+export const isLength = (name: string) => LENGTH.test(name)
+
 /** The length in seconds that the box's time is reckoned for while Qwen4 hasn't chosen one; undefined once it has, or somebody else did. */
 export function lengthNotChosen(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>, chosen: unknown): number | undefined {
   const name = fields.find((field) => LENGTH.test(field.field) && isHiddenInferableField(field))?.field

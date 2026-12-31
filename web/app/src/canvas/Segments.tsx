@@ -6,10 +6,15 @@ import { useConnection } from "../app/Connection"
 import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import { glimpseOf, isRenderAsked, type NodeRecord } from "./CanvasStore"
+import { isFramed } from "./cardViewModel"
 import { useCanvasStore } from "./context"
 import { useFullScreen } from "./FullScreen"
 import { cutClock, FPS, framesIn, segmentAt, segmentsOf } from "./ranges"
-import { makes, orbitOf, shownOf } from "./shown"
+import { makes, makingRun, orbitOf, shownOf } from "./shown"
+import { useNodeTake } from "./TakeDetails"
+import { canHaveTakeDetails } from "./takeDetailsData"
+import { useTakeNow } from "./TakeProgress"
+import { clockAt } from "./timeline/model"
 import { Playhead, Ruler, Transport } from "./timeline/Player"
 
 /** Where each of a take's segments after the first starts, in frames: `seams` in the result of the run that made it (se-130). None
@@ -47,7 +52,13 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
     playback.full.set(full)
     return () => playback.full.set(false)
   }, [playback, full])
-  const track = full && <Segments name={name} view={view} inFrame />
+  const framed = isFramed(view.asset)
+  const track = full && !framed && <Segments name={name} view={view} inFrame />
+  const seams = useSeams(shown?.run)
+  const { now } = useTakeNow(view, framed ? makingRun(view) : undefined)
+  // Made without a sound: only its words can bring one.
+  const { data: made } = useNodeTake(store.projectId, store.servedName(name), shown?.number, framed && canHaveTakeDetails(view.asset, shown?.number))
+  const silent = Boolean(made) && [made?.fields, made?.inferred_params].some((said) => (said as Record<string, unknown> | undefined)?.generate_audio === false) && !(made?.fields as Record<string, unknown>)?.hear_source_audio
   const remember = () => {
     const project = store.projectId
     if (!project || !store.active || store.focusedName.get() !== name) return
@@ -62,7 +73,10 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
     }
   }
   if (!beingMade(view) && (shown?.field !== "video" || orbitOf(shown))) return null
-  return <>{track}<Transport playback={playback} frames={framesOf(shown, fps, length)} fps={fps} remember={remember} pictured={pictured} /></>
+  const coming = framed && beingMade(view)
+  const parts = coming ? view.run?.video_progress?.segments : undefined
+  const line = framed ? { seams: parts?.slice(1).map((part) => part.from_frame) ?? seams ?? [], whole: parts?.at(-1)?.to_frame, share: now.share, said: clockAt, silent } : {}
+  return <>{track}<Transport playback={playback} frames={parts ? Math.min(view.run!.video_progress!.completed_frames, length) : framesOf(shown, fps, length)} fps={fps} remember={remember} pictured={pictured} {...line} /></>
 }
 
 /** Its track (Paul, 11-12; cl-965): the take's segments as spans on the time ruler every video has, the one the playhead is in marked.
