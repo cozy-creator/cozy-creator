@@ -1,0 +1,497 @@
+name: cr-805-walk
+# Lives on this check branch only: the kernels of two cards from this branch, put nowhere but here, and the program that tries them.
+on:
+  push:
+    branches: [check/cr-805-walk]
+permissions:
+  contents: read
+jobs:
+  program:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked --release -p strassen --features cuda,strassen-kernels/dev-unpinned-kernels --example moe_card --example attention_card
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: moe-card, path: "target/release/examples/moe_card\ntarget/release/examples/attention_card" }
+  walk:
+    # The rental's own script, line by line, on a machine without a card: everything but the kernels themselves.
+    needs: program
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: moe-card, path: programs }
+      - run: |
+          sudo mkdir -p /opt/guest/real /opt/guest/attn /usr/local/lib/cozy/strassen /home/guest; sudo chown -R "$USER" /opt/guest
+          sudo touch /usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so
+          find programs -type f; cp $(find programs -name moe_card) /opt/guest/; cp $(find programs -name attention_card) /opt/guest/attn/; chmod +x /opt/guest/moe_card /opt/guest/attn/attention_card
+          cd /opt/guest; touch libstrassen_kernels_sm120.so attn/libstrassen_kernels_sm120.so w4a8_linear w4a8_linear_before
+          cat > there.sh <<'END_OF_FILE'
+          #!/bin/bash
+          # there.sh <seconds at most>: on the rental, as root. Lines that count begin with PARITY, SPEED, LINEAR or WAY.
+          set -uo pipefail; D=$(dirname "$(readlink -f "$0")"); O=/home/guest/out; mkdir -p $O; cd "$D"; END=$(($(date +%s) + $1)); left() { echo $((END - $(date +%s))); }; say() { echo "$(date -u +%T) $*"; }
+          say "$(nvidia-smi --query-gpu=name,driver_version,memory.total,memory.used --format=csv,noheader), $1 s"
+          ( for i in 1 2 3; do command -v curl > /dev/null && command -v git > /dev/null && command -v cc > /dev/null && ldconfig -p | grep -q libgomp.so.1 && break; apt-get update -qq; apt-get -o DPkg::Lock::Timeout=60 install -y -qq curl git ca-certificates gcc libc6-dev libgomp1; done > /dev/null 2>&1; mkdir -p wh; aria2c -q -x16 -s16 -k1M -j8 --auto-file-renaming=false -i wheels.txt
+            command -v uv > /dev/null || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh > /dev/null 2>&1; uv venv -q --python 3.12 v && uv pip install -q --python v/bin/python --no-index --no-deps wh/*.whl; v/bin/python -c 'import torch, comfy_kitchen, triton; print("torch", torch.__version__, torch.cuda.get_device_name())'; echo "after $SECONDS s"; git clone -q https://github.com/SandAI-org/MAGI-2 up && git -C up checkout -q 7d76568cc9; uv pip install -q --python v/bin/python pillow imageio-ffmpeg safetensors numpy pydantic; cd real && MAGI2_FLAGSHIP_UPSTREAM=$D/up ../v/bin/python -c 'import flagship, comfy_kitchen; import comfy_kitchen.sage_attention as s; print("loads", s.__name__, comfy_kitchen.sol_attn.__name__)' ) > venv.log 2>&1 & VENV=$!
+          # The kernels: the machine's own for the program from before, this branch's beside its programs. The runtime's libraries are the machine's.
+          OLD=$(dirname "$(find / -xdev -name 'libstrassen_kernels_sm120.so' -not -path "$D/*" 2> /dev/null | head -1)"); say "the machine's kernels: $OLD"; [ -e /usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so ] || { mkdir -p /usr/local/lib/cozy; ln -sfn "$OLD" /usr/local/lib/cozy/strassen; }
+          mkdir -p new old; mv moe_card w4a8_linear libstrassen_kernels_sm120.so new/ 2> /dev/null; mv w4a8_linear_before old/ 2> /dev/null; chmod +x new/moe_card new/w4a8_linear old/w4a8_linear_before; for f in "$OLD"/*; do [ -e "new/$(basename "$f")" ] || ln -s "$f" new/; done; sha256sum new/libstrassen_kernels_sm120.so "$OLD/libstrassen_kernels_sm120.so"
+          timeout 300 new/moe_card parity > $O/parity.txt 2> $O/parity.err; x=$?; grep PARITY $O/parity.txt; [ $x = 0 ] || { say "NEWS parity ended with $x"; tail -5 $O/parity.err | cut -c1-400; }
+          MOE_STAGES=1 timeout 200 new/moe_card stages > $O/stages.txt 2> $O/stages.err || say "NEWS stages ended with $?"; sed 's/^STAGES/SPEED/' $O/stages.txt; tail -2 $O/stages.err | cut -c1-400
+          for f in "$OLD"/*; do [ -e "attn/$(basename "$f")" ] || ln -s "$f" attn/; done; timeout 150 attn/attention_card parity > $O/attn-parity.txt 2> $O/attn-parity.err || say "NEWS attention parity ended with $?"; grep PARITY $O/attn-parity.txt; tail -3 $O/attn-parity.err | cut -c1-400
+          wait $VENV; tail -2 venv.log | cut -c1-300; 
+          timeout 200 new/moe_card speed 2> $O/speed.err | tee $O/speed.txt
+          cd real; MAGI2_FLAGSHIP_UPSTREAM=$D/up timeout $(($(left) - 20)) ../v/bin/python attention_real.py ${LAYERS:-4} step_001.safetensors step_008.safetensors step_016.safetensors > $O/real.txt 2> $O/real.err || say "NEWS real rows ended with $?"; cp real.json $O/ 2> /dev/null; cp ../venv.log $O/; grep REAL $O/real.txt | cut -c1-900; tail -3 $O/real.err | cut -c1-400; cd ..
+          for f in parity.txt stages.txt attn-parity.txt speed.txt real.txt real.json venv.log; do [ -s "$O/$f" ] || say "NEWS missing: $f"; done
+          for w in "parity.txt:ALL OK" "stages.txt:gate and up" "attn-parity.txt:ALL OK" "speed.txt:Preview w4a8, 117333" "real.txt:REAL mean 8 bits, no sink" "venv.log:loads"; do grep -q "${w#*:}" "$O/${w%%:*}" || say "NEWS ${w%%:*} lacks '${w#*:}'"; done
+          say "ALL THROUGH"
+          END_OF_FILE
+          cat > wheels.txt <<'END_OF_FILE'
+          https://files.pythonhosted.org/packages/5d/57/aac799a68e0943af503aa544905a340081192e6d8620e6e1f2662559d181/comfy_kitchen-0.2.44-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+            dir=wh
+            out=comfy_kitchen-0.2.44-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+          https://files.pythonhosted.org/packages/84/66/e9c8ab43f7ebeeb0dadf575f76d3a277b7b52157c88c0e1e74a0d9a61611/cuda_bindings-13.5.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
+            dir=wh
+            out=cuda_bindings-13.5.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
+          https://files.pythonhosted.org/packages/37/83/ee013fa8db80c6980d0775b3a27f82c29b3fa552da1b1f0a85fc9babaf56/cuda_pathfinder-1.10.0-py3-none-any.whl
+            dir=wh
+            out=cuda_pathfinder-1.10.0-py3-none-any.whl
+          https://files.pythonhosted.org/packages/d1/c7/a79086a62c98befcdb8349656c6f114e2db3b8b2422f6e25c97a7f2a9a3c/cuda_toolkit-13.0.3.0-py2.py3-none-any.whl
+            dir=wh
+            out=cuda_toolkit-13.0.3.0-py2.py3-none-any.whl
+          https://files.pythonhosted.org/packages/27/2d/cbdad25dc8ade52160e1fae87031eec54e819efe1e8d2ea59e7c48428c22/filelock-4.6.1-py3-none-any.whl
+            dir=wh
+            out=filelock-4.6.1-py3-none-any.whl
+          https://files.pythonhosted.org/packages/6c/c0/a98505f18594f1bce828bb159cec0fcf9860562f1a2c85913409fc8f3d9e/fsspec-2026.9.0-py3-none-any.whl
+            dir=wh
+            out=fsspec-2026.9.0-py3-none-any.whl
+          https://files.pythonhosted.org/packages/62/a1/3d680cbfd5f4b8f15abc1d571870c5fc3e594bb582bc3b64ea099db13e56/jinja2-3.1.6-py3-none-any.whl
+            dir=wh
+            out=jinja2-3.1.6-py3-none-any.whl
+          https://files.pythonhosted.org/packages/3c/2e/8d0c2ab90a8c1d9a24f0399058ab8519a3279d1bd4289511d74e909f060e/markupsafe-3.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+            dir=wh
+            out=markupsafe-3.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+          https://files.pythonhosted.org/packages/43/e3/7d92a15f894aa0c9c4b49b8ee9ac9850d6e63b03c9c32c0367a13ae62209/mpmath-1.3.0-py3-none-any.whl
+            dir=wh
+            out=mpmath-1.3.0-py3-none-any.whl
+          https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl
+            dir=wh
+            out=networkx-3.7-py3-none-any.whl
+          https://files.pythonhosted.org/packages/5d/fe/d2987a3ed1ea262dd5aeaea3d2cfd3a9901d1abbb77b27ee024ce7135dd6/numpy-2.6.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+            dir=wh
+            out=numpy-2.6.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+          https://pypi.nvidia.com/nvidia-cublas/nvidia_cublas-13.1.1.3-py3-none-manylinux_2_27_x86_64.whl	https://files.pythonhosted.org/packages/3b/cd/154ca20c38269e05eff77c1464e6c1da89f50a6390b565e9d82e06bc11e1/nvidia_cublas-13.1.1.3-py3-none-manylinux_2_27_x86_64.whl
+            dir=wh
+            out=nvidia_cublas-13.1.1.3-py3-none-manylinux_2_27_x86_64.whl
+          https://pypi.nvidia.com/nvidia-cuda-cupti/nvidia_cuda_cupti-13.0.85-py3-none-manylinux_2_25_x86_64.whl	https://files.pythonhosted.org/packages/33/6d/737d164b4837a9bbd202f5ae3078975f0525a55730fe871d8ed4e3b952b0/nvidia_cuda_cupti-13.0.85-py3-none-manylinux_2_25_x86_64.whl
+            dir=wh
+            out=nvidia_cuda_cupti-13.0.85-py3-none-manylinux_2_25_x86_64.whl
+          https://pypi.nvidia.com/nvidia-cuda-nvrtc/nvidia_cuda_nvrtc-13.0.88-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl	https://files.pythonhosted.org/packages/c3/68/483a78f5e8f31b08fb1bb671559968c0ca3a065ac7acabfc7cee55214fd6/nvidia_cuda_nvrtc-13.0.88-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl
+            dir=wh
+            out=nvidia_cuda_nvrtc-13.0.88-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl
+          https://pypi.nvidia.com/nvidia-cuda-runtime/nvidia_cuda_runtime-13.0.96-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl	https://files.pythonhosted.org/packages/2e/24/d1558f3b68b1d26e706813b1d10aa1d785e4698c425af8db8edc3dced472/nvidia_cuda_runtime-13.0.96-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+            dir=wh
+            out=nvidia_cuda_runtime-13.0.96-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+          https://pypi.nvidia.com/nvidia-cudnn-cu13/nvidia_cudnn_cu13-9.20.0.48-py3-none-manylinux_2_27_x86_64.whl	https://files.pythonhosted.org/packages/6e/5e/edb9c0ae051602c3ccaffe424256463636d639e27d7f302dde9975ef9e7a/nvidia_cudnn_cu13-9.20.0.48-py3-none-manylinux_2_27_x86_64.whl
+            dir=wh
+            out=nvidia_cudnn_cu13-9.20.0.48-py3-none-manylinux_2_27_x86_64.whl
+          https://pypi.nvidia.com/nvidia-cufft/nvidia_cufft-12.0.0.61-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl	https://files.pythonhosted.org/packages/a8/2f/7b57e29836ea8714f81e9898409196f47d772d5ddedddf1592eadb8ab743/nvidia_cufft-12.0.0.61-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+            dir=wh
+            out=nvidia_cufft-12.0.0.61-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+          https://pypi.nvidia.com/nvidia-cufile/nvidia_cufile-1.15.1.6-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl	https://files.pythonhosted.org/packages/3f/70/4f193de89a48b71714e74602ee14d04e4019ad36a5a9f20c425776e72cd6/nvidia_cufile-1.15.1.6-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+            dir=wh
+            out=nvidia_cufile-1.15.1.6-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+          https://pypi.nvidia.com/nvidia-curand/nvidia_curand-10.4.0.35-py3-none-manylinux_2_27_x86_64.whl	https://files.pythonhosted.org/packages/a5/9f/be0a41ca4a4917abf5cb9ae0daff1a6060cc5de950aec0396de9f3b52bc5/nvidia_curand-10.4.0.35-py3-none-manylinux_2_27_x86_64.whl
+            dir=wh
+            out=nvidia_curand-10.4.0.35-py3-none-manylinux_2_27_x86_64.whl
+          https://pypi.nvidia.com/nvidia-cusolver/nvidia_cusolver-12.0.4.66-py3-none-manylinux_2_27_x86_64.whl	https://files.pythonhosted.org/packages/5f/67/cba3777620cdacb99102da4042883709c41c709f4b6323c10781a9c3aa34/nvidia_cusolver-12.0.4.66-py3-none-manylinux_2_27_x86_64.whl
+            dir=wh
+            out=nvidia_cusolver-12.0.4.66-py3-none-manylinux_2_27_x86_64.whl
+          https://pypi.nvidia.com/nvidia-cusparse/nvidia_cusparse-12.6.3.3-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl	https://files.pythonhosted.org/packages/fa/18/623c77619c31d62efd55302939756966f3ecc8d724a14dab2b75f1508850/nvidia_cusparse-12.6.3.3-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+            dir=wh
+            out=nvidia_cusparse-12.6.3.3-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+          https://pypi.nvidia.com/nvidia-cusparselt-cu13/nvidia_cusparselt_cu13-0.8.1-py3-none-manylinux2014_x86_64.whl	https://files.pythonhosted.org/packages/34/7d/2661f2fb3ac4302f3a246f5fc030213ac60c1fe0bce84f9783dbd831dbb7/nvidia_cusparselt_cu13-0.8.1-py3-none-manylinux2014_x86_64.whl
+            dir=wh
+            out=nvidia_cusparselt_cu13-0.8.1-py3-none-manylinux2014_x86_64.whl
+          https://pypi.nvidia.com/nvidia-nccl-cu13/nvidia_nccl_cu13-2.29.7-py3-none-manylinux_2_18_x86_64.whl	https://files.pythonhosted.org/packages/67/f4/58e4e91b6919367c7aafb8e36fce9aad1a3047e536bf7e2fd560927d3a4c/nvidia_nccl_cu13-2.29.7-py3-none-manylinux_2_18_x86_64.whl
+            dir=wh
+            out=nvidia_nccl_cu13-2.29.7-py3-none-manylinux_2_18_x86_64.whl
+          https://pypi.nvidia.com/nvidia-nvjitlink/nvidia_nvjitlink-13.5.79-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl	https://files.pythonhosted.org/packages/b6/09/fe593f429d7ebd80c48f62c2f15b8d73020dff8323e7894aa6daec09653a/nvidia_nvjitlink-13.5.79-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl
+            dir=wh
+            out=nvidia_nvjitlink-13.5.79-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl
+          https://pypi.nvidia.com/nvidia-nvshmem-cu13/nvidia_nvshmem_cu13-3.4.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl	https://files.pythonhosted.org/packages/3c/35/a9bf80a609e74e3b000fef598933235c908fcefcef9026042b8e6dfde2a9/nvidia_nvshmem_cu13-3.4.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+            dir=wh
+            out=nvidia_nvshmem_cu13-3.4.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+          https://pypi.nvidia.com/nvidia-nvtx/nvidia_nvtx-13.0.85-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl	https://files.pythonhosted.org/packages/c2/f3/d86c845465a2723ad7e1e5c36dcd75ddb82898b3f53be47ebd429fb2fa5d/nvidia_nvtx-13.0.85-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl
+            dir=wh
+            out=nvidia_nvtx-13.0.85-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl
+          https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl
+            dir=wh
+            out=packaging-26.4-py3-none-any.whl
+          https://files.pythonhosted.org/packages/28/50/f203ff3a3ddfe19308efc83c5a3a29ed02bf786732ec35e68bf9162f3365/safetensors-0.8.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+            dir=wh
+            out=safetensors-0.8.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+          https://files.pythonhosted.org/packages/54/21/f43f0a1fa8b06b32812e0975981f4677d28e0f3271601dc88ac5a5b83220/setuptools-78.1.0-py3-none-any.whl
+            dir=wh
+            out=setuptools-78.1.0-py3-none-any.whl
+          https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
+            dir=wh
+            out=sympy-1.14.0-py3-none-any.whl
+          https://download.pytorch.org/whl/cu130/torch-2.13.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl
+            dir=wh
+            out=torch-2.13.0+cu130-cp312-cp312-manylinux_2_28_x86_64.whl
+          https://files.pythonhosted.org/packages/c4/6f/fb96d15db6f36d6eae4cafb998c2e0353bf59d7c4ea1662d7497f269134a/triton-3.7.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+            dir=wh
+            out=triton-3.7.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+          https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl
+            dir=wh
+            out=typing_extensions-4.16.0-py3-none-any.whl
+          END_OF_FILE
+          cat > real/flagship.py <<'END_OF_FILE'
+          """The official MAGI-2 Flagship on ONE card, layer by layer.
+
+          flagship.py steps STATE... --text T --out DIR     one step on each captured state (time, video_latent, audio_latent), all in one pass of the weights
+          flagship.py film --text T --size W H --seconds S --fps F --seed N --out DIR     the whole film: the official noise, schedule and Euler steps
+
+          --weights: a folder with an index. Experts as they are found there: 16 bits, or W4A8 (hletrd's, mesmertech's), which then
+          get their inputs rounded to 8 bits as our program does (--inputs 16 leaves them alone).
+          --net REPO@REVISION: the tensors come straight from Hugging Face, each layer into RAM only; nothing is kept.
+          Official are the modules, the token sequence and the schedule. Replaced: FlashAttention by cuDNN's attention (it returns
+          the log-sum too), the loop over single experts by the same product for many at once, and the mixing between streams runs
+          over the rows in pieces, as every row is on its own there.
+          """
+          import argparse, concurrent.futures, json, mmap, os, pathlib, sys, threading, queue, time, types, urllib.request
+          UP = os.environ["MAGI2_FLAGSHIP_UPSTREAM"]; sys.path.insert(0, UP)
+          import torch
+          from safetensors.torch import load_file, save_file
+
+          def attention(q, k, v, softmax_scale=None, return_attn_probs=False):
+              if not return_attn_probs: return attention(q, k, v, softmax_scale, True)[0]
+              softmax_scale = softmax_scale or q.shape[-1] ** -0.5
+              g = q.shape[2] // k.shape[2]; q, k, v = q[0].transpose(0, 1)[None], *(x[0].repeat_interleave(g, 1).transpose(0, 1)[None] for x in (k, v))
+              if q.is_cuda and not PLAIN:
+                  r = torch._scaled_dot_product_cudnn_attention(q.contiguous(), k.contiguous(), v.contiguous(), None, True, 0.0, False, False); return r[0][0].transpose(0, 1)[None], r[1][0].reshape(1, q.shape[1], q.shape[2]), None
+              out, lse = [], []; k, v = k[0].float(), v[0].float()
+              n = max(1, 2**28 // (q.shape[1] * k.shape[1]))  # at most 1 GiB a piece
+              for a in range(0, q.shape[2], n):
+                  l = q[0, :, a : a + n].float() @ k.transpose(1, 2) * softmax_scale; lse.append(torch.logsumexp(l, -1)); out.append(torch.softmax(l, -1) @ v)
+              return torch.cat(out, 1).transpose(0, 1)[None].bfloat16(), torch.cat(lse, 1)[None], None
+          PLAIN = False
+          import importlib.machinery
+          fa = types.ModuleType("flash_attn"); fa.__spec__ = importlib.machinery.ModuleSpec("flash_attn", None); fa.flash_attn_func = attention; sys.modules["flash_attn"] = fa
+          from inference.common.magi2_config import DataProxyConfig, ModelConfig
+          from inference.model import magi2
+          from inference.pipeline.data_proxy import References, Sequence
+
+          # ---- reading --------------------------------------------------------------------------------------------------------
+          KIND = {"BF16": torch.bfloat16, "F32": torch.float32, "I8": torch.int8, "U8": torch.uint8, "F8_E4M3": torch.uint8, "I64": torch.int64}
+
+          class Files:
+              """Tensors by name from the safetensors files of a folder with an index, or from Hugging Face; many blocks at once, into memory the card can fetch from."""
+              def __init__(self, folder=None, net=None):
+                  self.net, self.at, self.fd, self.pool, self.free = net, {}, {}, concurrent.futures.ThreadPoolExecutor(32 if net else 16), []; self.all = []  # every buffer lives as long as this does: a freed one stays registered with the driver
+                  if net: repo, rev = net.split("@"); self.url = lambda f: f"https://huggingface.co/{repo}/resolve/{rev}/{f}"; index = json.loads(self._get(self.url("model.safetensors.index.json")))
+                  else: folder = pathlib.Path(folder); index = json.load(open(folder / "model.safetensors.index.json")) if (folder / "model.safetensors.index.json").exists() else {"weight_map": None}
+                  wm = index["weight_map"]; names = sorted(set(wm.values())) if wm else [p.name for p in sorted(folder.glob("*.safetensors"))]
+                  def head(f):
+                      if net: n = int.from_bytes(self._get(self.url(f), 0, 8), "little"); return f, n, json.loads(self._get(self.url(f), 8, n))
+                      p = str(folder / f)
+                      with open(p, "rb") as h: n = int.from_bytes(h.read(8), "little"); d = json.loads(h.read(n))
+                      try: self.fd[f] = os.open(p, os.O_RDONLY | os.O_DIRECT); os.preadv(self.fd[f], [mmap.mmap(-1, 4096)], 0)
+                      except OSError: self.fd[f] = os.open(p, os.O_RDONLY)
+                      return f, n, d
+                  for f, n, d in self.pool.map(head, names):
+                      for k, v in d.items():
+                          if k != "__metadata__" and (wm is None or wm.get(k) == f): self.at[k] = (f, 8 + n + v["data_offsets"][0], v["data_offsets"][1] - v["data_offsets"][0], KIND[v["dtype"]], v["shape"])
+              def _get(self, url, at=None, n=None):
+                  for t in range(8):
+                      try:
+                          h = {"User-Agent": "curl/8"}; at is not None and h.update(Range=f"bytes={at}-{at + n - 1}")
+                          b = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=60).read()
+                          if at is None or len(b) == n: return b
+                      except Exception as e: last = e
+                      time.sleep(1 + t)
+                  raise RuntimeError(f"{url} {at}: {last}")
+              def read(self, names):
+                  P, B, plan, end = 4096, 16 << 20, [], 0
+                  for k in names: f, off, n, kind, shape = self.at[k]; a = 0 if self.net else off % P; plan.append((k, f, off - a, end, a, n, kind, shape)); end += (a + n + P - 1) // P * P
+                  i = next((i for i, b in enumerate(self.free) if b.numel() >= end + P), None)
+                  if i is None:
+                      buf = torch.frombuffer(mmap.mmap(-1, end + P), dtype=torch.uint8)
+                      if torch.cuda.is_available() and int(torch.cuda.cudart().cudaHostRegister(buf.data_ptr(), end + P, 0)) != 0: raise RuntimeError("can't pin")
+                      self.all.append(buf)
+                  else: buf = self.free.pop(i)
+                  base = (-buf.data_ptr()) % P; view = memoryview(buf.numpy())[base:]
+                  def block(f, at, to, n):
+                      if self.net: view[to : to + n] = self._get(self.url(f), at, n); return
+                      while n > 0:
+                          got = os.preadv(self.fd[f], [view[to : to + n]], at)
+                          if got <= 0: return
+                          at, to, n = at + got, to + got, n - got
+                          if at % P: return
+                  jobs = [self.pool.submit(block, f, at + i, to + i, min(B, (n - i) if self.net else ((a + n + P - 1) // P * P - i))) for _, f, at, to, a, n, _, _ in plan for i in range(0, n if self.net else (a + n + P - 1) // P * P, B)]
+                  [j.result() for j in jobs]
+                  return {k: torch.frombuffer(view, dtype=kind, count=n // kind.itemsize, offset=to + a).view(shape) for k, _, _, to, a, n, kind, shape in plan}, buf
+
+          # ---- small weights --------------------------------------------------------------------------------------------------
+          _H = {}
+          def turn(d):
+              if d not in _H:
+                  h = 1 - 2 * torch.eye(4, dtype=torch.float64).flip(0); m = h
+                  for _ in range(3): m = torch.kron(m, h)
+                  _H[d] = (m / 16).float().to(d)
+              return _H[d]
+          def rot(x): return (x.reshape(-1, 256) @ turn(x.device).T).view(x.shape)
+          def unrot(x): return (x.reshape(-1, 256) @ turn(x.device)).view(x.shape)
+          def int8_rotated(x):
+              """[..., 256 n] as the card takes it in: rotated, one scale a row, whole steps; still rotated."""
+              r = rot(x.float()); s = r.abs().amax(-1, keepdim=True).clamp(min=1e-30) / 127; return torch.round(r / s).clamp(-127, 127) * s
+          def w4a8(w, rel, row, table):
+              """[..., out, in] in 32 bits, still rotated: whole INT8 steps, as the format says."""
+              q = w.view(torch.uint8); i = torch.stack([q & 15, q >> 4], -1).flatten(-2).int(); g = rel.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
+              return torch.round(table[i] * g).clamp(-127, 127) * row[..., None]
+
+          class Experts:
+              """The experts of one layer, brought to the card a head at a time."""
+              def __init__(self, w, prefix, inputs, dev):
+                  self.w, self.p, self.dev, self.small = w, prefix, dev, f"{prefix}W_down.weight_s_rel" in w; self.round = self.small and inputs == 8
+              def head(self, h, E):
+                  out = []
+                  for m in ("W_gate_up", "W_down"):
+                      if not self.small: out.append(self.w[self.p + m][h * E : (h + 1) * E].to(self.dev, non_blocking=True)); continue
+                      c, r, s, t = (self.w[f"{self.p}{m}.{k}"] for k in ("weight", "weight_s_rel", "weight_s_channel", "weight_codebook")); c, r, s = (x[h * E : (h + 1) * E].to(self.dev, non_blocking=True) for x in (c, r, s)); t = t.to(self.dev); full = []
+                      for a in range(0, E, 32): x = w4a8(c[a : a + 32], r[a : a + 32], s[a : a + 32], t); full.append(x if self.round else unrot(x).bfloat16())
+                      out.append(torch.cat(full).to(torch.float32 if self.round else torch.bfloat16))
+                  return out
+
+          def experts(self, x, probs, ids, room=24000):
+              """MultiHeadMoE._experts, many experts at once, those with alike numbers of tokens together."""
+              S, H, d = x.shape; E, f, out = self.num_experts, self.d_expert, torch.zeros(S, H, d, dtype=torch.float32, device=x.device)
+              for h in range(H):
+                  up, down = self.src.head(h, E); flat = ids[h].flatten(); order = torch.argsort(flat, stable=True); tok, w = order // self.top_k, probs[h].flatten()[order]; count = torch.bincount(flat, minlength=E); off = count.cumsum(0) - count
+                  q = int8_rotated(x[:, h]) if self.src.round else x[:, h]; by = count.argsort(descending=True); c = count[by].tolist(); at = 0
+                  while at < len(c) and c[at]:
+                      n = c[at]; k = max(1, min(room // n, 128)); ex = by[at : at + k]; at += k; i = torch.arange(n, device=x.device)[None]; live = i < count[ex][:, None]; pos = torch.where(live, off[ex][:, None] + i, 0); t = tok[pos]
+                      hid = magi2.swiglu7(torch.bmm(q[t], up[ex].transpose(1, 2))).to(x.dtype); hid = int8_rotated(hid) if self.src.round else hid
+                      y = torch.bmm(hid, down[ex].transpose(1, 2)).to(x.dtype).float() * (w[pos] * live)[..., None]; out[:, h].index_add_(0, t.flatten(), y.flatten(0, 1))
+                  del up, down
+              return out.to(x.dtype)
+
+          # ---- the mixing between streams, a piece of the rows at a time ------------------------------------------------------
+          _pre, _post = magi2.HyperConnection.pre, magi2.HyperConnection.post
+          class Part:
+              def __init__(self, ctx, a, b): e = [0]; [e.append(e[-1] + s) for s in ctx.sizes]; self.sizes = [max(0, min(b, e[i + 1]) - max(a, e[i])) for i in range(len(ctx.sizes))]
+          def pre(self, s, ctx, R=8192): r = [_pre(self, s[a : a + R], Part(ctx, a, min(a + R, len(s)))) for a in range(0, len(s), R)]; return tuple(torch.cat(x) for x in zip(*r))
+          def post(s, out, hp, hr, R=8192):
+              y = torch.empty_like(s)
+              for a in range(0, len(s), R): y[a : a + R] = _post(s[a : a + R], out[a : a + R], hp[a : a + R], hr[a : a + R])
+              return y
+
+          # ---- the model ------------------------------------------------------------------------------------------------------
+          class Streamed:
+              def __init__(self, cfg, files, dev, inputs=8, ram_gib=0):
+                  magi2.MultiHeadMoE._experts = experts; magi2.HyperConnection.pre = pre; magi2.HyperConnection.post = staticmethod(post)
+                  with torch.device("meta"): self.m = magi2.Magi2Transformer(ModelConfig(**cfg))
+                  self.m.eval().requires_grad_(False); self.files, self.dev, self.inputs, self.n = files, dev, inputs, cfg["num_layers"]; self.m.pre_adapter.rope.bands = magi2._freq_bands(self.m.pre_adapter.rope.head_dim // 8).to(dev)
+                  want = [k for k in self.m.state_dict() if "bands" not in k]; self.names = {i: [] for i in range(-1, self.n)}; self.big = {}
+                  for k in want:
+                      i = int(k.split(".")[2]) if k.startswith("block.layers.") else -1
+                      if "moe_mlp.W_" in k:
+                          self.big[i] = k.rpartition(".")[0] + "."; small = f"{k}.weight_s_rel" in files.at
+                          self.names[i] += [f"{k}.{s}" for s in ("weight", "weight_s_rel", "weight_s_channel", "weight_codebook")] if small else [k]
+                      else: self.names[i].append(k)
+                  self.host, ram = {}, ram_gib * 2**30; w, buf = files.read(self.names[-1]); self.put(-1, w); dev.type == "cuda" and torch.cuda.synchronize(); files.free.append(buf)
+                  for i in range(self.n):
+                      size = sum(files.at[k][2] for k in self.names[i])
+                      if size <= ram: ram -= size; self.host[i] = files.read(self.names[i])
+                  print(f"{len(self.host)} of {self.n} layers in RAM", flush=True)
+              def put(self, i, w):
+                  for k, t in w.items():
+                      if "moe_mlp.W_" in k: continue
+                      mod, leaf = self.m.get_submodule(k.rpartition(".")[0]), k.rpartition(".")[2]; t = t.to(self.dev, non_blocking=True)
+                      if leaf in mod._parameters: mod._parameters[leaf] = torch.nn.Parameter(t, requires_grad=False)
+                      else: mod._buffers[leaf] = t
+                  if i in self.big: self.m.get_submodule(self.big[i][:-1]).src = Experts(w, self.big[i], self.inputs, self.dev)
+              def drop(self, i):
+                  for k in self.names[i]:
+                      if "moe_mlp.W_" in k: continue
+                      mod, leaf = self.m.get_submodule(k.rpartition(".")[0]), k.rpartition(".")[2]; box = mod._parameters if leaf in mod._parameters else mod._buffers; box[leaf] = torch.nn.Parameter(torch.empty(0), requires_grad=False) if leaf in mod._parameters else torch.empty(0)
+                  if i in self.big: self.m.get_submodule(self.big[i][:-1]).src = None
+              def layers(self):
+                  q, room = queue.Queue(), threading.Semaphore(2)
+                  def run():
+                      try:
+                          for i in range(self.n): room.acquire(); q.put(self.host[i] if i in self.host else self.files.read(self.names[i]))
+                      except BaseException as e: q.put(e)
+                  threading.Thread(target=run, daemon=True).start()
+                  for i in range(self.n):
+                      r = q.get()
+                      if isinstance(r, BaseException): raise r
+                      yield i, r[0]
+                      self.dev.type == "cuda" and torch.cuda.synchronize()
+                      if i not in self.host: self.files.free.append(r[1])
+                      room.release()
+              @torch.inference_mode()
+              def many(self, points, inside=None):
+                  """Magi2Transformer.forward for several inputs, every layer loaded once."""
+                  st = []
+                  for x, text, coords, modality, tf, valid in points:
+                      rope = self.m.pre_adapter.rope(coords); h = self.m.pre_adapter(x, text, modality); h[:, : tf.shape[-1]] = tf.to(h.dtype); ctx = magi2.ForwardContext(modality, valid); st.append([h[ctx.perm], rope, ctx, modality])
+                  for i, w in self.layers():
+                      self.put(i, w); t = time.time()
+                      for p, s in enumerate(st):
+                          s[0] = self.m.block.layers[i](s[0], s[1], s[2])
+                          if inside is not None: inside(p, i, s[0], s[2])
+                      self.drop(i)
+                      if self.files.net: print(f"layer {i}", flush=True)
+                  return [self.m.post_adapter(s[0][s[2].inv_perm], s[3]) for s in st]
+
+          def main():
+              global PLAIN
+              p = argparse.ArgumentParser(); p.add_argument("what", choices=["steps", "film"]); p.add_argument("states", nargs="*"); p.add_argument("--weights"); p.add_argument("--net"); p.add_argument("--config", default=f"{UP}/configs/magi2.json"); p.add_argument("--text"); p.add_argument("--out", type=pathlib.Path)
+              p.add_argument("--inputs", type=int, default=8, choices=[8, 16]); p.add_argument("--ram-gib", type=float, default=0); p.add_argument("--plain-attention", action="store_true"); p.add_argument("--layers", type=int, help="only the first N"); p.add_argument("--inside", action="store_true")
+              p.add_argument("--size", type=int, nargs=2, default=[896, 512]); p.add_argument("--seconds", type=float, default=10); p.add_argument("--fps", type=float, default=12.5); p.add_argument("--seed", type=int, default=42); p.add_argument("--steps", type=int)
+              a = p.parse_args(); PLAIN = a.plain_attention; cfg = json.load(open(a.config)); arch, ev = cfg["arch_config"], cfg["evaluation_config"]; dev = torch.device("cuda" if torch.cuda.is_available() else "cpu"); a.out.mkdir(parents=True, exist_ok=True)
+              if a.layers: arch.update(num_layers=a.layers, mm_layers=[i for i in arch["mm_layers"] if i < a.layers]); arch["moe_config"]["moe_layers"] = [i for i in arch["moe_config"]["moe_layers"] if i < a.layers]
+              m = Streamed(arch, Files(a.weights, a.net), dev, a.inputs, a.ram_gib); dp = DataProxyConfig(**ev["data_proxy_config"])
+              class Catch:
+                  def __call__(self, *x): self.x = x; raise StopIteration
+              def point(lat, aud, vt, at, text, fps):
+                  c = Catch(); s = Sequence(dp, grid=tuple(lat.shape[1:]), fps=fps, stride=ev["vae_stride"][0], audio_len=aud.shape[0], text=text, refs=References(), device=dev)
+                  try: s.forward(c, lat, torch.full((lat.shape[1],), vt), aud, at)
+                  except StopIteration: pass
+                  return s, c.x
+              def back(s, out, C): T, H, W = s.grid; return out[: s.V, :C].reshape(T, H, W, -1).permute(3, 0, 1, 2), out[s.V : s.V + s.A]
+              text = lambda f: load_file(f)["prompt_embeds"].to(dev).bfloat16()
+              if a.what == "steps":
+                  pts = []
+                  for f in a.states:
+                      d = load_file(f); t = d["time"] if "time" in d else torch.tensor([d["t"][0], d.get("audio_t", d["t"])[0]]); side = pathlib.Path(f).parent / "inputs.safetensors"
+                      pts.append((f, d, t, *point(d["video_latent"].to(dev), d["audio_latent"].to(dev), float(t[0]), float(t[1]), text(a.text or (side if side.exists() else f)), a.fps)))
+                  kept = {}
+                  def inside(p, i, h, ctx): kept.setdefault(p, {})[f"layer_{i:02}"] = h[ctx.inv_perm].float().cpu().contiguous()
+                  t0 = time.time(); outs = m.many([x[4] for x in pts], inside if a.inside else None); print(f"{len(pts)} states in {time.time() - t0:.0f} s, card peak {torch.cuda.max_memory_allocated() / 2**30 if dev.type == 'cuda' else 0:.1f} GiB", flush=True)
+                  for p, ((f, d, t, s, _), o) in enumerate(zip(pts, outs)):
+                      v, au = back(s, o, d["video_latent"].shape[0]); n = f"{pathlib.Path(f).parent.name}-{pathlib.Path(f).stem}"; save_file({"time": t.float(), "video_latent": d["video_latent"], "audio_latent": d["audio_latent"], "cond_video": v.float().cpu().contiguous(), "cond_audio": au.float().cpu().contiguous()}, str(a.out / f"{n}.safetensors")); a.inside and save_file(kept[p], str(a.out / f"{n}-inside.safetensors"))
+                  return
+              import inference.pipeline.pipeline as official
+              T, A = official.latent_lengths(a.seconds, a.fps, ev["vae_stride"][0]); g = (T, a.size[1] // 16, a.size[0] // 16); steps = a.steps or ev["num_inference_steps"]; tx = text(a.text)
+              v = official.sample_noise((1, ev["z_dim"], *g), seed=a.seed, stream="base_video", device=dev)[0]; au = official.sample_noise((1, A, 64), seed=a.seed, stream="base_audio", device=dev)[0]; save_file({"video_noise": v.cpu().contiguous(), "audio_noise": au.cpu().contiguous(), "prompt_embeds": tx.float().cpu().contiguous()}, str(a.out / "inputs.safetensors"))
+              sch = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float32); vs, as_ = official._shift(sch, ev["shift"]), official._shift(sch, ev["audio_shift"]); mark = {1, steps // 4, steps // 2, 3 * steps // 4, steps}
+              for i in range(steps):
+                  t0 = time.time(); s, x = point(v, au, float(vs[i]), float(as_[i]), tx, a.fps); dv, da = back(s, m.many([x])[0], v.shape[0])
+                  if i + 1 in mark: save_file({"time": torch.tensor([vs[i], as_[i]]), "video_latent": v.cpu().contiguous(), "audio_latent": au.cpu().contiguous(), "cond_video": dv.float().cpu().contiguous(), "cond_audio": da.float().cpu().contiguous()}, str(a.out / f"step_{i + 1:03}.safetensors"))
+                  v, au = v - dv * (vs[i] - vs[i + 1]).to(dev), au - da * (as_[i] - as_[i + 1]).to(dev); print(f"step {i + 1}/{steps} {time.time() - t0:.1f} s", flush=True)
+              save_file({"video_latent": v.cpu().contiguous(), "audio_latent": au.cpu().contiguous()}, str(a.out / "latents.safetensors"))
+          if __name__ == "__main__": main(); sys.stdout.flush(); os._exit(0)
+          END_OF_FILE
+          cat > real/attention_real.py <<'END_OF_FILE'
+          """8-bit attention on MAGI-2's own rows: the Flagship's first layers on states of a real film, by the maker's code; experts in W4A8, all else in 16 bits.
+          Each attention's Q, K, V and sinks go through the exact formula in 32 bits, the maker's way in 16, and comfy-kitchen's 8-bit kernel with the sink beside the
+          last keys, with the sink in 128 places of its own, and without a sink against the formula without one. Error: relative L2 of the attention's result, by kind of row.
+          attention_real.py LAYERS STATE..."""
+          import collections, json, math, pathlib, sys, time, torch
+          import comfy_kitchen, flagship as f
+          from comfy_kitchen.sage_attention import int8_attention
+          from safetensors.torch import load_file
+          magi2, dev = f.magi2, torch.device("cuda" if torch.cuda.is_available() else "cpu")
+          rows, cases, now = [], [], {}
+
+          def exact(q, k, v, sinks):
+              """Softmax over the keys and, if there is one, the sink, which brings nothing."""
+              S, H, D = q.shape; g = H // k.shape[1]; out = torch.empty_like(q); k, v = k.float().transpose(0, 1), v.float().transpose(0, 1); n = max(1, 2**29 // S)
+              for h in range(H):
+                  for a in range(0, S, n):
+                      l = q[a : a + n, h].float() @ k[h // g].T * D**-0.5
+                      if sinks is not None: l = torch.cat([l, sinks[h].float().expand(len(l), 1)], 1)
+                      out[a : a + n, h] = (torch.softmax(l, -1)[:, :S] @ v[h // g]).to(q.dtype)
+              return out
+
+          if dev.type == "cpu":  # a walk without a card: everything but the kernel itself
+              def int8_attention(q, k, v, attn_mask=None):
+                  assert q.shape[0] == k.shape[0] == 1 and k.shape == v.shape and q.shape[1] % k.shape[1] == 0 and (attn_mask is None or attn_mask.shape == (1, q.shape[1], q.shape[2], k.shape[2]))
+                  k, v = (x.repeat_interleave(q.shape[1] // x.shape[1], 1) for x in (k, v)); return torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), attn_mask=attn_mask).to(q.dtype)
+
+          def in_8_bits(q, k, v, sinks, own_places):
+              """The kernel rounds the weights of 128 keys together, so in places of its own the sink is 128 empty keys in front, each with an equal share of it."""
+              S, H, D = q.shape; x = lambda t, front, behind: torch.nn.functional.pad(t, (0, 0, 0, 0, front, behind)).transpose(0, 1)[None].contiguous()
+              if sinks is None: return int8_attention(x(q, 0, 0), x(k, 0, 0), x(v, 0, 0))[0].transpose(0, 1)
+              front, behind = (128, 0) if own_places else (0, 1); bias = torch.zeros(1, H, 1, S + front + behind, device=q.device)
+              if own_places: bias[0, :, 0, :128] = sinks.float()[:, None] - math.log(128)
+              else: bias[0, :, 0, -1] = sinks.float()
+              return int8_attention(x(q, 0, 0), x(k, front, behind), x(v, front, behind), attn_mask=bias.expand(1, H, S, bias.shape[-1]))[0].transpose(0, 1)
+
+          def sparse(q, k, v, sinks, first, tau):
+              """Sol, as H3 has it: the `first` rows (here text and sound) and the sink's 128 places are always looked at, of the others the blocks above `tau`.
+              A bias goes for all heads of a call, so the heads that share a key head go in as a batch."""
+              S, H, D = q.shape; G = k.shape[1]; r = H // G; empty = lambda t: torch.nn.functional.pad(t, (0, 0, 0, 0, 128, 0)); k, v = empty(k), empty(v); out = torch.empty_like(q); took = 0.0
+              for g in range(G):
+                  bias = torch.zeros(r, S + 128, device=q.device); bias[:, :128] = sinks[g * r : (g + 1) * r].float()[:, None] - math.log(128)
+                  a = (q[:, g * r : (g + 1) * r].transpose(0, 1)[:, :, None].contiguous(), *(x[:, g][None, :, None].expand(r, -1, -1, -1).contiguous() for x in (k, v)))
+                  took -= clock(); y = comfy_kitchen.sol_attn(*a, tau=tau, sink_blocks=[0, (128 + first + 63) // 64], sink_q=[0, (first + 63) // 64], key_bias=bias, q_offset=128); took += clock()
+                  out[:, g * r : (g + 1) * r] = y[:, :, 0].transpose(0, 1)
+              return out, took
+
+          def clock():
+              if dev.type == "cuda": torch.cuda.synchronize()
+              return time.perf_counter()
+
+          makers = magi2.attention_with_sinks
+          def measured(q, k, v, sinks, valid):
+              q, k, v = q[:valid], k[:valid], v[:valid]; V, A = now["sizes"]; kinds = {"picture": slice(0, V), "sound": slice(V, V + A), "text": slice(V + A, valid), "all": slice(0, valid)}
+              error = lambda x, y: {n: round(100 * ((x[s].float() - y[s].float()).norm() / y[s].float().norm()).item(), 3) for n, s in kinds.items()}
+              with_sink, without = exact(q, k, v, sinks), exact(q, k, v, None); theirs = makers(q, k, v, sinks, valid)
+              lse = torch.logsumexp((q[-64:].float().transpose(0, 1) @ k.float().transpose(0, 1).repeat_interleave(q.shape[1] // k.shape[1], 0).transpose(1, 2)) * q.shape[-1] ** -0.5, -1)
+              r = {"state": now["state"], "layer": now["layer"], "rows": valid, "sinks": [round(x, 2) for x in (sinks.min().item(), sinks.median().item(), sinks.max().item())], "sink's share, last 64 text rows": round(torch.sigmoid(sinks[:, None].float() - lse).mean().item(), 3),
+                   "16 bits, the maker's way": error(theirs, with_sink), "8 bits, sink beside the last keys": error(in_8_bits(q, k, v, sinks, False), with_sink),
+                   "8 bits, sink in places of its own": error(in_8_bits(q, k, v, sinks, True), with_sink), "8 bits, no sink": error(in_8_bits(q, k, v, None, False), without)}
+              # The sparse kernel wants its first rows in front: text and sound, then the picture.
+              turn = torch.cat([torch.arange(V, valid, device=q.device), torch.arange(V, device=q.device)]); back = turn.argsort(); t = [x[turn] for x in (q, k, v)]; t0 = clock(); in_8_bits(q, k, v, sinks, True); dense = clock() - t0
+              for tau in (1.0,): y, took = sparse(*t, sinks, valid - V, tau); r[f"8 bits, sparse, tau {tau}"] = error(y[back], with_sink); r["ms, dense and sparse"] = [round(1e3 * dense, 1), round(1e3 * took, 1)]
+              rows.append(r); print("REAL", json.dumps(r), flush=True); now["layer"] += 1; return theirs
+          magi2.attention_with_sinks = measured
+
+          class Both(f.Files):
+              """The experts from one repository, everything else from another."""
+              def __init__(self, rest, experts):
+                  super().__init__(net=rest); e = f.Files(net=experts); mine = self.url; self.url = lambda p: e.url(p[1:]) if p[0] == "@" else mine(p)
+                  self.at = {k: v for k, v in self.at.items() if "moe_mlp.W_" not in k}; self.at.update({k: ("@" + v[0], *v[1:]) for k, v in e.at.items() if "moe_mlp.W_" in k})
+
+          n = int(sys.argv[1]); cfg = json.load(open(f"{f.UP}/configs/magi2.json")); arch, ev = cfg["arch_config"], cfg["evaluation_config"]
+          arch.update(num_layers=n, mm_layers=[i for i in arch["mm_layers"] if i < n]); arch["moe_config"]["moe_layers"] = [i for i in arch["moe_config"]["moe_layers"] if i < n]
+          t = time.time(); m = f.Streamed(arch, Both("sand-ai/MAGI-2@b2622a9d6c127c66ca73d28a73fdd7050f9e171c", "hletrd/MAGI-2-W4A8@8a005d6e8ec3c56e359d1589221c49adc00b3b4e"), dev)
+          text = load_file("inputs.safetensors")["prompt_embeds"].to(dev).bfloat16(); points, about = [], []
+          class Catch(Exception): pass
+          def catch(*x): raise Catch(x)
+          for p in sys.argv[2:]:
+              d = load_file(p); lat, aud = d["video_latent"].to(dev), d["audio_latent"].to(dev)
+              s = f.Sequence(f.DataProxyConfig(**ev["data_proxy_config"]), grid=tuple(lat.shape[1:]), fps=12.5, stride=4, audio_len=aud.shape[0], text=text, refs=f.References(), device=dev)
+              try: s.forward(catch, lat, torch.full((lat.shape[1],), float(d["time"][0])), aud, float(d["time"][1]))
+              except Catch as c: points.append(c.args[0])
+              about.append((pathlib.Path(p).stem, (s.V, s.A)))
+          # Layer by layer, each for all states: the hook has to know which state it's in.
+          count = collections.Counter(); hook = magi2.attention_with_sinks
+          def ordered(*x):
+              i = sum(count.values()); now.update(state=about[i % len(about)][0], sizes=about[i % len(about)][1], layer=i // len(about)); count[i] += 1; return hook(*x)
+          magi2.attention_with_sinks = ordered
+          m.many(points); json.dump(rows, open("real.json", "w"), indent=1)
+          kinds = ("16 bits, the maker's way", "8 bits, sink beside the last keys", "8 bits, sink in places of its own", "8 bits, no sink", "8 bits, sparse, tau 1.0")
+          for w in kinds: print("REAL mean", w, {k: round(sum(r[w][k] for r in rows) / len(rows), 3) for k in rows[0][w]}, "worst", max(r[w]["all"] for r in rows))
+          print(f"REAL {len(rows)} attentions in {time.time() - t:.0f} s")
+          END_OF_FILE
+          printf '#!/bin/sh\necho "no card"\n' | sudo tee /usr/local/bin/nvidia-smi > /dev/null; sudo chmod +x /usr/local/bin/nvidia-smi
+      - run: |
+          pip install -q --break-system-packages torch safetensors numpy --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          cd /opt/guest/real && python3 - <<'END_OF_FILE'
+          import torch
+          from safetensors.torch import save_file
+          torch.manual_seed(0); save_file({"prompt_embeds": torch.randn(16, 5120)}, "inputs.safetensors")
+          for n, t in (("001", 1.0), ("008", 0.9), ("016", 0.3)):
+              save_file({"video_latent": torch.randn(48, 2, 6, 8), "audio_latent": torch.randn(20, 64), "time": torch.tensor([t, t])}, f"step_{n}.safetensors")
+          END_OF_FILE
+      - run: |
+          sudo env PATH="$PATH" HOME=/root CARD_DRY=1 LAYERS=3 bash /opt/guest/there.sh 2400 2>&1 | tee run.txt
+          sudo ls -la /home/guest/out; sudo tail -n 30 /home/guest/out/*.err
+          ! grep -E 'NEWS|WRONG' run.txt; grep -q 'ALL THROUGH' run.txt
