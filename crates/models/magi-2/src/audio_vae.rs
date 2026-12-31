@@ -306,7 +306,7 @@ pub fn record_ear_vae_transformer_ops<'g>(
             let q = b.rope(q, cos, sin, false, 10_000.0)?;
             let k = b.rope(k, cos, sin, false, 10_000.0)?;
             // In half precision, as the original does: no card kernel takes more here.
-            let [q, k, v] = [b.cast(q, DType::F16)?, b.cast(k, DType::F16)?, b.cast(v, DType::F16)?];
+            let [q, k, v] = [b.cast(q, DType::Fp16)?, b.cast(k, DType::Fp16)?, b.cast(v, DType::Fp16)?];
             let a = b.attention(q, &[(k, v)], &Attn::new(heads, heads, dh))?;
             let a = b.cast(a, DType::F32)?;
             let a = attn.linear("to_out", b.reshape(a, [batch, seq_len, dim])?, dim)?;
