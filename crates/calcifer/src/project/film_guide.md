@@ -35,7 +35,7 @@ Each shot names those of the storyboard that are in it, and is otherwise written
 
 A shot begins on its angle's picture, given as its `picture`, or goes on from the shot before. If the layout changes in a shot (Tom stands up, a chair falls), make a new picture of the scene from the last one, `Dinner_Tom_standing` from `<Dinner>`, and the angles after it from that. Coming back to a scene later, also after others, takes its newest picture, never a new idea of the place.
 
-Look at a shot once it's made. What it shows is what the film has shown: if there's a cup or a chair more, or people sit in another order than in the scene's picture, make the scene's picture anew from the shot, `<First_light:last>` in its prompt, before the shots that follow.
+"Make the film" is one take of each shot. Look at a shot once it's made. What it shows is what the film has shown: if there's a cup or a chair more, or people sit in another order than in the scene's picture, make the scene's picture anew from the shot, `<First_light:last>` in its prompt, before the shots that follow. When all are made, say in a sentence or two what isn't right and what you'd change, and offer to make those shots again. Go on by yourself only if the person has asked for that, such as "go on until it's good".
 
 One scene that runs on for two minutes is mostly goes_on, with a meets where it can come to rest, and a same_place now and then. In a story with several places, a new place opens wide, and coming back to one uses its `<Place>` again.
 
