@@ -3478,8 +3478,7 @@ impl Folder {
     pub(super) fn gone<'a>(&self, lock: &Lock, seen: impl Iterator<Item = &'a String>) -> Result<BTreeSet<String>, Error> {
         let away: BTreeSet<&String> = seen.filter(|sha256| !lock.files.get(*sha256).is_some_and(|file| file.here)).collect();
         if away.is_empty() { return Ok(BTreeSet::new()); }
-        let gone = self.document()?.map(|doc| doc.purged_files(&[])).transpose()?.unwrap_or_default();
-        Ok(gone.into_iter().filter(|sha256| away.contains(sha256)).collect())
+        Ok(self.document()?.map(|doc| doc.purged_among(|file| away.contains(file))).transpose()?.unwrap_or_default())
     }
 
     /// The project document an act began from: what words typed on an older one merge into (`crdt::Document::typed`).
