@@ -176,7 +176,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(
                 json!({
                     "name": name,
-                    "prompt": {"type": "string", "description": "What a new box shows, in a few sentences that hold all that matters, or a text's own words"},
+                    "prompt": {"type": "string", "description": "What a new box shows, or a text's own words. Beside expanded it's the summary that the person reads: two or three sentences that say what counts and name every person, place and shot it hangs on, never expanded over again"},
                     "expanded": {"type": "string", "description": "The same in full, in the model's own form, as its guide says. Every box it names is named in prompt too, and tool names that model, or it isn't kept. Left out, it's written from prompt before the render"},
                     "kind": kinds,
                     "tool": {"type": "string", "description": "The model: the one the person names, or the one whose guide expanded follows"},
