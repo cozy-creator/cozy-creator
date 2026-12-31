@@ -26,6 +26,9 @@ const SMALL: f64 = 48.0;
 const ENOUGH: f64 = 0.25;
 /// Whoever moves is still the same one a quarter of a second later if this much of the two boxes is common.
 const SAME: f64 = 0.3;
+/// Above the first it's there, by SAM 3's makers.
+const SURE: f64 = 0.5;
+const UNSURE: f64 = 0.25;
 const PERSON: &str = "person";
 const ANIMAL: &str = "animal";
 const FACE: &str = "face";
@@ -68,6 +71,9 @@ struct Look {
     from_s: f64,
     until_s: Option<f64>,
     most: Option<usize>,
+    /// It came as a description alone, and what it's called is the language model's word for it.
+    #[serde(skip)]
+    told: bool,
 }
 
 impl Look {
@@ -82,10 +88,15 @@ impl Look {
 
     /// The names it's looked for by.
     fn names(&self) -> Vec<&str> {
-        match self.what.is_empty() || self.give() == Give::Empty {
+        match self.give() == Give::Empty {
             true => vec![PERSON, ANIMAL],
             false => self.what.iter().map(|name| name.trim()).collect(),
         }
+    }
+
+    /// How sure SAM 3 has to be. Where nobody should be, somebody blurred counts too.
+    fn sure(&self) -> f64 {
+        if self.give() == Give::Empty { UNSURE } else { SURE }
     }
 
     fn covers(&self, at: f64) -> bool {
@@ -265,7 +276,7 @@ impl Seen {
     /// Those that `look` asks for, in its seconds.
     fn of(&self, look: &Look) -> Vec<Hit> {
         let names = look.names();
-        self.hits.iter().filter(|hit| names.contains(&self.names[hit.name].as_str()) && look.covers(self.at_s[hit.frame])).copied().collect()
+        self.hits.iter().filter(|hit| hit.score > look.sure() && names.contains(&self.names[hit.name].as_str()) && look.covers(self.at_s[hit.frame])).copied().collect()
     }
 
     fn sides(&self, frame: usize) -> (u32, u32) {
@@ -288,11 +299,13 @@ impl Seen {
     /// The picture that shows the most of several things together, each whole.
     fn together(&self, of: usize, look: &Look) -> Option<Chosen> {
         let hits = self.of(look);
+        // Of each name as a share of the most there is of it in one picture, so all three people count, and forty lemons no more than one kettle.
+        let seen = |frame: usize, name: usize| hits.iter().filter(|hit| hit.frame == frame && hit.name == name).map(|hit| hit.score * self.pictures[frame].whole(hit.bounds)).sum::<f64>();
+        let most: Vec<f64> = (0..self.names.len()).map(|name| (0..self.frames.len()).map(|frame| seen(frame, name)).fold(1e-6, f64::max)).collect();
         let shown = |frame: usize| {
             let here: Vec<&Hit> = hits.iter().filter(|hit| hit.frame == frame).collect();
-            let of_name = |name: &usize| here.iter().filter(|hit| hit.name == *name).map(|hit| hit.score * self.pictures[frame].whole(hit.bounds)).fold(0.0, f64::max);
             let names: BTreeSet<usize> = here.iter().map(|hit| hit.name).collect();
-            let sum: f64 = names.iter().map(of_name).sum();
+            let sum: f64 = names.iter().map(|name| seen(frame, *name) / most[*name]).sum();
             let first = here.first()?.bounds;
             let bounds = here.iter().fold(first, |a, hit| [a[0].min(hit.bounds[0]), a[1].min(hit.bounds[1]), a[2].max(hit.bounds[2]), a[3].max(hit.bounds[3])]);
             let (width, height) = self.sides(frame);
@@ -323,7 +336,7 @@ impl Seen {
     /// The face in the upper half of somebody.
     fn face(&self, hit: &Hit) -> Option<[f64; 4]> {
         let half = [hit.bounds[0], hit.bounds[1], hit.bounds[2], f64::midpoint(hit.bounds[1], hit.bounds[3])];
-        let within = |face: &&Hit| face.frame == hit.frame && self.names[face.name] == FACE && common(face.bounds, half) > 0.6 * area(face.bounds);
+        let within = |face: &&Hit| face.score > SURE && face.frame == hit.frame && self.names[face.name] == FACE && common(face.bounds, half) > 0.6 * area(face.bounds);
         self.hits.iter().filter(within).max_by(|a, b| area(a.bounds).total_cmp(&area(b.bounds))).map(|face| face.bounds)
     }
 
@@ -338,17 +351,9 @@ impl Seen {
     }
 }
 
-/// Where in `frames` something of `names` is. `first`: the number of the first of them.
-async fn named(req: &mut Request<'_>, frames: &[Image], names: &[String], first: usize) -> Result<Vec<Hit>> {
-    let segment = json!({"images": frames.iter().map(Image::staged_ref).collect::<Vec<_>>(), "what": names, "outlines": false, "most": 50});
-    let found = req.spawn(sam3::SEGMENT, SegmentInput::from_wire_value(segment).map_err(invalid)?).await?;
-    let hit = |n: usize| Some(Hit { frame: found.image[n] as usize, name: first + found.what[n] as usize, bounds: found.boxes[n].clone().try_into().ok()?, score: found.scores[n] });
-    Ok((0..found.scores.len()).filter_map(hit).collect())
-}
-
 /// What the one that `looks` describes is called: "robot", "horse".
 async fn called(req: &mut Request<'_>, looks: &str) -> Result<String> {
-    let question = format!("What is described here? Answer with the one or two words that anybody would point at it with, such as \"woman\", \"robot\" or \"red car\", and nothing else.\n{looks}");
+    let question = format!("What is described here? Answer with the one or two plain words that anybody would point at it with: \"woman\", \"man\", \"dog\", \"robot\", \"red car\". No names, no ages.\n{looks}");
     let schema = json!({"type": "object", "required": ["name"], "additionalProperties": false, "properties": {"name": {"type": "string", "maxLength": 40}}});
     #[derive(Deserialize)]
     struct Answer {
@@ -380,7 +385,12 @@ async fn see(req: &mut Request<'_>, input: &FindInVideoInput, look: &[Look]) -> 
     if names.len() > 8 {
         return Err(invalid("At most eight different names can be looked for at once."));
     }
-    let hits = named(req, &frames, &names, 0).await?;
+    let least = look.iter().map(Look::sure).fold(SURE, f64::min);
+    let segment = json!({"images": frames.iter().map(Image::staged_ref).collect::<Vec<_>>(), "what": names, "outlines": false, "most": 50, "threshold": least});
+    let found = req.spawn(sam3::SEGMENT, SegmentInput::from_wire_value(segment).map_err(invalid)?).await?;
+    let hits = (0..found.scores.len()).filter_map(|n| {
+        Some(Hit { frame: found.image[n] as usize, name: found.what[n] as usize, bounds: found.boxes[n].clone().try_into().ok()?, score: found.scores[n] })
+    }).collect();
     let mut pictures = vec![];
     for frame in &frames {
         let picture = req.open_image(frame).await?;
@@ -390,8 +400,7 @@ async fn see(req: &mut Request<'_>, input: &FindInVideoInput, look: &[Look]) -> 
 }
 
 /// Which of `best` is the one that `looks` describes. None: none of them.
-async fn meant(req: &mut Request<'_>, seen: &Seen, best: &[(f64, Hit)], looks: &str) -> Result<Option<usize>> {
-    if best.is_empty() { return Ok(None) }
+async fn meant(req: &mut Request<'_>, seen: &Seen, best: &[(f64, Hit)], looks: &str, give: Give) -> Result<Option<usize>> {
     let mut shown = vec![];
     for (_, hit) in best.iter().take(SHOWN) {
         let (width, height) = seen.sides(hit.frame);
@@ -400,9 +409,10 @@ async fn meant(req: &mut Request<'_>, seen: &Seen, best: &[(f64, Hit)], looks: &
         shown.push(req.spawn(CROP, CropInput { image, x, y, width, height, side: Some(width.max(height).min(SIDE)) }).await?.staged_ref());
     }
     let count = shown.len();
+    let clear = if give == Give::Head { "whose face is seen best" } else { "that shows most of them, with nothing before them" };
     let question = format!(
-        "These {count} pictures are cut out of one video, numbered from 1. Which one shows the one described here? 0 if none does. Do not take somebody else for them. \
-         Of several that show them, the one that a stranger would know them by best.\nThe one described: {looks}"
+        "These {count} pictures are cut out of one video, numbered from 1, each around one of those in it, who fills its height. Which one is cut out around the one described here? \
+         0 if none is. Do not take somebody else for them, nor whoever stands beside them. Of several pictures of them, the one {clear}.\nThe one described: {looks}"
     );
     let schema = json!({"type": "object", "required": ["picture"], "additionalProperties": false, "properties": {"picture": {"type": "integer", "minimum": 0, "maximum": count}}});
     #[derive(Deserialize)]
@@ -415,35 +425,27 @@ async fn meant(req: &mut Request<'_>, seen: &Seen, best: &[(f64, Hit)], looks: &
 
 pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Result<Found> {
     let mut look: Vec<Look> = input.look_for.iter().map(|one| serde_json::from_value(one.clone()).map_err(invalid)).collect::<Result<_>>()?;
-    let mut seen = see(req, &input, &look).await?;
+    for one in look.iter_mut().filter(|one| one.what.is_empty() && one.give() != Give::Empty) {
+        let looks = one.looks.as_deref().ok_or_else(|| invalid("Say what to look for, by a name or a description."))?;
+        (one.give, one.what, one.told) = (Some(one.give()), vec![called(req, looks).await?], true);
+    }
+    let seen = see(req, &input, &look).await?;
     let mut chosen = vec![];
     // All questions first: what cuts out may need the memory that the language model is in.
-    for (of, one) in look.iter_mut().enumerate() {
+    for (of, one) in look.iter().enumerate() {
         match one.give() {
             Give::Empty => chosen.extend(seen.empty(of, one)),
             Give::Whole if one.what.len() > 1 => chosen.extend(seen.together(of, one)),
             give => {
                 let mut best = seen.each(one);
-                let looks = one.looks.clone().filter(|looks| !looks.trim().is_empty());
-                if let Some(looks) = looks.filter(|_| best.len() > 1 || give == Give::Head) {
-                    let mut is = meant(req, &seen, &best, &looks).await?;
-                    if is.is_none() && one.what.is_empty() {
-                        // Neither a person nor an animal, so it's looked for by what it's called: a robot in a leading part.
-                        one.give = Some(give);
-                        one.what = vec![called(req, &looks).await?];
-                        if !seen.names.contains(&one.what[0]) {
-                            let hits = named(req, &seen.frames, &one.what, seen.names.len()).await?;
-                            seen.names.push(one.what[0].clone());
-                            seen.hits.extend(hits);
-                            best = seen.each(one);
-                            is = meant(req, &seen, &best, &looks).await?;
-                        }
-                        // By a description alone, nobody is better than somebody else.
-                        if is.is_none() { best.clear() }
-                    } else if is.is_none() && !best.is_empty() {
-                        req.warn("look_for", format!("Nothing found looks like \"{looks}\". The best \"{}\" was taken.", one.what.join("\", \"")));
+                let looks = one.looks.as_deref().filter(|looks| !looks.trim().is_empty() && !best.is_empty() && (best.len() > 1 || give == Give::Head));
+                if let Some(looks) = looks {
+                    match meant(req, &seen, &best, looks, give).await? {
+                        Some(at) => best = vec![best[at]],
+                        // A name fits what it's given for; by a description alone, nobody is better than somebody else.
+                        None if one.told => best.clear(),
+                        None => req.warn("look_for", format!("Nothing found looks like \"{looks}\". The best \"{}\" was taken.", one.what.join("\", \""))),
                     }
-                    if let Some(at) = is { best = vec![best[at]] }
                 }
                 chosen.extend(best.iter().take(one.most.unwrap_or(1).max(1)).map(|(_, hit)| seen.chosen(of, one, hit)));
             }
@@ -477,6 +479,30 @@ pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Resu
     Ok(found)
 }
 
+/// `shown`, in rows of `width`, without what's far smaller than its largest piece: somebody's hand that was taken for a part of it.
+fn without_crumbs(mut shown: Vec<bool>, width: usize) -> Vec<bool> {
+    let (mut piece, mut sizes) = (vec![0usize; shown.len()], vec![0usize]);
+    for start in 0..shown.len() {
+        if !shown[start] || piece[start] != 0 { continue }
+        let (mut open, number) = (vec![start], sizes.len());
+        piece[start] = number;
+        sizes.push(0);
+        while let Some(n) = open.pop() {
+            sizes[number] += 1;
+            let beside = [(n % width > 0).then(|| n - 1), (n % width + 1 < width).then_some(n + 1), n.checked_sub(width), Some(n + width).filter(|n| *n < shown.len())];
+            for next in beside.into_iter().flatten().filter(|next| shown[*next]) {
+                if piece[next] == 0 {
+                    piece[next] = number;
+                    open.push(next);
+                }
+            }
+        }
+    }
+    let largest = sizes.iter().copied().max().unwrap_or(0);
+    shown.iter_mut().zip(&piece).for_each(|(shown, piece)| *shown &= sizes[*piece] * 10 >= largest);
+    shown
+}
+
 /// The thing itself on white, by its outline.
 async fn cut_out(req: &mut Request<'_>, seen: &Seen, one: &Chosen) -> Result<Image> {
     let frame = &seen.frames[one.frame];
@@ -487,9 +513,17 @@ async fn cut_out(req: &mut Request<'_>, seen: &Seen, one: &Chosen) -> Result<Ima
     let (picture, mask) = (req.open_image(frame).await?, req.open_image(&outlines.masks[at]).await?);
     let (rgb, mask) = (picture.to_rgb8()?, mask.to_rgb8()?);
     let CropRect { x, y, width, height } = one.part;
-    let across = picture.width();
-    let row = |line: u32| (x..x + width).map(move |column| ((line * across + column) * 3) as usize);
-    let made = (y..y + height).flat_map(row).flat_map(|n| if mask[n] > 127 { [rgb[n], rgb[n + 1], rgb[n + 2]] } else { [255; 3] }).collect();
+    let at = |column: usize, line: usize| ((line + y as usize) * picture.width() as usize + column + x as usize) * 3;
+    let (width_px, height_px) = (width as usize, height as usize);
+    let shown = without_crumbs((0..width_px * height_px).map(|n| mask[at(n % width_px, n / width_px)] > 127).collect(), width_px);
+    let mut made = Vec::with_capacity(shown.len() * 3);
+    for n in 0..shown.len() {
+        // How much of the nine pixels around it is of the thing, so that its edge isn't a staircase.
+        let (column, line) = (n % width_px, n / width_px);
+        let around = (line.saturating_sub(1)..=(line + 1).min(height_px - 1)).flat_map(|line| (column.saturating_sub(1)..=(column + 1).min(width_px - 1)).map(move |column| line * width_px + column));
+        let (of_it, all) = around.fold((0u32, 0u32), |(of_it, all), n| (of_it + u32::from(shown[n]), all + 1));
+        made.extend((0..3).map(|c| ((u32::from(rgb[at(column, line) + c]) * of_it + 255 * (all - of_it)) / all) as u8));
+    }
     req.image_from_host(HostImage::from_rgb8(width, height, made)?, &ImageEncode::png()).await
 }
 
@@ -548,8 +582,16 @@ mod tests {
         assert_eq!(needs(json!({"what": ["robot"], "give": "cut_out", "looks": null})), [false, false]);
         assert_eq!(needs(json!({"give": "empty"})), [false, false]);
         assert_eq!(needs(json!({"what": ["woman"], "looks": "grey hair"})), [true, false]);
+        assert_eq!(needs(json!({"looks": "a rusty robot", "give": "cut_out"})), [true, false]);
         assert_eq!(needs(json!({"looks": "Mara: grey hair", "place": false, "until_s": 5.0})), [true, true]);
         assert_eq!(needs(json!({"looks": "a workshop", "place": true, "until_s": 5.0})), [false, false]);
+    }
+
+    #[test]
+    fn a_hand_of_somebody_else_isnt_cut_out_with_it() {
+        let rows = |rows: [&str; 4]| rows.concat().chars().map(|c| c == '#').collect::<Vec<_>>();
+        let seen = rows(["#...####....", "....####....", "....######..", "....####..#."]);
+        assert_eq!(without_crumbs(seen, 12), rows(["....####....", "....####....", "....######..", "....####...."]));
     }
 
     fn hit(frame: usize, bounds: [f64; 4]) -> Hit {
