@@ -2333,11 +2333,11 @@ fn a_shot_says_how_it_follows() {
             shot
         };
         let shots = json!([
-            made("Quay", "<shot_1> stands on a quay.", json!({"about": "She waits"})),
+            made("Quay", "<shot_1> stands on a quay. <d>[English] Hello.</d>", json!({"about": "She waits"})),
             made("Walk", "summary:\nShe walks on.", json!({"follows": "goes_on", "seconds": 15})),
             made("Face", "Her face.", json!({"follows": "last_picture", "after": "Quay"})),
             made("Back", "<shot_1> from behind.", json!({"follows": "same_place", "after": "Quay"})),
-            made("Lost", "A quay.", json!({"follows": "same_place", "after": "Quay"})),
+            made("Lost", "A quay. <d>[English] Hello.</d>", json!({"follows": "same_place", "after": "Quay"})),
             made("Roof", "A roof.", json!({"follows": "new_place"})),
         ]);
         let again = json!([{"shot": "Walk", "follows": "last_picture"}, {"shot": "Roof", "follows": "goes_on", "after": "Nobody"}]);

@@ -241,12 +241,12 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
         json!({ "shot": held.name, "kind": kind_of(held, &lock, folder), "state": stands(held, &lock), "fields": fields })
     }).collect();
     let lasts: Option<u64> = clips.iter().map(|clip| frames_of(clip, fps, &written, &lock, |_| None)).sum();
-    let chain = chain(clips.iter().map(|clip| (shows(clip), written.get(shows(clip)).and_then(|held| held.get("prompt")?.as_str()).unwrap_or_default())));
+    let chain = chain(clips.iter().map(|clip| (shows(clip), written.get(shows(clip)).and_then(|held| held.get("prompt")?.as_str()).unwrap_or_default())), &|name| written.get(name).is_some());
     Ok(Some((Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into()), ("chain".to_owned(), chain.into()), ("shots".to_owned(), shots.into())]), words.join("\n\n"))))
 }
 
 /// `now`, a shot's words, as they say that it follows `source` (its words and its name). Only by what holds however often that's made anew: its end. `takes`: which slots its model has.
-fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str)>, takes: impl Fn(&str) -> bool) -> Result<String, String> {
+fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str)>, takes: impl Fn(&str) -> bool, is_box: &dyn Fn(&str) -> bool) -> Result<String, String> {
     let mut words = now.to_owned();
     for inner in graph::mentions(now) {
         if graph::mention(inner).and_then(|read| read.slot_key()).is_some_and(|slot| FOLLOWING.contains(&slot.as_str())) {
@@ -260,15 +260,15 @@ fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str)>, tak
         Follows::LastPicture if !takes("first_frame") => return Err(format!("its model can't begin on a picture of {of}.")),
         Follows::GoesOn => format!("<pickup:{of}>\n{words}"),
         Follows::LastPicture => format!("<first-frame:{of}:last>\n{words}"),
-        _ if shown_in(words).iter().any(|name| name_key(name) == name_key(of) || shown_in(theirs).iter().any(|other| name_key(other) == name_key(name))) => words.to_owned(),
+        _ if shown_in(words, is_box).iter().any(|name| name_key(name) == name_key(of) || shown_in(theirs, is_box).iter().any(|other| name_key(other) == name_key(name))) => words.to_owned(),
         _ => return Err(format!("it names no box that {of} names too, so nothing keeps the place and the people the same. Name their boxes in both.")),
     })
 }
 
-/// The boxes a shot's words show, not what it goes on from or begins on.
-fn shown_in(words: &str) -> Vec<&str> {
+/// The boxes a shot's words show, not what it goes on from or begins on: of all it writes in angle brackets, what `is_box`.
+fn shown_in<'a>(words: &'a str, is_box: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
     let mut names: Vec<&str> = vec![];
-    for read in graph::mentions(words).into_iter().filter_map(graph::mention).filter(|read| read.slot_key().is_none()) {
+    for read in graph::mentions(words).into_iter().filter_map(graph::mention).filter(|read| read.slot_key().is_none() && is_box(read.name)) {
         if !names.iter().any(|name| name_key(name) == name_key(read.name)) {
             names.push(read.name);
         }
@@ -277,14 +277,14 @@ fn shown_in(words: &str) -> Vec<&str> {
 }
 
 /// What hangs together in a film, a line for each shot, by what its words mention: from `shots`, each with its words, as they play.
-fn chain<'a>(shots: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+fn chain<'a>(shots: impl Iterator<Item = (&'a str, &'a str)>, is_box: &dyn Fn(&str) -> bool) -> Vec<String> {
     let (mut lines, mut seen): (Vec<String>, Vec<(&str, Vec<&str>)>) = (vec![], vec![]);
     for (name, words) in shots {
         if seen.iter().any(|(shot, _)| name_key(shot) == name_key(name)) {
             continue;
         }
         let slot = |key: &str| graph::mentions(words).into_iter().filter_map(graph::mention).find(|read| read.slot_key().as_deref() == Some(key));
-        let shows = shown_in(words);
+        let shows = shown_in(words, is_box);
         let known: Vec<String> = shows.iter().filter(|one| seen.iter().any(|(shot, shown)| name_key(shot) == name_key(one) || shown.iter().any(|other| name_key(other) == name_key(one)))).map(|one| format!("<{one}>")).collect();
         let by = if known.is_empty() { "nothing from the shots before".to_owned() } else { format!("{} as before", known.join(", ")) };
         lines.push(match (slot("pickup"), slot("first_frame")) {
@@ -452,6 +452,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
     // The shots of this call: the name each has, and its frames in the film.
     let mut set: Vec<(String, Option<u64>)> = vec![];
 
+    let is_box = |name: &str| written.get(name).is_some() || shots.iter().any(|shot| name_key(&as_name(&shot.shot)) == name_key(name));
+
     for (n, shot) in shots.iter().enumerate() {
         let at = |key: &str| format!("shots[{n}].{key}");
         let there = written.get(bare(&shot.shot));
@@ -499,7 +501,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                 known => {
                     let source = known.map(|of| (written.get(&of).and_then(|held| held.get(&words.field)?.as_str()).map(str::to_owned).or_else(|| shots.iter().find(|shot| name_key(&as_name(&shot.shot)) == name_key(&of))?.prompt.clone()).unwrap_or_default(), of));
                     let takes = |slot: &str| tool.pickup.is_some() && slot == "pickup" || tool.fields.iter().any(|field| graph::slot_field_key(&field.field) == slot);
-                    match said_to_follow(&now, follows, source.as_ref().map(|(words, of)| (words.as_str(), of.as_str())), takes) {
+                    match said_to_follow(&now, follows, source.as_ref().map(|(words, of)| (words.as_str(), of.as_str())), takes, &is_box) {
                         Ok(words_now) if words_now != now => drop(block.insert(words.field.clone(), words_now.into())),
                         Ok(_) => {}
                         Err(why) => notes.push(format!("{name}: {why}")),
@@ -654,7 +656,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
     let chain = chain(played.iter().map(|name| {
         let new = nodes.get(name).and_then(Value::as_object).and_then(|node| node.values().find_map(|block| block.get("prompt")?.as_str()));
         (name.as_str(), new.or_else(|| written.get(name)?.get("prompt")?.as_str()).unwrap_or_default())
-    }));
+    }), &is_box);
     nodes.insert(timeline.clone(), Value::Object(node));
     Ok(Draft { name: timeline, nodes, made, changed, notes, chain, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
 }
