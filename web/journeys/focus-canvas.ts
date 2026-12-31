@@ -690,6 +690,8 @@ test("a Timeline in an empty project takes a file from the computer", async ({ p
     const chooser = page.waitForEvent("filechooser")
     await film.getByRole("region", { name: "Assets" }).getByRole("button", { name: "Files" }).click()
     await (await chooser).setFiles(file)
+    // It lies among the assets then, and a click puts it on the line.
+    await film.getByRole("region", { name: "Assets" }).locator(".tl-one").click()
     await expect(film.locator(".tl-clip")).toHaveCount(1)
     await shots.snap(page, "placed")
     // Past what the line shows, it goes along with the clips.
