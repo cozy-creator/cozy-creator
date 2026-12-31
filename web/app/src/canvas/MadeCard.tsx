@@ -1,12 +1,13 @@
 import { percentOf } from "../panels/format"
-import { Icon } from "../ui/Icon"
+import { Icon, type IconName } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
-import { KIND_ICONS } from "./lookedAt"
 import { Thumb } from "./Media"
 import type { NodeRecord } from "./state"
 import { takingOf } from "./shown"
 import { useTakeNow } from "./TakeProgress"
+
+const KIND_ICONS: Partial<Record<string, IconName>> = { image: "picture", video: "video", audio: "sound", text: "edit" }
 
 /** Whether take `take` is nowhere in box `view`: neither landed nor on its way, nor a draft. */
 export const isGone = (view: NodeRecord, take: string, drafts: readonly { id: string }[]) =>

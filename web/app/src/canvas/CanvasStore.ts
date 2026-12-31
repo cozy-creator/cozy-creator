@@ -147,7 +147,7 @@ import {
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf, pickedUpscale } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
-import { loadAssistantShut, loadRetaken, plainProject, saveAssistantShut, saveRetaken, saveViewed } from "../app/view"
+import { loadAssistantShut, loadAssistantWidth, loadRetaken, plainProject, saveAssistantShut, saveRetaken, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
 import {
   EMPTY_SET,
@@ -497,15 +497,18 @@ export class CanvasStore {
   /** What's typed to it and not sent. */
   readonly toAssistant = signal<{ readonly text: string; readonly pasted: Pasted }>({ text: "", pasted: [] })
   readonly telling = signal<readonly Telling[]>([])
+  /** The box of the clip that's picked on the Timeline in Focus. */
+  readonly clipPicked = signal<string | null>(null)
   /** Whether the chat with it is open: on the canvas and in Focus alike. */
   readonly assistantOpen: Signal<boolean>
   /** Takes of the assistant's that were stopped, each with the one its card asked for instead and now shows. */
   readonly retaken: Signal<ReadonlyMap<string, string>>
   /** The caret goes to its field as that's shown next. */
   readonly assistantCaret = signal(false)
-  /** In Focus: how high the frame is, and the room that its left column has for the chat, on the screen. */
-  readonly frameHeight = signal(0)
-  readonly chatRoom = signal<{ readonly top: number; readonly height: number } | null>(null)
+  /** In Focus: the room that its left column has for the chat, on the screen. */
+  readonly chatRoom = signal<{ readonly top: number; readonly height: number; readonly width: number } | null>(null)
+  /** How wide somebody has pulled the chat. */
+  readonly chatWidth = signal<number | undefined>(loadAssistantWidth())
   /** How high somebody pulls the chat there, as they do. */
   readonly chatPulled = signal<number | undefined>(undefined)
 
@@ -3430,8 +3433,21 @@ export class CanvasStore {
     const { text, pasted } = this.toAssistant.get()
     if (!project || !text.trim()) return
     this.acceptNames()
-    const said: Telling = { take: newTakeId(), text, pasted: counted(pasted, text), at }
     this.toAssistant.set({ text: "", pasted: [] })
+    this.tells(project, { take: newTakeId(), text, pasted: counted(pasted, text), at })
+  }
+
+  /** Tells the assistant what `turn` said once more: it had no answer. */
+  async tellAgain(turn: Turn) {
+    const project = this.projectId
+    const text = await this.wordsOf(this.assistantName.get(), turn)
+    if (!project || !text?.trim() || this.projectId !== project) return
+    const { box, take, selected } = turn.asked?.at ?? {}
+    const at = turn.asked?.at ? { box: box ?? undefined, take: take ?? undefined, selected } : undefined
+    this.tells(project, { take: newTakeId(), text, pasted: turn.asked?.pasted ?? [], at })
+  }
+
+  private tells(project: string, said: Telling) {
     this.telling.set([...this.telling.get(), said])
     const saved = Promise.all([...this.activeRecords()].map((rec) => this.ready(rec.localName)))
     this.outbox.add<MessageNow[]>({
@@ -3440,7 +3456,7 @@ export class CanvasStore {
       send: (once: WriteInTurn["once"], action: string) => saved.then(() => tellAssistant(this.client, project, said, { once, action })),
       refused: (error) => {
         this.telling.set(this.telling.get().filter((one) => one !== said))
-        this.backToAssistant(said.text, said.pasted)
+        this.backToAssistant(said.text, pastedOf(said))
         this.here("Couldn't send that", error)
       },
     })
