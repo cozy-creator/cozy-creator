@@ -310,6 +310,7 @@ fn per_scope_retention_keeps_canvas_entries_when_one_node_exceeds_200_edits() {
         let change = Change::Fields {
             name: "NodeA".into(),
             fields: BTreeMap::from([("prompt".into(), (json!(format!("p{i}")), json!(format!("p{}", i + 1))))]),
+            draft: None,
         };
         let _ = add(&mut entries, by.clone(), vec![], None, vec![change], &written, None);
     }
@@ -328,7 +329,7 @@ fn a_deletion_outstays_the_others_only_while_its_box_can_come_back() {
     let by = By { via: "page".into(), client: None };
     let gone = |n: usize| Change::Asset { name: format!("Gone{n}"), before: Some(Boxed { id: format!("gone-{n}"), name: format!("Gone{n}"), fields: vec![], at: None }), after: None };
     let moved = || Change::Renamed { from: "a".into(), to: "b".into() };
-    let typed = |n: usize| Change::Fields { name: format!("Box{n}"), fields: BTreeMap::from([("prompt".into(), (json!("a"), json!("b")))]) };
+    let typed = |n: usize| Change::Fields { name: format!("Box{n}"), fields: BTreeMap::from([("prompt".into(), (json!("a"), json!("b")))]), draft: None };
     for (over, stays) in [(false, true), (true, false)] {
         let mut entries = vec![];
         let did = |change: Change, entries: &mut Vec<Entry>| drop(add(entries, by.clone(), vec![], None, vec![change], &written, None));
@@ -382,7 +383,7 @@ fn scope_classification_handles_take_metadata_inplace_asset_and_cozy_edit_merges
         "node:id-a"
     );
     assert_eq!(
-        scope_of(&[Change::Fields { name: "LegacyBox".into(), fields: BTreeMap::from([("prompt".into(), (Value::Null, json!("hi")))]) }], &written),
+        scope_of(&[Change::Fields { name: "LegacyBox".into(), fields: BTreeMap::from([("prompt".into(), (Value::Null, json!("hi")))]), draft: None }], &written),
         "node_name:legacybox"
     );
     // Merge boxes (Take on A + delete B) -> canvas.
@@ -396,8 +397,8 @@ fn scope_classification_handles_take_metadata_inplace_asset_and_cozy_edit_merges
     // Cozy-Edit joining: single-node Fields + Fields stays node:id-a; adding a Card or second node promotes to canvas.
     let by = By { via: "page".into(), client: Some("tab".into()) };
     let mut entries = Vec::new();
-    let f1 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("prompt".into(), (Value::Null, json!("a")))]) };
-    let f2 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("seed".into(), (Value::Null, json!(1)))]) };
+    let f1 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("prompt".into(), (Value::Null, json!("a")))]), draft: None };
+    let f2 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("seed".into(), (Value::Null, json!(1)))]), draft: None };
     add(&mut entries, by.clone(), vec!["e1".into()], None, vec![f1], &written, None);
     assert_eq!(entries[0].scope, "node:id-a");
     add(&mut entries, by.clone(), vec!["e1".into()], None, vec![f2], &written, None);
@@ -719,6 +720,7 @@ fn normalize_scopes_ignores_undone_box_creations_when_walking_legacy_history() {
             changes: vec![Change::Fields {
                 name: "Shot".into(),
                 fields: BTreeMap::from([("text".into(), (Value::Null, json!("hi")))]),
+                draft: None,
             }],
             undone: None,
             scope: String::new(),

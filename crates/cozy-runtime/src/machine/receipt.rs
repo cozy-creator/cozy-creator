@@ -18,6 +18,7 @@ const MAX_FACTS_BYTES: usize = 64 << 10;
 pub(crate) struct Readiness {
     path: Option<PathBuf>,
     rental: bool,
+    arbiter_managed: bool,
     state: Mutex<State>,
     proved: Condvar,
 }
@@ -29,7 +30,13 @@ struct State {
 
 impl Readiness {
     /// `path` None keeps the facts in memory (development front doors).
-    pub(crate) fn open(path: Option<PathBuf>, rental: bool) -> io::Result<Arc<Self>> {
+    /// When `arbiter_managed` is `true` (`--gpu-arbiter-socket`), physical GPU reassignment across
+    /// park/wake restarts is expected and logged at INFO instead of WARN.
+    pub(crate) fn open(
+        path: Option<PathBuf>,
+        rental: bool,
+        arbiter_managed: bool,
+    ) -> io::Result<Arc<Self>> {
         let facts = match &path {
             Some(path) => match fs::read(path) {
                 Ok(raw) if !raw.is_empty() && raw.len() <= MAX_FACTS_BYTES => Some(raw),
@@ -39,7 +46,13 @@ impl Readiness {
             },
             None => None,
         };
-        Ok(Arc::new(Self { path, rental, state: Mutex::new(State { facts, proved: false }), proved: Condvar::new() }))
+        Ok(Arc::new(Self {
+            path,
+            rental,
+            arbiter_managed,
+            state: Mutex::new(State { facts, proved: false }),
+            proved: Condvar::new(),
+        }))
     }
 
     /// Persisted facts belong to a real machine, which measures its GPUs. Development front doors
@@ -58,7 +71,7 @@ impl Readiness {
     pub(crate) fn seal(&self, payload: Vec<u8>) -> io::Result<bool> {
         let mut state = self.state.lock().unwrap();
         if let Some(kept) = &state.facts {
-            if same_attestation(kept, &payload, !self.rental)? {
+            if same_attestation(kept, &payload, !self.rental, self.arbiter_managed)? {
                 state.proved = true;
                 self.proved.notify_all();
                 return Ok(false);
@@ -113,8 +126,21 @@ pub(crate) struct Gpu {
     pub memory_class: String,
 }
 
+/// Outcome of the startup GPU open check (`probe-gpus`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GpuOpenCheck {
+    /// A fresh process opened every discovered GPU cleanly.
+    Passed,
+    /// Startup CUDA probing was skipped/deferred (no local GPUs, or device access is deferred
+    /// until an external arbiter grants a lease).
+    Skipped,
+    /// A fresh process could not open the discovered GPUs.
+    Failed(Unopened),
+}
+
 /// Why a fresh process didn't open the GPUs: it answered why (no CUDA, say), or it stalled in
 /// the driver on liveness evidence (`stuck_in_kernel` / `hung` / `flat`).
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unopened {
     Refused(String),
     Silent(String),
@@ -123,14 +149,30 @@ pub(crate) enum Unopened {
 /// The driver's inventory (NVML) and each GPU's memory class (CUDA's device attributes), which a process of its own reads
 /// (`probe_gpus`): Engine never initializes CUDA itself, so its own exit never waits in the driver (cl-977). With `contexts`
 /// that process also opens each GPU as an executor does and must exit, within `OPENING_S`: whether a fresh process can still
-/// use them, the last answer an error saying why not. No NVIDIA driver is a CPU machine.
-pub(crate) fn gpus(visible: Option<&str>, contexts: bool) -> (Vec<Gpu>, Vec<String>, Result<(), Unopened>) {
+/// use them, the last answer saying why not. When `arbiter_managed` is true (`--gpu-arbiter-socket`), eager startup CUDA
+/// probing is skipped and reported honestly as [`GpuOpenCheck::Skipped`] because device access is granted only while a
+/// lease is held. No NVIDIA driver is a CPU machine.
+pub(crate) fn gpus(
+    visible: Option<&str>,
+    contexts: bool,
+    arbiter_managed: bool,
+) -> (Vec<Gpu>, Vec<String>, GpuOpenCheck) {
     let (mut probed, mut problems) = platform::gpu::probe(visible);
-    let opened = match probed.is_empty() {
-        true => Ok(()),
-        false => opened(&probed, contexts).map(|classes| probed.iter_mut().zip(classes).for_each(|(gpu, class)| gpu.memory_class = class)),
+    let opened = if probed.is_empty() || arbiter_managed {
+        GpuOpenCheck::Skipped
+    } else {
+        match opened(&probed, contexts) {
+            Ok(classes) => {
+                probed
+                    .iter_mut()
+                    .zip(classes)
+                    .for_each(|(gpu, class)| gpu.memory_class = class);
+                GpuOpenCheck::Passed
+            }
+            Err(err) => GpuOpenCheck::Failed(err),
+        }
     };
-    if let (Err(Unopened::Refused(why)), false) = (&opened, contexts) {
+    if let (GpuOpenCheck::Failed(Unopened::Refused(why)), false) = (&opened, contexts) {
         tracing::warn!("the GPUs' memory classes are unread: {why}");
     }
     let gpus = (probed.into_iter())
@@ -143,6 +185,43 @@ pub(crate) fn gpus(visible: Option<&str>, contexts: bool) -> (Vec<Gpu>, Vec<Stri
         })
         .collect();
     (gpus, problems, opened)
+}
+
+/// Convert `ServerMsg::Welcome.gpus` advertised by an external GPU arbiter into [`Gpu`] inventory
+/// rows, applying the same `CUDA_VISIBLE_DEVICES` filter semantics as [`platform::gpu::probe`].
+pub(crate) fn gpus_from_arbiter_welcome(
+    welcome_gpus: &[crate::arbiter_client::WelcomeGpuInfo],
+    visible: Option<&str>,
+) -> Vec<Gpu> {
+    if visible.is_some_and(|v| v.trim().is_empty()) {
+        return Vec::new();
+    }
+    let mut gpus: Vec<Gpu> = welcome_gpus
+        .iter()
+        .map(|g| Gpu {
+            device_index: g.index,
+            device_name: g.model_name.clone(),
+            device_uuid: g.uuid.clone(),
+            driver_version: g.driver_version.clone().unwrap_or_default(),
+            memory_bytes: g.total_vram_bytes >> 20 << 20,
+            pci_bus_id: g.pci_bus_id.clone().unwrap_or_default(),
+            compute_cap: g.compute_cap.clone().unwrap_or_default(),
+            memory_class: String::new(),
+        })
+        .collect();
+    filter_and_sort_visible(&mut gpus, visible);
+    gpus
+}
+
+fn filter_and_sort_visible(gpus: &mut Vec<Gpu>, visible: Option<&str>) {
+    if let Some(visible) = visible {
+        let named: Vec<&str> = visible.split(',').map(str::trim).collect();
+        gpus.retain(|gpu| {
+            named.contains(&gpu.device_index.to_string().as_str())
+                || named.contains(&gpu.device_uuid.as_str())
+        });
+    }
+    gpus.sort_by_key(|gpu| gpu.device_index);
 }
 
 /// `<this binary> probe-gpus`'s answer for `gpus`, in their order; an error when it refused, or didn't answer (and with
@@ -317,7 +396,12 @@ impl Measured<'_> {
 }
 
 /// The attested facts, as compared across a same-boot restart.
-fn same_attestation(before: &[u8], after: &[u8], refresh_local_gpu: bool) -> io::Result<bool> {
+fn same_attestation(
+    before: &[u8],
+    after: &[u8],
+    refresh_local_gpu: bool,
+    arbiter_managed: bool,
+) -> io::Result<bool> {
     fn facts(raw: &[u8]) -> io::Result<BTreeMap<&'static str, String>> {
         #[derive(serde::Deserialize)]
         struct Uuid {
@@ -343,8 +427,13 @@ fn same_attestation(before: &[u8], after: &[u8], refresh_local_gpu: bool) -> io:
     let after = facts(after).map_err(|_| invalid("current readiness facts are unreadable"))?;
     let same_gpus = before.get("gpus") == after.get("gpus");
     // A rental's facts are served as measured: a GPU lost since costs that GPU, and Status says so.
+    // Under `--gpu-arbiter-socket`, waking onto a different physical GPU is expected.
     if !same_gpus && !refresh_local_gpu {
-        tracing::warn!(target: crate::config::MACHINE, "this machine's GPUs differ from what this boot attested");
+        if arbiter_managed {
+            tracing::info!(target: crate::config::MACHINE, "this machine's GPUs differ from what this boot attested");
+        } else {
+            tracing::warn!(target: crate::config::MACHINE, "this machine's GPUs differ from what this boot attested");
+        }
     }
     let different: Vec<_> = before.iter().filter_map(|(key, value)|
         (after.get(key) != Some(value) && *key != "gpus").then_some(*key)).collect();
@@ -370,4 +459,49 @@ pub(crate) fn boot_id(payload: &[u8]) -> Option<String> {
 
 fn invalid(detail: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arbiter_client::WelcomeGpuInfo;
+
+    #[test]
+    fn welcome_gpus_parse_filter_and_arbiter_open_check_is_skipped() {
+        let (_, _, check) = gpus(Some(""), false, true);
+        assert_eq!(check, GpuOpenCheck::Skipped);
+
+        let welcome = vec![
+            WelcomeGpuInfo {
+                index: 1,
+                uuid: "GPU-w1".into(),
+                model_name: "RTX PRO 6000".into(),
+                total_vram_bytes: (96u64 << 30) + 123,
+                pci_bus_id: Some("0000:02:00.0".into()),
+                compute_cap: Some("12.0".into()),
+                driver_version: Some("615.71.10".into()),
+            },
+            WelcomeGpuInfo {
+                index: 0,
+                uuid: "GPU-w0".into(),
+                model_name: "RTX PRO 6000".into(),
+                total_vram_bytes: 96u64 << 30,
+                pci_bus_id: None,
+                compute_cap: Some("12.0".into()),
+                driver_version: None,
+            },
+        ];
+        // Explicit JSON `null` in optional WelcomeGpuInfo fields must deserialize cleanly.
+        let parsed_null: crate::arbiter_client::ServerMsg = serde_json::from_str(
+            r#"{"type":"welcome","protocol_version":1,"server_version":"arbiter/1.2","heartbeat_interval_ms":2500,"gpus":[{"index":0,"uuid":"GPU-null","model_name":"RTX","total_vram_bytes":1073741824,"pci_bus_id":null,"compute_cap":null,"driver_version":null}]}"#,
+        )
+        .expect("Welcome with explicit null optional GPU fields must parse");
+        assert!(matches!(parsed_null, crate::arbiter_client::ServerMsg::Welcome { ref gpus, .. } if gpus.len() == 1 && gpus[0].pci_bus_id.is_none()));
+        let rows = gpus_from_arbiter_welcome(&welcome, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].device_index, rows[0].compute_cap.as_str()), (0, "12.0"));
+        assert_eq!((rows[1].device_index, rows[1].memory_bytes), (1, 96u64 << 30));
+        assert!(gpus_from_arbiter_welcome(&welcome, Some("")).is_empty());
+        assert_eq!(gpus_from_arbiter_welcome(&welcome, Some("GPU-w1"))[0].device_index, 1);
+    }
 }

@@ -157,6 +157,13 @@ pub(crate) struct GpuConfig {
     /// The folder of the card's compiled programs and the executors' home, where it isn't the pool's own.
     #[serde(default)]
     pub programs_root: Option<PathBuf>,
+    /// True when `--gpu-arbiter-socket` coordinates shared GPU access on this host: skips direct
+    /// NVML probing and startup foreign-VRAM quarantine, sizes quantization VRAM from the
+    /// arbiter's stable share rather than raw unshared `cuMemGetInfo()`, boots GPUs unleased
+    /// without spawning workers until `ExternalLeaseGranted`, and retires workers before
+    /// releasing each lease.
+    #[serde(default)]
+    pub arbiter_managed: bool,
 }
 impl GpuConfig {
     /// Where the card's compiled programs and the executors' home lie, `root` being the pool's folder.
@@ -484,6 +491,45 @@ const STRASSEN_STREAMING_ADMISSION_CAP_BYTES: u64 = 4 << 30;
 const STRASSEN_ACTIVATION_OVERHEAD_FLOOR_BYTES: u64 = 512 << 20;
 const STRASSEN_ACTIVATION_OVERHEAD_CAP_BYTES: u64 = 4 << 30;
 
+/// Tighter effective VRAM ceiling combining optional configured `gpu_memory_limit` and optional
+/// external arbiter lease `vram_cap_bytes`.
+fn effective_gpu_limit(configured: Option<u64>, external_cap: Option<u64>) -> Option<u64> {
+    match (
+        configured.filter(|&l| l > 0),
+        external_cap.filter(|&c| c > 0),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Stable quantization VRAM ceiling for an arbiter-managed GPU (`--gpu-arbiter-socket`).
+/// - When `Welcome.vram_share_bytes` is advertised, uses that stable per-GPU share (clamped by
+///   `device_total` and configured `gpu_memory_limit`).
+/// - When connected to an arbiter that omits `vram_share_bytes`, falls back to `device_total`
+///   (clamped by `gpu_memory_limit`) rather than guessing a fraction that would silently downgrade
+///   full-card assignments.
+/// - Never substitutes a prior job's transient `active_external_lease().vram_cap_bytes`.
+fn arbiter_quant_vram_cap(
+    device_total: u64,
+    gpu_memory_limit: Option<u64>,
+    vram_share_bytes: Option<u64>,
+) -> u64 {
+    let configured = gpu_memory_limit.filter(|&l| l > 0);
+    let base = match vram_share_bytes.filter(|&s| s > 0) {
+        Some(share) if device_total > 0 => share.min(device_total),
+        Some(share) => share,
+        None if device_total > 0 => device_total,
+        None => configured.unwrap_or(STRASSEN_STREAMING_ADMISSION_CAP_BYTES),
+    };
+    match configured {
+        Some(limit) => base.min(limit),
+        None => base,
+    }
+}
+
 /// Uncapped per-rank VRAM demand for Tier-1 co-residency and Tier-2 preemption/borrowing (`B5`):
 /// encoded GPU weights plus activation/workspace overhead for Strassen/`.wasm`.
 ///
@@ -547,6 +593,33 @@ fn plan_incoming_vram_bytes(held: &HeldGeneration, plan: &Plan) -> u64 {
         &plan.entrypoint,
     ));
     base.saturating_add(min_activation)
+}
+
+/// Total GPU-resident encoded + activation VRAM across all bound slots in `plan` (eager slots
+/// plus bound `on_demand` pipeline components such as text encoders, upsamplers, or refiners).
+/// Used when sizing external GPU arbiter leases without altering non-arbiter
+/// [`plan_concurrent_vram_bytes`] / [`plan_gpu_bytes`].
+fn plan_all_slots_vram_bytes(
+    plan: &Plan,
+    native: Option<&crate::native_executor::NativeExecutor>,
+    min_activation_vram_bytes: u64,
+) -> u64 {
+    let all_bytes: u64 = plan
+        .slots
+        .iter()
+        .map(|s| s.selected_encoded_bytes)
+        .fold(0u64, u64::saturating_add);
+    if all_bytes == 0 {
+        return 0;
+    }
+    let with_ctx = if native.is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels) {
+        all_bytes.saturating_add(ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES)
+    } else {
+        all_bytes
+    };
+    let floor = STRASSEN_ACTIVATION_OVERHEAD_FLOOR_BYTES.max(min_activation_vram_bytes);
+    let activation = (all_bytes / 8).clamp(floor, STRASSEN_ACTIVATION_OVERHEAD_CAP_BYTES.max(floor));
+    with_ctx.saturating_add(activation)
 }
 
 /// Total GPU-resident encoded bytes for a plan's eager slots (or all slots when none are eager).
@@ -832,17 +905,59 @@ struct ExecutorModels {
     live: BTreeMap<String, usize>,
 }
 
-/// Executor `pid`'s entry in `Pool::models`, gone when its process exits.
+/// Executor `pid`'s entry in `Pool::models`, `Pool::tenants`, `Pool::levels`, and
+/// `Pool::resident_accounting`, purged cleanly when its process exits so lease-scoped worker
+/// retirement never leaks pidfds or leaves stale warm-residency cache entries.
 struct ModelsEntry {
     models: Weak<Mutex<BTreeMap<u32, ExecutorModels>>>,
+    tenants: Weak<memory::Registry>,
+    levels: Weak<Mutex<BTreeMap<ConstructionLaneKey, ResidentLevel>>>,
+    resident_accounting: Weak<Mutex<BTreeMap<ConstructionLaneKey, ResidentAccounting>>>,
     pid: u32,
+    birth: Birth,
     owner: WorkerLeaseOwner,
     leases: Arc<WorkerLeaseTable>,
 }
 impl Drop for ModelsEntry {
     fn drop(&mut self) {
         if let Some(models) = self.models.upgrade() {
-            models.lock().unwrap().remove(&self.pid);
+            models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.pid);
+        }
+        if let Some(tenants) = self.tenants.upgrade() {
+            let mut guard = tenants.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&self.pid)
+                .is_some_and(|t| *t.exact.birth() == self.birth)
+            {
+                guard.remove(&self.pid);
+            }
+        }
+        let mut removed_level_keys = Vec::new();
+        if let Some(levels) = self.levels.upgrade() {
+            let mut guard = levels.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|key, entry| {
+                if entry.owner == self.birth {
+                    removed_level_keys.push(key.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if let Some(acct) = self.resident_accounting.upgrade() {
+            let mut guard = acct.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|key, entry| {
+                if entry.pid == Some(self.pid) {
+                    return false;
+                }
+                if entry.pid.is_none() && removed_level_keys.contains(key) {
+                    return false;
+                }
+                true
+            });
         }
         self.leases.release_owner(&self.owner);
     }
@@ -980,6 +1095,8 @@ struct SpawnerCtx {
     sidecar_healer: Arc<Mutex<Option<Arc<crate::machine::local_sidecars::SidecarHealer>>>>,
     strassen_capabilities: Arc<Mutex<BTreeMap<(PathBuf, bool), CachedStrassenCapabilities>>>,
     models: Arc<Mutex<BTreeMap<u32, ExecutorModels>>>,
+    levels: Arc<Mutex<BTreeMap<ConstructionLaneKey, ResidentLevel>>>,
+    resident_accounting: Arc<Mutex<BTreeMap<ConstructionLaneKey, ResidentAccounting>>>,
     tenants: memory::Tenants,
     serving: Arc<Serving>,
     worker_leases: Arc<WorkerLeaseTable>,
@@ -1169,7 +1286,11 @@ impl WorkerSpawner for PoolWorkerSpawner {
         );
         executor.retain_until_exit(ModelsEntry {
             models: Arc::downgrade(&self.ctx.models),
+            tenants: Arc::downgrade(&self.ctx.tenants),
+            levels: Arc::downgrade(&self.ctx.levels),
+            resident_accounting: Arc::downgrade(&self.ctx.resident_accounting),
             pid: executor.birth.pid,
+            birth: executor.birth.clone(),
             owner: WorkerLeaseOwner::Permanent {
                 gpu: gpu.clone(),
                 incarnation,
@@ -1481,9 +1602,9 @@ pub(crate) struct Pool {
     /// One pass over the warm sets at a time.
     keeping: Mutex<()>,
     /// Each construction a live GPU worker holds, by [`ConstructionLaneKey`].
-    levels: Mutex<BTreeMap<ConstructionLaneKey, ResidentLevel>>,
+    levels: Arc<Mutex<BTreeMap<ConstructionLaneKey, ResidentLevel>>>,
     /// Per-(ordinal, construction) LRU order & estimated VRAM bytes for surgical eviction (`#5158`).
-    resident_accounting: Mutex<BTreeMap<ConstructionLaneKey, ResidentAccounting>>,
+    resident_accounting: Arc<Mutex<BTreeMap<ConstructionLaneKey, ResidentAccounting>>>,
     resident_use_seq: std::sync::atomic::AtomicU64,
     /// Each envelope GPU and its measurement book, in envelope order.
     devices: Vec<Device>,
@@ -1872,19 +1993,24 @@ impl Pool {
                         entry,
                         &config.inventory,
                         config.gpu_memory_limit,
+                        config.arbiter_managed,
                     )
                     .map(Arc::new),
                     #[cfg(target_os = "linux")]
                     ledger: open().map(Arc::new),
-                    display: memory::row(entry, &config.inventory)
-                        .and_then(|row| platform::gpu::Device::open(&row.device_uuid).ok())
-                        .filter(|device| device.display_active().unwrap_or(false))
-                        .inspect(|_| {
-                            tracing::info!(
-                                "GPU {entry} drives a display: each run keeps free what it uses plus {} MiB",
-                                DISPLAY_MARGIN >> 20
-                            )
-                        }),
+                    display: (!config.arbiter_managed)
+                        .then(|| {
+                            memory::row(entry, &config.inventory)
+                                .and_then(|row| platform::gpu::Device::open(&row.device_uuid).ok())
+                                .filter(|device| device.display_active().unwrap_or(false))
+                                .inspect(|_| {
+                                    tracing::info!(
+                                        "GPU {entry} drives a display: each run keeps free what it uses plus {} MiB",
+                                        DISPLAY_MARGIN >> 20
+                                    )
+                                })
+                        })
+                        .flatten(),
                 }
             })
             .collect();
@@ -1913,17 +2039,25 @@ impl Pool {
                 }
             }
         }
-        let probed_interconnect = match platform::gpu::probe_interconnect(
-            &envelope.iter().map(String::as_str).collect::<Vec<_>>(),
-        ) {
-            platform::gpu::InterconnectClass::NvSwitchFull => {
-                api::machine::InterconnectClass::NvSwitchFull
+        let probed_interconnect = if config.arbiter_managed {
+            api::machine::InterconnectClass::PcieFast
+        } else {
+            match platform::gpu::probe_interconnect(
+                &envelope.iter().map(String::as_str).collect::<Vec<_>>(),
+            ) {
+                platform::gpu::InterconnectClass::NvSwitchFull => {
+                    api::machine::InterconnectClass::NvSwitchFull
+                }
+                platform::gpu::InterconnectClass::NvLinkIslands { island_size } => {
+                    api::machine::InterconnectClass::NvLinkIslands { island_size }
+                }
+                platform::gpu::InterconnectClass::PcieFast => {
+                    api::machine::InterconnectClass::PcieFast
+                }
+                platform::gpu::InterconnectClass::PcieSlow => {
+                    api::machine::InterconnectClass::PcieSlow
+                }
             }
-            platform::gpu::InterconnectClass::NvLinkIslands { island_size } => {
-                api::machine::InterconnectClass::NvLinkIslands { island_size }
-            }
-            platform::gpu::InterconnectClass::PcieFast => api::machine::InterconnectClass::PcieFast,
-            platform::gpu::InterconnectClass::PcieSlow => api::machine::InterconnectClass::PcieSlow,
         };
         let host_budget = Arc::new(crate::scheduler::HostRamBudget::new(ram));
         let mut gpu_ids = Vec::with_capacity(devices.len());
@@ -1973,6 +2107,8 @@ impl Pool {
         let active_sidecar_cache =
             Arc::new(crate::machine::local_sidecars::ActiveSidecarCache::default());
         let models = Arc::new(Mutex::new(BTreeMap::new()));
+        let levels = Arc::new(Mutex::new(BTreeMap::new()));
+        let resident_accounting = Arc::new(Mutex::new(BTreeMap::new()));
         let worker_leases = Arc::new(WorkerLeaseTable::default());
 
         let spawner_ctx = Arc::new(SpawnerCtx {
@@ -1985,6 +2121,8 @@ impl Pool {
             sidecar_healer: Arc::clone(&sidecar_healer),
             strassen_capabilities: Arc::clone(&strassen_capabilities),
             models: Arc::clone(&models),
+            levels: Arc::clone(&levels),
+            resident_accounting: Arc::clone(&resident_accounting),
             tenants: tenants.clone(),
             serving: Arc::clone(&serving),
             worker_leases: Arc::clone(&worker_leases),
@@ -2005,6 +2143,7 @@ impl Pool {
             wal_path,
             config.zero_trace,
             Arc::clone(&worker_leases),
+            config.arbiter_managed,
         )?;
         let files_room = config.memory_root.as_deref().and_then(|root| crate::reclaim::measure(root).ok()).map_or(0, |memory| memory.available);
         scheduler.files_room(files_room);
@@ -2054,8 +2193,8 @@ impl Pool {
                 tenants,
                 members: Mutex::new(BTreeMap::new()),
                 keeping: Mutex::new(()),
-                levels: Mutex::new(BTreeMap::new()),
-                resident_accounting: Mutex::new(BTreeMap::new()),
+                levels,
+                resident_accounting,
                 resident_use_seq: std::sync::atomic::AtomicU64::new(0),
                 memo,
                 private_memos: Mutex::default(),
@@ -2284,13 +2423,21 @@ impl Pool {
     /// Shortfall bytes to fit `needed_bytes` alongside current warm residents (`Some(0)` if both
     /// fit, `None` when no free-VRAM telemetry is observed -> fail closed on selected GPU, `#5158`).
     fn vram_shortfall_on_gpu(
-        &self, gpu: &PhysicalGpuId, ordinal: usize, pid: Option<u32>, needed_bytes: u64,
+        &self,
+        gpu: &PhysicalGpuId,
+        ordinal: usize,
+        pid: Option<u32>,
+        needed_bytes: u64,
+        external_vram_cap: Option<u64>,
         overlays: &BTreeMap<PhysicalGpuId, GpuStatusOverlay>,
     ) -> Option<u64> {
         if needed_bytes == 0 { return Some(0); }
         let raw_free = overlays.get(gpu).filter(|ov| ov.telemetry_reported).map(|ov| ov.nvml_free_bytes)
             .or_else(|| self.devices.get(ordinal).and_then(|d| d.memory.as_ref()).and_then(|m| m.free()))?;
-        let (eff_free, eff_need) = match self.config.gpu_memory_limit.filter(|&l| l > 0) {
+        let active_cap = external_vram_cap
+            .filter(|&c| c > 0)
+            .or_else(|| self.scheduler.active_external_lease().map(|l| l.vram_cap_bytes));
+        let (eff_free, eff_need) = match effective_gpu_limit(self.config.gpu_memory_limit, active_cap) {
             Some(cap) => {
                 let tracked = self.tracked_resident_bytes_on(ordinal, pid);
                 let used = tracked.max(
@@ -2301,6 +2448,50 @@ impl Pool {
             None => (raw_free, needed_bytes),
         };
         Some(eff_need.saturating_sub(eff_free))
+    }
+
+    /// Compute admission shortfall and effective external VRAM cap for a standalone child on a GPU
+    /// that may have a parked permanent parent holding live VRAM.
+    ///
+    /// When a permanent parent is active/parked on `gpu`:
+    /// - Validates `child_required_vram` (the child's real minimum floor, not the full lease
+    ///   ceiling `C`) against live free VRAM and remaining lease headroom `C - parent_used`.
+    /// - Caps the child's `external_vram_cap_bytes` to the tighter effective limit minus
+    ///   `parent_used` (`.max(1)`) so `parent + child` stay within both the granted arbiter lease
+    ///   cap and any configured `gpu_memory_limit`.
+    fn standalone_parent_parked_vram_check(
+        &self,
+        gpu: &PhysicalGpuId,
+        ordinal: usize,
+        child_required_vram: u64,
+        external_vram_cap: Option<u64>,
+        overlays: &BTreeMap<PhysicalGpuId, GpuStatusOverlay>,
+    ) -> (Option<u64>, Option<u64>) {
+        if !self.is_permanent_gpu_active(gpu) {
+            return (Some(0), external_vram_cap);
+        }
+        let shortfall = self.vram_shortfall_on_gpu(
+            gpu,
+            ordinal,
+            None,
+            child_required_vram,
+            external_vram_cap,
+            overlays,
+        );
+        let child_cap = external_vram_cap
+            .filter(|&c| c > 0)
+            .and_then(|c| effective_gpu_limit(self.config.gpu_memory_limit, Some(c)))
+            .map(|effective_cap| {
+                let tracked = self.tracked_resident_bytes_on(ordinal, None);
+                let parent_used = tracked.max(
+                    overlays.get(gpu).map_or(0, |ov| {
+                        ov.varena_reclaimable_bytes
+                            .saturating_add(ov.varena_pinned_bytes)
+                    }),
+                );
+                effective_cap.saturating_sub(parent_used).max(1)
+            });
+        (shortfall, child_cap)
     }
     fn is_construction_resident_on_gpu(
         &self, gpu: &PhysicalGpuId, inc: u64, pid: Option<u32>, ordinal: usize, construction: &str,
@@ -2380,7 +2571,7 @@ impl Pool {
             }
             EvictTarget::FitIncoming(need) => {
                 if keep.is_some_and(|k| self.is_construction_resident_on_gpu(gpu, inc, pid, ordinal, k, &overlays)) { return (0, 0); }
-                match self.vram_shortfall_on_gpu(gpu, ordinal, pid, need, &overlays) { Some(0) => return (0, 0), other => other }
+                match self.vram_shortfall_on_gpu(gpu, ordinal, pid, need, None, &overlays) { Some(0) => return (0, 0), other => other }
             }
         };
         let constructions = self.resident_constructions_for_permanent_rank(gpu, inc, pid, ordinal, keep);
@@ -2441,7 +2632,7 @@ impl Pool {
                 EvictTarget::All => EvictTarget::All,
                 EvictTarget::Shortfall(0) => continue,
                 EvictTarget::Shortfall(s) => EvictTarget::Shortfall(s),
-                EvictTarget::FitIncoming(need) => match self.vram_shortfall_on_gpu(&gpu, ord, pid, need, &overlays) {
+                EvictTarget::FitIncoming(need) => match self.vram_shortfall_on_gpu(&gpu, ord, pid, need, grant.external_vram_cap_bytes, &overlays) {
                     Some(0) => continue, Some(s) => EvictTarget::Shortfall(s), None => EvictTarget::All,
                 },
             };
@@ -2462,6 +2653,9 @@ impl Pool {
         let (start, degree) = (worker.start, worker.degree);
         if let Err(error) = worker.executor.terminate() {
             tracing::warn!("ending standalone worker of {}: {error}", worker.env);
+            if degree > 0 {
+                self.scheduler.record_unproven_worker_exit(birth.clone());
+            }
         }
         self.levels
             .lock()
@@ -2530,18 +2724,57 @@ impl Pool {
             .map(|g| g.compute_cap.clone()).filter(|cc| !cc.is_empty()).collect();
         tensorfs::fetch::Hardware { gpus, ..Default::default() }
     }
+    /// True when an external GPU lease arbiter (`--gpu-arbiter-socket`) manages GPU sharing.
+    pub(crate) fn has_arbiter(&self) -> bool {
+        self.config.arbiter_managed || self.scheduler.has_arbiter()
+    }
+
     /// The first `degree` GPUs' least bytes no other program holds. What our own worker holds (its models, their conversations)
     /// counts as free, idle or not: a model never makes itself not fit. Only a 4-bit floor's lane resolves by it.
+    ///
+    /// When `--gpu-arbiter-socket` is active, uses the stable per-GPU share advertised in
+    /// `Welcome.vram_share_bytes` (or physical device total when omitted, clamped by
+    /// `gpu_memory_limit`) minus `CUDA` consistently, rather than raw unshared `cuMemGetInfo()` or
+    /// a prior job's transient `vram_cap_bytes`.
     pub(crate) fn free_vram(&self, degree: u32) -> Option<u64> {
+        self.free_vram_with(degree, |memory| memory.fresh_free())
+    }
+
+    fn free_vram_with(
+        &self,
+        degree: u32,
+        read_free: impl Fn(&memory::Gpu) -> Option<u64>,
+    ) -> Option<u64> {
         /// What CUDA and its libraries take beside any model (0.4 to 0.5 GB on an RTX 4090): not free, before a worker has it too.
         const CUDA: u64 = 512 << 20;
+        if self.has_arbiter() {
+            let vram_share = self.scheduler.arbiter_vram_share_bytes();
+            return self
+                .devices
+                .iter()
+                .take(degree as usize)
+                .filter_map(|device| {
+                    let row = self.inventory(&device.entry)?;
+                    let cap = arbiter_quant_vram_cap(
+                        row.memory_bytes,
+                        self.config.gpu_memory_limit,
+                        vram_share,
+                    );
+                    // `vram_share_bytes` / `device_total` is a gross VRAM budget including CUDA
+                    // context overhead; always subtract `CUDA` consistently whether or not a
+                    // worker has reported yet to prevent mid-session quantization flaps.
+                    Some(cap.saturating_sub(CUDA))
+                })
+                .min()
+                .map(|free| free.max(1));
+        }
         let overlays = self.scheduler.gpu_status_overlays();
         self.devices
             .iter()
             .take(degree as usize)
             .filter_map(|device| {
                 let memory = device.memory.as_ref()?;
-                let free = memory.fresh_free()?;
+                let free = read_free(memory)?;
                 let Some(worker) = overlays.get(&PhysicalGpuId(memory.uuid.clone())).filter(|worker| worker.worker_reported && worker.telemetry_reported) else {
                     return Some(free.saturating_sub(CUDA));
                 };
@@ -2585,6 +2818,9 @@ impl Pool {
     /// Runs are placed by each GPU's latest reading, and one waiting for memory another program holds starts once that program
     /// gives it back (cl-1473).
     pub(crate) fn watch_free_memory(self: &Arc<Self>) {
+        if self.has_arbiter() {
+            return;
+        }
         let pool = Arc::downgrade(self);
         let tell = move || {
             let Some(pool) = pool.upgrade() else { return };
@@ -2679,6 +2915,9 @@ impl Pool {
 
     /// A driver fault on one of its GPUs fails every run with an executor there at once.
     pub(crate) fn watch_faults(self: &Arc<Self>) {
+        if self.has_arbiter() {
+            return;
+        }
         let pool = Arc::downgrade(self);
         platform::gpu::watch_faults(Arc::new(move |fault| {
             if let Some(pool) = pool.upgrade() {
@@ -2716,7 +2955,9 @@ impl Pool {
         let tenant = self.tenants.lock().unwrap().get(&pid).map(|t| (t.start..t.start + t.width.max(1), t.exact.try_clone()));
         let readings: Vec<Option<platform::gpu::Reading>> = self.devices.iter()
             .map(|d| {
-                if platform::gpu::is_monitored(&d.entry) {
+                if self.has_arbiter() {
+                    None
+                } else if platform::gpu::is_monitored(&d.entry) {
                     platform::gpu::cached_reading(&d.entry)
                 } else {
                     platform::gpu::Device::open(&d.entry).and_then(|gpu| gpu.read()).ok()
@@ -2742,6 +2983,7 @@ impl Pool {
             back once it exits", shown.join(", "), stuck.command);
         self.notes.note(serde_json::json!({"event": "gpu_lost", "pid": pid, "wchan": stuck.wchan, "gpus": gpus}));
         self.lost.lock().unwrap().insert(pid, Lost { stuck, gpus });
+        self.scheduler.record_stuck_gpu_pid(pid);
         self.refresh_out();
         let exact = match tenant.and_then(|(_, exact)| exact.ok()) {
             Some(exact) => Some(exact),
@@ -2769,7 +3011,9 @@ impl Pool {
         let back: Vec<u32> = gone.gpus.iter().map(|(gpu, _)| *gpu).collect();
         tracing::info!("pid {pid} exited: GPU {back:?} no longer held by it");
         self.notes.note(serde_json::json!({"event": "gpu_back", "pid": pid, "gpus": back}));
+        self.scheduler.clear_stuck_gpu_pid(pid);
         self.refresh_out();
+        self.scheduler.notify_stuck_worker_exited();
     }
 
     /// The GPU's index as `nvidia-smi` numbers it.
@@ -2888,19 +3132,19 @@ impl Pool {
             .collect()
     }
 
-    /// At its start, before any executor of this run: a GPU whose memory is in use is held by
-    /// processes this machine doesn't run (cl-935: across heine's Engine restart an earlier
-    /// executor kept 20 GB of GPU 0, and the next run there failed out of memory). Each earlier
-    /// executor of its own it can see is ended; the GPU is out of service until its memory is back.
-    /// A dedicated machine counts any such use, seen or not (a container's driver pids aren't its
-    /// own); a shared one only its own executors', as other programs' memory is theirs.
-    pub(crate) fn foreign_at_start(self: &Arc<Self>) {
+    /// Scan startup GPU memory usage for standalone (non-arbiter) pools: sweeps any stale
+    /// `earlier_executor` PIDs belonging to this machine and, on dedicated hosts, quarantines GPUs
+    /// held by foreign processes.
+    fn record_foreign_at_start(
+        &self,
+        read_device: impl Fn(&str) -> Option<platform::gpu::Reading>,
+    ) -> Option<Vec<(usize, Exact)>> {
         let dedicated = matches!(self.config.host.mode, HostMode::Dedicated);
         let mut found = BTreeMap::new();
         // The executors it ended, by GPU: their exits are what it waits for.
         let mut holders: Vec<(usize, Exact)> = vec![];
         for (d, device) in self.devices.iter().enumerate() {
-            let Ok(reading) = platform::gpu::Device::open(&device.entry).and_then(|gpu| gpu.read()) else { continue };
+            let Some(reading) = read_device(&device.entry) else { continue };
             let used = reading.total.saturating_sub(reading.free);
             if used <= IDLE_USE || reading.display {
                 continue;
@@ -2931,7 +3175,7 @@ impl Pool {
             found.insert(d, Foreign { at: std::time::Instant::now(), bytes: used, pids, ended });
         }
         if found.is_empty() {
-            return;
+            return None;
         }
         *self.foreign.lock().unwrap() = found;
         for (d, (why, _)) in self.out_of_service() {
@@ -2939,6 +3183,78 @@ impl Pool {
         }
         self.notes.note(serde_json::json!({"event": "gpu_foreign", "gpus": self.out_reasons()}));
         self.refresh_out();
+        Some(holders)
+    }
+
+    /// Reconcile quarantined GPUs in `self.foreign` against current device memory readings.
+    /// Returns `(returned_to_service, any_newly_stalled, remaining_quarantined)`.
+    fn reconcile_foreign_gpus(
+        &self,
+        readings: &[(usize, Option<u64>)],
+        told: &mut std::collections::BTreeSet<usize>,
+    ) -> (Vec<usize>, bool, usize) {
+        let mut back = Vec::new();
+        let mut foreign = self.foreign.lock().unwrap();
+        for &(d, used) in readings {
+            match used {
+                Some(u) if u <= IDLE_USE => {
+                    if foreign.remove(&d).is_some() {
+                        back.push(d);
+                    }
+                }
+                Some(u) => {
+                    // When we ended an earlier executor of ours and GPU used bytes are still
+                    // falling, the driver is actively releasing memory — reset the stillness clock
+                    // rather than failing waiting runs at 60 s from boot.
+                    if let Some(entry) = foreign.get_mut(&d) {
+                        if !entry.ended.is_empty() && u < entry.bytes {
+                            entry.bytes = u;
+                            entry.at = std::time::Instant::now();
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        // From now runs waiting on it fail (`unservable`), for their clients to place them again: dispatch looks once.
+        let settled = foreign.iter().any(|(d, f)| {
+            let ended_stuck = !f.ended.is_empty() && {
+                let ended_births: Vec<Birth> = f.ended.iter().filter_map(|pid| Birth::of(*pid).ok()).collect();
+                !ended_births.is_empty() && platform::contain::all_stuck(&ended_births)
+            };
+            (ended_stuck || f.at.elapsed() >= platform::contain::STALL) && told.insert(*d)
+        });
+        let left = foreign.len();
+        drop(foreign);
+        for d in &back {
+            tracing::info!(target: crate::config::MACHINE, "GPU {}: the memory held at start is back; in service", self.index(*d));
+        }
+        if !back.is_empty() || settled {
+            self.refresh_out();
+        }
+        (back, settled, left)
+    }
+
+    /// At its start, before any executor of this run: a GPU whose memory is in use is held by
+    /// processes this machine doesn't run (cl-935: across heine's Engine restart an earlier
+    /// executor kept 20 GB of GPU 0, and the next run there failed out of memory). Each earlier
+    /// executor of its own it can see is ended; the GPU is out of service until its memory is back.
+    /// A dedicated machine counts any such use, seen or not (a container's driver pids aren't its
+    /// own); a shared one only its own executors', as other programs' memory is theirs. When
+    /// `--gpu-arbiter-socket` is active, direct NVML probing is skipped so the engine main
+    /// process holds zero `/dev/nvidia*` fds while unleased (shared GPU VRAM accounting is owned
+    /// by the external arbiter).
+    pub(crate) fn foreign_at_start(self: &Arc<Self>) {
+        if self.has_arbiter() {
+            return;
+        }
+        let Some(mut holders) = self.record_foreign_at_start(|entry| {
+            platform::gpu::Device::open(entry)
+                .and_then(|gpu| gpu.read())
+                .ok()
+        }) else {
+            return;
+        };
         let pool = Arc::downgrade(self);
         let mut told = std::collections::BTreeSet::new();
         let stop_signal = match platform::signal::Signal::new() {
@@ -2976,6 +3292,7 @@ impl Pool {
             if stopped.load(Ordering::Acquire) || ready.iter().any(|ready| ready.index == 0) {
                 return;
             }
+            holders.retain(|(_, exact)| !exact.ended());
             let Some(pool) = pool.upgrade() else { return };
             let held: Vec<usize> = pool.foreign.lock().unwrap().keys().copied().collect();
             // Read off the lock: a wedged driver blocks a read.
@@ -2986,44 +3303,7 @@ impl Pool {
                     .map(|r| r.total.saturating_sub(r.free));
                 (d, used)
             }).collect();
-            let mut back = Vec::new();
-            let mut foreign = pool.foreign.lock().unwrap();
-            for (d, used) in readings {
-                match used {
-                    Some(u) if u <= IDLE_USE => {
-                        foreign.remove(&d);
-                        back.push(d);
-                    }
-                    Some(u) => {
-                        // Cl-1376: when we ended an earlier executor of ours and GPU used bytes
-                        // are still falling, the driver is actively releasing memory — reset the
-                        // stillness clock rather than failing waiting runs at 60 s from boot.
-                        if let Some(entry) = foreign.get_mut(&d) {
-                            if !entry.ended.is_empty() && u < entry.bytes {
-                                entry.bytes = u;
-                                entry.at = std::time::Instant::now();
-                            }
-                        }
-                    }
-                    None => {}
-                }
-            }
-            // From now runs waiting on it fail (`unservable`), for their clients to place them again: dispatch looks once.
-            let settled = foreign.iter().any(|(d, f)| {
-                let ended_stuck = !f.ended.is_empty() && {
-                    let ended_births: Vec<Birth> = f.ended.iter().filter_map(|pid| Birth::of(*pid).ok()).collect();
-                    !ended_births.is_empty() && platform::contain::all_stuck(&ended_births)
-                };
-                (ended_stuck || f.at.elapsed() >= platform::contain::STALL) && told.insert(*d)
-            });
-            let left = foreign.len();
-            drop(foreign);
-            for d in &back {
-                tracing::info!(target: crate::config::MACHINE, "GPU {}: the memory held at start is back; in service", pool.index(*d));
-            }
-            if !back.is_empty() || settled {
-                pool.refresh_out();
-            }
+            let (_, _, left) = pool.reconcile_foreign_gpus(&readings, &mut told);
             if left == 0 {
                 return;
             }
@@ -4879,6 +5159,7 @@ impl Pool {
         let min_activation = min_activation_vram_bytes_for(ep_caps);
         let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native, min_activation);
         let concurrent_vram_bytes = plan_concurrent_vram_bytes(plan, native, min_activation);
+        let bound_slots_vram_bytes = plan_all_slots_vram_bytes(plan, native, min_activation);
         let scope_id = self.job_scope_id(engine, record);
         JobSpec {
             id: self.host_budget.alloc_job_id(),
@@ -4890,6 +5171,7 @@ impl Pool {
             per_rank_vram_bytes,
             needs_vram_bytes: record.needs_vram,
             concurrent_vram_bytes,
+            bound_slots_vram_bytes,
             per_rank_host_ram_bytes,
             per_rank_host_ram_credit_bytes,
             estimated_one_gpu_ms,
@@ -5437,15 +5719,10 @@ impl Pool {
             .native_executor
             .as_ref()
             .and_then(|n| n.wasm_module());
-        let effective_gpu_limit = match (
-            self.config.gpu_memory_limit.filter(|&l| l > 0),
-            grant.external_vram_cap_bytes.filter(|&c| c > 0),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let effective_gpu_limit = effective_gpu_limit(
+            self.config.gpu_memory_limit,
+            grant.external_vram_cap_bytes,
+        );
         let start_template = Start {
             devices: "0".into(),
             application: held.record.application.clone(),
@@ -5599,6 +5876,7 @@ impl Pool {
         };
         let driver = match samples {
             Some(samples) => platform::gpu::Peak::replay(samples, Some(hot)),
+            None if self.has_arbiter() => None,
             None => platform::gpu::Peak::watch(
                 gpus.iter().map(|d| d.entry.clone()).collect(),
                 Some(hot),
@@ -6013,11 +6291,15 @@ impl Pool {
             .native_executor
             .as_ref()
             .is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
+        let mut standalone_external_vram_cap =
+            grant.as_ref().and_then(|g| g.external_vram_cap_bytes);
         if let Some(ref g) = grant {
-            // P1-11 / #5158: surgically reclaim idle resident VRAM on the granted GPU BEFORE
-            // launching the standalone worker, leaving warm models resident when both fit, unless that was too little for it once.
+            // Surgically reclaim idle resident VRAM on the granted GPU before launching the
+            // standalone worker, leaving warm models resident when both fit unless a prior attempt
+            // reported insufficient VRAM.
             let incoming_bytes = plan_incoming_vram_bytes(&held, &plan);
-            let lacked = engine.get(id)?.needs_vram.is_some();
+            let needs_vram = engine.get(id)?.needs_vram;
+            let lacked = needs_vram.is_some();
             let target = if lacked { EvictTarget::All } else { EvictTarget::FitIncoming(incoming_bytes) };
             let released_perm = self.evict_idle_for_grant(g, None, target);
             if released_perm > 0 {
@@ -6025,26 +6307,43 @@ impl Pool {
                     "evicted idle GPU resident state before standalone execution (released_permanent={released_perm})"
                 ));
             }
-            // Codex #5419 review item #3: if a permanent worker is parked on this GPU (so
-            // `evict_idle_for_grant` cannot evict its live state/resident weights), verify real
-            // physical free VRAM fits the child's required VRAM floor before spawning a doomed
-            // standalone worker; otherwise refuse cleanly at this safe point!
+            // If a permanent worker is parked on this GPU (so `evict_idle_for_grant` cannot evict
+            // its live state/resident weights), verify live free VRAM and remaining external lease
+            // headroom `C - parent_used` fit the child's required floor before spawning a
+            // standalone worker, and cap the child to remaining headroom so `parent + child <= C`.
             if let Some(gpu) = g.gang_gpus.first() {
                 if self.is_permanent_gpu_active(gpu) {
                     let required_vram = if uses_custom_gpu {
                         incoming_bytes
+                    } else if g.external_vram_cap_bytes.is_some() {
+                        // Under an external arbiter lease, `g.vram_budget_bytes` holds the lease
+                        // ceiling `C`, not the child's minimum floor; use the child's real
+                        // per-rank floor so a parked parent holding `U` bytes admits any child
+                        // needing `need <= C - U`.
+                        let child_min_activation = min_activation_vram_bytes_for(
+                            entrypoint_capabilities_for_plan(&held, None, &plan.entrypoint),
+                        );
+                        let child_floor = self.plan_per_rank_vram_bytes(
+                            &plan,
+                            held.record.native_executor.as_ref(),
+                            child_min_activation,
+                        );
+                        needs_vram
+                            .unwrap_or(child_floor)
+                            .max(incoming_bytes.min(STRASSEN_STREAMING_ADMISSION_CAP_BYTES))
                     } else {
                         g.vram_budget_bytes
                             .max(incoming_bytes.min(STRASSEN_STREAMING_ADMISSION_CAP_BYTES))
                     };
                     let overlays = self.scheduler.gpu_status_overlays();
-                    let shortfall = self.vram_shortfall_on_gpu(
+                    let (shortfall, child_cap) = self.standalone_parent_parked_vram_check(
                         gpu,
                         start,
-                        None,
                         required_vram,
+                        g.external_vram_cap_bytes,
                         &overlays,
                     );
+                    standalone_external_vram_cap = child_cap;
                     if shortfall.is_some_and(|s| s > 0) {
                         let free_str = overlays
                             .get(gpu)
@@ -6137,7 +6436,6 @@ impl Pool {
             self.record_gpu_grant(engine, id, g);
         }
 
-        let external_vram_cap = grant.as_ref().and_then(|g| g.external_vram_cap_bytes);
         let res = self.run_standalone_call(
             engine,
             id,
@@ -6148,7 +6446,7 @@ impl Pool {
             start,
             degree,
             host_credit,
-            external_vram_cap,
+            standalone_external_vram_cap,
             uses_custom_gpu,
             Some(files),
             calls,
@@ -6286,7 +6584,11 @@ impl Pool {
         let lease_incarnation = self.worker_leases.next_standalone_incarnation();
         executor.retain_until_exit(ModelsEntry {
             models: Arc::downgrade(&self.models),
+            tenants: Arc::downgrade(&self.tenants),
+            levels: Arc::downgrade(&self.levels),
+            resident_accounting: Arc::downgrade(&self.resident_accounting),
             pid: executor.birth.pid,
+            birth: executor.birth.clone(),
             owner: WorkerLeaseOwner::Standalone {
                 pid: executor.birth.pid,
                 incarnation: lease_incarnation,
@@ -6350,15 +6652,10 @@ impl Pool {
         files: Option<RunFiles>,
         calls: Option<&Arc<crate::calls::Calls>>,
     ) -> io::Result<Option<Postprocess>> {
-        let effective_gpu_limit = match (
-            self.config.gpu_memory_limit.filter(|&l| l > 0),
-            external_vram_cap.filter(|&c| c > 0),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let effective_gpu_limit = effective_gpu_limit(
+            self.config.gpu_memory_limit,
+            external_vram_cap,
+        );
         let load_only = files.is_none();
         worker.executor.begin_request();
         let _live = self.live(worker.executor.birth.pid, &plan.construction);
@@ -6726,11 +7023,13 @@ impl Pool {
         let replayed = samples.is_some();
         let driver = match samples {
             Some(samples) => platform::gpu::Peak::replay(samples, None),
+            None if self.has_arbiter() => None,
             None => platform::gpu::Peak::watch(gpu_entries.clone(), None),
         };
+        let observed_gpus: &[String] = if self.has_arbiter() { &[] } else { &gpu_entries };
         let reply = worker
             .executor
-            .command_observed(&invoke_cmd, &mut callbacks, &gpu_entries);
+            .command_observed(&invoke_cmd, &mut callbacks, observed_gpus);
         drop(invoke_lease_guard);
         worker.executor.set_immediate_kill_on_cancel(false);
         engine.set_liveness(id, None);
@@ -6866,6 +7165,14 @@ impl Pool {
                     b
                 })
                 .collect();
+            let effective_gpu_limit = effective_gpu_limit(
+                self.config.gpu_memory_limit,
+                grant.external_vram_cap_bytes,
+            );
+            let prewarm_vram_budget = grant
+                .external_vram_cap_bytes
+                .filter(|&c| c > 0)
+                .and(effective_gpu_limit);
             let payload = GangInvokePayload {
                 construction: plan.construction.clone(),
                 start_template: Start {
@@ -6878,7 +7185,7 @@ impl Pool {
                         process_bytes: -1,
                         entry_bytes: crate::memo::ENTRY_BYTES,
                     }),
-                    gpu_memory_limit: self.config.gpu_memory_limit,
+                    gpu_memory_limit: effective_gpu_limit,
                     shared: self.config.host.mode == HostMode::Shared,
                     ..Start::default()
                 },
@@ -6934,7 +7241,7 @@ impl Pool {
                     worker_incarnation: 0,
                     gpus: Vec::new(),
                     group_generation: 0,
-                    vram_budget: None,
+                    vram_budget: prewarm_vram_budget,
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
@@ -9809,7 +10116,7 @@ mod option_b_pool_tests {
         //    (`Command::YieldWorkerJob` on rank 0), while same-tier Normal queues FIFO without churn!
         let mut core = Core::new();
         let gids: Vec<_> = (0..4).map(|i| PhysicalGpuId::new(format!("GPU-prod-{i}"))).collect();
-        let _ = core.apply(Tick(0), Event::BootTopology { gpus: (0..4).map(|i| GpuDeviceInfo { gpu: gids[i as usize].clone(), ordinal: i, total_vram_bytes: 48 * GIB }).collect(), topology: PairwiseTopology::NvSwitchFull, host_budget_limit_bytes: 128 * GIB });
+        let _ = core.apply(Tick(0), Event::BootTopology { gpus: (0..4).map(|i| GpuDeviceInfo { gpu: gids[i as usize].clone(), ordinal: i, total_vram_bytes: 48 * GIB }).collect(), topology: PairwiseTopology::NvSwitchFull, host_budget_limit_bytes: 128 * GIB, external_lease_required: false });
         for g in &gids { let _ = core.apply(Tick(1), Event::WorkerRegistered { gpu: g.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203 }); }
 
         let m = core.apply(Tick(10), Event::SubmitJob(gang_spec.clone()));
@@ -9836,7 +10143,7 @@ mod option_b_pool_tests {
         //    FIFO while Interactive yields the running Normal job cleanly on the same worker!
         let mut s_core = Core::new();
         let g0 = gids[0].clone();
-        let _ = s_core.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 128 * GIB });
+        let _ = s_core.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 128 * GIB, external_lease_required: false });
         let _ = s_core.apply(Tick(1), Event::WorkerRegistered { gpu: g0.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203 });
         let mut single_victim = pool.build_job_spec(&engine, &accept("r-single-bg", 1, api::machine::Priority::Normal), &held_h3, &make_plan(&held_h3, 1, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
         single_victim.per_rank_host_ram_bytes = 64 * GIB;
@@ -11063,7 +11370,7 @@ mod option_b_pool_tests {
         const GIB: u64 = 1 << 30;
         let machine = OneGpu::new();
         let engine = &machine.service.engine;
-        let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), true, true, 900_000).unwrap();
+        let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), true, true, 900_000, false).unwrap();
         let (holding, activity) = (lifecycle.clone(), Arc::downgrade(engine));
         machine.service.hold_while(move || holding.holding());
         lifecycle.on_change(move || activity.upgrade().iter().for_each(|engine| engine.notify_activity()));
@@ -12499,7 +12806,7 @@ mod option_b_pool_tests {
             runs.open_scope(vault, SCOPE, KEY, "u").unwrap();
         };
         let locks = |machine: &OneGpu, runs: &crate::runs::Runs| {
-            let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000).unwrap();
+            let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000, false).unwrap();
             machine.service.engine.sealed_vault().unwrap().let_go(|_, _| true);
             assert!(!runs.lock_unused(&lifecycle));
         };
@@ -12553,7 +12860,7 @@ mod option_b_pool_tests {
             objects: Arc::new(crate::objects::Objects::new(engine.clone())), publisher: crate::published::Publisher::new(origin), service: service.clone(),
             own_hub: None, contexts: Default::default(), projection: Default::default(), wasm_memo: Default::default(), need_fetches: Default::default(),
         });
-        let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000).unwrap();
+        let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000, false).unwrap();
         let payload = api::machine::Json::parse(r#"{"prompt":"a field"}"#.to_owned()).unwrap();
         let item = api::machine::WarmItem { entrypoint: "most".into(), level: api::machine::WarmLevel::Gpu, payload: Some(payload.clone()), ..Default::default() };
         let kept = KeptMember {
@@ -13275,7 +13582,7 @@ mod option_b_pool_tests {
         h3_rec.size = Some(api::machine::JobSize { refs: Some(2), ..Default::default() });
         assert_eq!(pool.build_job_spec(&engine, &h3_rec, &held, &ltx_plan).workload_tokens, h3_no_refs + 2048);
         let mut core = crate::scheduler::Core::new();
-        let _ = core.apply(Tick(0), crate::scheduler::types::Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: g1.clone(), ordinal: 1, total_vram_bytes: 24 * GIB }], topology: PairwiseTopology::PcieOnly, host_budget_limit_bytes: 128 * GIB });
+        let _ = core.apply(Tick(0), crate::scheduler::types::Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: g1.clone(), ordinal: 1, total_vram_bytes: 24 * GIB }], topology: PairwiseTopology::PcieOnly, host_budget_limit_bytes: 128 * GIB, external_lease_required: false });
         for g in [&g0, &g1] { let _ = core.apply(Tick(1), crate::scheduler::types::Event::WorkerRegistered { gpu: g.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203 }); }
         let cmds = core.apply(Tick(2), crate::scheduler::types::Event::SubmitJob(ltx_spec));
         assert!(cmds.iter().any(|c| matches!(c, crate::scheduler::types::Command::MintNcclUniqueId { gang_gpus, .. } if gang_gpus.len() == 2)));
@@ -13426,6 +13733,166 @@ mod option_b_pool_tests {
         let recovered = &pool.scheduler().gpu_occupancy()[0];
         assert!(!recovered.out_of_service, "GPU must recover after signal death respawn: {recovered:?}");
         assert!(spawns.load(Ordering::Acquire) >= 2, "expected retry spawn after SIGKILL");
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn pool_arbiter_managed_boots_unleased_with_zero_spawns_and_healthy_occupancy() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        struct CountingSpawner {
+            inc: AtomicU64,
+            spawns: Arc<AtomicUsize>,
+        }
+        impl WorkerSpawner for CountingSpawner {
+            fn next_incarnation(&self, _gpu: &PhysicalGpuId, min: u64) -> io::Result<u64> {
+                Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min))
+            }
+            fn spawn_worker(
+                &self,
+                _gpu: &PhysicalGpuId,
+                _ordinal: u32,
+                _incarnation: u64,
+                _multi_gpu: bool,
+            ) -> io::Result<Option<crate::scheduler::shell::SpawnedWorker>> {
+                self.spawns.fetch_add(1, Ordering::AcqRel);
+                Ok(None)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0,1,2,3",
+            "arbiter_managed": true,
+        }))
+        .unwrap();
+        cfg.inventory = (0..4)
+            .map(|i| crate::machine::receipt::Gpu {
+                device_index: i,
+                device_name: format!("Mock GPU {i}"),
+                device_uuid: format!("GPU-arb-{i}"),
+                driver_version: "580.65.06".into(),
+                memory_bytes: 24 << 30,
+                pci_bus_id: format!("0000:0{}:00.0", i + 1),
+                compute_cap: "8.9".into(),
+                memory_class: String::new(),
+            })
+            .collect();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawner = Arc::new(CountingSpawner {
+            inc: AtomicU64::new(0),
+            spawns: Arc::clone(&spawns),
+        });
+        let pool = Pool::new_with_spawner(
+            &dir.path().join("pool"),
+            cfg,
+            store,
+            Some(spawner as Arc<dyn WorkerSpawner>),
+        )
+        .expect("arbiter-managed pool must boot immediately without waiting for workers");
+        pool.scheduler().caught_up();
+
+        assert_eq!(spawns.load(Ordering::Acquire), 0, "arbiter-managed Pool::new must spawn 0 workers");
+        assert_eq!(pool.serving_width(), 4);
+        assert!(pool.out_reasons().is_empty());
+        assert!(pool.unservable(None, 4).is_none());
+        assert!(pool.worker_init_failure(4).is_none());
+        let (states, active) = pool.physical_device_occupancy();
+        assert_eq!(states.len(), 4);
+        assert!(states.iter().all(|(out, busy, root)| !out && !busy && root.is_none()));
+        assert!(active.is_empty());
+        assert!(
+            pool.scheduler()
+                .gpu_occupancy()
+                .iter()
+                .all(|o| !o.out_of_service && o.worker_incarnation == 0)
+        );
+        pool.stop().expect("stop pool");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn models_entry_drop_cleans_tenants_levels_and_resident_accounting_across_lease_cycles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "arbiter_managed": true,
+        }))
+        .unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "Mock GPU 0".into(),
+            device_uuid: "GPU-cleanup-0".into(),
+            driver_version: "580.65.06".into(),
+            memory_bytes: 24 << 30,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "8.9".into(),
+            memory_class: String::new(),
+        }];
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
+
+        // Spawn two real child processes representing worker lease cycle 1 (retiring) and cycle 2 (live).
+        let mut child1 = std::process::Command::new("sleep").arg("60").spawn().expect("child1");
+        let mut child2 = std::process::Command::new("sleep").arg("60").spawn().expect("child2");
+        let pid1 = child1.id();
+        let pid2 = child2.id();
+        let birth1 = Birth::of(pid1).expect("birth1");
+        let birth2 = Birth::of(pid2).expect("birth2");
+        let exact1 = Exact::open(&birth1).expect("open1").expect("exact1");
+        let exact2 = Exact::open(&birth2).expect("open2").expect("exact2");
+
+        pool.models.lock().unwrap().insert(pid1, ExecutorModels::default());
+        pool.models.lock().unwrap().insert(pid2, ExecutorModels::default());
+        pool.tenants.lock().unwrap().insert(
+            pid1,
+            Tenant { plan: "node-worker-0".into(), start: 0, width: 1, exact: exact1 },
+        );
+        pool.tenants.lock().unwrap().insert(
+            pid2,
+            Tenant { plan: "node-worker-0".into(), start: 0, width: 1, exact: exact2 },
+        );
+        let app: App = ("gen-1".into(), "app-1".into());
+        pool.record_active_gpu_level(0, 1, "model-cycle1", app.clone(), birth1.clone(), vec!["m1".into()]);
+        pool.record_active_gpu_level(0, 1, "model-cycle1-nopid", app.clone(), birth1.clone(), vec!["m1b".into()]);
+        pool.record_active_gpu_level(0, 1, "model-cycle2", app, birth2.clone(), vec!["m2".into()]);
+        pool.note_resident_vram(0, Some(pid1), "model-cycle1", 4 << 30);
+        pool.ensure_resident_vram(0, None, "model-cycle1-nopid", 2 << 30);
+        pool.note_resident_vram(0, Some(pid2), "model-cycle2", 6 << 30);
+
+        let entry1 = ModelsEntry {
+            models: Arc::downgrade(&pool.models),
+            tenants: Arc::downgrade(&pool.tenants),
+            levels: Arc::downgrade(&pool.levels),
+            resident_accounting: Arc::downgrade(&pool.resident_accounting),
+            pid: pid1,
+            birth: birth1,
+            owner: WorkerLeaseOwner::Permanent {
+                gpu: PhysicalGpuId::new("GPU-cleanup-0"),
+                incarnation: 1,
+            },
+            leases: Arc::clone(&pool.worker_leases),
+        };
+        drop(entry1);
+
+        // Retired cycle 1 worker must leave zero entries in models, tenants (pidfd), levels, or resident_accounting!
+        assert!(!pool.models.lock().unwrap().contains_key(&pid1));
+        assert!(!pool.tenants.lock().unwrap().contains_key(&pid1));
+        assert!(!pool.levels.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle1", 0)));
+        assert!(!pool.levels.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle1-nopid", 0)));
+        assert!(!pool.resident_accounting.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle1", 0)));
+        assert!(!pool.resident_accounting.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle1-nopid", 0)));
+
+        // Newer cycle 2 worker on the same ordinal must remain untouched!
+        assert!(pool.models.lock().unwrap().contains_key(&pid2));
+        assert!(pool.tenants.lock().unwrap().contains_key(&pid2));
+        assert!(pool.levels.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle2", 0)));
+        assert!(pool.resident_accounting.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-cycle2", 0)));
+
+        let _ = child1.kill();
+        let _ = child1.wait();
+        let _ = child2.kill();
+        let _ = child2.wait();
         pool.stop().expect("stop pool");
     }
 
@@ -13695,6 +14162,449 @@ mod option_b_pool_tests {
         pool.set_members("x", vec![offline_member]);
         pool.keep(&engine, "x");
         assert_eq!((pool.members("x"), pool.level(&offline_plan.construction)), (vec![(Level::Gpu, "")], Some(Level::Gpu)));
+    }
+
+    #[test]
+    fn foreign_at_start_quarantines_without_arbiter_and_stays_in_service_with_arbiter() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let gpu_row = crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            device_uuid: "GPU-arb-0".into(),
+            driver_version: "615.71.10".into(),
+            memory_bytes: 96 * GIB,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "12.0".into(),
+            memory_class: "discrete".into(),
+        };
+        // Simulate a sibling process holding 1.1 GiB (> IDLE_USE) at boot.
+        let sibling_reading = || {
+            let used = 1126 * MIB;
+            Some(platform::gpu::Reading {
+                total: 96 * GIB,
+                free: 96 * GIB - used,
+                used,
+                display: false,
+                processes: Some(BTreeMap::new()),
+            })
+        };
+
+        // 1. Dedicated machine without arbiter: quarantines GPU 0.
+        let mut standalone_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "host": { "mode": "dedicated" },
+            "arbiter_managed": false,
+        }))
+        .unwrap();
+        standalone_cfg.inventory = vec![gpu_row.clone()];
+        let standalone = Pool::new(&dir.path().join("standalone"), standalone_cfg, store.clone()).expect("standalone pool");
+        standalone.record_foreign_at_start(|_| sibling_reading());
+        assert_eq!(standalone.serving_width(), 0, "non-arbiter dedicated GPU must quarantine on foreign VRAM");
+        let reasons = standalone.out_of_service();
+        assert!(
+            reasons.get(&0).is_some_and(|(why, _)| why.contains("was in use when this machine started")),
+            "expected foreign-VRAM quarantine reason, got: {reasons:?}"
+        );
+        standalone.stop().expect("stop standalone");
+
+        // 2. Arbiter-managed instance: `foreign_at_start` returns early without probing NVML or
+        //    spawning a watcher thread, keeping the GPU in service.
+        let mut arbiter_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "host": { "mode": "dedicated" },
+            "arbiter_managed": true,
+        }))
+        .unwrap();
+        arbiter_cfg.inventory = vec![gpu_row];
+        let arbiter_pool = Pool::new(&dir.path().join("arbiter"), arbiter_cfg, store).expect("arbiter pool");
+        arbiter_pool.foreign_at_start();
+        assert!(arbiter_pool.foreign_watch.lock().unwrap().is_none(), "arbiter-managed pool must not spawn gpu-foreign watcher");
+        assert_eq!(arbiter_pool.serving_width(), 1, "arbiter-managed GPU must stay in service");
+        assert!(arbiter_pool.out_of_service().is_empty(), "arbiter-managed GPU must have zero foreign faults");
+        arbiter_pool.stop().expect("stop arbiter pool");
+    }
+
+    #[test]
+    fn foreign_watcher_returns_gpu_once_used_vram_drops_to_idle() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let gpu_row = crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            device_uuid: "GPU-sweep-0".into(),
+            driver_version: "615.71.10".into(),
+            memory_bytes: 96 * GIB,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "12.0".into(),
+            memory_class: "discrete".into(),
+        };
+
+        // Non-arbiter dedicated pool keeps GPU 0 quarantined while used > IDLE_USE, and returns to
+        // service once used <= IDLE_USE.
+        let mut standalone_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "host": { "mode": "dedicated" },
+            "arbiter_managed": false,
+        }))
+        .unwrap();
+        standalone_cfg.inventory = vec![gpu_row];
+        let standalone_pool =
+            Pool::new(&dir.path().join("standalone-sweep"), standalone_cfg, store).expect("standalone pool");
+        standalone_pool.foreign.lock().unwrap().insert(
+            0,
+            Foreign {
+                at: std::time::Instant::now(),
+                bytes: 24 * GIB,
+                pids: vec![42_002],
+                ended: vec![42_002],
+            },
+        );
+        standalone_pool.refresh_out();
+        let mut standalone_told = std::collections::BTreeSet::new();
+        let (back, _, left) =
+            standalone_pool.reconcile_foreign_gpus(&[(0, Some(20 * GIB))], &mut standalone_told);
+        assert!(back.is_empty());
+        assert_eq!(left, 1);
+        assert_eq!(standalone_pool.serving_width(), 0);
+
+        let (back, _, left) =
+            standalone_pool.reconcile_foreign_gpus(&[(0, Some(IDLE_USE))], &mut standalone_told);
+        assert_eq!(back, vec![0]);
+        assert_eq!(left, 0);
+        assert_eq!(standalone_pool.serving_width(), 1);
+        standalone_pool.stop().expect("stop standalone pool");
+    }
+
+    #[test]
+    fn free_vram_uses_welcome_vram_share_and_ignores_transient_lease_cap() {
+        const GIB: u64 = 1 << 30;
+        const CUDA: u64 = 512 << 20;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let gpu_row = crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            device_uuid: "GPU-cap-0".into(),
+            driver_version: "615.71.10".into(),
+            memory_bytes: 96 * GIB,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "12.0".into(),
+            memory_class: "discrete".into(),
+        };
+
+        // 1. Non-arbiter machine: returns raw `fresh_free - CUDA`.
+        let mut standalone_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "arbiter_managed": false,
+        }))
+        .unwrap();
+        standalone_cfg.inventory = vec![gpu_row.clone()];
+        let standalone = Pool::new(&dir.path().join("standalone"), standalone_cfg, store.clone()).expect("standalone");
+        assert_eq!(standalone.free_vram_with(1, |_| Some(95 * GIB)), Some(95 * GIB - CUDA));
+        standalone.stop().expect("stop standalone");
+
+        // 2. Arbiter-managed machine:
+        //    - Arbiter omitting `Welcome.vram_share_bytes`: falls back to `device_total - CUDA`.
+        //    - Explicit per-GPU shares (96 GiB, 48 GiB, 24 GiB): uses exact stable
+        //      `vram_share_bytes - CUDA`, immune to raw NVML dips and unaffected by a prior job's
+        //      smaller transient `active_external_lease().vram_cap_bytes`.
+        let mut arbiter_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "arbiter_managed": true,
+        }))
+        .unwrap();
+        arbiter_cfg.inventory = vec![gpu_row.clone()];
+        let arbiter = Pool::new(&dir.path().join("arbiter"), arbiter_cfg, store.clone()).expect("arbiter");
+
+        assert_eq!(
+            arbiter.free_vram_with(1, |_| Some(4 * GIB)),
+            Some(96 * GIB - CUDA),
+            "arbiter omitting Welcome.vram_share_bytes must fall back to device_total - CUDA"
+        );
+
+        // Full-card share
+        arbiter.scheduler().set_arbiter_vram_share_for_test(Some(96 * GIB));
+        assert_eq!(arbiter.free_vram_with(1, |_| Some(95 * GIB)), Some(96 * GIB - CUDA));
+
+        // Half-card share
+        arbiter.scheduler().set_arbiter_vram_share_for_test(Some(48 * GIB));
+        assert_eq!(arbiter.free_vram_with(1, |_| Some(95 * GIB)), Some(48 * GIB - CUDA));
+
+        // Quarter-card share: immune to both raw 95 GiB and transient 4 GiB sibling dips.
+        arbiter.scheduler().set_arbiter_vram_share_for_test(Some(24 * GIB));
+        assert_eq!(arbiter.free_vram_with(1, |_| Some(95 * GIB)), Some(24 * GIB - CUDA));
+        assert_eq!(arbiter.free_vram_with(1, |_| Some(4 * GIB)), Some(24 * GIB - CUDA));
+
+        // Active small lease (6 GiB from a prior job) must not downgrade quantization budget.
+        arbiter.scheduler().set_external_lease_for_test(Some(
+            crate::scheduler::types::ExternalGpuLease {
+                lease_id: "lease-prior-job".into(),
+                gpu_indices: vec![0],
+                vram_cap_bytes: 6 * GIB,
+                time_slice_ms: 10_000,
+            },
+        ));
+        assert_eq!(
+            arbiter.free_vram_with(1, |_| Some(95 * GIB)),
+            Some(24 * GIB - CUDA),
+            "transient per-job lease vram_cap_bytes must never leak into quantization free_vram"
+        );
+
+        // Even after a worker reports telemetry, CUDA overhead stays subtracted consistently so
+        // quantization never jumps +512 MiB mid-session.
+        arbiter.scheduler().update_nvml_free(PhysicalGpuId::new("GPU-cap-0"), 1, 90 * GIB);
+        arbiter.scheduler().caught_up();
+        assert_eq!(arbiter.free_vram_with(1, |_| Some(90 * GIB)), Some(24 * GIB - CUDA));
+        arbiter.stop().expect("stop arbiter");
+
+        // 3. Configured `gpu_memory_limit` still tightens below both Welcome share and device_total.
+        let mut capped_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "arbiter_managed": true,
+            "gpu_memory_limit": 8 * GIB,
+        }))
+        .unwrap();
+        capped_cfg.inventory = vec![gpu_row];
+        let capped = Pool::new(&dir.path().join("capped"), capped_cfg, store).expect("capped");
+        assert_eq!(capped.free_vram_with(1, |_| Some(95 * GIB)), Some(8 * GIB - CUDA));
+        capped.scheduler().set_arbiter_vram_share_for_test(Some(24 * GIB));
+        assert_eq!(capped.free_vram_with(1, |_| Some(95 * GIB)), Some(8 * GIB - CUDA));
+        capped.stop().expect("stop capped");
+    }
+
+    #[test]
+    fn parent_parked_standalone_child_admitted_within_remaining_lease_headroom() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let gpu_id = PhysicalGpuId::new("GPU-parent-0");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "arbiter_managed": true,
+        }))
+        .unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            device_uuid: gpu_id.as_str().into(),
+            driver_version: "615.71.10".into(),
+            memory_bytes: 96 * GIB,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "12.0".into(),
+            memory_class: "discrete".into(),
+        }];
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
+
+        // Grant a 16 GiB external arbiter lease `C`.
+        pool.scheduler().set_external_lease_for_test(Some(
+            crate::scheduler::types::ExternalGpuLease {
+                lease_id: "lease-16g".into(),
+                gpu_indices: vec![0],
+                vram_cap_bytes: 16 * GIB,
+                time_slice_ms: 10_000,
+            },
+        ));
+
+        // Parked permanent parent holds `U = 6 GiB` live VRAM on GPU 0 (raw physical free = 90 GiB).
+        let mut overlays = BTreeMap::new();
+        overlays.insert(
+            gpu_id.clone(),
+            GpuStatusOverlay {
+                telemetry_reported: true,
+                nvml_free_bytes: 90 * GIB,
+                varena_pinned_bytes: 6 * GIB,
+                varena_reclaimable_bytes: 0,
+                ..Default::default()
+            },
+        );
+
+        // Without an active/parked permanent parent, child receives the full lease cap `C`.
+        assert_eq!(
+            pool.standalone_parent_parked_vram_check(&gpu_id, 0, 4 * GIB, Some(16 * GIB), &overlays),
+            (Some(0), Some(16 * GIB))
+        );
+
+        // With permanent parent parked holding U = 6 GiB under lease C = 16 GiB:
+        // - Child needing 4 GiB <= C - U (10 GiB) is admitted and capped to remaining 10 GiB.
+        // - Child needing 12 GiB > C - U (10 GiB) is refused with 2 GiB shortfall.
+        let _parent_guard = pool.mark_permanent_gpus_active(std::slice::from_ref(&gpu_id));
+        let (admit_shortfall, child_cap) =
+            pool.standalone_parent_parked_vram_check(&gpu_id, 0, 4 * GIB, Some(16 * GIB), &overlays);
+        assert_eq!(admit_shortfall, Some(0), "child needing 4 GiB must fit in 10 GiB remaining headroom");
+        assert_eq!(child_cap, Some(10 * GIB), "child must be capped to C - U = 10 GiB so parent + child <= C");
+
+        let (refuse_shortfall, _) =
+            pool.standalone_parent_parked_vram_check(&gpu_id, 0, 12 * GIB, Some(16 * GIB), &overlays);
+        assert_eq!(refuse_shortfall, Some(2 * GIB), "child needing 12 GiB must fail with 2 GiB shortfall");
+
+        // Even if the arbiter disconnects after GangGrant cleared `active_external_lease`, the
+        // grant's explicit `external_vram_cap` still enforces remaining lease headroom rather than
+        // falling back to raw 90 GiB physical free VRAM.
+        pool.scheduler().set_external_lease_for_test(None);
+        assert!(pool.scheduler().active_external_lease().is_none());
+        let (disc_shortfall, disc_cap) =
+            pool.standalone_parent_parked_vram_check(&gpu_id, 0, 12 * GIB, Some(16 * GIB), &overlays);
+        assert_eq!(disc_shortfall, Some(2 * GIB), "disconnect after GangGrant must still enforce lease cap");
+        assert_eq!(disc_cap, Some(10 * GIB));
+
+        // When `external_vram_cap` is None (non-arbiter), child_cap stays None.
+        let (non_arb_shortfall, non_arb_cap) =
+            pool.standalone_parent_parked_vram_check(&gpu_id, 0, 4 * GIB, None, &overlays);
+        assert_eq!(non_arb_shortfall, Some(0));
+        assert_eq!(non_arb_cap, None);
+
+        drop(_parent_guard);
+        pool.stop().expect("stop pool");
+
+        // When configured `gpu_memory_limit` (12 GiB) is tighter than the external lease cap
+        // (16 GiB), both admission shortfall and `child_cap` honor the tighter 12 GiB ceiling
+        // (12 - 6 = 6 GiB remaining).
+        let mut tighter_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "arbiter_managed": true,
+            "gpu_memory_limit": 12 * GIB,
+        }))
+        .unwrap();
+        tighter_cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            device_uuid: gpu_id.as_str().into(),
+            driver_version: "615.71.10".into(),
+            memory_bytes: 96 * GIB,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "12.0".into(),
+            memory_class: "discrete".into(),
+        }];
+        let tighter_store = crate::storage::open(&dir.path().join("store-tighter")).expect("store");
+        let tighter_pool =
+            Pool::new(&dir.path().join("pool-tighter"), tighter_cfg, tighter_store).expect("tighter pool");
+        let _tighter_guard = tighter_pool.mark_permanent_gpus_active(std::slice::from_ref(&gpu_id));
+        let (tight_admit_shortfall, tight_child_cap) = tighter_pool
+            .standalone_parent_parked_vram_check(&gpu_id, 0, 4 * GIB, Some(16 * GIB), &overlays);
+        assert_eq!(tight_admit_shortfall, Some(0));
+        assert_eq!(
+            tight_child_cap,
+            Some(6 * GIB),
+            "child cap must honor tighter gpu_memory_limit (12 - 6 = 6 GiB)"
+        );
+        let (tight_refuse_shortfall, _) = tighter_pool
+            .standalone_parent_parked_vram_check(&gpu_id, 0, 8 * GIB, Some(16 * GIB), &overlays);
+        assert_eq!(
+            tight_refuse_shortfall,
+            Some(2 * GIB),
+            "child needing 8 GiB must fail against 6 GiB remaining under tighter gpu_memory_limit"
+        );
+        drop(_tighter_guard);
+        tighter_pool.stop().expect("stop tighter pool");
+    }
+
+    #[test]
+    fn build_job_spec_captures_bound_on_demand_pipeline_slots() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            device_uuid: "GPU-pipe-0".into(),
+            driver_version: "615.71.10".into(),
+            memory_bytes: 96 * GIB,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "12.0".into(),
+            memory_class: "discrete".into(),
+        }];
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+        pool.host_budget.set_budget_bytes(128 * GIB);
+        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+
+        let bin = dir.path().join("dummy-bin");
+        fs::write(&bin, b"stub").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let gens_dir = dir.path().join("gens");
+        let h3 = api::builtins::find_by_application("h3:app").expect("h3 builtin");
+        crate::published::publish_native_generation(
+            &gens_dir,
+            "77777777777777777777777777777777",
+            "_/minimax-h3",
+            "0.30.0",
+            &h3.interface_value(),
+            "sha256:h3",
+            &crate::native_executor::NativeExecutor::StrassenMultiCall(bin),
+        )
+        .unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let held = catalog.resolve("77777777777777777777777777777777").unwrap();
+        let rec = engine
+            .accept_runs(
+                "u",
+                vec![crate::journal::Accepting {
+                    id: "r-pipe",
+                    digest: "sha256:r-pipe",
+                    invocation: crate::journal::Invocation {
+                        package: "_/minimax-h3".into(),
+                        entrypoint: "generate".into(),
+                        gpus: 1,
+                        priority: api::machine::Priority::Normal,
+                        ..Default::default()
+                    },
+                    objects: &[],
+                    spec: b"{}",
+                }],
+                false,
+            )
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap()
+            .0;
+
+        let mut plan = Plan {
+            id: "p-pipe".into(),
+            construction: "c-pipe".into(),
+            executor: String::new(),
+            executor_binary: None,
+            installation: "m".into(),
+            generation: held.record.identity.clone(),
+            entrypoint: "generate".into(),
+            slots: vec![
+                PlanSlot {
+                    binding: Binding { application: held.record.application.clone(), ..Binding::default() },
+                    lane: "nvfp4".into(),
+                    precision: "nvfp4".into(),
+                    selected_encoded_bytes: 8 * GIB,
+                    on_demand: false,
+                    adapted: None,
+                    view: None,
+                },
+                PlanSlot {
+                    binding: Binding { application: held.record.application.clone(), ..Binding::default() },
+                    lane: "int8".into(),
+                    precision: "int8".into(),
+                    selected_encoded_bytes: 8 * GIB,
+                    on_demand: true,
+                    adapted: None,
+                    view: None,
+                },
+            ],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+        plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+
+        let spec = pool.build_job_spec(&engine, &rec, &held, &plan);
+        // Non-arbiter per_rank / concurrent stay at eager 8 GiB + 1 GiB activation = 9 GiB.
+        assert_eq!((spec.per_rank_vram_bytes, spec.concurrent_vram_bytes), (4 * GIB, 9 * GIB));
+        // Bound slots (eager 8 GiB + bound on_demand 8 GiB = 16 GiB + 2 GiB activation = 18 GiB).
+        assert_eq!(spec.bound_slots_vram_bytes, 18 * GIB);
+        pool.stop().expect("stop pool");
     }
 
 }

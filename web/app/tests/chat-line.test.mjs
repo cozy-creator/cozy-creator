@@ -79,3 +79,18 @@ it("puts a message that Calcifer refuses back where it was written, before what'
   // What was pasted into either still is.
   assert.deepEqual(store.get("chat").ui.chat.pasted, [[4, 8], [11, 15]])
 })
+
+it("sends a message without an answer once more with the same parts pasted, and gives it back so when it's refused", async () => {
+  const queue = [], sent = []
+  const client = { tellAssistant: async (_project, said) => { sent.push(said); throw new ApiError(422, { kind: "validation", code: "chat_empty", message: "No." }) } }
+  const store = new CanvasStore(client, { add: (action) => queue.push(action), giveUp: () => false }, "p")
+  store.attach(new Proxy({}, { get: () => () => undefined }))
+  store.here = () => {}
+  // As Calcifer counts, `<Pier>` is one.
+  const text = "<Pier> says: do it", asked = { text, pasted: [[8, 13]], at: { box: "b1", take: null, selected: [] } }
+  await store.tellAgain({ id: "a", number: 1, asked, failure: { message: "Gone." } })
+  await queue[0].send("k", "a").then(assert.fail, (error) => queue[0].refused(error))
+  assert.deepEqual([sent[0].text, sent[0].pasted, sent[0].at.box, store.telling.get()], [text, [[8, 13]], "b1", []])
+  const { text: back, pasted } = store.toAssistant.get()
+  assert.deepEqual([back, pasted.map(([from, to]) => back.slice(from, to))], [text, ["do it"]])
+})

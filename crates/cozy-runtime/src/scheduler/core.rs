@@ -26,6 +26,9 @@ pub const MAX_LIVE_COMMS_PER_GPU: usize = 2;
 /// Computer RAM that must be free for a job's first pause; from then on its state's own size is known (`PausedJob::state_bytes`).
 const PAUSED_STATE_ROOM_BYTES: u64 = 512 << 20;
 const DEFAULT_YIELD_ETA_MS: u64 = 1_500;
+/// `GpuState::Out { reason }` marker for an unleased GPU under `--gpu-arbiter-socket`
+/// (distinct from `gpu_faulted` hardware/spawn faults).
+pub(super) const UNLEASED_GPU_REASON: &str = "unleased";
 
 #[derive(Clone, Debug, Default, Hash, Serialize, Deserialize)]
 pub(super) struct GpuRecord {
@@ -34,6 +37,8 @@ pub(super) struct GpuRecord {
     pub(super) state: GpuState,
     pub(super) incarnation: u64,
     pub(super) registered: bool,
+    #[serde(default)]
+    pub(super) spawning: bool,
     #[serde(default)]
     pub(super) gpu_faulted: bool,
     pub(super) step_yield: bool,
@@ -64,9 +69,29 @@ impl GpuRecord {
             ordinal: i.ordinal,
             total_vram: i.total_vram_bytes,
             incarnation: 1,
+            spawning: true,
             nvml_free: None,
             ..Default::default()
         }
+    }
+    fn unleased_from_info(i: &GpuDeviceInfo) -> Self {
+        Self {
+            ordinal: i.ordinal,
+            total_vram: i.total_vram_bytes,
+            state: GpuState::Out {
+                reason: UNLEASED_GPU_REASON.into(),
+            },
+            incarnation: 0,
+            registered: false,
+            spawning: false,
+            gpu_faulted: false,
+            nvml_free: None,
+            ..Default::default()
+        }
+    }
+    pub(super) fn is_unleased(&self) -> bool {
+        !self.registered
+            && matches!(&self.state, GpuState::Out { reason } if reason == UNLEASED_GPU_REASON)
     }
     pub(super) fn avail_vram(&self) -> u64 {
         let raw = self
@@ -96,6 +121,16 @@ const LEAST_VRAM_BYTES: u64 = 512 << 20;
 /// The least `spec` can start with, as far as is known.
 fn least_vram(spec: &JobSpec) -> u64 {
     spec.needs_vram_bytes.unwrap_or(LEAST_VRAM_BYTES.min(spec.per_rank_vram_bytes))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ExternalLeaseSpec {
+    pub(super) job_id: JobId,
+    pub(super) min_vram_bytes: u64,
+    pub(super) ideal_vram_bytes: u64,
+    pub(super) min_gpus: u32,
+    pub(super) max_gpus: u32,
+    pub(super) priority: Priority,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,6 +330,26 @@ impl Core {
     pub fn gpu_state(&self, gpu: &PhysicalGpuId) -> Option<&GpuState> {
         self.gpus.get(gpu).map(|r| &r.state)
     }
+    /// True when `gpu` is cleanly unleased under `--gpu-arbiter-socket` (no live/booting worker,
+    /// not faulted).
+    pub fn is_gpu_unleased(&self, gpu: &PhysicalGpuId) -> bool {
+        self.external_lease_required
+            && self
+                .gpus
+                .get(gpu)
+                .is_some_and(|r| r.is_unleased() && !r.gpu_faulted && !self.gpu_actively_leased(r.ordinal))
+    }
+    /// True when `ordinal` is permitted to run or auto-respawn a permanent GPU worker: always true
+    /// without an external arbiter, and true under `--gpu-arbiter-socket` strictly while an active
+    /// non-yielding external lease includes `ordinal`.
+    pub(super) fn gpu_actively_leased(&self, ordinal: u32) -> bool {
+        !self.external_lease_required
+            || (self.external_lease_yielding.is_none()
+                && self
+                    .external_lease
+                    .as_ref()
+                    .is_some_and(|l| l.gpu_indices.contains(&ordinal)))
+    }
     pub fn comm_state(&self, key: &CommKey) -> Option<&CommState> {
         self.comms.get(key)
     }
@@ -385,6 +440,8 @@ impl Core {
         })
     }
     /// Whether a lease is held, nothing runs, and it's too small for every job that waits.
+    /// Leases referencing unknown GPU ordinals are handled by
+    /// [`Self::held_external_lease_faulted_for_waiting`] rather than misreported as undersized.
     pub(super) fn held_external_lease_insufficient_for_waiting(&self) -> bool {
         let Some(lease) = self.external_lease.as_ref().filter(|_| {
             self.external_lease_yielding.is_none() && self.running.is_empty() && self.has_waiting_work()
@@ -392,13 +449,97 @@ impl Core {
             return false;
         };
         let rooms = self.lease_rooms(lease);
+        if rooms.len() != lease.gpu_indices.len() {
+            return false;
+        }
         let mut waiting = self.queued.values().map(|e| &e.spec).chain(self.paused.values().map(|p| &p.spec));
         !waiting.any(|spec| rooms.iter().filter(|&&room| least_vram(spec) <= room).count() >= least_width(spec))
     }
-    /// Compute `(job_id, min_vram_bytes, ideal_vram_bytes, gpu_count, priority)` for the
-    /// highest-priority waiting (paused or queued) job when requesting a lease from an external
-    /// GPU arbiter. Both numbers have what its worker takes for itself in them, up to the whole GPU.
-    pub(super) fn external_lease_request_spec(&self) -> Option<(JobId, u64, u64, u32, Priority)> {
+    /// Check whether `lease` names faulted or unknown GPUs leaving fewer healthy GPUs than any
+    /// waiting job requires. GPUs whose worker spawn is underway or has a transient backoff retry
+    /// planned/pending (`retrying_or_spawning`) are excluded so first-start retries complete
+    /// cleanly under the active lease. Returns `Some(reason)` when the lease cannot run any
+    /// waiting job because of permanently faulted/unusable GPUs in `lease.gpu_indices`.
+    fn grant_lacks_healthy_gpus_for_waiting(
+        &self,
+        lease: &ExternalGpuLease,
+        retrying_or_spawning: &BTreeSet<PhysicalGpuId>,
+    ) -> Option<String> {
+        if !self.has_waiting_work() {
+            return None;
+        }
+        let mut healthy_rooms = Vec::new();
+        let mut faulted_notes = Vec::new();
+        for &ord in &lease.gpu_indices {
+            match self.gpus.iter().find(|(_, r)| r.ordinal == ord) {
+                Some((gpu_id, r)) if !r.gpu_faulted || retrying_or_spawning.contains(gpu_id) => {
+                    healthy_rooms.push(r.leased_room(lease));
+                }
+                Some((_, r)) => {
+                    let why = match &r.state {
+                        GpuState::Out { reason } if !reason.is_empty() => reason.as_str(),
+                        _ => "faulted",
+                    };
+                    faulted_notes.push(format!("GPU {ord} ({why})"));
+                }
+                None => faulted_notes.push(format!("GPU {ord} (unknown)")),
+            }
+        }
+        if faulted_notes.is_empty() {
+            return None;
+        }
+        let mut waiting = self
+            .queued
+            .values()
+            .map(|e| &e.spec)
+            .chain(self.paused.values().map(|p| &p.spec));
+        let any_fits = waiting.any(|spec| {
+            healthy_rooms
+                .iter()
+                .filter(|&&room| least_vram(spec) <= room)
+                .count()
+                >= least_width(spec)
+        });
+        (!any_fits).then(|| {
+            format!(
+                "granted GPU lease {} lacks enough healthy GPUs for waiting work ({})",
+                lease.lease_id,
+                faulted_notes.join(", ")
+            )
+        })
+    }
+    /// Whether the currently held external lease names faulted/broken GPUs leaving too few
+    /// healthy GPUs for any waiting job (so the lease must be released and the run failed
+    /// cleanly rather than waiting forever). Excludes GPUs in `retrying_or_spawning`.
+    pub(super) fn held_external_lease_faulted_for_waiting(
+        &self,
+        retrying_or_spawning: &BTreeSet<PhysicalGpuId>,
+    ) -> Option<String> {
+        let lease = self.external_lease.as_ref().filter(|_| {
+            self.external_lease_yielding.is_none()
+                && self.running.is_empty()
+                && self.has_waiting_work()
+        })?;
+        self.grant_lacks_healthy_gpus_for_waiting(lease, retrying_or_spawning)
+    }
+    /// Compute the lease request parameters (`job_id`, `min_vram_bytes`, `ideal_vram_bytes`,
+    /// `min_gpus`, `max_gpus`, `priority`) for the highest-priority waiting (paused or queued)
+    /// job when requesting a lease from an external GPU arbiter. Both VRAM numbers include what
+    /// the worker takes for itself (`LEAST_VRAM_BYTES`) so granting `min_vram_bytes` yields
+    /// enough [`GpuRecord::leased_room`] to dispatch.
+    ///
+    /// - Uses `bound_slots_vram_bytes` alongside `effective_concurrent_vram_bytes()` so bound
+    ///   `on_demand` pipeline components (text encoders, upsamplers, refiners) are accounted for
+    ///   without inflating small models past co-packing density.
+    /// - Reports BOTH the smallest (`min_gpus`) and largest (`max_gpus`) effective widths so a
+    ///   job that can run across multiple widths (e.g. `1..=8`) still runs on a smaller grant.
+    /// - Clamps `ideal_vram_bytes` to the largest physical GPU and, when the arbiter advertised
+    ///   `Welcome.vram_share_bytes`, to that share, while always preserving
+    ///   `ideal_vram_bytes >= min_vram_bytes`.
+    pub(super) fn external_lease_request_spec(
+        &self,
+        vram_share_bytes: Option<u64>,
+    ) -> Option<ExternalLeaseSpec> {
         let best = self
             .paused
             .values()
@@ -413,11 +554,34 @@ impl Core {
             })
             .map(|(s, _)| s)?;
         let min_vram = best.needs_vram_bytes.unwrap_or(best.per_rank_vram_bytes);
-        let ideal_vram = best.effective_concurrent_vram_bytes().max(min_vram);
-        let gpu_count = self.effective_widths(best).into_iter().max().unwrap_or(1).max(1);
-        let largest = self.gpus.values().map(|r| if r.total_vram > 0 { r.total_vram } else { u64::MAX }).max().unwrap_or(u64::MAX);
+        let base_ideal = best
+            .effective_concurrent_vram_bytes()
+            .max(best.bound_slots_vram_bytes)
+            .max(min_vram);
+        let widths = self.effective_widths(best);
+        let min_gpus = widths.iter().copied().min().unwrap_or(1).max(1);
+        let max_gpus = widths.iter().copied().max().unwrap_or(1).max(min_gpus);
+        let largest = self
+            .gpus
+            .values()
+            .map(|r| if r.total_vram > 0 { r.total_vram } else { u64::MAX })
+            .max()
+            .unwrap_or(u64::MAX);
         let with_worker = |needs: u64| needs.saturating_add(LEAST_VRAM_BYTES).min(largest.max(needs));
-        Some((best.id, with_worker(min_vram), with_worker(ideal_vram), gpu_count, best.priority))
+        let min_req = with_worker(min_vram);
+        let mut ideal_req = base_ideal.saturating_add(LEAST_VRAM_BYTES).min(largest);
+        if let Some(share) = vram_share_bytes.filter(|&s| s > 0) {
+            ideal_req = ideal_req.min(share);
+        }
+        let ideal_req = ideal_req.max(min_req);
+        Some(ExternalLeaseSpec {
+            job_id: best.id,
+            min_vram_bytes: min_req,
+            ideal_vram_bytes: ideal_req,
+            min_gpus,
+            max_gpus,
+            priority: best.priority,
+        })
     }
 
     /// All currently parked GPU ancestors of `start`, walking `caller_id` through `running`
@@ -695,21 +859,43 @@ impl Core {
     pub fn apply(&mut self, at: Tick, ev: Event) -> Vec<Command> {
         let mut cmds = Vec::new();
         match ev {
-            Event::BootTopology { gpus, topology, host_budget_limit_bytes } => {
-                *self = Self { topology, host_budget_limit_bytes, ..Self::default() };
+            Event::BootTopology {
+                gpus,
+                topology,
+                host_budget_limit_bytes,
+                external_lease_required,
+            } => {
+                *self = Self {
+                    topology,
+                    host_budget_limit_bytes,
+                    external_lease_required,
+                    ..Self::default()
+                };
                 for info in gpus {
-                    self.gpus.insert(info.gpu.clone(), GpuRecord::from_info(&info));
-                    cmds.push(Command::SpawnWorker { gpu: info.gpu, next_incarnation: 1 });
+                    if external_lease_required {
+                        self.gpus
+                            .insert(info.gpu.clone(), GpuRecord::unleased_from_info(&info));
+                    } else {
+                        self.gpus.insert(info.gpu.clone(), GpuRecord::from_info(&info));
+                        cmds.push(Command::SpawnWorker {
+                            gpu: info.gpu,
+                            next_incarnation: 1,
+                        });
+                    }
                 }
             }
             Event::WorkerRegistered { gpu, worker_incarnation, step_yield, nccl_version } => {
                 let standalone_jid = self.standalone_job_on_gpu(&gpu);
-                if let Some(r) = self.gpus.get_mut(&gpu).filter(|r| worker_incarnation >= r.incarnation) {
+                if let Some(r) = self
+                    .gpus
+                    .get_mut(&gpu)
+                    .filter(|r| !r.is_unleased() && worker_incarnation >= r.incarnation)
+                {
                     if worker_incarnation > r.incarnation {
                         (r.worker_reported, r.others) = (false, None);
                     }
-                    (r.incarnation, r.registered, r.step_yield, r.nccl_version) =
-                        (worker_incarnation, true, step_yield, nccl_version);
+                    (r.incarnation, r.registered, r.spawning, r.step_yield, r.nccl_version) =
+                        (worker_incarnation, true, false, step_yield, nccl_version);
                     r.concurrent_llm = false;
                     // Hardware/NVML `GpuFault` must be cleared explicitly by `Event::GpuRecovered` (`P1-7`).
                     if matches!(r.state, GpuState::Out { .. }) && !r.gpu_faulted {
@@ -731,7 +917,7 @@ impl Core {
                 if let Some(r) = self
                     .gpus
                     .get_mut(&gpu)
-                    .filter(|r| r.registered && r.incarnation == worker_incarnation)
+                    .filter(|r| !r.is_unleased() && r.registered && r.incarnation == worker_incarnation)
                 {
                     r.concurrent_llm = enabled;
                     self.pump(at, &mut cmds);
@@ -745,7 +931,12 @@ impl Core {
             }
             Event::GpuRecovered { gpu } => {
                 let standalone_jid = self.standalone_job_on_gpu(&gpu);
+                let actively_leased = self
+                    .gpus
+                    .get(&gpu)
+                    .is_some_and(|r| self.gpu_actively_leased(r.ordinal));
                 if let Some(r) = self.gpus.get_mut(&gpu) {
+                    let was_faulted = r.gpu_faulted;
                     r.gpu_faulted = false;
                     if r.registered && matches!(r.state, GpuState::Out { .. }) {
                         r.state = if let Some(jid) = standalone_jid {
@@ -760,7 +951,22 @@ impl Core {
                         };
                         self.pump(at, &mut cmds);
                     } else if !r.registered && matches!(r.state, GpuState::Out { .. }) {
-                        r.state = GpuState::Out { reason: "spawning".into() };
+                        if self.external_lease_required && !actively_leased {
+                            r.spawning = false;
+                            r.state = GpuState::Out {
+                                reason: UNLEASED_GPU_REASON.into(),
+                            };
+                        } else if was_faulted {
+                            if !r.spawning && (self.external_lease_required || r.incarnation == 0) {
+                                r.incarnation = r.incarnation.saturating_add(1);
+                                r.spawning = true;
+                                cmds.push(Command::SpawnWorker {
+                                    gpu: gpu.clone(),
+                                    next_incarnation: r.incarnation,
+                                });
+                            }
+                            r.state = GpuState::Out { reason: "spawning".into() };
+                        }
                     }
                 }
             }
@@ -768,7 +974,7 @@ impl Core {
                 if let Some(r) = self
                     .gpus
                     .get_mut(&gpu)
-                    .filter(|r| r.incarnation == worker_incarnation)
+                    .filter(|r| !r.is_unleased() && r.incarnation == worker_incarnation)
                 {
                     (r.worker_reported, r.others) = (true, None);
                     (r.nvml_free, r.reclaimable, r.pinned, r.nccl_comm, r.host_used) = (
@@ -791,7 +997,7 @@ impl Core {
                 if let Some(r) = self
                     .gpus
                     .get_mut(&gpu)
-                    .filter(|r| r.incarnation == worker_incarnation)
+                    .filter(|r| !r.is_unleased() && r.incarnation == worker_incarnation)
                 {
                     if let Some(free) = nvml_free_bytes {
                         (r.nvml_free, r.others) = (Some(free), others_bytes);
@@ -808,7 +1014,7 @@ impl Core {
                 if let Some(r) = self
                     .gpus
                     .get_mut(&gpu)
-                    .filter(|r| r.incarnation == worker_incarnation)
+                    .filter(|r| !r.is_unleased() && r.incarnation == worker_incarnation)
                 {
                     r.warm_models = warm_models.into_iter().filter(|m| !m.is_empty()).collect();
                     self.pump(at, &mut cmds);
@@ -1353,13 +1559,27 @@ impl Core {
                 if !required {
                     self.external_lease = None;
                     self.external_lease_yielding = None;
+                    for gpu in self.ordered_gpus() {
+                        self.wake_unleased_gpu(&gpu, &mut cmds);
+                    }
                     self.pump_all(at, &mut cmds);
                 }
             }
             Event::ExternalLeaseGranted(lease) => {
+                let granted_indices = lease.gpu_indices.clone();
+                let usable = self
+                    .grant_lacks_healthy_gpus_for_waiting(&lease, &BTreeSet::new())
+                    .is_none();
                 self.external_lease = Some(lease);
                 self.external_lease_yielding = None;
-                self.pump_all(at, &mut cmds);
+                if usable {
+                    for gpu in self.ordered_gpus() {
+                        if self.gpus.get(&gpu).is_some_and(|r| granted_indices.contains(&r.ordinal)) {
+                            self.wake_unleased_gpu(&gpu, &mut cmds);
+                        }
+                    }
+                    self.pump_all(at, &mut cmds);
+                }
             }
             Event::ExternalLeaseYieldRequested { lease_id, reason } => {
                 if self
@@ -1500,6 +1720,20 @@ impl Core {
             .get(gpu)
             .is_some_and(|r| r.registered && r.incarnation == inc)
     }
+    fn wake_unleased_gpu(&mut self, gpu: &PhysicalGpuId, cmds: &mut Vec<Command>) {
+        if let Some(r) = self.gpus.get_mut(gpu) {
+            if r.is_unleased() && !r.gpu_faulted && !r.spawning {
+                r.incarnation = r.incarnation.saturating_add(1);
+                r.registered = false;
+                r.spawning = true;
+                r.state = GpuState::Out { reason: "spawning".into() };
+                cmds.push(Command::SpawnWorker {
+                    gpu: gpu.clone(),
+                    next_incarnation: r.incarnation,
+                });
+            }
+        }
+    }
     pub(super) fn touch_comm_used(&mut self, key: &CommKey) {
         self.comm_use_seq = self.comm_use_seq.saturating_add(1);
         self.comm_last_used.insert(key.clone(), self.comm_use_seq);
@@ -1524,25 +1758,58 @@ impl Core {
         reason: String,
         cmds: &mut Vec<Command>,
     ) {
-        let Some(r) = self.gpus.get_mut(&gpu) else { return };
-        if exited_inc.is_some_and(|inc| inc < r.incarnation) {
+        let Some((ordinal, cur_inc, was_unleased)) = self
+            .gpus
+            .get(&gpu)
+            .map(|r| (r.ordinal, r.incarnation, r.is_unleased()))
+        else {
+            return;
+        };
+        if exited_inc.is_some_and(|inc| inc < cur_inc) {
             return;
         }
-        let dead_inc = r.incarnation;
-        let respawn = exited_inc.map(|_| {
-            r.incarnation = r.incarnation.saturating_add(1);
-            (r.worker_reported, r.others) = (false, None);
-            (r.registered, r.concurrent_llm, r.nvml_free, r.reclaimable, r.pinned, r.nccl_comm, r.host_used) =
-                (false, false, None, 0, 0, 0, 0);
-            r.warm_models.clear();
-            r.incarnation
-        });
-        if respawn.is_none() {
-            r.gpu_faulted = true;
+        if exited_inc.is_some() && was_unleased {
+            return;
         }
-        (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Out { reason: reason.clone() }, None, None);
+        let should_respawn = exited_inc.is_some() && self.gpu_actively_leased(ordinal);
+        let r = self.gpus.get_mut(&gpu).expect("checked");
+        let dead_inc = r.incarnation;
+        let respawn = if exited_inc.is_some() {
+            (r.worker_reported, r.others) = (false, None);
+            (
+                r.registered,
+                r.concurrent_llm,
+                r.nvml_free,
+                r.reclaimable,
+                r.pinned,
+                r.nccl_comm,
+                r.host_used,
+            ) = (false, false, None, 0, 0, 0, 0);
+            r.warm_models.clear();
+            if should_respawn {
+                r.incarnation = r.incarnation.saturating_add(1);
+                r.spawning = true;
+                (r.state, r.remaining_ms, r.last_step_ms) =
+                    (GpuState::Out { reason: reason.clone() }, None, None);
+                Some(r.incarnation)
+            } else {
+                r.spawning = false;
+                (r.remaining_ms, r.last_step_ms) = (None, None);
+                if !r.gpu_faulted {
+                    r.state = GpuState::Out {
+                        reason: UNLEASED_GPU_REASON.into(),
+                    };
+                }
+                None
+            }
+        } else {
+            r.gpu_faulted = true;
+            (r.state, r.remaining_ms, r.last_step_ms) =
+                (GpuState::Out { reason: reason.clone() }, None, None);
+            None
+        };
         self.aborting_init_gpus.remove(&gpu);
-        if respawn.is_some() {
+        if exited_inc.is_some() {
             self.gpu_attached_slabs.remove(&gpu);
         }
         self.isolate_gpu_fault(at, &gpu, exited_inc.map(|_| dead_inc), &reason, cmds);
@@ -3255,6 +3522,7 @@ mod tests {
                     gpus,
                     topology,
                     host_budget_limit_bytes: host_gib * GIB,
+                    external_lease_required: false,
                 },
             )
             .len(),
@@ -3995,7 +4263,7 @@ mod tests {
 
         // State-hash determinism across pause/resume replay!
         let trace = vec![
-            (Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 80 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 64 * GIB }),
+            (Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 80 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 64 * GIB, external_lease_required: false }),
             (Tick(1), Event::WorkerRegistered { gpu: gpu(0), worker_incarnation: 1, step_yield: true, nccl_version: 23203 }),
             (Tick(2), Event::SubmitJob(job(1, Priority::Normal, "m", vec![1]))),
             (Tick(3), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(1_500), remaining_ms: Some(18_000) }),
@@ -4116,7 +4384,7 @@ mod tests {
     #[test]
     fn p1_7_worker_registered_does_not_silently_clear_hardware_gpu_fault() {
         let mut c = Core::new();
-        let _ = c.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 64 * GIB });
+        let _ = c.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 64 * GIB, external_lease_required: false });
         let _ = c.apply(Tick(1), Event::GpuFault { gpu: gpu(0), reason: "nvml_xid_79".into() });
         assert!(c.apply(Tick(2), Event::WorkerRegistered { gpu: gpu(0), worker_incarnation: 1, step_yield: true, nccl_version: 23203 }).is_empty());
         assert!(matches!(c.gpu_state(&gpu(0)), Some(GpuState::Out { reason }) if reason == "nvml_xid_79"));
@@ -4637,7 +4905,7 @@ mod tests {
         let mut small = job(1, Priority::Normal, "birefnet", vec![1]);
         (small.per_rank_vram_bytes, small.needs_vram_bytes) = (1_203 * MIB, Some(1_203 * MIB));
         assert!(dispatched(&c.apply(Tick(5), Event::SubmitJob(small))).is_empty());
-        let (_, least, ..) = c.external_lease_request_spec().unwrap();
+        let least = c.external_lease_request_spec(None).unwrap().min_vram_bytes;
         let of = |cap| Event::ExternalLeaseGranted(ExternalGpuLease { lease_id: "lease-b".into(), gpu_indices: vec![0], vram_cap_bytes: cap, time_slice_ms: 0 });
         let mut short = c.clone();
         assert!(dispatched(&short.apply(Tick(6), of(least - MIB))).is_empty() && short.held_external_lease_insufficient_for_waiting());
@@ -4650,7 +4918,7 @@ mod tests {
         let mut large = job(2, Priority::Normal, "h3", vec![1]);
         (large.per_rank_vram_bytes, large.needs_vram_bytes) = (24_269 * MIB, Some(24_269 * MIB));
         assert!(dispatched(&c.apply(Tick(5), Event::SubmitJob(large))).is_empty());
-        let (_, least, ..) = c.external_lease_request_spec().unwrap();
+        let least = c.external_lease_request_spec(None).unwrap().min_vram_bytes;
         assert_eq!(least, 24 * GIB);
         assert_eq!(dispatched(&c.apply(Tick(6), of(least))), [JobId(2)]);
 
@@ -4702,7 +4970,7 @@ mod tests {
             let ended = c.apply(Tick(9), gone);
             assert!(ended.iter().any(|cmd| matches!(cmd, Command::FailJob { job_id: JobId(1), .. })), "{ended:?}");
             assert_eq!((c.running_len(), c.queued_len()), (0, 2));
-            assert!(!c.held_external_lease_insufficient_for_waiting() && c.external_lease_request_spec().is_some_and(|(.., gpus, _)| gpus == 1));
+            assert!(!c.held_external_lease_insufficient_for_waiting() && c.external_lease_request_spec(None).is_some_and(|s| s.max_gpus == 1));
             assert_eq!(dispatched(&c.apply(Tick(10), back)), [JobId(2)]);
             assert_eq!(dispatched(&c.apply(Tick(11), ends(2))), [JobId(3)]);
         }
@@ -4775,5 +5043,589 @@ mod tests {
         let mut alone = needs(12);
         alone.caller_id = None;
         assert!(c.apply(Tick(8), Event::SubmitJob(alone)).is_empty() && c.held_external_lease_insufficient_for_waiting());
+    }
+
+    #[test]
+    fn external_lease_request_respects_bound_slots_vram_share_and_card_limit() {
+        const MIB: u64 = 1 << 20;
+        const CUDA: u64 = LEAST_VRAM_BYTES;
+        let mut c = Core::new();
+        let _ = c.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![
+                    GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 96 * GIB },
+                    GpuDeviceInfo { gpu: gpu(1), ordinal: 1, total_vram_bytes: 96 * GIB },
+                ],
+                topology: PairwiseTopology::NvSwitchFull,
+                host_budget_limit_bytes: 256 * GIB,
+                external_lease_required: false,
+            },
+        );
+        for ord in 0..2 {
+            let _ = c.apply(
+                Tick(1),
+                Event::WorkerRegistered {
+                    gpu: gpu(ord),
+                    worker_incarnation: 1,
+                    step_yield: true,
+                    nccl_version: 22000,
+                },
+            );
+        }
+        let _ = c.apply(Tick(2), Event::ExternalArbiterConfigured { required: true });
+
+        // 1. Quarter-card share (24 GiB on 96 GiB GPU): a 9315 MiB model stays compact so four
+        //    co-resident tenants fit on one 96 GiB card while reserving worker CUDA overhead in
+        //    both `min_vram_bytes` and `ideal_vram_bytes` (matching `GpuRecord::leased_room`).
+        let steady = 9315 * MIB;
+        let mut spec = job(10, Priority::Normal, "klein", vec![1]);
+        spec.per_rank_vram_bytes = 4 * GIB;
+        spec.concurrent_vram_bytes = steady;
+        spec.bound_slots_vram_bytes = steady;
+        let _ = c.apply(Tick(3), Event::SubmitJob(spec.clone()));
+        let req = c
+            .external_lease_request_spec(Some(24 * GIB))
+            .expect("cold lease spec");
+        assert_eq!(
+            (req.job_id, req.min_vram_bytes, req.ideal_vram_bytes, req.min_gpus, req.max_gpus),
+            (JobId(10), 4 * GIB + CUDA, steady + CUDA, 1, 1)
+        );
+        let cold_ideal = req.ideal_vram_bytes;
+        assert!(
+            cold_ideal.saturating_mul(4) < 96 * GIB,
+            "4 quarter-card shares must fit on one 96 GiB GPU (got {} MiB each)",
+            cold_ideal / MIB
+        );
+
+        // Even once GPU 0 has the model warm, the worker's CUDA context remains accounted for
+        // inside the arbiter cap so `leased_room(grant)` still matches model demand.
+        let _ = c.apply(
+            Tick(4),
+            Event::WarmModelsUpdated {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                warm_models: vec!["klein".into()],
+            },
+        );
+        let warm = c
+            .external_lease_request_spec(Some(24 * GIB))
+            .expect("warm lease spec");
+        assert_eq!((warm.min_vram_bytes, warm.ideal_vram_bytes), (4 * GIB + CUDA, steady + CUDA));
+
+        // 2. Multi-GPU gang (`allowed_widths = [2]`): fixed width reports min=2, max=2.
+        let mut gang = job(11, Priority::Interactive, "gang-model", vec![2]);
+        gang.explicit_width = true;
+        gang.per_rank_vram_bytes = 4 * GIB;
+        gang.concurrent_vram_bytes = 12 * GIB;
+        gang.bound_slots_vram_bytes = 12 * GIB;
+        let _ = c.apply(Tick(5), Event::SubmitJob(gang));
+        let gang_req = c.external_lease_request_spec(None).expect("gang lease spec");
+        assert_eq!(
+            (gang_req.min_vram_bytes, gang_req.ideal_vram_bytes, gang_req.min_gpus, gang_req.max_gpus),
+            (4 * GIB + CUDA, 12 * GIB + CUDA, 2, 2)
+        );
+
+        // 2b. Flexible multi-width gang (`allowed_widths = [1, 2]`): reports min=1 AND max=2 so
+        //     an arbiter with only 1 GPU granted still accepts the request instead of rejecting.
+        let mut flex = job(15, Priority::Interactive, "flex-gang", vec![1, 2]);
+        flex.per_rank_vram_bytes = 4 * GIB;
+        flex.concurrent_vram_bytes = 12 * GIB;
+        flex.bound_slots_vram_bytes = 12 * GIB;
+        let mut cf = Core::new();
+        let _ = cf.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: (0..8)
+                    .map(|ord| GpuDeviceInfo { gpu: gpu(ord), ordinal: ord, total_vram_bytes: 96 * GIB })
+                    .collect(),
+                topology: PairwiseTopology::NvSwitchFull,
+                host_budget_limit_bytes: 512 * GIB,
+                external_lease_required: true,
+            },
+        );
+        flex.allowed_widths = vec![1, 2, 4, 8];
+        let _ = cf.apply(Tick(1), Event::SubmitJob(flex));
+        let flex_req = cf.external_lease_request_spec(None).expect("flex lease spec");
+        assert_eq!((flex_req.min_gpus, flex_req.max_gpus), (1, 8));
+
+        // 3. Bound `on_demand` pipeline slots raise `ideal_vram_bytes`, clamped to
+        //    `vram_share_bytes` on fractional shares while uncapped up to full card capacity
+        //    when share is full-card or unset, and always preserving `ideal >= min_vram`.
+        let mut multi = job(12, Priority::Interactive, "multi-slot", vec![1]);
+        multi.per_rank_vram_bytes = 4 * GIB;
+        multi.concurrent_vram_bytes = 9 * GIB;
+        multi.bound_slots_vram_bytes = 30 * GIB;
+        let mut c2 = Core::new();
+        let _ = c2.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 96 * GIB }],
+                topology: PairwiseTopology::SingleGpu,
+                host_budget_limit_bytes: 256 * GIB,
+                external_lease_required: false,
+            },
+        );
+        let _ = c2.apply(Tick(1), Event::ExternalArbiterConfigured { required: true });
+        let _ = c2.apply(Tick(2), Event::SubmitJob(multi.clone()));
+        assert_eq!(
+            c2.external_lease_request_spec(Some(24 * GIB)).unwrap().ideal_vram_bytes,
+            24 * GIB,
+            "24 GiB share clamps 30 GiB ideal to 24 GiB"
+        );
+        assert_eq!(
+            c2.external_lease_request_spec(Some(96 * GIB)).unwrap().ideal_vram_bytes,
+            30 * GIB + CUDA,
+            "full-card share allows full 30 GiB + CUDA ideal"
+        );
+        assert_eq!(
+            c2.external_lease_request_spec(None).unwrap().ideal_vram_bytes,
+            30 * GIB + CUDA,
+            "omitted share allows full 30 GiB + CUDA ideal"
+        );
+
+        // When `needs_vram_bytes` exceeds `vram_share_bytes`, `ideal_vram_bytes` stays >= `min_vram_bytes`.
+        let mut larger_min = multi.clone();
+        larger_min.id = JobId(14);
+        larger_min.priority = Priority::Interactive;
+        larger_min.needs_vram_bytes = Some(28 * GIB);
+        let mut c3 = Core::new();
+        let _ = c3.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 96 * GIB }],
+                topology: PairwiseTopology::SingleGpu,
+                host_budget_limit_bytes: 256 * GIB,
+                external_lease_required: false,
+            },
+        );
+        let _ = c3.apply(Tick(1), Event::ExternalArbiterConfigured { required: true });
+        let _ = c3.apply(Tick(2), Event::SubmitJob(larger_min));
+        let m_req = c3.external_lease_request_spec(Some(24 * GIB)).unwrap();
+        assert_eq!((m_req.min_vram_bytes, m_req.ideal_vram_bytes), (28 * GIB + CUDA, 28 * GIB + CUDA));
+
+        // On a smaller 24 GiB GPU, ideal is clamped to physical GPU total.
+        let mut small = Core::new();
+        let _ = small.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 24 * GIB }],
+                topology: PairwiseTopology::SingleGpu,
+                host_budget_limit_bytes: 64 * GIB,
+                external_lease_required: false,
+            },
+        );
+        let _ = small.apply(Tick(1), Event::ExternalArbiterConfigured { required: true });
+        let _ = small.apply(Tick(2), Event::SubmitJob(multi));
+        assert_eq!(small.external_lease_request_spec(None).unwrap().ideal_vram_bytes, 24 * GIB);
+
+        // A model-less GPU job (0 bound model bytes) still requests baseline worker overhead
+        // (`LEAST_VRAM_BYTES`) so `min_vram_bytes` is non-zero and never rejected as invalid.
+        let mut zero = Core::new();
+        let _ = zero.apply(Tick(0), Event::ExternalArbiterConfigured { required: true });
+        let mut z = job(13, Priority::Normal, "weightless", vec![1]);
+        z.per_rank_vram_bytes = 0;
+        z.concurrent_vram_bytes = 0;
+        z.bound_slots_vram_bytes = 0;
+        let _ = zero.apply(Tick(1), Event::SubmitJob(z));
+        let z_req = zero.external_lease_request_spec(Some(24 * GIB)).unwrap();
+        assert_eq!((z_req.min_vram_bytes, z_req.ideal_vram_bytes), (CUDA, CUDA));
+    }
+
+    #[test]
+    fn model_less_gpu_job_requests_worker_overhead_and_dispatches() {
+        let mut c = leased(1, 0, 0);
+        let _ = c.apply(Tick(4), Event::ExternalLeaseReleased { lease_id: "lease-a".into() });
+        let mut z = job(1, Priority::Normal, "weightless-gpu", vec![1]);
+        z.per_rank_vram_bytes = 0;
+        z.concurrent_vram_bytes = 0;
+        z.bound_slots_vram_bytes = 0;
+        z.needs_vram_bytes = None;
+        assert!(dispatched(&c.apply(Tick(5), Event::SubmitJob(z))).is_empty());
+
+        let req = c.external_lease_request_spec(Some(24 * GIB)).expect("lease spec");
+        assert_eq!(
+            (req.job_id, req.min_vram_bytes, req.ideal_vram_bytes, req.min_gpus, req.max_gpus),
+            (JobId(1), LEAST_VRAM_BYTES, LEAST_VRAM_BYTES, 1, 1)
+        );
+        assert!(req.min_vram_bytes > 0, "model-less GPU job must request non-zero min_vram_bytes");
+
+        let cmds = c.apply(
+            Tick(6),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-zero".into(),
+                gpu_indices: vec![0],
+                vram_cap_bytes: req.min_vram_bytes,
+                time_slice_ms: 0,
+            }),
+        );
+        assert_eq!(dispatched(&cmds), [JobId(1)]);
+    }
+
+    #[test]
+    fn gpu_recovered_while_spawning_does_not_double_spawn() {
+        let mut c = Core::new();
+        let _ = c.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 24 * GIB }],
+                topology: PairwiseTopology::SingleGpu,
+                host_budget_limit_bytes: 64 * GIB,
+                external_lease_required: true,
+            },
+        );
+        let grant_cmds = c.apply(
+            Tick(1),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-0".into(),
+                gpu_indices: vec![0],
+                vram_cap_bytes: 24 * GIB,
+                time_slice_ms: 30_000,
+            }),
+        );
+        assert_eq!(
+            grant_cmds,
+            vec![Command::SpawnWorker { gpu: gpu(0), next_incarnation: 1 }]
+        );
+
+        // Spurious GpuRecovered while worker inc=1 is already spawning (and never faulted) MUST NOT
+        // emit a second SpawnWorker or bump incarnation.
+        assert!(c.apply(Tick(2), Event::GpuRecovered { gpu: gpu(0) }).is_empty());
+        assert_eq!(c.gpus[&gpu(0)].incarnation, 1);
+
+        // Mid-spawn GpuFault followed by GpuRecovered while inc=1 is still spawning MUST NOT
+        // emit a second SpawnWorker or bump incarnation either.
+        let _ = c.apply(Tick(3), Event::GpuFault { gpu: gpu(0), reason: "transient".into() });
+        assert!(c.apply(Tick(4), Event::GpuRecovered { gpu: gpu(0) }).is_empty());
+        assert_eq!(c.gpus[&gpu(0)].incarnation, 1);
+    }
+
+    #[test]
+    fn external_lease_naming_faulted_gpu_is_flagged_for_immediate_release() {
+        let mut c = Core::new();
+        let _ = c.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: vec![
+                    GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 24 * GIB },
+                    GpuDeviceInfo { gpu: gpu(1), ordinal: 1, total_vram_bytes: 24 * GIB },
+                ],
+                topology: PairwiseTopology::NvSwitchFull,
+                host_budget_limit_bytes: 128 * GIB,
+                external_lease_required: true,
+            },
+        );
+        let _ = c.apply(Tick(1), Event::GpuFault { gpu: gpu(0), reason: "xid 79".into() });
+        let _ = c.apply(Tick(2), Event::SubmitJob(job(1, Priority::Normal, "m", vec![1])));
+        // Granting only broken GPU 0 must NOT wake workers and MUST report faulted-lease reason.
+        let grant_bad = c.apply(
+            Tick(3),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-bad".into(),
+                gpu_indices: vec![0],
+                vram_cap_bytes: 24 * GIB,
+                time_slice_ms: 30_000,
+            }),
+        );
+        assert!(grant_bad.is_empty());
+        let why = c
+            .held_external_lease_faulted_for_waiting(&BTreeSet::new())
+            .expect("faulted lease must be flagged");
+        assert!(why.contains("GPU 0") && why.contains("xid 79"), "{why}");
+        assert!(
+            c.held_external_lease_faulted_for_waiting(&BTreeSet::from([gpu(0)])).is_none(),
+            "GPU with planned/active spawn retry must NOT be treated as permanently broken"
+        );
+
+        // Granting [0, 1] for a job that can run at width 1 succeeds on healthy GPU 1.
+        let _ = c.apply(Tick(4), Event::ExternalLeaseReleased { lease_id: "lease-bad".into() });
+        let grant_mixed = c.apply(
+            Tick(5),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-mixed".into(),
+                gpu_indices: vec![0, 1],
+                vram_cap_bytes: 24 * GIB,
+                time_slice_ms: 30_000,
+            }),
+        );
+        assert_eq!(
+            grant_mixed,
+            vec![Command::SpawnWorker { gpu: gpu(1), next_incarnation: 1 }]
+        );
+        assert!(c.held_external_lease_faulted_for_waiting(&BTreeSet::new()).is_none());
+
+        // Regression: a GPU that faulted while `spawning` was true (e.g. non-retryable worker
+        // startup failure) MUST still be rejected on a subsequent re-grant when not in
+        // `retrying_or_spawning`.
+        let _ = c.apply(Tick(6), Event::GpuFault { gpu: gpu(1), reason: "init failed".into() });
+        assert!(c.gpus[&gpu(1)].gpu_faulted && c.gpus[&gpu(1)].spawning);
+        let _ = c.apply(Tick(7), Event::ExternalLeaseReleased { lease_id: "lease-mixed".into() });
+        let regrant_bad = c.apply(
+            Tick(8),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-regrant-bad".into(),
+                gpu_indices: vec![1],
+                vram_cap_bytes: 24 * GIB,
+                time_slice_ms: 30_000,
+            }),
+        );
+        assert!(regrant_bad.is_empty());
+        let why2 = c
+            .held_external_lease_faulted_for_waiting(&BTreeSet::new())
+            .expect("re-granted GPU faulted during spawn must be flagged");
+        assert!(why2.contains("GPU 1") && why2.contains("init failed"), "{why2}");
+    }
+
+    #[test]
+    fn boot_topology_external_lease_required_spawns_zero_workers_and_lazily_spawns_only_granted_gpus() {
+        let gpus: Vec<GpuDeviceInfo> = (0..8)
+            .map(|i| GpuDeviceInfo {
+                gpu: gpu(i),
+                ordinal: i,
+                total_vram_bytes: 24 * GIB,
+            })
+            .collect();
+
+        // 1. Non-arbiter boot still emits SpawnWorker for all GPUs (100% unchanged).
+        let mut standalone = Core::new();
+        let boot_standalone = standalone.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus: gpus.clone(),
+                topology: PairwiseTopology::NvSwitchFull,
+                host_budget_limit_bytes: 256 * GIB,
+                external_lease_required: false,
+            },
+        );
+        assert_eq!(boot_standalone.len(), 8);
+        for i in 0..8 {
+            assert!(!standalone.is_gpu_unleased(&gpu(i)));
+        }
+
+        // 2. Arbiter-managed boot emits ZERO SpawnWorker commands and marks all GPUs unleased (NOT faulted).
+        let mut c = Core::new();
+        let boot_cmds = c.apply(
+            Tick(0),
+            Event::BootTopology {
+                gpus,
+                topology: PairwiseTopology::NvSwitchFull,
+                host_budget_limit_bytes: 256 * GIB,
+                external_lease_required: true,
+            },
+        );
+        assert!(boot_cmds.is_empty(), "arbiter-managed boot must emit 0 SpawnWorker commands: {boot_cmds:?}");
+        for i in 0..8 {
+            assert!(c.is_gpu_unleased(&gpu(i)), "GPU {i} must start unleased");
+            assert!(!c.gpus[&gpu(i)].gpu_faulted, "unleased GPU {i} must not be faulted");
+            assert_eq!(c.gpus[&gpu(i)].incarnation, 0);
+        }
+
+        // Submitting a job before any lease keeps it queued with zero spawns and zero dispatches.
+        let mut j1 = job(1, Priority::Normal, "h3", vec![1]);
+        j1.total_steps = Some(20);
+        assert!(c.apply(Tick(1), Event::SubmitJob(j1)).is_empty());
+        assert_eq!((c.queued_len(), c.running_len()), (1, 0));
+
+        // Stale WorkerRegistered / ResidencyReport on an unleased GPU is ignored.
+        assert!(c.apply(Tick(2), Event::WorkerRegistered {
+            gpu: gpu(3),
+            worker_incarnation: 1,
+            step_yield: true,
+            nccl_version: 23203,
+        }).is_empty());
+        assert!(c.is_gpu_unleased(&gpu(3)));
+
+        // Grant GPU [3]: emits SpawnWorker ONLY for GPU 3 (incarnation 1); GPUs 0,1,2,4,5,6,7 stay unleased!
+        let grant3 = c.apply(
+            Tick(5),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-3".into(),
+                gpu_indices: vec![3],
+                vram_cap_bytes: 16 * GIB,
+                time_slice_ms: 30_000,
+            }),
+        );
+        assert_eq!(
+            grant3,
+            vec![Command::SpawnWorker {
+                gpu: gpu(3),
+                next_incarnation: 1,
+            }]
+        );
+        assert!(!c.is_gpu_unleased(&gpu(3)));
+        for i in [0, 1, 2, 4, 5, 6, 7] {
+            assert!(c.is_gpu_unleased(&gpu(i)));
+            assert_eq!(c.gpus[&gpu(i)].incarnation, 0);
+        }
+
+        // Once GPU 3's worker registers, queued job 1 dispatches immediately on GPU 3.
+        let reg3 = c.apply(
+            Tick(6),
+            Event::WorkerRegistered {
+                gpu: gpu(3),
+                worker_incarnation: 1,
+                step_yield: true,
+                nccl_version: 23203,
+            },
+        );
+        assert_eq!(dispatched(&reg3), vec![JobId(1)]);
+
+        // Worker crash WHILE actively leased (non-yielding) MUST auto-respawn GPU 3 (incarnation 2)!
+        let crash_leased = c.apply(
+            Tick(7),
+            Event::WorkerExited {
+                gpu: gpu(3),
+                worker_incarnation: 1,
+                reason: "sigsegv".into(),
+            },
+        );
+        assert!(
+            crash_leased.iter().any(|cmd| matches!(
+                cmd,
+                Command::SpawnWorker { gpu: g, next_incarnation: 2 } if *g == gpu(3)
+            )),
+            "actively leased non-yielding GPU must auto-respawn on crash: {crash_leased:?}"
+        );
+        let _ = c.apply(
+            Tick(8),
+            Event::WorkerRegistered {
+                gpu: gpu(3),
+                worker_incarnation: 2,
+                step_yield: true,
+                nccl_version: 23203,
+            },
+        );
+
+        // Submit job 2, run on GPU 3, then Yield -> JobPaused -> WorkerExited: MUST return unleased
+        // with ZERO SpawnWorker!
+        let mut j2 = job(2, Priority::Normal, "h3", vec![1]);
+        j2.total_steps = Some(20);
+        assert_eq!(dispatched(&c.apply(Tick(9), Event::SubmitJob(j2))), vec![JobId(2)]);
+        let ycmds = c.apply(
+            Tick(10),
+            Event::ExternalLeaseYieldRequested {
+                lease_id: "lease-3".into(),
+                reason: "preempt".into(),
+            },
+        );
+        assert_eq!(asked_to_pause(&ycmds), vec![JobId(2)]);
+        assert!(c.apply(Tick(11), Event::JobPaused {
+            job_id: JobId(2),
+            state_bytes: 16 << 20,
+            next_step: 5,
+            total_steps: 20,
+        }).is_empty());
+        let exit_yielding = c.apply(
+            Tick(12),
+            Event::WorkerExited {
+                gpu: gpu(3),
+                worker_incarnation: 2,
+                reason: "external_arbiter_yield".into(),
+            },
+        );
+        assert!(
+            !exit_yielding.iter().any(|cmd| matches!(cmd, Command::SpawnWorker { .. })),
+            "yielding/unleased GPU must NOT auto-respawn on WorkerExited: {exit_yielding:?}"
+        );
+        assert!(c.is_gpu_unleased(&gpu(3)), "retired GPU 3 must return to unleased");
+        assert!(!c.gpus[&gpu(3)].gpu_faulted, "retired GPU 3 must NOT be marked gpu_faulted");
+        assert!(c.apply(Tick(13), Event::ExternalLeaseReleased { lease_id: "lease-3".into() }).is_empty());
+
+        // Grant GPU [5]: spawns ONLY GPU 5 (incarnation 1), resumes paused job 2 on GPU 5!
+        let grant5 = c.apply(
+            Tick(14),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-5".into(),
+                gpu_indices: vec![5],
+                vram_cap_bytes: 16 * GIB,
+                time_slice_ms: 30_000,
+            }),
+        );
+        assert_eq!(
+            grant5,
+            vec![Command::SpawnWorker {
+                gpu: gpu(5),
+                next_incarnation: 1,
+            }]
+        );
+        let reg5 = c.apply(
+            Tick(15),
+            Event::WorkerRegistered {
+                gpu: gpu(5),
+                worker_incarnation: 1,
+                step_yield: true,
+                nccl_version: 23203,
+            },
+        );
+        assert!(reg5.iter().any(|cmd| matches!(
+            cmd,
+            Command::DispatchGangRank { job_id: JobId(2), gpu: g, resume_checkpoint: true, .. } if *g == gpu(5)
+        )));
+
+        // Re-granting GPU [3] later bumps its incarnation cleanly (2 -> 3).
+        let _ = c.apply(Tick(16), ends(2));
+        let _ = c.apply(Tick(17), Event::ExternalLeaseYieldRequested { lease_id: "lease-5".into(), reason: "done".into() });
+        assert!(c.apply(Tick(18), Event::WorkerExited { gpu: gpu(5), worker_incarnation: 1, reason: "retired".into() }).is_empty());
+        let _ = c.apply(Tick(19), Event::ExternalLeaseReleased { lease_id: "lease-5".into() });
+        let regrant3 = c.apply(
+            Tick(20),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-3b".into(),
+                gpu_indices: vec![3],
+                vram_cap_bytes: 16 * GIB,
+                time_slice_ms: 30_000,
+            }),
+        );
+        assert_eq!(
+            regrant3,
+            vec![Command::SpawnWorker {
+                gpu: gpu(3),
+                next_incarnation: 3,
+            }]
+        );
+
+        // GPU 5 previously ran incarnation 1 and retired unleased; faulting it, granting a lease
+        // while faulted, then recovering it while actively leased must emit SpawnWorker (inc 2).
+        let _ = c.apply(Tick(21), Event::GpuFault { gpu: gpu(5), reason: "xid 79".into() });
+        let grant_faulted_5 = c.apply(
+            Tick(22),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-5-faulted".into(),
+                gpu_indices: vec![5],
+                vram_cap_bytes: 16 * GIB,
+                time_slice_ms: 30_000,
+            }),
+        );
+        assert!(grant_faulted_5.is_empty(), "faulted GPU 5 must not spawn until recovered");
+        let rec5 = c.apply(Tick(23), Event::GpuRecovered { gpu: gpu(5) });
+        assert_eq!(
+            rec5,
+            vec![Command::SpawnWorker {
+                gpu: gpu(5),
+                next_incarnation: 2,
+            }]
+        );
+
+        // Disabling external arbiter wakes all remaining non-faulted unleased GPUs.
+        let _ = c.apply(Tick(24), Event::GpuFault { gpu: gpu(7), reason: "xid".into() });
+        let fallback = c.apply(Tick(25), Event::ExternalArbiterConfigured { required: false });
+        let spawned_ordinals: Vec<u32> = fallback
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::SpawnWorker { gpu: g, .. } => Some(c.gpus[g].ordinal),
+                _ => None,
+            })
+            .collect();
+        // GPUs 3 and 5 are already spawning (not unleased), GPU 7 is faulted; GPUs 0,1,2,4,6 wake.
+        assert_eq!(spawned_ordinals, vec![0, 1, 2, 4, 6]);
+        // Recovering GPU 7 when arbiter is disabled wakes GPU 7 too!
+        let rec7 = c.apply(Tick(26), Event::GpuRecovered { gpu: gpu(7) });
+        assert_eq!(
+            rec7,
+            vec![Command::SpawnWorker {
+                gpu: gpu(7),
+                next_incarnation: 1,
+            }]
+        );
     }
 }

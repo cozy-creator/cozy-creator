@@ -106,7 +106,7 @@ fn kept(held: &Boxed) -> Option<&Map<String, Value>> {
     held.get(DRAFTS)?.get(KEPT)?.as_object()
 }
 
-fn open_of(held: &Boxed) -> Option<&String> {
+pub(super) fn open_of(held: &Boxed) -> Option<&String> {
     let Some(Value::String(open)) = held.get(DRAFTS)?.get(OPEN) else { return None };
     kept(held)?.get_key_value(open).map(|(id, _)| id)
 }
@@ -271,6 +271,96 @@ pub(super) fn taken_back(prose: &Prose, found: &Value, wanted: &Value, now: &Val
         true => back,
         false => Value::Null,
     }
+}
+
+#[derive(Default)]
+pub(super) struct InItsDraft {
+    /// Which stay, as they were changed since.
+    pub(super) stayed: Vec<String>,
+    /// Which go under another name now: a draft's words as its box's, or the other way round.
+    pub(super) elsewhere: BTreeSet<String>,
+    /// All that was changed is still as the step left it, wherever it is now.
+    pub(super) whole: bool,
+}
+
+/// A step's `fields` of the box `held`, each as it was before and after, as they're to go now: what was changed in a draft goes back in that one, field by
+/// field, whichever is open by now. `draft` was open then: its words are among the box's own `fields`.
+pub(super) fn in_its_draft(prose: &Prose, held: &Boxed, fields: &mut BTreeMap<String, (Value, Value)>, draft: &mut Option<String>, back: bool) -> InItsDraft {
+    // Opening one goes back whole, with the words that came with it.
+    if fields.get(DRAFTS).is_some_and(|(before, after)| before.get(OPEN) != after.get(OPEN)) {
+        return Default::default();
+    }
+    let turn = |(one, other): (Value, Value)| if back { (other, one) } else { (one, other) };
+    let open = open_of(held);
+    let mut own: BTreeMap<String, Vec<(String, Value, Value)>> = BTreeMap::new();
+    if let Some(then) = draft.as_ref().filter(|then| open != Some(*then)) {
+        let its: Vec<String> = fields.keys().filter(|field| !OF_BOX.contains(&field.as_str())).cloned().collect();
+        let its = its.into_iter().filter_map(|field| { let (found, wanted) = turn(fields.remove(&field)?); Some((field, found, wanted)) }).collect();
+        own.insert(then.clone(), its);
+    }
+    let mut elsewhere: BTreeSet<String> = own.values().flatten().map(|(field, ..)| field.clone()).collect();
+    let of = |drafts: &Value, id: &str| drafts.get(KEPT).and_then(|kept| kept.get(id)?.as_object().cloned());
+    let drafts = held.get(DRAFTS).cloned().unwrap_or_default();
+    let mut is = drafts.clone();
+    let mut whole = true;
+    if let Some((found, mut wanted)) = fields.remove(DRAFTS).map(turn) {
+        let (was, would) = (bare(&found), bare(&wanted));
+        let ids: Vec<String> = was.get(KEPT).and_then(Value::as_object).into_iter().flat_map(Map::keys).cloned().collect();
+        for id in ids {
+            // The one that was open: its words were the box's own, and its copy here is older (`leave`).
+            if found.get(OPEN).and_then(Value::as_str) == Some(id.as_str()) {
+                if wanted[KEPT].get(&id).is_some() { wanted[KEPT][&id] = found[KEPT][&id].clone(); }
+                continue;
+            }
+            let (Some(one), Some(other)) = (of(&was, &id), of(&would, &id)) else {
+                whole &= of(&was, &id) == of(&bare(&drafts), &id);
+                continue;
+            };
+            let said = |draft: &Map<String, Value>, field: &str| match field { TOOL => draft.get(TOOL).cloned(), _ => draft.get("fields").and_then(|fields| fields.get(field)).cloned() }.unwrap_or_default();
+            let names: BTreeSet<&str> = [&one, &other].into_iter().filter_map(|draft| draft.get("fields")?.as_object()).flat_map(Map::keys).map(String::as_str).chain([TOOL]).collect();
+            let its = names.into_iter().map(|field| (field.to_owned(), said(&one, field), said(&other, field))).filter(|(_, one, other)| one != other);
+            own.entry(id.clone()).or_default().extend(its);
+            // What's left is which drafts there are.
+            wanted[KEPT][&id] = found[KEPT][&id].clone();
+        }
+        elsewhere.insert(DRAFTS.to_owned());
+        if bare(&found) != bare(&wanted) { is = taken_back(prose, &found, &wanted, &drafts); }
+    }
+    let mut stayed = vec![];
+    let mut goes = |field: &str, found: &Value, wanted: &Value, now: &Value| {
+        whole &= now == found;
+        if now == found { wanted.clone() } else { super::crdt::taken_back(prose, field, found, wanted, now) }
+    };
+    for (id, changes) in own {
+        for (field, found, wanted) in changes {
+            if open == Some(&id) {
+                let now = held.get(&field).cloned().unwrap_or_default();
+                let to = goes(&field, &found, &wanted, &now);
+                if to == now { stayed.push(field) } else {
+                    fields.insert(field, turn((now, to)));
+                    *draft = Some(id.clone());
+                }
+                continue;
+            }
+            let its = match is.get_mut(KEPT).and_then(|kept| kept.get_mut(&id)) {
+                Some(kept) if field == TOOL => Some(kept),
+                Some(kept) => kept.get_mut("fields"),
+                None => None,
+            };
+            let Some(Value::Object(its)) = its else { stayed.push(field); continue };
+            let now = its.get(&field).cloned().unwrap_or_default();
+            match goes(&field, &found, &wanted, &now) {
+                to if to == now => stayed.push(field),
+                Value::Null => drop(its.remove(&field)),
+                to => drop(its.insert(field, to)),
+            }
+        }
+    }
+    if is != drafts { fields.insert(DRAFTS.to_owned(), turn((drafts, is))); }
+    if fields.is_empty() && stayed.is_empty() && elsewhere.contains(DRAFTS) { stayed.push(DRAFTS.to_owned()); }
+    if !stayed.is_empty() { elsewhere.retain(|field| field != DRAFTS && !stayed.contains(field)); }
+    let whole = whole && stayed.is_empty();
+    InItsDraft { stayed, elsewhere, whole }
 }
 
 /// What a draft's words and settings come to, whatever was rewritten of them since.
@@ -691,6 +781,8 @@ fn write_away(folder: &Folder, name: &str, mut draft: Draft, asked: &AssetPatch,
     }
     // A timeline that isn't right is refused, as the box refuses it.
     for (field, value) in super::tools::in_the_file(&asked.fields)?.0 {
+        // One that wasn't right stayed as it was written (`as_kept`).
+        if field == "tracks" { draft.fields.remove("timeline"); }
         match value.is_null() {
             true => drop(draft.fields.remove(&field)),
             false => drop(draft.fields.insert(field, value)),

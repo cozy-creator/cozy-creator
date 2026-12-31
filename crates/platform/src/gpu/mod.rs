@@ -26,18 +26,40 @@ use nvml_wrapper::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(super) static NVML: OnceLock<Nvml> = OnceLock::new();
 static NVML_INIT: Mutex<()> = Mutex::new(());
+static NVML_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Disables process-local NVML initialization for this process so arbiter-managed engines never
+/// `dlopen` `libnvidia-ml.so` or open `/dev/nvidia*` file descriptors in the main process.
+/// Child worker processes `exec` fresh and are unaffected.
+pub fn disable_nvml() {
+    NVML_DISABLED.store(true, Ordering::Release);
+}
+
+/// Returns true if [`disable_nvml`] was called in this process.
+pub fn nvml_disabled() -> bool {
+    NVML_DISABLED.load(Ordering::Acquire)
+}
 
 /// Returns the process-wide NVML handle, initializing it once on first success.
 pub(super) fn nvml() -> std::result::Result<&'static Nvml, NvmlError> {
+    if NVML_DISABLED.load(Ordering::Acquire) {
+        return Err(NvmlError::DriverNotLoaded);
+    }
     if let Some(nvml) = NVML.get() {
         return Ok(nvml);
     }
     let _guard = NVML_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if NVML_DISABLED.load(Ordering::Acquire) {
+        return Err(NvmlError::DriverNotLoaded);
+    }
     if let Some(nvml) = NVML.get() {
         return Ok(nvml);
     }

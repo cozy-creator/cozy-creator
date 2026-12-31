@@ -416,7 +416,7 @@ mod tests {
     use crate::scheduler::types::{GpuDeviceInfo, GpuState, JobSpec, Priority};
 
     fn gpu(i: u32) -> PhysicalGpuId { PhysicalGpuId::new(format!("GPU-wal-{i}")) }
-    fn boot_ev(n: u32) -> Event { Event::BootTopology { gpus: (0..n).map(|i| GpuDeviceInfo { gpu: gpu(i), ordinal: i, total_vram_bytes: 24 << 30 }).collect(), topology: if n > 1 { PairwiseTopology::NvSwitchFull } else { PairwiseTopology::SingleGpu }, host_budget_limit_bytes: 64 << 30 } }
+    fn boot_ev(n: u32) -> Event { Event::BootTopology { gpus: (0..n).map(|i| GpuDeviceInfo { gpu: gpu(i), ordinal: i, total_vram_bytes: 24 << 30 }).collect(), topology: if n > 1 { PairwiseTopology::NvSwitchFull } else { PairwiseTopology::SingleGpu }, host_budget_limit_bytes: 64 << 30, external_lease_required: false } }
     fn job_spec(id: u64) -> JobSpec { JobSpec { id: JobId(id), priority: Priority::Normal, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 << 30, per_rank_host_ram_bytes: 2 << 30, ..JobSpec::default() } }
     fn reg_ev(i: u32) -> Event { Event::WorkerRegistered { gpu: gpu(i), worker_incarnation: 1, step_yield: true, nccl_version: 22300 } }
 
@@ -720,5 +720,108 @@ mod tests {
         assert!(p2.iter().any(|c| matches!(c, Command::DispatchGangRank { job_id: JobId(2), world_size: 1, resume_checkpoint: true, .. })));
         let report = log.replay(None).unwrap();
         assert_eq!((report.boot_id, report.hash_matches, report.final_state_hash, report.mismatches.len()), (1, true, core.state_hash(), 0));
+    }
+
+    #[test]
+    fn wal_boot_topology_backwards_compat_and_arbiter_unleased_replay_parity() {
+        use crate::scheduler::types::ExternalGpuLease;
+
+        // 1. Legacy `BootTopology` JSON omitting `external_lease_required` deserializes cleanly as `false`.
+        let legacy_json = serde_json::json!({
+            "BootTopology": {
+                "gpus": [{
+                    "gpu": "GPU-legacy-0",
+                    "ordinal": 0,
+                    "total_vram_bytes": 24u64 << 30
+                }],
+                "topology": { "kind": "single_gpu" },
+                "host_budget_limit_bytes": 64u64 << 30
+            }
+        })
+        .to_string();
+        let parsed: Event = serde_json::from_str(&legacy_json).expect("legacy BootTopology must deserialize");
+        match parsed.clone() {
+            Event::BootTopology { external_lease_required, gpus, .. } => {
+                assert!(!external_lease_required, "missing field must default to false");
+                assert_eq!(gpus.len(), 1);
+            }
+            other => panic!("expected BootTopology, got {other:?}"),
+        }
+        let mut legacy_core = Core::new();
+        let legacy_cmds = legacy_core.apply(Tick(0), parsed);
+        assert_eq!(legacy_cmds.len(), 1);
+        assert!(!legacy_core.is_gpu_unleased(&PhysicalGpuId::new("GPU-legacy-0")));
+
+        // 2. Full WAL replay parity for arbiter-managed unleased boot -> lazy grant/spawn ->
+        //    yield/retire -> second grant on another GPU.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(SCHEDULER_WAL_FILE);
+        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 3));
+        let boot_arbiter = Event::BootTopology {
+            gpus: (0..4)
+                .map(|i| GpuDeviceInfo { gpu: gpu(i), ordinal: i, total_vram_bytes: 24 << 30 })
+                .collect(),
+            topology: PairwiseTopology::NvSwitchFull,
+            host_budget_limit_bytes: 128 << 30,
+            external_lease_required: true,
+        };
+        assert!(log.apply_and_record(&mut core, Tick(0), boot_arbiter).is_empty());
+        let mut spec = job_spec(1);
+        spec.total_steps = Some(20);
+        assert!(log.apply_and_record(&mut core, Tick(1), Event::SubmitJob(spec)).is_empty());
+        let g1 = log.apply_and_record(
+            &mut core,
+            Tick(2),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-a".into(),
+                gpu_indices: vec![2],
+                vram_cap_bytes: 16 << 30,
+                time_slice_ms: 10_000,
+            }),
+        );
+        assert_eq!(g1, vec![Command::SpawnWorker { gpu: gpu(2), next_incarnation: 1 }]);
+        let _ = log.apply_and_record(
+            &mut core,
+            Tick(3),
+            Event::WorkerRegistered { gpu: gpu(2), worker_incarnation: 1, step_yield: true, nccl_version: 22300 },
+        );
+        let _ = log.apply_and_record(
+            &mut core,
+            Tick(4),
+            Event::ExternalLeaseYieldRequested { lease_id: "lease-a".into(), reason: "preempt".into() },
+        );
+        let _ = log.apply_and_record(
+            &mut core,
+            Tick(5),
+            Event::JobPaused { job_id: JobId(1), state_bytes: 8 << 20, next_step: 3, total_steps: 20 },
+        );
+        assert!(log
+            .apply_and_record(
+                &mut core,
+                Tick(6),
+                Event::WorkerExited { gpu: gpu(2), worker_incarnation: 1, reason: "external_arbiter_yield".into() },
+            )
+            .is_empty());
+        let _ = log.apply_and_record(
+            &mut core,
+            Tick(7),
+            Event::ExternalLeaseReleased { lease_id: "lease-a".into() },
+        );
+        let g2 = log.apply_and_record(
+            &mut core,
+            Tick(8),
+            Event::ExternalLeaseGranted(ExternalGpuLease {
+                lease_id: "lease-b".into(),
+                gpu_indices: vec![3],
+                vram_cap_bytes: 16 << 30,
+                time_slice_ms: 10_000,
+            }),
+        );
+        assert_eq!(g2, vec![Command::SpawnWorker { gpu: gpu(3), next_incarnation: 1 }]);
+        let report = log.replay(None).unwrap();
+        assert_eq!(
+            (report.boot_id, report.hash_matches, report.final_state_hash, report.mismatches.len()),
+            (1, true, core.state_hash(), 0)
+        );
     }
 }

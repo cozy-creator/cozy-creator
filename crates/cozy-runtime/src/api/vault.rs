@@ -664,7 +664,7 @@ mod tests {
         let vault_key = MlDsa65Keypair::from_seed(&[2u8; 32]).unwrap();
         let keys = build_keys(&compute_key, &vault_key);
         let lifecycle =
-            Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
+            Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000, false).unwrap();
         let store = Arc::new(
             VaultStore::open(
                 &dir.path().join("vaults"),
@@ -952,7 +952,7 @@ mod tests {
 
         // Case 1: Local machine with vault sync disabled (`vault_store: None`).
         let local =
-            Lifecycle::open(dir.path().join("local-idle.json"), false, true, 900_000).unwrap();
+            Lifecycle::open(dir.path().join("local-idle.json"), false, true, 900_000, false).unwrap();
         let mut disabled_app = router_with_state(VaultApi {
             authority: Authority {
                 worker_id: WORKER_ID.into(),
@@ -978,7 +978,7 @@ mod tests {
 
         // Case 2: Ephemeral rental pod (`!lifecycle.is_local()`) refuses even if store were attached.
         let rental =
-            Lifecycle::open(dir.path().join("rental-idle.json"), true, true, 900_000).unwrap();
+            Lifecycle::open(dir.path().join("rental-idle.json"), true, true, 900_000, false).unwrap();
         let store =
             Arc::new(VaultStore::open(&dir.path().join("rental-vaults"), 1024 * 1024).unwrap());
         let mut rental_app = router_with_state(VaultApi {
@@ -1033,7 +1033,7 @@ mod tests {
         let vault_auth = mint_machine_cap(&vault_key);
 
         let lifecycle =
-            Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
+            Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000, false).unwrap();
         let store = Arc::new(VaultStore::open(&vaults_root, 16 << 20).unwrap());
         let mut app = router_with_state(VaultApi {
             authority: Authority {
@@ -1136,7 +1136,7 @@ mod tests {
         let vault_auth = mint_machine_cap(&vault_key);
 
         let lifecycle =
-            Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
+            Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000, false).unwrap();
         let store = Arc::new(VaultStore::open(&vaults_root, 256).unwrap());
         let mut app = router_with_state(VaultApi {
             authority: Authority {

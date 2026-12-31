@@ -9,6 +9,7 @@ import { lost } from "../api/outbox"
 import { isProjectRetired } from "../api/transport"
 import { canvasQuery, machinesQuery, projectQuery, projectsQuery, projectViewQuery, toolsQuery } from "../api/queries"
 import { Unopened, useGone, useTo } from "../app/project"
+import { visits } from "../app/trail"
 import { useConnection } from "../app/Connection"
 import { useRewriterSetting } from "../panels/common"
 import { loadSelection, loadToolsShut, loadViewed, loadViewport, saveToolsShut } from "../app/view"
@@ -186,11 +187,13 @@ function Addressed({
   name,
   enter,
   leave,
+  missing,
   pendingRenameTo,
 }: {
   name: string
   enter: (name: string) => void
   leave: () => void
+  missing: () => void
   pendingRenameTo: { current: string | null }
 }) {
   const store = useCanvasStore()
@@ -200,7 +203,9 @@ function Addressed({
   const there = Boolean(view)
   const its = isAssistant(view?.asset)
   const names = useSignal(store.names)
-  // biome-ignore lint/correctness/useExhaustiveDependencies: names tells it the project has been read
+  const open = useRef<string | undefined>(undefined)
+  const visit = useSignal(visits)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: names tells it the project has been read, and visit that it was left and gone back to
   useEffect(() => {
     if (its) {
       // The assistant is no box: its chat opens instead.
@@ -208,14 +213,17 @@ function Addressed({
       navigate(to(), { replace: true })
     } else if (there) {
       if (pendingRenameTo.current === name) pendingRenameTo.current = null
+      open.current = name
       enter(name)
     } else if (store.hasRead) {
       // Wait only while an active in-Focus rename just navigated to `pendingRenameTo.current`.
       const pendingTo = pendingRenameTo.current
       if (pendingTo && store.focusedName.get() === pendingTo && Boolean(store.get(pendingTo))) return
-      leave()
+      // Gone while it was open, or before it was gone to.
+      if (open.current === name) leave()
+      else missing()
     }
-  }, [there, its, name, names, store, enter, leave, pendingRenameTo, navigate, to])
+  }, [there, its, name, visit, names, store, enter, leave, missing, pendingRenameTo, navigate, to])
   return null
 }
 
@@ -541,7 +549,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, assistant, onA
       </div>
       {active && focusedName && (
         <Suspense fallback={null}>
-          <FocusedViewport name={focusedName} dropping={dropping} veil={drops.veil} onClose={camera.leaveHere} onCopyVersion={(file, x, y) => {
+          <FocusedViewport name={focusedName} dropping={dropping} veil={drops.veil} ways={camera} onClose={camera.leaveHere} onCopyVersion={(file, x, y) => {
             camera.leaveHere()
             cancelAnimationFrame(copyVersionRaf.current)
             copyVersionRaf.current = requestAnimationFrame(() => {
@@ -551,7 +559,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, assistant, onA
           }} />
         </Suspense>
       )}
-      {opened && <Addressed name={opened} enter={camera.enterAddressed} leave={camera.leaveHere} pendingRenameTo={camera.pendingRenameTo} />}
+      {opened && <Addressed name={opened} enter={camera.enterAddressed} leave={camera.leaveHere} missing={camera.missing} pendingRenameTo={camera.pendingRenameTo} />}
       {active && <AssetMenu />}
       {active && <TakeActionPanel />}
       {comparing && readable && read?.assets && (

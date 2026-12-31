@@ -39,6 +39,14 @@ export class Aside {
   }
 }
 
+const from = (aside: Aside) => {
+  const card = document.querySelector<HTMLElement>(".assistant")
+  const inside = card?.querySelector<HTMLElement>(".assistant-inside")
+  if (!card || !inside || innerWidth < 760) return
+  const at = card.getBoundingClientRect()
+  aside.out({ x: at.left, y: at.top, w: at.width, h: inside.offsetHeight })
+}
+
 /** The canvas's boxes move out from under the assistant's chat as it opens over them, and back as it shuts. Opened in Focus, once Focus is left;
  *  open from the start, the first time the project is looked at: as soon as its boxes are there, `settled`. */
 export function useBoardAside(store: CanvasStore, board: Board, homing: boolean, settled: boolean) {
@@ -55,10 +63,19 @@ export function useBoardAside(store: CanvasStore, board: Board, homing: boolean,
     }
     if (was.current === undefined && !settled) return
     was.current = true
-    const card = document.querySelector<HTMLElement>(".assistant")
-    const inside = card?.querySelector<HTMLElement>(".assistant-inside")
-    if (!card || !inside || innerWidth < 760) return
-    const at = card.getBoundingClientRect()
-    aside.out({ x: at.left, y: at.top, w: at.width, h: inside.offsetHeight })
+    from(aside)
   }, [store, aside, open, focused, homing, settled])
+  // Pulled wider or narrower, they stand beside it again once that's over, or once Focus is left.
+  const width = useSignal(store.chatWidth)
+  const wide = useRef(width)
+  useEffect(() => {
+    if (wide.current === width || focused || homing) return
+    if (!was.current) return void (wide.current = width)
+    const over = setTimeout(() => {
+      wide.current = width
+      aside.back()
+      from(aside)
+    }, 250)
+    return () => clearTimeout(over)
+  }, [aside, width, focused, homing])
 }

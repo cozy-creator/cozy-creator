@@ -558,6 +558,9 @@ pub(crate) async fn open_gauges(identity: &Arc<MachineIdentity>, runs: &Arc<Runs
             Ok(Gauges::Recorded(Arc::new(by.into_iter().collect())))
         }
         None => {
+            if runs.service.pool().is_some_and(|p| p.has_arbiter()) {
+                return Ok(Gauges::Cached(Arc::new(Vec::new())));
+            }
             let gpus: Vec<(u32, String)> = identity.gpus.iter().map(|gpu| (gpu.device_index, gpu.device_uuid.clone())).collect();
             if !gpus.is_empty() && gpus.iter().all(|(_, uuid)| platform::gpu::is_monitored(uuid)) {
                 if platform::gpu::monitor_has_nvml() {
@@ -2148,7 +2151,7 @@ mod tests {
         let paths = crate::machine::update::Paths::new(&engine, &root);
         let publisher = crate::published::Publisher::new(origin.clone());
         let lifecycle =
-            crate::machine::lifecycle::Lifecycle::open(dir.join("idle.json"), false, true, 900_000)
+            crate::machine::lifecycle::Lifecycle::open(dir.join("idle.json"), false, true, 900_000, false)
                 .unwrap();
         let updates = crate::machine::update::Updates::open(
             paths.clone(),
@@ -2170,7 +2173,7 @@ mod tests {
             cert_pem: String::new(),
             key_pem: String::new(),
             cert_der: Vec::new(),
-            readiness: crate::machine::receipt::Readiness::open(None, false).unwrap(),
+            readiness: crate::machine::receipt::Readiness::open(None, false, false).unwrap(),
             started_at_ms: 1,
             lifecycle,
             hubs: Vec::new(),
@@ -4487,7 +4490,7 @@ mod tests {
         let paths = crate::machine::update::Paths::new(&engine, &root);
         let publisher = crate::published::Publisher::new(origin.clone());
         let lifecycle =
-            crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000)
+            crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000, false)
                 .unwrap();
         let updates = crate::machine::update::Updates::open(
             paths.clone(),
@@ -4509,7 +4512,7 @@ mod tests {
             cert_pem: String::new(),
             key_pem: String::new(),
             cert_der,
-            readiness: crate::machine::receipt::Readiness::open(None, false).unwrap(),
+            readiness: crate::machine::receipt::Readiness::open(None, false, false).unwrap(),
             started_at_ms: 1,
             lifecycle,
             hubs: Vec::new(),

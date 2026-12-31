@@ -124,7 +124,8 @@ const SHORTCUTS: readonly ShortcutEntry[] = [
   },
   {
     id: "step-takes",
-    match: (ctx) => Boolean(ctx.here) && ["ArrowLeft", "ArrowRight", "Enter"].includes(ctx.event.key),
+    // With Alt or Cmd they're the browser's own Back and Forward.
+    match: (ctx) => Boolean(ctx.here) && !ctx.event.altKey && !ctx.event.metaKey && ["ArrowLeft", "ArrowRight", "Enter"].includes(ctx.event.key),
     run: (ctx) => ctx.stepTakes(ctx.here!, ctx.event),
   },
   {

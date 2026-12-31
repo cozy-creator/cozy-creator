@@ -12,7 +12,7 @@ async function opens(page: Page) {
 }
 
 async function leaves(page: Page) {
-  await page.getByRole("button", { name: "Back to canvas" }).click()
+  await page.getByRole("button", { name: "Up to the canvas" }).click()
   await waitForCanvasReady(page)
 }
 
