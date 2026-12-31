@@ -20,6 +20,8 @@ What the film looks like (photographed or drawn, colours, light) stands in the s
 
 A shot is one camera without a cut, 5 to 15 seconds, 14 at most if it goes on from another. One thing done takes about 3 seconds, and speech one second for two words, with a second of quiet at its end. So two minutes are 9 to 15 shots, and together they last as long as was asked for.
 
+A shot is named by what happens in it, in two or three words, such as `Losing_control` or `First_light`. People and places have their own names.
+
 Each shot after the first says how it follows, with `follows` and `after`:
 
 - **goes_on:** the same take runs on, with its motion. For a scene that isn't cut. Its words begin with what was going on as the shot before ended.
@@ -45,5 +47,7 @@ Each shot is read alone, so nothing in it says "as before". Its own H3 numbering
 ## 5. Before you say it's done
 
 Read the Timeline with read_box. Is it as long as asked for? Does its `chain` hang together as the story does? Go through your list from step 1, and mend what's missing. Then tell the person in a few sentences what the film shows.
+
+What a shot needs beyond its length, such as keyframes or no sound, is set with write_box and `fields`: the settings below say what there is.
 
 When it's rendered: people and places first, look at them, then the Timeline.
