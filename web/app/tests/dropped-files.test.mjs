@@ -191,6 +191,11 @@ describe("A Timeline's shape", () => {
     preview.seek(47)
     for (const out of [60, 90, 30, 200]) preview.edit(cut(out), 24, out - 1)
     assert.deepEqual([preview.frame.get(), preview.showing.get(), new Set(opened)], [199, 0, new Set(["a.mp4"])])
+    // Over a gap nothing is kept of the clip before it, so it can't stand in for the one after.
+    preview.kept.set({ path: "a.mp4", at: 1 })
+    preview.edit(lay([{ clip: "<a>", path: "a.mp4", sha256: "a", field: "video", holds: 240, out: 48 }, { clip: "<b>", path: "b.mp4", sha256: "b", field: "video", holds: 240, at: 100 }], 24, 1), 24, 70)
+    assert.deepEqual([preview.showing.get(), preview.kept.get()], [null, null])
+    preview.edit(cut(200), 24, 199)
     // As the page then draws that cut, it's there already.
     const before = opened.length
     preview.edit(cut(200), 24)

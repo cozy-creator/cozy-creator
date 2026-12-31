@@ -122,6 +122,8 @@ export class Preview {
     this.showing.set(place?.index ?? null)
     this.failed.set(null)
     clearTimeout(this.letting)
+    // What was there before a gap doesn't stand in for what comes after it.
+    if (!place) this.kept.set(null)
     if (!place?.clip.path || isStill(place.clip)) return this.letGoSoon()
     this.wanted = timeOf(place, at, this.fps)
     void this.load(place.clip.path).then((ready) => {
@@ -153,7 +155,7 @@ export class Preview {
 
   /** The gap from `from` on, black and silent, until `next` begins. */
   private black(next: Placed, from: number) {
-    this.keep()
+    this.kept.set(null)
     this.ready.set(false)
     this.turn += 1
     this.wanted = null
