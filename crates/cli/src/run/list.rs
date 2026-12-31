@@ -158,6 +158,7 @@ fn skippable_project_error(code: &str) -> bool {
             | "project_busy"
             | "project_unknown"
             | "project_out_of_reach"
+            | "project_copy"
             | "project_acting"
             | "project_transition"
             | "project_not_open"

@@ -657,7 +657,7 @@ measured of each file, what its render owes, its history and its request keys. C
 transaction: what it writes, its history entry and its key commit together, or none does. Its id and name are kept in `project.db`
 (cl-819): the folder is only where it lives, on Calcifer's computer. A new project's id is 128 random bits; one from before keeps the id its
 path gave it. A moved folder is the same project, its walk going on, and the index follows it; a copy of a project another folder still
-holds takes a new id, and its walk's paid work doesn't go on; an encrypted copy is refused while the original is there (`vault_copy`).
+holds takes a new id, and its walk's paid work doesn't go on; an encrypted copy is refused while the original is there (`vault_copy`). A plain one is refused while its original can't be read, as its drive is away or its database damaged (`409 project_copy`, naming where that is).
 Copied to another computer, it is the same project there. In either copy a run that was going when the folder was copied has failed
 (`project_copied`), as the original goes on with it. A folder moved by hand while it renders is refused in its new place (`project_busy`):
 moved back, the render finishes; after a restart it opens in the new place, and that render may have to be run again. Calcifer holds a project open, its parts, history and `project.db`
