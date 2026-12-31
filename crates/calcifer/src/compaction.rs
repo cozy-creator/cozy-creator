@@ -653,7 +653,7 @@ mod tests {
         assert_eq!(summary, whole);
         summary.without(&["sha256:1", "sha256:3"].map(str::to_owned).into());
         assert_eq!(summary.text, "[file 1: The picture was deleted.] shows her, [file 2] the street, [file 3: The video was deleted.] the walk.");
-        assert_eq!((summary.kept().collect::<Vec<_>>(), summary.unseen.len()), (vec!["sha256:2"], 0));
+        assert_eq!((summary.kept().collect::<Vec<_>>(), summary.unseen.len()), (vec![&"sha256:2".to_owned()], 0));
         assert_eq!(summary.asked, Some(json!({"text": "Like Box 1 (The picture was deleted.)?", "references": []})));
         assert!(!summary.opening("").to_string().contains("sha256:1"));
     }
