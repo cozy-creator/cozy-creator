@@ -62,10 +62,15 @@ async fn segment(req: &mut Request<'_>, input: SegmentInput) -> AuthorResult<Fou
     req.stage("looking");
     for n in 0..input.images.len() {
         req.check_cancelled()?;
+        let t = std::time::Instant::now();
         let staged = req.staged_image(&picture_id(n))?;
         let picture = req.open_image(&staged).await?;
         let (width, height) = (picture.width() as usize, picture.height() as usize);
-        let sizes = see(req, &kept, &picture.to_rgb8()?, (width, height)).await?;
+        let rgb = picture.to_rgb8()?;
+        eprintln!("SAM3T open {:?}", t.elapsed());
+        let sizes = see(req, &kept, &rgb, (width, height)).await?;
+        req.sync_compute()?;
+        eprintln!("SAM3T seen {:?}", t.elapsed());
         for (what, name) in kept.names.iter().enumerate() {
             for thing in look(req, &kept, &sizes, name, &input).await? {
                 if let Some(outline) = &thing.outline {
@@ -109,9 +114,12 @@ async fn keep<'r>(req: &mut Request<'r>, what: &[String]) -> Result<Kept<'r>> {
 
 /// The network reads a square, whatever the picture's shape.
 async fn see<'r>(req: &mut Request<'r>, kept: &Kept<'r>, rgb: &[u8], (width, height): (usize, usize)) -> Result<Sizes<'r>> {
+    let t = std::time::Instant::now();
     let square = resize_bilinear_rgb8(rgb, width, height, SIDE, SIDE, RoundingMode::TiesToEven).map_err(wrong)?;
     let planes: Vec<f32> = (0..3).flat_map(|channel| square[channel..].iter().step_by(3).map(|&value| f32::from(value) / 127.5 - 1.0)).collect();
     let rgb = req.import(HostTensor::from_f32(&planes, [1, 3, SIDE, SIDE])?.with_layout(Layout::Nchw)).await?;
+    req.sync_compute()?;
+    eprintln!("SAM3T resized+imported {:?}", t.elapsed());
     let mut inputs = vec![&rgb];
     inputs.extend(&kept.turns);
     let sizes = req.compute_many(&inputs, |ops, x| {
@@ -130,12 +138,15 @@ fn sigmoid(x: f32) -> f32 {
 /// Everything in a picture that a name fits, the surest first.
 async fn look<'r>(req: &mut Request<'r>, kept: &Kept<'r>, [large, middle, tokens]: &Sizes<'r>, name: &Tensor<'r>, input: &SegmentInput) -> Result<Vec<Thing>> {
     let config = kept.config;
+    let t = std::time::Instant::now();
     let read = req.compute_many(&(tokens, &kept.places, name), |ops, (tokens, places, name)| {
         let seen = Seen { tokens, places };
         let asked = model::asked(ops, &config, name, seen)?;
         Ok(vec![asked, model::minded(ops, &config, seen, asked)?])
     });
     let [asked, minded] = <[_; 2]>::try_from(read.await?).map_err(|_| wrong("the name wasn't read"))?;
+    req.sync_compute()?;
+    eprintln!("SAM3T minded {:?}", t.elapsed());
     let (mut x, mut boxes) = (None, kept.looks.clone());
     for layer in 0..config.decoder {
         let waves = req.import(HostTensor::from_f32(&boxes.waves(), [QUERIES, 2 * WIDTH])?).await?;
@@ -151,10 +162,12 @@ async fn look<'r>(req: &mut Request<'r>, kept: &Kept<'r>, [large, middle, tokens
         boxes = boxes.moved(&req.readback(&moved).await?.to_f32()?);
         x = Some(next);
     }
+    eprintln!("SAM3T decoded {:?}", t.elapsed());
     let x = x.ok_or_else(|| wrong("the decoder has no layers"))?;
     let ends = req.compute_many(&(&x, &asked), |ops, (x, asked)| Ok(model::found(ops, x, asked)?.to_vec())).await?;
     let [there, fits, hands] = &req.readback_many(&ends.iter().collect::<Vec<_>>()).await?[..] else { return Err(wrong("the decoder has no end")) };
     let (there, fits, hands) = (sigmoid(there.to_f32()?[0]), fits.to_f32()?, hands.to_f32()?);
+    eprintln!("SAM3T scored {:?}", t.elapsed());
     let mut sure: Vec<(usize, f32)> = fits.iter().map(|&fit| there * sigmoid(fit)).enumerate().filter(|(_, score)| *score > input.threshold as f32).collect();
     sure.sort_by(|a, b| b.1.total_cmp(&a.1));
     sure.truncate(input.most as usize);
@@ -172,5 +185,6 @@ async fn look<'r>(req: &mut Request<'r>, kept: &Kept<'r>, [large, middle, tokens
         let drawn = req.readback(&drawn).await?.to_f32()?;
         things.extend(some.iter().zip(drawn.chunks_exact(OUTLINE * OUTLINE)).map(|(one, outline)| thing(one, Some(outline.to_vec()))));
     }
+    eprintln!("SAM3T drawn {:?}", t.elapsed());
     Ok(things)
 }
