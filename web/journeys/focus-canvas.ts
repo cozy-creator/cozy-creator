@@ -662,6 +662,8 @@ test("a shot comes into the film and among the assets once it has its take, and 
     await waitForCanvasReady(page)
     await page.keyboard.press("ControlOrMeta+z")
     await expect.poll(async () => (await names(page)).includes("Shot")).toBe(false)
+    // The page shows it at once and sends it after what's still on its way. Left before that, the browser asks a person first; goto doesn't.
+    await expect.poll(() => (JSON.parse(runCozy(["get", "--json"], scratch.projectDir)).nodes as { name: string }[]).some(({ name }) => name === "Shot")).toBe(false)
     await page.goto(`${scratch.url}/nodes/film`)
     await expect(placed("Shot")).toHaveAttribute("data-missing", "no longer in the project")
     await placed("Shot").click()

@@ -452,12 +452,12 @@ interface HeldDrafts {
 
 const asKept = ({ id, number, createdAt, tool, fields }: DraftTake, active: boolean): Draft => ({ id, number, at_ms: createdAt, active, tool, fields: fields as Draft["fields"] })
 
-/**
- * Single `NodeId`-keyed project card store backed by pure `NodeOverlay`, `PoseOverlay`, and `RenderOverlay` FSMs.
- */
 /** The number of a box's newest take. */
 const newestOf = (rec: NodeRecord) => Math.max(0, ...(rec.asset?.prefixes ?? []).map(({ number }) => number))
 
+/**
+ * Single `NodeId`-keyed project card store backed by pure `NodeOverlay`, `PoseOverlay`, and `RenderOverlay` FSMs.
+ */
 export class CanvasStore {
   private retired = false
   projectId: string | null
@@ -4601,8 +4601,10 @@ export class CanvasStore {
     const rec = this.get(name)
     const left = rec && this.leftIn.get(rec.id)
     if (!rec || !left) return
-    this.patchUiById(rec.id, left.ui)
-    if (newestOf(rec) > left.newest) return
+    const since = newestOf(rec) > left.newest
+    const { focusTab, characterLook } = left.ui
+    this.patchUiById(rec.id, since ? { focusTab, characterLook } : left.ui)
+    if (since) return
     if (left.draft !== undefined) {
       if (left.draft && this.draftTakes.get(rec.id)?.drafts.some(({ id }) => id === left.draft)) this.selectDraftTake(rec.localName, left.draft)
       else this.openDraft(rec.localName)
