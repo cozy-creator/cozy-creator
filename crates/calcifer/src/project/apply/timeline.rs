@@ -1,42 +1,47 @@
-//! A V1 clip has no occurrence ID. Its source can stand in only if it occurs
+//! A clip has no occurrence ID. Its source can stand in only if it occurs
 //! once in each version and neither writer added, removed or replaced a clip.
 use std::collections::{HashMap, HashSet};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::graph;
 
 const CHANGED: &str = "the clip list changed and the clips cannot be matched safely";
 
+/// The rows of a timeline, each with whether it's the film's own and its clips' sources.
+type Rows = Vec<(bool, Vec<String>)>;
+
 fn sources(
     timeline: &Value,
     key: &impl Fn(&graph::Mention<'_>) -> String,
-) -> Result<Vec<String>, &'static str> {
-    let [track] = timeline["tracks"].as_array().ok_or(CHANGED)?.as_slice() else {
-        return Err(CHANGED);
-    };
+) -> Result<Rows, &'static str> {
     let mut seen = HashSet::new();
-    let mut order = vec![];
-    for clip in track["clips"].as_array().ok_or(CHANGED)? {
-        let source = clip["clip"].as_str().ok_or(CHANGED)?;
-        let read = source
-            .strip_prefix('<')
-            .and_then(|s| s.strip_suffix('>'))
-            .and_then(graph::mention)
-            .ok_or(CHANGED)?;
-        // Count aliases together. Require the spelling itself to be stable
-        // across versions so matching never rewrites a reference.
-        if !seen.insert(key(&read)) {
-            return Err("a source occurs more than once and the intended clip is ambiguous");
+    let mut rows = vec![];
+    for track in timeline["tracks"].as_array().ok_or(CHANGED)? {
+        let mut order = vec![];
+        for clip in track["clips"].as_array().ok_or(CHANGED)? {
+            let source = clip["clip"].as_str().ok_or(CHANGED)?;
+            let read = source
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .and_then(graph::mention)
+                .ok_or(CHANGED)?;
+            // Count aliases together. Require the spelling itself to be stable
+            // across versions so matching never rewrites a reference.
+            if !seen.insert(key(&read)) {
+                return Err("a source occurs more than once and the intended clip is ambiguous");
+            }
+            order.push(source.to_owned());
         }
-        order.push(source.to_owned());
+        rows.push((track["main"] == true, order));
     }
-    Ok(order)
+    Ok(rows)
 }
 
-/// Put the three lists in the agreed order before comparing or merging
-/// fields. On failure leave both drafts intact for the conflict reply.
-/// Returns whether the project alone moved clips since this draft's rev.
+/// Put the three lists in the agreed order, each clip in its agreed row, before
+/// comparing or merging fields. On failure leave both drafts intact for the
+/// conflict reply. Returns whether the project alone moved clips since this
+/// draft's rev.
 pub(super) fn align(
     mine: &mut Value,
     base: &mut Value,
@@ -54,23 +59,30 @@ pub(super) fn align(
     } else {
         return Err("the drafts disagree on clip order or membership");
     };
-    let positions: HashMap<_, _> = order
-        .iter()
-        .enumerate()
-        .map(|(at, source)| (source.as_str(), at))
-        .collect();
-    if was.len() != positions.len()
-        || was
-            .iter()
-            .any(|source| !positions.contains_key(source.as_str()))
-    {
+    let held = |rows: &Rows| -> HashSet<String> {
+        rows.iter().flat_map(|(_, order)| order).cloned().collect()
+    };
+    if held(&was) != held(order) {
         return Err(CHANGED);
     }
     for timeline in [mine, base, theirs] {
-        let clips = timeline["tracks"][0]["clips"]
-            .as_array_mut()
-            .expect("checked single track");
-        clips.sort_by_key(|clip| positions[clip["clip"].as_str().expect("checked source")]);
+        let mut clips: HashMap<String, Value> = timeline["tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|track| track["clips"].as_array().into_iter().flatten())
+            .map(|clip| (clip["clip"].as_str().unwrap_or_default().to_owned(), clip.clone()))
+            .collect();
+        timeline["tracks"] = order
+            .iter()
+            .map(|(main, order)| {
+                let row: Vec<Value> = order.iter().filter_map(|source| clips.remove(source)).collect();
+                match main {
+                    true => json!({"main": true, "clips": row}),
+                    false => json!({"clips": row}),
+                }
+            })
+            .collect();
     }
     Ok(kept_order)
 }
@@ -144,6 +156,19 @@ mod tests {
                 assert_eq!((&mine, &base, &theirs), (draft, &original, project));
             }
         }
+    }
+
+    #[test]
+    fn a_clip_put_in_another_row_keeps_what_was_changed_on_it() {
+        let original = cut(&["a", "b"]);
+        let raised = json!({"tracks": [{"clips": [{"clip": "<a>"}]}, {"clips": [{"clip": "<b>", "at": 12}]}]});
+        let mut trimmed = original.clone();
+        trimmed["tracks"][0]["clips"][1]["out"] = json!(40);
+        let (mut mine, mut base, mut theirs) = (trimmed, original, raised.clone());
+        assert_eq!(align(&mut mine, &mut base, &mut theirs, by_source), Ok(true));
+        assert_eq!(theirs, raised);
+        assert_eq!(mine["tracks"][1]["clips"], json!([{"clip": "<b>", "out": 40}]));
+        assert_eq!(base["tracks"][0]["clips"], json!([{"clip": "<a>"}]));
     }
 
     #[test]

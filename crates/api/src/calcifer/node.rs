@@ -646,7 +646,7 @@ pub fn field_schema(field: &ToolField) -> Value {
         FieldType::Mapping => json!({"type": ["object", "null"]}),
         FieldType::Timeline => json!({
             "type": "object",
-            "properties": {"tracks": {"type": "array", "maxItems": 1, "items": {"type": "object", "properties": {"clips": {"type": "array", "items": {
+            "properties": {"tracks": {"type": "array", "items": {"type": "object", "properties": {"main": {"type": "boolean"}, "clips": {"type": "array", "items": {
                 "type": "object",
                 "properties": {"clip": {"type": "string", "pattern": MENTION}, "in": {"type": "integer", "minimum": 0}, "out": {"type": "integer", "minimum": 1}, "frames": {"type": "integer", "minimum": 1}, "framing": {"enum": ["fill", "fit"]}, "at": {"type": "integer", "minimum": 0}},
                 "required": ["clip"],
@@ -932,7 +932,7 @@ pub fn words(field: &ToolField) -> String {
         FieldType::Group => "group".to_owned(),
         FieldType::Seed => "integer, default new each render".to_owned(),
         FieldType::Mapping => "mapping".to_owned(),
-        FieldType::Timeline => "one track of clips, each clip: <name>, with in and out frames for part of a video, or frames for a still".to_owned(),
+        FieldType::Timeline => "tracks of clips from the lowest, a higher one covering it, each clip: <name>, with in and out frames for part of a video, or frames for a still".to_owned(),
     };
     let label = (field.label.to_lowercase() != field.field.replace('_', " ")).then(|| field.label.to_lowercase());
     match (field.advanced, label) {
