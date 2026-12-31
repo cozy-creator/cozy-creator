@@ -1910,10 +1910,13 @@ fn inspect_or_predict_source(
         // each shard right after reading its header so FD count stays O(1).
         let shard_names: Vec<String> = reader.shard_names().to_vec();
         for shard in &shard_names {
+            // The index decides: a shard may hold tensors that another file replaces.
+            let names: Vec<String> =
+                reader.weight_map().iter().filter(|(_, s)| *s == shard).map(|(n, _)| n.clone()).collect();
             let comfy_keys: Vec<String> = {
                 let sf = reader.ensure_shard_open(shard)?;
                 let mut cq = Vec::new();
-                for name in sf.tensor_names() {
+                for name in names.iter().map(String::as_str) {
                     if let Some(info) = sf.tensor_info(name) {
                         specs.insert(
                             name.to_owned(),
