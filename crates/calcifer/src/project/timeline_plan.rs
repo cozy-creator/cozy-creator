@@ -265,10 +265,19 @@ fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str)>, tak
     })
 }
 
-/// `words` without what they name for `slots`.
+/// `words` without what they name for `slots`. In the middle of a sentence the name stays, or it would have a hole: a picture as one it shows, a shot
+/// in plain words.
 fn without(words: &str, slots: &[&str]) -> String {
-    let named = graph::mentions(words).into_iter().filter(|inner| graph::mention(inner).and_then(|read| read.slot_key()).is_some_and(|slot| slots.contains(&slot.as_str())));
-    named.fold(words.to_owned(), |words, inner| words.replace(&format!("<{inner}>"), "")).trim().to_owned()
+    let named = graph::mentions(words).into_iter().filter_map(|inner| Some((inner, graph::mention(inner)?))).filter(|(_, read)| read.slot_key().is_some_and(|slot| slots.contains(&slot.as_str())));
+    named.fold(words.trim().to_owned(), |words, (inner, read)| {
+        let said = format!("<{inner}>");
+        let before = words.strip_prefix(&said).map(str::trim_start).filter(|rest| rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '<' | '"' | '[')));
+        match before {
+            Some(rest) => rest.to_owned(),
+            None if read.slot_key().as_deref() == Some("pickup") || read.span.is_some() => words.replace(&said, read.name),
+            None => words.replace(&said, &format!("<{}>", read.name)),
+        }
+    }).trim().to_owned()
 }
 
 /// `words` with box `name` named once, for what `slot` says of it: where they name it plainly already, else before them. Named twice, it would be sent
@@ -526,10 +535,10 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             before_name = known.clone();
             let now = block.get(&words.field).and_then(Value::as_str).or(said).unwrap_or_default().to_owned();
             match known {
-                None if follows != Follows::NewPlace => wrongs.push(wrong(at("after"), match &inner {
-                    Some(inner) => format!("There's no other shot called {inner}."),
+                None if follows != Follows::NewPlace => notes.push(match &inner {
+                    Some(inner) => format!("{name} follows nothing yet: there's no other shot called {inner}. Give its `follows` and `after` again once there is."),
                     None => format!("{name} is the first shot, so it comes after none."),
-                })),
+                }),
                 known => {
                     let source = known.map(|of| (written.get(&of).and_then(|held| held.get(&words.field)?.as_str()).map(str::to_owned).or_else(|| shots.iter().find(|shot| name_key(&as_name(&shot.shot)) == name_key(&of))?.prompt.clone()).unwrap_or_default(), of));
                     let takes = |slot: &str| tool.pickup.is_some() && slot == "pickup" || tool.fields.iter().any(|field| graph::slot_field_key(&field.field) == slot);
@@ -544,18 +553,20 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         let meets = shot.follows == Some(Follows::Meets);
         if meets || shot.picture.is_some() {
             let picture = shot.picture.as_deref().map(bare).and_then(|name| written.get(name)).filter(|held| kind_of(held, lock, folder) == "image");
-            let Some(picture) = picture else {
-                wrongs.push(wrong(at("picture"), format!("There's no such image box for {name}. Make it with write_box first, and name it here.")));
-                continue;
-            };
-            ends.extend(before_name.clone().filter(|_| meets).map(|before| (before, picture.name.clone(), tool.id.clone(), words.field.clone())));
-            // What goes on from a shot has its beginning from there, so it ends on the picture.
-            let now = block.get(&words.field).and_then(Value::as_str).or(said).unwrap_or_default();
-            let on = match shot.follows {
-                Some(Follows::GoesOn | Follows::LastPicture) => slotted(&without(now, &["last_frame"]), &picture.name, &format!("<last-frame:{}>", picture.name)),
-                _ => slotted(&without(now, &FOLLOWING), &picture.name, &format!("<first-frame:{}>", picture.name)),
-            };
-            block.insert(words.field.clone(), on.into());
+            // Pictures and shots may be written in any order: the rest of the shot stands.
+            if let Some(picture) = picture {
+                ends.extend(before_name.clone().filter(|_| meets).map(|before| (before, picture.name.clone(), tool.id.clone(), words.field.clone())));
+                // What goes on from a shot has its beginning from there, so it ends on the picture.
+                let now = block.get(&words.field).and_then(Value::as_str).or(said).unwrap_or_default();
+                let on = match shot.follows {
+                    Some(Follows::GoesOn | Follows::LastPicture) => slotted(&without(now, &["last_frame"]), &picture.name, &format!("<last-frame:{}>", picture.name)),
+                    _ => slotted(&without(now, &FOLLOWING), &picture.name, &format!("<first-frame:{}>", picture.name)),
+                };
+                block.insert(words.field.clone(), on.into());
+            } else {
+                let of = shot.picture.as_deref().map(bare).filter(|of| !of.is_empty()).map_or_else(|| "no picture is named".to_owned(), |of| format!("there's no image box called {of}"));
+                notes.push(format!("{name} has no picture yet: {of}. Make it with write_box, then give {name} its `picture` again, and nothing else of it."));
+            }
         }
         // What goes on carries some of the shot before in, and has that much less room of its own.
         let carried = if shot.follows == Some(Follows::GoesOn) { CARRIED_S } else { 0.0 };
@@ -636,7 +647,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                 let of = graph::mention(inner).map_or_else(|| as_name(inner), |read| read.name.to_owned());
                 let (call, there) = (of_call(&of), written.get(&of));
                 if call.is_none() && there.is_none() {
-                    wrongs.push(wrong(path("clip"), format!("There's no {of}. Name a shot of this call or a box of the project.")));
+                    notes.push(format!("The film leaves out {of}: there's no such shot and no such box yet."));
                     return None;
                 }
                 let kind = there.map_or_else(|| "video".to_owned(), |held| kind_of(held, lock, folder));
@@ -693,14 +704,12 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
     let known: Option<u64> = after.iter().map(|clip| frames_of(clip, fps, written, lock, lasts)).sum();
     let length = known.map(|frames| frames as f64 / fps);
     if let (Some(asked), Some(length)) = (asked.length_s, length)
-        && wrongs.is_empty()
         && (length - asked).abs() > NEAR_S
     {
-        wrongs.push(wrong("length_s", {
-            let each = after.iter().filter_map(|clip| Some(format!("{} {:.1}", shows(clip), frames_of(clip, fps, written, lock, lasts)? as f64 / fps))).collect::<Vec<_>>().join(", ");
-            let by = (length - asked).abs();
-            format!("The film would last {length:.1} seconds and not {asked}: {each}. That's {by:.1} too {}, so {} by {by:.1} in all.", if length < asked { "short" } else { "long" }, if length < asked { "make shots longer, or add one," } else { "make shots shorter, or leave one out," })
-        }));
+        let each = after.iter().filter_map(|clip| Some(format!("{} {:.1}", shows(clip), frames_of(clip, fps, written, lock, lasts)? as f64 / fps))).collect::<Vec<_>>().join(", ");
+        let by = (length - asked).abs();
+        let mend = if length < asked { "longer, or add one" } else { "shorter, or leave one out" };
+        notes.push(format!("The film lasts {length:.1} seconds and not {asked}: {each}. Make shots {mend}, {by:.1} in all: call this again with only those shots and their `seconds`."));
     }
     if !wrongs.is_empty() {
         return Err(wrongs);
@@ -721,10 +730,18 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
     }), &is_box);
     nodes.insert(timeline.clone(), Value::Object(node));
     // Each beside the short words it was written with, as this call leaves them.
-    let expanded = expanded.into_iter().map(|(name, full)| {
+    let expanded: Vec<(String, String, String)> = expanded.into_iter().map(|(name, full)| {
         let short = nodes.get(&name).and_then(|node| words_of(node, "prompt")).or_else(|| written.get(&name)?.get("prompt")?.as_str()).unwrap_or_default().to_owned();
         (name, short, full)
     }).collect();
+    // The full text is what its model gets: whom it doesn't name comes out as somebody else.
+    for (name, short, full) in &expanded {
+        let there = shown_in(full, &is_box);
+        let gone: Vec<String> = shown_in(short, &is_box).into_iter().filter(|one| !there.iter().any(|other| name_key(other) == name_key(one))).map(|one| format!("<{one}>")).collect();
+        if !gone.is_empty() {
+            notes.push(format!("{name}'s `expanded` doesn't name {}, as its `prompt` does. Give it again with them.", gone.join(", ")));
+        }
+    }
     Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
 }
 

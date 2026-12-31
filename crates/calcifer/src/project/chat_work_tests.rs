@@ -2242,13 +2242,11 @@ fn a_wrong_plan_does_nothing_and_every_fault_is_named() {
         make(&chat.api, &chat.project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "Late"}})).await;
         let before = chat.boxes();
         let did = chat.does("Two shots of a harbor", &[
-            ("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0)], "film": [{"clip": "Quay"}, {"clip": "note"}, {"clip": "Nobody"}]})),
+            ("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0)], "film": [{"clip": "Quay"}, {"clip": "note"}]})),
             ("plan_timeline", json!({"name": "shot_1", "film": []})),
         ]).await;
         assert!(did.iter().all(|did| did.failed), "{did:?}");
-        for part in ["note is no video", "There's no Nobody"] {
-            assert!(did[0].output.contains(part), "{part}: {}", did[0].output);
-        }
+        assert!(did[0].output.contains("note is no video"), "{}", did[0].output);
         assert!(did[1].output.contains("shot_1 is no Timeline"), "{}", did[1].output);
         assert_eq!(chat.boxes(), before);
         chat.api.down().await.unwrap();
@@ -2367,14 +2365,24 @@ fn a_shot_says_how_it_follows() {
         chat.edits("Quay", json!({"fields": {"prompt": "<shot_1> stands on a quay. <d>[English] Hello.</d>"}})).await;
         let meets = |shots: Value| ("plan_timeline", json!({"name": "Storm", "shots": shots}));
         let met = chat.does("They meet", &[meets(json!([{"shot": "Back", "follows": "meets", "after": "Quay"}])), meets(json!([{"shot": "Back", "follows": "meets", "after": "Quay", "picture": "shot_2", "expanded": "summary:\nShe turns away."}])), meets(json!([made("End", "The end.", json!({"follows": "meets", "picture": "shot_2"}))]))]).await;
-        assert!(met[0].failed && met[0].output.contains("Make it with write_box first") && !met[1].failed && !met[2].failed, "{met:?}");
+        assert!(!met[0].failed && met[0].output.contains("Make it with write_box") && !met[1].failed && !met[2].failed, "{met:?}");
         assert_eq!((chat.field("Quay", "prompt"), chat.field("Back", "prompt")), (json!("<last-frame:shot_2> <shot_1> stands on a quay. <d>[English] Hello.</d>"), json!("<first-frame:shot_2> <shot_1> from behind.")));
         assert_eq!(chat.field("Roof", "prompt"), "<last-frame:shot_2> A roof.");
+        // A shot may be written before its picture is made, and the film before a shot of it.
+        let early = chat.does("Another end", &[("plan_timeline", json!({"name": "Early", "shots": [made("Gate", "A gate.", json!({"picture": "Gate_wide"}))], "film": [{"clip": "Gate"}, {"clip": "Later"}]}))]).await;
+        assert!(!early[0].failed && early[0].output.contains("no image box called Gate_wide") && early[0].output.contains("leaves out Later"), "{early:?}");
+        assert_eq!(chat.field("Gate", "prompt"), "A gate.");
+        // Its picture given again leaves no hole where the words name it, and whom only the short words name is said.
+        let gate = |more: Value| ("plan_timeline", json!({"name": "Early", "shots": [made("Arch", "She walks through <shot_2>, slowly.", more)]}));
+        let twice = chat.does("Through the arch", &[gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_1", "expanded": "summary:\nShe walks."}))]).await;
+        assert_eq!(chat.field("Arch", "prompt"), "<first-frame:shot_1> She walks through <shot_2>, slowly.");
+        assert!(twice[2].output.contains("Arch's `expanded` doesn't name <shot_2>"), "{twice:?}");
         assert!(met[1].output.contains("Back: begins on <shot_2>, where a shot before ends"), "{met:?}");
         assert_eq!(full(&chat, "Back").as_deref(), Some("summary:\nShe turns away."));
         chat.edits("shot_2", json!({"fields": {"prompt": "A table without glasses."}})).await;
         assert_eq!(full(&chat, "Back"), None, "it was written for the picture it begins on");
-        assert!(did[1].failed && did[1].output.contains("no other shot called Nobody"), "{did:?}");
+        // What it names that isn't there yet is a note, and the rest of the call is done.
+        assert!(!did[1].failed && did[1].output.contains("no other shot called Nobody"), "{did:?}");
         assert_eq!(chat.field("Walk", "prompt"), "<first-frame:Quay:last> summary:\nShe walks on.");
         assert!(did[3].output.contains("Walk: begins on the last picture of Quay") && did[5].failed, "{did:?}");
         // One guide: planning a film, H3's own form, all that H3 can be set to, by its package's own description, and whole examples.
