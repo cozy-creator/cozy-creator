@@ -69,7 +69,7 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         await shots.snap(page, "a_gap")
 
         // Played through, the black lasts as long as the gap, and the next clip comes after it.
-        await page.locator(".tl-ruler").click({ position: { x: 4.5 * second, y: 20 } })
+        await page.locator(".tl-rail").click({ position: { x: 4.5 * second, y: 20 } })
         await expect.poll(() => black(page)).toBe(false)
         await page.locator(".tl-go").click()
         await expect.poll(() => black(page), { intervals: [100] }).toBe(true)
