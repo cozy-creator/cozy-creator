@@ -63,14 +63,14 @@ __host__ cudaError_t sort_pairs(void* workspace, size_t& bytes, const uint16_t* 
 
 // ---- products ----
 
-// A tile: 64 rows by 256 columns, over 64 columns of the inputs at a time. A block of 256 threads makes one after the other.
+// A tile: 64 rows by 256 columns, over 64 columns of the inputs at a time. A block of 256 threads makes one after the other and is alone on
+// its part of the card, as its sums take most of the registers there.
 constexpr int kM = 64, kThreads = 256;
-template <int Stages>
 using Product = typename cutlass::gemm::threadblock::DefaultMma<
     int8_t, cutlass::layout::RowMajor, 16, int8_t, cutlass::layout::ColumnMajor, 16, int32_t, cutlass::layout::RowMajor,
-    cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80, GemmShape<kM, 256, 64>, GemmShape<32, 64, 64>, GemmShape<16, 8, 32>, Stages,
+    cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80, GemmShape<kM, 256, 64>, GemmShape<32, 64, 64>, GemmShape<16, 8, 32>, 4,
     cutlass::arch::OpMultiplyAddSaturate>::ThreadblockMma;
-static_assert(Product<3>::WarpCount::kCount * 32 == kThreads);
+static_assert(Product::WarpCount::kCount * 32 == kThreads);
 
 // A product that stops after each tile of K, so that the sums can be taken away between groups with different scales.
 template <typename Mma>
@@ -161,7 +161,7 @@ __device__ __forceinline__ void rotate16(float (&v)[16]) {
 
 struct GateUp {
     static constexpr int kHalf = kGroup / 2;
-    using Mma = Product<3>;
+    using Mma = Product;
 
     struct Params {
         Rows rows;                   // the weights are [experts, 2 * hidden, k], gate and up in turns
@@ -172,17 +172,15 @@ struct GateUp {
         float* out_scales;           // [rows, hidden / 256]
         int hidden;
     };
-    struct Shared {
+    union Shared {
+        typename Mma::SharedStorage main;
         half values[kM][kGroup];
-        union {
-            typename Mma::SharedStorage main;
-            int8_t codes[kM][kGroup];
-        };
+        int8_t codes[kM][kGroup];
         CUTLASS_DEVICE Shared() {}
     };
 };
 
-__global__ void __launch_bounds__(kThreads, 2) gate_up_kernel(GateUp::Params p) {
+__global__ void __launch_bounds__(kThreads, 1) gate_up_kernel(GateUp::Params p) {
     using Mma = GateUp::Mma;
     constexpr int kHalf = GateUp::kHalf;
     extern __shared__ __align__(16) char smem[];
@@ -201,8 +199,10 @@ __global__ void __launch_bounds__(kThreads, 2) gate_up_kernel(GateUp::Params p) 
         const auto* w = p.rows.w + int64_t(e) * 2 * p.hidden * k;
 
         // The product makes 128 of the 256 columns at a time, as more weights don't fit into a block's memory. A thread holds a gate and
-        // its up side by side. Two blocks share a part of the card, so that one multiplies while the other loads or rotates.
+        // its up side by side, and keeps their activation in half precision until both halves are there.
+        half kept[2][2][2][8];
         typename Mma::FragmentC sums;
+#pragma unroll
         for (int part = 0; part < 2; ++part) {
             typename Mma::IteratorA a(cutlass::layout::RowMajor(k), const_cast<int8_t*>(x), {tiles.problem_size().m(), k}, thread, {at.row(), 0});
             typename Mma::IteratorB b(cutlass::layout::ColumnMajor(k), const_cast<int8_t*>(w), {k, 2 * p.hidden}, thread,
@@ -221,8 +221,20 @@ __global__ void __launch_bounds__(kThreads, 2) gate_up_kernel(GateUp::Params p) 
                         const int64_t col = weight + part * kHalf + place.col(n) / 2;
                         const float gate = float(sum_at(sums, m, side, n, 0)) * scale * p.gate_scales[col];
                         const float up = float(sum_at(sums, m, side, n, 1)) * scale * p.up_scales[col];
-                        shared.values[place.row(m, side)][part * kHalf + place.col(n) / 2] = __float2half_rn(swiglu7(gate, up));
+                        kept[part][m][side][n] = __float2half_rn(swiglu7(gate, up));
                     }
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+#pragma unroll
+                for (int side = 0; side < 2; ++side) {
+#pragma unroll
+                    for (int n = 0; n < 8; ++n) shared.values[place.row(m, side)][part * kHalf + place.col(n) / 2] = kept[part][m][side][n];
                 }
             }
         }
@@ -280,11 +292,9 @@ __global__ void __launch_bounds__(kThreads, 2) gate_up_kernel(GateUp::Params p) 
 
 // ---- down ----
 
-// A block is alone on its part of the card here, as its sums in whole numbers and in 32 bits take most of the registers.
-
 struct Down {
     static constexpr int kTilesAGroup = kGroup / 64;
-    using Mma = InSteps<Product<4>>;
+    using Mma = InSteps<Product>;
 
     struct Params {
         Rows rows;                   // the weights are [experts, dim, hidden]
