@@ -4744,7 +4744,9 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
                 "{name} has a fixed seed ({fixed_seed}), so -n {n} cannot produce distinct takes. Set `seed: null` on {name} or pass `--seed A,B,C`."
             ));
         }
-        let pickup = asked.pickup.clone().filter(|_| one);
+        // What a draft goes on from is written in it, and is its take's as one asked with this render is.
+        let mut said = asked.with.as_ref().map_or_else(|| doc.inputs_of(i), |with| with.fields.clone());
+        let pickup = asked.pickup.clone().filter(|_| one).or_else(|| serde_json::from_value(said.remove("pickup")?).ok());
         // A chat by its question, its tool as this computer knows it, or the answers it has.
         let field = asks.clone().or_else(|| Some(chat::field_of(&crate::toolbox::installed_tool(&api, &doc.target(i))?.fields)?.to_owned()))
             .or_else(|| lock.asset(&name)?.versions.iter().any(folder::Version::answers).then(|| "prompt".to_owned()));

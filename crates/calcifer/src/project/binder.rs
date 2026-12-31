@@ -1,7 +1,7 @@
 //! The one binder: a box's written fields, by its tool's types, as the call its function gets. The browser's Render and `cozy run`
 //! all use it. Original supplies media and roles. Enhanced supplies only inference text. A Text
 //! box's (put in by `Doc::inline`) and a version of words' (its file's, xs-204), read as a picture's version is; a slot takes only what's
-//! written in it; a box's pickup comes only from the gesture, a run's as it writes it. What's past a bound is clamped and said. It knows
+//! written in it; a pickup is a render's own, else as it's written. What's past a bound is clamped and said. It knows
 //! no model. A mention its tool can't use where it's written is never sent: `unusable` is the one rule, and the page strikes it through
 //! with the same reason (cl-944).
 mod character;
@@ -62,7 +62,7 @@ pub(crate) struct Call<'a> {
     pub stand: &'a [Standing],
     /// Files that no machine has any more. Naming one is refused; what a take left to be gone on from is done without.
     pub gone: &'a BTreeSet<String>,
-    /// Pick up from here, the one way a box's pickup is filled.
+    /// What this one render picks up from, in place of what its box says.
     pub pickup: Option<&'a Pickup>,
     /// A direct run's own named files, which its prompts' mentions read after the project's boxes.
     pub inline: &'a [Inline],
@@ -1255,13 +1255,10 @@ impl<'a> Binder<'a> {
                 let written = call.fields.get(at).filter(|written| !written.is_null());
                 let value = match (call.pickup, written) {
                     (Some(pickup), _) => Some(self.pickup(field, &ptr, members, &json!(pickup.take), pickup.out_frame)?),
-                    // A run's own is its gesture, written: `pickup.take=<shot_1.3>` or a video file, and `pickup.out_frame=`.
-                    (None, Some(written)) if call.own.is_none() => Some(self.written_pickup(field, &ptr, members, written)?),
-                    _ => None,
+                    // Written, in a run's own call or in a draft that goes on from a take: `{take: "<shot_1.3>", out_frame}`.
+                    (None, Some(written)) => Some(self.written_pickup(field, &ptr, members, written)?),
+                    (None, None) => None,
                 };
-                if written.is_some() && call.own.is_some() {
-                    self.warn(format!("{}'s {at}: you can't type a pickup. Use Pick up from here instead.", call.name));
-                }
                 if let Some(value) = value {
                     self.bound.payload.insert(at.to_owned(), value);
                 }
@@ -2746,7 +2743,7 @@ impl<'a> Binder<'a> {
         Ok(Value::Object(out))
     }
 
-    /// A run's own pickup as it's written: its take (a mention, or a file with what it's given) and the frame it's picked up at.
+    /// A pickup as it's written: its take (a mention, or a file with what it's given) and the frame it's picked up at.
     fn written_pickup(&mut self, field: &Field, ptr: &str, members: &Struct, written: &Value) -> Result<Value, Error> {
         let at = &field.name;
         let malformed = || {

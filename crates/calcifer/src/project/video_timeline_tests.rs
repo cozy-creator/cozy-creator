@@ -1743,6 +1743,38 @@ fn upgraded_v1_character_swap_preserves_box_edit_mode() {
     });
 }
 
+/// A draft that says what it goes on from is sent with it, and the take made of it says so.
+#[test]
+fn a_draft_goes_on_from_the_take_it_names() {
+    if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
+        eprintln!("Skipping a draft that goes on, requires ffmpeg and ffprobe.");
+        return;
+    }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let film = root.path().join("take1.mp4");
+        filmed(&film, "testsrc2=", 5);
+        let film = project.folder.keep(&film).unwrap();
+        project.folder.measure(&mut project.folder.lock().unwrap()).unwrap();
+        let fields = json!({"prompt": "The ferry turns out to sea.", "duration_s": 5, "pickup": {"take": "<Film.1>", "out_frame": 96}});
+        let made = json!({"name": "Film", "exact": true, "tool": "minimax-h3/generate", "fields": fields});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        project.folder.update_lock(|lock| {
+            lock.asset_mut("Film", "video").versions.push(Version { number: 1, files: [("video".to_owned(), film.clone())].into(), ..Default::default() });
+        }).unwrap();
+
+        let asked = serde_json::from_value(json!({"names": ["Film"], "on": ["rental"], "no_enhance": true})).unwrap();
+        super::render(&api, &project.id, asked).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let (_, sent) = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project)).await.unwrap();
+        assert_eq!((&sent["pickup"]["take"]["file"], &sent["pickup"]["take"]["own"], &sent["pickup"]["out_frame"]), (&json!(film), &json!(true), &json!(96)), "{sent}");
+        let walk = project.folder.walk_now().unwrap();
+        let picked = walk.pending.values().find_map(|pending| pending.version.pickup.clone()).expect("its take says what it goes on from");
+        assert_eq!((picked.take.as_str(), picked.out_frame), ("<Film.1>", 96));
+        api.down().await.unwrap();
+    });
+}
+
 /// R3: Rendering a box that has a v2 timeline with `"Pick up from here"` (`take.pickup`) bypasses
 /// the timeline executor and dispatches the pickup continuation request directly (zero shot runs).
 #[test]
