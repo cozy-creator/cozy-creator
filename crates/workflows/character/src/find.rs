@@ -338,6 +338,26 @@ impl Seen {
     }
 }
 
+/// Where in `frames` something of `names` is. `first`: the number of the first of them.
+async fn named(req: &mut Request<'_>, frames: &[Image], names: &[String], first: usize) -> Result<Vec<Hit>> {
+    let segment = json!({"images": frames.iter().map(Image::staged_ref).collect::<Vec<_>>(), "what": names, "outlines": false, "most": 50});
+    let found = req.spawn(sam3::SEGMENT, SegmentInput::from_wire_value(segment).map_err(invalid)?).await?;
+    let hit = |n: usize| Some(Hit { frame: found.image[n] as usize, name: first + found.what[n] as usize, bounds: found.boxes[n].clone().try_into().ok()?, score: found.scores[n] });
+    Ok((0..found.scores.len()).filter_map(hit).collect())
+}
+
+/// What the one that `looks` describes is called: "robot", "horse".
+async fn called(req: &mut Request<'_>, looks: &str) -> Result<String> {
+    let question = format!("What is described here? Answer with the one or two words that anybody would point at it with, such as \"woman\", \"robot\" or \"red car\", and nothing else.\n{looks}");
+    let schema = json!({"type": "object", "required": ["name"], "additionalProperties": false, "properties": {"name": {"type": "string", "maxLength": 40}}});
+    #[derive(Deserialize)]
+    struct Answer {
+        name: String,
+    }
+    let answer: Answer = serde_json::from_str(&ask(req, &[], &question, Some(schema)).await?).map_err(|_| invalid("The language model's answer about the video can't be read. Try again."))?;
+    Ok(answer.name.trim().to_lowercase())
+}
+
 async fn see(req: &mut Request<'_>, input: &FindInVideoInput, look: &[Look]) -> Result<Seen> {
     let staged = strassen_model::staged_media_digest(&input.video);
     let path = input.video.resolved().and_then(|video| video.path()).ok_or_else(|| invalid("The video isn't here."))?;
@@ -360,11 +380,7 @@ async fn see(req: &mut Request<'_>, input: &FindInVideoInput, look: &[Look]) -> 
     if names.len() > 8 {
         return Err(invalid("At most eight different names can be looked for at once."));
     }
-    let segment = json!({"images": frames.iter().map(Image::staged_ref).collect::<Vec<_>>(), "what": names, "outlines": false, "most": 50});
-    let found = req.spawn(sam3::SEGMENT, SegmentInput::from_wire_value(segment).map_err(invalid)?).await?;
-    let hits = (0..found.scores.len()).filter_map(|n| {
-        Some(Hit { frame: found.image[n] as usize, name: found.what[n] as usize, bounds: found.boxes[n].clone().try_into().ok()?, score: found.scores[n] })
-    }).collect();
+    let hits = named(req, &frames, &names, 0).await?;
     let mut pictures = vec![];
     for frame in &frames {
         let picture = req.open_image(frame).await?;
@@ -375,6 +391,7 @@ async fn see(req: &mut Request<'_>, input: &FindInVideoInput, look: &[Look]) -> 
 
 /// Which of `best` is the one that `looks` describes. None: none of them.
 async fn meant(req: &mut Request<'_>, seen: &Seen, best: &[(f64, Hit)], looks: &str) -> Result<Option<usize>> {
+    if best.is_empty() { return Ok(None) }
     let mut shown = vec![];
     for (_, hit) in best.iter().take(SHOWN) {
         let (width, height) = seen.sides(hit.frame);
@@ -397,23 +414,36 @@ async fn meant(req: &mut Request<'_>, seen: &Seen, best: &[(f64, Hit)], looks: &
 }
 
 pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Result<Found> {
-    let look: Vec<Look> = input.look_for.iter().map(|one| serde_json::from_value(one.clone()).map_err(invalid)).collect::<Result<_>>()?;
-    let seen = see(req, &input, &look).await?;
+    let mut look: Vec<Look> = input.look_for.iter().map(|one| serde_json::from_value(one.clone()).map_err(invalid)).collect::<Result<_>>()?;
+    let mut seen = see(req, &input, &look).await?;
     let mut chosen = vec![];
     // All questions first: what cuts out may need the memory that the language model is in.
-    for (of, one) in look.iter().enumerate() {
+    for (of, one) in look.iter_mut().enumerate() {
         match one.give() {
             Give::Empty => chosen.extend(seen.empty(of, one)),
             Give::Whole if one.what.len() > 1 => chosen.extend(seen.together(of, one)),
             give => {
                 let mut best = seen.each(one);
-                if let Some(looks) = one.looks.as_deref().filter(|looks| !looks.trim().is_empty() && (best.len() > 1 || give == Give::Head) && !best.is_empty()) {
-                    match meant(req, &seen, &best, looks).await? {
-                        Some(at) => best = vec![best[at]],
-                        // A name fits what it's given for; by a description alone, nobody is better than somebody else.
-                        None if one.what.is_empty() => best.clear(),
-                        None => req.warn("look_for", format!("Nothing found looks like \"{looks}\". The best \"{}\" was taken.", one.what.join("\", \""))),
+                let looks = one.looks.clone().filter(|looks| !looks.trim().is_empty());
+                if let Some(looks) = looks.filter(|_| best.len() > 1 || give == Give::Head) {
+                    let mut is = meant(req, &seen, &best, &looks).await?;
+                    if is.is_none() && one.what.is_empty() {
+                        // Neither a person nor an animal, so it's looked for by what it's called: a robot in a leading part.
+                        one.give = Some(give);
+                        one.what = vec![called(req, &looks).await?];
+                        if !seen.names.contains(&one.what[0]) {
+                            let hits = named(req, &seen.frames, &one.what, seen.names.len()).await?;
+                            seen.names.push(one.what[0].clone());
+                            seen.hits.extend(hits);
+                            best = seen.each(one);
+                            is = meant(req, &seen, &best, &looks).await?;
+                        }
+                        // By a description alone, nobody is better than somebody else.
+                        if is.is_none() { best.clear() }
+                    } else if is.is_none() && !best.is_empty() {
+                        req.warn("look_for", format!("Nothing found looks like \"{looks}\". The best \"{}\" was taken.", one.what.join("\", \"")));
                     }
+                    if let Some(at) = is { best = vec![best[at]] }
                 }
                 chosen.extend(best.iter().take(one.most.unwrap_or(1).max(1)).map(|(_, hit)| seen.chosen(of, one, hit)));
             }
