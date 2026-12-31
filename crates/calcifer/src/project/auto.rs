@@ -1,11 +1,12 @@
 //! Which of the models that suit a box on Auto makes it: Qwen4 names up to three, best first (`router::Ranked`). On a person's own computer
-//! what's installed goes before what would be downloaded; on any other machine the best that has room does, whatever lies there.
-use std::{collections::HashMap, sync::Arc};
+//! what's installed goes before what would be downloaded; on any other machine the best that has room does, whatever lies there, and Cozy's
+//! own models before other people's packages.
+use std::sync::Arc;
 
 use api::{
     calcifer::{On, project::AutoBetter, tool::CatalogTool},
     error::Error,
-    machine::{self as v1, StatusFrame},
+    machine as v1,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
@@ -14,7 +15,7 @@ use super::{Ask, Asking, Doc, Lock, Package, Reach, Standing, Target, Told, Walk
 use crate::{
     api::Api,
     placement::{self, Offer},
-    router::{AutoRoutePlan, Known, Ranked},
+    router::{AutoRoutePlan, Ranked},
     store::now_ms,
 };
 
@@ -60,6 +61,9 @@ pub(crate) fn settle<'a>(api: &'a Arc<Api>, hub: &'a str, on: &'a [On], ranked: 
 
 async fn settled(api: &Arc<Api>, hub: &str, on: &[On], ranked: Ranked, boxed: Option<Boxed<'_>>) -> AutoRoutePlan {
     let Ranked { mut plans, judged } = ranked;
+    if judged && on.iter().any(|on| !on.is_local()) {
+        common_first(&mut plans);
+    }
     let hub = crate::runs::hub(api, hub);
     let mut all = vec![found(api, &hub, on, &plans[0], boxed).await.unwrap_or_default()];
     if !all[0].suits_its_machine() {
@@ -74,6 +78,20 @@ async fn settled(api: &Arc<Api>, hub: &str, on: &[On], ranked: Ranked, boxed: Op
     let mut plan = plans.swap_remove(at);
     plan.provenance.better = better;
     plan
+}
+
+/// Of models that all suit, Cozy's own go before another's package, unless the person's words name that. The first keeps what Qwen4 said.
+pub(super) fn common_first(plans: &mut Vec<AutoRoutePlan>) {
+    let goes_first = |plan: &AutoRoutePlan| {
+        let package = plan.tool.rsplit_once('/').map_or(plan.tool.as_str(), |(package, _)| package);
+        let words = plan.prompt.to_lowercase();
+        api::builtins::is_builtin(package) || [&plan.title, package.rsplit('/').next().unwrap_or(package)].iter().any(|name| words.contains(&name.to_lowercase()))
+    };
+    let Some(at) = plans.iter().position(goes_first).filter(|at| *at > 0) else { return };
+    let said = plans[0].provenance.rationale.take().unwrap_or_default();
+    let mut plan = plans.remove(at);
+    plan.provenance.rationale = Some(format!("Common models go first on another machine. Qwen4 had named {}: {said}", plans[0].title));
+    plans.insert(0, plan);
 }
 
 fn better(title: &str, bytes: u64) -> String {
@@ -129,16 +147,6 @@ async fn built_in<'a>(api: &Arc<Api>, hub: &str, tools: &'a [CatalogTool]) -> Ve
         }
     }
     found
-}
-
-/// What's known of `tools`, each asked for `prompt`, where `own` is the person's computer if it may make it. Asks no one.
-pub(crate) async fn known(api: &Arc<Api>, hub: &str, tools: &[CatalogTool], prompt: &str, own: Option<&StatusFrame>) -> HashMap<String, Known> {
-    let request = json!({"prompt": prompt});
-    let tools = built_in(api, hub, tools).await.into_iter();
-    tools.map(|(tool, package, function)| {
-        let here = own.map(|frame| fit::all_on(&package, &function, &Map::new(), &request, frame));
-        (tool.id.clone(), Known { here, bytes: fit::last_reads(hub, &package.name, &function) })
-    }).collect()
 }
 
 /// Reads what the Hub says of the models of `tools`, so that whichever is chosen is quoted without waiting for it.

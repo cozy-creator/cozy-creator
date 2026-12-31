@@ -47,8 +47,6 @@ const LONGER_S: f64 = 60.0;
 const ESTIMATED: Duration = Duration::from_secs(20);
 
 static OFFERS: LazyLock<Mutex<HashMap<String, (Instant, Vec<Offer>)>>> = LazyLock::new(Mutex::default);
-/// What a run of each function last asked about reads, by its Hub and name (`checkpoints`).
-static READS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Mutex::default);
 static SIZED: LazyLock<Mutex<HashMap<String, (Instant, Option<Lane>)>>> = LazyLock::new(Mutex::default);
 
 /// A checkpoint as a Hub card lists it in one lane.
@@ -687,11 +685,6 @@ pub(super) async fn checkpoints(api: &Api, hub: &str, package: &super::Package, 
     held(api, hub, package, &called, function, made, request, wanted, here).await
 }
 
-/// How much a run of `function` of `package` read when it was last quoted (none: it wasn't yet).
-pub(super) fn last_reads(hub: &str, package: &str, function: &str) -> Option<u64> {
-    READS.lock().expect("reads lock").get(&format!("{hub}\n{package}/{function}")).copied().filter(|bytes| *bytes > 0)
-}
-
 /// Whether all that `function` of `package` reads for `request`, with `made`'s choices, is on the machine whose status is `frame`. Asks no one.
 pub(super) fn all_on(package: &super::Package, function: &str, made: &Map<String, Value>, request: &Value, frame: &api::machine::StatusFrame) -> bool {
     let Ok(interface) = Interface::parse(package.document()) else { return false };
@@ -809,7 +802,6 @@ async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String,
         futures_util::future::join_all(stacked.iter().map(|written| checkpoint(api, hub, written, None))),
     ))
     .await;
-    let all_said = request.is_some() && here.is_none() && cards.iter().chain(&lora_cards).all(Option::is_some);
     let held: HashMap<&str, (Lane, String, Vec<String>, bool)> = (asked.into_iter().zip(cards))
         .filter_map(|((path, slot, written, _, picked), card)| {
             let (model, components) = api::model_ref::components(written);
@@ -846,10 +838,6 @@ async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String,
             None => lane.bytes,
         };
         models.push(api::machine::ModelRef { checkpoint, bytes, model: repository(written), reads: 0, components, lane: lane.name.clone(), picked, lacks });
-    }
-    if all_said {
-        let bytes = models.iter().map(|model| model.bytes).sum();
-        READS.lock().expect("reads lock").insert(format!("{hub}\n{}/{function}", package.name), bytes);
     }
     models
 }

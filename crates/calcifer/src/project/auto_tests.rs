@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 
 use api::{calcifer::project::AutoRouteProvenance, machine as v1};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{Project, called_models_tests::{comes, free, held, here, makes, renders, room_for_10, soon}, files_room_tests::rental, fit, plain_tests::deep};
 use crate::{api::Api, runs::tests::up, store::{RunFilter, RunJournal as _, RunRow}};
@@ -125,7 +125,8 @@ fn a_model_without_room_leaves_it_to_the_next() {
         assert_eq!(better.line, "Qwen Image 2.1 would suit this better and takes 69 GB.");
         assert_eq!((routed.tool.as_str(), routed.rationale, routed.warnings), ("flux.3-klein/image", None, vec![]));
         assert_eq!(runs(&api, &project).await.len(), 2);
-        assert!(!asked.spec.payload.unwrap().get().contains("| here:"), "what lies on a rental doesn't count");
+        // Told a size or what's installed, Qwen4 goes by that.
+        assert!(!["here:", "size:", " GB"].iter().any(|word| asked.spec.payload.as_ref().unwrap().get().contains(word)));
         api.down().await.unwrap();
     });
 }
@@ -194,10 +195,7 @@ fn what_is_on_ones_own_computer_goes_first() {
             holds(&api, "local", &[there, &[(crate::vlm::default_qwen4_checkpoint(), 37)]].concat(), |_| {});
             up(&api, root.path(), "local");
             makes_auto(&api, &project, &["local"]).await;
-            let asked = answers(&api, &project, BOTH).await;
-            let told: Value = serde_json::from_str(asked.spec.payload.as_ref().unwrap().get()).unwrap();
-            let line = told["system"].as_str().unwrap().lines().find(|line| line.starts_with("- flux.3-klein/image")).unwrap().to_owned();
-            assert!(line.contains("| here:y"), "{line}");
+            answers(&api, &project, BOTH).await;
             let (run, routed) = made(&api, &project, 1).await;
             assert!(run.target.contains(chosen), "{} isn't {chosen}", run.target);
             assert_eq!(routed.better.is_some(), there.len() == 2);
@@ -242,7 +240,6 @@ fn what_lies_on_a_machine_without_a_gpu_isnt_there_for_auto() {
             let prepared = crate::router::prepare_route_with_api(&api, Some(&project.id), "", input, false).await.unwrap();
             assert_eq!(prepared.catalog.loras.iter().map(|lora| lora.model.as_str()).collect::<Vec<_>>(), ["acme/ink"]);
             assert_eq!(prepared.catalog.checkpoints.iter().map(|model| model.model.as_str()).collect::<Vec<_>>(), ["acme/there"]);
-            assert!(!prepared.system.contains("here:") && prepared.system.contains("the common one goes first"), "{}", prepared.system);
         }
         api.down().await.unwrap();
     });
@@ -336,4 +333,26 @@ fn a_lora_that_one_machine_has_is_used() {
             api.down().await.unwrap();
         }
     });
+}
+
+/// Of models that all suit, Cozy's own go before somebody else's package, unless the person names that. What Qwen4 said stays with the take.
+#[test]
+fn common_models_go_first_unless_another_is_named() {
+    let plan = |tool: &str, title: &str, words: &str| -> crate::router::AutoRoutePlan {
+        let provenance = json!({"tool": tool, "prompt": words, "rationale": format!("{title} suits.")});
+        serde_json::from_value(json!({"model_key": tool, "tool": tool, "title": title, "prompt_field": "prompt", "models_override": null, "lora_override": null, "params": {}, "prompt": words, "negative_prompt": null, "provenance": provenance})).unwrap()
+    };
+    let first = |words: &str, tools: &[(&str, &str)]| {
+        let mut plans: Vec<_> = tools.iter().map(|(tool, title)| plan(tool, title, words)).collect();
+        super::auto::common_first(&mut plans);
+        assert_eq!(plans.len(), tools.len());
+        (plans[0].tool.clone(), plans[0].provenance.rationale.clone().unwrap())
+    };
+    let (theirs, klein, ideogram) = (("acme/photo-xl/generate", "Photo XL"), ("flux.3-klein/image", "FLUX.3 Klein"), ("ideogram-4-6/image", "Ideogram 4.6"));
+    assert_eq!(first("a kettle", &[theirs, klein, ideogram]), ("flux.3-klein/image".into(), "Common models go first on another machine. Qwen4 had named Photo XL: Photo XL suits.".into()));
+    assert_eq!(first("a kettle", &[ideogram, theirs]).0, "ideogram-4-6/image");
+    for named in ["a fox, made with photo xl", "a fox by acme/photo-xl"] {
+        assert_eq!(first(named, &[theirs, klein]), ("acme/photo-xl/generate".into(), "Photo XL suits.".into()));
+    }
+    assert_eq!(first("a kettle", &[theirs]).0, "acme/photo-xl/generate", "nothing else suits");
 }

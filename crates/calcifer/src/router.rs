@@ -256,15 +256,6 @@ pub(crate) struct RouteInput {
     pub(crate) on: Vec<On>,
 }
 
-/// What's known of a tool's models without asking anyone.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Known {
-    /// Whether all of them are installed on the person's own computer. None: that doesn't make it, so what lies anywhere doesn't count.
-    pub(crate) here: Option<bool>,
-    /// How much they are.
-    pub(crate) bytes: Option<u64>,
-}
-
 /// The tools that suit, best first, each ready to be made with. Never empty.
 #[derive(Clone, Debug)]
 pub(crate) struct Ranked {
@@ -777,7 +768,6 @@ pub(crate) fn build_catalog_digest(
     all_checkpoints: &[CatalogCheckpoint],
     all_loras: &[CatalogLora],
     full_tools: &[Tool],
-    known: &HashMap<String, Known>,
     original_prompt: &str,
     mentions: &[RouteMention],
 ) -> CatalogDigest {
@@ -866,13 +856,8 @@ pub(crate) fn build_catalog_digest(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&t.description);
         let short_summary = truncate_clean(summary, 96);
-        let known = known.get(&t.id).map_or_else(String::new, |known| {
-            let size = known.bytes.map_or_else(String::new, |bytes| format!(" | size:{}", api::room::bytes(bytes)));
-            let here = known.here.map_or("", |here| if here { " | here:y" } else { " | here:n" });
-            format!("{here}{size}")
-        });
         out.push_str(&format!(
-            "- {} | ckpt:{} | fam:{} | caps:{} | styles:{} | dialect:{} | neg:{}{known} | params:{} | {}\n",
+            "- {} | ckpt:{} | fam:{} | caps:{} | styles:{} | dialect:{} | neg:{} | params:{} | {}\n",
             t.id, ckpt, fam, caps, styles, dialect, neg, params, short_summary
         ));
     }
@@ -985,9 +970,9 @@ pub(crate) fn build_catalog_digest(
 
 /// Builds the `(system, user)` messages sent to Qwen4-35B for structured Auto routing.
 ///
-/// Where it goes to a machine that isn't the person's own computer, common models go before a person's own.
+/// Nothing in them says how large a model is or where it's installed: told that, Qwen4 names the smallest or the installed one first, whatever
+/// is asked. Calcifer weighs both itself (`project::auto`).
 pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) -> (String, String) {
-    let remote = input.on.iter().any(|on| !on.is_local());
     let images = ordered_image_refs(&input.mentions);
     let draft = replace_cozy_mentions(&input.original_prompt, &input.mentions);
     let mut system = String::from(
@@ -1010,14 +995,9 @@ pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) 
          - `loras` MUST only include entries copied verbatim from COMPATIBLE LORAS with the SAME `fam:` as `tool` (empty array [] if none needed).\n\
          - Do NOT rewrite, expand, or replace the user's prompt — their exact box text is sent verbatim at render time.\n\
          - Respect all USER-LOCKED PARAMETERS; never contradict them.\n\
-         - `tool` is the one that suits the intent best, whatever its size. `others` stand in where it can't run: leave out any that couldn't do what is asked.\n",
+         - `tool` is the one that suits the intent best. `others` stand in where it can't run: leave out any that couldn't do what is asked.\n\
+         - Use a checkpoint or LoRA from the lists only if the person asks for it by name or it plainly fits.\n",
     );
-    if digest.text.contains(" | here:") {
-        system.push_str("- `here:y`: installed on this computer. That says nothing of how good its results are, so it doesn't change which one suits best.\n");
-    }
-    if remote {
-        system.push_str("- Where several suit about equally, the common one goes first: a tool's own checkpoint before one from COMPATIBLE CHECKPOINTS, and a tool whose id names no organization (`flux.3-klein/image`) before one that has it (`org/package/function`). Use a checkpoint or LoRA from the lists only if the person asks for it by name or it plainly fits.\n");
-    }
     system.push('\n');
     system.push_str(&digest.text);
 
@@ -1472,7 +1452,6 @@ pub(crate) struct PreparedAutoRoute {
     pub(crate) catalog: ToolCatalog,
     pub(crate) full_tools: Vec<Tool>,
     pub(crate) candidates: Vec<CatalogTool>,
-    pub(crate) known: HashMap<String, Known>,
     pub(crate) system: String,
     pub(crate) user: String,
     pub(crate) input: RouteInput,
@@ -1567,15 +1546,12 @@ async fn prepared_route(
     if candidates.is_empty() {
         return Err(no_candidates(&input.node_kind));
     }
-    let own = own.filter(|own| !own.gpus.is_empty() && own.node.gpu_problems.is_empty() && input.on.iter().any(On::is_local));
-    let known = crate::project::auto::known(api, &resolved_hub, &candidates, &input.original_prompt, own.as_ref()).await;
 
     let digest = build_catalog_digest(
         &candidates,
         &catalog.checkpoints,
         &catalog.loras,
         &full_tools,
-        &known,
         &input.original_prompt,
         &input.mentions,
     );
@@ -1585,7 +1561,6 @@ async fn prepared_route(
         catalog,
         full_tools,
         candidates,
-        known,
         system,
         user,
         input,
@@ -1623,9 +1598,7 @@ pub(crate) async fn route(
         biased;
         answered = vlm::complete_chat_with_execution(backend, chat_req) => answered,
         () = async {
-            let mut absent = prepared.candidates.clone();
-            absent.retain(|tool| !prepared.known.get(&tool.id).is_some_and(|known| known.here == Some(true)));
-            crate::project::auto::read_ahead(api, &prepared.hub, &absent, &prepared.input.original_prompt).await;
+            crate::project::auto::read_ahead(api, &prepared.hub, &prepared.candidates, &prepared.input.original_prompt).await;
             std::future::pending().await
         } => unreachable!("it only reads beside the question"),
     };
@@ -1850,7 +1823,6 @@ mod tests {
             &catalog.checkpoints,
             &catalog.loras,
             &tools,
-            &HashMap::new(),
             "anime cel-shaded ink portrait of a samurai",
             &[],
         );
@@ -2157,7 +2129,6 @@ mod tests {
             &catalog.checkpoints,
             &catalog.loras,
             &tools,
-            &HashMap::new(),
             "A portrait in <style> lighting",
             &unknown_style,
         );
