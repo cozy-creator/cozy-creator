@@ -631,6 +631,16 @@ impl Slab {
         Ok(done.combine(left.zero()))
     }
 
+    /// The slab in ordinary RAM, for tests.
+    #[doc(hidden)]
+    pub fn to_vec(&self) -> Result<Vec<u8>> {
+        let mut out = vec![0; self.bytes];
+        for part in &self.parts {
+            part.from.read(&mut out[part.at..][..part.bytes]).map_err(|err| Error::Weights(err.to_string()))?;
+        }
+        Ok(out)
+    }
+
     /// `None` if the budget for page-locked RAM or the machine has no room for it.
     fn in_ram(&self, driver: &Arc<CudaDriver>, context: ContextHandle) -> Result<Option<PinnedHostBuf>> {
         let Some(mut ram) = RamToLock::try_alloc(self.bytes, varena::global_pinned_host_budget()) else {
@@ -4078,5 +4088,39 @@ mod tests {
         assert!(report.all_passed());
         report.cuda_graph_bit_exact = false;
         assert!(!report.all_passed());
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod slab_tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn a_slab_is_filled_in_place_with_zeros_in_its_gaps() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&(0..=255).collect::<Vec<u8>>()).unwrap();
+        let file = Arc::new(file.reopen().unwrap());
+        let parts = vec![
+            SlabPart::made(0, vec![1, 2, 3]),
+            SlabPart::in_file(256, &file, 10, 20),
+            SlabPart::in_file(276, &file, 200, 5),
+            SlabPart::made(512, vec![9; 8]),
+        ];
+        let slab = Slab { id: 0, bytes: 768, parts };
+        let mut whole = vec![0; 768];
+        whole[..3].copy_from_slice(&[1, 2, 3]);
+        whole[256..276].copy_from_slice(&(10..30).collect::<Vec<u8>>());
+        whole[276..281].copy_from_slice(&(200..205).collect::<Vec<u8>>());
+        whole[512..520].fill(9);
+
+        let mut ram = RamToLock::counted_elsewhere(768).unwrap();
+        let filled = slab.fill(ram.as_uninit()).unwrap();
+        assert!(ram.unlocked(filled) == whole && slab.to_vec().unwrap() == whole);
+
+        let short = Slab { id: 0, bytes: 256, parts: vec![SlabPart::in_file(0, &file, 250, 20)] };
+        let mut ram = RamToLock::counted_elsewhere(256).unwrap();
+        assert!(short.fill(ram.as_uninit()).is_err());
     }
 }

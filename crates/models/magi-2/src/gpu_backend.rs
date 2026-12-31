@@ -459,6 +459,9 @@ impl Magi2GpuBackend for RealMagi2GpuBackend {
 // CUDA Execution Engine (`#[cfg(feature = "cuda")]`)
 // ============================================================================
 
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use cuda_impl::slabs_hold_what_is_stored;
+
 #[cfg(feature = "cuda")]
 mod cuda_impl {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1354,6 +1357,63 @@ mod cuda_impl {
             found.remove(&(slab.id as usize));
         }
         Ok(())
+    }
+
+    /// What is only noted while packing and read later, against the same tensors read whole.
+    #[cfg(test)]
+    pub(crate) fn slabs_hold_what_is_stored(store: &Magi2CheckpointStore) {
+        let file = Arc::new(store.file().try_clone().unwrap());
+        let mut packer = SlabPacker::new(store, &file);
+        packer.push_aligned(&[7; 3]);
+        let mut packed = Vec::new();
+        for key in store.non_routed_tensor_keys() {
+            let tensor = store.read_non_routed_tensor(key).unwrap();
+            let linear = key.starts_with("block.") && ["linear", "proj.weight", "fc1", "fc2"].iter().any(|name| key.contains(name));
+            if !linear || key.contains("mhc") || tensor.shape.len() != 2 {
+                continue;
+            }
+            let slices = if key.contains(".layers.0.") { NUM_MODALITY } else { 1 };
+            let (rows, columns) = (tensor.shape[0] as usize / slices, tensor.shape[1] as usize);
+            let layouts = pack_quant_linear_slices(&mut packer, key, slices, rows, columns).unwrap();
+            packed.push((tensor, layouts, rows, columns));
+        }
+        assert!(packed.len() >= 8, "{} weights", packed.len());
+        let slab = packer.finish(0).to_vec().unwrap();
+        assert_eq!((slab.len() % SLAB_PACK_ALIGN, &slab[..4]), (0, &[7, 7, 7, 0][..]));
+
+        for (tensor, layouts, rows, columns) in packed {
+            for (s, layout) in layouts.iter().enumerate() {
+                let same = |role: &str, at: usize, slices: usize| {
+                    let part = &tensor.part(role).unwrap().bytes;
+                    let len = part.len() / slices;
+                    assert_eq!(slab[at..][..len], part[s % slices * len..][..len], "{} {role:?}, slice {s}", tensor.key);
+                };
+                let n = layouts.len();
+                match layout.format {
+                    DitQuantFormat::Bf16 | DitQuantFormat::F32 => same("", layout.weight_offset, n),
+                    DitQuantFormat::NvFp4 => {
+                        same("weight", layout.weight_offset, n);
+                        same("scale_2", layout.aux_offset.unwrap(), 1);
+                        let scales = &tensor.part("scale").unwrap().bytes;
+                        let len = scales.len() / n;
+                        let tiled = tile_nvfp4_cublas_128x4(&scales[s * len..][..len], rows, columns).unwrap();
+                        assert_eq!(slab[layout.scale_offset.unwrap()..][..tiled.len()], tiled);
+                    }
+                    _ => {
+                        same("weight", layout.weight_offset, n);
+                        same("scale", layout.scale_offset.unwrap(), n);
+                        if let (Some(scales), Some(codebook)) = (layout.aux_offset, layout.codebook_offset) {
+                            same("group_scale", scales, n);
+                            same("codebook", codebook, 1);
+                        }
+                    }
+                }
+            }
+        }
+        for layout in store.all_slab_layouts().into_iter().filter(|layout| !has_nvfp4(layout)) {
+            let (slab, _) = resident_slab(store, &file, 0, layout).unwrap();
+            assert_eq!(slab.to_vec().unwrap(), store.read_slab_bytes(layout).unwrap());
+        }
     }
 
     impl RankRuntime {

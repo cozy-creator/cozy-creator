@@ -5745,6 +5745,9 @@ mod tests {
                 );
             }
 
+            #[cfg(feature = "cuda")]
+            crate::gpu_backend::slabs_hold_what_is_stored(&store);
+
             // Verify DitMoeLayoutSpec integrates cleanly with strassen_model planner.
             let moe_spec = store.dit_moe_layout_spec().unwrap();
             moe_spec.validate().unwrap();

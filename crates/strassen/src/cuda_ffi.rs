@@ -2672,6 +2672,14 @@ impl RamToLock {
         UninitByteSlice(unsafe { std::slice::from_raw_parts_mut(ptr, bytes) })
     }
 
+    /// What was written, without locking it.
+    #[cfg(test)]
+    pub(crate) fn unlocked(self, filled: InitProof) -> Vec<u8> {
+        assert_eq!(filled.len, self.ram.layout.size());
+        // SAFETY: `filled` proves that all of it was written.
+        unsafe { std::slice::from_raw_parts(self.ram.ptr.as_ptr(), filled.len) }.to_vec()
+    }
+
     /// Page-locks it once `filled` proves that all of it was written.
     pub(crate) fn lock(self, driver: Arc<CudaDriver>, filled: InitProof) -> Result<PinnedHostBuf> {
         let (ptr, bytes) = (self.ram.ptr.as_ptr(), self.ram.layout.size());
