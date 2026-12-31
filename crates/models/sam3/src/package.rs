@@ -32,7 +32,7 @@ fn prepare_segment(input: &SegmentInput, ctx: &TypedPrepareCtx<'_>) -> ModelResu
             hints.stage_image(&picture_id(n), image)?;
         }
     }
-    hints.steps_hint = input.images.len() as u32;
+    hints.steps_hint = input.images.len();
     Ok(hints)
 }
 
