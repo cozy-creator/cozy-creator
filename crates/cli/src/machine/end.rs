@@ -566,7 +566,7 @@ fn classify_strassen_arg(raw: &str) -> Result<StrassenArg, Error> {
                 format!("refusing to push unrecognized or unsafe CUDA kernel sidecar `{name}`"),
             ));
         }
-        if matches!(name, "cozy-runtime" | "cozy-runtime.exe") {
+        if matches!(name, "gpu-worker" | "gpu-worker.exe") {
             return Err(Error::new(
                 Kind::Validation,
                 "standalone_runtime_retired",
@@ -598,7 +598,7 @@ fn classify_strassen_arg(raw: &str) -> Result<StrassenArg, Error> {
                 let Some(name) = entry.file_name().into_string().ok() else {
                     return false;
                 };
-                !matches!(name.as_str(), "cozy-runtime" | "cozy-runtime.exe")
+                !matches!(name.as_str(), "gpu-worker" | "gpu-worker.exe")
                     && !platform::release::is_strassen_sidecar_name(&name)
                     && platform::release::classify_strassen_file(&name, false).is_ok()
                     && entry.file_type().is_ok_and(|ft| ft.is_file() || ft.is_symlink())
@@ -826,8 +826,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
 
-        // Standalone `cozy-runtime` is explicitly refused (runtime ships inside `cozy` via --engine).
-        let runtime = dir.path().join("cozy-runtime");
+        // Standalone `gpu-worker` is explicitly refused (runtime ships inside `cozy` via --engine).
+        let runtime = dir.path().join("gpu-worker");
         std::fs::write(&runtime, b"bin").unwrap();
         assert_eq!(
             classify_strassen_arg(runtime.to_str().unwrap()).unwrap_err().code,

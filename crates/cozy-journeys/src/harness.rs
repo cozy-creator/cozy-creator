@@ -970,7 +970,7 @@ pub struct KernelPinDigest {
     pub sha256: String,
 }
 
-/// Kernel pin / ABI probe output parsed from `cozy __cozy_runtime --print-kernel-pins` or `--sidecar-abi-version`.
+/// Kernel pin / ABI probe output parsed from `cozy __gpu_worker --print-kernel-pins` or `--sidecar-abi-version`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KernelPinsProbe {
     pub schema_hash: Option<String>,
@@ -1126,7 +1126,7 @@ pub fn parse_kernel_pins_output(stdout: &str) -> KernelPinsProbe {
 /// Probe a local `cozy` executable for `SIDECAR_SCHEMA_HASH`, `KERNEL_INPUT_HASH`, and `SIDECAR_ABI_VERSION`.
 pub fn probe_executable_kernel_pins(cozy_bin: &Path) -> KernelPinsProbe {
     let mut probe = Command::new(cozy_bin)
-        .args(["__cozy_runtime", "--print-kernel-pins"])
+        .args(["__gpu_worker", "--print-kernel-pins"])
         .env_remove("COZY_HOME")
         .output()
         .ok()
@@ -1135,7 +1135,7 @@ pub fn probe_executable_kernel_pins(cozy_bin: &Path) -> KernelPinsProbe {
         .unwrap_or_default();
     if probe.abi_version.is_none()
         && let Ok(out) = Command::new(cozy_bin)
-            .args(["__cozy_runtime", "--sidecar-abi-version"])
+            .args(["__gpu_worker", "--sidecar-abi-version"])
             .env_remove("COZY_HOME")
             .output()
         && out.status.success()

@@ -2,7 +2,7 @@
 //! aliases via [`LlmArchSpec`], headless LM-head stripping, retained-layer detection, generic
 //! preprocessor/tokenizer loading), and block-layout extraction (`cr-445`, `cr-470`).
 //!
-//! Shared by [`crate::HostAuthorSession`], [`crate::WorkerLlmHost`], and `cozy-runtime`'s
+//! Shared by [`crate::HostAuthorSession`], [`crate::WorkerLlmHost`], and `gpu-worker`'s
 //! `NativeTeAdapter`. Contains **ZERO** Qwen or concrete model-crate imports — all architecture
 //! specifics are supplied via [`LlmArchSpec`] registered in [`LlmArchRegistry`].
 //!

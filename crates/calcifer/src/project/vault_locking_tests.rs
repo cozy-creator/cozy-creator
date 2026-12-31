@@ -2555,7 +2555,7 @@ async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_deta
     assert!(detached_mount.end().is_err(), "DetachedMount::end must refuse");
 }
 
-fn rental(name: &str, address: &str, server: &engine::in_process::SealedVaultWorkerServer, key: PathBuf) -> crate::store::MachineRow {
+fn rental(name: &str, address: &str, server: &runtime::in_process::SealedVaultWorkerServer, key: PathBuf) -> crate::store::MachineRow {
     crate::store::MachineRow {
         name: name.into(),
         kind: api::calcifer::MachineKind::Rental,
@@ -2639,7 +2639,7 @@ async fn a_machine_locks_a_project_once_this_computer_has_disconnected() {
     let key = MlDsa65Keypair::from_seed(&[0x5a; 32]).unwrap();
     crate::machines::write_key(&key_path, &key).unwrap();
     let there = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let server = runtime::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
     let way = Way::to(server.address()).await;
     let row = rental("rental-away", &way.address, &server, key_path);
     api.calcifer.store().put_machine(&row).unwrap();
@@ -2726,7 +2726,7 @@ async fn a_rental_out_of_reach_ends_the_run_of_a_locked_project() {
     let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5c; 32]).unwrap();
     crate::machines::write_key(&key_path, &key).unwrap();
     let there = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let server = runtime::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
     let way = Way::to(server.address()).await;
     let row = rental("rental-out", &way.address, &server, key_path);
     api.calcifer.store().put_machine(&row).unwrap();
@@ -2759,7 +2759,7 @@ async fn a_rental_out_of_reach_ends_the_run_of_a_locked_project() {
 /// A computer that was joined to this one.
 struct Desk {
     name: &'static str,
-    server: engine::in_process::SealedVaultWorkerServer,
+    server: runtime::in_process::SealedVaultWorkerServer,
     key: api::machine::capability::MlDsa65Keypair,
     there: tempfile::TempDir,
 }
@@ -2768,7 +2768,7 @@ impl Desk {
     async fn start(name: &'static str) -> Self {
         let there = tempfile::tempdir().unwrap();
         let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5d; 32]).unwrap();
-        let server = engine::in_process::SealedVaultWorkerServer::start_joined(there.path(), vec![key.verifying_key()]).await.unwrap();
+        let server = runtime::in_process::SealedVaultWorkerServer::start_joined(there.path(), vec![key.verifying_key()]).await.unwrap();
         Self { name, server, key, there }
     }
 
@@ -2811,7 +2811,7 @@ impl Desk {
 /// doesn't stay the same is followed as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rental_that_is_another_machine_gets_nothing() {
-    use engine::in_process::SealedVaultWorkerServer as Server;
+    use runtime::in_process::SealedVaultWorkerServer as Server;
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let api = make_api(temp.path());
@@ -2904,7 +2904,7 @@ async fn a_project_has_one_secret_of_its_own() {
 /// says why, until the secret can be read again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_without_its_key_sends_nothing_to_a_machine_that_keeps_projects() {
-    use engine::in_process::SealedVaultWorkerServer as Server;
+    use runtime::in_process::SealedVaultWorkerServer as Server;
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
@@ -2954,7 +2954,7 @@ async fn a_project_without_its_key_sends_nothing_to_a_machine_that_keeps_project
 /// machine, nor what was made there in the clear, and a copy of the project has another one. It closes as this computer goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rental_keeps_a_project_that_only_the_project_opens() {
-    use engine::in_process::SealedVaultWorkerServer as Server;
+    use runtime::in_process::SealedVaultWorkerServer as Server;
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
@@ -3042,7 +3042,7 @@ async fn a_rental_keeps_a_project_that_only_the_project_opens() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_belongs_to_no_project_is_no_locked_project() {
-    use engine::in_process::SealedVaultWorkerServer as Server;
+    use runtime::in_process::SealedVaultWorkerServer as Server;
     let _serial = VAULT_TEST_SERIAL.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
@@ -3371,7 +3371,7 @@ async fn a_list_that_failed_is_sent_again() {
     let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5b; 32]).unwrap();
     crate::machines::write_key(&key_path, &key).unwrap();
     let there = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let server = runtime::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
     let way = Way::to(server.address()).await;
     let row = rental("rental-lists", &way.address, &server, key_path);
     api.calcifer.store().put_machine(&row).unwrap();
@@ -3463,7 +3463,7 @@ async fn the_first_warm_run_adds_to_the_machines_warm_set() {
     let key = MlDsa65Keypair::from_seed(&[0x5b; 32]).unwrap();
     crate::machines::write_key(&key_path, &key).unwrap();
     let there = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let server = runtime::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
     let store = api.calcifer.maintenance_store();
     store.put_machine(&rental("rental-warm", server.address(), &server, key_path)).unwrap();
 
@@ -3515,7 +3515,7 @@ async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
     crate::machines::write_key(&key_path, &signing_key).unwrap();
 
     let server_dir = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(
+    let server = runtime::in_process::SealedVaultWorkerServer::start(
         server_dir.path(),
         vec![signing_key.verifying_key()],
     )
@@ -3759,7 +3759,7 @@ async fn adopted_session_rehydrates_remote_scope_sync_and_revokes_remote_on_lock
     crate::machines::write_key(&key_path, &signing_key).unwrap();
 
     let server_dir = tempfile::tempdir().unwrap();
-    let server = engine::in_process::SealedVaultWorkerServer::start(
+    let server = runtime::in_process::SealedVaultWorkerServer::start(
         server_dir.path(),
         vec![signing_key.verifying_key()],
     )

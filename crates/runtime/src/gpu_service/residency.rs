@@ -1,0 +1,417 @@
+//! Authoritative model residency reconciliation feeding `Event::ResidencyReport` into
+//! `Engine::NodeScheduler`, `StatusFrame::resident` projection, and host-RAM planning helpers.
+
+use super::*;
+use executor_api::{PhysicalGpuId, ResidencyTier, ResidentModel};
+
+/// Typed key for [`Pool::levels`]: a model `construction` resident on physical GPU envelope
+/// index `start`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct ConstructionLaneKey {
+    pub(super) construction: String,
+    pub(super) start: usize,
+}
+
+impl ConstructionLaneKey {
+    pub(super) fn new(construction: impl Into<String>, start: usize) -> Self {
+        Self {
+            construction: construction.into(),
+            start,
+        }
+    }
+}
+
+/// Per-construction residency record kept in [`Pool::levels`] for `StatusFrame::resident` and
+/// `levels()` reporting (`#4474`).
+pub(super) struct ResidentLevel {
+    pub(super) app: App,
+    pub(super) level: Level,
+    pub(super) owner: Birth,
+    pub(super) width: usize,
+    pub(super) manifests: Vec<String>,
+}
+
+impl Pool {
+    /// The highest residency level held for `plan` across all GPUs.
+    pub(super) fn level(&self, plan: &str) -> Option<Level> {
+        if self
+            .scheduler
+            .gpu_status_overlays()
+            .values()
+            .any(|ov| ov.warm_models.iter().any(|m| m == plan))
+        {
+            return Some(Level::Gpu);
+        }
+        self.levels
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.construction == plan)
+            .map(|(_, entry)| entry.level)
+            .max()
+    }
+
+    /// The highest level at which `plan`'s models are loaded, with or without its on-demand ones.
+    pub(super) fn level_of(&self, plan: &Plan) -> Option<Level> {
+        plan.names().iter().filter_map(|name| self.level(name)).max()
+    }
+
+    /// Whether any live GPU worker holds `plan`'s construction warm (`Level::Gpu` or `Level::Host`).
+    pub(crate) fn loaded(&self, plan: &Plan) -> bool {
+        self.level(&plan.construction)
+            .is_some_and(|lvl| lvl >= Level::Host)
+    }
+
+    /// Record a construction's active `Level::Gpu` residency in [`Pool::levels`] as an invocation
+    /// begins so [`Pool::resident`] includes active GPU runs (`#4474`).
+    pub(super) fn record_active_gpu_level(
+        &self,
+        ordinal: usize,
+        width: usize,
+        construction: &str,
+        app: App,
+        owner: Birth,
+        manifests: Vec<String>,
+    ) {
+        if width == 0 {
+            return;
+        }
+        self.levels.lock().unwrap().insert(
+            ConstructionLaneKey::new(construction, ordinal),
+            ResidentLevel {
+                app,
+                level: Level::Gpu,
+                owner,
+                width,
+                manifests,
+            },
+        );
+    }
+
+    /// Reconcile an authoritative [`executor_api::Frame::resident_models`] snapshot for one GPU
+    /// worker (`gpu_ordinal`, `gpu_id`, `worker_incarnation`) into [`Pool::levels`] AND push an
+    /// authoritative `Event::ResidencyReport` into [`NodeScheduler`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reconcile_resident_models(
+        &self,
+        gpu_ordinal: usize,
+        gpu_id: &PhysicalGpuId,
+        worker_incarnation: u64,
+        owner: &Birth,
+        fallback_app: &App,
+        loaded: &mut BTreeMap<String, Level>,
+        loaded_apps: &BTreeMap<String, App>,
+        loaded_manifests: &BTreeMap<String, Vec<String>>,
+        snapshot: &[ResidentModel],
+    ) {
+        let tier_rank = |t: ResidencyTier| -> u8 {
+            match t {
+                ResidencyTier::Cold => 0,
+                ResidencyTier::Ram => 1,
+                ResidencyTier::Gpu => 2,
+            }
+        };
+
+        let mut by_construction: BTreeMap<String, (ResidencyTier, bool)> = BTreeMap::new();
+        for item in snapshot {
+            if item.construction.is_empty() {
+                continue;
+            }
+            match by_construction.get(&item.construction) {
+                Some((existing_tier, _)) if tier_rank(*existing_tier) > tier_rank(item.tier) => {}
+                _ => {
+                    by_construction
+                        .insert(item.construction.clone(), (item.tier, item.needs_load));
+                }
+            }
+        }
+
+        let mut levels = self.levels.lock().unwrap();
+        let existing_constructions: Vec<String> = loaded.keys().cloned().collect();
+        for c in &existing_constructions {
+            let entry_key = ConstructionLaneKey::new(c, gpu_ordinal);
+            match by_construction.get(c) {
+                Some((ResidencyTier::Gpu, _)) => {
+                    loaded.insert(c.clone(), Level::Gpu);
+                    let app = loaded_apps
+                        .get(c)
+                        .cloned()
+                        .unwrap_or_else(|| fallback_app.clone());
+                    let manifests = loaded_manifests.get(c).cloned().unwrap_or_default();
+                    levels.insert(
+                        entry_key,
+                        ResidentLevel {
+                            app,
+                            level: Level::Gpu,
+                            owner: owner.clone(),
+                            width: 1,
+                            manifests,
+                        },
+                    );
+                }
+                Some((ResidencyTier::Ram, needs_load)) => {
+                    if *needs_load {
+                        loaded.remove(c);
+                    } else {
+                        loaded.insert(c.clone(), Level::Host);
+                    }
+                    let app = loaded_apps
+                        .get(c)
+                        .cloned()
+                        .unwrap_or_else(|| fallback_app.clone());
+                    let manifests = loaded_manifests.get(c).cloned().unwrap_or_default();
+                    levels.insert(
+                        entry_key,
+                        ResidentLevel {
+                            app,
+                            level: Level::Host,
+                            owner: owner.clone(),
+                            width: 1,
+                            manifests,
+                        },
+                    );
+                }
+                Some((ResidencyTier::Cold, needs_load)) => {
+                    if *needs_load {
+                        loaded.remove(c);
+                    } else {
+                        loaded.insert(c.clone(), Level::Imported);
+                    }
+                    if levels.get(&entry_key).is_some_and(|e| e.owner == *owner) {
+                        levels.remove(&entry_key);
+                    }
+                }
+                None => {
+                    loaded.remove(c);
+                    if levels.get(&entry_key).is_some_and(|e| e.owner == *owner) {
+                        levels.remove(&entry_key);
+                    }
+                }
+            }
+        }
+
+        // Drop ghost entries owned by this birth on `gpu_ordinal`.
+        levels.retain(|key, entry| {
+            if entry.owner != *owner || key.start != gpu_ordinal {
+                return true;
+            }
+            matches!(
+                by_construction.get(&key.construction),
+                Some((ResidencyTier::Gpu | ResidencyTier::Ram, _))
+            )
+        });
+        drop(levels);
+        for c in &existing_constructions {
+            match by_construction.get(c) {
+                Some((ResidencyTier::Gpu | ResidencyTier::Ram, _)) => {
+                    self.ensure_resident_vram(gpu_ordinal, None, c, 0);
+                }
+                _ => self.remove_resident_vram_on(gpu_ordinal, None, c),
+            }
+        }
+        for model in snapshot {
+            if let Some(bytes) = model.vram_bytes {
+                self.resident_vram_is(gpu_ordinal, &model.construction, bytes);
+            }
+        }
+
+        for model in snapshot {
+            self.resident_session_is(gpu_ordinal, &model.construction, model.session);
+        }
+
+        // Update warm-model identity alone without fabricating or clobbering real VRAM/host
+        // telemetry reported by permanent workers (`B4b`).
+        let warm_models: Vec<String> = snapshot
+            .iter()
+            .filter(|m| m.tier == ResidencyTier::Gpu && !m.construction.is_empty())
+            .map(|m| m.construction.clone())
+            .collect();
+        self.scheduler
+            .update_warm_models(gpu_id.clone(), worker_incarnation.max(1), warm_models);
+    }
+
+    /// Each live GPU's resident models (active and idle), grouped by `(gpus, level)` for
+    /// `StatusFrame::resident` (`#4474`).
+    pub(crate) fn resident(&self) -> Vec<crate::api::v1::Resident> {
+        let levels = self.levels.lock().unwrap();
+        let mut grouped: BTreeMap<(Vec<u32>, Level), std::collections::BTreeSet<String>> =
+            BTreeMap::new();
+        for (key, entry) in levels.iter() {
+            if entry.level < Level::Host || entry.manifests.is_empty() {
+                continue;
+            }
+            let width = entry.width.max(1);
+            let gpus: Vec<u32> = (key.start..key.start + width)
+                .filter(|&device| device < self.devices.len())
+                .map(|device| self.index(device))
+                .collect();
+            let slot = grouped.entry((gpus, entry.level)).or_default();
+            for manifest in &entry.manifests {
+                slot.insert(manifest.clone());
+            }
+        }
+        grouped
+            .into_iter()
+            .filter(|(_, manifests)| !manifests.is_empty())
+            .map(|((gpus, level), manifests)| crate::api::v1::Resident {
+                checkpoints: manifests.into_iter().collect(),
+                gpus,
+                level: level.name().into(),
+            })
+            .collect()
+    }
+
+    /// Minimum working host-RAM overhead (2 GiB) reserved on top of a job's weight bytes for
+    /// staging and runtime heap (`MG-1`, D2).
+    const MIN_HOST_OVERHEAD_BYTES: u64 = 2 * (1 << 30);
+
+    /// Maximum optional per-rank host-RAM credit ceiling (bytes) for a Strassen (`gpu-worker`)
+    /// job (`Invoke.host_ram_credit_bytes`). Workers may cache evictable pinned host weights up
+    /// to this ceiling when uncontended and trim back toward their committed floor under sharing.
+    pub(super) fn plan_strassen_host_ram_credit_bytes(&self, plan: &Plan) -> u64 {
+        let total_budget = self.host_budget().total_budget_bytes();
+        if total_budget == 0 {
+            return 0;
+        }
+        let degree = plan.degree as u64;
+        if degree == 0 {
+            let weights = plan_gpu_bytes(plan);
+            if weights == 0 {
+                return 0;
+            }
+            let overhead = (weights / 4).max(Self::MIN_HOST_OVERHEAD_BYTES);
+            return weights.saturating_add(overhead).min(total_budget);
+        }
+        let total_gpus = self.devices.len().max(1) as u64;
+        if degree >= total_gpus {
+            return total_budget / degree.max(1);
+        }
+        let weights = plan_gpu_bytes(plan);
+        if weights > 0 {
+            let overhead = (weights / 4).max(Self::MIN_HOST_OVERHEAD_BYTES);
+            weights.saturating_add(overhead).min(total_budget / degree.max(1))
+        } else {
+            total_budget / total_gpus
+        }
+    }
+
+    /// Committed (non-reclaimable) per-rank host-RAM floor (bytes) for a Strassen job (`B1`).
+    /// Separates real working/resume reservation from the full-width optional cache credit
+    /// (`plan_strassen_host_ram_credit_bytes`) so a full-width gang leaves reclaimable headroom.
+    pub(super) fn plan_strassen_host_ram_bytes(&self, plan: &Plan) -> u64 {
+        let max_credit = self.plan_strassen_host_ram_credit_bytes(plan);
+        if max_credit == 0 || plan.degree == 0 {
+            return max_credit;
+        }
+        let weights = plan_gpu_bytes(plan);
+        let floor = if weights > 0 {
+            (weights / 4).clamp(512 << 20, Self::MIN_HOST_OVERHEAD_BYTES)
+        } else {
+            Self::MIN_HOST_OVERHEAD_BYTES
+        };
+        floor.min(max_credit / 2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_pool(devices: &str) -> (tempfile::TempDir, Arc<Pool>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": devices }))
+            .expect("gpu config");
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
+        (dir, pool)
+    }
+
+    #[test]
+    fn reconcile_resident_models_updates_levels_status_and_scheduler_overlays() {
+        let (_dir, pool) = test_pool("0,1");
+        let gpu0 = pool.gpu_physical_ids()[0].clone();
+        let owner = Birth {
+            pid: 4242,
+            boot_id: "test".into(),
+            start_ticks: 1,
+        };
+        let app = ("gen-1".into(), "demo:app".into());
+        let mut loaded = BTreeMap::from([
+            ("model-a".to_owned(), Level::Gpu),
+            ("model-b".to_owned(), Level::Gpu),
+            ("model-c".to_owned(), Level::Gpu),
+        ]);
+        let loaded_apps = BTreeMap::new();
+        let loaded_manifests = BTreeMap::from([
+            ("model-a".to_owned(), vec!["sha256:a".to_owned()]),
+            ("model-b".to_owned(), vec!["sha256:b".to_owned()]),
+            ("model-c".to_owned(), vec!["sha256:c".to_owned()]),
+        ]);
+
+        pool.note_resident_vram(0, None, "model-b", 22 << 30);
+        let snapshot = vec![
+            ResidentModel {
+                construction: "model-b".into(),
+                gpu: 0,
+                tier: ResidencyTier::Gpu,
+                vram_bytes: Some(12 << 30),
+                ..Default::default()
+            },
+            ResidentModel {
+                construction: "model-a".into(),
+                gpu: 0,
+                tier: ResidencyTier::Ram,
+                ..Default::default()
+            },
+            ResidentModel {
+                construction: "model-c".into(),
+                gpu: 0,
+                tier: ResidencyTier::Cold,
+                ..Default::default()
+            },
+        ];
+
+        pool.reconcile_resident_models(
+            0,
+            &gpu0,
+            1,
+            &owner,
+            &app,
+            &mut loaded,
+            &loaded_apps,
+            &loaded_manifests,
+            &snapshot,
+        );
+
+        assert_eq!(loaded.get("model-b"), Some(&Level::Gpu));
+        assert_eq!(loaded.get("model-a"), Some(&Level::Host));
+        assert_eq!(loaded.get("model-c"), Some(&Level::Imported));
+        let held = pool.resident_accounting.lock().unwrap().get(&ConstructionLaneKey::new("model-b", 0)).map(|held| held.vram_bytes);
+        assert_eq!(held, Some(12 << 30), "it gave room to another model since it ran");
+
+        let res = pool.resident();
+        assert!(res.iter().any(|r| r.level == "gpu" && r.checkpoints.contains(&"sha256:b".to_owned())));
+        assert!(res.iter().any(|r| r.level == "host" && r.checkpoints.contains(&"sha256:a".to_owned())));
+        assert!(!res.iter().any(|r| r.checkpoints.contains(&"sha256:c".to_owned())));
+
+        // Verify Event::ResidencyReport reached NodeScheduler's live overlays.
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if pool
+                .gpu_status_overlays()
+                .get(&gpu0)
+                .is_some_and(|o| o.warm_models == vec!["model-b".to_owned()])
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            pool.gpu_status_overlays()
+                .get(&gpu0)
+                .map(|o| o.warm_models.clone()),
+            Some(vec!["model-b".to_owned()])
+        );
+        pool.stop().expect("stop pool");
+    }
+}

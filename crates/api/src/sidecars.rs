@@ -526,7 +526,7 @@ pub fn resolve_dirs(home: &Home, installed_exe: Option<&Path>) -> io::Result<Sid
 /// Strips `+...` build metadata (`0.29.0-dev+g<sha>` -> `0.29.0-dev`), and maps rolling RC
 /// SemVer prereleases (`0.29.0-rc.<N>+g<sha>` -> `0.29.0-dev`) onto the workspace's `-dev`
 /// sidecar directory so co-installed GPU kernels match `env!("CARGO_PKG_VERSION")` across
-/// `strassen-kernels`, `cozy-runtime`, `engine`, and `api` without duplicating kernel blobs per RC.
+/// `strassen-kernels`, `gpu-worker`, `runtime`, and `api` without duplicating kernel blobs per RC.
 pub fn sidecar_dir_version(version: &str) -> std::borrow::Cow<'_, str> {
     let pkg_version = version.split('+').next().unwrap_or(version);
     if crate::prerelease::is_rc_prerelease(pkg_version)
@@ -699,7 +699,7 @@ pub fn missing_cuda_runtime(dirs: &SidecarDirs, target: &str) -> Vec<String> {
 
 /// Checks whether all required native sidecars for `(target, backend)` are installed.
 ///
-/// The Strassen runtime is embedded inside `cozy` (`cozy __cozy_runtime`, `cl-1359`), so only
+/// The Strassen runtime is embedded inside `cozy` (`cozy __gpu_worker`, `cl-1359`), so only
 /// native GPU sidecars (Cozy's package of NVIDIA's libraries, or Apple `.metallib`, and the
 /// matching per-SM CUDA kernel library) are required.
 pub fn check_completeness_with(
@@ -895,7 +895,7 @@ mod tests {
             let sm89 = GpuBackend::Cuda(vec!["sm89".into()]);
             let empty = check_completeness_with(&dirs, target, &sm89);
             assert!(!empty.is_complete(), "{target}");
-            assert!(!empty.missing_runtime_items.contains(&"cozy-runtime".into()), "{target}");
+            assert!(!empty.missing_runtime_items.contains(&"gpu-worker".into()), "{target}");
             assert!(!empty.missing_runtime_items.contains(&"libvarena.so".into()), "{target}");
             assert!(empty.missing_runtime_items.contains(&"libcudnn.so.9".into()), "{target}");
             assert_eq!(empty.missing_sm_arches, vec!["sm89".to_owned()], "{target}");

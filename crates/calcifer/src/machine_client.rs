@@ -2733,14 +2733,14 @@ pub(crate) mod tests {
         let scratch_a = Arc::new(project_vault::wrap::ScratchVaultSecret::from_bytes([0x61; 32]));
         let scratch_b = Arc::new(project_vault::wrap::ScratchVaultSecret::from_bytes([0x62; 32]));
 
-        let server_1 = engine::in_process::SealedVaultWorkerServer::start(
+        let server_1 = runtime::in_process::SealedVaultWorkerServer::start(
             dir_1.path(),
             vec![key_a.verifying_key(), key_b.verifying_key()],
         )
         .await
         .expect("start real sealed-vault Engine HTTP server 1");
 
-        let server_2 = engine::in_process::SealedVaultWorkerServer::start(
+        let server_2 = runtime::in_process::SealedVaultWorkerServer::start(
             dir_2.path(),
             vec![key_a.verifying_key(), key_b.verifying_key()],
         )

@@ -36,7 +36,7 @@ says 1-install.txt 'cozy open'; check "the installer says what comes next" $?
 cozy doctor > "$OUT/3-doctor.txt" 2>&1; check "doctor finds nothing wrong" $? "$OUT/3-doctor.txt"
 
 # Every file for a GPU that this Cozy names for this system, as anybody can fetch it, and for a published release from that release.
-cozy __cozy_runtime --print-kernel-pins > "$OUT/kernels.json" 2> "$OUT/kernels.txt"
+cozy __gpu_worker --print-kernel-pins > "$OUT/kernels.json" 2> "$OUT/kernels.txt"
 "$py" - "$OUT/kernels.json" "$release" >> "$OUT/kernels.txt" 2>&1 <<'PY'
 import hashlib, json, platform, sys, urllib.request
 here = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}[platform.system()]

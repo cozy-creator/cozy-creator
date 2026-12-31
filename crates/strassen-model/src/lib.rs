@@ -3,7 +3,7 @@
 //! Architecture invariants (`cr-402`, `cr-419`, `cr-420`, `Owner decision 2026-12-22`):
 //! - Strictly `#![forbid(unsafe_code)]` and `#![deny(unreachable_pub)]`.
 //! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-media`, `varena`, `serde`,
-//!   `serde_json`, and `thiserror` — **ZERO `cozy-runtime`, `strassen-components`, or
+//!   `serde_json`, and `thiserror` — **ZERO `gpu-worker`, `strassen-components`, or
 //!   model-crate dependency!**
 //! - Exposes declarative [`TypedEntrypointPackage`], [`child_call`], [`HostAuthorSession`],
 //!   [`InvocationEnv`], [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`].
@@ -213,7 +213,7 @@ mod tests {
         id: "_/dummy-standalone",
         aliases: &["dummy-standalone"],
         title: "Dummy Standalone Entrypoint Package",
-        summary: "Proves #[entrypoint] + TypedEntrypointPackage executes with ZERO cozy-runtime dependency",
+        summary: "Proves #[entrypoint] + TypedEntrypointPackage executes with ZERO gpu-worker dependency",
         runtime: RuntimeKind::Strassen,
         family: "dummy-standalone",
         application: "dummy:app",

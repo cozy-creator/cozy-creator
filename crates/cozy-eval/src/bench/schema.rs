@@ -1223,13 +1223,13 @@ impl KernelTelemetry {
                 }
             }
 
-            // Parse `observations` emitted by Strassen/cozy-runtime (`attention.selected`,
+            // Parse `observations` emitted by Strassen/gpu-worker (`attention.selected`,
             // `attention.fallback`, `gemm.selected`, `kernel.step_graph`, `kernel.varena`).
             if let Some(obs_arr) = src.get("observations").and_then(Value::as_array) {
                 ingest_observations_array(obs_arr, &mut tel);
             }
 
-            // Parse `execution.gpus[].attention.kernels[]` emitted by cozy-runtime frames.
+            // Parse `execution.gpus[].attention.kernels[]` emitted by gpu-worker frames.
             if let Some(gpus) = src.get("gpus").and_then(Value::as_array) {
                 for gpu in gpus {
                     if let Some(kernels) = gpu
@@ -1275,7 +1275,7 @@ impl KernelTelemetry {
                 }
             }
 
-            // Parse `residency.{notes, graphs}` emitted by cozy-runtime frames.
+            // Parse `residency.{notes, graphs}` emitted by gpu-worker frames.
             if let Some(res) = src.get("residency").and_then(Value::as_object) {
                 if tel.varena.is_empty()
                     && let Some(notes) = res.get("notes").and_then(Value::as_object)

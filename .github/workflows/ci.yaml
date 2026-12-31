@@ -206,7 +206,7 @@ jobs:
             # All that no other shard names, so that a new package is never left out.
             packages: >-
               --workspace --exclude strassen --exclude strassen-components --exclude strassen-media
-              --exclude strassen-model --exclude cozy-eval --exclude calcifer --exclude cozy-runtime
+              --exclude strassen-model --exclude cozy-eval --exclude calcifer --exclude gpu-worker
               --exclude birefnet --exclude flux-3-klein --exclude prompt-enhancer --exclude qwen-image-2
               --exclude qwen-lm --exclude minimax-h3 --exclude relayvsr --exclude seedvr2
           - shard: strassen
@@ -225,8 +225,8 @@ jobs:
               -p calcifer
           - shard: runtime-image
             description: image & utility model crates
-            lib_only_label: cozy-runtime
-            lib_only_packages: "-p cozy-runtime"
+            lib_only_label: gpu-worker
+            lib_only_packages: "-p gpu-worker"
             packages: >-
               -p birefnet -p flux-3-klein -p prompt-enhancer -p qwen-image-2 -p qwen-lm -p minimax-h3
               -p relayvsr -p seedvr2
@@ -289,7 +289,7 @@ jobs:
               exit 1
             }
           done
-      - name: Run cozy-runtime Linux+CUDA feature unit tests (cc/mock VMM only, no nvcc/GPU)
+      - name: Run gpu-worker Linux+CUDA feature unit tests (cc/mock VMM only, no nvcc/GPU)
         if: matrix.shard == 'runtime-image'
         run: |
           set -euo pipefail
@@ -298,11 +298,11 @@ jobs:
             "server::tests::hello_reports_real_on_disk_sidecar_sha256_and_tracks_modifications"
             "gpu_residency::tests::cuda_manager_local_headroom_and_reclaim_error_propagation"
           )
-          out=$(cargo test --locked -p cozy-runtime --features cuda --lib -- --exact "${tests[@]}")
+          out=$(cargo test --locked -p gpu-worker --features cuda --lib -- --exact "${tests[@]}")
           printf '%s\n' "$out"
           for t in "${tests[@]}"; do
             grep -Fq "test ${t} ... ok" <<< "$out" || {
-              echo "::error::expected CUDA-gated cozy-runtime unit test did not execute: ${t}"
+              echo "::error::expected CUDA-gated gpu-worker unit test did not execute: ${t}"
               exit 1
             }
           done

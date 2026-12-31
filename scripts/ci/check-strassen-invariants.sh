@@ -148,7 +148,7 @@ fi
 # 6. A call writes in its own folder (`resolve_work_dir`), which goes with it: no shared temporary folder in what runs one, outside tests.
 shared_temp="$(
   git ls-files --cached --others --exclude-standard -- crates/strassen/src crates/strassen-{model,media,components}/src \
-    crates/{cozy-runtime,cozy-wasm-host}/src 'crates/models/*/src' 'crates/workflows/*/src' \
+    crates/{gpu-worker,cozy-wasm-host}/src 'crates/models/*/src' 'crates/workflows/*/src' \
     | grep -E '\.rs$' | grep -vE '(^|/)tests?(/|\.rs$|_)|_tests?\.rs$' | while IFS= read -r file; do
       awk -v file="$file" 'marked && /^[[:space:]]*(pub(\([a-z]+\))? )?mod / { exit } # its tests
         { marked = /^[[:space:]]*#\[cfg\((all\()?test/ || (marked && /^[[:space:]]*(#\[|\/\/)/) }

@@ -384,7 +384,7 @@ The shared local store is internal. Its default root is `~/.cache/tensorfs`; `Co
 share immutable objects and coordinated records. Admission hashes bytes before installing them by rename; a download
 cut or killed resumes from the bytes it left, which the object's digest still judges; ordinary opens check lengths. Saved local roots are retained separately from evictable download-cache entries; deleting a header file only removes that handle. Explicit verification rehashes on demand. TensorFS is a library and has no daemon.
 
-Engine (`StoreWriter`) owns local store writes, downloads, and durable read-only worker leases; native Rust `cozy-runtime`
+Engine (`StoreWriter`) owns local store writes, downloads, and durable read-only worker leases; native Rust `gpu-worker`
 executors open verified checkpoints read-only and manage GPU residency through `varena::GpuMemoryManager`.
 
 The [Rust API guide](docs/rust-api.md) and [type declarations](docs/rust-api-types.md) summarize the public calls.

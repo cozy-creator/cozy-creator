@@ -2,7 +2,7 @@
 //! plan compilation helpers (`compile_plan_for*`), and typed slice encoding helpers
 //! (`strassen::author::pipeline`).
 //!
-//! Strictly `#![forbid(unsafe_code)]`, zero `cozy-runtime` / `varena` / `cuda_ffi` exposure.
+//! Strictly `#![forbid(unsafe_code)]`, zero `gpu-worker` / `varena` / `cuda_ffi` exposure.
 
 #![forbid(unsafe_code)]
 
@@ -222,7 +222,7 @@ pub struct ComputeOutcome {
     pub cache_hit: bool,
 }
 
-/// Host execution boundary isolating models from `cozy-runtime`, `varena`, graph capture, and
+/// Host execution boundary isolating models from `gpu-worker`, `varena`, graph capture, and
 /// `cuda_ffi` (`08-execution.md`: single-machine first, with clean seam for Phase 2 remote placement).
 pub trait ComputeHost {
     /// Active request metadata, budget ceiling, and cancellation token.

@@ -1,0 +1,376 @@
+//! The `cozy` binary this machine runs from (design §5). `cozy update` renames a new binary over
+//! the launch path and keeps the one it replaces beside it as `.cozy-previous`; an UPDATE run then
+//! activates it: the service drains and exits `EXEC_EXIT`, and the stable parent execs the launch
+//! path with the same arguments. A binary that never proves readiness is renamed back. Windows
+//! has no exec: its stable parent starts each service from the launch path, so the next service
+//! is the activated (or restored) binary.
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+/// The service's exit status asking its parent to exec the binary at the launch path.
+pub(crate) const EXEC_EXIT: i32 = 76;
+
+/// Where this process was started from, and that file's identity then (`platform::exe`).
+pub(crate) use platform::exe::{Launch, launch};
+
+/// The binary a rollback restores, beside the launch path: the one `cozy update` replaced, or the
+/// image this machine ran when something else replaced it (`keep_running`).
+pub(crate) fn previous(launch: &Path) -> PathBuf {
+    launch.with_file_name(".cozy-previous")
+}
+
+/// Writes this running image at `previous`, whole or not at all. Linux reads it through
+/// `/proc/self/exe` even once its file left the launch path.
+pub(crate) fn keep_running(previous: &Path) -> io::Result<()> {
+    let temp = previous.with_file_name(".cozy-keep");
+    std::fs::copy(platform::exe::running()?, &temp)?;
+    std::fs::rename(&temp, previous).inspect_err(|_| drop(std::fs::remove_file(&temp)))
+}
+
+/// The release a dev binary (`cozy machine update --engine <path>`) first replaced, beside the launch path.
+pub(crate) fn release(launch: &Path) -> PathBuf {
+    launch.with_file_name(".cozy-release")
+}
+
+/// Keeps the binary at the launch path for a rollback, and as the release when a dev binary
+/// first replaces it.
+pub(crate) fn keep(launch: &Path, release: bool) -> io::Result<()> {
+    let copies = [Some(previous(launch)), release.then(|| self::release(launch))];
+    for copy in copies.into_iter().flatten() {
+        match std::fs::remove_file(&copy) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        std::fs::hard_link(launch, &copy).or_else(|_| std::fs::copy(launch, &copy).map(drop))?;
+    }
+    Ok(())
+}
+
+/// Puts `staged` at the launch path, by the path and never `current_exe`, which names
+/// `<path> (deleted)` once something replaced the launch path.
+pub(crate) fn swap(launch: &Path, staged: &Path) -> io::Result<()> {
+    platform::durable::place_program(launch, staged)
+}
+
+/// The release `path` says it is, once this machine can run it: its header's OS and arch are
+/// this machine's, its loader finds the glibc it needs, and it answers `--version`. Err names
+/// the mismatch.
+pub(crate) fn check(path: &Path) -> Result<String, String> {
+    check_native_header(path)?;
+    version(path).map_err(|e| match glibc_needed(path) {
+        Some((need, have)) => format!("requires glibc {need}, but this machine only has {have}"),
+        None => format!("failed --version check: {e}"),
+    })
+}
+
+/// Verifies that `path` is a native executable or shared library matching this machine's OS/arch
+/// (checked before `drain()` holds admission).
+pub(crate) fn check_native_header(path: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let mut head = vec![0u8; 512];
+    let n = std::fs::File::open(path)
+        .and_then(|mut file| file.read(&mut head))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let here = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+    match built_for(&head[..n]) {
+        None => return Err("not a valid executable or shared library for this platform (unrecognized binary header)".into()),
+        Some(built) if built != here => return Err(format!("built for {built}, but this machine is {here}")),
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+/// Verifies that `path` has a valid Apple Metal shader library (`MTLB`) header.
+pub(crate) fn check_metallib_header(path: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let mut head = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if &head != b"MTLB" {
+        return Err("not an Apple Metal shader library: missing MTLB header".into());
+    }
+    Ok(())
+}
+
+/// Verifies a staged Strassen executable before drain:
+/// host OS/arch + glibc compatibility, then `<staged> --version` supervised on OS liveness
+/// evidence via [`platform::liveness::supervise_progressing`] (cl-1376: never a magic 5/20 s clock).
+/// `lib_dirs` are prepended to the dynamic loader path so single-binary updates can resolve
+/// already-installed sibling libraries.
+pub(crate) fn check_strassen_executable(path: &Path, lib_dirs: &[&Path]) -> Result<String, String> {
+    check_native_header(path)?;
+    probe_command_progressing(path, &[std::ffi::OsStr::new("--version")], lib_dirs).map_err(|e| {
+        match glibc_needed(path) {
+            Some((need, have)) => format!("requires glibc {need}, but this machine only has {have}"),
+            None => format!("{} failed --version check: {e}", path.display()),
+        }
+    })
+}
+
+/// Verifies a per-SM CUDA kernel sidecar (`libstrassen_kernels_sm*.so` /
+/// `strassen_kernels_sm*.dll`) using the specified `cozy` executable's crash-isolated
+/// `__gpu_worker --check-sidecar-abi <path>` probe with `lib_dirs` on the loader search path.
+///
+/// Fails closed if `kernel_table()` is missing, if `abi_version != SIDECAR_ABI_VERSION`, if
+/// `struct_size` mismatches `size_of::<RawKernelTable>()`, if `schema_hash != SIDECAR_SCHEMA_HASH`,
+/// if the library cannot be loaded, or if the probe stalls.
+pub(crate) fn check_strassen_sidecar_abi_with_exe(
+    cozy_exe: &Path,
+    path: &Path,
+    lib_dirs: &[&Path],
+) -> Result<(), String> {
+    probe_command_progressing(
+        cozy_exe,
+        &[
+            std::ffi::OsStr::new(crate::native_executor::RUNTIME_SUBCOMMAND),
+            std::ffi::OsStr::new("--check-sidecar-abi"),
+            path.as_os_str(),
+        ],
+        lib_dirs,
+    )
+    .map(drop)
+    .map_err(|e| format!("sidecar ABI check failed for {}: {e}", path.display()))
+}
+
+/// Probes a per-SM CUDA kernel sidecar via `<current_cozy> __gpu_worker --check-sidecar-abi`
+/// and returns its runtime-verified `schema_hash` (`0x...`) from stdout.
+pub(crate) fn probe_strassen_sidecar_schema_hash(
+    path: &Path,
+    lib_dirs: &[&Path],
+) -> Result<Option<String>, String> {
+    let exe = platform::exe::running()
+        .or_else(|_| std::env::current_exe())
+        .map_err(|e| format!("cannot locate current cozy executable for ABI probe: {e}"))?;
+    let out = probe_command_progressing(
+        &exe,
+        &[
+            std::ffi::OsStr::new(crate::native_executor::RUNTIME_SUBCOMMAND),
+            std::ffi::OsStr::new("--check-sidecar-abi"),
+            path.as_os_str(),
+        ],
+        lib_dirs,
+    )
+    .map_err(|e| format!("sidecar ABI check failed for {}: {e}", path.display()))?;
+    Ok(out
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("schema_hash="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned))
+}
+
+/// Verifies a staged per-SM CUDA kernel sidecar (`libstrassen_kernels_sm*.so` /
+/// `strassen_kernels_sm*.dll`) against `abi_version`, `struct_size`, and `SIDECAR_SCHEMA_HASH`
+/// using the current multi-call `cozy` executable.
+pub(crate) fn check_strassen_sidecar_abi(path: &Path, lib_dirs: &[&Path]) -> Result<(), String> {
+    let exe = platform::exe::running()
+        .or_else(|_| std::env::current_exe())
+        .map_err(|e| format!("cannot locate current cozy executable for ABI probe: {e}"))?;
+    check_strassen_sidecar_abi_with_exe(&exe, path, lib_dirs)
+}
+
+/// Queries the compiled-in content-addressed kernel sidecar pins carried by `cozy_exe` via
+/// `<cozy_exe> __gpu_worker --print-kernel-pins` (`cr-404`).
+pub(crate) fn probe_cozy_kernel_pins(
+    cozy_exe: &Path,
+) -> Result<strassen_kernels::pins::KernelPinsReport, String> {
+    let out = probe_command_progressing(
+        cozy_exe,
+        &[
+            std::ffi::OsStr::new(crate::native_executor::RUNTIME_SUBCOMMAND),
+            std::ffi::OsStr::new("--print-kernel-pins"),
+        ],
+        &[],
+    )
+    .map_err(|e| {
+        format!(
+            "failed to query kernel pins from {}: {e}",
+            cozy_exe.display()
+        )
+    })?;
+    serde_json::from_str(&out).map_err(|e| {
+        format!(
+            "invalid kernel pins JSON from {}: {e}",
+            cozy_exe.display()
+        )
+    })
+}
+
+fn probe_command_progressing(
+    path: &Path,
+    args: &[&std::ffi::OsStr],
+    lib_dirs: &[&Path],
+) -> io::Result<String> {
+    use std::io::Read as _;
+    let mut cmd = Command::new(path);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !lib_dirs.is_empty() {
+        #[cfg(target_os = "linux")]
+        let var = "LD_LIBRARY_PATH";
+        #[cfg(target_os = "macos")]
+        let var = "DYLD_LIBRARY_PATH";
+        #[cfg(windows)]
+        let var = "PATH";
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let var = "LD_LIBRARY_PATH";
+
+        let mut paths: Vec<PathBuf> = lib_dirs.iter().map(|p| (*p).to_path_buf()).collect();
+        if let Some(existing) = std::env::var_os(var) {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env(var, joined);
+        }
+    }
+    let mut child = platform::process::spawn_staged_command(&mut cmd)?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let (status, stdout, stderr) = std::thread::scope(|scope| -> io::Result<_> {
+        let out_t = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_t = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let status = match platform::liveness::supervise_progressing(
+            &mut child,
+            None,
+            None,
+            platform::liveness::DEFAULT_FLOOR,
+        )? {
+            platform::liveness::Supervised::Exited(status) => status,
+            platform::liveness::Supervised::Stalled(report) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("probe stalled ({})", report.summary()),
+                ));
+            }
+            platform::liveness::Supervised::Canceled => {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "probe canceled"));
+            }
+        };
+        Ok((
+            status,
+            out_t.join().unwrap_or_default(),
+            err_t.join().unwrap_or_default(),
+        ))
+    })?;
+    let out_text = String::from_utf8_lossy(&stdout);
+    let first_line = out_text.lines().next().map(str::trim).unwrap_or_default();
+    if status.success() && !first_line.is_empty() {
+        return Ok(first_line.to_owned());
+    }
+    let err_text = String::from_utf8_lossy(&stderr);
+    Err(io::Error::other(format!(
+        "exited {} (stdout={:?}, stderr={:?})",
+        status,
+        out_text.trim(),
+        err_text.trim()
+    )))
+}
+
+/// `<os> <arch>` from an executable's header, as `std::env::consts` spells them.
+fn built_for(head: &[u8]) -> Option<String> {
+    let u16le = |at: usize| head.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32le = |at: usize| head.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (os, arch) = if head.starts_with(b"\x7fELF") {
+        ("linux", u32::from(u16le(18)?))
+    } else if head.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        ("macos", u32le(4)?)
+    } else if head.starts_with(b"MZ") {
+        ("windows", u32::from(u16le(u32le(0x3c)? as usize + 4)?))
+    } else {
+        return None;
+    };
+    let arch = match (os, arch) {
+        ("linux", 0x3e) | ("macos", 0x0100_0007) | ("windows", 0x8664) => "x86_64".into(),
+        ("linux", 0xb7) | ("macos", 0x0100_000c) | ("windows", 0xaa64) => "aarch64".into(),
+        (_, other) => format!("machine type {other:#x}"),
+    };
+    Some(format!("{os} {arch}"))
+}
+
+/// The newest glibc `path` asks for and this machine's, when this machine's is older.
+/// Used only as a post-failure diagnostic hint; bounded so huge shared libraries are never slurped
+/// whole into RAM.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn glibc_needed(path: &Path) -> Option<(String, String)> {
+    use std::io::Read as _;
+    const MAX_GLIBC_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+    let parse = |text: &[u8]| -> Option<(u32, u32)> {
+        let text = std::str::from_utf8(text).ok()?;
+        let (major, minor) = text.split_once('.')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    };
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_GLIBC_SCAN_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let need = bytes
+        .windows(6)
+        .enumerate()
+        .filter(|(_, window)| *window == b"GLIBC_")
+        .filter_map(|(at, _)| {
+            let tail = &bytes[at + 6..];
+            let end = tail.iter().position(|b| !(b.is_ascii_digit() || *b == b'.')).unwrap_or(tail.len());
+            parse(&tail[..end])
+        })
+        .max()?;
+    let have = platform::process::glibc_version();
+    (parse(have.as_bytes())? < need).then(|| (format!("{}.{}", need.0, need.1), have))
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn glibc_needed(_: &Path) -> Option<(String, String)> {
+    None
+}
+
+/// The release a `cozy` binary says it is (`cozy 0.10.1`): it also proves the file runs here.
+pub(crate) fn version(path: &Path) -> io::Result<String> {
+    let out = platform::process::run_staged_command(
+        Command::new(path).arg("--version").stdin(Stdio::null()),
+    )?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    match (out.status.success(), text.trim().strip_prefix("cozy ")) {
+        (true, Some(version)) if !version.is_empty() => Ok(version.to_owned()),
+        _ => Err(io::Error::other(format!(
+            "{} --version answered {:?} ({})",
+            path.display(),
+            text.trim(),
+            out.status
+        ))),
+    }
+}
+
+/// Replaces this process with the binary at `path`, with this process's arguments; a rental's
+/// provider credential is handed on as at its first start. Returns only on failure.
+#[cfg(unix)]
+pub(crate) fn exec(path: &Path, provider: Option<&super::provider::ProviderSelf>) -> io::Error {
+    if provider.is_some_and(|own| !super::provider::hand_on(own)) {
+        return io::Error::other("Failed to pass the machine provider credential to the restarted process.");
+    }
+    let mut command = Command::new(path);
+    if let Some(name) = std::env::args_os().next() {
+        command.arg0(name);
+    }
+    command.args(::api::env::own_arguments()).exec()
+}

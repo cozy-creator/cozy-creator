@@ -1244,7 +1244,7 @@ machine?: string | null, };
  */
 export type Environment = { installation: string, package: string, release: string, hub: string,
 /**
- * The cozy-runtime installed in it: the machine's, or a newer one its package needs.
+ * The gpu-worker installed in it: the machine's, or a newer one its package needs.
  */
 runtime: string,
 /**

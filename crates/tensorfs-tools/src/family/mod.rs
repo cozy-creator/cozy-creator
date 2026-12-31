@@ -26,7 +26,7 @@ macro_rules! family {
 }
 
 /// Canonical built-in family names recognized by TensorFS (available without linking the
-/// `import` JSON key/shape tables so `calcifer` and `cozy-runtime` stay slim).
+/// `import` JSON key/shape tables so `calcifer` and `gpu-worker` stay slim).
 pub const FAMILY_NAMES: &[&str] = &["minimax-h3", "qwen-image-2", "flux-3-klein"];
 
 /// Canonical built-in family names recognized by TensorFS.
@@ -776,7 +776,7 @@ pub fn reverify(metadata: &mut Metadata, components: &[ComponentV2]) {
     };
     #[cfg(not(feature = "import"))]
     {
-        // Standalone runtime builds (`cozy-runtime` without `import`) do not link family key/shape
+        // Standalone runtime builds (`gpu-worker` without `import`) do not link family key/shape
         // JSON tables; keep `family.components` truthful when components are dropped/emptied and
         // strip the family claim if none of the recorded components survive.
         record.components.retain(|c, _| bases.iter().any(|b| &b.component.name == c));

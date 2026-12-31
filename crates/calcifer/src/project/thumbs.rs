@@ -408,7 +408,7 @@ fn draw_image_fast(source: &FsPath, max_width: u32, dir: &FsPath, name: &str) ->
     } else {
         downscale_rgba_area(&rgba, src_w as usize, src_h as usize, dst_w, dst_h)
     };
-    let encoded = engine::strassen_media::encode_webp_rgba(&resized, dst_w as u32, dst_h as u32).ok()?;
+    let encoded = runtime::strassen_media::encode_webp_rgba(&resized, dst_w as u32, dst_h as u32).ok()?;
     std::fs::create_dir_all(dir).ok()?;
     let mut part = tempfile::Builder::new().prefix(".making").suffix(".webp").tempfile_in(dir).ok()?;
     part.write_all(&encoded).ok()?;
@@ -423,7 +423,7 @@ fn downscale_rgba_area(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst
     let scale_x = src_w as f32 / dst_w as f32;
     let scale_y = src_h as f32 / dst_h as f32;
     let inv_area = 1.0_f32 / (scale_x * scale_y);
-    let has_alpha = engine::strassen_media::rgba8_has_transparency(src);
+    let has_alpha = runtime::strassen_media::rgba8_has_transparency(src);
 
     // Precompute horizontal span + edge overlap weights per output column.
     let mut x_spans: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(dst_w);
