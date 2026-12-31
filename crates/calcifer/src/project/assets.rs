@@ -555,12 +555,12 @@ pub(super) async fn patch(
         let words = asked.tool.is_some() || fields.contains(format::PROMPT);
         let settings = fields.iter().any(|field| !matches!(*field, format::ENHANCED | "starred"));
         if (words || settings)
-            && let Ok(Some(box_id)) = folder.reading_boxes(|written| written.get(&name).map(super::unseen::id_of))
+            && let Ok(Some(slots)) = folder.reading_boxes(|written| written.get(&name).map(|held| super::draft_takes::slots_of(held, None)))
         {
             // New words are asked for as their person pauses or leaves them; nobody asks again for a setting.
             match words {
-                true => drop(api.enhancer.cancel_box(&project.id, &box_id)),
-                false => super::vlm_routes::follow(&api, &project, &name, &box_id),
+                true => slots.iter().for_each(|slot| drop(api.enhancer.cancel_box(&project.id, slot))),
+                false => slots.iter().for_each(|slot| super::vlm_routes::follow(&api, &project, &name, slot)),
             }
         }
         Ok(Json(patched))
@@ -923,8 +923,8 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
     if let Ok(lock) = folder.lock() { stop_at_machines(api, project, &lock, &|asset, _| name_key(asset) == name_key(name)); }
     let gone = folder.act(|| {
         // Its name and what it holds approved, from its box alone: a Doc of the whole project took a delete of one of 5,000 boxes 287 ms.
-        let held = folder.reading_boxes(|written| written.get(name).map(|held| (held.name.clone(), held.id.clone(), held.get("approved").cloned(), super::media_refs::of_box(held))))?;
-        let (name, box_id, approved, mut media) = held.ok_or_else(unknown)?;
+        let held = folder.reading_boxes(|written| written.get(name).map(|held| (held.name.clone(), held.id.clone(), held.get("approved").cloned(), super::media_refs::of_box(held), super::draft_takes::slots(held))))?;
+        let (name, box_id, approved, mut media, slots) = held.ok_or_else(unknown)?;
         // A photo taken out of it earlier goes with it too, or one that a take of it was made with.
         media.extend(super::history::past_files(folder, &box_id, &name));
         media.extend(folder.reading_lock(|lock| lock.asset(&name).into_iter().flat_map(folder::Asset::on_record).flat_map(super::media_refs::of_take).collect::<Vec<_>>())?);
@@ -941,15 +941,10 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
         let gone = AssetDeleted { name, at };
         // Its answer is kept with it, in its transaction (cl-885): an undo that puts a box back this way says its own after.
         super::keyed::answering(StatusCode::OK, &gone);
-        let cancel_id = if box_id.is_empty() {
-            format!("name:{}", name_key(&gone.name))
-        } else {
-            box_id
-        };
-        Ok((gone, cancel_id))
+        Ok((gone, slots))
     });
-    let (gone, cancel_id) = gone.map_err(Refusal)?;
-    api.enhancer.cancel_box(&project.id, &cancel_id);
+    let (gone, slots) = gone.map_err(Refusal)?;
+    slots.iter().for_each(|slot| drop(api.enhancer.cancel_box(&project.id, slot)));
     project.walker.lock().expect("walker lock").readings.values_mut().for_each(|reading| reading.moved(&gone.name));
     project.asked.notify_one();
     super::purge::deleted(&project.id, super::now_ms() + super::purge::window_ms());

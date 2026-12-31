@@ -1885,6 +1885,7 @@ dependencies = [
  "qwen-image-2",
  "qwen-lm",
  "relayvsr",
+ "sam3",
  "seedvr2",
  "serde",
  "serde_json",
@@ -3629,6 +3630,20 @@ name = "ryu-js"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04d056b875a9d2e6cb9a61d127afee9ac5999b9f87bcb32079d1318e505be714"
+
+[[package]]
+name = "sam3"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tensorfs",
+]
 
 [[package]]
 name = "same-file"

@@ -69,7 +69,7 @@ impl Told {
     }
 
     fn enhancing_of(&self, row: &Row) -> Option<&EnhancingNow> {
-        self.model.ids.get(&name_key(&row.name)).and_then(|id| self.going.enhancing.get(id))
+        enhancing_in(row, &self.going, &self.model.ids)
     }
 
     /// What of `row` hasn't been looked at, as this was told.
@@ -88,7 +88,7 @@ struct Going {
     sums: HashMap<String, Vec<SumNow>>,
     /// By the box's id.
     messages: HashMap<String, Vec<MessageNow>>,
-    /// Active speculative prompt enhancements, by immutable box id (`cl-1855`).
+    /// Active speculative prompt enhancements, by `draft_takes::slot` (`cl-1855`).
     enhancing: HashMap<String, EnhancingNow>,
     /// Whose Director Chat waits for a person's word, by box id.
     asks: std::collections::BTreeSet<String>,
@@ -315,6 +315,13 @@ fn cuts_of(doc: &Doc, folder: &Folder, lock: &Lock, stand: &[Standing]) -> Vec<C
     (0..doc.assets.len()).filter(|&i| doc.tool(i) == Some(Tool::Cut)).map(|i| cut_row(doc, folder, lock, stand, i)).collect()
 }
 
+/// The rewrite that's made of what `row`'s box says: its open draft's, else that of its own words.
+fn enhancing_in<'a>(row: &Row, going: &'a Going, ids: &HashMap<String, String>) -> Option<&'a EnhancingNow> {
+    let id = ids.get(&name_key(&row.name))?;
+    let open = row.drafts.as_ref().and_then(|drafts| drafts.takes.iter().find(|draft| draft.active));
+    open.and_then(|open| going.enhancing.get(&super::draft_takes::slot_of(id, &open.id))).or_else(|| going.enhancing.get(id))
+}
+
 /// A row with what's going this moment on it, and what of it this person hasn't looked at. A render moves in the walk's file, which this is
 /// never read again for.
 fn overlaid(row: &mut Row, broken: &[Broken], key: &str, going: &Going, ids: &HashMap<String, String>, unseen: &Unseen) {
@@ -322,7 +329,7 @@ fn overlaid(row: &mut Row, broken: &[Broken], key: &str, going: &Going, ids: &Ha
     row.work = going.work.get(&name_key(&row.name)).cloned().unwrap_or_default();
     row.sums = going.sums.get(&name_key(&row.name)).cloned().unwrap_or_default();
     row.messages = ids.get(&name_key(&row.name)).and_then(|id| going.messages.get(id)).cloned().unwrap_or_default();
-    row.enhancing = ids.get(&name_key(&row.name)).and_then(|id| going.enhancing.get(id)).cloned();
+    row.enhancing = enhancing_in(row, going, ids).cloned();
     row.rendering = going.rendering.get(&row.name).copied();
     if let Some(refused) = refused_now(broken, going) {
         row.runs.get_or_insert_default().refused = Some(refused);
