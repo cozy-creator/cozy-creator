@@ -2346,3 +2346,26 @@ fn a_film_changed_in_part_keeps_the_rest() {
     });
 }
 
+/// Between two asks of a message its machine keeps the GPU, and for nothing else: neither while it waits for its person, nor once it's through.
+#[test]
+fn a_gpu_is_kept_only_while_a_message_goes_on_by_itself() {
+    deep(async {
+        let chat = Chat::new().await;
+        let is_kept = |waits: Option<Option<chat_work::Waits>>| {
+            chat.project.folder.update_walk(|walk| {
+                walk.walk.works.clear();
+                if let Some(waits) = waits {
+                    walk.walk.works.insert(id_of(1), chat_work::Work { name: "chat".into(), target: Default::default(), waits });
+                }
+            }).unwrap();
+            chat.project.holds.lock().unwrap().insert("chat".into(), ("local".into(), chat.api.calcifer.hold(&api::ids::RunId::mint([1; 12]))));
+            super::chat_hold::settle(&chat.project);
+            chat.project.holds.lock().unwrap().contains_key("chat")
+        };
+        assert!(is_kept(Some(None)), "it owes a call");
+        let yes = chat_work::Waited::Yes { wants: Default::default(), given: Value::Null };
+        assert!(!is_kept(Some(Some(chat_work::Waits { call: "call_1".into(), what: yes }))), "its person is asked");
+        assert!(!is_kept(None), "it's through");
+        chat.api.down().await.unwrap();
+    });
+}

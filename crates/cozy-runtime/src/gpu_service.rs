@@ -5067,6 +5067,11 @@ impl Pool {
         self.host_budget.scope_id_for(key.as_deref())
     }
 
+    /// The GPU of `record`'s project stays free for its next ask, as long as what this gives is held (`path::HOLD`).
+    pub(crate) fn keep_gpu(&self, engine: &Engine, record: &Execution) -> crate::scheduler::shell::Hold {
+        self.scheduler.hold(self.host_budget.alloc_job_id().0, self.job_scope_id(engine, record))
+    }
+
     /// Build a [`JobSpec`] describing `record`/`plan` for submission into `NodeScheduler`.
     pub(crate) fn build_job_spec(
         &self,

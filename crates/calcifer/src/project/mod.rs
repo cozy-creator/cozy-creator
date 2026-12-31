@@ -14,6 +14,7 @@ mod canvas;
 mod copies;
 mod chat;
 mod chat_fit;
+mod chat_hold;
 mod check_files;
 pub(crate) use assistant::answers_with;
 pub(crate) use check_files::put_right;
@@ -354,6 +355,8 @@ pub(crate) struct Project {
     /// What's done for its chats, by whom it's for: an answer's calls (`chat_work`) or summary (`chat_fit`), a message in line (`chat_line`).
     /// Whether to look again once done.
     working: Mutex<HashMap<String, bool>>,
+    /// The machine that keeps a GPU for each chat's next ask, by the chat's name key (`chat_hold`).
+    holds: Mutex<HashMap<String, (String, crate::Hold)>>,
     /// Video node `box_id`s with an active node-scoped Director Chat turn in flight (`cl-1846`).
     director_active: Mutex<HashMap<String, director_chat::ActiveDirector>>,
     /// Video node `box_id`s with an active Autonomous Director Loop in flight (`cl-1848`).
@@ -812,6 +815,7 @@ impl Projects {
                     making_up: Mutex::default(),
                     unsaid: Mutex::default(),
                     working: Mutex::default(),
+                    holds: Mutex::default(),
                     director_active: Mutex::default(),
                     director_loop_active: Mutex::default(),
                     director_asks: Mutex::default(),
@@ -10545,11 +10549,18 @@ impl Walk {
         let landed = async {
             // Noted as sent, and no run of it was recorded: it never was.
             let Some(run) = self.host.sent(&key)? else { return { unsent = true; Ok(None) } };
-            let interval = self.folder().walk_now()?.pending.get(&key)
-                .is_some_and(|pending| pending.interval().is_some());
+            let walk = self.folder().walk_now()?;
+            let pending = walk.pending.get(&key);
+            let interval = pending.is_some_and(|pending| pending.interval().is_some());
+            // It may call functions, and be asked on with what they said.
+            let chat = pending.filter(|pending| pending.version.turn.as_ref().is_some_and(|turn| !turn.functions.is_empty())).map(|pending| name_key(&pending.asset));
             // A generated interval is intermediate footage. Only the locally assembled
             // movie may become a take or be used by a downstream request.
-            let ended = if interval { self.host.wait(&run.id).await? } else { self.host.ended(&run.id).await? };
+            let ended = match chat {
+                _ if interval => self.host.wait(&run.id).await?,
+                Some(chat) => chat_hold::ended(&self.host, &self.project, &chat, &run.id).await?,
+                None => self.host.ended(&run.id).await?,
+            };
             // Stopped by a person, it's as long as they wanted.
             if let Some(why) = ended.warnings.iter().find(|warning| warning.code == api::calcifer::goes::SHORT).filter(|_| !ended.cancel_requested) {
                 short = Some((why.message.clone(), ended.name.clone()));

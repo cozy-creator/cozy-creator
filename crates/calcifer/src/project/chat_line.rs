@@ -200,6 +200,7 @@ fn called(project: &Project, of: &str) -> Result<Option<String>, Error> {
 
 /// Goes on with every message `project` has in line, each in a task of its own: one going already looks again before it ends.
 pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
+    super::chat_hold::settle(project);
     let Ok(walk) = project.folder.walk_now() else { return };
     for message in walk.walk.messages.into_iter().filter(|message| message.goes != Goes::Held) {
         // Not the answer's own key, or its calls and its summary would take this for theirs, and not begin.
@@ -341,6 +342,7 @@ pub(super) fn stopped(project: &Project, lock: &Lock, takes: &[String], wanted: 
 /// `project` is being locked, before its runs end: what its person wrote stays, and nothing of it is asked by itself once it's open again. A
 /// question whose answer has no word yet, sent or not, is such a message too from here. Tried again, it keeps none twice.
 pub(super) fn locked(api: &Api, project: &Project) -> Result<(), Error> {
+    project.holds.lock().expect("holds lock").clear();
     let store = api.calcifer.project_store(&project.id).ok();
     // One that ended keeps its question with what it said, or why it failed.
     let answered = |run: u64| {

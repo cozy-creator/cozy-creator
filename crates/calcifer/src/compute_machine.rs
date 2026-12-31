@@ -97,6 +97,9 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     /// Follows a run's event log after `after`.
     fn events<'a>(&'a self, id: &'a str, after: u64) -> BoxFuture<'a, Result<MachineStream<v1::RunEvent>, MachineError>>;
 
+    /// Keeps the GPU of run `id`'s project free for its next ask, until it's dropped (`path::HOLD`).
+    fn hold<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<MachineStream<()>, MachineError>>;
+
     /// Replaces the upcoming jobs list (`PUT /v1/upcoming`).
     fn upcoming<'a>(&'a self, list: &'a v1::Upcoming) -> BoxFuture<'a, Result<(), MachineError>>;
 
@@ -327,6 +330,10 @@ impl ComputeMachine for RemoteMachine {
             let stream = self.machine.events(id, after).await?;
             Ok(Box::pin(stream) as MachineStream<v1::RunEvent>)
         })
+    }
+
+    fn hold<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<MachineStream<()>, MachineError>> {
+        Box::pin(async move { Ok(Box::pin(self.machine.hold(id).await?) as MachineStream<()>) })
     }
 
     fn upcoming<'a>(&'a self, list: &'a v1::Upcoming) -> BoxFuture<'a, Result<(), MachineError>> {
@@ -729,6 +736,10 @@ impl ComputeMachine for InProcessMachine {
         })
     }
 
+    fn hold<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<MachineStream<()>, MachineError>> {
+        Box::pin(async move { Ok(map_in_process_stream(self.inner.hold(id).await.map_err(map_in_process_error)?)) })
+    }
+
     fn upcoming<'a>(&'a self, list: &'a v1::Upcoming) -> BoxFuture<'a, Result<(), MachineError>> {
         let list = list.clone();
         Box::pin(async move { self.inner.upcoming(list).await.map_err(map_in_process_error) })
@@ -952,6 +963,9 @@ pub(crate) mod tests {
         pub(crate) gone: std::sync::Mutex<Vec<v1::ViewGone>>,
         pub(crate) sent: std::sync::Mutex<Vec<String>>,
         pub(crate) canceled: std::sync::Mutex<Vec<String>>,
+        /// The runs whose project it keeps a GPU for, by the id each was sent under, and how often it was asked to.
+        pub(crate) holds: Arc<std::sync::Mutex<Vec<String>>>,
+        pub(crate) held: std::sync::atomic::AtomicUsize,
         pub(crate) away: tokio::sync::watch::Sender<bool>,
         /// How often it was told that it isn't idle.
         pub(crate) kept: std::sync::atomic::AtomicUsize,
@@ -1111,6 +1125,22 @@ pub(crate) mod tests {
                 };
                 let end = own.or_else(|| self.told.ended.lock().unwrap().clone()).map(|outcome| v1::RunEvent { sequence: 1, at_ms: 0, event: v1::Event::Outcome(outcome) });
                 Ok(Box::pin(futures_util::stream::iter(std::iter::once(first).chain(end).map(Ok))) as MachineStream<v1::RunEvent>)
+            })
+        }
+
+        fn hold<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<MachineStream<()>, MachineError>> {
+            struct Kept(Arc<std::sync::Mutex<Vec<String>>>, String);
+            impl Drop for Kept {
+                fn drop(&mut self) { self.0.lock().unwrap().retain(|id| *id != self.1) }
+            }
+            self.told.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.told.holds.lock().unwrap().push(id.to_owned());
+            let kept = Kept(self.told.holds.clone(), id.to_owned());
+            Box::pin(async move {
+                Ok(Box::pin(futures_util::stream::poll_fn(move |_| {
+                    let _kept = &kept;
+                    std::task::Poll::Pending
+                })) as MachineStream<()>)
             })
         }
 
