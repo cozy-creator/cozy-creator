@@ -3,12 +3,13 @@ import { Board } from "./board/Board"
 import { BoardProvider, useBoard, useCameraValue, useNodesValue } from "./board/context"
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import { createPortal } from "react-dom"
-import { useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom"
+import { useMatch, useNavigate, useSearchParams } from "react-router-dom"
 import { ApiError } from "../api/client"
 import { lost } from "../api/outbox"
 import { isProjectRetired } from "../api/transport"
 import { canvasQuery, machinesQuery, projectQuery, projectsQuery, projectViewQuery, toolsQuery } from "../api/queries"
 import { Unopened, useGone, useTo } from "../app/project"
+import { visits } from "../app/trail"
 import { useConnection } from "../app/Connection"
 import { useRewriterSetting } from "../panels/common"
 import { loadSelection, loadToolsShut, loadViewed, loadViewport, saveToolsShut } from "../app/view"
@@ -203,8 +204,8 @@ function Addressed({
   const its = isAssistant(view?.asset)
   const names = useSignal(store.names)
   const open = useRef<string | undefined>(undefined)
-  const { key } = useLocation()
-  // biome-ignore lint/correctness/useExhaustiveDependencies: names tells it the project has been read, and key that it was left and gone back to
+  const visit = useSignal(visits)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: names tells it the project has been read, and visit that it was left and gone back to
   useEffect(() => {
     if (its) {
       // The assistant is no box: its chat opens instead.
@@ -222,7 +223,7 @@ function Addressed({
       if (open.current === name) leave()
       else missing()
     }
-  }, [there, its, name, key, names, store, enter, leave, missing, pendingRenameTo, navigate, to])
+  }, [there, its, name, visit, names, store, enter, leave, missing, pendingRenameTo, navigate, to])
   return null
 }
 

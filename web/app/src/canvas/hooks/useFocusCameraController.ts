@@ -2,7 +2,7 @@
 import { hasTimeline, opensOnChat } from "../timeline/opens"
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import type { NavigateFunction } from "react-router-dom"
-import { boxHere, cameBack, showsBox, trail, viewBefore, visit } from "../../app/trail"
+import { boxHere, cameBack, showsBox, trail, viewBefore, visits } from "../../app/trail"
 import { saveViewport } from "../../app/view"
 import type { Board } from "../board/Board"
 import type { Viewport } from "../board/Camera"
@@ -424,7 +424,7 @@ export function useFocusCameraController({
   const leaveHere = useCallback(() => {
     const name = store.inPlace?.name ?? store.focusedName.get()
     if (!name) return
-    closing.current = visit()
+    closing.current = visits.get()
     pendingRenameTo.current = null
     stopWriting()
     navigate(to())
@@ -458,7 +458,9 @@ export function useFocusCameraController({
   const enterAddressed = useCallback(
     (name: string) => {
       const current = openedNow.current
-      if (!current || current !== name || closing.current === visit()) return
+      if (!current || current !== name || closing.current === visits.get()) return
+      // React may still draw a box whose address has gone on already.
+      if (decodeURIComponent(location.pathname.split("/nodes/")[1] ?? "") !== name) return
       const opens = store.inPlace?.name !== name
       writeHere(name)
       const id = store.idOf(name)

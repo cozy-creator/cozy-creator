@@ -13,17 +13,16 @@ export interface Step {
 const MOST = 60
 /** The views before the one that shows, oldest first. Each entry of the browser's history has its own, so a reload knows them too. */
 export const trail = signal<readonly Step[]>([])
+/** How often the view has changed. Left and gone back to at once, a box is visited anew, though React may never have drawn what was between. */
+export const visits = signal(0)
 let here: Step = { path: "" }
 let back = false
-let moves = 0
 
 const kept = (): { trail?: Step[]; box?: string } => window.history.state?.view ?? {}
 const keep = () => window.history.replaceState({ ...window.history.state, view: { trail: trail.get(), box: here.box } }, "")
 
 /** Whether the view that shows was gone back or forward to, not opened. */
 export const cameBack = () => back
-/** How often the view has changed: a visit of one box and the next visit of it are two. */
-export const visit = () => moves
 /** The box that shows is `box`. */
 export function showsBox(box: string) {
   if (here.box === box) return
@@ -40,16 +39,17 @@ export function followTrail(router: Router): Router {
   router.subscribe(({ location: { pathname, key }, historyAction }) => {
     if (key === entry) return
     entry = key
-    moves++
     back = historyAction === "POP"
     if (back) {
       trail.set(kept().trail ?? [])
       here = { path: pathname, box: kept().box }
+      visits.set(visits.get() + 1)
       return
     }
     if (historyAction === "PUSH") trail.set([...trail.get(), here].slice(-MOST))
     here = { path: pathname, box: here.path === pathname || historyAction === "REPLACE" ? here.box : undefined }
     keep()
+    visits.set(visits.get() + 1)
   })
   return router
 }
