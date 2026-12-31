@@ -93,13 +93,17 @@ impl Document {
         let (mut beside, mut gone): (BTreeMap<Place, (ObjId, BTreeSet<String>)>, BTreeSet<String>) = (BTreeMap::new(), BTreeSet::new());
         let mut seen = Seen { pairs: Pairs::new(), called: BTreeMap::new(), boxes: &boxes, names: &names };
         let opened = self.opened_apart(&mut seen, &sides)?;
-        // More than two go in pairs: each with what's decided of those before it.
+        // More than two go in pairs: each with what's decided of those before it. So a box that one pair is about is looked at with each side after it,
+        // which can have gone on from that by itself.
+        let mut ids = BTreeSet::new();
         for nth in 1..sides.len() {
             let (before, side) = (&sides[..nth], &sides[nth..=nth]);
             let (parted, mut both) = self.pair(&mut seen.pairs, &boxes, &names, before, side)?.clone();
             let knows = |lost: &Lost, heads: &[ChangeHash]| self.doc.get_at(ROOT, lost.key(), heads).is_ok_and(|held| held.is_some());
             // Also where all that one of them changed is what it tells of.
             both.extend(kept.iter().filter(|lost| names.contains_key(&lost.id) && knows(lost, before) != knows(lost, side)).map(|lost| lost.id.clone()));
+            ids.append(&mut both);
+            let both = ids.clone();
             if both.is_empty() {
                 continue;
             }
