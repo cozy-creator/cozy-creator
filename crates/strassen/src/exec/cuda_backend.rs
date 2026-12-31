@@ -18482,12 +18482,6 @@ impl LiveExecBackend {
                         stream,
                     );
                 }
-                if pick_bias.is_some() {
-                    return Err(ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: "a bias for the choice of experts needs them in a GGML format so far".to_owned(),
-                    });
-                }
                 let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
                     context: node.name.clone(),
                     detail: "CUDA Moe requires conv_vae sidecar ops".to_owned(),
