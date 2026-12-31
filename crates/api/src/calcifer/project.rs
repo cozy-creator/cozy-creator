@@ -863,6 +863,9 @@ pub struct State {
     /// How many files the project names are not on this computer.
     #[serde(default)]
     pub absent: u64,
+    /// The files its chats were shown or looked at that were deleted for good since, by hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_files: Vec<String>,
     /// How many files `cozy run`s left here, that belong to no asset.
     #[serde(default)]
     pub run_files: u64,

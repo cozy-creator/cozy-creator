@@ -420,6 +420,47 @@ async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
     }
 }
 
+/// A chat names a picture whose box was deleted for good on A. It doesn't come back to A from B, nor reach a clone, and both say of it that it's gone.
+/// B says it too as soon as its own file is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chats_picture_deleted_for_good_stays_gone_after_a_sync() {
+    use crate::project::{now_ms, purge};
+    let f = Fixture::new().await;
+    let hex = write_media(&f.a, "png", b"a face");
+    let face = format!("sha256:{hex}");
+    edit(&f.a, |lock, written| {
+        written.stamp_vocab();
+        lock.files.insert(face.clone(), folder::File { path: format!("files/{hex}.png"), ext: ".png".into(), row: true, ..Default::default() });
+    });
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    for (name, kind) in [("actor", "image"), ("chat", "text")] {
+        assert_eq!(ask("POST", &a, "assets", json!({"name": name, "exact": true, "kind": kind})).await.0, 201);
+    }
+    a.0.folder.update_lock(|lock| {
+        lock.asset_mut("actor", "image").list(folder::Version { number: 1, files: [("image".to_owned(), face.clone())].into(), ..Default::default() });
+        let prompt = json!({"text": "Who is <actor>?", "references": [{"key": "actor", "type": "image", "file": face}]});
+        lock.asset_mut("chat", "text").list(folder::Version { number: 1, turn: Some(crate::project::chat::Turn { prompt, ..Default::default() }), ..Default::default() });
+    }).unwrap();
+    let at = |dir: &FsPath| dir.join(folder::FILES).join(format!("{hex}.png"));
+    let gone = |held: &folder::Folder| {
+        let lock = held.lock().unwrap();
+        held.gone(&lock, lock.assets.values().flat_map(folder::Asset::seen)).unwrap().contains(&face)
+    };
+    for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+    assert!(at(&f.a).exists() && at(&f.b).exists() && !gone(&a.0.folder) && !gone(&b.0.folder));
+
+    assert!(ask("DELETE", &a, "assets/actor", Value::Null).await.0 < 300);
+    purge::purge(&a.0.folder, now_ms() + purge::window_ms() + 1).unwrap();
+    for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    assert!(!at(&f.a).exists() && !at(&c).exists());
+    assert!(gone(&a.0.folder) && gone(&folder::Folder::at(&c)));
+    if at(&f.b).exists() { std::fs::remove_file(at(&f.b)).unwrap(); }
+    assert!(gone(&folder::Folder::at(&f.b)));
+}
+
 /// An older entry asked for by its id takes no later edit with it: it goes back whole, or is refused until its turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_step_takes_no_later_edit_with_it() {

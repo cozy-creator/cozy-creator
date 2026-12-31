@@ -498,8 +498,15 @@ impl Version {
 
     /// Every file it needs: its own, and a chat's turn's.
     pub(crate) fn kept(&self) -> impl Iterator<Item = &String> {
-        self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::kept))
+        self.made().chain(self.seen())
     }
+
+    /// Those that are its own.
+    pub(crate) fn made(&self) -> impl Iterator<Item = &String> { self.files.values() }
+
+    /// Those that its chat was shown or looked at. Where they're from decides about them: one that's deleted for good goes, whatever chat saw it (cl-1967).
+    /// One that came from nowhere else stays with the chat.
+    pub(crate) fn seen(&self) -> impl Iterator<Item = &String> { self.turn.iter().flat_map(super::chat::Turn::kept) }
 
     /// Whether it's a chat's answer, which the chat can go on from: one that failed partway too, with the words it had got to.
     pub(crate) fn answers(&self) -> bool {
@@ -764,8 +771,15 @@ impl Asset {
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
     pub(crate) fn files(&self) -> impl Iterator<Item = &String> {
-        self.on_record().flat_map(Version::kept).chain(&self.held).chain(&self.held_media)
+        self.made().chain(self.seen())
     }
+
+    /// Those but what its chat saw.
+    pub(crate) fn made(&self) -> impl Iterator<Item = &String> {
+        self.on_record().flat_map(Version::made).chain(&self.held).chain(&self.held_media)
+    }
+
+    pub(crate) fn seen(&self) -> impl Iterator<Item = &String> { self.on_record().flat_map(Version::seen) }
 
     /// A delete set it aside and its undo window ended by `now`: nothing brings it back.
     pub(crate) fn lapsed(&self, now: i64) -> bool {
@@ -3458,6 +3472,14 @@ impl Folder {
             Arc::make_mut(&mut snapshot.lock).walk.renames.clone_from(&snapshot.walk.walk.renames);
         }
         snapshot
+    }
+
+    /// Those of `seen`, files that a chat was shown or looked at, that are gone for good: the document says so, and `files/` doesn't have them.
+    pub(super) fn gone<'a>(&self, lock: &Lock, seen: impl Iterator<Item = &'a String>) -> Result<BTreeSet<String>, Error> {
+        let away: BTreeSet<&String> = seen.filter(|sha256| !lock.files.get(*sha256).is_some_and(|file| file.here)).collect();
+        if away.is_empty() { return Ok(BTreeSet::new()); }
+        let gone = self.document()?.map(|doc| doc.purged_files(&[])).transpose()?.unwrap_or_default();
+        Ok(gone.into_iter().filter(|sha256| away.contains(sha256)).collect())
     }
 
     /// The project document an act began from: what words typed on an older one merge into (`crdt::Document::typed`).

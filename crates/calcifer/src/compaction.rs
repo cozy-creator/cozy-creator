@@ -6,7 +6,7 @@
 //! It asks as the next question of the conversation, with everything before it as it was, so what the model kept of that is used and only
 //! the request is read. A conversation without the room for that is summed up in parts, each from the summary of the ones before, and a
 //! message too long for one reading in pieces.
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use api::error::{Error, Kind};
 use futures_util::future::BoxFuture;
@@ -225,6 +225,25 @@ fn references(prompt: &Value) -> &[Value] {
     prompt["references"].as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
+/// What a chat has in place of a file that was deleted for good.
+pub(crate) fn deleted(kind: &str) -> String {
+    let what = match kind { "image" => "picture", "audio" => "sound", "video" => "video", _ => "file" };
+    format!("The {what} was deleted.")
+}
+
+/// `prompt`, `{text, references}`, without the files `gone`: its words say so where they name one.
+pub(crate) fn forget(prompt: &mut Value, gone: &BTreeSet<String>) {
+    let Some(references) = prompt.get_mut("references").and_then(Value::as_array_mut) else { return };
+    let (went, stay): (Vec<_>, Vec<_>) = std::mem::take(references).into_iter().partition(|one| one["file"].as_str().is_some_and(|file| gone.contains(file)));
+    *references = stay;
+    let Some(Value::String(text)) = prompt.get_mut("text") else { return };
+    for one in &went {
+        let (key, said) = (one["key"].as_str().unwrap_or_default(), deleted(one["type"].as_str().unwrap_or_default()));
+        let mention = format!("<{key}>");
+        *text = if text.contains(&mention) { text.replace(&mention, &format!("{key} ({said})")) } else { format!("{text}\n{said}") };
+    }
+}
+
 impl Summary {
     /// `text` of a conversation with the files `shown`, of which `stays` is still sent as it is. `asked`: the person's last message, if
     /// that isn't. Files are shown again while they weigh no more than `room`: that message's, then those the text names.
@@ -247,6 +266,16 @@ impl Summary {
         });
         // What it repeats of a page can't end it, or pass for the person's.
         Self { text: unmarked(text.trim()), files, unseen, asked }
+    }
+
+    /// It no longer has the files `gone`, and says so where its text names one.
+    pub(crate) fn without(&mut self, gone: &BTreeSet<String>) {
+        for File { n, kind, .. } in self.files.iter().chain(&self.unseen).filter(|file| gone.contains(&file.sha256)) {
+            self.text = self.text.replace(&format!("[file {n}]"), &format!("[file {n}: {}]", deleted(kind)));
+        }
+        self.files.retain(|file| !gone.contains(&file.sha256));
+        self.unseen.retain(|file| !gone.contains(&file.sha256));
+        self.asked.iter_mut().for_each(|asked| forget(asked, gone));
     }
 
     /// The files it needs.

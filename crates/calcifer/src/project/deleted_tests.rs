@@ -341,6 +341,97 @@ async fn the_copies_of_a_deleted_picture_go_with_it() {
     }
 }
 
+/// A picture that somebody mentioned in a chat and one that the assistant looked at are deleted for good: their files and copies go, the answers keep their
+/// words, and the next question is sent without them. What was only ever given to chats stays while one has it, and a chat that goes takes no box's picture.
+#[test]
+fn a_picture_deleted_for_good_leaves_the_chats() {
+    plain_tests::deep(async {
+        use super::chat::{self, Did, Looked};
+        let root = tempfile::tempdir().unwrap();
+        let (page, face) = Page::open(root.path()).await;
+        let folder = &page.project.folder;
+        let keep = |name: &str, bytes: &[u8]| {
+            let from = root.path().join(name);
+            std::fs::write(&from, bytes).unwrap();
+            folder.keep(&from).unwrap()
+        };
+        let (lamp, pier, given, words) = (keep("lamp.png", b"a lamp"), keep("pier.png", b"a pier"), keep("given.png", b"only given"), keep("words.txt", b"She stands by the lamp."));
+        for name in ["Lamp", "Pier"] { page.ask("POST", "assets", json!({"name": name, "exact": true, "kind": "image"})).await; }
+        let called = |id: &str| serde_json::from_value::<api::calcifer::project::Called>(json!({"id": id, "name": "look_at", "arguments": "{}", "own": true})).unwrap();
+        let did = |name: &str, sha256: &str| Did { output: format!("{name} take 1, image:"), file: Some(Looked { name: name.into(), kind: "image".into(), sha256: sha256.to_owned() }), ..Did::default() };
+        let shown = |key: &str, sha256: &str| json!({"key": key, "type": "image", "file": sha256, "description": "", "role": "reference"});
+        let answer = |id: u8| {
+            let mut version = super::chat_tests::turn(id, 1, None, "");
+            version.files = [("text".to_owned(), words.clone())].into();
+            let turn = version.turn.as_mut().unwrap();
+            turn.prompt = json!({"text": "Who is <Performer> beside <given>?", "references": [shown("Performer", &face), shown("given", &given)]});
+            turn.calls = vec![called("call_1"), called("call_2")];
+            turn.did = [("call_1".to_owned(), did("Lamp", &lamp)), ("call_2".to_owned(), did("Pier", &pier))].into();
+            version
+        };
+        for name in ["chat", "other"] {
+            page.ask("POST", "assets", json!({"name": name, "exact": true, "kind": "text", "tool": super::chat_tests::TOOL, "fields": {}})).await;
+        }
+        folder.update_lock(|lock| {
+            for (name, file) in [("Lamp", &lamp), ("Pier", &pier)] {
+                lock.asset_mut(name, "image").list(Version { number: 1, files: [("image".to_owned(), file.clone())].into(), created_at_ms: Some(now_ms()), ..Default::default() });
+            }
+            lock.asset_mut("chat", "text").list(answer(1));
+            lock.asset_mut("other", "text").list(answer(2));
+        }).unwrap();
+        let staged = folder.dir.join(crate::runs::files::STAGED).join(super::folder::hex_of(&lamp));
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, b"a lamp").unwrap();
+
+        let there = || [&face, &lamp, &pier, &given].map(|sha256| folder.dir.join(super::folder::FILES).join(format!("{}.png", super::folder::hex_of(sha256))).exists());
+        let read = || json!(chat::view(folder, &folder.lock().unwrap(), "chat", &super::chat_tests::id_of(1), &[], None).unwrap().messages).to_string();
+        let deleted = async || {
+            let read = axum::extract::Query(super::Read { assets: false });
+            super::state(axum::extract::State(page.api.clone()), axum::extract::Path(page.project.id.clone()), read).await.unwrap().0.deleted_files
+        };
+        // The Timeline's assistant has turns of its own.
+        let timelines = || {
+            let row = super::db::DirectorTurnRow { box_id: "box-film".into(), turn_id: "turn-1".into(), ord: 1, after_id: None, record: String::new() };
+            let held = serde_json::from_value(json!({"turn": answer(3).turn.unwrap(), "answer_text": "Both stand there."})).unwrap();
+            let sent = super::director_chat::as_sent(&page.project, vec![(row, held)]).unwrap();
+            json!(super::director_chat::build_history_state(&page.project.id, &sent).messages).to_string()
+        };
+        let both = |said: &str| [&face, &lamp].map(|sha256| said.contains(sha256.as_str()));
+
+        // Within the time for Undo all is as it was, for the chat too.
+        for name in ["Performer", "Lamp"] { page.ask("DELETE", &format!("assets/{name}"), Value::Null).await; }
+        purge::purge(folder, now_ms()).unwrap();
+        copies::clear(&page.api, folder).unwrap();
+        assert_eq!((there(), both(&read()), deleted().await), ([true; 4], [true; 2], vec![]));
+        assert!(timelines().contains(&lamp));
+
+        purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap();
+        copies::clear(&page.api, folder).unwrap();
+        assert!(there() == [false, false, true, true] && !staged.exists(), "{:?}", there());
+        let said = read();
+        assert_eq!(both(&said), [false; 2], "{said}");
+        assert!(said.contains("She stands by the lamp.") && said.contains(&given) && said.contains(&pier) && said.matches("The picture was deleted.").count() == 2, "{said}");
+        assert_eq!(std::collections::BTreeSet::from_iter(deleted().await), std::collections::BTreeSet::from([face.clone(), lamp.clone()]));
+        let said = timelines();
+        assert!(!said.contains(&lamp) && said.contains(&pier) && said.contains("The picture was deleted.") && said.contains("Both stand there."), "{said}");
+
+        // The next question is really sent.
+        let ask = json!({"names": ["chat"], "on": ["rental"], "question": "And at noon?", "pickup": {"take": "<chat.1>", "out_frame": 0}});
+        super::render(&page.api, &page.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
+        let (_, sent) = tokio::time::timeout(std::time::Duration::from_secs(60), plain_tests::first_run(&page.api, &page.project)).await.unwrap();
+        let sent = sent.to_string();
+        assert!(both(&sent) == [false; 2] && sent.contains("And at noon?") && sent.contains(&given), "{sent}");
+
+        // A chat that goes takes what it was given only once no other has it, and never a box's.
+        page.ask("DELETE", "assets/other", Value::Null).await;
+        purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap();
+        copies::clear(&page.api, folder).unwrap();
+        assert_eq!(there(), [false, false, true, true]);
+        let marked = folder.document().unwrap().unwrap().purged_files(&[]).unwrap();
+        assert_eq!([&face, &lamp, &pier, &given].map(|sha256| marked.contains(sha256)), [true, true, false, false]);
+    });
+}
+
 /// A film is deleted for good. The pieces that were cut from it for a run go with it, and what was cut from those: the clip, the one staged, and the one kept
 /// among the project's files. A piece that a box shows stays, as does one that a run still reads, until that's over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

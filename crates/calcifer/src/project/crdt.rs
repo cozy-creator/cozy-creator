@@ -984,6 +984,8 @@ impl Document {
         let mut merged = self.clone();
         merged.merge_incremental(chunks)?;
         let (mut purged, mut media, mut used) = (BTreeSet::new(), BTreeSet::new(), String::new());
+        // What chats saw: those that are gone, and the others.
+        let (mut saw, mut seen) = (BTreeSet::new(), String::new());
         for (key, group) in merged.projection.iter().filter(|(key, _)| !matches!(key.as_str(), "history" | "director_chat")) {
             let records = match group {
                 Group::Records(records) => records,
@@ -1001,15 +1003,22 @@ impl Document {
                 for version in object(record, "versions").filter(|_| key == "assets").into_iter().flat_map(Map::values) {
                     match version["purged"].as_bool() {
                         Some(true) => {
-                            purged.extend(object(version, "file_exts").into_iter().flat_map(Map::keys).cloned());
+                            let of = if version["turn"].is_object() { &mut saw } else { &mut purged };
+                            of.extend(object(version, "file_exts").into_iter().flat_map(Map::keys).cloned());
                             purged.extend(object(version, "files").into_iter().flat_map(Map::values).filter_map(Value::as_str).map(str::to_owned));
                         }
-                        // What it was asked with (`request`) needs no file to be there.
-                        _ => version.as_object().into_iter().flatten().filter(|(field, _)| *field != "request").for_each(|(_, value)| used.push_str(&value.to_string())),
+                        // What it was asked with (`request`) needs no file to be there, and what a chat saw goes with the box or take it's from.
+                        _ => {
+                            let chats = version["turn"].is_object();
+                            if chats { seen.push_str(&version["turn"].to_string()); }
+                            let holds = |field: &str| field != "request" && !(chats && ["turn", "file_exts"].contains(&field));
+                            version.as_object().into_iter().flatten().filter(|(field, _)| holds(field)).for_each(|(_, value)| used.push_str(&value.to_string()));
+                        }
                     }
                 }
             }
         }
+        purged.extend(saw.into_iter().filter(|file: &String| !seen.contains(super::folder::hex_of(file))));
         // By their hash's prefix, as a box's `approved` has no more of it.
         let wide = super::folder::PREFIX;
         let prefixes: BTreeSet<String> = purged.iter().chain(&media).map(|file| super::folder::prefix_of(file).to_owned()).collect();

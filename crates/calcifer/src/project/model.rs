@@ -299,7 +299,8 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
         row.drafts = draft_takes::row(held, was.get(row.id.as_str()).copied(), revs.get(&unseen::id_of(held)).copied(), read_at);
     }
     let cuts = cuts_of(&doc, folder, &lock, &stand);
-    let absent = lock.files.values().filter(|file| folder.missing(file)).count() as u64;
+    let gone = folder.gone(&lock, lock.assets.values().flat_map(super::folder::Asset::seen))?;
+    let absent = lock.files.values().filter(|file| folder.missing(file) && !gone.contains(&file.sha256)).count() as u64;
     let orphans = orphans(&doc, folder, &lock);
     let kept = kept_files(&doc, &lock);
     let run_files = lock.runs.iter().filter(|row| !kept.contains(&row.sha256)).count() as u64;
@@ -307,7 +308,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let failed: std::collections::BTreeSet<&str> = rows.iter().filter_map(|row| Some(row.failure.as_ref()?.message.as_str())).collect();
     warnings.retain(|warning| !failed.contains(warning.message.as_str()));
     let notes = rows.iter().flat_map(|row| row.unused.iter().map(|unused| api::calcifer::project::Warning::of(&row.name, unused.line(&row.name)))).collect();
-    let head = ProjectState { covered: None, id: project.id.clone(), code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads, seq, queue: vec![], missing, orphans, busy: false, absent, run_files, cuts, warnings, notes, next, board: None, unsent: vec![], machines: vec![], appearance: None };
+    let head = ProjectState { covered: None, id: project.id.clone(), code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads, seq, queue: vec![], missing, orphans, busy: false, absent, deleted_files: gone.into_iter().collect(), run_files, cuts, warnings, notes, next, board: None, unsent: vec![], machines: vec![], appearance: None };
     Ok(Model { rev, heard, doc, lock, head, rows, broken, stand, ids })
 }
 
