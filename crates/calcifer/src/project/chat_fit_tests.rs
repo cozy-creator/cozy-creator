@@ -951,9 +951,13 @@ fn a_chat_with_a_deleted_picture_is_still_summed_up() {
         super::element(&chat.project, &chat.project.id, "sky", None, None, kept, true, BTreeMap::new(), &BTreeMap::new()).unwrap();
         *chat.model.target.lock().unwrap() = Some(12_000);
         chat.asks(&filler("Look at <sky>. My boat is called FACT-marigold and is moored at FACT-berth-14.")).await;
-        for n in 1..=9 { chat.asks(&filler(&format!("Point {n}."))).await; }
-        assert_eq!(chat.model.summaries(), 1);
-        chat.asks(&filler("Point 10.")).await;
+        let mut n = 0;
+        // Until a question goes on from a summary: one that's there is only used once all of it doesn't fit.
+        while chat.shown("chat").await.pop().unwrap().3.is_none() {
+            n += 1;
+            assert!(n < 40, "{} summaries", chat.model.summaries());
+            chat.asks(&filler(&format!("Point {n}."))).await;
+        }
         *chat.model.target.lock().unwrap() = None;
         folder.update_lock(|lock| {
             let turns = lock.asset_mut("chat", "text").versions.iter_mut().rev().filter_map(|version| version.turn.as_mut());
@@ -962,7 +966,7 @@ fn a_chat_with_a_deleted_picture_is_still_summed_up() {
             summary.files = vec![crate::compaction::File { n: 1, kind: "image".into(), sha256: sha256.clone(), name: "sky".into() }];
             summary.unseen.clear();
         }).unwrap();
-        for n in 11..=18 { chat.asks(&filler(&format!("Point {n}."))).await; }
+        for more in 1..=8 { chat.asks(&filler(&format!("Point {}.", n + more))).await; }
         assert!(json!(chat.model.heard().last().unwrap().messages()).to_string().contains(&sha256), "until then it's shown");
 
         assert!(chat.http.delete(format!("{}/assets/sky", chat.at)).send().await.unwrap().status().is_success());
