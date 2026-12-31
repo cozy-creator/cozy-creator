@@ -434,8 +434,12 @@ fn held_as<'a>(written: &'a Written, name: &str) -> Option<&'a Boxed> {
 
 /// Which box of `written` a clip or a shot names, without a take.
 fn boxed<'a>(written: &'a Written, name: &str) -> Option<&'a Boxed> {
-    let inner = bare(name);
-    written.get(graph::mention(inner).map_or(inner, |read| read.name))
+    written.get(&named_in(bare(name)))
+}
+
+/// The name in `inner`, which may say a take or a part of its time too. `Harbour.Night` is a name of its own.
+fn named_in(inner: &str) -> String {
+    graph::mention(inner).filter(|read| read.part.is_none()).map_or_else(|| as_name(inner), |read| read.name.to_owned())
 }
 
 /// The shots and the film of `asked` as they're meant, with what there is to know of that: a shot called as the film is gets a name of its own, a box
@@ -546,7 +550,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
                 order[..at].last().map(|one| (*one).to_owned())
             };
             let inner = shot.after.as_deref().map(bare).filter(|after| !after.is_empty()).map(str::to_owned).or_else(before_it);
-            let known = inner.as_deref().map(|inner| graph::mention(inner).map_or(inner, |read| read.name)).and_then(|of| {
+            let known = inner.as_deref().map(named_in).and_then(|of| {
+                let of = of.as_str();
                 let of = written.get(of).map_or_else(|| as_name(of), |held| held.name.clone());
                 let there = written.get(&of).is_some() || shots.iter().any(|shot| name_key(&as_name(&shot.shot)) == name_key(&of));
                 (there && name_key(&of) != name_key(&name)).then_some(of)
@@ -663,7 +668,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
             film.iter().enumerate().filter_map(|(n, clip)| {
                 let path = |key: &str| format!("film[{n}].{key}");
                 let inner = bare(&clip.clip);
-                let of = graph::mention(inner).filter(|read| read.part.is_none()).map_or_else(|| as_name(inner), |read| read.name.to_owned());
+                let of = named_in(inner);
                 let (call, there) = (of_call(&of), written.get(&of));
                 if call.is_none() && there.is_none() {
                     notes.push(format!("The film leaves out {of}: there's no such shot and no such box yet."));
