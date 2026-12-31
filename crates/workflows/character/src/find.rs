@@ -1,8 +1,10 @@
-//! Stills of somebody, or of a place, out of a video: what shows a video model who comes back into the picture (`cl-1580`).
+//! The best picture of a thing, somebody or a place out of a video (`cl-1580`, `cr-580`). SAM 3 says where they are in four pictures a
+//! second, a few measures choose the picture, and Qwen4 is asked only which one is meant if several fit.
 use super::{CROP, CropRect, FRAMES, ask, invalid};
 use cozy_model_catalog::models::{
     birefnet::RemoveBackgroundInput,
     character::{CropInput, FindInVideoInput, FramesInput},
+    sam3::SegmentInput,
 };
 use cozy_plugin_spec::{MediaKind, ModelInputs as _, StagedMedia};
 use serde::{Deserialize, Serialize};
@@ -10,19 +12,33 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use strassen::prelude::*;
 
-/// As many pictures as the language model takes in one question.
-const MOST: usize = 16;
-/// The side of a head and shoulders, in pixels.
+/// As many pictures as SAM 3 takes in one call, and how many a second are looked at if that's enough.
+const MOST: usize = 64;
+const A_SECOND: f64 = 4.0;
+/// As many as the language model takes in one question.
+const SHOWN: usize = 16;
+/// The side of a head and shoulders, in pixels. A picture that is larger than this gives H3 no more.
 const SIDE: u32 = 768;
+const LARGE: f64 = 512.0;
+/// Of what is smaller, nobody could say what it is.
+const SMALL: f64 = 48.0;
 /// How much of a picture's width a place needs that nobody is in.
 const ENOUGH: f64 = 0.25;
+/// Whoever moves is still the same one a quarter of a second later if this much of the two boxes is common.
+const SAME: f64 = 0.3;
+const PERSON: &str = "person";
+const ANIMAL: &str = "animal";
+const FACE: &str = "face";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, WireSchema)]
 pub struct Found {
-    /// Head and shoulders on white, or a part of the place without anybody in it.
     pub pictures: Vec<Image>,
-    /// Whom each shows, by their number in `look_for`, from 0. Who wasn't found isn't there.
+    /// What each shows, by its number in `look_for`, from 0. What wasn't found isn't there.
     pub of: Vec<i64>,
+    /// The second of the video it's from, how sure it is, and left, top, right and bottom of what was found there, in pixels.
+    pub at_s: Vec<f64>,
+    pub scores: Vec<f64>,
+    pub boxes: Vec<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, WireSchema)]
@@ -30,44 +46,147 @@ pub struct Frames {
     pub frames: Vec<Image>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum As {
+    Head,
+    CutOut,
+    Crop,
+    Whole,
+    Empty,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct Look {
-    looks: String,
+    #[serde(default)]
+    what: Vec<String>,
+    looks: Option<String>,
+    #[serde(rename = "as")]
+    shape: Option<As>,
     #[serde(default)]
     place: bool,
+    #[serde(default)]
     from_s: f64,
-    until_s: f64,
+    until_s: Option<f64>,
+    most: Option<usize>,
 }
 
-#[derive(Deserialize)]
-struct Chosen {
-    pictures: Vec<usize>,
+impl Look {
+    fn shape(&self) -> As {
+        match self.shape {
+            Some(shape) => shape,
+            None if self.place => As::Empty,
+            None if self.what.is_empty() => As::Head,
+            None => As::Crop,
+        }
+    }
+
+    /// The names it's looked for by.
+    fn names(&self) -> Vec<&str> {
+        match self.what.is_empty() || self.shape() == As::Empty {
+            true => vec![PERSON, ANIMAL],
+            false => self.what.iter().map(|name| name.trim()).collect(),
+        }
+    }
+
+    fn covers(&self, at: f64) -> bool {
+        at >= self.from_s && self.until_s.is_none_or(|until| at < until)
+    }
 }
 
-#[derive(Deserialize)]
-struct Head {
-    #[serde(rename = "in_the_picture")]
-    there: bool,
-    head_and_shoulders: [f64; 4],
+/// One thing in one picture: left, top, right and bottom in its pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Hit {
+    frame: usize,
+    name: usize,
+    bounds: [f64; 4],
+    score: f64,
 }
 
-#[derive(Deserialize)]
-struct Bodies {
-    bodies: Vec<[f64; 4]>,
+fn size([left, top, right, bottom]: [f64; 4]) -> [f64; 2] {
+    [(right - left).max(0.0), (bottom - top).max(0.0)]
 }
 
-fn rectangle() -> Value {
-    json!({"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "integer", "minimum": 0, "maximum": 1000}})
+fn area(bounds: [f64; 4]) -> f64 {
+    size(bounds).iter().product()
 }
 
-fn record(fields: Value) -> Value {
-    let names: Vec<&String> = fields.as_object().into_iter().flat_map(|fields| fields.keys()).collect();
-    json!({"type": "object", "required": names, "additionalProperties": false, "properties": fields})
+fn common(a: [f64; 4], b: [f64; 4]) -> f64 {
+    area([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])])
 }
 
-/// `MOST` moments at most, two a second at most, spread over the seconds in which something of `look` is to be found.
-fn moments(look: &[Look]) -> Vec<f64> {
-    let mut spans: Vec<(f64, f64)> = look.iter().map(|one| (one.from_s.max(0.0), one.until_s)).filter(|(from, until)| until > from).collect();
+fn alike(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let both = common(a, b);
+    both / (area(a) + area(b) - both).max(1.0)
+}
+
+/// `hits` by whom they show: those of one name whose boxes in neighbouring pictures lie on each other.
+fn appearances(hits: &[Hit]) -> Vec<Vec<Hit>> {
+    let mut all: Vec<Vec<Hit>> = vec![];
+    let mut sorted = hits.to_vec();
+    sorted.sort_by(|a, b| a.frame.cmp(&b.frame).then(b.score.total_cmp(&a.score)));
+    for hit in sorted {
+        let before = |one: &&mut Vec<Hit>| one.last().filter(|last| last.name == hit.name && last.frame + 1 == hit.frame).map_or(0.0, |last| alike(last.bounds, hit.bounds));
+        match all.iter_mut().max_by(|a, b| before(a).total_cmp(&before(b))).filter(|one| before(one) >= SAME) {
+            Some(one) => one.push(hit),
+            None => all.push(vec![hit]),
+        }
+    }
+    all
+}
+
+/// The pixels of a picture, as they're measured.
+struct Pixels {
+    width: usize,
+    height: usize,
+    grey: Vec<f32>,
+}
+
+impl Pixels {
+    fn new(width: usize, height: usize, rgb: &[u8]) -> Self {
+        let grey = rgb.chunks_exact(3).map(|p| 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])).collect();
+        Self { width, height, grey }
+    }
+
+    /// How sharp it is within `bounds`: how much neighbours differ, on a grid of the same number of points whatever its size.
+    fn sharp(&self, [left, top, right, bottom]: [f64; 4]) -> f64 {
+        const POINTS: usize = 128;
+        let at = |i: usize, from: f64, to: f64, most: usize| (from + (to - from) * (i as f64 + 0.5) / POINTS as f64).clamp(1.0, most as f64 - 2.0) as usize;
+        let mut sum = 0.0;
+        for i in 0..POINTS {
+            for j in 0..POINTS {
+                let n = at(i, top, bottom, self.height) * self.width + at(j, left, right, self.width);
+                let around = self.grey[n - 1] + self.grey[n + 1] + self.grey[n - self.width] + self.grey[n + self.width];
+                sum += f64::from(4.0 * self.grey[n] - around).powi(2);
+            }
+        }
+        (sum / (POINTS * POINTS) as f64).sqrt()
+    }
+
+    /// Whether `bounds` keep clear of the picture's edges: a part of 4 for each edge they do.
+    fn whole(&self, [left, top, right, bottom]: [f64; 4]) -> f64 {
+        let (w, h) = (self.width as f64, self.height as f64);
+        [left > 0.004 * w, top > 0.004 * h, right < 0.996 * w, bottom < 0.996 * h].iter().filter(|clear| **clear).count() as f64 / 4.0
+    }
+}
+
+/// How good a picture of it each of `one`'s hits is: large, whole, with nobody before it, and sharp beside its other pictures.
+fn worth(one: &[Hit], all: &[Hit], pictures: &[Pixels]) -> Vec<f64> {
+    let sharp: Vec<f64> = one.iter().map(|hit| pictures[hit.frame].sharp(hit.bounds)).collect();
+    let sharpest = sharp.iter().copied().fold(1e-6, f64::max);
+    one.iter().zip(sharp).map(|(hit, sharp)| {
+        let [width, height] = size(hit.bounds);
+        if width.min(height) < SMALL { return 0.0 }
+        let large = (width.max(height) / LARGE).min(1.0);
+        // Another of its kind over it: which of the two is before the other, a box doesn't say.
+        let over = all.iter().filter(|other| other.frame == hit.frame && other.name == hit.name && *other != hit).map(|other| common(other.bounds, hit.bounds) / area(hit.bounds)).fold(0.0, f64::max);
+        hit.score * large.sqrt() * (0.5 + 0.5 * pictures[hit.frame].whole(hit.bounds)) * (1.0 - 0.5 * over.min(1.0)) * (sharp / sharpest).sqrt()
+    }).collect()
+}
+
+/// `MOST` moments at most, `A_SECOND` if that's enough, spread over the seconds in which something of `look` is to be found.
+fn moments(look: &[Look], ends: f64) -> Vec<f64> {
+    let mut spans: Vec<(f64, f64)> = look.iter().map(|one| (one.from_s.max(0.0), one.until_s.unwrap_or(ends).min(ends))).filter(|(from, until)| until > from).collect();
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut whole: Vec<(f64, f64)> = vec![];
     for (from, until) in spans {
@@ -77,102 +196,271 @@ fn moments(look: &[Look]) -> Vec<f64> {
         }
     }
     let seconds: f64 = whole.iter().map(|(from, until)| until - from).sum();
-    let count = ((seconds * 2.0).ceil() as usize).min(MOST);
+    let count = ((seconds * A_SECOND).ceil() as usize).min(MOST);
     (0..count).filter_map(|n| {
         let mut at = seconds * (n as f64 + 0.5) / count as f64;
         whole.iter().find_map(|(from, until)| if at < until - from { Some(from + at) } else { at -= until - from; None })
     }).collect()
 }
 
-fn choice(look: &[Look], count: usize) -> String {
-    let asked: Vec<String> = look.iter().enumerate().map(|(n, one)| match one.place {
-        true => format!("{}. A place: {}", n + 1, one.looks),
-        false => format!("{}. Somebody: {}", n + 1, one.looks),
-    }).collect();
-    format!(
-        "These {count} pictures are from one video, in order, numbered from 1. For each of the following choose one picture.\n{}\n\
-         For somebody: the picture that a stranger would know them by best: their face large, sharp, well lit, turned to the camera and with nothing before it. \
-         For a place: the picture that shows the most of it with the fewest people and animals in it. \
-         0 if no picture shows them. Do not take somebody else for them. Answer with one number for each, in the same order.",
-        asked.join("\n")
-    )
+fn part(width: u32, height: u32, [left, top, right, bottom]: [f64; 4]) -> CropRect {
+    let (left, top) = (left.clamp(0.0, f64::from(width) - 1.0) as u32, top.clamp(0.0, f64::from(height) - 1.0) as u32);
+    CropRect { x: left, y: top, width: (right.ceil() as u32).clamp(left + 1, width) - left, height: (bottom.ceil() as u32).clamp(top + 1, height) - top }
 }
 
-/// The square around `bounds`, of 1000 each way, with a little room, inside a picture of `width` by `height`. None: too small to be known by.
-fn square(width: u32, height: u32, [left, top, right, bottom]: [f64; 4]) -> Option<CropRect> {
+/// `bounds` with a little room.
+fn with_room(bounds: [f64; 4]) -> [f64; 4] {
+    let room = 0.06 * size(bounds).into_iter().fold(0.0, f64::max);
+    [bounds[0] - room, bounds[1] - room, bounds[2] + room, bounds[3] + room]
+}
+
+/// The square around somebody's head and shoulders in a picture of `width` by `height`: by their face, or else the upper part of them.
+fn head(width: u32, height: u32, bounds: [f64; 4], face: Option<[f64; 4]>) -> CropRect {
     let (w, h) = (f64::from(width), f64::from(height));
-    let (left, top, right, bottom) = (left * w / 1000.0, top * h / 1000.0, right * w / 1000.0, bottom * h / 1000.0);
-    if right - left < 48.0 || bottom - top < 48.0 { return None }
-    let side = ((right - left).max(bottom - top) * 1.1).min(w).min(h).floor();
-    let within = |middle: f64, most: f64| (middle - side / 2.0).clamp(0.0, most - side).floor() as u32;
-    // Its lower edge stays where it is: the room is for the hair.
-    let y = (bottom - side).clamp(0.0, h - side).floor() as u32;
-    Some(CropRect { x: within(f64::midpoint(left, right), w), y, width: side as u32, height: side as u32 })
+    let (middle, top, side) = match face {
+        Some(face) => {
+            let [across, down] = size(face);
+            let head = across.max(down);
+            (f64::midpoint(face[0], face[2]), face[1] - 0.6 * head, 2.6 * head)
+        }
+        None => (f64::midpoint(bounds[0], bounds[2]), bounds[1], 1.1 * size(bounds)[0].min(size(bounds)[1])),
+    };
+    let side = side.min(w).min(h).floor();
+    CropRect { x: (middle - side / 2.0).clamp(0.0, w - side) as u32, y: top.clamp(0.0, h - side) as u32, width: side as u32, height: side as u32 }
 }
 
 /// The widest part of a picture of `width` by `height`, as high as it is, that none of `bodies` is in. None: it's too narrow to show a place.
 fn empty(width: u32, height: u32, bodies: &[[f64; 4]]) -> Option<CropRect> {
-    let mut taken: Vec<(f64, f64)> = bodies.iter().map(|[left, _, right, _]| (left.min(*right) - 10.0, left.max(*right) + 10.0)).collect();
+    let (all, room) = (f64::from(width), f64::from(width) / 100.0);
+    let mut taken: Vec<(f64, f64)> = bodies.iter().map(|[left, _, right, _]| (left - room, right + room)).collect();
     taken.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (mut at, mut widest) = (0.0, (0.0, 0.0));
-    for (left, right) in taken.into_iter().chain([(1000.0, 1000.0)]) {
+    for (left, right) in taken.into_iter().chain([(all, all)]) {
         if left - at > widest.1 - widest.0 { widest = (at, left) }
         at = at.max(right);
     }
     let (left, right) = widest;
-    let pixels = |at: f64| (at * f64::from(width) / 1000.0) as u32;
-    (right - left >= ENOUGH * 1000.0).then(|| CropRect { x: pixels(left), y: 0, width: pixels(right) - pixels(left), height })
+    (right - left >= ENOUGH * all).then(|| CropRect { x: left as u32, y: 0, width: (right - left) as u32, height })
 }
 
-fn answer<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
-    serde_json::from_str(text).map_err(|_| invalid("The vision model's answer about the video can't be read. Try again."))
+/// What is given of a look: the picture it's in, and which part of it.
+struct Chosen {
+    of: usize,
+    frame: usize,
+    bounds: [f64; 4],
+    score: f64,
+    name: usize,
+    part: CropRect,
+}
+
+/// What a video's pictures show.
+struct Seen {
+    frames: Vec<Image>,
+    at_s: Vec<f64>,
+    pictures: Vec<Pixels>,
+    names: Vec<String>,
+    hits: Vec<Hit>,
+}
+
+impl Seen {
+    /// Those that `look` asks for, in its seconds.
+    fn of(&self, look: &Look) -> Vec<Hit> {
+        let names = look.names();
+        self.hits.iter().filter(|hit| names.contains(&self.names[hit.name].as_str()) && look.covers(self.at_s[hit.frame])).copied().collect()
+    }
+
+    fn sides(&self, frame: usize) -> (u32, u32) {
+        (self.frames[frame].width(), self.frames[frame].height())
+    }
+
+    /// The picture that shows a place best with nobody in it.
+    fn empty(&self, of: usize, look: &Look) -> Option<Chosen> {
+        let hits = self.of(look);
+        let free = |frame: usize| {
+            let (width, height) = self.sides(frame);
+            let part = empty(width, height, &hits.iter().filter(|hit| hit.frame == frame).map(|hit| hit.bounds).collect::<Vec<_>>())?;
+            let bounds = [part.x, part.y, part.x + part.width, part.y + part.height].map(f64::from);
+            Some((f64::from(part.width) * self.pictures[frame].sharp(bounds).sqrt(), frame, part, bounds))
+        };
+        let best = (0..self.frames.len()).filter(|frame| look.covers(self.at_s[*frame])).filter_map(free).max_by(|a, b| a.0.total_cmp(&b.0));
+        best.map(|(_, frame, part, bounds)| Chosen { of, frame, bounds, score: 1.0, name: 0, part })
+    }
+
+    /// The picture that shows the most of several things together, each whole.
+    fn together(&self, of: usize, look: &Look) -> Option<Chosen> {
+        let hits = self.of(look);
+        let shown = |frame: usize| {
+            let here: Vec<&Hit> = hits.iter().filter(|hit| hit.frame == frame).collect();
+            let of_name = |name: &usize| here.iter().filter(|hit| hit.name == *name).map(|hit| hit.score * self.pictures[frame].whole(hit.bounds)).fold(0.0, f64::max);
+            let names: BTreeSet<usize> = here.iter().map(|hit| hit.name).collect();
+            let sum: f64 = names.iter().map(of_name).sum();
+            let first = here.first()?.bounds;
+            let bounds = here.iter().fold(first, |a, hit| [a[0].min(hit.bounds[0]), a[1].min(hit.bounds[1]), a[2].max(hit.bounds[2]), a[3].max(hit.bounds[3])]);
+            let (width, height) = self.sides(frame);
+            let all = [0.0, 0.0, f64::from(width), f64::from(height)];
+            // The sharper one of two that show as much.
+            Some((sum + 0.1 * (self.pictures[frame].sharp(all) / 50.0).min(1.0), frame, bounds, sum / names.len() as f64))
+        };
+        let best = (0..self.frames.len()).filter_map(shown).max_by(|a, b| a.0.total_cmp(&b.0));
+        best.map(|(_, frame, bounds, score)| {
+            let (width, height) = self.sides(frame);
+            Chosen { of, frame, bounds, score, name: 0, part: CropRect { x: 0, y: 0, width, height } }
+        })
+    }
+
+    /// The best picture of each one that fits, the best first.
+    fn each(&self, look: &Look) -> Vec<(f64, Hit)> {
+        let hits = self.of(look);
+        let mut best: Vec<(f64, Hit)> = appearances(&hits).iter().filter_map(|one| {
+            let worth = worth(one, &hits, &self.pictures);
+            // Somebody is known by their face.
+            let faced = |hit: &Hit| if look.shape() == As::Head && self.face(hit).is_none() { 0.3 } else { 1.0 };
+            worth.into_iter().zip(one).map(|(worth, hit)| (worth * faced(hit), *hit)).max_by(|a, b| a.0.total_cmp(&b.0))
+        }).filter(|(worth, _)| *worth > 0.0).collect();
+        best.sort_by(|a, b| b.0.total_cmp(&a.0));
+        best
+    }
+
+    /// The face in the upper half of somebody.
+    fn face(&self, hit: &Hit) -> Option<[f64; 4]> {
+        let half = [hit.bounds[0], hit.bounds[1], hit.bounds[2], f64::midpoint(hit.bounds[1], hit.bounds[3])];
+        let within = |face: &&Hit| face.frame == hit.frame && self.names[face.name] == FACE && common(face.bounds, half) > 0.6 * area(face.bounds);
+        self.hits.iter().filter(within).max_by(|a, b| area(a.bounds).total_cmp(&area(b.bounds))).map(|face| face.bounds)
+    }
+
+    fn chosen(&self, of: usize, look: &Look, hit: &Hit) -> Chosen {
+        let (width, height) = self.sides(hit.frame);
+        let part = match look.shape() {
+            As::Head => head(width, height, hit.bounds, self.face(hit)),
+            As::Whole | As::Empty => CropRect { x: 0, y: 0, width, height },
+            As::Crop | As::CutOut => part(width, height, with_room(hit.bounds)),
+        };
+        Chosen { of, frame: hit.frame, bounds: hit.bounds, score: hit.score, name: hit.name, part }
+    }
+}
+
+async fn see(req: &mut Request<'_>, input: &FindInVideoInput, look: &[Look]) -> Result<Seen> {
+    let staged = strassen_model::staged_media_digest(&input.video);
+    let path = input.video.resolved().and_then(|video| video.path()).ok_or_else(|| invalid("The video isn't here."))?;
+    let times = strassen_media::Mp4Reader::video_frame_times(path).map_err(invalid)?;
+    let ends = times.last().map_or(0.0, |last| last + 1e-3);
+    let at_s = moments(look, ends);
+    if at_s.is_empty() {
+        return Err(invalid("The video has nothing in the seconds asked for."));
+    }
+    req.stage("Looking through the video");
+    let video = StagedMedia::with_kind(staged, MediaKind::Video).map_err(invalid)?;
+    let Frames { frames } = req.spawn(FRAMES, FramesInput { video, at_s: at_s.clone() }).await?;
+    // Two moments that fall on one frame give one picture.
+    let shown: BTreeSet<usize> = at_s.iter().map(|at| times.partition_point(|time| time <= at).saturating_sub(1)).collect();
+    let at_s: Vec<f64> = shown.into_iter().map(|n| times[n]).collect();
+    let mut names: Vec<String> = vec![];
+    for name in look.iter().flat_map(Look::names).chain(look.iter().any(|one| one.shape() == As::Head).then_some(FACE)) {
+        if !names.iter().any(|held| held == name) { names.push(name.to_owned()) }
+    }
+    if names.len() > 8 {
+        return Err(invalid("At most eight different names can be looked for at once."));
+    }
+    let segment = json!({"images": frames.iter().map(Image::staged_ref).collect::<Vec<_>>(), "what": names, "outlines": false, "most": 50});
+    let found = req.spawn(sam3::SEGMENT, SegmentInput::from_wire_value(segment).map_err(invalid)?).await?;
+    let hits = (0..found.scores.len()).filter_map(|n| {
+        Some(Hit { frame: found.image[n] as usize, name: found.what[n] as usize, bounds: found.boxes[n].clone().try_into().ok()?, score: found.scores[n] })
+    }).collect();
+    let mut pictures = vec![];
+    for frame in &frames {
+        let picture = req.open_image(frame).await?;
+        pictures.push(Pixels::new(picture.width() as usize, picture.height() as usize, &picture.to_rgb8()?));
+    }
+    Ok(Seen { frames, at_s, pictures, names, hits })
+}
+
+/// Which of `best` is the one that `looks` describes. None: none of them.
+async fn meant(req: &mut Request<'_>, seen: &Seen, best: &[(f64, Hit)], looks: &str) -> Result<Option<usize>> {
+    let mut shown = vec![];
+    for (_, hit) in best.iter().take(SHOWN) {
+        let (width, height) = seen.sides(hit.frame);
+        let CropRect { x, y, width, height } = part(width, height, with_room(hit.bounds));
+        let image = StagedMedia::new(seen.frames[hit.frame].staged_ref()).map_err(invalid)?;
+        shown.push(req.spawn(CROP, CropInput { image, x, y, width, height, side: Some(width.max(height).min(SIDE)) }).await?.staged_ref());
+    }
+    let count = shown.len();
+    let question = format!(
+        "These {count} pictures are cut out of one video, numbered from 1. Which one shows the one described here? 0 if none does. Do not take somebody else for them. \
+         Of several that show them, the one that a stranger would know them by best.\nThe one described: {looks}"
+    );
+    let schema = json!({"type": "object", "required": ["picture"], "additionalProperties": false, "properties": {"picture": {"type": "integer", "minimum": 0, "maximum": count}}});
+    #[derive(Deserialize)]
+    struct Answer {
+        picture: usize,
+    }
+    let answer: Answer = serde_json::from_str(&ask(req, &shown, &question, Some(schema)).await?).map_err(|_| invalid("The vision model's answer about the video can't be read. Try again."))?;
+    Ok(answer.picture.checked_sub(1).filter(|at| *at < count))
 }
 
 pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Result<Found> {
     let look: Vec<Look> = input.look_for.iter().map(|one| serde_json::from_value(one.clone()).map_err(invalid)).collect::<Result<_>>()?;
-    let at_s = moments(&look);
-    if at_s.is_empty() {
-        return Err(invalid("Say from which second until which to look."));
-    }
-    req.stage("Looking through the video");
-    let video = StagedMedia::with_kind(strassen_model::staged_media_digest(&input.video), MediaKind::Video).map_err(invalid)?;
-    let Frames { frames } = req.spawn(FRAMES, FramesInput { video, at_s }).await?;
-    let ids: Vec<String> = frames.iter().map(Image::staged_ref).collect();
-    let number = json!({"type": "integer", "minimum": 0, "maximum": frames.len()});
-    let schema = record(json!({"pictures": {"type": "array", "minItems": look.len(), "maxItems": look.len(), "items": number}}));
-    let chosen: Chosen = answer(&ask(req, &ids, &choice(&look, frames.len()), Some(schema)).await?)?;
+    let seen = see(req, &input, &look).await?;
+    let mut chosen = vec![];
     // All questions first: what cuts out may need the memory that the language model is in.
-    let (mut heads, mut places) = (vec![], vec![]);
-    for (n, (one, picture)) in look.iter().zip(&chosen.pictures).enumerate() {
-        let Some(frame) = picture.checked_sub(1).and_then(|at| frames.get(at)) else { continue };
-        let (width, height) = (frame.width(), frame.height());
-        if one.place {
-            let schema = record(json!({"bodies": {"type": "array", "maxItems": 12, "items": rectangle()}}));
-            let Bodies { bodies } = answer(&ask(req, &[frame.staged_ref()], BODIES, Some(schema)).await?)?;
-            places.extend(empty(width, height, &bodies).map(|part| (n, frame, part)));
-        } else {
-            let schema = record(json!({"in_the_picture": {"type": "boolean"}, "head_and_shoulders": rectangle()}));
-            let head: Head = answer(&ask(req, &[frame.staged_ref()], &format!("{HEAD}{}", one.looks), Some(schema)).await?)?;
-            heads.extend(square(width, height, head.head_and_shoulders).filter(|_| head.there).map(|part| (n, frame, part)));
+    for (of, one) in look.iter().enumerate() {
+        match one.shape() {
+            As::Empty => chosen.extend(seen.empty(of, one)),
+            As::Whole if one.what.len() > 1 => chosen.extend(seen.together(of, one)),
+            shape => {
+                let mut best = seen.each(one);
+                if let Some(looks) = one.looks.as_deref().filter(|looks| !looks.trim().is_empty() && (best.len() > 1 || shape == As::Head) && !best.is_empty()) {
+                    match meant(req, &seen, &best, looks).await? {
+                        Some(at) => best = vec![best[at]],
+                        // A name fits what it's given for; by a description alone, nobody is better than somebody else.
+                        None if one.what.is_empty() => best.clear(),
+                        None => req.warn("look_for", format!("Nothing found looks like \"{looks}\". The best \"{}\" was taken.", one.what.join("\", \""))),
+                    }
+                }
+                chosen.extend(best.iter().take(one.most.unwrap_or(1).max(1)).map(|(_, hit)| seen.chosen(of, one, hit)));
+            }
         }
     }
-    req.stage("Cutting them out");
     let mut found = Found::default();
-    let mut keep = |n: usize, picture: Image| {
-        found.pictures.push(picture);
-        found.of.push(n as i64);
-    };
-    for (n, frame, CropRect { x, y, width, height }) in places {
-        let image = StagedMedia::new(frame.staged_ref()).map_err(invalid)?;
-        keep(n, req.spawn(CROP, CropInput { image, x, y, width, height, side: None }).await?);
+    if chosen.is_empty() {
+        return Ok(found);
     }
-    for (n, frame, CropRect { x, y, width, height }) in heads {
+    req.stage("Cutting them out");
+    for one in chosen {
+        let CropRect { x, y, width, height } = one.part;
+        let frame = &seen.frames[one.frame];
         let image = StagedMedia::new(frame.staged_ref()).map_err(invalid)?;
-        let head = req.spawn(CROP, CropInput { image, x, y, width, height, side: Some(SIDE) }).await?;
-        let cut = RemoveBackgroundInput::from_wire_value(json!({"image": head.staged_ref(), "output_mode": "white"})).map_err(invalid)?;
-        keep(n, req.spawn(birefnet::REMOVE_BACKGROUND, cut).await?);
+        let picture = match look[one.of].shape() {
+            As::Whole => frame.clone(),
+            As::Crop | As::Empty => req.spawn(CROP, CropInput { image, x, y, width, height, side: None }).await?,
+            As::Head => {
+                let head = req.spawn(CROP, CropInput { image, x, y, width, height, side: Some(SIDE) }).await?;
+                let cut = RemoveBackgroundInput::from_wire_value(json!({"image": head.staged_ref(), "output_mode": "white"})).map_err(invalid)?;
+                req.spawn(birefnet::REMOVE_BACKGROUND, cut).await?
+            }
+            As::CutOut => cut_out(req, &seen, &one).await?,
+        };
+        found.pictures.push(picture);
+        found.of.push(one.of as i64);
+        found.at_s.push(seen.at_s[one.frame]);
+        found.scores.push(one.score);
+        found.boxes.push(one.bounds.to_vec());
     }
     Ok(found)
+}
+
+/// The thing itself on white, by its outline.
+async fn cut_out(req: &mut Request<'_>, seen: &Seen, one: &Chosen) -> Result<Image> {
+    let frame = &seen.frames[one.frame];
+    let segment = json!({"images": [frame.staged_ref()], "what": [seen.names[one.name]], "most": 50});
+    let outlines = req.spawn(sam3::SEGMENT, SegmentInput::from_wire_value(segment).map_err(invalid)?).await?;
+    let near = |n: &usize| <[f64; 4]>::try_from(outlines.boxes[*n].clone()).map_or(0.0, |bounds| alike(bounds, one.bounds));
+    let at = (0..outlines.masks.len()).max_by(|a, b| near(a).total_cmp(&near(b))).ok_or_else(|| invalid("What was found has no outline."))?;
+    let (picture, mask) = (req.open_image(frame).await?, req.open_image(&outlines.masks[at]).await?);
+    let (rgb, mask) = (picture.to_rgb8()?, mask.to_rgb8()?);
+    let CropRect { x, y, width, height } = one.part;
+    let row = |line: u32| (x..x + width).map(move |column| ((line * picture.width() + column) * 3) as usize);
+    let made = (y..y + height).flat_map(row).flat_map(|n| if mask[n] > 127 { [rgb[n], rgb[n + 1], rgb[n + 2]] } else { [255; 3] }).collect();
+    req.image_from_host(HostImage::from_rgb8(width, height, made)?, &ImageEncode::png()).await
 }
 
 /// The pictures that `video` shows at `at_s`.
@@ -190,50 +478,80 @@ pub(super) async fn frames(req: &mut Request<'_>, input: FramesInput) -> Result<
     Ok(Frames { frames })
 }
 
-const HEAD: &str = "Coordinates go from 0 to 1000 across the picture's width and height. If the one described below is in the picture, give the rectangle [left, top, right, bottom] around \
-    their head and shoulders, from the top of their hair down to the upper chest, with both shoulders in it. Of an animal, the head and neck. If somebody else is in the picture, too, \
-    go by the description. If the one described is not in it, say so and give [0, 0, 0, 0].\nThe one described: ";
-
-const BODIES: &str = "Coordinates go from 0 to 1000 across the picture's width and height. Give a rectangle [left, top, right, bottom] around each person and each animal in the picture, \
-    with everything of them that can be seen, also an arm at the edge. An empty list if there is nobody.";
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn look(from_s: f64, until_s: f64) -> Look {
-        Look { looks: "a cat".into(), place: false, from_s, until_s }
+        serde_json::from_value(json!({"looks": "a cat", "from_s": from_s, "until_s": until_s})).unwrap()
     }
 
     #[test]
     fn it_looks_where_they_were_and_nowhere_else() {
-        assert_eq!(moments(&[look(0.0, 1.0)]), [0.25, 0.75]);
-        assert!(moments(&[look(5.0, 5.0)]).is_empty());
-        let two = moments(&[look(24.0, 36.0), look(0.0, 12.0), look(6.0, 12.0)]);
+        assert_eq!(moments(&[look(0.0, 0.5)], 60.0), [0.125, 0.375]);
+        assert!(moments(&[look(5.0, 5.0)], 60.0).is_empty() && moments(&[look(9.0, 12.0)], 8.0).is_empty());
+        let two = moments(&[look(24.0, 36.0), look(0.0, 12.0), look(6.0, 12.0)], 60.0);
         assert_eq!(two.len(), MOST);
         assert!(two.iter().all(|at| (0.0..12.0).contains(at) || (24.0..36.0).contains(at)), "{two:?}");
         assert_eq!(two.iter().filter(|at| **at < 12.0).count(), MOST / 2);
     }
 
     #[test]
+    fn what_was_asked_before_names_existed_means_the_same() {
+        let shape = |asked: Value| serde_json::from_value::<Look>(asked).unwrap().shape();
+        assert_eq!(shape(json!({"looks": "Mara: grey hair", "place": false, "from_s": 1.0, "until_s": 5.0})), As::Head);
+        assert_eq!(shape(json!({"looks": "a workshop", "place": true, "from_s": 1.0, "until_s": 5.0})), As::Empty);
+        assert_eq!(shape(json!({"what": ["robot"]})), As::Crop);
+    }
+
+    fn hit(frame: usize, bounds: [f64; 4]) -> Hit {
+        Hit { frame, name: 0, bounds, score: 0.9 }
+    }
+
+    #[test]
+    fn whoever_moves_a_little_is_the_same_and_after_a_cut_is_another() {
+        let left = |frame: usize| hit(frame, [100.0 + 10.0 * frame as f64, 100.0, 300.0 + 10.0 * frame as f64, 600.0]);
+        let right = |frame: usize| hit(frame, [800.0, 100.0, 1000.0, 600.0]);
+        let all = appearances(&[left(0), right(0), left(1), right(1), left(2), hit(3, [500.0, 0.0, 700.0, 300.0])]);
+        assert_eq!(all.iter().map(Vec::len).collect::<Vec<_>>(), [3, 2, 1]);
+    }
+
+    /// Stripes, and the same stripes washed out.
+    fn stripes(strong: u8) -> Pixels {
+        let rgb: Vec<u8> = (0..1344 * 768).flat_map(|n| [if n % 1344 / 3 % 2 == 0 { 128 - strong } else { 128 + strong }; 3]).collect();
+        Pixels::new(1344, 768, &rgb)
+    }
+
+    #[test]
+    fn the_best_picture_is_large_whole_sharp_and_has_nobody_before_it() {
+        let pictures = [stripes(60), stripes(5), stripes(60), stripes(60), stripes(60)];
+        let good = [400.0, 100.0, 800.0, 700.0];
+        let one = [hit(0, good), hit(1, good), hit(2, [0.0, 168.0, 400.0, 768.0]), hit(3, [600.0, 300.0, 680.0, 420.0]), hit(4, good)];
+        let mut all = one.to_vec();
+        all.push(hit(4, [500.0, 100.0, 900.0, 700.0]));
+        let worth = worth(&one, &all, &pictures);
+        assert!((1..5).all(|n| worth[n] < 0.9 * worth[0]), "{worth:?}");
+        assert_eq!(super::worth(&[hit(0, [10.0, 10.0, 40.0, 700.0])], &all, &pictures), [0.0]);
+    }
+
+    #[test]
     fn a_head_is_cut_out_as_a_square_inside_the_picture() {
-        let inside = |rect: CropRect| assert!(rect.width == rect.height && rect.x + rect.width <= 1344 && rect.y + rect.height <= 768, "{rect:?}");
-        let head = square(1344, 768, [400.0, 200.0, 600.0, 600.0]).unwrap();
+        let inside = |rect: CropRect| assert!(rect.width == rect.height && rect.width > 0 && rect.x + rect.width <= 1344 && rect.y + rect.height <= 768, "{rect:?}");
+        let face = [600.0, 200.0, 700.0, 330.0];
+        let head = head(1344, 768, [500.0, 150.0, 850.0, 768.0], Some(face));
         inside(head);
-        assert!(head.x < 537 && head.x + head.width > 807 && head.y < 154 && head.y + head.height >= 460, "{head:?}");
-        for bounds in [[0.0, 0.0, 300.0, 1000.0], [800.0, 700.0, 1000.0, 1000.0], [0.0, 0.0, 1000.0, 1000.0]] {
-            inside(square(1344, 768, bounds).unwrap());
+        assert!(f64::from(head.x) < 550.0 && f64::from(head.y) < 150.0 && f64::from(head.y + head.height) > 430.0, "{head:?}");
+        for (bounds, face) in [([0.0, 0.0, 300.0, 768.0], None), ([1200.0, 600.0, 1344.0, 768.0], None), ([0.0, 0.0, 1344.0, 768.0], Some([0.0, 0.0, 900.0, 768.0]))] {
+            inside(super::head(1344, 768, bounds, face));
         }
-        assert_eq!(square(1344, 768, [500.0, 500.0, 520.0, 540.0]), None);
-        assert_eq!(square(1344, 768, [600.0, 500.0, 500.0, 900.0]), None);
     }
 
     #[test]
     fn a_place_is_shown_by_the_widest_part_that_nobody_is_in() {
         let part = |bodies: &[[f64; 4]]| empty(1000, 500, bodies).map(|part| (part.x, part.width, part.height));
         assert_eq!(part(&[]), Some((0, 1000, 500)));
-        assert_eq!(part(&[[200.0, 300.0, 400.0, 1000.0]]), Some((410, 590, 500)));
+        assert_eq!(part(&[[200.0, 300.0, 400.0, 500.0]]), Some((410, 590, 500)));
         assert_eq!(part(&[[700.0, 0.0, 800.0, 9.0], [100.0, 0.0, 300.0, 9.0], [150.0, 0.0, 200.0, 9.0]]), Some((310, 380, 500)));
-        assert_eq!(part(&[[200.0, 0.0, 780.0, 1000.0]]), None);
+        assert_eq!(part(&[[200.0, 0.0, 780.0, 500.0]]), None);
     }
 }
