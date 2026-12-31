@@ -1451,7 +1451,7 @@ mod tests {
                         id.starts_with("cuda_backend::"),
                         "'{id}' must not look like a kernel"
                     );
-                    let expected_sm = if matches!(row.encoding, W_INT8 | W_W4A8) {
+                    let expected_sm = if matches!(row.encoding, W_INT8 | W_W4A8) || id.starts_with("cuda_backend::int8_") {
                         SmMask::INT8_MMA
                     } else {
                         SmMask::ALL_CUDA

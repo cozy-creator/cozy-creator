@@ -2879,7 +2879,7 @@ mod tests {
         use crate::exec::graph::{AttnBiasKind, AttnExtraMeta, OperandQuantMask, PrecisionReq};
         let kernel = |bias: TensorDesc| {
             let mut b = crate::exec::GraphBuilder::new();
-            let (q, kv) = (bf16(&[1, 2000, 64, 128]), bf16(&[1, 2001, 8, 128]));
+            let (q, kv) = (bf16(&[1, 300, 64, 128]), bf16(&[1, 301, 8, 128]));
             let inputs = vec![b.input("q", q.clone()), b.input("k", kv.clone()), b.input("v", kv), b.input("bias", bias)];
             let params = AttentionParams { heads: 64, kv_heads: 8, head_dim: 128, mask: AttentionMask::Dense, scale: None };
             let extra = AttnExtraMeta { q_segments: vec![], k_segments: vec![], key_len_input: None, bias_input: Some((3, AttnBiasKind::Key)) };
@@ -2892,17 +2892,17 @@ mod tests {
             assert!(choice.capture_safe);
             (choice.kernel_id.clone(), bind_cuda_plan(&graph, &plan).map(|_| ()))
         };
-        for shape in [vec![2001], vec![1, 64, 1, 2001], vec![1, 1, 2001]] {
+        for shape in [vec![301], vec![1, 64, 1, 301], vec![1, 1, 301]] {
             let (id, bound) = kernel(f32_desc(&shape));
             assert_eq!(id, "cuda_backend::int8_attention_key_bias");
             bound.unwrap();
         }
         // Eight biases for 64 heads, a bias for another number of keys, one for each query too, and one in 16 bits.
-        for bias in [f32_desc(&[1, 8, 1, 2001]), f32_desc(&[2000]), f32_desc(&[1, 64, 2000, 2001]), bf16(&[2001])] {
+        for bias in [f32_desc(&[1, 8, 1, 301]), f32_desc(&[300]), f32_desc(&[1, 64, 300, 301]), bf16(&[301])] {
             assert!(kernel(bias).1.is_err());
         }
-        assert_eq!(key_bias_strides(&[1, 64, 1, 2001], 2, 64, 2001), Some((0, 2001)));
-        assert_eq!(key_bias_strides(&[2, 64, 2001], 2, 64, 2001), Some((64 * 2001, 2001)));
+        assert_eq!(key_bias_strides(&[1, 64, 1, 301], 2, 64, 301), Some((0, 301)));
+        assert_eq!(key_bias_strides(&[2, 64, 301], 2, 64, 301), Some((64 * 301, 301)));
     }
 
     /// #5290 MF1/MF2: each of these plans on sm_120, and each used to launch a kernel that read
