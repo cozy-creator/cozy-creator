@@ -14,11 +14,12 @@ use axum::{
 };
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
-    Shot, ShotRef, Timeline, parse_inline_frame_mention, unwrap_single_mention,
+    Shot, ShotRef, Timeline, unwrap_single_mention,
 };
 
 use super::{
     CANCELED, Doc, GONE, Kind, STOPPING, Target, UNMADE, UNSENT, Walk, cannot, folder, format,
+    graph,
     media_type, vault, video_timeline,
 };
 use crate::{api::{Api, Refusal}, vlm};
@@ -156,8 +157,8 @@ fn resolve_ref_picture(
         }
         ShotRef::Mention { mention, .. } => {
             let Some(inner) = unwrap_single_mention(mention) else { return Err(missing()) };
-            let Some(parsed) = parse_inline_frame_mention(inner) else { return Err(missing()) };
-            let Some(selector) = parsed.selector else { return Err(missing()) };
+            let Some(parsed) = graph::mention(inner) else { return Err(missing()) };
+            let Some(selector) = parsed.frame() else { return Err(missing()) };
             (parsed.name, selector)
         }
         ShotRef::Digest { .. } => return Err(missing()),
