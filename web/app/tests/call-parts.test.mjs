@@ -2,10 +2,10 @@ import assert from "node:assert/strict"
 import { after, before, describe, it } from "node:test"
 import { createServer } from "vite"
 
-let vite, sectionsOf, rowsOf
+let vite, askedIn, sectionsOf, rowsOf
 before(async () => {
   vite = await createServer({ server: { middlewareMode: true }, appType: "custom", logLevel: "error" })
-  ;({ sectionsOf, rowsOf } = await vite.ssrLoadModule("/src/canvas/callParts.ts"))
+  ;({ askedIn, sectionsOf, rowsOf } = await vite.ssrLoadModule("/src/canvas/callParts.ts"))
 })
 after(() => vite.close())
 
@@ -61,6 +61,13 @@ describe("The parameters of a call", () => {
       ["Last frame", "Dusk", "person", undefined],
       ["Turbo", "On", undefined, true],
     ])
+  })
+  it("are those that a take was asked with, and a person's stay theirs", () => {
+    const sent = { prompt: { text: "A boat beside image 1.", references: [{ key: "Boat", type: "image", file: "sha256:1" }] }, duration_s: 8, aspect_ratio: "9:16", last_frame: { file: "sha256:2" }, seed: 4 }
+    const asked = askedIn(sent, "prompt")
+    assert.deepEqual([asked.prompt, askedIn({ prompt: "Plain." }, "prompt").prompt, askedIn(undefined, "prompt")], ["A boat beside image 1.", "Plain.", { settings: {} }])
+    assert.deepEqual(asked.settings, { duration_s: 8, aspect_ratio: "9:16", seed: 4 })
+    assert.deepEqual(said({ aspect_ratio: "9:16" }, asked.settings).slice(0, 2).map((row) => row.slice(0, 3)), [["Length", "8 s", "expander"], ["Shape", "9:16", "person"]])
   })
   it("say what isn't chosen yet, and nothing of what nobody sets", () => {
     assert.deepEqual(said({}, {}, true)[0], ["Length", "5 s", undefined, 5])
