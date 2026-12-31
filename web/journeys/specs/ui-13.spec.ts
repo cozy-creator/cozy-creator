@@ -36,7 +36,7 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
           return route.fulfill({ json: { id: "ask", path: "", added: 1, queued: [] } })
         })
         await opens(page, scratch, ["Shot_1", "boat", "Shot_2", "Shot_3"])
-        const render = page.getByRole("button", { name: "Render", exact: true })
+        const render = page.getByRole("button", { name: "Render all", exact: true })
         const at = await render.boundingBox()
         await expect(page.locator(".tl-film-actions .render-time")).toHaveText(/^3 shots/)
         await expect(page.locator(".tl-clip.planned").first()).toContainText(words.Shot_1)
