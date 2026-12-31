@@ -3950,11 +3950,15 @@ pub(crate) fn io_failure(error: io::Error) -> Failure {
     }
 }
 
-/// A slot's declared default as a choice (its `default`: `[org/]model@release`, or a local
-/// model `local/<name>`, its newest): what a run that names no model for the slot gets, in its
+/// A slot's declared default as a choice (its `default`: `[org/]model@release`, a local
+/// model `local/<name>`, its newest, or a source such as `hf://…`, made here as if a run named it): what a run that names no model for the slot gets, in its
 /// declared `lane`, else the Hub's pick. A model with no org is first-party, the root's (xs-071).
 pub(crate) fn default_choice(slot: &Value, path: &str) -> Option<stored::ModelChoice> {
     let default = slot.get("default")?.as_str()?;
+    let lane = slot.get("lane").and_then(Value::as_str).unwrap_or_default().into();
+    if default.contains("://") {
+        return Some(stored::ModelChoice { parameter: path.into(), source: default.into(), lane, ..Default::default() });
+    }
     let (model, release) = match default.split_once('@') {
         Some(named) => named,
         None => (default.starts_with("local/").then_some(default)?, ""),
@@ -3963,7 +3967,6 @@ pub(crate) fn default_choice(slot: &Value, path: &str) -> Option<stored::ModelCh
         true => model.into(),
         false => format!("{}/{model}", api::names::ROOT),
     };
-    let lane = slot.get("lane").and_then(Value::as_str).unwrap_or_default().into();
     Some(stored::ModelChoice { parameter: path.into(), model, release: release.into(), lane, ..Default::default() })
 }
 
@@ -4237,6 +4240,15 @@ mod tests {
 
     /// Models fill their budget, as they do after a while. For a LoRA, or a model from elsewhere, the one unused longest goes too (cl-1762).
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_default_from_outside_the_hub_is_made_like_one_that_a_run_names() {
+        let of = |default: &str| default_choice(&json!({"default": default}), "segment.models.model").unwrap();
+        let open = of("hf://Someone/model@0123abc/weights.safetensors");
+        assert_eq!((open.source.as_str(), open.model.as_str(), open.release.as_str()), ("hf://Someone/model@0123abc/weights.safetensors", "", ""));
+        let hub = of("someone/model@1.0.0");
+        assert_eq!((hub.source.as_str(), hub.model.as_str(), hub.release.as_str()), ("", "someone/model", "1.0.0"));
+    }
+
     #[test]
     fn a_new_lora_makes_room_like_any_other_model() {
         const SIZE: u64 = 3 << 30;
