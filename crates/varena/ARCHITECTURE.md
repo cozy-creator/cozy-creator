@@ -12,11 +12,11 @@ single `cozy-creator` Cargo workspace:
 
 - **Zero reverse dependency:** `crates/varena` has **0 code dependencies on `tensorfs`** (and `crates/tensorfs`
   has **0 code dependencies on `varena`**).
-- **Control-plane binaries stay CUDA-free:** `cozy`, `calcifer`, `cli`, `engine`, and `tensorfs` link
-  zero CUDA or NVML driver bindings (`varena` is depended on with `default-features = false` in `engine`
+- **Control-plane binaries stay CUDA-free:** `cozy`, `calcifer`, `cli`, `runtime`, and `tensorfs` link
+  zero CUDA or NVML driver bindings (`varena` is depended on with `default-features = false` in `runtime`
   and `strassen-model` for pure-CPU `varena::ledger`, `host_cache`, `regime`, and `hooks`).
-- **Single-PR atomic iteration:** Keeping `engine`, `cozytensors`, `tensorfs`, `varena`, `strassen-kernels`,
-  `strassen`, `strassen-model`, `crates/models/*`, and `cozy-runtime` in one Cargo workspace lets any
+- **Single-PR atomic iteration:** Keeping `runtime`, `cozytensors`, `tensorfs`, `varena`, `strassen-kernels`,
+  `strassen`, `strassen-model`, `crates/models/*`, and `gpu-worker` in one Cargo workspace lets any
   `varena` API change and its native GPU callers land and verify in a single PR.
 
 ## Feature & Consumer Map (`rc/0.30.0`)
@@ -26,10 +26,10 @@ default; GPU crates opt into `cuda` or `metal` explicitly:
 
 | Crate / Surface | `varena` Features | Role |
 |---|---|---|
-| `crates/engine` | `default-features = false` (pure CPU) | Reads cross-process `varena::ledger` & host budget without loading CUDA/NVML |
+| `crates/cozy-runtime` | `default-features = false` (pure CPU) | Reads cross-process `varena::ledger` & host budget without loading CUDA/NVML |
 | `crates/strassen-model` | `default-features = false` (pure CPU, `#![forbid(unsafe_code)]`) | Acyclic model trait surface (`regime`, `host_cache`, `hooks`, `error`) |
 | `crates/strassen` | `cuda` (`varena/cuda`) or `metal` (`varena/metal`) | `GpuMemoryManager`, `ScratchArena`, `PersistentPool`, `WeightRegion`, `ChunkSlabPool` |
-| `crates/cozy-runtime` | `cuda` (`varena/cuda`) or `metal` (`varena/metal`) | Single per-GPU `GpuMemoryManager` host + `gpu_residency.rs` `ReclaimHook`s |
+| `crates/gpu-worker` | `cuda` (`varena/cuda`) or `metal` (`varena/metal`) | Single per-GPU `GpuMemoryManager` host + `gpu_residency.rs` `ReclaimHook`s |
 | `crates/tensorfs` / `crates/cozytensors` | None | Pure-CPU CAS storage, `.cozytensors` format, durable read-only worker leases, and `HostMemoryBudget` |
 
 ## Current Layered Architecture
@@ -37,7 +37,7 @@ default; GPU crates opt into `cuda` or `metal` explicitly:
 ```text
 Control Plane & Storage (CPU-only, zero CUDA / zero libcuda / zero NVML)
 ┌────────────────────────────────────────────────────────────────────────────┐
-│  calcifer  │  cozy  │  cli  │  engine  │  cozytensors  │  tensorfs         │
+│  calcifer  │  cozy  │  cli  │  runtime │  cozytensors  │  tensorfs         │
 └───────────────────────────────┬────────┴───────────────┴───────────────────┘
                                 │ default-features = false
                                 ▼
@@ -56,7 +56,7 @@ GPU Execution (native Rust inside the same cozy-creator Cargo workspace)
 │   ▲                                                                        │
 │   ├─ strassen + strassen-kernels (digest-pinned C++20/CUDA/Metal sidecars) │
 │   ├─ strassen-model + crates/models/* (100% #![forbid(unsafe_code)])       │
-│   └─ cozy-runtime (PluginHost + gpu_residency.rs + cozy-wasm-host)         │
+│   └─ gpu-worker (PluginHost + gpu_residency.rs + cozy-wasm-host)           │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 

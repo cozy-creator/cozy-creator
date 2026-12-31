@@ -21,6 +21,9 @@ export function CloseInPlace({ onClose }: { onClose: () => void }) {
   )
 }
 
+/** Those open now, the last on top: Escape is that one's, and first of all a list of names' open over it. */
+const openNow: object[] = []
+
 /** A surface opened in place closes on Escape, or on a click whose press began outside it and its opener (`inside`): a press that begins
  *  inside and ends outside leaves it open (Paul, 11-12). Slow here's and Waits for a machine's alike. */
 export function useClosesInPlace(open: boolean, inside: (element: Element) => boolean, close: () => void) {
@@ -28,12 +31,14 @@ export function useClosesInPlace(open: boolean, inside: (element: Element) => bo
   said.current = { inside, close }
   useEffect(() => {
     if (!open) return
+    const me = {}
+    openNow.push(me)
     const click = (event: MouseEvent) => {
       const { inside, close } = said.current
       if (event.button === 0 && event.target instanceof Element && !inside(event.target) && pressBeganOutside(inside)) close()
     }
     const key = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return
+      if (event.key !== "Escape" || event.defaultPrevented || openNow.at(-1) !== me || document.querySelector(".name-menu")) return
       event.preventDefault()
       event.stopPropagation()
       said.current.close()
@@ -41,6 +46,7 @@ export function useClosesInPlace(open: boolean, inside: (element: Element) => bo
     document.addEventListener("click", click, true)
     window.addEventListener("keydown", key, true)
     return () => {
+      openNow.splice(openNow.indexOf(me), 1)
       document.removeEventListener("click", click, true)
       window.removeEventListener("keydown", key, true)
     }
@@ -119,7 +125,7 @@ export function NewRental({ quote, first, disabled, onAgree }: { quote: (card: C
           <option value="" disabled>
             Choose a card to rent
           </option>
-          <NewOptions skus={skus} />
+          <NewOptions skus={skus?.filter((sku) => sku.vram_gb > 0)} />
         </select>
         {card && <GpuCount sku={cardAt(skus, card.on)} gpus={card.gpus} onChange={(gpus) => setCard({ on: card.on, gpus: counted(gpus) })} />}
         {card && current && !answer && <span className="muted">Nothing it renders needs a machine.</span>}

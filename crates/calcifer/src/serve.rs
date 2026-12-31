@@ -389,7 +389,7 @@ pub(crate) async fn serve(loaded: &Loaded, once: bool) -> Result<Stopped, Error>
     }
     // The unit is delegated by now, and nothing of a project is in memory yet.
     if !once {
-        engine::in_process::apart(home, &loaded.config);
+        cozy_runtime::in_process::apart(home, &loaded.config);
     }
     for warning in &loaded.warnings {
         warn!("{warning}");
@@ -483,7 +483,7 @@ pub(crate) async fn serve(loaded: &Loaded, once: bool) -> Result<Stopped, Error>
         address,
         token,
         pid: std::process::id(),
-        version: ::api::VERSION.into(),
+        version: ::api::version().into(),
         started_at_ms: crate::store::now_ms(),
     };
     let mut record = serde_json::to_vec(&holder).expect("serializes");

@@ -280,6 +280,11 @@ pub(crate) struct Machine {
     private: Option<crate::private_io::Scope>,
     scratch_secret: Option<Arc<project_vault::wrap::ScratchVaultSecret>>,
     project_scope: Option<RemoteProjectScope>,
+    /// For work of a project: what it opens its files with on a machine that keeps them.
+    store: Option<crate::hosted::Store>,
+    rented: Option<crate::hosted::Rented>,
+    /// Whether it's a rental that stays the same machine, once that was asked.
+    hosted: Arc<tokio::sync::OnceCell<bool>>,
     /// Shared by every copy of this connection ([`Machine::cut`]).
     cut: CancellationToken,
 }
@@ -341,6 +346,9 @@ impl Machine {
             private: None,
             scratch_secret: None,
             project_scope: None,
+            store: None,
+            rented: None,
+            hosted: Arc::default(),
             cut: CancellationToken::new(),
         })
     }
@@ -371,8 +379,63 @@ impl Machine {
         Self { cut: CancellationToken::new(), ..self.clone() }
     }
 
+    pub(crate) fn with_store(&self, store: crate::hosted::Store) -> Self {
+        Self { store: Some(store), ..self.clone() }
+    }
+
+    /// What this handle works in on a machine that keeps projects, whose public key's SHA-256 is `spki`: its name and its key. An encrypted
+    /// project has its own for every machine already (`ProjectWorkerScope`).
+    fn kept(&self, spki: &[u8; 32]) -> Option<(String, project_vault::blob::BlobKey)> {
+        match &self.store {
+            Some(store) => store.as_ref().ok()?.0.derive_scope(spki).ok(),
+            None => self.scratch_secret.as_ref()?.derive_kept_scope(spki).ok(),
+        }
+    }
+
+    pub(crate) fn rented(&self, rented: crate::hosted::Rented) -> Self {
+        Self { rented: Some(rented), ..self.clone() }
+    }
+
+    /// Whether it's a rental that stays the same machine: asked once, before anything else is sent, and known from then on.
+    async fn is_hosted(&self) -> Result<bool, Error> {
+        let Some(rented) = &self.rented else { return Ok(false) };
+        let refused = |error| Error::Refused { status: 409, error: Box::new(error) };
+        let hosted = self.hosted.get_or_try_init(|| async {
+            if rented.known().map_err(refused)?.is_some() {
+                return Ok(true);
+            }
+            let ask = authorized(self.control.get(self.url(path::STATUS, &[])), &self.auth);
+            let frame: StatusFrame = json(self.answer(ask.timeout(STATUS_WAIT).header(header::ACCEPT, "application/json")).await?).await?;
+            if !frame.node.keeps_projects {
+                return Ok(false);
+            }
+            rented.remember(&self.ensure_spki_id().await?).map_err(refused)?;
+            Ok(true)
+        });
+        hosted.await.copied()
+    }
+
+    /// Before anything of a project is sent to a machine that keeps projects: there's what the project opens its files with there.
+    async fn has_key(&self) -> Result<(), Error> {
+        match &self.store {
+            Some(Err(why)) if self.is_hosted().await? => Err(Error::Refused { status: 409, error: Box::new(crate::hosted::no_key(why)) }),
+            _ => self.is_hosted().await.map(drop),
+        }
+    }
+
+    /// Whether it's the machine that this rental has always been, as far as that's known.
+    async fn is_itself(&self) -> Result<(), Error> {
+        let Some(rented) = &self.rented else { return Ok(()) };
+        let refused = |error| Error::Refused { status: 409, error: Box::new(error) };
+        match rented.known().map_err(refused)? {
+            Some(known) if known != hex::encode(self.ensure_spki_id().await?) => Err(refused(crate::hosted::another())),
+            _ => Ok(()),
+        }
+    }
+
     /// The answer to `request`, unless this connection is cut: broken, as the machine may have got the request.
     async fn answer(&self, request: RequestBuilder) -> Result<Response, Error> {
+        self.is_itself().await?;
         tokio::select! {
             biased;
             () = self.cut.cancelled() => Err(Error::Transport("this computer's sign-in changed".into())),
@@ -473,6 +536,7 @@ impl Machine {
                 let spki = self.cached_spki_id()?;
                 binder.scope_id_for_worker(&spki)
             }
+            None if self.hosted.get() == Some(&true) => self.kept(&self.cached_spki_id()?).map(|(name, _)| name),
             None => {
                 let secret = self.scratch_secret.as_ref()?;
                 let spki = self.cached_spki_id()?;
@@ -551,6 +615,7 @@ impl Machine {
         build: impl Fn() -> RequestBuilder,
     ) -> Result<Response, Error> {
         self.ensure_rental_audience().await;
+        self.has_key().await?;
         if need_spki && self.active_scope_needs_spki() && self.cached_spki_id().is_none() {
             self.ensure_spki_id().await?;
         }
@@ -570,8 +635,7 @@ impl Machine {
         }
         if result.is_ok()
             && let Some(RemoteProjectScope::Unlocked(binder)) = &self.project_scope
-            && let Some(spki) = self.cached_spki_id()
-            && let Some(scope_id) = binder.scope_id_for_worker(&spki)
+            && let Some(scope_id) = self.current_scope_header()
         {
             crate::project::vault::note_remote_scope_used(binder, self.pin, &scope_id);
         }
@@ -595,6 +659,7 @@ impl Machine {
                 let spki = self.ensure_spki_id().await?;
                 binder.for_worker(&spki)
             }
+            None if self.is_hosted().await? => self.kept(&self.ensure_spki_id().await?),
             None => match &self.scratch_secret {
                 Some(secret) => {
                     let spki = self.ensure_spki_id().await?;
@@ -1083,7 +1148,7 @@ impl Machine {
     }
 
     /// Locks a specific remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`),
-    /// flushing its `journal.czvb1`, dropping its SQLite handle, and zeroizing its key in RAM. This caller's runs `cancel` end there.
+    /// flushing its `journal.sealed`, dropping its SQLite handle, and zeroizing its key in RAM. This caller's runs `cancel` end there.
     pub(crate) async fn lock_vault_scope(&self, scope: &str, cancel: &[String]) -> Result<VaultScopeResponse, Error> {
         let asked = api::machine::VaultLockRequest { cancel: cancel.to_vec() };
         let resp = self
@@ -1368,6 +1433,7 @@ impl Bulk {
         background: bool,
     ) -> Result<Vec<HeldObject>, Error> {
         self.machine.ensure_rental_audience().await;
+        self.machine.has_key().await?;
         if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
             self.machine.ensure_spki_id().await?;
         }
@@ -1397,6 +1463,7 @@ impl Bulk {
         background: bool,
     ) -> Result<Ranges, Error> {
         self.machine.ensure_rental_audience().await;
+        self.machine.has_key().await?;
         if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
             self.machine.ensure_spki_id().await?;
         }
@@ -2666,14 +2733,14 @@ pub(crate) mod tests {
         let scratch_a = Arc::new(project_vault::wrap::ScratchVaultSecret::from_bytes([0x61; 32]));
         let scratch_b = Arc::new(project_vault::wrap::ScratchVaultSecret::from_bytes([0x62; 32]));
 
-        let server_1 = engine::in_process::SealedVaultWorkerServer::start(
+        let server_1 = cozy_runtime::in_process::SealedVaultWorkerServer::start(
             dir_1.path(),
             vec![key_a.verifying_key(), key_b.verifying_key()],
         )
         .await
         .expect("start real sealed-vault Engine HTTP server 1");
 
-        let server_2 = engine::in_process::SealedVaultWorkerServer::start(
+        let server_2 = cozy_runtime::in_process::SealedVaultWorkerServer::start(
             dir_2.path(),
             vec![key_a.verifying_key(), key_b.verifying_key()],
         )

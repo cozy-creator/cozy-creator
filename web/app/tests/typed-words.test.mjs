@@ -80,7 +80,7 @@ const page = (calcifer) => {
     }),
   }
   const store = new CanvasStore(client, { add: (action) => queue.push(action) }, "p")
-  store.note = (text, error) => notes.push(error?.body?.code ?? text)
+  store.here = (text, error) => notes.push(error?.body?.code ?? text)
   store.attach(new Proxy({}, { get: () => () => undefined }))
   store.ports = { ...store.ports, readAgain() { news.push({ row: calcifer.said() }) }, onFirstRead() {} }
   store.applyCanvas({ hero: { x: 0, y: 0 } })
@@ -264,11 +264,13 @@ it("keeps what was saved when news of another box comes that was told before", a
 })
 
 it("says that what's typed is lost with a box that was deleted, and only then", async () => {
+  const { past, remove } = await vite.ssrLoadModule("/src/ui/notes.ts")
   for (const [does, said] of [[() => {}, []], [({ type }) => type("prompt", "p, and more"), ["hero was deleted, and what you typed in it is lost"]], [async ({ type, settle }) => { type("prompt", "p, and more"); await settle() }, []]]) {
     const hers = page(serving())
     await does(hers)
     hers.store.applyState({ id: "p", name: "p", assets: [], queue: [], entities: [], heads: ["9"], seq: 9 })
-    assert.deepEqual(hers.notes, said)
+    assert.deepEqual(past.get().map((note) => note.message), said)
+    remove(...past.get().map(({ id }) => id))
   }
 })
 

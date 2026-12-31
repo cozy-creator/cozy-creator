@@ -292,7 +292,10 @@ export function formatRenderFailure(name: string, failure: ErrorBody): Formatted
 export function formatErrorNotice(lead: string, error: unknown): FormattedFailure {
   const body = error instanceof ApiError ? error.body : undefined
   const reason = error instanceof Error ? error.message : typeof error === "string" ? error : undefined
-  const rawCombined = reason && reason !== lead ? `${lead}: ${reason}` : lead
+  // A box's own refusal begins with its name, which the lead just said.
+  const [whose, ...rest] = reason?.split(": ") ?? []
+  const why = rest.length && lead.endsWith(` ${whose}`) ? rest.join(": ") : reason
+  const rawCombined = reason && reason !== lead ? `${lead}: ${why}` : lead
   const copy = body ? bodyText({ ...body, message: rawCombined }) : errorText({ message: rawCombined })
   const meta = body ? bodyDiagnostics(body.metadata) : {}
   const remedy = body?.remedy ?? undefined

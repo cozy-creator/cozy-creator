@@ -41,11 +41,11 @@ use crate::{
 /// Which journey tier to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Scope {
-    /// Free CPU-only real journeys (J1, J2, J7a, J8).
+    /// Free CPU-only real journeys (J1, J2, J7a, J8, J9).
     Cpu,
     /// GPU journeys requiring a local GPU or `--on <machine>` (J3, J4, J5, J6a, J6b, J7b).
     Gpu,
-    /// Every CLI journey (J1–J8).
+    /// Every CLI journey but J10 and J11, which are asked for by name.
     All,
 }
 
@@ -74,7 +74,7 @@ pub enum Command {
 #[derive(Parser, Debug)]
 #[command(
     name = "cozy-journeys",
-    version = ::api::VERSION,
+    version = ::api::version(),
     about = "Run real end-to-end Cozy CLI & AI-agent user journeys (zero mocks)"
 )]
 pub struct Cli {

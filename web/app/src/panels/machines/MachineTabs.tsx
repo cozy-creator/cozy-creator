@@ -10,7 +10,7 @@ import type { Machine, Operation } from "../../api/calcifer"
 import type { Project } from "../../types"
 import { Icon } from "../../ui/Icon"
 import { POPOVER_TRANSITION } from "../../ui/motion"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import { Bar, useNow } from "../common"
 import { ordinal } from "../format"
@@ -18,7 +18,7 @@ import { downloadWait, runName as runLabel, settled, waitWords, workWords } from
 import { Checks, Spec } from "./RenderHere"
 import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingGpus, doingOf, fetchesWords, fractionOf, gpuLabel, type GpuSegment, isTargetCanceling, KINDS, namedOf, onlyBrings, operationCancelTargets, operationName, operationWords, runCancelTarget, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitingWords, waits, working, withFiles } from "./activity"
 import type { MachinesAsk } from "./Machines"
-import { useRemovalsTold } from "./removals"
+import { useMachinesTold } from "./told"
 import { Stop } from "./Stop"
 import { called, endsWords, gpusWords, isMachineBusy, slowWords, stableName, stateWords } from "./words"
 import "./MachineTabs.css"
@@ -102,7 +102,6 @@ function Row({
   to,
   activity,
   now,
-  rowGpus,
   cancelingKeys,
   onCancel,
 }: {
@@ -112,7 +111,6 @@ function Row({
   to: (rest?: string) => string
   activity: Operation[]
   now: number
-  rowGpus: number[]
   cancelingKeys: ReadonlySet<string>
   onCancel: (targets: CancelTarget[]) => void
 }) {
@@ -139,7 +137,6 @@ function Row({
         <MarkOf mark={other.running ? "work" : other.bytes_left ? "download" : "idle"} />
         <b title={other.function}>{clientFunction(other)}</b>
         <span className="row-end">
-          <GpuTag gpus={rowGpus} />
           <span className="kind">{clientFrom(other)}</span>
         </span>
         {fraction !== undefined && <Bar fraction={fraction} />}
@@ -153,7 +150,6 @@ function Row({
         <MarkOf mark={doing.state === "running" ? "work" : "idle"} />
         <b>{doing.locked ? "A locked project's run" : doing.own ? "This project's run" : "Another project's run"}</b>
         <span className="row-end">
-          <GpuTag gpus={rowGpus} />
           <span className="kind">{sentence(doing.state)}</span>
         </span>
       </li>
@@ -220,7 +216,6 @@ function Row({
         <b>{runName(run, boxes)}</b>
       </Link>
       <span className="row-end">
-        <GpuTag gpus={!waited.length ? rowGpus : undefined} />
         <span className="kind">{run.project_id ? `Run ${runLabel(run)}` : "Job"}</span>
         {cancelTarget && !canceling && (
           <button
@@ -397,7 +392,6 @@ function Activity({
                       to={to}
                       activity={activity}
                       now={now}
-                      rowGpus={doingGpus(one, machine)}
                       cancelingKeys={cancelingKeys}
                       onCancel={onCancel}
                     />
@@ -408,7 +402,7 @@ function Activity({
           ))}
         </div>
       ) : (
-        <p className="said">Nothing running.</p>
+        machine.state !== "booting" && <p className="said">Nothing running.</p>
       )}
       {speculative.length > 0 && (
         <ul className="speculative-list" aria-label="Preloads">
@@ -507,7 +501,7 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
     }
   }, [])
 
-  useRemovalsTold(data?.machines)
+  useMachinesTold(data)
 
   const boxes = new Map(project?.making ?? [])
   const shown = open && tabs.find((machine) => machine.name === open.name)
@@ -566,7 +560,7 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
           inFlightCancels.current.delete(cancelTarget.key)
           if (result.status === "rejected") {
             failed.push(cancelTarget.key)
-            say(`Couldn't cancel ${cancelTarget.label}`, result.reason)
+            here(`Couldn't cancel ${cancelTarget.label}`, result.reason)
           }
         })
         if (failed.length) {

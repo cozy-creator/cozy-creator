@@ -4,6 +4,7 @@ import type { Client } from "../../api/client"
 import { isFormControl, isTextInput } from "../../ui/press"
 import type { Board } from "../board/Board"
 import type { CanvasStore } from "../CanvasStore"
+import { isEdit } from "../controls"
 import { importRaws } from "../character/edit"
 import { copyBoxes, ownCopy } from "../copy"
 import { isFocusedRenameShortcut } from "../focusedRename"
@@ -123,7 +124,8 @@ const SHORTCUTS: readonly ShortcutEntry[] = [
   },
   {
     id: "step-takes",
-    match: (ctx) => Boolean(ctx.here) && ["ArrowLeft", "ArrowRight", "Enter"].includes(ctx.event.key),
+    // With Alt or Cmd they're the browser's own Back and Forward.
+    match: (ctx) => Boolean(ctx.here) && !ctx.event.altKey && !ctx.event.metaKey && ["ArrowLeft", "ArrowRight", "Enter"].includes(ctx.event.key),
     run: (ctx) => ctx.stepTakes(ctx.here!, ctx.event),
   },
   {
@@ -137,9 +139,10 @@ const SHORTCUTS: readonly ShortcutEntry[] = [
   {
     id: "delete-or-backspace",
     // What's selected goes, with Undo; inside Focus require Delete or Cmd/Ctrl+Backspace so an accidental Backspace never deletes the box. A take goes by its own ✕ or menu.
+    // Open, a Timeline never goes by a key: there it's its clips that are deleted, wherever the keys are.
     match: (ctx) =>
-      ctx.event.key === "Delete" ||
-      (ctx.event.key === "Backspace" && (ctx.here ? ctx.command : !ctx.command)),
+      (ctx.event.key === "Delete" || (ctx.event.key === "Backspace" && (ctx.here ? ctx.command : !ctx.command))) &&
+      !(ctx.here && isEdit(ctx.store.get(ctx.here)?.asset)),
     run: (ctx) => {
       const names = ctx.here ? [ctx.here] : ctx.chosen()
       if (!names.length) return

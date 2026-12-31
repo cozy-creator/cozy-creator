@@ -285,14 +285,14 @@ async fn a_take_beside_the_emptied_row_of_its_box_is_kept() {
         drop(folder);
         let hash = format!("sha256:{}", write_media(&f.a, "png", b"a new picture"));
         let conn = db::open(&at).unwrap();
-        conn.execute_batch("CREATE TABLE was_document AS SELECT * FROM crdt_document; CREATE TABLE was_changes AS SELECT * FROM crdt_changes; CREATE TABLE was_rows AS SELECT * FROM lock_assets; CREATE TABLE was_at AS SELECT * FROM meta WHERE key = 'rows_at';").unwrap();
+        conn.execute_batch("CREATE TABLE was_document AS SELECT * FROM crdt_document; CREATE TABLE was_tail AS SELECT * FROM crdt_tail; CREATE TABLE was_rows AS SELECT * FROM lock_assets; CREATE TABLE was_at AS SELECT * FROM meta WHERE key = 'rows_at';").unwrap();
         edit(&f.a, |lock, _| {
             lock.assets.retain(|key, _| !key.contains(folder::TOMBSTONE));
             let take = folder::Version { id: crate::project::new_key(), number: 1, files: [("image".into(), hash.clone())].into(), imported: true, ..Default::default() };
             lock.asset_mut("one", "image").list(take);
             lock.asset_mut("one", "image").id = id.clone();
         });
-        conn.execute_batch("DELETE FROM crdt_document; INSERT INTO crdt_document SELECT * FROM was_document; DELETE FROM crdt_changes; INSERT INTO crdt_changes SELECT * FROM was_changes; INSERT INTO lock_assets SELECT * FROM was_rows WHERE key LIKE '%#%'; INSERT OR REPLACE INTO meta SELECT * FROM was_at; DROP TABLE was_document; DROP TABLE was_changes; DROP TABLE was_rows; DROP TABLE was_at;").unwrap();
+        conn.execute_batch("DELETE FROM crdt_document; INSERT INTO crdt_document SELECT * FROM was_document; DELETE FROM crdt_tail; INSERT INTO crdt_tail SELECT * FROM was_tail; INSERT INTO lock_assets SELECT * FROM was_rows WHERE key LIKE '%#%'; INSERT OR REPLACE INTO meta SELECT * FROM was_at; DROP TABLE was_document; DROP TABLE was_tail; DROP TABLE was_rows; DROP TABLE was_at;").unwrap();
         let rows: u32 = conn.query_row("SELECT count(*) FROM lock_assets WHERE json_extract(record, '$.id') = ?1", [&id], |row| row.get(0)).unwrap();
         assert_eq!(rows, 2);
         drop(conn);
@@ -373,6 +373,8 @@ async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
             written.stamp_vocab();
             lock.files.insert(photo.clone(), folder::File { path: format!("files/{hex}.jpg"), ext: ".jpg".into(), row: true, ..Default::default() });
         });
+        let lamp = write_media(&f.a, "png", b"a lamp");
+        edit(&f.a, |lock, _| drop(lock.files.insert(format!("sha256:{lamp}"), folder::File { path: format!("files/{lamp}.png"), ext: ".png".into(), row: true, ..Default::default() })));
         f.replicas().await;
         let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
         let here = |dir: &FsPath| dir.join(folder::FILES).join(format!("{hex}.jpg")).exists();
@@ -389,6 +391,9 @@ async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
             }
         };
         ok("POST", &a, "assets", json!({"name": "actor", "exact": true, "kind": "image", "fields": with})).await;
+        // A take that was made with it says so, and keeps nothing of it.
+        ok("POST", &a, "assets", json!({"name": "clip", "exact": true, "kind": "image"})).await;
+        a.0.folder.update_lock(|lock| lock.asset_mut("clip", "image").list(crate::project::deleted_tests::made_with(&photo))).unwrap();
         synced([&a, &b, &a]).await;
         if on_b != "nothing" {
             ok("POST", &b, "assets", json!({"name": "two", "exact": true, "kind": "image", "fields": with})).await;
@@ -745,12 +750,22 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
         }
     });
     let a = calcifer(&f, "ca", &f.a).await;
+    // Of the box, of a draft of it that isn't open, of that one open, and closed again.
+    for way in ["box", "closed", "open", "closed again"] {
+    for (name, tool) in [("one", "qwen-image-2/image"), ("cut", "cozy/edit")] {
+        if way == "closed" { assert_eq!(ask("PUT", &a, &format!("assets/{name}/drafts/other"), json!({"tool": tool, "fields": {}})).await.0, 200); }
+        if way == "open" { assert_eq!(ask("PATCH", &a, &format!("assets/{name}/drafts/other"), json!({"active": true})).await.0, 200); }
+        if way == "closed again" { assert_eq!(ask("PATCH", &a, &format!("assets/{name}/drafts/other"), json!({"active": false})).await.0, 200); }
+    }
+    let at = |name: &str| if way == "box" { format!("assets/{name}") } else { format!("assets/{name}/drafts/other") };
     let read = async |name: &str, field: &str| {
         let said: Value = serde_json::from_str(&ask("POST", &a, "read", json!({"names": [name]})).await.1).unwrap();
-        (said["found"][0]["fields"][field].clone(), said["heads"].clone())
+        let found = &said["found"][0];
+        let fields = if way.starts_with("closed") { &found["drafts"]["takes"].as_array().unwrap().iter().find(|draft| draft["id"] == "other").unwrap()["fields"] } else { &found["fields"] };
+        (fields[field].clone(), said["heads"].clone())
     };
     let save = async |name: &str, body: Value| {
-        let (status, said) = ask("PATCH", &a, &format!("assets/{name}"), body).await;
+        let (status, said) = ask("PATCH", &a, &at(name), body).await;
         assert_eq!(status, 200, "{name}: {said}");
         serde_json::from_str::<Value>(&said).unwrap()
     };
@@ -795,7 +810,9 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
         // Added by both.
         ("one", "lora", json!(null), json!([{"ref": "a", "strength": 0.4}]), json!([{"ref": "a", "strength": 0.8}]), json!([{"ref": "a", "strength": 0.8}])),
     ] {
-        let case = format!("{name}'s {field}: {was} to {theirs} and {mine}");
+        // Whose photos they are is the box's own.
+        if way != "box" && field == "character" { continue; }
+        let case = format!("{way}: {name}'s {field}: {was} to {theirs} and {mine}");
         save(name, json!({"fields": {field: was}})).await;
         let (_, heads) = read(name, field).await;
         save(name, json!({"fields": {field: theirs}})).await;
@@ -810,7 +827,7 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
             save(name, json!({"fields": {field: if done { theirs.clone() } else { was.clone() }}})).await;
             let (_, before) = read(name, field).await;
             if done {
-                let said = reqwest::Client::new().patch(format!("{}/assets/{name}", a.2)).header("idempotency-key", &key).json(&json!({"fields": {field: was}, "made_on": {field: before}})).send().await.unwrap();
+                let said = reqwest::Client::new().patch(format!("{}/{}", a.2, at(name))).header("idempotency-key", &key).json(&json!({"fields": {field: was}, "made_on": {field: before}})).send().await.unwrap();
                 assert_eq!(said.status(), 200);
             }
             save(name, json!({"fields": {field: theirs}})).await;
@@ -825,6 +842,56 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
             assert_eq!(read(name, field).await.0, as_read(field, mine.clone()), "{case}");
             save(name, json!({"fields": {field: theirs}})).await;
         }
+        let same = save(name, json!({"fields": {field: theirs}})).await;
+        assert_eq!(same["etag"], same["was"], "{case}, said again");
+        let changed = save(name, json!({"fields": {field: mine}})).await;
+        assert!(field == "character" || changed["etag"] != same["etag"] && changed["was"] == same["etag"], "{case}: {changed}");
+    }
+    }
+}
+
+/// An Edit's draft with a timeline that isn't right can be put right while it's closed, and opened then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_timeline_in_a_draft_can_be_put_right() {
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| { written.added("cut", "cozy/edit", json!({"tracks": [{"clips": []}]}).as_object().unwrap()).unwrap(); });
+    let a = calcifer(&f, "ca", &f.a).await;
+    let wrong = json!({"tracks": [{"clips": [{"clip": "<a>", "gain": 0.3}]}]});
+    let right = json!({"tracks": [{"clips": [{"clip": "<a>"}]}]});
+    assert_eq!(ask("PUT", &a, "assets/cut/drafts/other", json!({"tool": "cozy/edit", "fields": {"timeline": wrong}})).await.0, 200);
+    let opens = async || ask("PATCH", &a, "assets/cut/drafts/other", json!({"active": true})).await;
+    assert_ne!(opens().await.0, 200);
+    let (status, said) = ask("PATCH", &a, "assets/cut/drafts/other", json!({"fields": {"timeline": right}})).await;
+    assert_eq!((status, &serde_json::from_str::<Value>(&said).unwrap()["fields"]["timeline"]), (200, &right));
+    let (status, said) = opens().await;
+    assert_eq!(status, 200, "{said}");
+}
+
+/// A save made on what a page read before the draft was there is that draft's all the same: what the box said then was another draft's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_newer_than_what_a_save_was_made_on_takes_it_whole() {
+    for (opens, before) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (fox, lamps) = ("a red fox in the snow at dawn, soft light", "two brass lamps on a long workbench");
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| { written.boxes[0].set("tool", json!("qwen-image-2/image")); });
+        let a = calcifer(&f, "ca", &f.a).await;
+        let asks = async |method: &str, path: &str, body: Value| {
+            let (status, said) = ask(method, &a, path, body).await;
+            assert_eq!(status, 200, "{said}");
+            serde_json::from_str::<Value>(&said).unwrap()
+        };
+        let draft = |words: &str, shape: &str, active: bool| json!({"tool": "qwen-image-2/image", "fields": {"prompt": words, "aspect_ratio": shape}, "active": active});
+        asks("PATCH", "assets/one", json!({"fields": {"prompt": fox, "aspect_ratio": "16:9"}})).await;
+        if before { asks("PUT", "assets/one/drafts/a", draft(fox, "16:9", true)).await; }
+        let heads = asks("POST", "read", json!({"names": ["one"]})).await["heads"].clone();
+        asks("PUT", "assets/one/drafts/b", draft(lamps, "1:1", false)).await;
+        if opens { asks("PATCH", "assets/one/drafts/b", json!({"active": true})).await; }
+        asks("PATCH", "assets/one/drafts/b", json!({"fields": {"aspect_ratio": "16:9"}, "made_on": {"aspect_ratio": heads}})).await;
+        asks("PATCH", "assets/one/drafts/b", json!({"typed": {"heads": heads, "fields": {"prompt": [{"at": lamps.len(), "delete": 0, "insert": " at dusk"}]}}})).await;
+        let read = asks("POST", "read", json!({"names": ["one"]})).await;
+        let found = &read["found"][0];
+        let fields = if opens { &found["fields"] } else { &found["drafts"]["takes"].as_array().unwrap().iter().find(|draft| draft["id"] == "b").unwrap()["fields"] };
+        assert_eq!((&fields["aspect_ratio"], &fields["prompt"]), (&json!("16:9"), &json!(format!("{lamps} at dusk"))), "opened: {opens}, another open before: {before}");
     }
 }
 

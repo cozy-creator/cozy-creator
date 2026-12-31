@@ -1,0 +1,212 @@
+backbone.vision_backbone.trunk.patch_embed.proj.weight 1024x3x14x14
+backbone.vision_backbone.trunk.pos_embed 1x577x1024
+backbone.vision_backbone.trunk.ln_pre.weight 1024
+backbone.vision_backbone.trunk.ln_pre.bias 1024
+backbone.language_backbone.resizer.weight 256x1024
+backbone.language_backbone.resizer.bias 256
+backbone.language_backbone.encoder.ln_final.weight 1024
+backbone.language_backbone.encoder.ln_final.bias 1024
+backbone.vision_backbone.trunk.blocks.{}.norm1.weight 1024 32
+backbone.vision_backbone.trunk.blocks.{}.norm1.bias 1024 32
+backbone.vision_backbone.trunk.blocks.{}.attn.qkv.weight 3072x1024 32
+backbone.vision_backbone.trunk.blocks.{}.attn.qkv.bias 3072 32
+backbone.vision_backbone.trunk.blocks.{}.attn.proj.weight 1024x1024 32
+backbone.vision_backbone.trunk.blocks.{}.attn.proj.bias 1024 32
+backbone.vision_backbone.trunk.blocks.{}.norm2.weight 1024 32
+backbone.vision_backbone.trunk.blocks.{}.norm2.bias 1024 32
+backbone.vision_backbone.trunk.blocks.{}.mlp.fc1.weight 4736x1024 32
+backbone.vision_backbone.trunk.blocks.{}.mlp.fc1.bias 4736 32
+backbone.vision_backbone.trunk.blocks.{}.mlp.fc2.weight 1024x4736 32
+backbone.vision_backbone.trunk.blocks.{}.mlp.fc2.bias 1024 32
+backbone.language_backbone.encoder.token_embedding.weight 49408x1024
+backbone.language_backbone.encoder.positional_embedding 32x1024
+backbone.language_backbone.encoder.transformer.resblocks.{}.attn.in_proj_weight 3072x1024 24
+backbone.language_backbone.encoder.transformer.resblocks.{}.attn.in_proj_bias 3072 24
+backbone.language_backbone.encoder.transformer.resblocks.{}.attn.out_proj.weight 1024x1024 24
+backbone.language_backbone.encoder.transformer.resblocks.{}.attn.out_proj.bias 1024 24
+backbone.language_backbone.encoder.transformer.resblocks.{}.ln_1.weight 1024 24
+backbone.language_backbone.encoder.transformer.resblocks.{}.ln_1.bias 1024 24
+backbone.language_backbone.encoder.transformer.resblocks.{}.ln_2.weight 1024 24
+backbone.language_backbone.encoder.transformer.resblocks.{}.ln_2.bias 1024 24
+backbone.language_backbone.encoder.transformer.resblocks.{}.mlp.c_fc.weight 4096x1024 24
+backbone.language_backbone.encoder.transformer.resblocks.{}.mlp.c_fc.bias 4096 24
+backbone.language_backbone.encoder.transformer.resblocks.{}.mlp.c_proj.weight 1024x4096 24
+backbone.language_backbone.encoder.transformer.resblocks.{}.mlp.c_proj.bias 1024 24
+backbone.vision_backbone.convs.{}.dconv_2x2_0.weight 1024x512x2x2 1
+backbone.vision_backbone.convs.{}.dconv_2x2_0.bias 512 1
+backbone.vision_backbone.convs.{}.dconv_2x2_1.weight 512x256x2x2 1
+backbone.vision_backbone.convs.{}.dconv_2x2_1.bias 256 1
+backbone.vision_backbone.convs.1.dconv_2x2.weight 1024x512x2x2
+backbone.vision_backbone.convs.1.dconv_2x2.bias 512
+backbone.vision_backbone.convs.{}.conv_1x1.weight 256x256x1x1 1
+backbone.vision_backbone.convs.{}.conv_1x1.bias 256 3
+backbone.vision_backbone.convs.{}.conv_3x3.weight 256x256x3x3 3
+backbone.vision_backbone.convs.{}.conv_3x3.bias 256 3
+backbone.vision_backbone.convs.1.conv_1x1.weight 256x512x1x1
+backbone.vision_backbone.convs.2.conv_1x1.weight 256x1024x1x1
+geometry_encoder.encode.{}.self_attn.q_proj.weight 256x256 3
+geometry_encoder.encode.{}.self_attn.q_proj.bias 256 3
+geometry_encoder.encode.{}.self_attn.k_proj.weight 256x256 3
+geometry_encoder.encode.{}.self_attn.k_proj.bias 256 3
+geometry_encoder.encode.{}.self_attn.v_proj.weight 256x256 3
+geometry_encoder.encode.{}.self_attn.v_proj.bias 256 3
+geometry_encoder.encode.{}.self_attn.out_proj.weight 256x256 3
+geometry_encoder.encode.{}.self_attn.out_proj.bias 256 3
+geometry_encoder.encode.{}.cross_attn_image.q_proj.weight 256x256 3
+geometry_encoder.encode.{}.cross_attn_image.q_proj.bias 256 3
+geometry_encoder.encode.{}.cross_attn_image.k_proj.weight 256x256 3
+geometry_encoder.encode.{}.cross_attn_image.k_proj.bias 256 3
+geometry_encoder.encode.{}.cross_attn_image.v_proj.weight 256x256 3
+geometry_encoder.encode.{}.cross_attn_image.v_proj.bias 256 3
+geometry_encoder.encode.{}.cross_attn_image.out_proj.weight 256x256 3
+geometry_encoder.encode.{}.cross_attn_image.out_proj.bias 256 3
+geometry_encoder.encode.{}.linear1.weight 2048x256 3
+geometry_encoder.encode.{}.linear1.bias 2048 3
+geometry_encoder.encode.{}.linear2.weight 256x2048 3
+geometry_encoder.encode.{}.linear2.bias 256 3
+geometry_encoder.encode.{}.norm1.weight 256 3
+geometry_encoder.encode.{}.norm1.bias 256 3
+geometry_encoder.encode.{}.norm2.weight 256 3
+geometry_encoder.encode.{}.norm2.bias 256 3
+geometry_encoder.encode.{}.norm3.weight 256 3
+geometry_encoder.encode.{}.norm3.bias 256 3
+geometry_encoder.cls_embed.weight 1x256
+geometry_encoder.label_embed.weight 2x256
+geometry_encoder.boxes_direct_project.weight 256x4
+geometry_encoder.boxes_direct_project.bias 256
+geometry_encoder.boxes_pool_project.weight 256x256x7x7
+geometry_encoder.boxes_pool_project.bias 256
+geometry_encoder.boxes_pos_enc_project.weight 256x258
+geometry_encoder.boxes_pos_enc_project.bias 256
+geometry_encoder.points_direct_project.weight 256x2
+geometry_encoder.points_direct_project.bias 256
+geometry_encoder.points_pool_project.weight 256x256
+geometry_encoder.points_pool_project.bias 256
+geometry_encoder.points_pos_enc_project.weight 256x256
+geometry_encoder.points_pos_enc_project.bias 256
+geometry_encoder.final_proj.weight 256x256
+geometry_encoder.final_proj.bias 256
+geometry_encoder.norm.weight 256
+geometry_encoder.norm.bias 256
+geometry_encoder.img_pre_norm.weight 256
+geometry_encoder.img_pre_norm.bias 256
+geometry_encoder.encode_norm.weight 256
+geometry_encoder.encode_norm.bias 256
+transformer.encoder.layers.{}.self_attn.q_proj.weight 256x256 6
+transformer.encoder.layers.{}.self_attn.q_proj.bias 256 6
+transformer.encoder.layers.{}.self_attn.k_proj.weight 256x256 6
+transformer.encoder.layers.{}.self_attn.k_proj.bias 256 6
+transformer.encoder.layers.{}.self_attn.v_proj.weight 256x256 6
+transformer.encoder.layers.{}.self_attn.v_proj.bias 256 6
+transformer.encoder.layers.{}.self_attn.out_proj.weight 256x256 6
+transformer.encoder.layers.{}.self_attn.out_proj.bias 256 6
+transformer.encoder.layers.{}.cross_attn_image.q_proj.weight 256x256 6
+transformer.encoder.layers.{}.cross_attn_image.q_proj.bias 256 6
+transformer.encoder.layers.{}.cross_attn_image.k_proj.weight 256x256 6
+transformer.encoder.layers.{}.cross_attn_image.k_proj.bias 256 6
+transformer.encoder.layers.{}.cross_attn_image.v_proj.weight 256x256 6
+transformer.encoder.layers.{}.cross_attn_image.v_proj.bias 256 6
+transformer.encoder.layers.{}.cross_attn_image.out_proj.weight 256x256 6
+transformer.encoder.layers.{}.cross_attn_image.out_proj.bias 256 6
+transformer.encoder.layers.{}.linear1.weight 2048x256 6
+transformer.encoder.layers.{}.linear1.bias 2048 6
+transformer.encoder.layers.{}.linear2.weight 256x2048 6
+transformer.encoder.layers.{}.linear2.bias 256 6
+transformer.encoder.layers.{}.norm1.weight 256 6
+transformer.encoder.layers.{}.norm1.bias 256 6
+transformer.encoder.layers.{}.norm2.weight 256 6
+transformer.encoder.layers.{}.norm2.bias 256 6
+transformer.encoder.layers.{}.norm3.weight 256 6
+transformer.encoder.layers.{}.norm3.bias 256 6
+transformer.decoder.layers.{}.self_attn.q_proj.weight 256x256 6
+transformer.decoder.layers.{}.self_attn.q_proj.bias 256 6
+transformer.decoder.layers.{}.self_attn.k_proj.weight 256x256 6
+transformer.decoder.layers.{}.self_attn.k_proj.bias 256 6
+transformer.decoder.layers.{}.self_attn.v_proj.weight 256x256 6
+transformer.decoder.layers.{}.self_attn.v_proj.bias 256 6
+transformer.decoder.layers.{}.self_attn.out_proj.weight 256x256 6
+transformer.decoder.layers.{}.self_attn.out_proj.bias 256 6
+transformer.decoder.layers.{}.ca_text.q_proj.weight 256x256 6
+transformer.decoder.layers.{}.ca_text.q_proj.bias 256 6
+transformer.decoder.layers.{}.ca_text.k_proj.weight 256x256 6
+transformer.decoder.layers.{}.ca_text.k_proj.bias 256 6
+transformer.decoder.layers.{}.ca_text.v_proj.weight 256x256 6
+transformer.decoder.layers.{}.ca_text.v_proj.bias 256 6
+transformer.decoder.layers.{}.ca_text.out_proj.weight 256x256 6
+transformer.decoder.layers.{}.ca_text.out_proj.bias 256 6
+transformer.decoder.layers.{}.cross_attn.q_proj.weight 256x256 6
+transformer.decoder.layers.{}.cross_attn.q_proj.bias 256 6
+transformer.decoder.layers.{}.cross_attn.k_proj.weight 256x256 6
+transformer.decoder.layers.{}.cross_attn.k_proj.bias 256 6
+transformer.decoder.layers.{}.cross_attn.v_proj.weight 256x256 6
+transformer.decoder.layers.{}.cross_attn.v_proj.bias 256 6
+transformer.decoder.layers.{}.cross_attn.out_proj.weight 256x256 6
+transformer.decoder.layers.{}.cross_attn.out_proj.bias 256 6
+transformer.decoder.layers.{}.linear1.weight 2048x256 6
+transformer.decoder.layers.{}.linear1.bias 2048 6
+transformer.decoder.layers.{}.linear2.weight 256x2048 6
+transformer.decoder.layers.{}.linear2.bias 256 6
+transformer.decoder.layers.{}.norm1.weight 256 6
+transformer.decoder.layers.{}.norm1.bias 256 6
+transformer.decoder.layers.{}.norm2.weight 256 6
+transformer.decoder.layers.{}.norm2.bias 256 6
+transformer.decoder.layers.{}.norm3.weight 256 6
+transformer.decoder.layers.{}.norm3.bias 256 6
+transformer.decoder.layers.{}.catext_norm.weight 256 6
+transformer.decoder.layers.{}.catext_norm.bias 256 6
+transformer.decoder.presence_token.weight 1x256
+transformer.decoder.query_embed.weight 200x256
+transformer.decoder.reference_points.weight 200x4
+transformer.decoder.norm.weight 256
+transformer.decoder.norm.bias 256
+transformer.decoder.presence_token_out_norm.weight 256
+transformer.decoder.presence_token_out_norm.bias 256
+transformer.decoder.bbox_embed.layers.{}.weight 256x256 2
+transformer.decoder.bbox_embed.layers.{}.bias 256 2
+transformer.decoder.bbox_embed.layers.2.weight 4x256
+transformer.decoder.bbox_embed.layers.2.bias 4
+transformer.decoder.presence_token_head.layers.{}.weight 256x256 2
+transformer.decoder.presence_token_head.layers.{}.bias 256 2
+transformer.decoder.presence_token_head.layers.2.weight 1x256
+transformer.decoder.presence_token_head.layers.2.bias 1
+transformer.decoder.boxRPB_embed_x.layers.{}.weight 256x2 1
+transformer.decoder.boxRPB_embed_x.layers.{}.bias 256 1
+transformer.decoder.boxRPB_embed_x.layers.1.weight 8x256
+transformer.decoder.boxRPB_embed_x.layers.1.bias 8
+transformer.decoder.boxRPB_embed_y.layers.{}.weight 256x2 1
+transformer.decoder.boxRPB_embed_y.layers.{}.bias 256 1
+transformer.decoder.boxRPB_embed_y.layers.1.weight 8x256
+transformer.decoder.boxRPB_embed_y.layers.1.bias 8
+transformer.decoder.ref_point_head.layers.{}.weight 256x512 1
+transformer.decoder.ref_point_head.layers.{}.bias 256 2
+transformer.decoder.ref_point_head.layers.1.weight 256x256
+dot_prod_scoring.hs_proj.weight 256x256
+dot_prod_scoring.hs_proj.bias 256
+dot_prod_scoring.prompt_proj.weight 256x256
+dot_prod_scoring.prompt_proj.bias 256
+dot_prod_scoring.prompt_mlp.out_norm.weight 256
+dot_prod_scoring.prompt_mlp.out_norm.bias 256
+dot_prod_scoring.prompt_mlp.layers.{}.weight 2048x256 1
+dot_prod_scoring.prompt_mlp.layers.{}.bias 2048 1
+dot_prod_scoring.prompt_mlp.layers.1.weight 256x2048
+dot_prod_scoring.prompt_mlp.layers.1.bias 256
+segmentation_head.cross_attend_prompt.q_proj.weight 256x256
+segmentation_head.cross_attend_prompt.q_proj.bias 256
+segmentation_head.cross_attend_prompt.k_proj.weight 256x256
+segmentation_head.cross_attend_prompt.k_proj.bias 256
+segmentation_head.cross_attend_prompt.v_proj.weight 256x256
+segmentation_head.cross_attend_prompt.v_proj.bias 256
+segmentation_head.cross_attend_prompt.out_proj.weight 256x256
+segmentation_head.cross_attend_prompt.out_proj.bias 256
+segmentation_head.cross_attn_norm.weight 256
+segmentation_head.cross_attn_norm.bias 256
+segmentation_head.instance_seg_head.weight 256x256x1x1
+segmentation_head.instance_seg_head.bias 256
+segmentation_head.semantic_seg_head.weight 1x256x1x1
+segmentation_head.semantic_seg_head.bias 1
+segmentation_head.mask_predictor.mask_embed.layers.{}.weight 256x256 3
+segmentation_head.mask_predictor.mask_embed.layers.{}.bias 256 3
+segmentation_head.pixel_decoder.conv_layers.{}.weight 256x256x3x3 3
+segmentation_head.pixel_decoder.conv_layers.{}.bias 256 3
+segmentation_head.pixel_decoder.norms.{}.weight 256 3
+segmentation_head.pixel_decoder.norms.{}.bias 256 3

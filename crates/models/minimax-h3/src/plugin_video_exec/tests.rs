@@ -1791,7 +1791,7 @@ fn bypassed_streaming_composite_encodes_keeping_once_with_retry_and_stays_splice
     let keeping_cfg = Mp4StreamWriterConfig::new(&out_mp4, w, h)
         .with_fps(24)
         .with_color_range(VideoColorRange::Limited)
-        .with_metadata_tag("title", "cozy-runtime minimax-h3")
+        .with_metadata_tag("title", "gpu-worker minimax-h3")
         .for_keeping();
     let mut sink =
         H3CompositeSink::start(&source_path, VideoCompositeMode::Auto, &keeping_cfg, Some((&audio, &audio)))

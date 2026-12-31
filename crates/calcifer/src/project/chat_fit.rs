@@ -99,8 +99,6 @@ pub(super) enum How<'a> {
     /// `waited`: someone waits for the answer. The question's place is among the runs sent with it, which don't wait for a summary.
     Question { waited: bool, member: &'a host::Member },
     Ahead,
-    /// Not a summary: something else the model is asked beside the conversation, which the chat waits for (`chat_asked`).
-    Beside,
 }
 
 /// One of a package's functions as a chat calls it.
@@ -422,7 +420,7 @@ impl Walk {
         let gone_files = BTreeSet::new();
         let call = binder::Call { name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone_files, pickup: None, inline: &[], enhanced: None };
         let mut input = binder::bind(&call)?.payload;
-        functions::offered(&mut input, &maker.accepts, true);
+        functions::offered(&mut input, &maker.accepts, true, doc.assets[i].id == super::assistant::ID);
         Ok(Model { package, made, prompt, input, own: false })
     }
 
@@ -476,7 +474,7 @@ impl Walk {
                 continue;
             }
             let ended = match how {
-                How::Question { .. } | How::Beside => self.host.ended(&run.id).await?,
+                How::Question { .. } => self.host.ended(&run.id).await?,
                 How::Ahead => match self.out_of_the_way(asking, &run).await? {
                     Some(ended) => ended,
                     None => continue,

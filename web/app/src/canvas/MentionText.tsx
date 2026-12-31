@@ -1,7 +1,8 @@
 import { type ClipboardEvent, type KeyboardEvent, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import type { ToolField, Unused } from "../api/calcifer"
-import { say } from "../ui/notes"
+import { useFocusLayer } from "./FocusFrame"
+import type { Tool, ToolField, Unused } from "../api/calcifer"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import type { CanvasStore } from "./CanvasStore"
 import { characterOf, resolveLook } from "./character/model"
@@ -475,6 +476,7 @@ export function MentionText({
   asset,
   place,
   field,
+  tool,
   value,
   label,
   placeholder,
@@ -496,6 +498,8 @@ export function MentionText({
   place: string
   /** The tool's field it is: `<` offers only what that can use. None: a Text box's words, which take anything. */
   field?: ToolField
+  /** The tool whose field it is where that isn't its box's: only what it takes is offered, and Undo is the words' alone. */
+  tool?: Tool
   value: string
   label: string
   /** What it reads when it's empty, its label if nothing else. */
@@ -542,9 +546,10 @@ export function MentionText({
     return map
   }, [extraOptions])
   // What its tool can't use here, as Calcifer said it: struck through, never sent.
-  const told = useElement(asset)?.asset?.unused
+  const boxed = useElement(asset)?.asset
+  const told = boxed?.unused
   const unused = useMemo(() => (told ?? []).filter((one) => one.at === place), [told, place])
-  const warning = !literal && field?.type === "prompt" && value.includes("<") && targetWarning(store, asset, value)
+  const warning = !tool && !literal && field?.type === "prompt" && value.includes("<") && targetWarning(store, asset, value)
   // Its box's LoRAs' trigger words, drawn where it says them, typed or appended (cl-968).
   const triggers = useTriggers(store, asset)
   const triggerKey = triggers.join("\u0000")
@@ -729,23 +734,23 @@ export function MentionText({
   // With nothing typed since its box was opened, Undo and Redo are the box's.
   const undo = useCallback(() => {
     const history = historyRef.current
-    if (history.entries.length < 2 && store.focusedName.get() === asset) return store.undo()
+    if (!tool && history.entries.length < 2 && store.focusedName.get() === asset) return store.undo()
     if (history.index <= 0) return
     history.entries[history.index].pasted = pastedRef.current?.()
     history.index -= 1
     history.lastEditKind = null
     applySnapshot(history.entries[history.index])
-  }, [applySnapshot, asset, store])
+  }, [applySnapshot, asset, store, tool])
 
   const redo = useCallback(() => {
     const history = historyRef.current
-    if (history.entries.length < 2 && store.focusedName.get() === asset) return store.redo()
+    if (!tool && history.entries.length < 2 && store.focusedName.get() === asset) return store.redo()
     if (history.index < 0 || history.index >= history.entries.length - 1) return
     history.entries[history.index].pasted = pastedRef.current?.()
     history.index += 1
     history.lastEditKind = null
     applySnapshot(history.entries[history.index])
-  }, [applySnapshot, asset, store])
+  }, [applySnapshot, asset, store, tool])
 
   /** Closes the currently open mention, re-parsing it via `chipFor`. Pass `null` on blur to avoid restoring selection. */
   const closeOpenMention = useCallback(
@@ -757,7 +762,7 @@ export function MentionText({
       const editedSlice = beforeText.slice(open.start, open.end)
       for (const name of mentionsIn(editedSlice)) {
         const normalized = normalizeAngleMention(name)
-        if (isSelf(normalized) && !store.nameOf(normalized)) say(NO_BARE_SELF)
+        if (isSelf(normalized) && !store.nameOf(normalized)) here(NO_BARE_SELF)
       }
       openRangeRef.current = null
       paintOpen(el, null)
@@ -939,6 +944,12 @@ export function MentionText({
         if (after) selection?.collapse(after, 1)
         else if (made.parentNode) selection?.collapse(made.parentNode, [...made.parentNode.childNodes].indexOf(made) + 1)
         caret.current = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null
+      } else {
+        // The next one goes after it, not in its place.
+        const end = document.createRange()
+        if (after) end.setStart(after, 1)
+        else end.setStartAfter(made)
+        caret.current = end
       }
       const nextText = read(el)
       lastTextRef.current = nextText
@@ -963,19 +974,6 @@ export function MentionText({
   useEffect(() => {
     if (!literal) return store.openCaret(asset, place, (name) => putExternal(name, caret.current))
   }, [store, asset, place, putExternal, literal])
-
-  useEffect(() => {
-    const el = box.current
-    if (!el || literal) return
-    store.dropTargets.set(el, {
-      over: () => {},
-      drop: (names) => {
-        for (const name of names) if (name !== asset) putExternal(name, caret.current)
-        onSave()
-      },
-    })
-    return () => void store.dropTargets.delete(el)
-  }, [store, asset, putExternal, onSave, literal])
 
   // A take carried out of a box and let go in this text: that version, where it was let go.
   useEffect(() => {
@@ -1245,7 +1243,7 @@ export function MentionText({
     if (!editingOpen) {
       const closed = before.match(/<([^<>\s]+)>$/)
       const closedName = closed ? normalizeAngleMention(closed[1]) : null
-      if (closedName && isSelf(closedName) && !store.nameOf(closedName)) say(NO_BARE_SELF)
+      if (closedName && isSelf(closedName) && !store.nameOf(closedName)) here(NO_BARE_SELF)
       if (closed && closedName && chipFor(store, closedName, asset, missing, unused, extraByValue)) {
         const range = document.createRange()
         range.setStart(at, selection.anchorOffset - closed[0].length)
@@ -1259,7 +1257,8 @@ export function MentionText({
     const trailing = editingOpen ? after.match(/^([^<>\s]*)>/) : null
     const query = open ? (trailing ? `${open[1]}${trailing[1]}` : open[1]) : ""
     const roleKey = (mention: string) => nameKey(stripRolePrefix(normalizeAngleMention(mention)))
-    const toolFields = store.toolFieldsOf(asset)
+    const toolFields = tool?.fields ?? store.toolFieldsOf(asset)
+    const keywords = new Set((tool ? [] : store.keywordsOf(asset)).map((flow) => flow.keyword.toLowerCase()))
     const plate = toolFields.find(isEditPlate)
     const currentMentions = mentionsIn(read(el))
     const existingEdit = currentMentions.find(isEditMention) ?? store.editTargetOf(asset)
@@ -1277,19 +1276,21 @@ export function MentionText({
       : []
     const storeOptions = open
       ? store
-          .namesLike(query, asset)
+          .namesLike(query, asset, tool)
           .filter((name) => {
             const role = mentionRoleOf(name)
             const kind = store.kindOf(name, asset)
             if (role.kind === "reference") return usable(field, kind)
             if (field?.type !== "prompt") return false
             if (role.kind === "edit") {
+              if (tool && !tool.supports_edit) return false
               if (plate) return kind === "video" && !existingEdit && !existingSlots.has(plate.field)
               if (!usable(field, kind)) return false
               if (kind !== "image" && kind !== "video") return false
               return !existingEditKey || roleKey(name) === existingEditKey
             }
             const slot = slotFieldFor(toolFields, role.key)
+            if (!slot && keywords.has(role.raw.toLowerCase())) return true
             if (role.key === "face" && !slot) return usable(field, "image")
             if (!slot) return false
             if (!kind || kind === "text") return false
@@ -1597,7 +1598,6 @@ export function MentionText({
         role="textbox"
         aria-multiline="true"
         aria-label={label}
-        data-drop-target={literal ? undefined : ""}
         data-field={place}
         data-placeholder={placeholder || undefined}
         contentEditable="plaintext-only"
@@ -1637,7 +1637,7 @@ export function MentionText({
               const role = mentionRoleOf(name)
               const extraOpt = extraByValue?.get(name)
               const optionClass = role.kind === "edit" ? " edit-option" : role.kind === "slot" ? " slot-option" : extraOpt ? " frame-option" : ""
-              const toolFields = store.toolFieldsOf(asset)
+              const toolFields = tool?.fields ?? store.toolFieldsOf(asset)
               return (
                 <li
                   key={name}
@@ -1684,7 +1684,7 @@ export function MentionText({
         }}
       />}
       {warning && <p className="unsupported-note" role="alert">{warning}</p>}
-      {!literal && <UnsupportedNote unused={unused} />}
+      {!literal && !boxed?.runs?.refused && <UnsupportedNote unused={unused} />}
     </>
   )
 }
@@ -1692,6 +1692,9 @@ export function MentionText({
 function MentionThumb({ name, asset, unused, pictures, onRange }: { name: string; asset: string; unused: Unused[]; pictures: boolean; onRange(old: string, now: string): void }) {
   const store = useCanvasStore()
   const said = store.mentionOf(name, asset)
+  // The line of the frame is the clip's that's changed; another's stands with the words.
+  const line = useFocusLayer()?.part
+  const part = isEditMention(name) ? line : undefined
   useElement(said?.name ?? baseOf(name))
   const shown = store.fileOf(name, asset)
   // Words go in as words (xs-204): no picture of them.
@@ -1702,11 +1705,12 @@ function MentionThumb({ name, asset, unused, pictures, onRange }: { name: string
     const fps = shown.fps ?? FPS
     const frames = framesIn(shown, fps)
     const range = rangeOf(name)
-    return (
+    const clip = (
       <span className="mention-clip" title={name}>
         <ClipRange sha256={shown.sha256} frames={frames} fps={fps} from={range?.from ?? 0} to={range?.to ?? frames} width={240} label={baseOf(name)} onSet={(from, to) => onRange(name, ranged(rawBaseOf(name), from, to, frames))} />
       </span>
     )
+    return part ? createPortal(clip, part) : clip
   }
   if (!pictures) return null
   return (

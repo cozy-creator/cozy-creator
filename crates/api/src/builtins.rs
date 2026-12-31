@@ -3,7 +3,7 @@
 //!
 //! Every built-in Strassen and native LLM package declares its typed input/output/slot/prompting
 //! contract once in pure Rust inside `crates/cozy-model-catalog`. This module projects those
-//! specs directly for `api`, `cli`, `calcifer`, `engine`, `cozy-runtime`, and `cozy-eval` with
+//! specs directly for `api`, `cli`, `calcifer`, `runtime`, `gpu-worker`, and `cozy-eval` with
 //! zero static JSON copies.
 
 use std::collections::BTreeMap;
@@ -27,7 +27,7 @@ use crate::{
 /// Which native runtime executes a built-in package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinRuntime {
-    /// Native Strassen diffusion / video DiT / vision worker (`cozy-runtime`).
+    /// Native Strassen diffusion / video DiT / vision worker (`gpu-worker`).
     Strassen,
     /// Language / vision-language package (`strassen-llm` / `qwen-lm`).
     Llm,
@@ -42,7 +42,7 @@ impl BuiltinRuntime {
     }
 }
 
-/// Canonical Strassen package IDs compiled and registered in `cozy-runtime`'s
+/// Canonical Strassen package IDs compiled and registered in `gpu-worker`'s
 /// `PluginRegistry::default_builtin()`.
 ///
 /// Unmigrated Strassen models removed from the workspace build during `#5423` (`cr-446`) are
@@ -61,6 +61,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/p-h3-image",
     "_/prompt-enhancer",
     "_/relayvsr",
+    "_/sam3",
     "_/seedvr2",
 ];
 
@@ -237,7 +238,7 @@ impl BuiltinPackage {
 
     /// Whether this build can run this specific built-in package natively.
     ///
-    /// Matches the exact packages compiled and registered in `cozy-runtime`'s
+    /// Matches the exact packages compiled and registered in `gpu-worker`'s
     /// `PluginRegistry::default_builtin()`: migrated `#[entrypoint]` Strassen models in
     /// [`SERVABLE_STRASSEN_PACKAGES`] and native LLMs in [`SERVABLE_LLM_PACKAGES`]. Unmigrated
     /// Strassen models refuse early with `model_unmigrated` and unimplemented LLM families
@@ -279,11 +280,11 @@ impl BuiltinPackage {
     }
 
     /// Project the canonical `cozy.package/1` manifest JSON directly from [`Self::spec`], its release
-    /// [`crate::RELEASE`], stamping any verified runtime `OperationDescriptor::schema_hash` registered for this
+    /// [`crate::release()`], stamping any verified runtime `OperationDescriptor::schema_hash` registered for this
     /// built-in package's entrypoints (`GEMINI-NEXT-11` §4 #6).
     pub fn interface_value(&self) -> Value {
         let mut doc = self.spec.to_package_manifest_json();
-        doc["release"] = crate::RELEASE.into();
+        doc["release"] = crate::release().into();
         stamp_interface_schema_hashes(&mut doc);
         doc
     }
@@ -324,7 +325,7 @@ impl BuiltinPackage {
     /// All canvas tools (`@app.tool` entrypoints producing media or text) declared by this package.
     pub fn tools(&self) -> Vec<Tool> {
         let interface = self.interface();
-        let mut tools = tool::tools_of(self.package, crate::RELEASE, &interface, self.summary);
+        let mut tools = tool::tools_of(self.package, crate::release(), &interface, self.summary);
         let title = self.title();
         for t in &mut tools {
             t.package_title = title.clone();
@@ -484,7 +485,7 @@ fn runtime_schema_hashes() -> &'static RwLock<SchemaHashes> {
 }
 
 /// Register verified runtime `OperationDescriptor::schema_hash` values (`(package, entrypoint,
-/// 16-hex hash)`) published by `cozy-runtime` (`OperationRegistration`) or parsed via
+/// 16-hex hash)`) published by `gpu-worker` (`OperationRegistration`) or parsed via
 /// [`crate::registry::Registry::from_describe`] (`GEMINI-NEXT-11` §4 #6, `cr-426`).
 pub fn register_schema_hashes<I>(entries: I) -> usize
 where
@@ -670,11 +671,7 @@ pub fn tool_of(tool_id: &str) -> Option<Tool> {
     let parsed = Published::parse(plain).ok()?;
     let builtin = find(&parsed.package)?;
     let tools = builtin.tools();
-    match parsed.function.as_deref() {
-        Some(function) => tools.into_iter().find(|tool| tool.function == function),
-        None if tools.len() == 1 => tools.into_iter().next(),
-        None => None,
-    }
+    tool::named_in(tools, parsed.function.as_deref())
 }
 
 /// Whether this build can run the built-in callable `tool_id` (`flux.3-klein/image`,
@@ -785,7 +782,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 16);
+        assert_eq!(BUILTINS.len(), 17);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -842,6 +839,8 @@ mod tests {
                         builtin.package
                     );
                 }
+            } else if builtin.package == "_/sam3" {
+                assert!(tools.is_empty(), "it's for other functions and the assistant to find things with, and no box is made by it");
             } else {
                 assert!(!tools.is_empty(), "{} must expose at least one canvas tool", builtin.package);
             }
@@ -1379,7 +1378,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 16);
+        assert_eq!(actual_servable.len(), 17);
 
         for target in [
             "_/birefnet",
@@ -1388,6 +1387,8 @@ mod tests {
             "_/relayvsr",
             "relayvsr/upscale",
             "relay-vsr/upscale",
+            "_/sam3",
+            "sam3/segment",
             "_/seedvr2",
             "seedvr2/upscale",
             "seedvr2/upscale_image",

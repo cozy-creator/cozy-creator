@@ -102,7 +102,12 @@ pub struct CalciferConfig {
     pub use_ssh: bool,
     /// Global prompt enhancement mode (`qwen4`, `official`, or `off`). Absent: `qwen4`.
     pub prompt_enhancer: Option<crate::canonical_prompt::EnhancerMode>,
+    /// The model that answers in every project's one conversation. Absent: [`ASSISTANT`].
+    pub assistant: Option<String>,
 }
+
+/// The assistant's model where nobody has chosen one.
+pub const ASSISTANT: &str = "qwen4";
 
 /// `[machine]`: this computer's machine (Engine, `cozy machine serve`), which judges these. A
 /// pod's launcher gives the same settings through the environment ([`ENV`]).
@@ -840,6 +845,7 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     KeySpec { key: "civitai_token", secret: true, dev_only: false, applies_live: false, kind: KeyKind::Secret },
     KeySpec { key: "calcifer.port", secret: false, dev_only: false, applies_live: false, kind: KeyKind::U16 },
     KeySpec { key: "calcifer.prompt_enhancer", secret: false, dev_only: false, applies_live: true, kind: KeyKind::String },
+    KeySpec { key: "calcifer.assistant", secret: false, dev_only: false, applies_live: true, kind: KeyKind::String },
     KeySpec { key: "calcifer.use_ssh", secret: false, dev_only: true, applies_live: true, kind: KeyKind::Bool },
     KeySpec { key: "calcifer.development_web", secret: false, dev_only: true, applies_live: false, kind: KeyKind::String },
     KeySpec { key: "calcifer.diagnostics", secret: false, dev_only: true, applies_live: false, kind: KeyKind::Bool },
@@ -900,6 +906,7 @@ fn format_config_value(config: &Config, key: &str) -> String {
         "civitai_token" => if config.civitai_token.is_some() { "set".into() } else { "unset".into() },
         "calcifer.port" => config.calcifer.port.map_or_else(|| DEFAULT_CALCIFER_PORT.to_string(), |p| p.to_string()),
         "calcifer.prompt_enhancer" => config.calcifer.prompt_enhancer.as_ref().map_or("qwen4", |m| m.as_str()).to_owned(),
+        "calcifer.assistant" => config.calcifer.assistant.clone().unwrap_or_else(|| ASSISTANT.to_owned()),
         "calcifer.use_ssh" => config.calcifer.use_ssh.to_string(),
         "calcifer.development_web" => config.calcifer.development_web.map_or_else(String::new, |a| a.to_string()),
         "calcifer.diagnostics" => config.calcifer.diagnostics.to_string(),

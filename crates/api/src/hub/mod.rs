@@ -7,6 +7,7 @@ pub mod cards;
 mod client;
 pub mod datasets;
 mod device;
+pub mod release;
 pub mod types;
 pub mod workload;
 
@@ -26,7 +27,7 @@ pub fn http(ca_der: Option<&[u8]>) -> Result<reqwest::Client, String> {
     let extra: Vec<&[u8]> = ca_der.into_iter().collect();
     let builder = tensorfs::fetch::http(&extra).map_err(|e| format!("the Hub's TLS: {}", e.detail))?;
     builder
-        .user_agent(concat!("cozy/", env!("COZY_VERSION")))
+        .user_agent(format!("cozy/{}", crate::version()))
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(tensorfs::fetch::checked_dns())
         .read_timeout(tensorfs::fetch::STALL)
@@ -41,7 +42,7 @@ pub fn bulk_http(ca_der: Option<&[u8]>) -> Result<reqwest::Client, String> {
     let extra: Vec<&[u8]> = ca_der.into_iter().collect();
     let builder = tensorfs::fetch::http(&extra).map_err(|e| format!("the Hub's TLS: {}", e.detail))?;
     builder
-        .user_agent(concat!("cozy/", env!("COZY_VERSION")))
+        .user_agent(format!("cozy/{}", crate::version()))
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(tensorfs::fetch::checked_dns())
         .build()

@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 default = ["import"]
 # Offline ETL import/export tables (`converters`, `carriers`, `gguf_names`, `keeps`, `orders`).
-# Disabled on runtime inference workers (`cozy-runtime`) so they never link offline ETL tables.
+# Disabled on runtime inference workers (`gpu-worker`) so they never link offline ETL tables.
 import = []
 
 [[bin]]

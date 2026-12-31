@@ -58,7 +58,7 @@ export function Disk({ machine, status }: { machine: Machine; status: MachineSta
       )}
       {full && (
         <p className="disk-full">
-          Nearly full: there's room for {bytes(full.room)} of models{status.disk_leaves_bytes ? `, as Cozy leaves ${bytes(status.disk_leaves_bytes)} free` : ""}. A render whose models don't fit waits: {machine.kind === "rental" ? "rent a machine with a bigger disk" : `free up space on ${machine.kind === "local" ? "this" : "that"} computer`}, or render on a new rental.
+          Nearly full: there's room for {bytes(full.room)} of models{status.disk_leaves_bytes ? `, as Cozy leaves ${bytes(status.disk_leaves_bytes)} free` : ""}. A render whose models don't fit waits: {machine.kind === "rental" ? "" : `free up space on ${machine.kind === "local" ? "this" : "that"} computer, or `}render on a new rental.
         </p>
       )}
     </Section>

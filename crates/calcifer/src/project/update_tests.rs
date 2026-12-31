@@ -96,7 +96,7 @@ async fn a_canceled_update_changes_nothing_and_starts_when_asked_again() {
     let temp = tempfile::tempdir().unwrap();
     let api = build_test_api_updated_from(temp.path(), Some(releases("0.1.0")));
     let none = cozy::update_for(&api, "acme/lantern", lacking(">=0.99.0"), lantern()).await.unwrap_err();
-    assert_eq!(none.message, format!("acme/lantern needs Cozy 0.99.0 or newer, and the newest there is is {}. It isn't installed.", ::api::RELEASE));
+    assert_eq!(none.message, format!("acme/lantern needs Cozy 0.99.0 or newer, and the newest there is is {}. It isn't installed.", ::api::release()));
     // An older one would meet it, and this one never goes back.
     let older = lacking("<0.2");
     assert_eq!(cozy::update_for(&api, "acme/lantern", older.clone(), lantern()).await.unwrap_err(), older);
@@ -160,7 +160,7 @@ async fn an_update_waits_for_whatever_goes_on() {
 async fn an_install_that_fails_after_the_restart_says_both() {
     let temp = tempfile::tempdir().unwrap();
     let api = build_test_api_updated_from(temp.path(), None);
-    let own = ::api::RELEASE;
+    let own = ::api::release();
     let ask = CozyUpdate { from: "0.1.0".into(), to: own.into(), needed_by: "acme/lantern".into(), install: lantern() };
     let its = api.clone();
     let work = move |here: crate::Here| async move { cozy::run(&its, ask, &here).await };

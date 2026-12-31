@@ -1,13 +1,13 @@
 //! End-to-end client/server zero-knowledge vault sync integration tests.
 //!
-//! Spins up a real pinned-TLS Engine `/v1/vaults/*` peer server (`engine::in_process::VaultPeerServer`)
+//! Spins up a real pinned-TLS Engine `/v1/vaults/*` peer server (`cozy_runtime::in_process::VaultPeerServer`)
 //! backed by a real `VaultStore`, connects Calcifer's real `machine_client::Machine`, and drives
 //! `project_vault::sync::SyncKeys` + `vault_sync` against real Cozy `project.db` + `files/` folders.
 use std::{fs, path::Path as FsPath, sync::Arc};
 
 use api::{error::Kind, machine::PeerTier};
 use api::machine::capability::MlDsa65Keypair;
-use engine::in_process::VaultPeerServer;
+use cozy_runtime::in_process::VaultPeerServer;
 use project_vault::{Credential, Keybag, SecretString, sync::SyncKeys};
 use sha2::{Digest as _, Sha256};
 
@@ -519,6 +519,24 @@ fn scan_local_media_accepts_valid_cas_and_skips_symlinks_and_corrupt_zero_byte_f
     let found = super::scan_local_media(&dir).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found.get(&valid_sha).map(String::as_str), Some("png"));
+}
+
+/// A file that can't be looked at isn't left out in silence: the backup would lack it and be called done.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_looked_at_stops_the_scan() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = tempfile::tempdir().unwrap();
+    assert!(super::scan_local_media(temp.path()).unwrap().is_empty(), "a project may have no files yet");
+    let files = temp.path().join(folder::FILES);
+    fs::create_dir(&files).unwrap();
+    let sha = write_media(temp.path(), "png", b"bytes");
+    // Its files can be listed, and none of them looked at.
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o600)).unwrap();
+    let scanned = super::scan_local_media(temp.path());
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(scanned.unwrap_err().code, "vault_sync_io");
+    assert!(super::scan_local_media(temp.path()).unwrap().contains_key(&sha));
 }
 
 #[path = "vault_sync_regressions.rs"]

@@ -1,0 +1,210 @@
+/* The video's time, the first line of the panel below it: a draft's, its render's and its player's bar are as high. */
+.fs-part,
+.fl-line {
+  box-sizing: border-box;
+  height: 32px;
+  margin-bottom: 4px;
+}
+.fs-part > .fl-line,
+.fs-part:empty {
+  margin: 0;
+}
+.fl-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.fs-panel .fl-line .tl-time {
+  flex: none;
+  min-width: 34px;
+  text-align: left;
+}
+.fl-time {
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  height: 28px;
+}
+.fl-part,
+.fl-pick {
+  box-sizing: border-box;
+  border: 1.5px dashed var(--line2);
+  border-radius: 6px;
+}
+.fl-part {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  font: 14.5px var(--mono);
+  white-space: nowrap;
+}
+.fl-part + .fl-part,
+.fl-kept + .fl-part {
+  margin-left: 5px;
+}
+.fl-ends {
+  position: absolute;
+  inset: 0 auto 0 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+.fl-ends > * {
+  pointer-events: auto;
+}
+.fl-end,
+.fl-seam {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  border-radius: 4px;
+  cursor: ew-resize;
+  touch-action: none;
+}
+.fl-end::after,
+.fl-seam::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 4px;
+  bottom: 5px;
+  width: 4px;
+  border-radius: 2px;
+  background: var(--ember);
+}
+.fl-kept {
+  position: relative;
+  flex: none;
+  overflow: hidden;
+  border-radius: 6px;
+}
+.fl-strip {
+  position: absolute;
+  inset: 0 auto 0 0;
+}
+.fl-strip > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.fl-kept > b {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  padding: 0 8px;
+  border-radius: 10px;
+  background: rgb(30 26 20 / 78%);
+  color: #fff;
+  font: 14px/20px var(--mono);
+  white-space: nowrap;
+  translate: -50% 0;
+}
+.fl-place {
+  position: relative;
+  flex: none;
+}
+.fl-pick {
+  display: grid;
+  place-items: center;
+  width: 50px;
+  height: 28px;
+  padding: 0;
+  overflow: hidden;
+  background: none;
+  color: var(--ink);
+}
+.fl-place.held .fl-pick {
+  border-style: solid;
+}
+.fl-pick > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.fl-place.over .fl-pick,
+.fl-pick:hover:not(:disabled) {
+  background: var(--tint2);
+}
+.fl-place.refuses {
+  opacity: 0.45;
+}
+.fl-off,
+.fl-back {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: inherit;
+}
+.fl-off {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  background: var(--ink);
+  color: var(--panel);
+  opacity: 0;
+}
+.fl-kept > .fl-off {
+  top: 5px;
+  right: 20px;
+}
+.fl-gone {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  margin-right: 5px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background: var(--tint2);
+  font: 14.5px var(--mono);
+}
+.fl-gone ~ .fl-part {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.fl-gone > .fl-off {
+  position: static;
+  opacity: 1;
+}
+:is(.fl-place, .fl-kept):hover .fl-off,
+.fl-off:focus-visible {
+  opacity: 1;
+}
+:is(.fl-off, .fl-back) .icon {
+  width: 11px;
+  height: 11px;
+}
+.fl-back {
+  margin-right: 18px;
+}
+/* A part on its way is striped as far as it is; one still to come is only drawn. */
+.tl-line > i[data-part="in_progress"] > b {
+  background: var(--ember);
+}
+.tl-line > i[data-part="pending"] {
+  box-sizing: border-box;
+  border: 1.5px dashed var(--line2);
+  background: none;
+}
+.tl-line:has(.tl-scrub) > i[data-part="in_progress"] > b {
+  background: repeating-linear-gradient(135deg, var(--ember) 0 5px, color-mix(in srgb, var(--ember) 45%, var(--panel)) 5px 10px);
+}
+.tl-line > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+}

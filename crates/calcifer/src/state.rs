@@ -8,6 +8,7 @@ use api::machine::ViewGone;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest as _, Sha256};
 
+use crate::project::seen::Seen;
 use crate::store::{Result, Store, StoreError};
 
 /// Made at open when absent, at the store's version: every statement names its columns.
@@ -16,7 +17,8 @@ pub(crate) const TABLES: &str = "
         id TEXT PRIMARY KEY,
         path TEXT NOT NULL,
         code TEXT NOT NULL DEFAULT '',
-        used_at_ms INTEGER NOT NULL DEFAULT 0
+        used_at_ms INTEGER NOT NULL DEFAULT 0,
+        seen TEXT NOT NULL DEFAULT ''
     ) STRICT;
     CREATE UNIQUE INDEX IF NOT EXISTS projects_code ON projects (code) WHERE code <> '';
     CREATE TABLE IF NOT EXISTS project_keys (
@@ -94,6 +96,9 @@ pub(crate) struct KnownProject {
     pub name: String,
     pub path: PathBuf,
     pub used_at_ms: i64,
+    pub seen: Seen,
+    /// Its folder can't be seen now (`Look::Away`), as `project::indexed` says it.
+    pub away: bool,
 }
 
 /// A project's keys here (cl-987): each it has or had, oldest first, and the one it goes by now.
@@ -123,11 +128,11 @@ fn known(row: &rusqlite::Row) -> rusqlite::Result<KnownProject> {
     let path = PathBuf::from(row.get::<_, String>(1)?);
     let name = Some(row.get::<_, String>(4)?).filter(|name| !name.is_empty());
     let name = name.unwrap_or_else(|| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
-    Ok(KnownProject { id: row.get(0)?, code: row.get(5)?, key: row.get::<_, Option<String>>(6)?.unwrap_or_default(), name, path, used_at_ms: row.get(2)? })
+    Ok(KnownProject { id: row.get(0)?, code: row.get(5)?, key: row.get::<_, Option<String>>(6)?.unwrap_or_default(), name, path, used_at_ms: row.get(2)?, seen: Seen::parse(&row.get::<_, String>(7)?), away: false })
 }
 
 /// `known`'s columns, from `projects`.
-const KNOWN: &str = "SELECT id, path, used_at_ms, 0, '', code, (SELECT key FROM project_keys WHERE project_keys.id = projects.id AND current = 1) FROM projects";
+const KNOWN: &str = "SELECT id, path, used_at_ms, 0, '', code, (SELECT key FROM project_keys WHERE project_keys.id = projects.id AND current = 1), seen FROM projects";
 
 fn project_code(conn: &Connection, unlocked: &[Unlocked], id: &str, preferred: Option<&str>, mut generate: impl FnMut() -> String) -> Result<String> {
     let existing = match unlocked.iter().find(|one| one.id == id) {
@@ -242,6 +247,36 @@ impl Store {
         })
     }
 
+    /// Every known project as its row says it, with no look at the folders.
+    pub(crate) fn project_rows(&self) -> Result<Vec<KnownProject>> {
+        self.read(|conn| Ok(conn.prepare(KNOWN)?.query_map([], known)?.collect::<rusqlite::Result<_>>()?))
+    }
+
+    /// The project the index has in `path`, if any.
+    pub(crate) fn project_in(&self, path: &Path) -> Result<Option<KnownProject>> {
+        self.read(|conn| Ok(conn.query_row(&format!("{KNOWN} WHERE path = ?1"), [folder(path)], known).optional()?))
+    }
+
+    /// Project `id` was never made after all: nothing of it stays, and `was`, what the index had in its folder before, is back.
+    pub(crate) fn project_unmade(&self, id: &str, was: Option<&KnownProject>) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+            tx.execute("DELETE FROM project_keys WHERE id = ?1", [id])?;
+            if let Some(was) = was {
+                tx.execute("INSERT OR IGNORE INTO projects (id, path, code, used_at_ms, seen) VALUES (?1, ?2, ?3, ?4, ?5)", params![was.id, folder(&was.path), was.code, was.used_at_ms, was.seen.spelled()])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Each of `projects`, in its folder, was seen there so.
+    pub(crate) fn projects_seen(&self, projects: &[(PathBuf, Seen)]) -> Result<()> {
+        self.write_ephemeral(|tx| {
+            for (path, seen) in projects { tx.execute("UPDATE projects SET seen = ?2 WHERE path = ?1", params![folder(path), seen.spelled()])?; }
+            Ok(())
+        })
+    }
+
     /// When each project's deleted boxes are next due (`project::purge`), kept so a start opens only those: a project with none has
     /// nothing to purge until a box of it is deleted, or it opens (cl-1010).
     pub(crate) fn purge_due(&self) -> Result<Vec<(String, i64)>> {
@@ -289,7 +324,7 @@ impl Store {
         crate::project::plain_again(self, &entry).unwrap_or(entry)
     }
 
-    /// These left the index: their folders are gone (cl-1031). Nothing of them stays (`erase`). Opened again from its folder, one registers
+    /// These left the index: their folders are gone, or a person took them off the list (cl-1031). Nothing of them stays (`erase`). Opened again from its folder, one registers
     /// again from its own project.db. Each with the folder that was looked for: one opened somewhere else since then stays. Answers the ids
     /// of those that left.
     pub(crate) fn projects_gone(&self, gone: &[(String, PathBuf)]) -> Result<Vec<String>> {
@@ -341,6 +376,7 @@ impl Store {
         if let Some(code) = kept.filter(|code| preferred.is_none_or(|preferred| preferred == code)) {
             return Ok(code);
         }
+        let seen = Seen::of(Path::new(&path)).spelled();
         self.write(|tx| {
             if !still() { return Err(StoreError::ProjectMoved); }
             self.unlocked().retain(|one| one.id != id && one.path != path);
@@ -348,9 +384,9 @@ impl Store {
             let was: i64 = tx.query_row("SELECT COALESCE(MAX(used_at_ms), 0) FROM projects WHERE id = ?1 OR path = ?2", params![id, path], |row| row.get(0))?;
             tx.execute("DELETE FROM projects WHERE path = ?2 AND id <> ?1", params![id, path])?;
             let code = project_code(tx, &self.unlocked(), id, preferred, crate::project::code::generate)?;
-            tx.execute("INSERT INTO projects (id, path, code, used_at_ms) VALUES (?1, ?2, ?3, ?4)
-                ON CONFLICT(id) DO UPDATE SET path = excluded.path, code = excluded.code, used_at_ms = excluded.used_at_ms",
-                params![id, path, code, used_at_ms.unwrap_or(was).max(was)])?;
+            tx.execute("INSERT INTO projects (id, path, code, used_at_ms, seen) VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(id) DO UPDATE SET path = excluded.path, code = excluded.code, used_at_ms = excluded.used_at_ms, seen = excluded.seen",
+                params![id, path, code, used_at_ms.unwrap_or(was).max(was), seen])?;
             Ok(code)
         })
     }
@@ -388,13 +424,19 @@ impl Store {
             )?)
         })?;
         if there && !named { return Ok(()); }
+        let seen = Seen::of(Path::new(path));
         let replaced = |tx: &rusqlite::Transaction| {
             // When it was last used stays, so the list keeps its place.
             let was: i64 = tx.query_row("SELECT COALESCE(MAX(used_at_ms), 0) FROM projects WHERE id = ?1 OR path = ?2", [id, path], |row| row.get(0))?;
+            // Away as it locks: as it was last seen.
+            let seen = match seen == Seen::default() {
+                true => tx.query_row("SELECT seen FROM projects WHERE path = ?1", [path], |row| row.get(0)).optional()?.unwrap_or_default(),
+                false => seen.spelled(),
+            };
             tx.execute("DELETE FROM projects WHERE id = ?1 OR path = ?2", [id, path])?;
             tx.execute("DELETE FROM project_keys WHERE id = ?1", [id])?;
             tx.execute("DELETE FROM purge_due WHERE project = ?1", [id])?;
-            tx.execute("INSERT INTO projects (id, path, code, used_at_ms) VALUES (?1, ?2, '', ?3)", params![handle("locked"), path, used_at_ms.unwrap_or(was).max(was)])?;
+            tx.execute("INSERT INTO projects (id, path, code, used_at_ms, seen) VALUES (?1, ?2, '', ?3, ?4)", params![handle("locked"), path, used_at_ms.unwrap_or(was).max(was), seen])?;
             Ok(())
         };
         if named { self.erase(replaced) } else { self.write(replaced) }
@@ -403,10 +445,11 @@ impl Store {
     /// Project `from`'s folder is `to` now (cl-1097): renamed, it's the same project, its row and its time where they were.
     pub(crate) fn project_moved(&self, from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (folder(from), folder(to));
+        let seen = Seen::of(Path::new(&to)).spelled();
         self.write(|tx| {
             // An encrypted project's stand-in says only where it is, which the row there says already. Any other row goes through `erase`.
             tx.execute("DELETE FROM projects WHERE path = ?1 AND ?1 <> ?2 AND id GLOB 'locked-*' AND EXISTS (SELECT 1 FROM projects WHERE path = ?2)", params![from, to])?;
-            tx.execute("UPDATE projects SET path = ?2 WHERE path = ?1", params![from, to])?;
+            tx.execute("UPDATE projects SET path = ?2, seen = ?3 WHERE path = ?1", params![from, to, seen])?;
             Ok(())
         })
     }

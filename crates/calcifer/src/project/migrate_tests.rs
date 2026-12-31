@@ -200,7 +200,10 @@ async fn precut_project_opens_migrates_in_one_undoable_entry_and_binds_cleanly()
 
     // Migrated boxes bind cleanly against real built-in callables.
     let doc = Doc::load(&project.folder).unwrap();
-    let lock = project.folder.lock().unwrap();
+    let mut lock = super::folder::Lock::clone(&project.folder.lock().unwrap());
+    let picture = format!("sha256:{}", "a".repeat(64));
+    lock.files.insert(picture.clone(), super::folder::File { sha256: picture.clone(), path: "files/a.png".into(), here: true, ..Default::default() });
+    lock.asset_mut("hero", "image").versions.push(super::folder::Version { number: 1, files: super::folder::Files::from([("image".into(), picture)]), ..Default::default() });
     assert!(bind_box(&doc, &lock, "hero", "qwen-image-2", "image").unwrap().payload["prompt"]["text"].as_str().unwrap().contains("brass compass"));
     assert_eq!(bind_box(&doc, &lock, "shot_12s", "minimax-h3", "generate").unwrap().payload["duration_s"].as_f64(), Some(12.0));
     assert_eq!(bind_box(&doc, &lock, "shot_20s", "minimax-h3", "generate").unwrap().payload["duration_s"].as_f64(), Some(15.0));
@@ -270,9 +273,14 @@ async fn a_new_project_is_whole_when_it_is_named() {
     assert_eq!(files(), [""; 0]);
     // Nor when it can't be named; one that was there before stays.
     std::fs::create_dir(dir.join(db::DB)).unwrap();
-    assert_eq!(new_database_with(&dir, format::starter(), |_, _| Ok(())).unwrap_err().code, "project_io");
+    assert_eq!(new_database_with(&dir, format::starter(), |_, _| Ok(())).unwrap_err().code, "project_exists");
     assert_eq!(files(), [db::DB]);
     std::fs::remove_dir(dir.join(db::DB)).unwrap();
+    // One that's there only once this one is made, as its drive comes back, stays too.
+    let appears = |_: &mut rusqlite::Connection, _: &std::path::Path| { std::fs::write(dir.join(db::DB), "another").unwrap(); Ok(()) };
+    assert_eq!(new_database_with(&dir, format::starter(), appears).unwrap_err().code, "project_exists");
+    assert_eq!((files(), std::fs::read(dir.join(db::DB)).unwrap()), (vec![db::DB.to_owned()], b"another".to_vec()));
+    std::fs::remove_file(dir.join(db::DB)).unwrap();
     let left = dir.join("project.db.new");
     std::fs::write(&left, "left").unwrap();
     assert_eq!(new_database_with(&dir, format::starter(), |_, _| Ok(())).unwrap_err().code, "project_db_exists");
@@ -290,8 +298,39 @@ async fn a_new_project_is_whole_when_it_is_named() {
     let known = api.calcifer.store().known_project(&id).unwrap().unwrap();
     assert_eq!((name.as_str(), code.as_deref(), keys.as_slice()), ("night_film", Some(known.code.as_str()), &["NF".to_owned()][..]));
     let opened = identify(&api, &made).unwrap();
-    assert_eq!((opened.id, Some(opened.code), vec![opened.key]), (id, code.clone(), keys.clone()));
-    assert_eq!(held(), (identity, code, keys));
+    assert_eq!((opened.id, Some(opened.code), vec![opened.key]), (id.clone(), code.clone(), keys.clone()));
+    assert_eq!(held(), (identity.clone(), code.clone(), keys.clone()));
+    // Another is never made over it, and the index has the one that's there: also when that can't be read just then.
+    assert_eq!(made_new(&api, &dir, "night_film", false).unwrap_err().code, "project_exists");
+    assert_eq!(held(), (identity.clone(), code.clone(), keys.clone()));
+    let before = api.calcifer.store().known_projects().unwrap();
+    std::fs::rename(dir.join(db::DB), dir.join("aside")).unwrap();
+    std::fs::write(dir.join(db::DB), "unreadable").unwrap();
+    assert_eq!(made_new(&api, &dir, "night_film", false).unwrap_err().code, "project_exists");
+    std::fs::rename(dir.join("aside"), dir.join(db::DB)).unwrap();
+    assert_eq!((held(), api.calcifer.store().known_projects().unwrap()), ((identity, code, keys), before));
+    let known = || api.calcifer.store().known_projects().unwrap().into_iter().map(|known| known.id).collect::<Vec<_>>();
+    assert_eq!(known(), [id.clone()]);
+    // One that's there after all, whatever failed as it was made, stays in the index.
+    super::not_made(&api, &made, &id, None);
+    assert_eq!(known(), [id.clone()]);
+    // Nor where it can't be told whether one is there: it says so by the folder's name.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let shut = tmp.path().join("holiday film");
+        std::fs::create_dir(&shut).unwrap();
+        let mode = |mode| std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        // Root looks into it all the same.
+        if std::fs::read_dir(&shut).is_err() {
+            let asked = json!({ "path": shut, "unencrypted": true }).to_string();
+            let refused = super::open(axum::extract::State(api.clone()), Default::default(), None, Ok(asked.into())).await.map(drop).map_err(|refused| refused.0).unwrap_err();
+            assert!(refused.code == "project_io" && refused.message.contains("the folder holiday film, so it made no project there"), "{refused:?}");
+        }
+        mode(0o700);
+        assert!(std::fs::read_dir(&shut).unwrap().next().is_none() && known() == [id]);
+    }
     api.calcifer.close();
 }
 
@@ -649,7 +688,10 @@ async fn diffusers_words_leave_boxes_running_as_they_did() {
     assert_eq!(field("own_denoise", "denoise"), Some(json!(0.75)));
     let as_saved = |written: &Written, name: &str| format::canonical(&Value::Object(written.get(name).unwrap().map()));
     for name in ["canvas", "custom", "clean"] {
-        assert_eq!(as_saved(&migrated, name), as_saved(&saved, name), "{name}");
+        let (mut now, mut was) = (as_saved(&migrated, name), as_saved(&saved, name));
+        // It names its model since (cl-1912).
+        if name == "canvas" { assert_eq!((now["tool"].take(), was["tool"].take()), (json!("flux.3-klein"), json!("flux.3-klein/image"))) }
+        assert_eq!(now, was, "{name}");
     }
 
     // The bound requests run with what ran before: `defaults` still give `strength`, which minimax-h3/upscale no longer reads.

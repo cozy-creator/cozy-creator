@@ -487,9 +487,8 @@ test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out o
         await expect.poll(() => (saved("") as Array<{ name: string; approved: number | null }>).find((box) => box.name === name)?.approved, { message: `${name}: its file is in the project` }).toBe(1)
         await expect.poll(clips, { message: `${name}, in the project` }).toEqual(want.map((one) => one.split(" ")[0]))
         await expect.poll(shown, { message: `${name}, saved` }).toEqual(want)
-        // After the first changes the page has the Edit joined, and its takes come beside it. The timeline gets narrower by them: under a drag, it would be let go on the takes.
-        await expect(page.getByLabel("Takes", { exact: true })).toBeVisible()
       }
+      await expect(page.locator(".image-tool"), "a Timeline has no model to take off").toHaveCount(0)
       await shots.snap(page, `clips_${when}`)
       await open()
       await expect.poll(shown, { message: `opened again after "${when}"` }).toEqual(want)
@@ -500,7 +499,7 @@ test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out o
   }
 })
 
-test("UI-5: A card shows the picture dropped on it last after a reload, and none was approved by it", async ({ page }, testInfo) => {
+test("UI-5: A picture let go on a card is a box of its own; one let go in Focus is a take, which the card shows after a reload, approved by nobody", async ({ page }, testInfo) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-5", testInfo)
   const proj = createScratchProject("ui5_looked")
@@ -519,13 +518,27 @@ test("UI-5: A card shows the picture dropped on it last after a reload, and none
     await waitForCanvasReady(page)
     await expect.poll(shows).toBe(pictures[0].width)
     const files = await page.context().newCDPSession(page)
-    for (const [i, { file, width }] of pictures.slice(1).entries()) {
-      const at = (await readInspection(page, (insp) => insp.pointFor("shot", "body")))!
+    const drop = async (file: string, at: { x: number; y: number }) => {
       for (const type of ["dragEnter", "dragOver", "drop"] as const)
         await files.send("Input.dispatchDragEvent", { type, x: at.x, y: at.y, data: { items: [], files: [file], dragOperationsMask: 1 } })
-      await expect.poll(() => box()?.latest).toMatch(new RegExp(`^${i + 2} `))
-      await expect.poll(shows).toBe(width)
     }
+    await drop(pictures[1].file, (await readInspection(page, (insp) => insp.pointFor("shot", "body")))!)
+    // Its name is open to be typed, and it goes into the project with that.
+    await expect(page.getByRole("textbox", { name: "Name", exact: true })).toBeFocused()
+    await page.keyboard.press("Enter")
+    await expect.poll(() => (JSON.parse(runCozy(["get", "--json"], proj.projectDir)).nodes as unknown[]).length).toBe(2)
+    expect(box()?.latest).toMatch(/^1 /)
+    await expect.poll(shows).toBe(pictures[0].width)
+
+    await page.goto(`${proj.url}/nodes/shot`)
+    await expect(page.locator('section.focus-viewport[data-focused-asset="shot"]')).toBeVisible()
+    for (const [i, { file }] of pictures.slice(1).entries()) {
+      await drop(file, { x: 720, y: 400 })
+      await expect.poll(() => box()?.latest).toMatch(new RegExp(`^${i + 2} `))
+    }
+    await page.keyboard.press("Escape")
+    await waitForCanvasReady(page)
+    await expect.poll(shows).toBe(pictures[2].width)
     await shots.snap(page, "dropped_last")
     expect(box()?.approved).toBe(1)
     await page.reload()

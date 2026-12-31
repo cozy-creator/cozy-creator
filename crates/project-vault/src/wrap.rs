@@ -266,6 +266,9 @@ impl fmt::Debug for WorkerProjectRoot {
     }
 }
 
+/// How the scope is named that belongs to no project. It's a `project:` scope in all but what a person is told of their projects.
+pub const NO_PROJECT: &str = "project:none-";
+
 impl WorkerProjectRoot {
     /// Wraps previously HKDF-derived 32-byte one-way intermediate root key material.
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -427,6 +430,15 @@ impl ScratchVaultSecret {
             }
             Err(err) => Err(Error::Io(err)),
         }
+    }
+
+    /// What runs outside any project have on a machine that keeps projects: kept, closed and opened as a project of their own, under a name
+    /// that says it's none ([`NO_PROJECT`]).
+    pub fn derive_kept_scope(&self, worker_spki_id: &[u8; 32]) -> Result<(String, BlobKey)> {
+        let root = worker_project_root_from_raw(&*self.0, "no project", 1)?;
+        let scope_id = root.scope_id(worker_spki_id)?.replacen("project:", NO_PROJECT, 1);
+        let key = root.vault_key(&scope_id, worker_spki_id)?;
+        Ok((scope_id, key))
     }
 
     /// Derives `scratch:<32 hex>` bound to `worker_spki_id`.

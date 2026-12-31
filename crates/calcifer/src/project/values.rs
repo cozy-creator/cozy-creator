@@ -35,7 +35,7 @@ pub(super) fn checked(field: &ToolField, value: &Value, reads: Reads) -> Result<
         FieldType::Shape => {
             let ratio = value.as_str().filter(|said| said.split_once(':').is_some_and(|(w, h)| w.parse::<f64>().is_ok_and(|w| w > 0.0) && h.parse::<f64>().is_ok_and(|h| h > 0.0)));
             match (ratio, &field.ratios) {
-                (Some(said), Some(ratios)) if !ratios.iter().any(|ratio| canonical(ratio) == canonical(value)) => {
+                (Some(said), Some(ratios)) if !field.presets && !ratios.iter().any(|ratio| canonical(ratio) == canonical(value)) => {
                     let words: Vec<String> = ratios.iter().map(|ratio| ratio.as_str().unwrap_or_default().to_owned()).collect();
                     Ok((value.clone(), vec![format!("{said} isn't a ratio it lists ({}): a render clamps it to one, and says so", or_list(&words))]))
                 }

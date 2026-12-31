@@ -1,5 +1,5 @@
 /* Post-generation prompt bar, expandable enhanced prompt, and Take Details inspector in Focus mode (cl-1411, cl-1629). */
-.focus-card > .image-controls.take-details {
+.focus-card .image-controls.take-details {
   --small: 13px;
   --tiny: 12px;
   display: flex;
@@ -12,7 +12,7 @@
   background: transparent;
   box-shadow: none;
 }
-.focus-card > .image-controls.take-details:has(> .take-details-room) {
+.focus-card .image-controls.take-details:has(> .take-details-room) {
   z-index: 30;
 }
 
@@ -91,12 +91,6 @@
   gap: 6px 8px;
   padding-top: 2px;
 }
-/* A narrow window: the messages' bell is at the corner the bar comes down to. */
-@media (max-width: 900px) {
-  .take-details-bar-controls {
-    padding-inline-start: calc(var(--zoom-h) + 4px);
-  }
-}
 .take-details-bar-controls > .take-details-info-toggle {
   margin-inline-start: auto;
 }
@@ -167,7 +161,7 @@
   pointer-events: none;
 }
 @supports (bottom: anchor(top)) {
-  .focus-card > .image-controls.take-details {
+  .focus-card .image-controls.take-details {
     position: static;
     anchor-name: --take-details;
   }
@@ -259,9 +253,9 @@
   color: var(--mute);
   font: var(--small) / 1.4 var(--sans);
 }
-.take-details-refs {
-  display: flex;
+.take-details-row .take-details-refs {
   flex-direction: column;
+  align-items: flex-start;
   gap: 2px;
 }
 .take-details-refs-skipped {

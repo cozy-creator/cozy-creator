@@ -395,10 +395,10 @@ pub struct Start {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub display_limit: Vec<u64>,
     /// Optional path to a sandboxed WebAssembly Component Model package (`module.wasm`) hosted by
-    /// `cozy-runtime` via `wasmtime`. When set, invocations execute inside the Wasm sandbox.
+    /// `gpu-worker` via `wasmtime`. When set, invocations execute inside the Wasm sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasm_module: Option<PathBuf>,
-    /// Expected lowercase 64-hex SHA-256 digest of `wasm_module`. When set, `cozy-runtime`
+    /// Expected lowercase 64-hex SHA-256 digest of `wasm_module`. When set, `gpu-worker`
     /// verifies the bytes before compiling the component and refuses any mismatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasm_sha256: Option<String>,
@@ -950,7 +950,7 @@ pub enum Kind {
     Unknown,
 }
 
-/// Compiled-in, truthful multi-GPU capability reported by `cozy-runtime` in [`Hello`].
+/// Compiled-in, truthful multi-GPU capability reported by `gpu-worker` in [`Hello`].
 /// Derived strictly from registered multi-rank implementations, never from static JSON manifests.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

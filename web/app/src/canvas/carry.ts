@@ -1,7 +1,6 @@
 import type { Tool } from "../api/calcifer"
 import { signal } from "../ui/signal"
 import type { CarriedFile } from "./CanvasStore"
-import { type Carried, carried } from "./checkpoints"
 
 // What's picked up within the page goes by pointer events, a mouse's, a pen's or a finger's alike, so a list can tell a scroll from a carry by
 // which way a press first moves. Only files from the computer come by the browser's own drag.
@@ -9,11 +8,9 @@ import { type Carried, carried } from "./checkpoints"
 /** How far a press moves before it's a drag, in screen pixels. */
 export const STILL = 6
 
-/** What's carried, and the ways it lands: on a box that takes it, as a new box of a tool starting with `fields`, as a take's file, or as a mention by name. */
+/** What's carried: a new box of a tool, a take's file, or a mention by name. */
 export interface Load {
-  box?: Carried
   tool?: Tool
-  fields?: Record<string, unknown>
   take?: CarriedFile
   name?: string
 }
@@ -73,7 +70,6 @@ function ghostOf(from: HTMLElement, press: { x: number; y: number }) {
 export function lift(event: PointerEvent, load: Load, from: HTMLElement, press: { x: number; y: number }) {
   const id = event.pointerId
   const ghost = ghostOf(from, press)
-  carried.set(load.box ?? null)
   carriedFile.set(load.take ?? null)
   document.documentElement.classList.add("carrying")
   // What it's carried over hears nothing of the pointer, as under the browser's own drag.
@@ -115,7 +111,6 @@ export function lift(event: PointerEvent, load: Load, from: HTMLElement, press: 
       document.elementFromPoint(ended.clientX, ended.clientY)?.dispatchEvent(new CustomEvent(LET_GO, { bubbles: true, detail }))
     }
     carriedAt.set(null)
-    carried.set(null)
     carriedFile.set(null)
   }
   window.addEventListener("pointermove", move, true)

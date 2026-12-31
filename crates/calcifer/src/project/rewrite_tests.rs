@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Project, apply, assets, db, folder, format::{self, Doc}, host::{Host, Member}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
+    Project, apply, assets, db, draft_takes, folder, format::{self, Doc}, host::{Host, Member}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
     vault::{locking_tests::{VAULT_TEST_SERIAL, open_test_vault}, start_tests::until}, vlm_routes,
 };
 use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, RunRow, Task}};
@@ -906,7 +906,7 @@ fn a_rewrite_whose_machine_is_updated_first_holds_up_no_take() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = stage(root.path()).await;
-        api.machines.record_test_frame("rental", v1::StatusFrame { node: v1::NodeStatus { version: api::VERSION.into(), ..Default::default() }, ..Default::default() });
+        api.machines.record_test_frame("rental", v1::StatusFrame { node: v1::NodeStatus { version: api::version().into(), ..Default::default() }, ..Default::default() });
         api.calcifer.maintenance_store().submit(&format!("{}rental", crate::rc::BOOT_MOVE), "", NewRun {
             project: None, id: api::ids::RunId::mint([7; 12]), kind: api::calcifer::Kind::Update, target: String::new(), hub: None, machine: Some("rental".into()), pinned: true,
             spec: v1::RunSpec::default(), out_dir: std::path::PathBuf::new(), warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: None, task: Task::None,
@@ -1332,6 +1332,28 @@ fn auto_node_enhances_after_routing_and_official_falls_back_to_qwen4() {
         );
         let model_payload: Value = serde_json::from_str(model_run.spec.payload.as_ref().unwrap().get()).unwrap();
         assert_eq!(model_payload["prompt"]["text"], json!(enhanced_text));
+
+        // What was kept uses a name that nothing goes by any more: that isn't sent here either, and nothing is refused.
+        project.folder.edit(|written| {
+            let held = written.get_mut("shot")?;
+            let mut kept = held.get("enhanced").unwrap().clone();
+            for rewrite in kept.as_object_mut().unwrap().values_mut() {
+                rewrite["prompt"] = json!("Portrait of <Nobody> in the rain.");
+                rewrite["selected_references"] = json!(["Nobody"]);
+            }
+            held.set("enhanced", kept);
+            Ok(())
+        }).unwrap();
+        let _ = asked(&api, &project, json!({"join": false})).await.unwrap();
+        let next = |seen| tokio::time::timeout(Duration::from_secs(60), wait_for_run(api.clone(), project.clone(), seen));
+        let mut run = next(3).await.expect("the second render asks for something");
+        if run.target.contains("qwen4/ask") {
+            settle(&api, &store, &run, json!({"texts": [r#"{"tool":"qwen-image-2/image","params":{"aspect_ratio":"1:1"},"rationale":"Best image edit model."}"#], "finish_reason": "stop"}));
+            run = next(4).await.expect("it goes on");
+        }
+        // The rewriter's answer for these words is still held, so nobody is asked again.
+        let sends: Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+        assert_eq!((run.target.contains("qwen-image-2/image"), &sends["prompt"]["text"]), (true, &json!(enhanced_text)));
         api.down().await.unwrap();
 
         // 2. `official` mode on a pipeline without a declared native rewriter (`minimax-h3/generate`)
@@ -1350,5 +1372,450 @@ fn auto_node_enhances_after_routing_and_official_falls_back_to_qwen4() {
         assert_eq!(payload2["mode"], json!("qwen4"));
         assert_eq!(payload2["target_model"], json!(TOOL));
         api2.down().await.unwrap();
+    });
+}
+
+/// Two boxes that mention each other: only one of them can read the other, but both send it, so a rewrite of either holds and is made once.
+#[test]
+fn a_rewrite_holds_where_boxes_mention_each_other() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        let body = json!({"tool": "qwen-image-2/image", "fields": {"prompt": "The singer of <shot>."}});
+        let _ = assets::patch(State(api.clone()), Path((project.id.clone(), "Performer".into())), Ok(Bytes::from(body.to_string()))).await.unwrap();
+        let doc = Doc::load(&project.folder).unwrap();
+        let chosen = |name: &str, chose: &str| doc.mentions_chosen(doc.find(name).unwrap(), &format::EnhancedPrompt { selected_references: vec![chose.into()], ..Default::default() });
+        assert_eq!([chosen("shot", "Performer"), chosen("Performer", "shot"), chosen("shot", "Slogan")], [true, true, false]);
+        let reads = |name: &str| doc.assets[doc.find(name).unwrap()].reads.len();
+        assert_eq!(reads("shot") + reads("Performer"), 1, "one of the two closes the cycle");
+
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let rewrites = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+        let first = asked(&api, &project, json!({"seeds": [1], "join": false})).await.unwrap().takes.remove(0);
+        until("asked for", || !rewrites().is_empty()).await;
+        rewrite_ends(&api, &store, &rewrites()[0], Ok(json!({"prompt": "Slow push in on <Performer> under the station roof.", "references": ["Performer"], "params": {}})));
+        sent(&project, &first).await;
+        let second = asked(&api, &project, json!({"seeds": [2], "join": false})).await.unwrap().takes.remove(0);
+        sent(&project, &second).await;
+        assert_eq!(rewrites().len(), 1);
+        api.down().await.unwrap();
+    });
+}
+
+/// An expansion holds settings beside its words: each goes out while its person hasn't set it, and theirs goes before it. A take keeps all it was asked with.
+#[test]
+fn an_expansion_holds_settings_and_a_take_keeps_its_request() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let rewrites = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+        let asks = async |seed: u64| asked(&api, &project, json!({"seeds": [seed], "join": false})).await.unwrap().takes.remove(0);
+        let payload = async |take: &str| {
+            let run = store.run_by_number(sent(&project, take).await.run).unwrap().unwrap();
+            serde_json::from_str::<Map<String, Value>>(run.spec.payload.as_ref().unwrap().get()).unwrap()
+        };
+        let first = asks(1).await;
+        until("asked for", || !rewrites().is_empty()).await;
+        rewrite_ends(&api, &store, &rewrites()[0], Ok(json!({"prompt": "Slow push in on <Performer> under the station roof.", "references": ["Performer"], "params": {}})));
+        assert_ne!(payload(&first).await.get("turbo"), Some(&json!(false)));
+        let writes = |change: &dyn Fn(&mut super::written::Boxed)| project.folder.edit(|written| { change(written.get_mut("shot")?); Ok(()) }).unwrap();
+        writes(&|held| {
+            let mut kept = held.get("enhanced").unwrap().clone();
+            kept.as_object_mut().unwrap().values_mut().for_each(|kept| kept["inferred_params"] = json!({"turbo": false}));
+            held.set("enhanced", kept);
+        });
+        let second = asks(2).await;
+        let sent_with = payload(&second).await;
+        assert_eq!((&sent_with["turbo"], &sent_with["seed"]), (&json!(false), &json!(2)));
+        lands(&api, &project, &second).await;
+        let kept = project.folder.lock().unwrap().asset("shot").unwrap().versions.iter().find(|version| version.id == second).unwrap().clone();
+        assert_eq!(kept.request.as_ref(), Some(&sent_with));
+        let whole = Query(serde_json::from_value(json!({"names": format!("shot.{}", kept.number), "full": true})).unwrap());
+        let read = serde_json::to_value(nodes::read(State(api.clone()), Path(project.id.clone()), whole).await.unwrap().0).unwrap();
+        assert!(read.to_string().contains(&format!("\"request\":{}", json!(sent_with))), "{read}");
+        assert_eq!(kept.inferred_params, BTreeMap::from([("turbo".to_owned(), json!(false))]));
+        // The words are the same, so the rewriter isn't asked again.
+        writes(&|held| held.set("turbo", json!(true)));
+        let third = asks(3).await;
+        assert_eq!((&payload(&third).await["turbo"], rewrites().len()), (&json!(true), 1));
+        api.down().await.unwrap();
+    });
+}
+
+/// A chat's answer keeps no request: each is sent the whole conversation, which its turns hold already.
+#[test]
+fn a_chats_answers_dont_keep_the_conversation_again() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let made = json!({"name": "chat", "exact": true, "kind": "text", "tool": super::chat_tests::TOOL, "fields": {}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        for (question, after) in [("Which lamp is it?", None), ("And at noon?", Some("<chat.1>"))] {
+            let mut ask = json!({"names": ["chat"], "on": ["rental"], "question": question, "join": false});
+            if let Some(take) = after { ask["pickup"] = json!({"take": take, "out_frame": 0}); }
+            let take = super::render(&api, &project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap().takes.remove(0);
+            let pending = sent(&project, &take).await;
+            let run = store.run_by_number(pending.run).unwrap().unwrap();
+            assert!(run.spec.payload.unwrap().get().contains("Which lamp is it?"), "{question}");
+            assert!(pending.version.turn.is_some() && pending.version.request.is_none(), "{question}: {:?}", pending.version.request);
+            let result = v1::Json::parse(r#"{"text": "The old one."}"#).unwrap();
+            ends(&api, &project, &take, v1::Outcome { status: "succeeded".into(), result: Some(result), ..Default::default() }).await;
+        }
+        let lock = project.folder.lock().unwrap();
+        let answers = &lock.asset("chat").unwrap().versions;
+        assert!(answers.len() == 2 && answers.iter().all(|answer| answer.turn.is_some() && answer.request.is_none()), "{answers:?}");
+        api.down().await.unwrap();
+    });
+}
+
+/// Of what a take of an encrypted project was asked with, nothing is written outside it: not while it's on its way, and not once it's there.
+#[test]
+fn an_encrypted_projects_request_stays_in_it() {
+    deep(async {
+        const WORD: &str = "zinnia-lamplighter";
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let vault = open_test_vault(&api, root.path(), "film", "a passphrase");
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        super::plain_tests::rental(&api, root.path());
+        applied(&api, &project, json!({TOOL: {"prompt": format!("A {WORD} crosses the square")}, "rewriter": "off"})).await;
+        let take = asked(&api, &project, json!({"join": false})).await.unwrap().takes.remove(0);
+        let has = |file: &std::path::PathBuf| std::fs::read(file).unwrap_or_default().windows(WORD.len()).any(|part| part == WORD.as_bytes());
+        let kept_in_it = |when: &str| {
+            let (within, outside): (Vec<_>, Vec<_>) = super::director_loop_tests::snapshot_tree_files(root.path()).into_iter().filter(has)
+                .partition(|file| file.starts_with(&project.folder.dir));
+            assert!(!within.is_empty() && outside.is_empty(), "{when}: {within:?} {outside:?}");
+        };
+        let pending = sent(&project, &take).await;
+        assert!(json!(pending.version.request).to_string().contains(WORD));
+        kept_in_it("on its way");
+        lands(&api, &project, &take).await;
+        let lock = project.folder.lock().unwrap();
+        assert!(lock.asset("shot").unwrap().versions.iter().any(|version| version.id == take && version.request == pending.version.request));
+        kept_in_it("there");
+        api.down().await.unwrap();
+    });
+}
+
+/// A box that a rewrite mentions is called something else: the next render still sends its picture, by the name that its words have for it.
+#[test]
+fn a_rename_leaves_a_rewrite_its_pictures() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, face) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let rewrites = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+        let asks = async |seed: u64| asked(&api, &project, json!({"seeds": [seed], "join": false})).await.unwrap().takes.remove(0);
+        let prompt = async |take: &str| {
+            let run = store.run_by_number(sent(&project, take).await.run).unwrap().unwrap();
+            serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"].clone()
+        };
+        let first = asks(1).await;
+        until("asked for", || !rewrites().is_empty()).await;
+        rewrite_ends(&api, &store, &rewrites()[0], Ok(json!({"prompt": "Slow push in on <Performer> under the station roof.", "references": ["Performer"], "params": {}})));
+        let before = prompt(&first).await;
+        let _ = super::rename(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"from": "Performer", "to": "Singer"}).to_string()))).await.map_err(|refused| refused.0).unwrap();
+        let after = prompt(&asks(2).await).await;
+        assert_eq!(rewrites().len(), 1, "the same rewrite");
+        for (prompt, name) in [(before, "Performer"), (after, "Singer")] {
+            assert_eq!(prompt["text"], format!("Slow push in on <{name}> under the station roof."));
+            let [picture] = &prompt["references"].as_array().unwrap()[..] else { panic!("{name}: {prompt}") };
+            assert_eq!((&picture["file"], &picture["key"]), (&json!(face), &json!(name)));
+        }
+        // One kept with a name from before, as an earlier Cozy left it, isn't sent: it's asked for anew.
+        project.folder.edit(|written| {
+            let held = written.get_mut("shot")?;
+            let old = held.get("enhanced").unwrap().to_string().replace("Singer", "Performer");
+            held.set("enhanced", serde_json::from_str(&old).unwrap());
+            Ok(())
+        }).unwrap();
+        asks(3).await;
+        until("asked for anew", || rewrites().len() == 2).await;
+        api.down().await.unwrap();
+    });
+}
+
+/// A draft is rendered as it is, open or not, and the box goes on saying what it did. It stays while a take of it is on its way, and after one that
+/// failed or was canceled; once one is there it's gone, unless its person wrote on in it. The open one goes when it's left.
+#[test]
+fn a_draft_goes_with_the_take_made_of_it() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let write = |words: &str| {
+            let fields = Map::from_iter([("prompt".to_owned(), json!(words)), ("rewriter".to_owned(), json!("off"))]);
+            let draft = draft_takes::DraftWrite { name: "shot".into(), tool: Some(TOOL.into()), fields, ..Default::default() };
+            draft_takes::write(&api, &project, &[draft]).unwrap().remove(0).0
+        };
+        let drafts = || project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().map(|draft| (draft.id, draft.active)).collect::<BTreeMap<_, _>>()).unwrap();
+        let said = || project.folder.reading_boxes(|written| written.get("shot").unwrap().get("prompt").cloned()).unwrap();
+        let ask = async |draft: &str, seeds: &[u64]| asked(&api, &project, json!({"draft": draft, "join": false, "seeds": seeds})).await.unwrap().takes;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+
+        let night = write("The same platform at night.");
+        let mine = drafts().into_iter().find(|(_, open)| *open).unwrap().0;
+        let takes = ask(&night, &[1, 2]).await;
+        for take in &takes {
+            let run = store.run_by_number(sent(&project, take).await.run).unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"]["text"], "The same platform at night.");
+        }
+        let read = super::state(State(api.clone()), Path(project.id.clone()), Query(super::Read { assets: true })).await.unwrap().0;
+        let row = read.assets.into_iter().find(|row| row.name == "shot").unwrap();
+        assert!(row.takes.len() == 2 && row.takes.iter().all(|take| take.draft.as_ref() == Some(&night)), "{:?}", row.takes);
+        assert_eq!(said(), Some(json!(WORDS)));
+
+        lands(&api, &project, &takes[0]).await;
+        assert!(drafts().contains_key(&night), "the other is on its way");
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        let retried = async |run: u64| {
+            let path = Path((project.id.clone(), run.to_string()));
+            let answer = super::retry(State(api.clone()), path, crate::api::IdempotencyKey(format!("again {run}"))).await.map_err(|refusal| refusal.0).unwrap();
+            let again: Value = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap();
+            let again = again["takes"][0].as_str().unwrap().to_owned();
+            let run = store.run_by_number(sent(&project, &again).await.run).unwrap().unwrap();
+            let payload: Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+            (again, payload["prompt"]["text"].as_str().unwrap().to_owned(), payload["seed"].as_u64())
+        };
+        let failed = fails(&api, &project, &takes[1]).await;
+        assert_eq!(drafts(), BTreeMap::from([(mine.clone(), true)]), "gone with what's left of it");
+        // The one that failed is asked again with what the draft said, though that's gone.
+        let (again, words, seed) = retried(failed).await;
+        assert_eq!((words.as_str(), seed), ("The same platform at night.", Some(2)));
+        fails(&api, &project, &again).await;
+
+        let noon = write("The same platform at noon.");
+        let failed = fails(&api, &project, &ask(&noon, &[3]).await[0]).await;
+        // Again from its run: this draft's, though the box says another.
+        let (again, words, seed) = retried(failed).await;
+        assert_eq!((words.as_str(), seed), ("The same platform at noon.", Some(3)));
+        fails(&api, &project, &again).await;
+        let canceled = ask(&noon, &[4]).await.remove(0);
+        sent(&project, &canceled).await;
+        super::cancelled(&api, &project, &[], &[canceled], &|_| "canceled".into()).map_err(|refused| refused.0).unwrap();
+        assert!(drafts().contains_key(&noon), "none of it is there");
+        let take = ask(&noon, &[5]).await.remove(0);
+        sent(&project, &take).await;
+        let more = draft_takes::DraftWrite { name: "shot".into(), id: Some(noon.clone()), tool: Some(TOOL.into()), fields: Map::from_iter([("prompt".to_owned(), json!("At noon, in the rain."))]), ..Default::default() };
+        draft_takes::write(&api, &project, &[more]).unwrap();
+        lands(&api, &project, &take).await;
+        assert!(drafts().contains_key(&noon), "written on since");
+
+        let take = ask(&mine, &[6]).await.remove(0);
+        sent(&project, &take).await;
+        lands(&api, &project, &take).await;
+        assert_eq!((drafts(), said()), (BTreeMap::from([(noon.clone(), false), (mine.clone(), true)]), Some(json!(WORDS))), "open as long as it isn't left");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}/v1/projects/{}/assets/shot", listener.local_addr().unwrap(), project.id);
+        let routes = super::routes(&api).with_state(api.clone());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let http = reqwest::Client::new();
+        let page = async |path: &str, body: Value| {
+            let answer = http.patch(format!("{at}{path}")).json(&body).send().await.unwrap();
+            assert!(answer.status().is_success(), "{path}: {}", answer.text().await.unwrap());
+        };
+        // A setting changed since is its own: it stays with it. As it was made, it goes once it's left.
+        let made = || project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().find(|draft| draft.id == mine).unwrap().made).unwrap();
+        assert_eq!(made().as_ref(), Some(&take));
+        page("", json!({"fields": {"duration_s": 7}})).await;
+        assert_eq!(made(), None, "it says more by now");
+        page(&format!("/drafts/{noon}"), json!({"active": true})).await;
+        assert_eq!(drafts(), BTreeMap::from([(noon.clone(), true), (mine.clone(), false)]));
+        let kept = project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().find(|draft| draft.id == mine).unwrap().fields).unwrap();
+        assert_eq!((&kept["prompt"], &kept["duration_s"]), (&json!(WORDS), &json!(7)));
+        page(&format!("/drafts/{mine}"), json!({"active": true, "fields": {"duration_s": null}})).await;
+        page(&format!("/drafts/{noon}"), json!({"active": true})).await;
+        assert_eq!(drafts(), BTreeMap::from([(noon.clone(), true)]), "a take says the same");
+        // Closed after its take, it goes with that, and the answer says so.
+        page("", json!({"fields": {"rewriter": "off"}})).await;
+        let take = ask(&noon, &[7]).await.remove(0);
+        sent(&project, &take).await;
+        lands(&api, &project, &take).await;
+        let answer: Value = http.patch(format!("{at}/drafts/{noon}")).json(&json!({"active": false})).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&answer["etag"], &answer["drafts"]["takes"], drafts().len()), (&json!(""), &json!([]), 0), "{answer}");
+        let noon = write("At noon again.");
+        // What no machine makes, and a video put together from its shots, say it in their ask alone.
+        let walk = super::Walk::new(&api, &project);
+        for (key, together) in [("cut-1", false), ("film-1", true)] {
+            let draft = write(key);
+            let drafted = project.folder.written().map(|mut written| draft_takes::ask(&mut written, &["shot".to_owned()], &draft).unwrap()).unwrap();
+            let take = folder::Take { key: key.into(), asset: "shot".into(), draft: Some(drafted), ..Default::default() };
+            project.folder.update_walk(|walk| walk.walk.asks.push(folder::Ask { id: key.into(), takes: vec![take].into(), ..Default::default() })).unwrap();
+            let version = folder::Version { id: key.into(), files: folder::Files::from([("video".to_owned(), "sha256:00".into())]), ..Default::default() };
+            match together {
+                true => drop(walk.record(None, "shot", "video", version, "take", false, |lock, _, _| lock.leaves(key, super::owed::Left::Made)).unwrap()),
+                false => drop(walk.record_free("shot", "video", version, "version", false).unwrap()),
+            }
+            assert!(!drafts().contains_key(&draft), "{key}");
+        }
+        for wrong in [json!({"draft": "none"}), json!({"draft": noon, "names": ["shot", "Performer"]})] {
+            assert!(asked(&api, &project, wrong).await.is_err());
+        }
+        api.down().await.unwrap();
+    });
+}
+
+/// A draft's prompt is rewritten as soon as it's written, each from its own words alone, and kept with it: its render sends that and asks for no other.
+/// Changed since, it's rewritten anew.
+#[test]
+fn a_draft_is_rewritten_ahead_and_keeps_it() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+        super::plain_tests::has_qwen4(&api);
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}})).await;
+        let write = |id: Option<&str>, words: &str| {
+            let fields = Map::from_iter([("prompt".to_owned(), json!(words))]);
+            let draft = draft_takes::DraftWrite { name: "shot".into(), id: id.map(str::to_owned), tool: Some(TOOL.into()), fields, ..Default::default() };
+            draft_takes::write(&api, &project, &[draft]).unwrap().remove(0).0
+        };
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let rewrites = || store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+        let asked_for = |run: &RunRow| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"].as_str().unwrap().to_owned();
+        let of = |words: &str| rewrites().into_iter().find(|run| asked_for(run) == words);
+        let kept = |id: &str| {
+            let draft = project.folder.reading_boxes(|written| draft_takes::list(written.get("shot").unwrap()).into_iter().find(|draft| draft.id == id)).unwrap().unwrap();
+            draft.fields.get("enhanced").and_then(|kept| kept.as_object()?.values().next()?.get("prompt")?.as_str().map(str::to_owned))
+        };
+
+        let night = write(None, "The same platform at night.");
+        let noon = write(None, "The same platform at noon.");
+        until("both asked for", || of("The same platform at night.").is_some() && of("The same platform at noon.").is_some()).await;
+        assert_eq!(rewrites().len(), 2, "none for the box's own words");
+        rewrite_ends(&api, &store, &of("The same platform at night.").unwrap(), Ok(json!({"prompt": REWRITTEN})));
+        until("kept", || kept(&night).is_some()).await;
+        assert_eq!((kept(&night).as_deref(), kept(&noon)), (Some(REWRITTEN), None));
+        assert!(project.folder.reading_boxes(|written| written.get("shot").unwrap().get("enhanced").is_none()).unwrap());
+
+        let take = asked(&api, &project, json!({"draft": night, "join": false})).await.unwrap().takes.remove(0);
+        let run = store.run_by_number(sent(&project, &take).await.run).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"]["text"], REWRITTEN);
+        assert_eq!(rewrites().len(), 2, "its render asks for no other");
+
+        write(Some(&noon), "The same platform at noon, in the rain.");
+        until("asked for anew", || of("The same platform at noon, in the rain.").is_some()).await;
+        assert_eq!(kept(&noon), None);
+
+        // One that's changed by hand or deleted meanwhile, or whose box is, isn't rewritten to its end.
+        let over = |words: &str| { let run = of(words).unwrap(); run.cancel_requested || run.status.is_some() };
+        let at = |draft: &str| Path((project.id.clone(), "shot".to_owned(), draft.to_owned()));
+        assert!(!over("The same platform at noon, in the rain."));
+        let _ = draft_takes::patch(State(api.clone()), at(&noon), Ok(Bytes::from(json!({"fields": {"prompt": "At noon."}}).to_string()))).await.map_err(|refused| refused.0).unwrap();
+        until("no longer rewritten, as it changed", || over("The same platform at noon, in the rain.")).await;
+        let dawn = write(None, "The same platform at dawn.");
+        let dusk = write(None, "The same platform at dusk.");
+        until("asked for too", || of("The same platform at dawn.").is_some() && of("The same platform at dusk.").is_some()).await;
+        let _ = draft_takes::delete(State(api.clone()), at(&dawn)).await.map_err(|refused| refused.0).unwrap();
+        until("no longer rewritten, as it's gone", || over("The same platform at dawn.")).await;
+        assert!(!over("The same platform at dusk."), "{dusk}");
+        assets::deleted(&api, &project, &project.id, "shot").map_err(|refused| refused.0).unwrap();
+        until("no longer rewritten, as its box is gone", || over("The same platform at dusk.")).await;
+        api.down().await.unwrap();
+    });
+}
+
+/// A rewrite made ahead is its draft's, whether that's opened or closed meanwhile: opening it alone stops nothing, and what makes the rewrite useless stops it
+/// all the same. What the draft kept for another model stays.
+#[test]
+fn a_rewrite_made_ahead_stays_its_drafts() {
+    deep(async {
+        let mut wrong = vec![];
+        for case in ["goes on", "goes on, closed again", "a stop", "typed in the box", "asked for again", "written by a chat", "typed and closed", "written open, typed and closed", "put"] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+            super::plain_tests::has_qwen4(&api);
+            project.folder.set_machines(&["rental".into()]).unwrap();
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS}})).await;
+            let write = |id: Option<&str>, words: &str, open: bool| {
+                let mut fields = Map::from_iter([("prompt".to_owned(), json!(words))]);
+                if id.is_none() { fields.insert("enhanced".to_owned(), json!({"another/model": {"prompt": "Its own."}})); }
+                let draft = draft_takes::DraftWrite { name: "shot".into(), id: id.map(str::to_owned), tool: Some(TOOL.into()), fields, open, ..Default::default() };
+                draft_takes::write(&api, &project, &[draft]).unwrap().remove(0).0
+            };
+            let store = api.projects.store(&api, &project.id).await.unwrap();
+            let rewrites = || store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+            let night = "The same platform at night.";
+            let of = || rewrites().into_iter().filter(|run| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"] == night).collect::<Vec<_>>();
+            let over = || of().iter().all(|run| run.cancel_requested || run.status.is_some());
+            let id = write(None, night, case.starts_with("written open"));
+            until("asked for", || !of().is_empty()).await;
+            let at = || Path((project.id.clone(), "shot".to_owned(), id.clone()));
+            let patch = async |body: Value| drop(draft_takes::patch(State(api.clone()), at(), Ok(Bytes::from(body.to_string()))).await.map_err(|refused| refused.0).unwrap());
+            if !matches!(case, "written by a chat" | "written open, typed and closed" | "put") { patch(json!({"active": true})).await; }
+            match case {
+                "goes on" => {}
+                "goes on, closed again" => patch(json!({"active": false})).await,
+                "a stop" => drop(vlm_routes::cancel_plan(State(api.clone()), at()).await.map_err(|refused| refused.0).unwrap()),
+                "typed in the box" => drop(assets::patch(State(api.clone()), Path((project.id.clone(), "shot".into())), Ok(Bytes::from(json!({"fields": {"prompt": "At dawn."}}).to_string()))).await.map_err(|refused| refused.0).unwrap()),
+                "asked for again" => vlm_routes::plan_ahead(&api, &project, "shot", &id),
+                "written by a chat" => drop(write(Some(&id), "At dawn.", true)),
+                "typed and closed" | "written open, typed and closed" => patch(json!({"active": false, "fields": {"prompt": "At dawn."}})).await,
+                _ => drop(draft_takes::put(State(api.clone()), at(), Ok(Bytes::from(json!({"tool": TOOL, "fields": {"prompt": "At dawn."}, "active": false}).to_string()))).await.map_err(|refused| refused.0).unwrap()),
+            }
+            let useless = !matches!(case, "goes on" | "goes on, closed again" | "asked for again");
+            let mut ends = false;
+            for _ in 0..40 {
+                ends = over();
+                if ends && useless { break }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if ends != useless || of().len() != 1 { wrong.push(format!("{case}: over {ends}, asked {} times", of().len())); }
+            if !useless && !ends {
+                rewrite_ends(&api, &store, &of()[0], Ok(json!({"prompt": REWRITTEN})));
+                let kept = || project.folder.reading_boxes(|written| {
+                    let held = written.get("shot").unwrap();
+                    let draft = draft_takes::list(held).into_iter().find(|draft| draft.id == id).unwrap();
+                    let kept = if draft.active { held.get("enhanced").cloned() } else { draft.fields.get("enhanced").cloned() };
+                    kept.and_then(|kept| Some(kept.as_object()?.values().filter_map(|kept| kept["prompt"].as_str().map(str::to_owned)).collect::<std::collections::BTreeSet<_>>())).unwrap_or_default()
+                }).unwrap();
+                for _ in 0..40 {
+                    if kept().contains(REWRITTEN) { break }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if kept() != ["Its own.".to_owned(), REWRITTEN.to_owned()].into() { wrong.push(format!("{case}: kept {:?}", kept())); }
+            }
+            api.down().await.unwrap();
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// The box's own words are rewritten as they become its first draft. What stops a rewrite of that one stops this, too.
+#[test]
+fn a_first_drafts_words_are_rewritten_to_no_end_once_they_change() {
+    deep(async {
+        for stopped in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+            super::plain_tests::has_qwen4(&api);
+            project.folder.set_machines(&["rental".into()]).unwrap();
+            let words = "On the platform at night.";
+            applied(&api, &project, json!({TOOL: {"prompt": words}})).await;
+            let store = api.projects.store(&api, &project.id).await.unwrap();
+            let rewrites = || store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+            let whose = || Path((project.id.clone(), "shot".to_owned()));
+            tokio::spawn(vlm_routes::enhance_asset(State(api.clone()), whose(), Ok(Bytes::from(json!({"speculative": true}).to_string()))));
+            until("asked for", || !rewrites().is_empty()).await;
+            let body = json!({"tool": TOOL, "fields": {"prompt": words}, "active": true});
+            let _ = draft_takes::put(State(api.clone()), Path((project.id.clone(), "shot".into(), "first".into())), Ok(Bytes::from(body.to_string()))).await.map_err(|refused| refused.0).unwrap();
+            let over = || rewrites().iter().all(|run| run.cancel_requested || run.status.is_some());
+            assert!(!over(), "its words are the same");
+            match stopped {
+                true => drop(vlm_routes::cancel_enhance_asset(State(api.clone()), whose()).await.map_err(|refused| refused.0).unwrap()),
+                false => drop(assets::patch(State(api.clone()), whose(), Ok(Bytes::from(json!({"fields": {"prompt": "At dawn."}}).to_string()))).await.map_err(|refused| refused.0).unwrap()),
+            }
+            until("no longer rewritten", over).await;
+            api.down().await.unwrap();
+        }
     });
 }

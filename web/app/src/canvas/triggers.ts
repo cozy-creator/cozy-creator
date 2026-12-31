@@ -141,7 +141,9 @@ async function retrigger(store: CanvasStore, id: string | undefined, name: strin
   if (!current) return
   // As the box stands once its cards are read: it may have moved on, and the next change says the rest.
   const now = chosenOf(store.get(current)?.asset?.chosen ?? [])
-  const adding = cards.filter(([model]) => brought.includes(model) && now.includes(model)).flatMap(([, words]) => added(words))
+  // One that came with a word (`<Motion:Clip>`) stands in what its function is told (`Workflow.text`), or the function says it by itself.
+  const byWord = store.get(current)?.asset?.runs?.by === "keyword"
+  const adding = byWord ? [] : cards.filter(([model]) => brought.includes(model) && now.includes(model)).flatMap(([, words]) => added(words))
   const removing = cards.filter(([model]) => left.includes(model) && !now.includes(model)).flatMap(([, words]) => words)
   const currentAsset = store.get(current)?.asset
   const field = promptOf(lookupTool(store.tools.get(), currentAsset?.tool, currentAsset?.kind))

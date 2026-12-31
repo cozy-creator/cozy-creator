@@ -10,6 +10,7 @@ use crate::{
     choices,
     interface::{Callable, Constraints, Field, Interface, Snap, Struct, Type, When, Wire},
     names::shown,
+    workflow::{Flow, Workflows},
 };
 pub use crate::interface::ToolRole;
 
@@ -41,7 +42,7 @@ pub enum FieldRole {
 /// The kinds of file a box can be.
 pub const MEDIA: [&str; 3] = ["image", "video", "audio"];
 /// The platform's words on any box, whatever made it: no tool's field goes by one.
-pub const PLATFORM: [&str; 14] = ["tool", "approved", "description", "models", "lora", "text", "node_kind", "asset_type", "video_timeline", "selected_version", "selected_version_id", "starred", "enhanced", "rewriter"];
+pub const PLATFORM: [&str; 15] = ["tool", "approved", "description", "models", "lora", "text", "node_kind", "asset_type", "video_timeline", "selected_version", "selected_version_id", "starred", "enhanced", "rewriter", "drafts"];
 
 /// The Edit: what Calcifer makes itself, free, with no machine.
 pub const EDIT: &str = "cozy/edit";
@@ -343,9 +344,10 @@ pub struct UninstalledPackage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Tool {
-    /// What a box names as its `tool`: `qwen-image-2/image`, `acme/sketchlab/draw`.
+    /// What a box names as its `tool`: a model, `minimax-h3`, or one function of it, `minimax-h3/edit`.
     pub id: String,
     pub package: String,
+    /// Empty: a model. Its boxes' words say which of its functions runs (`workflows`), and `fields` are what any of those takes.
     pub function: String,
     /// The release this box was read from: the one its machine holds, else the Hub's newest.
     pub release: String,
@@ -415,6 +417,9 @@ pub struct Tool {
     /// allowing `GET /v1/tools` to emit a single unique `cozy/auto` descriptor without colliding IDs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub kind_fields: BTreeMap<String, Vec<ToolField>>,
+    /// The words before a mention that ask for a function: a model's own, or this function's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<Flow>,
 }
 
 impl Tool {
@@ -557,6 +562,9 @@ pub struct ToolField {
     /// The most of a length that's made in several goes once it's over `max`, which is what one makes (`Tool::any_length`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub longest: Option<f64>,
+    /// The seconds that each of those goes after the first adds at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<f64>,
     /// What a number counts: `s`.
@@ -611,8 +619,8 @@ pub struct ToolField {
 
 /// An Edit's frame rate when its box sets none: what its points count in.
 pub const EDIT_FPS: u64 = 24;
-/// What an Edit's film may be: its rate, its shape (clean whole-number standard ratios) and its short edge. Unset, its shape and size
-/// are its first clip's.
+/// What an Edit's film may be: its rate, its shape (clean whole-number standard ratios) and its short edge. Unset, its short edge is its
+/// first clip's.
 const EDIT_RATES: [u64; 6] = [EDIT_FPS, 25, 30, 48, 50, 60];
 /// NTSC's rates, each kept exactly (24000/1001, 30000/1001, 60000/1001), and said as people say them.
 const NTSC_RATES: [(f64, &str); 3] = [(24000.0 / 1001.0, "23.976"), (30000.0 / 1001.0, "29.97"), (60000.0 / 1001.0, "59.94")];
@@ -626,6 +634,35 @@ const FIRST_CLIP: &str = "Same as the first clip";
 fn edit_choice(field: &str, label: &str, options: Vec<Value>, default: Option<Value>) -> ToolField {
     let unset = default.is_none();
     ToolField { field: field.to_owned(), ty: FieldType::Choice, label: label.to_owned(), default, auto: unset, presets: true, placeholder: unset.then(|| FIRST_CLIP.to_owned()), options: Some(options), ..ToolField::default() }
+}
+
+/// The Edit's frame, which its clips lie in. Unset, one by hand or from before it had any: the ratio nearest its first clip's.
+fn edit_shape() -> ToolField {
+    ToolField {
+        field: "aspect_ratio".to_owned(),
+        ty: FieldType::Shape,
+        label: "Aspect ratio".to_owned(),
+        description: Some("The frame its clips lie in. Unset: the one nearest its first clip's own.".to_owned()),
+        ratios: Some(STANDARD_RATIOS.map(Value::from).to_vec()),
+        presets: true,
+        role: Some(FieldRole::Shape),
+        ..ToolField::default()
+    }
+}
+
+/// How the clips of another shape lie in that frame (`project::Framing`). The page has it on the film, by the shape.
+fn edit_framing() -> ToolField {
+    ToolField {
+        field: "framing".to_owned(),
+        ty: FieldType::Choice,
+        label: "Clips".to_owned(),
+        description: Some("Clips of another shape: fill crops them at the middle, fit shows them whole with black beside them. A clip can have its own.".to_owned()),
+        default: Some(Value::from("fill")),
+        options: Some(vec![Value::from("fill"), Value::from("fit")]),
+        words: Some(BTreeMap::from([("fill", "Fill"), ("fit", "Fit")].map(|(value, said)| (value.to_owned(), said.to_owned())))),
+        hidden: true,
+        ..ToolField::default()
+    }
 }
 
 /// The Edit's frame rates, slowest first, NTSC's among them.
@@ -644,8 +681,8 @@ pub fn edit() -> Tool {
         package: "cozy".to_owned(),
         function: "edit".to_owned(),
         release: String::new(),
-        name: "Video Timeline".to_owned(),
-        label: "Video Timeline".to_owned(),
+        name: "Timeline".to_owned(),
+        label: "Timeline".to_owned(),
         package_title: "Cozy".to_owned(),
         makes: "video".to_owned(),
         description: "Put videos and stills together into one video, free, with no machine".to_owned(),
@@ -666,10 +703,12 @@ pub fn edit() -> Tool {
         supports_edit: None,
         router_priority: 0,
         kind_fields: BTreeMap::new(),
+        workflows: vec![],
         fields: vec![
-            ToolField { field: "timeline".to_owned(), ty: FieldType::Timeline, label: "Video Timeline".to_owned(), ..ToolField::default() },
+            ToolField { field: "timeline".to_owned(), ty: FieldType::Timeline, label: "Timeline".to_owned(), ..ToolField::default() },
             edit_rates(),
-            edit_choice("aspect_ratio", "Aspect ratio", STANDARD_RATIOS.map(Value::from).to_vec(), None),
+            edit_shape(),
+            edit_framing(),
             edit_choice("resolution", "Resolution", EDIT_SIZES.map(Value::from).to_vec(), None),
         ],
     }
@@ -798,6 +837,7 @@ pub fn auto_tool(kind: &str) -> Tool {
         supports_edit: Some(true),
         router_priority: 0,
         kind_fields: BTreeMap::new(),
+        workflows: vec![],
         fields,
     }
 }
@@ -1024,7 +1064,7 @@ pub fn retired_option_remedy(field: &str) -> &'static str {
 }
 
 /// Documented host/runtime envelope fields accepted alongside a callable's declared request
-/// schema across Calcifer, Engine, and `cozy-runtime` (`Owner decision 2026-12-22 / cr-455`).
+/// schema across Calcifer, Engine, and `gpu-worker` (`Owner decision 2026-12-22 / cr-455`).
 pub const RUNTIME_ENVELOPE_FIELDS: &[&str] = &[
     "profile",
     "attention_backend",
@@ -1146,7 +1186,59 @@ pub fn is_single_image_result_json(entry: &Value) -> bool {
 /// pyproject's description, which spells its name (`title`).
 pub fn tools_of(package: &str, release: &str, interface: &Interface, summary: &str) -> Vec<Tool> {
     let callables = interface.public().into_iter().filter_map(|name| interface.callables.iter().find(|c| c.name == name));
-    callables.filter_map(|callable| tool_of(package, release, interface, callable, summary)).collect()
+    let mut tools: Vec<Tool> = callables.filter_map(|callable| tool_of(package, release, interface, callable, summary)).collect();
+    let flows = Workflows::of(interface);
+    for tool in &mut tools {
+        tool.workflows = flows.flows.iter().filter(|flow| flow.function == tool.function).cloned().collect();
+    }
+    let model = model_of(&tools, &flows);
+    for tool in &mut tools {
+        // Its model's boxes lead to it, or something finished offers it.
+        tool.hidden_in_palette |= model.is_some() && flows.leads(&tool.function) || tool.workflows.iter().any(|flow| flow.workflow.on_take);
+    }
+    tools.extend(model);
+    tools
+}
+
+/// The model that `tools`, one package's, belong to: what a new box holds. None: they only work on something finished, or none is offered.
+fn model_of(tools: &[Tool], flows: &Workflows) -> Option<Tool> {
+    let ordinary = |tool: &Tool| flows.ordinary.get(&tool.makes) == Some(&tool.function) && flows.leads(&tool.function);
+    let first = tools.iter().filter(|tool| ordinary(tool) && !tool.hidden_in_palette).max_by_key(|tool| (tool.router_priority, tool.makes == "video"))?.clone();
+    // What each kind's boxes can hold: the ordinary function's fields, then what only the others have. A file of theirs comes from the words.
+    let mut kinds: BTreeMap<String, Vec<ToolField>> = BTreeMap::new();
+    let mut models = first.models.clone();
+    let (mains, others): (Vec<&Tool>, Vec<&Tool>) = tools.iter().filter(|tool| flows.leads(&tool.function)).partition(|tool| ordinary(tool));
+    for tool in mains.into_iter().chain(others) {
+        let fields = kinds.entry(tool.makes.clone()).or_default();
+        // The file that a word is for comes from the words.
+        for field in tool.fields.iter().filter(|field| field.ty == FieldType::Prompt || !tool.workflows.iter().any(|flow| flow.workflow.field == field.field)) {
+            if !fields.iter().any(|held| held.field == field.field) {
+                fields.push(ToolField { required: field.required && ordinary(tool), ..field.clone() });
+            }
+        }
+        for slot in &tool.models {
+            if !models.iter().any(|held| held.slot == slot.slot) {
+                models.push(slot.clone());
+            }
+        }
+    }
+    let fields = kinds.get(&first.makes).cloned().unwrap_or_default();
+    Some(Tool {
+        id: first.package.clone(),
+        function: String::new(),
+        label: first.package_title.clone(),
+        fields,
+        models,
+        kind_fields: if kinds.len() > 1 { kinds } else { BTreeMap::new() },
+        workflows: flows.flows.clone(),
+        ..first
+    })
+}
+
+/// `tools`, one package's, by the function named; none: the model, or the only one.
+pub fn named_in(tools: Vec<Tool>, function: Option<&str>) -> Option<Tool> {
+    let alone = tools.len() == 1;
+    tools.into_iter().find(|tool| tool.function == function.unwrap_or_default() || alone && function.is_none())
 }
 
 fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Callable, summary: &str) -> Option<Tool> {
@@ -1167,7 +1259,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         .filter_map(|field| field_of(field, default(field)))
         .collect();
     if let Some((on, length)) = callable.goes_on.as_ref().and_then(|on| Some((on, fields.iter_mut().find(|field| field.field == on.length)?))) {
-        length.longest = on.longest();
+        (length.longest, length.adds) = (on.longest(), on.adds());
     }
     let called = interface.call_slots(callable);
     let main_slot = choices::main_model(&callable.models, &called);
@@ -1230,7 +1322,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         local: false,
         installs: None,
         source: None,
-        lacks_cozy: interface.cozy.as_deref().and_then(|req| crate::package_manifest::lacked_cozy(req, crate::RELEASE)),
+        lacks_cozy: interface.cozy.as_deref().and_then(|req| crate::package_manifest::lacked_cozy(req, crate::release())),
         fields,
         pickup: pickup(&callable.request),
         any_length: callable.goes_on.is_some(),
@@ -1247,6 +1339,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         supports_edit,
         router_priority,
         kind_fields: BTreeMap::new(),
+        workflows: vec![],
     })
 }
 
@@ -1810,7 +1903,7 @@ mod tests {
         });
         let iface = Interface::parse(&doc).expect("valid interface");
         let tools = tools_of("_/qwen-image-2", "0.17.0", &iface, "Qwen-Image 2.1");
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(), ["qwen-image-2/image", "qwen-image-2"], "its function and its model");
         assert!(
             tools[0].fields.iter().all(|f| f.field != "keep_unchanged"),
             "older Hub manifest must not expose retired keep_unchanged toggle: {:?}",
@@ -1989,10 +2082,18 @@ mod tests {
             let caption = iface.callables.iter().find(|c| c.name == "caption").expect("caption");
             assert!(!caption.ephemeral, "{pkg}/caption must not be ephemeral");
         }
-        // A box that is a caption keeps its tool; the page offers none (cl-1742).
+        // A model is offered, and none of the functions its boxes' words lead to. A box that is a caption keeps its tool (cl-1742).
         let offered = |id: &str| crate::builtins::tool_of(id).is_some_and(|tool| !tool.hidden_in_palette);
         assert!(crate::builtins::tool_of("qwen3/caption").is_some());
-        assert_eq!(["qwen3/caption", "qwen3.5/caption", "qwen4/caption", "qwen3/write", "qwen4/write"].map(offered), [false, false, false, true, true]);
+        assert_eq!(["qwen3/caption", "qwen4/caption", "qwen3/write", "qwen4/write", "qwen3", "qwen4"].map(offered), [false, false, false, false, true, true]);
+        assert_eq!(["minimax-h3", "ltx-2.5", "minimax-h3/generate", "minimax-h3/edit", "minimax-h3/upscale", "seedvr2/upscale", "birefnet/remove_background"].map(offered), [true, true, false, false, false, false, false]);
+        assert!(crate::builtins::tool_of("seedvr2").is_none(), "it only works on something finished");
+        let h3 = crate::builtins::tool_of("minimax-h3").unwrap();
+        let has = |field: &str| h3.fields.iter().any(|held| held.field == field);
+        assert_eq!((h3.function.as_str(), h3.makes.as_str(), h3.name.as_str()), ("", "video", "shot_1"));
+        assert!(has("first_frame") && has("edit") && !has("plate") && !has("video"), "what a new video or an edit asks for, but no file that a word is for");
+        let slot = |name: &str| h3.models.iter().filter(|held| crate::model_ref::slot_leaf(&held.slot) == name).map(|held| held.default.clone()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!((slot("base_model").len(), slot("motion_transfer").len()), (1, 1), "one base model for all of them, and an edit's own LoRA beside it");
         assert!(
             crate::builtins::find("qwen4")
                 .unwrap()
@@ -2023,7 +2124,7 @@ mod tests {
         });
         let iface = Interface::parse(&doc).expect("valid interface");
         let tools = tools_of("acme/order-test", "1.0.0", &iface, "Order Test");
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(), ["acme/order-test/render", "acme/order-test"]);
         assert_eq!(tools[0].router_priority, 0);
         let te = tools[0].models.iter().find(|m| m.slot == "text_encoder").unwrap();
         let dit = tools[0].models.iter().find(|m| m.slot == "model").unwrap();

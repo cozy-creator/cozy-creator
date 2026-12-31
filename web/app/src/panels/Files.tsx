@@ -5,6 +5,7 @@ import { projectQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { useProjectId, useTo } from "../app/Shell"
 import { useAskedImage } from "../app/media"
+import { isAssistant } from "../canvas/assistant"
 import { focusedAssetPath } from "../canvas/focusedRename"
 import { downloadable } from "../canvas/Media"
 import { nodeState, StateDot } from "../canvas/StateDot"
@@ -65,7 +66,7 @@ export function Files() {
   const { client, stream } = useConnection()
   const id = useProjectId()!
   const { data } = useQuery(projectQuery(client, stream, id))
-  const assets = data?.assets ?? []
+  const assets = (data?.assets ?? []).filter((asset) => !isAssistant(asset))
   const listed = [...assets.filter((asset) => asset.starred), ...assets.filter((asset) => !asset.starred)]
   // In the project's line and not started: queued (its dot, as on the canvas).
   const queued = new Set((data?.queue ?? []).filter((item) => !item.running).map((item) => item.name))

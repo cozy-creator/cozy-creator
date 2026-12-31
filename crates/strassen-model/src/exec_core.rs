@@ -13,7 +13,7 @@
 //!   `release_scratch`, `demote`, `reclaim_idle`).
 //! - Base [`SessionRequestHost`] builder and staged media registration.
 //!
-//! Strictly `#![forbid(unsafe_code)]`, zero `cozy-runtime` dependency.
+//! Strictly `#![forbid(unsafe_code)]`, zero `gpu-worker` dependency.
 
 #![forbid(unsafe_code)]
 

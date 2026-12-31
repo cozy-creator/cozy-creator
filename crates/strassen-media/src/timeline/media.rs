@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     AssemblyPlan, AudioLane, AudioPiece, AudioPieceSource, Rate, VideoPieceSource,
 };
-use crate::mux::{ffmpeg_file_arg, reject_if_symlink, run_ffmpeg_checked};
+use crate::mux::{SOUND_AHEAD_S, ffmpeg_file_arg, key_frame_args, reject_if_symlink, run_ffmpeg_checked};
 use crate::resize::{CropRegion, RoundingMode, crop_rgb_u8, resize_bilinear_rgb8};
 use crate::{
     MediaError, Mp4Probe, Mp4Reader, Rational, Result, encode_png_rgb, ffmpeg_input_args,
@@ -370,12 +370,17 @@ pub fn materialize_audio_slice(
     let mut args: Vec<OsString> = ["-nostdin", "-v", "error", "-xerror", "-y"]
         .map(Into::into)
         .into();
-    args.extend(["-ss", &format!("{start_s:.6}"), "-t", &format!("{dur:.6}")].map(OsString::from));
+    let ahead = start_s.min(SOUND_AHEAD_S);
+    if start_s > ahead {
+        args.extend(["-ss", &format!("{:.6}", start_s - ahead)].map(OsString::from));
+    }
+    args.extend(["-t", &format!("{:.6}", ahead + dur)].map(OsString::from));
     args.extend(ffmpeg_input_args(audio_path, false, true)?);
+    let cut = format!("aresample=48000:first_pts=0,atrim=start={ahead:.6},asetpts=PTS-STARTPTS");
     if lead_samples > 0 {
         let filter = format!(
             "anullsrc=r=48000:cl=stereo,atrim=end_sample={lead_samples},asetpts=PTS-STARTPTS[lead];\
-             [0:a:0]aresample=48000:first_pts=0,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[src];\
+             [0:a:0]{cut},aformat=channel_layouts=stereo[src];\
              [lead][src]concat=n=2:v=0:a=1[out]"
         );
         args.extend(
@@ -402,6 +407,8 @@ pub fn materialize_audio_slice(
                 "-vn",
                 "-map",
                 "0:a:0",
+                "-af",
+                &cut,
                 "-ar",
                 "48000",
                 "-ac",
@@ -847,8 +854,7 @@ fn publish(output: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()>
     // As Calcifer names a clip that's being cut: one that a crash leaves is cleared away by that.
     let temp = tempfile::NamedTempFile::with_prefix_in(".cut-", dir)?;
     write(temp.path())?;
-    temp.persist_noclobber(output).map_err(|e| e.error)?;
-    Ok(())
+    Ok(platform::durable::put_once(temp.into_temp_path(), output)?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1153,6 +1159,7 @@ fn encode_multi_track(
         ]
         .map(OsString::from),
     );
+    args.extend(key_frame_args(fps.as_f64()).map(OsString::from));
     for (flag, tag) in [
         ("-colorspace", &canvas.color_space),
         ("-color_primaries", &canvas.color_primaries),

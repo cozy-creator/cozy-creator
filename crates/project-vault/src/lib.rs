@@ -939,6 +939,11 @@ impl SessionTimer {
         self.held = held;
     }
 
+    /// Another idle limit; what it was opened at, and what holds it, stay.
+    pub fn set_idle(&mut self, seconds: Option<u64>) {
+        self.policy.idle_seconds = seconds;
+    }
+
     /// Whether work alone holds the session past a limit it holds (cl-1064): work going, its idle limit or its maximum; work not
     /// begun, its idle limit (its maximum ends the session anyway). A lock then waits on that work's machine.
     pub fn held_past_limit(&self) -> bool {

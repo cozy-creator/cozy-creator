@@ -1,0 +1,16 @@
+name: magi2-on-the-rc
+# Lives on this check branch only: does the MAGI-2 draft with its memory plan build and pass on today's RC?
+on:
+  push:
+    branches: [check/cr-805-magi2-on-the-rc]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked -p magi-2 --lib
+      - run: mkdir -p web/app/dist && cargo check --locked -p gpu-worker --features cuda --bin magi2_run

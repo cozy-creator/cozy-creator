@@ -433,6 +433,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "build-stamp"
+version = "0.30.0-dev"
+dependencies = [
+ "api",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -462,8 +469,8 @@ dependencies = [
  "axum",
  "base64",
  "bytes",
+ "cozy-runtime",
  "cozy-wasm-host",
- "engine",
  "executor-api",
  "futures-util",
  "getrandom 0.4.3",
@@ -798,10 +805,11 @@ name = "cozy"
 version = "0.30.0-dev"
 dependencies = [
  "api",
+ "build-stamp",
  "calcifer",
  "cli",
  "cozy-runtime",
- "engine",
+ "gpu-worker",
  "mimalloc",
  "platform",
  "project-mount",
@@ -825,6 +833,7 @@ version = "0.30.0-dev"
 dependencies = [
  "api",
  "base64",
+ "build-stamp",
  "clap",
  "hex",
  "jiff",
@@ -855,7 +864,9 @@ name = "cozy-journeys"
 version = "0.30.0-dev"
 dependencies = [
  "api",
+ "axum",
  "base64",
+ "build-stamp",
  "clap",
  "cozy-model-catalog",
  "flate2",
@@ -916,40 +927,51 @@ name = "cozy-runtime"
 version = "0.30.0-dev"
 dependencies = [
  "api",
+ "aws-lc-rs",
+ "axum",
  "base64",
- "birefnet",
- "character-workflow",
+ "bytes",
  "clap",
- "cozy-model-catalog",
- "cozy-plugin-spec",
  "cozy-wasm-host",
  "executor-api",
- "flux-3-klein",
- "gemma-lm",
- "ideogram-4-6",
- "ltx-2-5",
- "magi-2",
- "minimax-h3",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "libc",
+ "needs",
  "platform",
- "prompt-enhancer",
- "qwen-image-2",
- "qwen-lm",
- "relayvsr",
- "seedvr2",
+ "project-vault",
+ "reqwest",
+ "rusqlite",
+ "rustix",
+ "rustls",
  "serde",
  "serde_json",
- "strassen",
+ "serde_json_canonicalizer",
+ "serde_path_to_error",
+ "sha2 0.11.1",
+ "socket2",
+ "str0m",
+ "strassen-kernels",
  "strassen-media",
- "strassen-model",
  "tempfile",
  "tensorfs",
  "tensorfs-tools",
- "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "toml",
+ "toml_edit",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "varena",
  "wat",
+ "webpki-roots",
+ "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -1571,58 +1593,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "engine"
-version = "0.30.0-dev"
-dependencies = [
- "api",
- "aws-lc-rs",
- "axum",
- "base64",
- "bytes",
- "clap",
- "cozy-wasm-host",
- "executor-api",
- "futures-util",
- "getrandom 0.4.3",
- "http-body-util",
- "hyper",
- "hyper-util",
- "jiff",
- "libc",
- "needs",
- "platform",
- "project-vault",
- "reqwest",
- "rusqlite",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "serde_json_canonicalizer",
- "serde_path_to_error",
- "sha2 0.11.1",
- "socket2",
- "str0m",
- "strassen-kernels",
- "strassen-media",
- "tempfile",
- "tensorfs",
- "tensorfs-tools",
- "tokio",
- "tokio-rustls",
- "toml",
- "toml_edit",
- "tower-service",
- "tracing",
- "tracing-subscriber",
- "varena",
- "wat",
- "webpki-roots",
- "zeroize",
- "zip",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1890,6 +1860,56 @@ dependencies = [
  "hashbrown 0.16.1",
  "indexmap",
  "stable_deref_trait",
+]
+
+[[package]]
+name = "gpu-worker"
+version = "0.30.0-dev"
+dependencies = [
+ "api",
+ "base64",
+ "birefnet",
+ "character-workflow",
+ "clap",
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "cozy-wasm-host",
+ "executor-api",
+ "flux-3-klein",
+ "gemma-lm",
+ "ideogram-4-6",
+ "ltx-2-5",
+ "magi-2",
+ "minimax-h3",
+ "platform",
+ "prompt-enhancer",
+ "qwen-image-2",
+ "qwen-lm",
+ "relayvsr",
+ "sam3",
+ "seedvr2",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+ "tensorfs",
+ "tensorfs-tools",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "varena",
+ "wat",
+]
+
+[[package]]
+name = "gpu-worker-program"
+version = "0.30.0-dev"
+dependencies = [
+ "build-stamp",
+ "gpu-worker",
 ]
 
 [[package]]
@@ -3631,6 +3651,20 @@ name = "ryu-js"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04d056b875a9d2e6cb9a61d127afee9ac5999b9f87bcb32079d1318e505be714"
+
+[[package]]
+name = "sam3"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tensorfs",
+]
 
 [[package]]
 name = "same-file"

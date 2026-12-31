@@ -184,10 +184,10 @@ cargo build --release -p cozy --features dev-unpinned-kernels
 
 ### Workspace Layout
 
-- **Product & Control Plane:** `crates/cozy`, `crates/cli`, `crates/calcifer`, `crates/engine`, `crates/api`, `crates/executor-api`, `crates/needs`, `crates/platform`
+- **Product & Control Plane:** `crates/cozy`, `crates/cli`, `crates/calcifer`, `crates/cozy-runtime`, `crates/api`, `crates/executor-api`, `crates/needs`, `crates/platform`
 - **Encrypted Projects:** `crates/project-vault`, `crates/project-mount`
 - **Storage:** `crates/cozytensors`, `crates/tensorfs`, `crates/tensorfs-tools` (`tfs` CLI & offline converters)
-- **Native Inference (Strassen):** `crates/varena`, `crates/strassen-kernels` (+ `codegen/`), `crates/strassen`, `crates/strassen-components`, `crates/strassen-media`, `crates/strassen-model`, `crates/cozy-runtime`
+- **Native Inference (Strassen):** `crates/varena`, `crates/strassen-kernels` (+ `codegen/`), `crates/strassen`, `crates/strassen-components`, `crates/strassen-media`, `crates/strassen-model`, `crates/gpu-worker`
 - **Schemas, Plugins & SDKs:** `crates/cozy-plugin-spec`, `crates/cozy-inputs-derive`, `crates/cozy-model-catalog`, `crates/cozy-codegen`, `crates/cozy-package`, `crates/cozy-wasm-host`, `crates/cozy-sdk`
 - **Active Model Crates:** `crates/models/{birefnet,flux-3-klein,gemma-lm,ideogram-4-6,ltx-2.5,minimax-h3,prompt-enhancer,qwen-image-2,qwen-lm,relayvsr,seedvr2}`
 - **Web, SDKs & Verification:** `web/app` (React 19 + PixiJS 8 Canvas UI), `web/journeys` (Playwright UI tests), `web/player` (WebRTC player), `sdk/{ts,python}`, `crates/cozy-eval`, `crates/cozy-journeys`, `examples/{hero-shot-workflow,shot-planner}`, `crates/workflows`

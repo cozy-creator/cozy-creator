@@ -7,7 +7,7 @@ import { projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useProjectReadable, useTo } from "../../app/project"
 import { Icon } from "../../ui/Icon"
-import { say } from "../../ui/notes"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import { Bar, Section, useNow } from "../common"
 import { ago, diskBytes, ordinal, shown } from "../format"
@@ -87,7 +87,6 @@ function RunRow({
   project,
   boxes,
   now,
-  rowGpus,
   cancelingKeys,
   onCancel,
 }: {
@@ -96,7 +95,6 @@ function RunRow({
   project: string | null
   boxes: Map<number, string>
   now: number
-  rowGpus: number[]
   cancelingKeys: ReadonlySet<string>
   onCancel: (target: CancelTarget) => void
 }) {
@@ -110,7 +108,6 @@ function RunRow({
         <span className={`dot ${going ? "work" : "idle"}`} />
         <b>{held.locked ? "A locked project's run" : run ? "Another project's run" : "A run this computer has no record of"}</b>
         <span className="row-end">
-          <GpuTag gpus={rowGpus} />
           <span className="kind">{sentence(state)}</span>
         </span>
       </li>
@@ -147,7 +144,6 @@ function RunRow({
         <b title={run.target}>{runName(run, boxes)}</b>
       )}
       <span className="row-end">
-        <GpuTag gpus={!waited.length ? rowGpus : undefined} />
         <span className="kind">{run.project_id ? `Run ${runLabel(run)}` : "Job"}</span>
         {cancelTarget && !canceling && (
           <button
@@ -178,14 +174,13 @@ function RunRow({
 }
 
 /** A run another computer sent, as the machine says it (cl-1193): what it runs, from which computer, how far. */
-function ClientRow({ other, now, rowGpus }: { other: ClientRun; now: number; rowGpus: number[] }) {
+function ClientRow({ other, now }: { other: ClientRun; now: number }) {
   const fraction = clientFraction(other)
   return (
     <li className="qrow" data-queue="client" data-state={other.running ? "running" : "queued"}>
       <span className={`dot ${other.running ? "work" : "idle"}`} />
       <b title={other.function}>{clientFunction(other)}</b>
       <span className="row-end">
-        <GpuTag gpus={rowGpus} />
         <span className="kind">{clientFrom(other)}</span>
       </span>
       {fraction !== undefined && <Bar fraction={fraction} />}
@@ -293,7 +288,7 @@ export function Queue({ machine: listed, status }: { machine: Machine; status?: 
           : client.cancelJob(cancelTarget.run)
       void req
         .catch((reason) => {
-          say(`Couldn't cancel ${cancelTarget.label}`, reason)
+          here(`Couldn't cancel ${cancelTarget.label}`, reason)
           setCancelingKeys((prev) => {
             const next = new Set(prev)
             next.delete(cancelTarget.key)
@@ -316,7 +311,6 @@ export function Queue({ machine: listed, status }: { machine: Machine; status?: 
   const hasGpuSegments = segments.some((segment) => segment.kind === "gpu")
   const renderItem = (item: QueueItem) => {
     if (item.kind === "operation") return <OperationRow key={item.key} operation={item.operation} boxes={boxes} />
-    const rowGpus = queueItemGpus(item, machine)
     if (item.kind === "run")
       return (
         <RunRow
@@ -326,12 +320,11 @@ export function Queue({ machine: listed, status }: { machine: Machine; status?: 
           project={activeProject}
           boxes={boxes}
           now={now}
-          rowGpus={rowGpus}
           cancelingKeys={cancelingKeys}
           onCancel={cancelRun}
         />
       )
-    return <ClientRow key={item.key} other={item.other} now={now} rowGpus={rowGpus} />
+    return <ClientRow key={item.key} other={item.other} now={now} />
   }
   return (
     <Section title="Queue">
@@ -346,7 +339,7 @@ export function Queue({ machine: listed, status }: { machine: Machine; status?: 
                 data-segment-kind={segment.kind}
               >
                 <div className="gpu-segment-head">
-                  <span className="gpu-segment-label">{segment.kind === "general" ? "General queue" : segment.label}</span>
+                  <span className="gpu-segment-label">{segment.label}</span>
                   {segment.detail && <span className="gpu-segment-detail">{segment.detail}</span>}
                 </div>
                 {segment.idle ? (

@@ -1,6 +1,7 @@
 import { type CSSProperties, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { Icon } from "../../ui/Icon"
-import { say } from "../../ui/notes"
+import { Menu } from "../../ui/Menu"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import type { NodeRecord } from "../CanvasStore"
 import { Status } from "../card/FocusFooter"
@@ -10,12 +11,13 @@ import { FocusReferences } from "../FocusReferences"
 import { TakesRail } from "../card/TakesRail"
 import { BufferedImage } from "../BufferedImage"
 import { FocusFrame } from "../FocusFrame"
+import { Thumb } from "../Media"
 import { useAssetVersions } from "../useAssetVersions"
 import { nameKey } from "../names"
 import type { FocusReferenceItem } from "../referenceColumn"
 import { failureInView, newTakeId, shownOf, takeScope, valueIn, watched } from "../shown"
 import { projectNodeTakes } from "../takeOrder"
-import { editLook, importRaws, removeRaw, update } from "./edit"
+import { addPhotos, editLook, importRaws, removeRaw, update } from "./edit"
 import { characterReferences, rawTargetNames } from "./references"
 import { canName, characterOf, type Character, type Look } from "./model"
 import "./CharacterFocus.css"
@@ -46,11 +48,32 @@ function useWatchNames(names: string[]) {
 function References({ view, refs }: { view: NodeRecord; refs: FocusReferenceItem[] }) {
   const store = useCanvasStore()
   const pick = useRef<HTMLInputElement>(null)
+  const [at, setAt] = useState<{ x: number; y: number } | null>(null)
+  const shut = useCallback(() => setAt(null), [])
+  // The project's own pictures, but for those that are there.
+  const pictures = at ? store.pictures().filter((name) => name !== view.localName && !refs.some(({ targetName }) => targetName === name)) : []
   return (
     <FocusReferences refs={refs} remove={(mention) => removeRaw(store, view.id, `<${mention}>`)}>
       <button type="button" className="tb" onClick={() => pick.current?.click()}>
         <Icon name="plus" /> Add photos
       </button>
+      <button type="button" className="tb" aria-haspopup="menu" onClick={(event) => {
+        const { left, bottom } = event.currentTarget.getBoundingClientRect()
+        setAt({ x: left, y: bottom + 4 })
+      }}>
+        <Icon name="plus" /> From this project
+      </button>
+      {at && (
+        <Menu x={at.x} y={at.y} label="Pictures of this project" close={shut}>
+          {pictures.map((name) => (
+            <button key={name} type="button" role="menuitem" onClick={() => { shut(); addPhotos(store, view.id, [name]) }}>
+              <span className="menu-picture"><Thumb sha256={shownOf(store.get(name)!)!.sha256} cardWidth={64} /></span>
+              <span>{name}</span>
+            </button>
+          ))}
+          {!pictures.length && <p className="muted">There's no other picture in this project.</p>}
+        </Menu>
+      )}
       <input hidden ref={pick} aria-label="Character files" type="file" multiple accept="image/*"
         onChange={(event) => {
           const files = Array.from(event.currentTarget.files ?? [])
@@ -197,7 +220,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
     setRenaming(undefined)
     if (look.name === value) return
     if (!canName(character.looks, value, look.id)) {
-      say("Choose an unused Look name with at least one letter. Use letters, digits, underscores or hyphens.")
+      here("Choose an unused Look name with at least one letter. Use letters, digits, underscores or hyphens.")
       return
     }
     void change((l) => {
@@ -213,7 +236,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
       <References view={view} refs={refs} />
 
       <main className="character-main canvas-control">
-        <div className="character-tabs" role="tablist" aria-label="Looks">
+        {(selected || character.looks.length > 1) && <div className="character-tabs" role="tablist" aria-label="Looks">
           {character.looks.map((item) => renaming === item.id && look === item ? (
             <input key={item.id} autoFocus aria-label="Look name" defaultValue={item.name}
               onFocus={(e) => e.target.select()} onBlur={(e) => rename(e.currentTarget.value)}
@@ -241,9 +264,8 @@ function Focus({ name, view, character }: Props & { character: Character }) {
           ))}
           {!isBase && <button type="button" className="iconb" aria-label="Rename Look" title="Rename Look"
             onClick={() => setRenaming(look.id)}><Icon name="edit" /></button>}
-          <button type="button" className="iconb" aria-label="Create Look" disabled={!selected}
-            title={selected ? "Create Look" : "Prepare the Character first"} onClick={addLook}><Icon name="plus" /></button>
-        </div>
+          {selected && <button type="button" className="tb" title="The same person in other clothes" onClick={addLook}><Icon name="plus" />New look</button>}
+        </div>}
 
         {failedTake && !draft && !watchingPending && view.asset ? (
           <>
@@ -293,14 +315,16 @@ function Focus({ name, view, character }: Props & { character: Character }) {
               <Status name={name} view={view} />
             </div>
           </div>
+        ) : watchingPending && !draft ? (
+          <div className="character-draft"><Status name={name} view={view} /></div>
         ) : (
           <div className="character-draft">
-            <h2>{isBase ? "Prepare Character" : look.name}</h2>
-            {isBase ? <p>Drop photos here to create both sheets. Use one clear foreground person per photo.</p> : (
+            {!isBase && <h2>{look.name}</h2>}
+            {isBase ? <p>Add photos that show one person alone. Two sheets are made from them, one of the whole figure and one of the face, so that this person looks the same wherever you mention them.</p> : (
               <textarea key={look.id} aria-label="Look instructions" rows={3}
                 placeholder="Describe the new Look…" value={look.prompt} onBlur={save}
                 onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !waiting && !(watchingPending && !draft) && canPrepare) {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !waiting && canPrepare) {
                     e.preventDefault()
                     prepare()
                   }
@@ -312,10 +336,10 @@ function Focus({ name, view, character }: Props & { character: Character }) {
             )}
             {!isBase && !hasSource && <p>Select a take in {source?.name ?? "the starting Look"} first.</p>}
             <Status name={name} view={view} />
-            {!waiting && !(watchingPending && !draft) && (
+            {!waiting && (
               <button type="button" className="tb primary"
                 disabled={!canPrepare}
-                onClick={prepare}>{isBase ? "Prepare Character" : "Generate"}</button>
+                onClick={prepare}>{isBase ? "Prepare Character" : "Render"}</button>
             )}
             {take && (
               <button className="tb" type="button" onClick={() => {

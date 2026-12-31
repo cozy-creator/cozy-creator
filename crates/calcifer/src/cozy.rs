@@ -43,7 +43,7 @@ pub(crate) async fn update_for(api: &Arc<Api>, package: &str, lacking: Error, in
     let Some(asks) = lacking.metadata.as_ref().and_then(|said| said["cozy"].as_str()).map(str::to_owned) else {
         return Err(lacking);
     };
-    let own = ::api::RELEASE;
+    let own = ::api::release();
     let needs = ::api::package_manifest::lacked_cozy(&asks, own).unwrap_or(asks.clone());
     let latest = api::update::release(&api::update::dir(api.machines.download_url.as_deref(), None)?, None).await.map_err(|e| {
         let said = format!("{package} needs {needs}, and Cozy couldn't look for it: {} It isn't installed.", sentence(&e.message));
@@ -92,7 +92,7 @@ fn sentence(message: &str) -> String {
 
 /// Carries out `ask` as Calcifer's own run `here`. This one goes no further than the restart; the cozy that starts takes the run up again.
 pub(crate) async fn run(api: &Arc<Api>, ask: CozyUpdate, here: &Here) -> Result<serde_json::Value, Error> {
-    let (own, home) = (::api::RELEASE, &api.machines.home);
+    let (own, home) = (::api::release(), &api.machines.home);
     let CozyUpdate { from, to, needed_by, install } = ask;
     if !newer(&to, own) {
         let installed = match install {
@@ -294,7 +294,7 @@ pub(crate) fn installed(home: &Home) -> Result<PathBuf, Error> {
     if let Some(found) = home.launcher() {
         return Ok(found);
     }
-    let exe = platform::exe::record(::api::VERSION).map_err(|e| Error::internal("installed_unrecorded", e.to_string()))?.path.clone();
+    let exe = platform::exe::record(::api::version()).map_err(|e| Error::internal("installed_unrecorded", e.to_string()))?.path.clone();
     Ok(api::update::homebrew(&exe).unwrap_or(exe))
 }
 

@@ -4,7 +4,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, path::Path, sync::Arc};
 
 use api::{
-    calcifer::{Agreed, On, goes, project::{AutoRouteLora, AutoRouteProvenance, By, Called, Card, Clip, Pickup, Returned}},
+    calcifer::{Agreed, On, goes, project::{AutoRouteLora, AutoRouteProvenance, By, Called, Card, Clip, Framing, LookedAt, Made, Pickup, Returned}},
     error::{ErrorInner, Kind},
     ids::RunId,
 };
@@ -14,8 +14,8 @@ use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
 use super::{
-    chat, chat_asked, chat_fit, chat_line, chat_work, db,
-    folder::{Along, Asset, Ask, Bound, Coming, FILMS, Failed, File, Lock, MadeFor, OfShot, Owed, Pending, RunFile, Take, Target, Tried, Version, WalkFile, Without},
+    chat, chat_fit, chat_line, chat_work, db,
+    folder::{Along, Asset, Ask, Bound, Coming, FILMS, Failed, File, Lock, MadeFor, OfShot, Owed, Pending, RunFile, Take, Target, Tried, UpscaleOf, Version, WalkFile, Without},
     format::EnhancedPrompt,
     functions, history,
     migrate_tests::build_test_api,
@@ -31,7 +31,7 @@ const WRITTEN_ANEW: [&str; 10] = [
     "document.history.*.record.uid", "document.identity.name", "lock_files.record.ext", "walk.record.walk.messages[].text",
 ];
 /// Rows made of the document's, which each commit writes with it.
-const OF_THE_DOCUMENT: [&str; 7] = ["head", "boxes", "fields", "canvas", "ops", "crdt_document", "crdt_changes"];
+const OF_THE_DOCUMENT: [&str; 6] = ["head", "boxes", "fields", "canvas", "crdt_document", "crdt_tail"];
 
 fn sha(digit: char) -> String {
     format!("sha256:{}", digit.to_string().repeat(64))
@@ -58,16 +58,20 @@ fn summed() -> chat::Summed {
     chat::Summed { summary, from: Some("take-0".into()), answer: true }
 }
 
+fn at() -> LookedAt {
+    LookedAt { box_id: Some("box-2".into()), take: Some("take-1".into()), segment: Some(1), selected: vec!["box-1".into()] }
+}
+
 fn turn() -> chat::Turn {
     let did = chat::Did {
         output: "Read it.".into(), said: "Read pier".into(), failed: true, file: Some(chat::Looked { name: "pier".into(), kind: "image".into(), sha256: sha('2') }),
-        saw: Some(chat::Saw { name: "pier".into(), id: "box-2".into(), etag: "\"e\"".into(), rev: Some("4".into()), only: Some("text".into()), left: vec!["prompt".into()] }),
-        again: true, refused: vec!["pier".into()],
+        saw: Some(chat::Saw { name: "pier".into(), id: "box-2".into(), etag: "\"e\"".into(), rev: Some("4".into()) }),
+        again: true, refused: vec!["pier".into()], made: vec![Made { box_id: "box-2".into(), name: "pier".into(), takes: vec!["take-1".into()] }],
     };
     chat::Turn {
         after: Some("take-0".into()), prompt: json!({"text": "A lamp in the fog", "references": [{"key": "pier", "file": sha('2')}]}), field: "words".into(), pasted: vec![(0, 2)],
-        told: "The project has two boxes.".into(), returned: vec![Returned { call: "call-0".into(), output: "done".into() }],
-        calls: vec![Called { id: "call-1".into(), name: "read_box".into(), arguments: "{}".into(), own: true, did: "Read pier".into(), failed: true }],
+        told: "The project has two boxes.".into(), returned: vec![Returned { call: "call-0".into(), output: "done".into() }], at: Some(at()),
+        calls: vec![Called { id: "call-1".into(), name: "read_box".into(), arguments: "{}".into(), own: true, did: "Read pier".into(), failed: true, made: vec![] }],
         thinking: "Look first.".into(), functions: BTreeSet::from(["read_box".into()]), did: BTreeMap::from([("call-1".into(), did)]), again: true, ended: "It stopped.".into(),
         room: Some(compaction::Room { tokens: 10, fits: 100, target: 50, short_of_ram: true }), summed: Some(summed()), ahead: Some(summed()),
         unsummed: Some(chat_fit::Unsummed { why: "Too short.".into(), tokens: 10, stopped: true }),
@@ -82,15 +86,16 @@ fn version(number: u32) -> Version {
     };
     let routed = AutoRouteProvenance {
         router_model: Some("router".into()), tool: "painter/image".into(), checkpoint: Some("ink".into()), loras: vec![AutoRouteLora { model: "fog".into(), strength: Some(0.5) }],
-        params: BTreeMap::from([("steps".into(), json!(8))]), prompt: "A lamp".into(), negative_prompt: Some("rain".into()), rationale: Some("ink suits it".into()), warnings: vec!["slow".into()],
+        params: BTreeMap::from([("steps".into(), json!(8))]), prompt: "A lamp".into(), negative_prompt: Some("rain".into()), rationale: Some("ink suits it".into()), better: None, warnings: vec!["slow".into()],
     };
     Version {
         id: format!("take-{number}"), number, original_number: Some(number), created_at_ms: Some(1_000 + i64::from(number)), inputs: "0011223344556677".into(), files: BTreeMap::from([("still-1".into(), sha('1'))]),
-        metadata: BTreeMap::from([("still-1".into(), Map::from_iter([("orbit".into(), json!({"yaw": 3}))]))]), seed: Some(9), imported: true, seams: Some(vec![24]), shot: Some(shot), of_shot: None,
+        metadata: BTreeMap::from([("still-1".into(), Map::from_iter([("orbit".into(), json!({"yaw": 3}))]))]), seed: Some(9), imported: true, seams: Some(vec![24]), shot: Some(shot), of_shot: None, upscale_of: None,
         run: Some(4), run_id: Some(run_id()), execution_ms: 12, tool: Some("painter/image".into()), pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }), turn: Some(turn()),
-        clips: vec![Clip { clip: "<pier>".into(), first: Some(0), out: Some(9), frames: Some(9), sha256: Some(sha('2')) }], fps: 24.0,
+        clips: vec![Clip { clip: "<pier>".into(), first: Some(0), out: Some(9), frames: Some(9), framing: Some(Framing::Fit), at: Some(4), row: Some(1), sha256: Some(sha('2')) }], fps: 24.0,
         without: vec![Without { piece: "part_2".into(), why: "no version yet".into(), absent: true }], warnings: vec!["Soft.".into()], text: Some(format!("A lamp, {number}")),
-        fields: Some(Map::from_iter([("prompt".into(), json!("A lamp"))])), routed: Some(routed), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()], failure: Some(refusal()),
+        fields: Some(Map::from_iter([("prompt".into(), json!("A lamp"))])), with: Some("painter/upscale".into()), routed: Some(routed), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()],
+        request: Some(Map::from_iter([("prompt".into(), json!({"text": "A lamp"})), ("steps".into(), json!(8))])), failure: Some(refusal()),
     }
 }
 
@@ -100,10 +105,19 @@ fn film() -> Version {
     Version { text: None, of_shot: Some(of), ..version(FILMS + 1) }
 }
 
+fn upscale() -> Version {
+    let of = UpscaleOf { take: "take-1".into(), size: "2K".into(), nth: 1 };
+    // The rest of a version is gone through in the others: each place more is a Calcifer started more.
+    Version {
+        id: format!("take-{}", FILMS + 2), number: FILMS + 2, created_at_ms: Some(1_900), files: BTreeMap::from([("still-1".into(), sha('1'))]), upscale_of: Some(of), ..Version::default()
+    }
+}
+
 fn boxes() -> Vec<Boxed> {
     let rewrite = EnhancedPrompt {
         prompt: Some("A brass lamp glows in sea fog.".into()), negative_prompt: Some("rain".into()), active: true, basis: Some("0123".into()), rewriter: Some("qwen4".into()),
         rewriter_label: Some("Qwen-4".into()), checkpoint: Some("qwen4".into()), reused: Some(true), timing_ms: Some(7), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), selected_references: vec!["pier".into()], omitted_references: vec!["pier.face".into()], pinned_references: vec!["pier".into()],
+        workflow: Some(api::workflow::WorkflowChoice { keyword: "Edit".into(), on: Some("pier".into()) }),
     };
     let timeline = json!({
         "version": 1, "fps": {"num": 24, "den": 1}, "frames": 240, "source": {"at": 0, "in": 0, "out": 120, "take_id": "take-1", "sha256": sha('1')},
@@ -125,16 +139,16 @@ fn boxes() -> Vec<Boxed> {
 }
 
 fn walk() -> WalkFile {
-    let next = chat::Next { field: "prompt".into(), after: Some("take-0".into()), asks: true, pasted: vec![(0, 1)], waited: true, returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], again: true, refused: Some((compaction::Room { tokens: 9, fits: 8, target: 7, short_of_ram: true }, Some(summed()))) };
+    let next = chat::Next { field: "prompt".into(), after: Some("take-0".into()), asks: true, pasted: vec![(0, 1)], waited: true, returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], at: Some(at()), again: true, refused: Some((compaction::Room { tokens: 9, fits: 8, target: 7, short_of_ram: true }, Some(summed()))) };
     let take = |key: &str| Take {
         key: key.into(), asset: BOX.into(), number: 3, created_at_ms: Some(1_003), asked_as: "0123".into(), reads: BTreeSet::from(["take-0".into()]), target: target(), approve: true, pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }),
-        chat: Some(next.clone()), character_look: Some("look-1".into()), video_shot: Some("shot-1".into()), video_span: Some("span-1".into()), seed: Some(4), rewriter: Some("off".into()), no_enhance: true, roomless: 1,
+        chat: Some(next.clone()), character_look: Some("look-1".into()), with: Some(api::calcifer::project::With { tool: "painter/upscale".into(), fields: Map::from_iter([("image".into(), json!("<self.1>"))]), of: Some("take-1".into()) }), draft: Some(super::draft_takes::Drafted { id: "draft-1".into(), said: "0123".into() }), video_shot: Some("shot-1".into()), video_span: Some("span-1".into()), seed: Some(4), rewriter: Some("off".into()), no_enhance: true, roomless: 1,
     };
     let landed = RunFile { id: "row-2".into(), run_id: Some(run_id()), run: 4, function: "painter/image".into(), output: "image".into(), sha256: sha('1') };
-    let work = |waits| chat_work::Work { name: BOX.into(), target: target(), waits: Some(chat_work::Waits { call: "call-1".into(), what: waits }), asked: BTreeMap::from([("call-1".into(), chat_asked::Asked::Yes)]) };
+    let work = |waits| chat_work::Work { name: BOX.into(), target: target(), waits: Some(chat_work::Waits { call: "call-1".into(), what: waits }) };
     let wants = functions::Wants { what: "render pier".into(), takes: BTreeMap::from([("pier-1".into(), 2)]), of: BTreeMap::from([("box-2".into(), "pier".into())]) };
     let started = functions::Started { ask: "render-1".into(), jobs: vec![("take-9".into(), "pier".into())], said: vec!["One picture.".into()] };
-    let message = chat_line::Message { key: "take-8".into(), of: "box-1".into(), text: "And gulls?".into(), pasted: vec![(0, 1)], after: Some("take-1".into()), returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], target: target(), goes: chat_line::Goes::Held, failure: Some(refusal()) };
+    let message = chat_line::Message { key: "take-8".into(), of: "box-1".into(), text: "And gulls?".into(), pasted: vec![(0, 1)], after: Some("take-1".into()), returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], target: target(), at: Some(at()), goes: chat_line::Goes::Held, failure: Some(refusal()) };
     WalkFile {
         bound: None,
         pending: super::owed::OnItsWay::given(BTreeMap::from([("take-7".into(), Pending { kind: "image".into(), job: "take-7".into(), ask: "render-1".into(), asset: BOX.into(), version: version(7), run: 6, take: Some(Box::new(take("take-7"))), words: Some("text".into()), target: target(), stopped: true, box_id: "box-1".into() })])),
@@ -152,19 +166,19 @@ fn walk() -> WalkFile {
     }
 }
 
-/// A project with all of its own that one can keep, in the folder `dir`.
-fn full(dir: &Path) {
+/// A project with all of its own that one can keep, in the folder `dir`: a field left empty here is seen by no test that goes by it.
+pub(super) fn full(dir: &Path) {
     let asset = Asset {
-        id: "box-1".into(), name: BOX.into(), kind: "image".into(), versions: vec![version(1)], numbered: 3, discarded: vec![version(2)], films: vec![film()], tried: Some(Tried { inputs: "00".into(), seed: 9 }),
-        failed: Some(Failed { inputs: Some("00".into()), error: refusal(), run: Some(4) }), deleted_ms: None, held: Some(sha('4')), held_media: BTreeSet::from([sha('5')]), unread: vec![],
+        id: "box-1".into(), name: BOX.into(), kind: "image".into(), versions: vec![version(1)], numbered: 3, discarded: vec![version(2)], films: vec![film(), upscale()], tried: Some(Tried { inputs: "00".into(), seed: 9 }),
+        failed: Some(Failed { inputs: Some("00".into()), error: refusal(), run: Some(4) }), upscales_failed: BTreeMap::from([("take-1".into(), api::calcifer::project::UpscaleFailed { id: "take-9".into(), error: refusal(), run: Some(5) })]), deleted_ms: None, held: Some(sha('4')), held_media: BTreeSet::from([sha('5')]), unread: vec![],
     };
     let file = |digit| (sha(digit), File { ext: ".png".into(), machine: "harbour".into(), length: 5, parts: vec![tensorfs::format::ObjectRef { sha256: "6".repeat(64), length: 5 }], row: true, ..File::default() });
     let lock = Lock {
         files: BTreeMap::from(['1', '2', '3', '4', '5'].map(file)), assets: BTreeMap::from([(BOX.into(), asset)]),
         runs: vec![RunFile { id: "row-1".into(), run_id: Some(run_id()), run: 4, function: "painter/image".into(), output: "image".into(), sha256: sha('1') }],
-        reserved: BTreeMap::from([("painter".into(), vec!["glow".into()])]), makes: BTreeMap::from([("painter/image".into(), "image".into())]), releases: BTreeMap::from([("painter@1 hub".into(), "digest".into())]), ..Lock::default()
+        reserved: BTreeMap::from([("painter".into(), vec!["glow".into()])]), makes: BTreeMap::from([("painter/image".into(), "image".into())]), releases: BTreeMap::from([("painter@1 hub".into(), "digest".into())]), workflows: BTreeMap::from([("painter".into(), api::workflow::Workflows { ordinary: BTreeMap::from([("image".into(), "image".into())]), flows: vec![], files: vec!["first_frame".into()], slots: BTreeMap::new() })]), ..Lock::default()
     };
-    let card = Card { x: 1.0, y: 2.0, w: Some(3.0), attached_to: Some("pier".into()), collapsed: true };
+    let card = Card { x: 1.0, y: 2.0, w: Some(3.0), collapsed: true };
     let written = Written { head: vec![("defaults".into(), json!({"image": {"tone-1": "warm"}}))], boxes: boxes() };
     let undone = json!({"at_ms": 5, "by": By { via: "page".into(), client: Some("tab".into()) }, "except": ["pier"]});
     let op = |id: u64, changes: Value, undone: Option<Value>| db::OpRow {
@@ -201,6 +215,8 @@ enum Way {
 struct Visit {
     way: Way,
     at: Option<usize>,
+    /// At each place in one go.
+    all: bool,
     seen: Vec<String>,
     /// Where something new is, and how often.
     found: BTreeMap<String, usize>,
@@ -228,7 +244,7 @@ impl Visit {
     /// Whether this is the place.
     fn here(&mut self, place: &str) -> bool {
         self.seen.push(place.to_owned());
-        self.at == Some(self.seen.len() - 1)
+        self.all || self.at == Some(self.seen.len() - 1)
     }
 
     fn object(&mut self, map: &mut Map<String, Value>, place: &str) {
@@ -238,7 +254,7 @@ impl Visit {
         let named = names(map);
         if !named && self.way == Way::Field && self.here(place) {
             map.insert(NEW.into(), json!({"kept": true}));
-            return;
+            if !self.all { return; }
         }
         for (key, value) in map.iter_mut().filter(|(key, _)| *key != NEW) {
             self.value(value, &format!("{place}.{}", step(key)));
@@ -279,7 +295,7 @@ impl Visit {
         if !list && !named && self.way == Way::Field && self.here(place) {
             let new = doc.put_object(object, NEW, ObjType::Map).unwrap();
             doc.put(&new, "kept", true).unwrap();
-            return;
+            if !self.all { return; }
         }
         for key in keys {
             let at = match &key { automerge::Prop::Seq(_) => format!("{place}[]"), automerge::Prop::Map(key) if key == NEW => continue, automerge::Prop::Map(key) => format!("{place}.{}", step(key)) };
@@ -309,7 +325,7 @@ impl Visit {
                     if table == "meta" && list("SELECT value FROM meta WHERE key IN ('rows_at', 'conflicts')").contains(&was) { continue }
                     let mut text = was.clone();
                     self.text(&mut text, &format!("{table}.{column}"));
-                    if text != was && self.at.is_some() {
+                    if text != was && (self.all || self.at.is_some()) {
                         conn.execute(&format!("UPDATE {table} SET {column} = ?1 WHERE CAST({column} AS TEXT) = ?2"), [&text, &was]).unwrap();
                     }
                 }
@@ -318,10 +334,9 @@ impl Visit {
         let mut doc = db::document(&conn, &at).unwrap().doc;
         self.document(&mut doc, &ROOT, "document");
         // The rows stand at the document they were made of.
-        if self.at.is_some() && doc.pending_ops() > 0 {
+        if (self.all || self.at.is_some()) && doc.pending_ops() > 0 {
             doc.commit();
-            let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
-            conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
+            db::set_document(&conn, &mut doc);
             conn.execute("DELETE FROM meta WHERE key = 'rows_at'", []).unwrap();
         }
         self
@@ -329,14 +344,28 @@ impl Visit {
 }
 
 fn visit(way: Way, at: Option<usize>, dir: &Path) -> Visit {
-    Visit { way, at, seen: vec![], found: BTreeMap::new() }.project(dir)
+    Visit { way, at, all: false, seen: vec![], found: BTreeMap::new() }.project(dir)
+}
+
+/// A field that no Cozy knows in each object of the project in `dir`.
+pub(super) fn new_everywhere(dir: &Path) {
+    drop(Visit { way: Way::Field, at: None, all: true, seen: vec![], found: BTreeMap::new() }.project(dir));
 }
 
 /// The project in `dir`, opened as a person's is, and each record of it changed as the edits of one are.
 async fn opened_and_saved(way: Way, root: &Path, dir: &Path) -> Result<(), String> {
     let api = build_test_api(root);
+    let done = saved_in(&api, way, dir).await;
+    // Ended for good, as each holds 10 MB and there are over a thousand places.
+    api.down().await.map_err(|error| format!("Calcifer doesn't end: {}", error.message))?;
+    api.machines.close();
+    api.calcifer.close();
+    done
+}
+
+async fn saved_in(api: &std::sync::Arc<crate::api::Api>, way: Way, dir: &Path) -> Result<(), String> {
     let said = |what: &str, error: api::error::Error| format!("{what}: {}", error.message);
-    let project = api.projects.open(&api, dir).map_err(|error| said("not opened", error))?;
+    let project = api.projects.open(api, dir).map_err(|error| said("not opened", error))?;
     let folder = &project.folder;
     super::format::Doc::load(folder).map_err(|error| said("its boxes aren't read", error))?;
     let failed = |error| said("not saved", error);
@@ -362,7 +391,7 @@ async fn opened_and_saved(way: Way, root: &Path, dir: &Path) -> Result<(), Strin
     folder.update_lock(|lock| {
         for held in lock.assets.values_mut() {
             held.numbered += 1;
-            held.versions.iter_mut().chain(&mut held.discarded).for_each(|version| version.execution_ms += 1);
+            held.versions.iter_mut().chain(&mut held.discarded).chain(&mut held.films).for_each(|version| version.execution_ms += 1);
         }
         lock.files.values_mut().for_each(|file| file.length += 1);
         lock.runs.insert(0, RunFile { id: "row-0".into(), ..lock.runs[0].clone() });
@@ -451,8 +480,7 @@ pub(super) fn unreadable(dir: &Path, of: &str, take: &str) {
     doc.put(&shape, "in", "another shape").unwrap();
     doc.put(&shape, "uses", sha('2')).unwrap();
     doc.commit();
-    let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
-    conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
+    db::set_document(&conn, &mut doc);
 }
 
 /// A version that this Cozy can't read is said on its box, and neither a save nor a rename takes it from the project.
@@ -468,7 +496,7 @@ async fn a_version_this_cozy_cant_read_stays_with_its_box() {
     let project = api.projects.open(&api, &dir).unwrap();
     let doc = super::format::Doc::load(&project.folder).unwrap();
     assert!(doc.warnings.iter().any(|said| said.name.as_deref() == Some(BOX) && said.message.contains("a take that this Cozy can't read")), "{:?}", doc.warnings);
-    assert_eq!(project.folder.lock().unwrap().asset(BOX).unwrap().on_record().map(|version| version.number).collect::<Vec<_>>(), [2, FILMS + 1]);
+    assert_eq!(project.folder.lock().unwrap().asset(BOX).unwrap().on_record().map(|version| version.number).collect::<Vec<_>>(), [2, FILMS + 1, FILMS + 2]);
     project.folder.update_lock(|lock| lock.asset_mut(BOX, "image").discarded[0].execution_ms += 1).unwrap();
     super::renamed_under(&project, &project.id, api::calcifer::project::Rename { from: BOX.into(), to: "beacon".into() }, false).map_err(|error| error.0).unwrap();
     assert_eq!(in_the_document(&dir)["take-1"], was);
@@ -498,6 +526,63 @@ async fn the_rows_another_cozy_wrote_arent_taken_for_the_document() {
     project.folder.update_lock(|lock| drop(lock.makes.insert("painter/film".into(), "video".into()))).unwrap();
     let facts: i64 = Connection::open(&at).unwrap().query_row("SELECT COUNT(*) FROM facts WHERE kind = 'newer'", [], |row| row.get(0)).unwrap();
     assert_eq!(facts, 1, "a kind of fact this Cozy doesn't write isn't its to delete");
+}
+
+/// Our project, its rows written by another build that reads the same in a document, but lacking something of it.
+fn of_another_build(temp: &Path) -> (Arc<crate::api::Api>, Arc<super::Project>, std::path::PathBuf) {
+    opened(temp, |dir| {
+        let conn = Connection::open(dir.join(db::DB)).unwrap();
+        conn.execute("UPDATE versions SET record = json_remove(record, '$.routed')", []).unwrap();
+        conn.execute("UPDATE meta SET value = json_set(value, '$.by', substr(json_extract(value, '$.by'), 1, 17) || 'another build') WHERE key = 'rows_at'", []).unwrap();
+    })
+}
+
+/// Another build's rows are read as they are if it reads the same in a document (cl-1915). Should they lack something of the document all the
+/// same, nothing written loses it: that begins from the document, be it an edit or a take that lands. What the walk notes needs none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rows_of_a_build_that_reads_the_same_serve_a_look_and_no_save() {
+    for lands in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (_api, project, dir) = of_another_build(temp.path());
+        let by = || record(&dir, "SELECT value FROM meta WHERE key = 'rows_at'")["by"].as_str().unwrap().to_owned();
+        let routed = || project.folder.lock().unwrap().asset(BOX).unwrap().versions[0].routed.is_some();
+        assert!(!routed() && by().ends_with("another build"));
+        project.folder.update_walk(|walk| walk.walk.asked.clear()).unwrap();
+        assert!(!routed() && by().ends_with("another build"), "it isn't read for that");
+        match lands {
+            true => project.folder.update_lock(|lock| lock.asset_mut(BOX, "image").versions.push(version(5))).unwrap(),
+            false => drop(project.folder.edit(|written| written.set("cut", &Map::from_iter([("fps".into(), json!(25))]))).unwrap()),
+        }
+        assert!(routed() && by().ends_with(api::commit()));
+        assert_eq!(record(&dir, "SELECT record FROM versions WHERE number = 1")["routed"]["tool"], "painter/image");
+        assert_eq!(in_the_document(&dir)["take-1"]["routed"]["tool"], "painter/image");
+        assert_eq!(in_the_document(&dir).get("take-5").is_some(), lands);
+        assert!(project.folder.integrity().unwrap().is_empty());
+    }
+}
+
+/// A note of the walk's that began on another build's rows, and ends once the project is read from its document, leaves it read from that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_of_the_walk_puts_no_borrowed_rows_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_api, project, _dir) = of_another_build(temp.path());
+    let routed = || project.folder.lock().unwrap().asset(BOX).unwrap().versions[0].routed.is_some();
+    let ((began, begun), (go, wait)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let folder = &project.folder;
+    std::thread::scope(|scope| {
+        let note = scope.spawn(move || folder.update_walk(|walk| {
+            began.send(()).unwrap();
+            wait.recv().unwrap();
+            walk.walk.asked.clear();
+        }));
+        begun.recv().unwrap();
+        assert!(!routed());
+        folder.document().unwrap();
+        assert!(routed());
+        go.send(()).unwrap();
+        note.join().unwrap().unwrap();
+    });
+    assert!(routed() && folder.walk_now().unwrap().walk.asked.is_empty());
 }
 
 /// What a person sends is another thing: a field with a slip in its name is said, and nothing is written.
@@ -598,8 +683,7 @@ async fn a_take_is_read_alike_before_and_after_a_save() {
         let held = ["assets", "box-1", "versions", "take-1"].iter().fold(ROOT, |held, key| doc.get(&held, *key).unwrap().unwrap().1);
         doc.put(&held, "seed", "a word").unwrap();
         doc.commit();
-        let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
-        conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
+        db::set_document(&conn, &mut doc);
     });
     let folder = &project.folder;
     let takes = || {
@@ -609,7 +693,7 @@ async fn a_take_is_read_alike_before_and_after_a_save() {
         (held.on_record().map(|take| take.id.clone()).collect::<Vec<_>>(), held.unread.iter().map(|take| take.id.clone()).collect::<Vec<_>>())
     };
     let first = takes();
-    assert_eq!(first, (vec!["take-2".to_owned(), film().id], vec!["take-1".to_owned()]));
+    assert_eq!(first, (vec!["take-2".to_owned(), film().id, upscale().id], vec!["take-1".to_owned()]));
     folder.edit(|written| written.set("cut", &Map::from_iter([("fps".into(), json!(25))])).map(drop)).unwrap();
     folder.update_lock(|lock| lock.asset_mut(BOX, "image").discarded[0].execution_ms += 1).unwrap();
     assert_eq!(takes(), first);

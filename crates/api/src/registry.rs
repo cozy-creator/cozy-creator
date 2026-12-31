@@ -1,7 +1,7 @@
 //! Engine package registry types (`cr-426`, `GET /v1/packages`) and the single
-//! `cozy.describe/1` document parser shared across `api`, `engine`, `cozy-runtime`, and Calcifer.
+//! `cozy.describe/1` document parser shared across `api`, `runtime`, `gpu-worker`, and Calcifer.
 //!
-//! Every built-in package described by `cozy __cozy_runtime --describe` and every installed
+//! Every built-in package described by `cozy __gpu_worker --describe` and every installed
 //! `.wasm` package shares one uniform [`Entry`] shape carrying its source digest and verified
 //! `cozy.package/1` interface (including each registered `#[entrypoint]`'s 16-hex `schema_hash`).
 
@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::{interface::Interface, names::ROOT};
 
-/// Format identifier emitted by `cozy __cozy_runtime --describe`.
+/// Format identifier emitted by `cozy __gpu_worker --describe`.
 pub const DESCRIBE_FORMAT: &str = "cozy.describe/1";
 
 /// Normalize a package identifier (`flux.3-klein`, `_/flux.3-klein`, `_/flux.3-klein@0.1.0`)
@@ -49,7 +49,7 @@ pub fn normalize_schema_hash(raw: &str) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
-    /// Built-in package served by the runtime binary (`cozy __cozy_runtime`), stamped with that
+    /// Built-in package served by the runtime binary (`cozy __gpu_worker`), stamped with that
     /// binary's SHA-256 digest (`sha256:<64 hex>`).
     Builtin { digest: String },
     /// Installed `.wasm` package, stamped with its module's SHA-256 digest (`sha256:<64 hex>`).
@@ -191,7 +191,7 @@ impl Registry {
         Self { packages }
     }
 
-    /// Parse a `cozy.describe/1` JSON document produced by `cozy __cozy_runtime --describe` into
+    /// Parse a `cozy.describe/1` JSON document produced by `cozy __gpu_worker --describe` into
     /// a deterministically sorted [`Registry`], stamping every entry with
     /// `Source::Builtin { digest: runtime_digest }`.
     ///

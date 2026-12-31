@@ -44,7 +44,7 @@ pub(crate) fn on_rc(version: &str) -> bool {
 /// The open RC: the minor after this cozy's release (`0.25.0` → `0.26.0`), or a dev version's own (`0.26.0-dev` → `0.26.0`,
 /// cl-976); RCs are minor bumps.
 pub(crate) fn open() -> String {
-    let release = ::api::RELEASE;
+    let release = ::api::release();
     let mut parts = release.split(['.', '-']);
     let major = parts.next().unwrap_or("0");
     let minor: u64 = parts.next().and_then(|minor| minor.parse().ok()).unwrap_or(0);
@@ -240,9 +240,9 @@ pub(crate) async fn held_cozy(rc: &str, build: &Build, url: &str) -> Result<DevB
     Ok(held)
 }
 
-/// Whether the machine fetches the RC's builds itself; an older one gets them from here.
+/// Whether the machine gets no build of the RC from here: it fetches them itself, or takes none.
 pub(crate) fn fetches(node: &v1::NodeStatus) -> bool {
-    node.has_capability(v1::node_cap::RC_BUILDS_V1)
+    node.has_capability(v1::node_cap::RC_BUILDS_V1) || node.has_capability(v1::node_cap::FIXED_BUILD)
 }
 
 /// The RC's `cozy` for the machine of `frame` held here (`held_cozy`), unless it fetches it itself or the RC builds none for it.
@@ -502,6 +502,9 @@ impl Machines {
     pub(crate) async fn follow_rc(self: &Arc<Self>, name: &str) -> Option<Run> {
         let row = self.follows(name)?;
         let frame = self.frame(name).filter(|frame| frame.node.phase == v1::NodePhase::Ready && frame.update.is_none())?;
+        if frame.node.has_capability(v1::node_cap::FIXED_BUILD) {
+            return None;
+        }
         if !on_rc(&frame.node.version) {
             return self.bootstrap_rc(name, &frame).await.update();
         }
@@ -701,6 +704,8 @@ mod tests {
             .env(RC_TEST_ROOT_ENV, root.path())
             .env("HOME", &home_dir)
             .env("USERPROFILE", &home_dir)
+            // As Calcifer's own threads have (`serve`).
+            .env("RUST_MIN_STACK", (32 << 20).to_string())
             .output()
             .unwrap();
         assert!(

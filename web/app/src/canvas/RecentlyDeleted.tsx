@@ -6,7 +6,7 @@ import { useAskedImage } from "../app/media"
 import { leftWords, span } from "../panels/format"
 import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
-import { say } from "../ui/notes"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
 import "./RecentlyDeleted.css"
@@ -77,7 +77,7 @@ export function RecentlyDeleted() {
     try {
       await go()
     } catch (error) {
-      say(what, error, { project: project ?? undefined })
+      here(what, error, { project: project ?? undefined })
     }
   }
   const settle = async () => {
@@ -88,7 +88,7 @@ export function RecentlyDeleted() {
   const restore = async (item: DeletedItem) => {
     await act(`Couldn't bring back ${called(item)}`, async () => {
       const back = await client.restoreDeleted(project!, item.id, { edit: crypto.randomUUID(), action: crypto.randomUUID() })
-      if (back.was) say(`${back.was} is back as ${back.name}, as there's another ${back.was} now.`, undefined, { project: project ?? undefined })
+      if (back.was) here(`${back.was} is back as ${back.name}, as there's another ${back.was} now.`, undefined, { project: project ?? undefined })
     })
     await settle()
   }
@@ -138,7 +138,7 @@ export function RecentlyDeleted() {
               </div>
             )}
             {failed && <p>Couldn't read what was deleted.</p>}
-            {!failed && items && !items.length && <p>Nothing. What you delete waits here before it's gone for good.</p>}
+            {!failed && items && !items.length && <p>Nothing. A box you delete stays here for 3 hours, a take until you delete it here.</p>}
             {items?.map((item) => (
               <div className="gone-item" key={item.id}>
                 <div className="gone-picture">
@@ -147,7 +147,7 @@ export function RecentlyDeleted() {
                 <div className="gone-what">
                   <b title={called(item)}>{called(item)}</b>
                   <span>
-                    {[item.take === undefined || item.take === null ? item.takes > 1 && `${item.takes} takes` : false, since(Date.now() - item.at_ms), item.gone_ms ? leftWords((item.gone_ms - Date.now()) / 1000) : false].filter(Boolean).join(" · ")}
+                    {[item.take === undefined || item.take === null ? item.takes > 1 && `${item.takes} takes` : false, since(Date.now() - item.at_ms), item.gone_ms ? leftWords((item.gone_ms - Date.now()) / 1000) : "stays until you delete it here"].filter(Boolean).join(" · ")}
                   </span>
                 </div>
                 <button type="button" className="gone-back" disabled={busy} aria-label={`Bring back ${called(item)}`} onClick={() => restore(item)}>

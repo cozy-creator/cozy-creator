@@ -7,7 +7,10 @@ import { tabShown, useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 import { cutStyle, onlyHere } from "../pageFiles"
 
-const STRIP_FRAMES = 8
+/** The one row of a video's frames there is, wherever they're drawn small, whatever its length and the zoom: another would have to be made first,
+ *  and its place be empty meanwhile. Calcifer makes it as the file lands (`ROW` in `thumbs.rs`). */
+export const ROW_FRAMES = 16
+export const ROW_WIDTH = 256
 /** How long the pointer rests on a video before its preview plays: one passing over on its way somewhere starts nothing. */
 const PREVIEW_AFTER_MS = 250
 
@@ -16,8 +19,6 @@ const arrived = new Set<string>()
 
 /** What an open box draws of a sound: as wide as Calcifer draws one. */
 const FULL = 2048
-/** A video's frames each, wherever a strip is drawn at rest: a box's hover, a clip. */
-const STRIP_WIDTH = 256
 
 const mediaKey = (project: string | null, key: string) => `${project ?? ""}\0${key}`
 
@@ -73,13 +74,13 @@ function KeptThumb({ sha256, cardWidth, strip, wave, exact, className, style, fr
   const store = useCanvasStore()
   const [loaded, setLoaded] = useState<string>()
   const projectId = store.projectId
-  const width = exact ? cardWidth : strip ? STRIP_WIDTH : undefined
+  const width = exact ? cardWidth : strip ? ROW_WIDTH : undefined
   const drawn = mediaKey(projectId, `${sha256}:${width ?? "picture"}`)
   const path = projectId ? client.thumb(projectId, sha256, width, strip, wave) : undefined
   const image = useAskedImage(projectId, sha256, path, () => store.active && store.projectId === projectId)
   // A strip that can't be made leaves the poster under it as it was.
   if (image.failed) return strip || wave ? null : <span className="media-note">No preview</span>
-  const waiting = pulse && loaded !== image.src ? <span className="thumb-wait" /> : null
+  const waiting = pulse && (!image.src || loaded !== image.src) ? <span className="thumb-wait" /> : null
   if (!image.src) return waiting
   return (
     <>
@@ -267,8 +268,8 @@ export function WalkedFrames({ sha256, cardWidth, at }: { sha256: string; cardWi
     <Thumb
       sha256={sha256}
       cardWidth={cardWidth}
-      strip={STRIP_FRAMES}
-      frame={Math.min(STRIP_FRAMES - 1, Math.floor(at * STRIP_FRAMES))}
+      strip={ROW_FRAMES}
+      frame={Math.min(ROW_FRAMES - 1, Math.floor(at * ROW_FRAMES))}
       className="strip"
     />
   )

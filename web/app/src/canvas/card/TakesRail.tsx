@@ -1,22 +1,26 @@
-import { type CSSProperties, useState } from "react"
+import { UpscaleSign } from "./UpscaleSign"
+import { type CSSProperties, type MouseEvent, useEffect, useRef } from "react"
+import { saveTakesShut } from "../../app/view"
 import type { MainFile, Tool } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
 import { AUTO_TOOL_LABEL, isAutoTool } from "../autoRoute"
 import type { CarriedFile } from "../CanvasStore"
+import { isFramed } from "../cardViewModel"
 import { useCanvasStore, useDraftTakes } from "../context"
 import { fieldsOf, mainText } from "../controls"
 import { useDragScroll } from "../dragScroll"
 import type { DraftTake } from "../draftTakes"
+import { useHasRoom } from "../FocusColumn"
 import { onlyHere } from "../pageFiles"
 import { shortFailureSummary } from "../FailedTakePanel"
 import { downloadable, Preview, Thumb, usePreview } from "../Media"
 import { caretToEnd } from "../MentionText"
 import { activeTakeOf, makingShape, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
 import type { NodeRecord } from "../state"
-import { canDraftNewTake, projectNodeTakes } from "../takeOrder"
+import { projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
-import { rowsIn, took } from "../text"
+import { chipWords, clock, rowsIn, took, withMentions } from "../text"
 
 type Version = NonNullable<NonNullable<NodeRecord["asset"]>["prefixes"]>[number]
 
@@ -98,15 +102,18 @@ function draftPromptSummary(
         })
         .find(Boolean) ?? ""
     : ""
-  return truncatePromptPreview(rawMainPrompt || fallbackBeatPrompt, 54)
+  const words = withMentions(rawMainPrompt || fallbackBeatPrompt).map((part) => (part.mention ? chipWords(part.text.slice(1, -1), fields) : part.text)).join("")
+  return truncatePromptPreview(words, 54)
 }
 
-/** Collapse the rail without unmounting its queue, changing the selected take or moving a viewer. */
-function RailToggle() {
-  const [open, setOpen] = useState(true)
+/** Folds the takes away, of every box, without unmounting their queue or changing the selected take. */
+function RailToggle({ framed }: { framed: boolean }) {
+  const store = useCanvasStore()
+  const open = !useSignal(store.takesShut)
+  const room = useHasRoom(open)
   const label = open ? "Collapse takes" : "Expand takes"
-  return <button type="button" className="takes-toggle canvas-control" title={label} aria-label={label}
-    aria-expanded={open} onClick={() => setOpen(value => !value)}>
+  return <button type="button" className={`${framed ? "tb " : ""}takes-toggle canvas-control`} title={label} aria-label={label}
+    aria-expanded={open} data-room={room || undefined} onClick={() => { saveTakesShut(open); store.takesShut.set(open) }}>
     <Icon name={open ? "forward" : "back"} />
   </button>
 }
@@ -134,8 +141,13 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
   const shown = look ? (view.ui.characterDraft ? null : shownOf(view)) : onWords || watch ? null : shownOf(view)
   const viewedFailed = onWords || watch ? null : viewedFailedVersion(view)
   const { drafts, activeDraftId } = useDraftTakes(name)
-  const { items, hasTakes } = projectNodeTakes(view, look ? [] : drafts, drafts.length)
-  const canDraft = newTake !== undefined || canDraftNewTake(asset)
+  const { items, hasTakes } = projectNodeTakes(view, look ? [] : drafts)
+  const canDraft = newTake !== undefined || store.startsTakes(name)
+  // Opened on a take far down its row, that take is in sight.
+  const rail = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    rail.current?.querySelector(".take.on")?.scrollIntoView({ block: "nearest" })
+  }, [view.id, hasTakes])
   if (!hasTakes) return null
   const isImage = asset.kind === "image"
   const isVideo = asset.kind === "video"
@@ -166,6 +178,12 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
     store.pickTake(name, number)
     if (watch) store.clearWatch(name)
   }
+  const framed = isFramed(asset)
+  const menuOf = (event: MouseEvent, number: number) => {
+    event.preventDefault()
+    event.stopPropagation()
+    store.menu.set({ name, x: event.clientX, y: event.clientY, number })
+  }
   const selectDraft = (draftId: string) => {
     if (Boolean(onWords) && !watch && activeDraftId === draftId) {
       focusPromptEditor(name)
@@ -176,9 +194,10 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
   const rowEntryClass = `${hasMediaRail ? "media-version-entry" : ""} ${isImage ? "image-version-entry" : ""}`.trim()
   return (
     <>
-    <RailToggle />
-    <div aria-label="Takes" ref={list} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
-      <div className="takes canvas-control">
+    <RailToggle framed={framed} />
+    {/* What's right-clicked here is a tile, never the take in view: one without a menu has none. */}
+    <div aria-label="Takes" ref={list} onContextMenu={framed ? (event) => { event.preventDefault(); event.stopPropagation() } : undefined} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
+      <div ref={rail} className="takes canvas-control">
         {canDraft && (
           <button
             type="button"
@@ -186,7 +205,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
             data-new-take-btn="true"
             aria-label="New Take"
             title="Create a new draft take copying the newest take"
-            onClick={() => newTake ? newTake() : void store.newDraftTake(name)}
+            onClick={() => newTake ? newTake() : store.startTake(name)}
           >
             <Icon name="plus" />
             <span>New Take</span>
@@ -346,6 +365,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                   data-failed="true"
                   style={hasMediaRail ? (comingTile ?? tileOf(defaultMediaRatio)) : undefined}
                   onClick={() => pick(version.number)}
+                  onContextMenu={framed ? (event) => menuOf(event, version.number) : undefined}
                 >
                   <span className="take-failed-body">
                     <span className="take-failed-head">
@@ -381,17 +401,18 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                 onClick={() => pick(version.number)}
                 onDoubleClick={() => store.toggleApproved(name, version.number)}
                 onContextMenu={(event) => {
-                  if (!version.main || !downloadable(version.main)) return
-                  event.preventDefault()
-                  event.stopPropagation()
-                  store.menu.set({ name, x: event.clientX, y: event.clientY, number: version.number })
+                  if (!framed && (!version.main || !downloadable(version.main))) return
+                  menuOf(event, version.number)
                 }}
               >
                 {version.main && !version.main.absent ? (
                   <TakeThumb main={version.main} width={width} />
                 ) : null}
+                {/* Cuts of one film often begin alike: their lengths tell them apart. */}
+                {asset.timeline && version.main?.duration_ms ? <span className="tl-lasts">{clock(version.main.duration_ms)}</span> : null}
                 {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
               </button>
+              <UpscaleSign name={name} take={version} />
               <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
                 <Icon name="trash" />
               </button>

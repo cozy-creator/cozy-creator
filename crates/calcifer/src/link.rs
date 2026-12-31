@@ -2,7 +2,7 @@
 //! - Remote machines use [`crate::compute_machine::RemoteMachine`] (pinned-TLS HTTP/2 control +
 //!   HTTP/1.1 bulk lanes via `machine_client`).
 //! - In-process local machines use [`crate::compute_machine::InProcessMachine`] directly against
-//!   `engine::in_process::InProcessMachine`.
+//!   `cozy_runtime::in_process::InProcessMachine`.
 use std::{
     path::Path,
     pin::Pin,
@@ -127,7 +127,7 @@ impl Link {
     }
 
     /// An in-process `Link` backed directly by a local engine instance.
-    pub(crate) fn in_process(machine: engine::in_process::InProcessMachine) -> Self {
+    pub(crate) fn in_process(machine: cozy_runtime::in_process::InProcessMachine) -> Self {
         Self::from_machine(Arc::new(InProcessMachine::new(machine)))
     }
 
@@ -140,6 +140,16 @@ impl Link {
         scope: Option<crate::project::vault::ProjectWorkerScope>,
     ) -> Self {
         Self { machine: self.machine.with_project_scope(scope) }
+    }
+
+    /// The link for work of a project, with what it opens its files with on a machine that keeps them.
+    pub(crate) fn with_store(&self, store: crate::hosted::Store) -> Self {
+        Self { machine: self.machine.with_store(store) }
+    }
+
+    /// This link to a rental, which has to stay the same machine if it's one that does.
+    pub(crate) fn rented(&self, rented: crate::hosted::Rented) -> Self {
+        Self { machine: self.machine.rented(rented) }
     }
 
     /// Ends this connection and every copy of it: no call goes out, and its streams end. Answers a last one, signed with the same key.

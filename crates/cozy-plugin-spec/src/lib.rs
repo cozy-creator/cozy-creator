@@ -42,7 +42,7 @@ pub use crate::spec::{
     FieldWire, GoesOnSpec, InputFieldSpec, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec,
     NativeSystemPrompt, NativeUserFormat, PACKAGE_FORMAT, PromptingSpec,
     QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind,
-    SlotSpec, ToolDeclSpec, ToolRole, WeightsOutputSpec, entrypoint_spec,
+    SlotSpec, ToolDeclSpec, ToolRole, WeightsOutputSpec, WorkflowSpec, entrypoint_spec,
 };
 pub use crate::traits::{
     __private, FlattenInputs, InputFieldSchema, ModelChoice, ModelInputs, RuntimeFieldSpec,

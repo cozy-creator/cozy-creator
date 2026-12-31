@@ -12,26 +12,14 @@ use api::{
     calcifer::StagedInput,
     config::Origin,
     error::{Error, Kind},
-    hub::types::{WasmArtifact, release_digest},
+    hub::{cards, release::{Checked, Release}},
     ids::Digest,
 };
 use base64::Engine as _;
 use platform::{durable, paths::Home};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::api::Api;
-
-/// A machine's install card for a release (matches Engine's `published::Card`, its `release.json`).
-#[derive(Serialize, Deserialize)]
-struct Card {
-    interface: Value,
-    #[serde(default)]
-    digest: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    wasm: Option<WasmArtifact>,
-}
 
 /// The maximum `.wasm` size held locally (32 MiB).
 const MAX_WASM_BYTES: u64 = 32 * 1024 * 1024;
@@ -82,6 +70,13 @@ fn file(api: &Api, hub: &str, package: &str, release: &str) -> PathBuf {
     dir(api, hub, package).join(format!("{}.json", release.replace(['/', '\\'], "_")))
 }
 
+/// The release kept at `path`, if it's what its digest says.
+fn read(path: &std::path::Path) -> Option<(Release, Checked)> {
+    let release: Release = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let checked = release.check("").ok()?;
+    Some((release, checked))
+}
+
 /// The releases of `package` this computer holds.
 pub(crate) fn releases(api: &Api, hub: &str, package: &str) -> Vec<String> {
     let kept = fs::read_dir(dir(api, hub, package))
@@ -89,6 +84,7 @@ pub(crate) fn releases(api: &Api, hub: &str, package: &str) -> Vec<String> {
         .flatten()
         .flatten();
     kept.filter_map(|entry| {
+        read(&entry.path())?;
         Some(
             std::path::Path::new(&entry.file_name())
                 .file_stem()?
@@ -107,7 +103,7 @@ pub(crate) fn keep_behind(api: &Arc<Api>, hub: &str, package: &str, release: &st
         return;
     }
     let path = file(api, hub, package, release);
-    if path.is_file() || !ASKED.lock().expect("asked lock").insert(path) {
+    if read(&path).is_some() || !ASKED.lock().expect("asked lock").insert(path) {
         return;
     }
     let (api, hub, package, release) = (
@@ -123,7 +119,8 @@ pub(crate) fn keep_behind(api: &Arc<Api>, hub: &str, package: &str, release: &st
     });
 }
 
-async fn keep(api: &Arc<Api>, hub: &str, package: &str, release: &str) -> Result<(), Error> {
+/// Takes `release` of `package` from its Hub, checked, and holds it here with its module.
+pub(crate) async fn keep(api: &Arc<Api>, hub: &str, package: &str, release: &str) -> Result<(Release, Checked), Error> {
     let (org, name) = package
         .split_once('/')
         .ok_or_else(|| Error::new(Kind::Usage, "package_ref_invalid", package.to_owned()))?;
@@ -134,72 +131,47 @@ async fn keep(api: &Arc<Api>, hub: &str, package: &str, release: &str) -> Result
         .get_package_download_plan(org, name, release, Some(std::env::consts::ARCH))
         .await
         .map_err(|e| e.refusal(|| "cozy login <email>".into()))?;
-    let unread = |what: &str| {
-        Error::new(
-            Kind::Unavailable,
-            "release_plan_invalid",
-            format!("its install plan's {what} doesn't read"),
-        )
-    };
+    let unfit = |why: String| cards::unfit(package, release, &why);
     if plan.release != release {
-        return Err(unread("release"));
+        return Err(unfit(format!("the Hub sent {}", plan.release)));
     }
-    let interface: Value = if let Some(manifest) = plan.manifest.clone().filter(Value::is_object) {
-        manifest
-    } else {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&plan.package_interface.canonical_bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| unread("interface"))?;
-        serde_json::from_str(&bytes).map_err(|_| unread("interface"))?
-    };
-    let wasm = plan.resolved_wasm(&interface);
-    if let Some(ref wasm_art) = wasm {
-        if wasm_art.length <= MAX_WASM_BYTES && !wasm_art.url.trim().is_empty() {
-            let sha = wasm_art
-                .sha256
-                .trim()
-                .trim_start_matches("sha256:")
-                .to_ascii_lowercase();
-            let digest: Digest = format!("sha256:{sha}")
-                .parse()
-                .map_err(|_| unread("wasm digest"))?;
-            if crate::runs::files::held(&digest).is_none() {
-                let roots = match signed_in {
-                    true => hubs
-                        .facts(&Origin::parse(hub)?)
-                        .await
-                        .ok()
-                        .map(|facts| facts.ca().to_vec())
-                        .filter(|der| !der.is_empty())
-                        .map(|der| pem(&der)),
-                    false => None,
-                };
-                if let Err(e) = fetch_blob(&wasm_art.url, &sha, wasm_art.length, roots.as_deref()).await {
-                    tracing::warn!("{package} {release}: module.wasm isn't held here yet: {e}");
-                }
-            }
+    let (taken, url) = plan.taken();
+    let checked = taken.check("").map_err(unfit)?;
+    api::hub::release::of(&checked.interface, package, release).map_err(unfit)?;
+    if let Some(module) = &checked.module {
+        if module.length > MAX_WASM_BYTES {
+            return Err(unfit(format!("its module has {} bytes, more than a package may", module.length)));
+        }
+        if crate::runs::files::held(&digest(&module.sha256)?).is_none() {
+            let roots = match signed_in {
+                true => hubs
+                    .facts(&Origin::parse(hub)?)
+                    .await
+                    .ok()
+                    .map(|facts| facts.ca().to_vec())
+                    .filter(|der| !der.is_empty())
+                    .map(|der| pem(&der)),
+                false => None,
+            };
+            fetch_blob(&url, &module.sha256, module.length, roots.as_deref()).await?;
         }
     }
-    let files = plan.resolved_release_files();
-    let digest = if !files.is_empty() {
-        release_digest(&files)
-    } else {
-        plan.release_digest.unwrap_or_default()
-    };
-    let card = Card {
-        interface,
-        digest,
-        wasm,
-    };
     let path = file(api, hub, package, release);
-    let bytes = serde_json::to_vec(&card).expect("a kept release card serializes");
+    let bytes = serde_json::to_vec(&taken).expect("a kept release serializes");
     durable::private_dir(path.parent().expect("a release's folder"))
         .and_then(|()| durable::replace(&path, &bytes, 0o600))
         .map_err(|e| Error::internal("release_unheld", e.to_string()))?;
     tracing::info!("{package} {release} is held here for any machine");
-    Ok(())
+    Ok((taken, checked))
+}
+
+fn digest(sha256: &str) -> Result<Digest, Error> {
+    format!("sha256:{sha256}").parse().map_err(|e: &str| Error::validation("wasm_sha256_invalid", e.to_owned()))
+}
+
+/// The module this computer holds under `sha256`.
+pub(crate) fn module(sha256: &str) -> Option<PathBuf> {
+    crate::runs::files::held(&digest(sha256).ok()?)
 }
 
 /// Fetch a `.wasm` blob into this computer's store, verified against `expected_sha`.
@@ -222,7 +194,7 @@ async fn fetch_blob(
         return Err(Error::new(
             Kind::Unavailable,
             "release_blob_unfetched",
-            "fetched module.wasm digest does not match install plan",
+            "the fetched module.wasm isn't the one in its release's list of files",
         ));
     }
     tokio::task::spawn_blocking(move || crate::runs::files::hold(&bytes))
@@ -244,34 +216,28 @@ fn pem(der: &[u8]) -> String {
     )
 }
 
-/// `release` of `package` as a machine takes it from here: its card's digest and the files to
-/// stage (the card plus its held `.wasm` module, if any). None when this computer doesn't hold it
-/// whole.
-pub(crate) fn sent(api: &Api, hub: &str, package: &str, release: &str) -> Option<(String, Vec<StagedInput>)> {
-    let bytes = fs::read(file(api, hub, package, release)).ok()?;
-    let card: Card = serde_json::from_slice(&bytes).ok()?;
+/// A Hub's release card as it answers it: `card` with a list of files for its manifest, and the digest of that.
+#[cfg(test)]
+pub(crate) fn answered(mut card: serde_json::Value) -> serde_json::Value {
+    let module = api::hub::release::Module { sha256: format!("{:064x}", 1), length: 128 };
+    let made = Release::own(&card["manifest"], card["manifest"]["module"].is_object().then_some(&module));
+    card["release"]["digest"] = made.check("").unwrap().digest.into();
+    card["manifest"] = serde_json::from_str(&made.manifest).unwrap();
+    card["files"] = serde_json::to_value(&made.files).unwrap();
+    card
+}
+
+/// `release` of `package` as a machine takes it from here: its card's digest, the release's own, and the files to
+/// stage (the card plus its held `.wasm` module, if any). None when this computer doesn't hold it whole.
+pub(crate) fn sent(api: &Api, hub: &str, package: &str, release: &str) -> Option<(String, String, Vec<StagedInput>)> {
+    let (kept, checked) = read(&file(api, hub, package, release))?;
     let mut inputs = vec![];
-    if let Some(ref wasm) = card.wasm {
-        let sha = wasm
-            .sha256
-            .trim()
-            .trim_start_matches("sha256:")
-            .to_ascii_lowercase();
-        let digest: Digest = format!("sha256:{sha}").parse().ok()?;
-        let path = crate::runs::files::held(&digest)?;
-        inputs.push(StagedInput {
-            length: fs::metadata(&path).ok()?.len(),
-            path,
-            digest,
-        });
+    if let Some(wasm) = &checked.module {
+        let path = module(&wasm.sha256)?;
+        inputs.push(StagedInput { length: fs::metadata(&path).ok()?.len(), path, digest: digest(&wasm.sha256).ok()? });
     }
-    let card_bytes = serde_json::to_vec(&card).ok()?;
-    let digest = crate::runs::files::hold(&card_bytes).ok()?;
-    let path = crate::runs::files::held(&digest)?;
-    inputs.push(StagedInput {
-        path,
-        digest,
-        length: card_bytes.len() as u64,
-    });
-    Some((digest.to_string(), inputs))
+    let card = serde_json::to_vec(&kept).ok()?;
+    let held = crate::runs::files::hold(&card).ok()?;
+    inputs.push(StagedInput { path: crate::runs::files::held(&held)?, digest: held, length: card.len() as u64 });
+    Some((held.to_string(), checked.digest, inputs))
 }

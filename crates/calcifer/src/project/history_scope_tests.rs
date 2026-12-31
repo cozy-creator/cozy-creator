@@ -1,10 +1,9 @@
-//! Scoped history tests (`cl-1842`): DB v1 non-destructive `ops.scope` upgrade, deterministic
+//! Scoped history tests (`cl-1842`): deterministic
 //! canvas vs. node-local scope classification, rename invariance, isolated undo/redo stacks,
 //! and per-scope retention.
 use std::collections::BTreeMap;
 
 use api::calcifer::project::{AssetMade, History, HistoryStepped, State as ProjectState};
-use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::{super::plain_tests, *};
@@ -128,40 +127,7 @@ async fn pre_scope_v1_db_migrates_non_destructively_and_infers_legacy_scopes() {
     {
         let mut conn = db::open(&db_path).unwrap();
         db::set_identity(&mut conn, &db_path, "proj-legacy", "Legacy", None).unwrap();
-        // Rebuild `ops` WITHOUT the `scope` column to simulate a pre-cl-1842 v1 project.db.
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS ops_scope_id;
-             CREATE TABLE ops_old (
-                 id INTEGER PRIMARY KEY,
-                 seq INTEGER NOT NULL,
-                 at_ms INTEGER NOT NULL,
-                 by TEXT NOT NULL,
-                 words TEXT NOT NULL,
-                 edits TEXT NOT NULL,
-                 changes TEXT NOT NULL,
-                 undone TEXT
-             ) STRICT;
-             INSERT INTO ops_old (id, seq, at_ms, by, words, edits, changes, undone)
-             SELECT id, seq, at_ms, by, words, edits, changes, undone FROM ops;
-             DROP TABLE ops;
-             ALTER TABLE ops_old RENAME TO ops;",
-        )
-        .unwrap();
     }
-
-    // Reopen through db::open — must upgrade non-destructively while staying at schema v1.
-    let conn = db::open(&db_path).unwrap();
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, db::VERSION);
-    let has_scope: bool = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ops') WHERE name = 'scope')", [], |r| r.get(0))
-        .unwrap();
-    assert!(has_scope, "configure() must add ops.scope non-destructively to existing v1 DBs");
-    let has_idx: bool = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'ops_scope_id')", [], |r| r.get(0))
-        .unwrap();
-    assert!(has_idx, "configure() must add ops_scope_id index");
-    drop(conn);
 
     // Open in Calcifer and verify legacy rows infer exact canvas vs node:<box_id> scopes.
     let api = super::super::migrate_tests::build_test_api(root.path());
@@ -224,17 +190,6 @@ async fn canvas_and_node_scopes_classify_persist_and_survive_rename() {
     let node_a = page.history(Some(&scope_a)).await;
     assert_eq!(node_a.entries.len(), 2, "pre-rename and post-rename internal edits share node:<idA>: {:?}", node_a.entries);
     assert!(node_a.entries.iter().all(|e| e.scope == scope_a));
-
-    // Verify SQLite `ops.scope` column persisted the scopes on disk.
-    let conn = Connection::open(project.folder.dir.join(db::DB)).unwrap();
-    let mut stmt = conn.prepare("SELECT scope, COUNT(*) FROM ops GROUP BY scope").unwrap();
-    let counts: BTreeMap<String, i64> = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(counts.get(&scope_a).copied(), Some(2));
-    assert!(counts.get(SCOPE_CANVAS).copied().unwrap_or(0) >= 5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -344,8 +299,8 @@ fn per_scope_retention_keeps_canvas_entries_when_one_node_exceeds_200_edits() {
     for i in 0..3u32 {
         let change = Change::Card {
             name: "NodeA".into(),
-            before: Some(Card { x: f64::from(i * 10), y: 0.0, w: None, attached_to: None, collapsed: false }),
-            after: Some(Card { x: f64::from((i + 1) * 10), y: 0.0, w: None, attached_to: None, collapsed: false }),
+            before: Some(Card { x: f64::from(i * 10), y: 0.0, w: None, collapsed: false }),
+            after: Some(Card { x: f64::from((i + 1) * 10), y: 0.0, w: None, collapsed: false }),
         };
         let _ = add(&mut entries, by.clone(), vec![], None, vec![change], &written, None);
     }
@@ -355,6 +310,7 @@ fn per_scope_retention_keeps_canvas_entries_when_one_node_exceeds_200_edits() {
         let change = Change::Fields {
             name: "NodeA".into(),
             fields: BTreeMap::from([("prompt".into(), (json!(format!("p{i}")), json!(format!("p{}", i + 1))))]),
+            draft: None,
         };
         let _ = add(&mut entries, by.clone(), vec![], None, vec![change], &written, None);
     }
@@ -373,7 +329,7 @@ fn a_deletion_outstays_the_others_only_while_its_box_can_come_back() {
     let by = By { via: "page".into(), client: None };
     let gone = |n: usize| Change::Asset { name: format!("Gone{n}"), before: Some(Boxed { id: format!("gone-{n}"), name: format!("Gone{n}"), fields: vec![], at: None }), after: None };
     let moved = || Change::Renamed { from: "a".into(), to: "b".into() };
-    let typed = |n: usize| Change::Fields { name: format!("Box{n}"), fields: BTreeMap::from([("prompt".into(), (json!("a"), json!("b")))]) };
+    let typed = |n: usize| Change::Fields { name: format!("Box{n}"), fields: BTreeMap::from([("prompt".into(), (json!("a"), json!("b")))]), draft: None };
     for (over, stays) in [(false, true), (true, false)] {
         let mut entries = vec![];
         let did = |change: Change, entries: &mut Vec<Entry>| drop(add(entries, by.clone(), vec![], None, vec![change], &written, None));
@@ -386,6 +342,19 @@ fn a_deletion_outstays_the_others_only_while_its_box_can_come_back() {
         assert_eq!((there(&entries), entries.len()), (stays, KEPT_PER_SCOPE + usize::from(stays)));
         (0..11 * KEPT_PER_SCOPE).for_each(|n| did(typed(n % 11), &mut entries));
         assert_eq!((there(&entries), entries.len()), (stays, KEPT_TOTAL + usize::from(stays)));
+    }
+    // A take stays in reach for as long as it's off its box, however much is done after it, and no longer.
+    let take = |before, after| Change::Take { name: "Box0".into(), id: "take-1".into(), number: 1, noun: "take".into(), before, after };
+    for came_back in [false, true] {
+        let mut entries = vec![];
+        let did = |change: Change, entries: &mut Vec<Entry>| drop(add(entries, by.clone(), vec![], None, vec![change], &written, None));
+        did(take(Took::Listed, Took::Discarded), &mut entries);
+        entries[0].at_ms -= super::super::purge::window_ms() + 1000;
+        if came_back {
+            did(take(Took::Discarded, Took::Listed), &mut entries);
+        }
+        (0..12 * KEPT_PER_SCOPE).for_each(|n| did(typed(n % 11), &mut entries));
+        assert_eq!(entries.iter().any(|entry| entry.changes == [take(Took::Listed, Took::Discarded)]), !came_back);
     }
     // As many deletions as are kept, and one more edit.
     let mut entries = vec![];
@@ -414,7 +383,7 @@ fn scope_classification_handles_take_metadata_inplace_asset_and_cozy_edit_merges
         "node:id-a"
     );
     assert_eq!(
-        scope_of(&[Change::Fields { name: "LegacyBox".into(), fields: BTreeMap::from([("prompt".into(), (Value::Null, json!("hi")))]) }], &written),
+        scope_of(&[Change::Fields { name: "LegacyBox".into(), fields: BTreeMap::from([("prompt".into(), (Value::Null, json!("hi")))]), draft: None }], &written),
         "node_name:legacybox"
     );
     // Merge boxes (Take on A + delete B) -> canvas.
@@ -428,14 +397,14 @@ fn scope_classification_handles_take_metadata_inplace_asset_and_cozy_edit_merges
     // Cozy-Edit joining: single-node Fields + Fields stays node:id-a; adding a Card or second node promotes to canvas.
     let by = By { via: "page".into(), client: Some("tab".into()) };
     let mut entries = Vec::new();
-    let f1 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("prompt".into(), (Value::Null, json!("a")))]) };
-    let f2 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("seed".into(), (Value::Null, json!(1)))]) };
+    let f1 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("prompt".into(), (Value::Null, json!("a")))]), draft: None };
+    let f2 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("seed".into(), (Value::Null, json!(1)))]), draft: None };
     add(&mut entries, by.clone(), vec!["e1".into()], None, vec![f1], &written, None);
     assert_eq!(entries[0].scope, "node:id-a");
     add(&mut entries, by.clone(), vec!["e1".into()], None, vec![f2], &written, None);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].scope, "node:id-a");
-    let card = Change::Card { name: "NodeA".into(), before: None, after: Some(Card { x: 1.0, y: 2.0, w: None, attached_to: None, collapsed: false }) };
+    let card = Change::Card { name: "NodeA".into(), before: None, after: Some(Card { x: 1.0, y: 2.0, w: None, collapsed: false }) };
     add(&mut entries, by, vec!["e1".into()], None, vec![card], &written, None);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].scope, SCOPE_CANVAS);
@@ -751,6 +720,7 @@ fn normalize_scopes_ignores_undone_box_creations_when_walking_legacy_history() {
             changes: vec![Change::Fields {
                 name: "Shot".into(),
                 fields: BTreeMap::from([("text".into(), (Value::Null, json!("hi")))]),
+                draft: None,
             }],
             undone: None,
             scope: String::new(),

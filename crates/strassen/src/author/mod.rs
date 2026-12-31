@@ -10,7 +10,7 @@
 //!   [`Child`], [`Children`], and [`PermitReleaseGuard`].
 //! - [`tile`]: Declarative ND [`TilePlan`] policies, windows, and accumulation.
 //!
-//! Strictly `#![forbid(unsafe_code)]`, zero `cozy-runtime` / `varena` / `cuda_ffi` exposure.
+//! Strictly `#![forbid(unsafe_code)]`, zero `gpu-worker` / `varena` / `cuda_ffi` exposure.
 
 #![forbid(unsafe_code)]
 

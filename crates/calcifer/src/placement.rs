@@ -1025,7 +1025,7 @@ fn most_urgent(store: &crate::store::Store, machine: &str) -> v1::Priority {
 
 /// Why the built-in `package` won't do `request`, as `function`'s worker would say it once everything is downloaded (cr-760).
 pub(crate) fn request_refused(package: &str, function: &str, attention_kernel: &str, request: &serde_json::Value, files: &[v1::InputFile]) -> Option<v1::Reason> {
-    let message = engine::request_refused(package, function, attention_kernel, request, files)?;
+    let message = cozy_runtime::request_refused(package, function, attention_kernel, request, files)?;
     Some(v1::Reason { code: "invalid_request".into(), message, origin: "request".into(), ..Default::default() })
 }
 
@@ -1207,7 +1207,7 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
         return Err(format!("it isn't working ({})", broken.message));
     }
     // Any version takes work (cl-1069); one on an older minor this computer may move is updated first, and placed once it's done.
-    let own = api::RELEASE;
+    let own = api::release();
     if update
         && !same_minor(&frame.node.version, own)
         && !rc_version()
@@ -1363,10 +1363,16 @@ fn unused(used_ms: i64, now: i64) -> String {
     }
 }
 
-/// The machine of `offers` that can't run a job (`Offer::unable`): this computer's first, else one without a GPU for it, else the one
-/// shortest of room. None: each can.
+/// The machine of `offers` that can't run a job (`Offer::unable`): this computer's first, else the one shortest of room. One that has no GPU
+/// at all only if there's no other: it says nothing of why the one that has one can't. None: each can.
 pub(crate) fn unable(offers: &[Offer]) -> Option<&Offer> {
-    offers.iter().filter(|offer| offer.unable()).min_by_key(|offer| (!offer.machine.is_local(), offer.short_bytes))
+    let bare = |offer: &Offer| offer.no_gpu() && !offer.gpu_unusable();
+    offers.iter().filter(|offer| offer.unable()).min_by_key(|offer| (bare(offer), !offer.machine.is_local(), offer.short_bytes))
+}
+
+/// Whether `code` is a refusal of `cant`: no machine can run it as it is now.
+pub(crate) fn cant_run(code: &str) -> bool {
+    matches!(code, "machine_disk_full" | "machine_no_gpu" | "machine_gpu_unusable" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
 }
 
 /// Why `job`'s prompt can't be rewritten on any of its machines for want of room, though it could be made there: it waits as one whose own

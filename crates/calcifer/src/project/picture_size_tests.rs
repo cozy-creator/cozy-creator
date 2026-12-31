@@ -24,7 +24,7 @@ fn an_edit_is_quoted_by_its_pictures_size() {
         for (machine, card, runs) in [("card", "NVIDIA RTX PRO 4500 Blackwell", vec![before.clone(), ran]), ("updated", "NVIDIA GeForce RTX 4090", vec![before])] {
             rental(&api, machine, 1, None);
             api.machines.stream_test_frame(machine, v1::StatusFrame {
-                node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::RELEASE.into(), ..Default::default() },
+                node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::release().into(), ..Default::default() },
                 gpus: vec![v1::Gpu { name: card.into(), memory_bytes: 32 << 30, ..Default::default() }],
                 serving_gpus: 1,
                 times: Some(vec![v1::Timed { function: "_/ideogram-4-6/generate".into(), runs, ..Default::default() }]),

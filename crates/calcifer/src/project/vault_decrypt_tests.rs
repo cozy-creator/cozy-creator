@@ -1772,6 +1772,159 @@ async fn a_copy_of_an_open_project_has_its_open_files_moved_out() {
     assert_eq!((fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777, fs::read(elsewhere.join("note")).unwrap().as_slice()), (0o755, CLIP));
 }
 
+/// What [`take_down`] had moved within a part and couldn't delete.
+#[cfg(unix)]
+fn leaving_in(part: &FsPath, id: &str) -> BTreeMap<PathBuf, Option<[u8; 32]>> {
+    let view = part.join(format!("{LEAVING}one"));
+    fs::create_dir_all(&view).unwrap();
+    native_project(&view, id);
+    fs::write(view.join("clip.mp4"), CLIP).unwrap();
+    contents(&view)
+}
+
+/// An encrypted project, open, with a part of an earlier change that has no receipt, and what the part's view held.
+#[cfg(unix)]
+fn with_a_part() -> (Replacing, PathBuf, BTreeMap<PathBuf, Option<[u8; 32]>>) {
+    let project = Replacing::new(false);
+    switch_storage(&project.record).unwrap();
+    project.open();
+    finish_conversion(&project.root).unwrap();
+    let part = project.root.join(".cozy-vault-stage-left");
+    fs::create_dir_all(part.join(BACKING)).unwrap();
+    fs::write(part.join(BACKING).join("sealed"), CLIP).unwrap();
+    let held = leaving_in(&part, &project.id);
+    (project, part, held)
+}
+
+/// It goes out in two, each called what it is, also if both are `closed`.
+#[cfg(unix)]
+fn a_part_goes_out_in_two(locks: bool, closed: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (project, part, held) = with_a_part();
+    let mode = |at: &FsPath, mode| fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
+    if closed { for at in [&part.join(format!("{LEAVING}one")), &part] { mode(at, 0o300); } }
+    assert!(status(&project.root).kept.iter().any(|said| said.contains(part.to_str().unwrap()) && said.contains("unencrypted")), "{:?}", status(&project.root).kept);
+    if locks { take_in_before_lock(&project.api, &project.root, &mut Progress::quiet()); }
+    else {
+        project.close();
+        recover_opening(&project.root).unwrap();
+    }
+    if !locks || closed {
+        assert!(project.aside().exists(), "{:?}", status(&project.root).kept);
+        assert!(readable_beside(&project.root).is_some_and(|why| why.message.contains(project.aside().to_str().unwrap())));
+        if closed { mode(&project.aside(), 0o700); }
+        assert!(contents(&project.aside()) == held);
+        if !locks { project.open(); }
+        project.take_in();
+    }
+    let told = status(&project.root).kept;
+    let other = project.root.with_file_name("film-encrypted-copy");
+    assert_eq!(fs::read_dir(&other).unwrap().map(|entry| entry.unwrap().file_name()).collect::<Vec<_>>(), [BACKING], "{told:?}");
+    assert!(project.kept().exists() && contents(&project.kept()) == held && !part.exists() && readable_beside(&project.root).is_none(), "{told:?}");
+}
+
+/// One that can't be moved stays, named as unencrypted, and its project opens.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_that_can_t_go_stays() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() { return; }
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let mode = |at: &FsPath, mode| fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
+    let named = |root: &FsPath, part: &FsPath| status(root).kept.iter().any(|said| said.contains(part.to_str().unwrap()) && said.contains("unencrypted"));
+    let (project, part, held) = with_a_part();
+    let view = part.join(format!("{LEAVING}one"));
+    mode(&view, 0o100);
+    project.close();
+    recover_opening(&project.root).unwrap();
+    assert!(view.exists() && named(&project.root, &part) && !all_encrypted(&project.root), "{:?}", status(&project.root).kept);
+    mode(&view, 0o700);
+    recover_opening(&project.root).unwrap();
+    assert!(!part.exists() && contents(&project.aside()) == held, "{:?}", status(&project.root).kept);
+
+    // Nor does one keep anybody out whose inside can't be read.
+    let (project, part, _) = with_a_part();
+    let runtime = part.join(RUNTIME_DIR);
+    fs::create_dir(&runtime).unwrap();
+    for at in [&runtime, &part.join(BACKING), &part.join(format!("{LEAVING}one"))] { mode(at, 0); }
+    project.close();
+    recover_opening(&project.root).unwrap();
+    assert!(part.exists() && named(&project.root, &part), "{:?}", status(&project.root).kept);
+    for at in [&runtime, &part.join(BACKING), &part.join(format!("{LEAVING}one"))] { mode(at, 0o700); }
+
+    // Nor does one hold up what else is to go in before a lock.
+    let project = Replacing::set_aside(false);
+    let part = project.root.join(".cozy-vault-stage-left");
+    fs::create_dir_all(part.join(BACKING)).unwrap();
+    leaving_in(&part, &project.id);
+    let view = part.join(format!("{LEAVING}one"));
+    mode(&view, 0o100);
+    take_in_before_lock(&project.api, &project.root, &mut Progress::quiet());
+    assert!(!project.aside().exists() && project.original_is_whole(&project.kept()) && view.exists() && named(&project.root, &part), "{:?}", status(&project.root).kept);
+    mode(&view, 0o700);
+
+    // The side of a copy that goes, where it's settled.
+    let project = Replacing::new(true);
+    leaving_in(&project.record.staged, &project.id);
+    fs::write(project.root.join(BACKING).join("more"), CLIP).unwrap();
+    let mut record = project.record.clone();
+    record.source_files = encrypted_files(&project.root).unwrap();
+    save_conversion(&record).unwrap();
+    let copy = Replacing::copied(&project);
+    fs::write(copy.root.join(BACKING).join("more"), "used since").unwrap();
+    let view = copy.record.staged.join(format!("{LEAVING}one"));
+    mode(&view, 0o100);
+    recover_opening(&copy.root).unwrap();
+    assert!(view.exists() && copy.original_is_whole(&copy.root) && !receipt_path(&copy.root).exists() && named(&copy.root, &copy.record.staged), "{:?}", status(&copy.root).kept);
+    mode(&view, 0o700);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_goes_out_in_two_as_its_project_opens() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for closed in [false, true] { a_part_goes_out_in_two(false, closed); }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_goes_out_in_two_before_its_project_locks() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for closed in [false, true] { a_part_goes_out_in_two(true, closed); }
+}
+
+/// The same where a copy is settled: with the side of the change that `stays`, or with the one that goes.
+#[cfg(unix)]
+fn a_side_goes_out_in_two(stays: bool) {
+    let project = Replacing::new(stays);
+    let held = leaving_in(&project.record.staged, &project.id);
+    let copy = Replacing::copied(&project);
+    // Its original came without its keys, or was used since.
+    if stays { fs::remove_file(copy.root.join(KEYBAG_FILE)).unwrap(); } else { fs::write(copy.root.join("clip.mp4"), "edited since").unwrap(); }
+    recover_opening(&copy.root).unwrap();
+    let told = status(&copy.root).kept;
+    assert_eq!(has_keys(&copy.root, &copy.record.key_id), stays, "{told:?}");
+    let left = |at: &FsPath| at.exists() && contents(at).keys().any(|path| path.to_string_lossy().contains(LEAVING));
+    assert!(!left(&copy.root) && !left(&copy.root.with_file_name("film-encrypted-copy")), "{told:?}");
+    let out = copy.root.with_file_name("film-unencrypted-copy");
+    assert!(out.exists() && contents(&out) == held, "{told:?}");
+    assert!(told.iter().any(|said| said.contains(COPIED_OPEN) && said.contains(out.to_str().unwrap())), "{told:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_side_of_a_copy_that_goes_does_so_in_two() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    a_side_goes_out_in_two(false);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_side_of_a_copy_that_stays_leaves_out_what_was_going() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    a_side_goes_out_in_two(true);
+}
+
 /// The same, put back where the project was.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2787,6 +2940,59 @@ pub(super) fn ways() -> &'static [bool] {
     &[false]
 }
 
+/// A disk lists a folder in an order of its own, and deleting goes by it: here what can't be deleted comes after what says that the folder was
+/// encrypted, which is gone by then.
+#[cfg(unix)]
+#[test]
+fn what_stays_of_an_encrypted_folder_is_not_taken_for_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() { return; }
+    let home = tempfile::tempdir().unwrap();
+    // The first folder in which this disk lists the closed one last, whether it goes by the names or by who came first.
+    let closed = (0..4096).flat_map(|i| [(i, false), (i, true)]).find_map(|(i, first)| {
+        let mut both = [BACKING.to_owned(), format!("closed{i}")].map(|name| home.path().join(format!("{i}-{first}")).join(name));
+        if first { both.reverse(); }
+        both.iter().for_each(|at| fs::create_dir_all(at).unwrap());
+        fs::read_dir(both[0].parent().unwrap()).unwrap().last().unwrap().ok().map(|entry| entry.path()).filter(|last| !last.ends_with(BACKING))
+    }).unwrap();
+    let part = closed.parent().unwrap();
+    fs::write(closed.join("owner"), "someone's").unwrap();
+    fs::set_permissions(&closed, PermissionsExt::from_mode(0o300)).unwrap();
+    assert!(delete(part).is_err() && closed.exists() && !readable_part(part));
+    fs::set_permissions(&closed, PermissionsExt::from_mode(0o700)).unwrap();
+    delete(part).unwrap();
+    assert!(!part.exists());
+    // All of it can go but the folder itself: it's empty then, and counts as gone.
+    let part = home.path().join("closed/part");
+    fs::create_dir_all(part.join(BACKING)).unwrap();
+    fs::set_permissions(part.parent().unwrap(), PermissionsExt::from_mode(0o500)).unwrap();
+    assert!(delete(&part).is_err() && part.exists() && emptied(&part).unwrap());
+    fs::set_permissions(part.parent().unwrap(), PermissionsExt::from_mode(0o700)).unwrap();
+}
+
+/// A stage copied while its view was open holds that view's files unencrypted. While any of them can't be deleted, the stage is readable,
+/// also when it's asked again.
+#[cfg(unix)]
+#[test]
+fn what_stays_of_a_view_in_an_encrypted_folder_is_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() { return; }
+    let home = tempfile::tempdir().unwrap();
+    let staged = home.path().join("stage");
+    let view = staged.join(RUNTIME_DIR).join("one/view");
+    fs::create_dir_all(staged.join(BACKING)).unwrap();
+    fs::create_dir_all(view.join("closed")).unwrap();
+    fs::write(staged.join(RUNTIME_DIR).join("owner"), RUNTIME_MARKER).unwrap();
+    fs::write(view.join("closed/clip.mp4"), CLIP).unwrap();
+    fs::set_permissions(view.join("closed"), PermissionsExt::from_mode(0o300)).unwrap();
+    assert!(readable_part(&staged));
+    for _ in 0..2 { assert!(take_down(&staged).is_err() && !view.exists() && readable_part(&staged)); }
+    let left = fs::read_dir(&staged).unwrap().map(|entry| entry.unwrap().path().join("closed")).find(|at| at.exists()).unwrap();
+    fs::set_permissions(left, PermissionsExt::from_mode(0o700)).unwrap();
+    take_down(&staged).unwrap();
+    assert!(!staged.exists());
+}
+
 /// Once a decryption is through, or an encryption undone, a folder of it that can't be deleted keeps nobody out of the project. It moves
 /// out if it can, encrypted as it is, and the project's status names it for as long as it's there.
 #[cfg(unix)]
@@ -2886,4 +3092,23 @@ async fn a_decryption_stopped_at_any_step_finishes_after_its_files_are_used() {
     let why = recover_conversion(&record.root).unwrap_err();
     assert!(why.message.contains(record.saved.to_str().unwrap()), "{}", why.message);
     assert!(record.saved.join(KEYBAG_FILE).is_file() && record.saved.join(BACKING).is_dir());
+}
+
+/// The record of the copies beside a project, unreadable for a moment, isn't written anew with only what's added.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_of_copies_that_cannot_be_read_stays() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::set_aside(false);
+    let (record, another) = (project.root.join(KEPT_COPIES), project.root.join("another"));
+    let was = fs::read(&record).unwrap();
+    let allow = |mode| fs::set_permissions(&record, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    fs::create_dir(&another).unwrap();
+    allow(0);
+    assert!(set_aside(&project.root, &another, KeptCopy::opened).is_err());
+    allow(0o600);
+    assert_eq!(fs::read(&record).unwrap(), was);
+    assert!(another.is_dir(), "nothing was moved that isn't recorded");
+    set_aside(&project.root, &another, KeptCopy::opened).unwrap();
+    assert_eq!(kept(&project.root).len(), 2);
 }

@@ -75,7 +75,6 @@ function makeEnv(overrides = {}) {
     makeNode("n1", "image_1", { x: 100, y: 100, w: 240, h: 180, selected: false }),
     makeNode("n2", "image_2", { x: 420, y: 100, w: 240, h: 180, selected: false }),
   ]
-  const followersById = overrides.followersById ?? {}
   const viewport = overrides.viewport ?? { x: 0, y: 0, zoom: 1 }
   return {
     active: true,
@@ -87,7 +86,6 @@ function makeEnv(overrides = {}) {
     lastPaneTap: null,
     selectedIds: () => new Set(nodes.filter((n) => n.selected).map((n) => n.id)),
     nodesForIds: (ids) => nodes.filter((n) => ids.has(n.id)),
-    followersOf: (picked) => picked.flatMap((n) => followersById[n.id] ?? []),
     nodeById: (id) => nodes.find((n) => n.id === id),
     getViewport: () => viewport,
     screenToWorld: (p) => ({ x: (p.x - viewport.x) / viewport.zoom, y: (p.y - viewport.y) / viewport.zoom }),
@@ -333,12 +331,10 @@ describe("GestureState marquee_selecting", () => {
   })
 })
 
-describe("GestureState card_pressed -> dragging_nodes -> followers, clamping, Alt-copy, cancel", () => {
-  it("transitions card_pressed -> dragging_nodes past DRAG_PX, carries followers with updated selection, supports Alt-copy commit & Escape cancel", () => {
+describe("GestureState card_pressed -> dragging_nodes -> clamping, Alt-copy, cancel", () => {
+  it("transitions card_pressed -> dragging_nodes past DRAG_PX, supports Alt-copy commit & Escape cancel", () => {
     const host = makeNode("n1", "image_1", { x: 100, y: 100, w: 200, h: 150, selected: false })
-    // Follower was previously selected while host was unselected; clicking host selects host and deselects follower.
-    const note = makeNode("n_note", "note_1", { x: 310, y: 100, w: 180, h: 120, selected: true })
-    const env = makeEnv({ nodes: [host, note], followersById: { n1: [note] } })
+    const env = makeEnv({ nodes: [host] })
 
     const s1 = stepGesture(
       INITIAL_GESTURE_STATE,
@@ -347,7 +343,6 @@ describe("GestureState card_pressed -> dragging_nodes -> followers, clamping, Al
     )
     assert.equal(s1.next.kind, "card_pressed")
     assert.equal(s1.next.draggable, true)
-    assert.equal(s1.next.followers.length, 1)
     assert.deepEqual(findCmd(s1, "select")?.ids, ["n1"])
 
     // Below DRAG_PX stays card_pressed.
@@ -361,20 +356,17 @@ describe("GestureState card_pressed -> dragging_nodes -> followers, clamping, Al
     assert.equal(findCmd(microDrag, "record_card_tap")?.tap, null)
     const microMove = findCmd(microDrag, "drag_move")
     assert.equal(microMove?.all[0].selected, true, "dragged unselected card must stay selected on first drag_move")
-    assert.equal(microMove?.all[1].selected, false, "unselected follower must not retain stale selected=true")
 
-    // Larger drag move with Alt-copy carries follower with accurate selection flags.
+    // Larger drag move with Alt-copy keeps the selection.
     const started = stepGesture(s1.next, moveEvent({ client: { x: 180, y: 170 }, altKey: true }), env)
     assert.equal(started.next.kind, "dragging_nodes")
     assert.equal(findCmd(started, "record_card_tap")?.tap, null)
     assert.equal(findCmd(started, "drag_start")?.nodes.length, 1)
     const moveCmd = findCmd(started, "drag_move")
     assert.equal(moveCmd?.altCopy, true)
-    assert.equal(moveCmd?.all.length, 2)
+    assert.equal(moveCmd?.all.length, 1)
     assert.equal(moveCmd?.all[0].selected, true)
-    assert.equal(moveCmd?.all[1].selected, false)
     assert.deepEqual(moveCmd?.all[0].position, { x: 130, y: 120 })
-    assert.deepEqual(moveCmd?.all[1].position, { x: 340, y: 120 })
 
     // Alt-copy release emits drag_stop with altCopy: true.
     const committed = stepGesture(started.next, upEvent({ client: { x: 180, y: 170 }, altKey: true }), env)
@@ -388,7 +380,7 @@ describe("GestureState card_pressed -> dragging_nodes -> followers, clamping, Al
     assert.ok(cmdTypes(aborted).includes("prevent_default"))
   })
 
-  it("prevents drag on Shift/Ctrl toggle and on action parts (delete/cancel/untool/waits/collapse/detach)", () => {
+  it("prevents drag on Shift/Ctrl toggle and on action parts (delete/cancel/waits/collapse)", () => {
     const n1 = makeNode("n1", "image_1", { selected: true })
     const n2 = makeNode("n2", "image_2", { selected: false })
     const env = makeEnv({ nodes: [n1, n2] })
@@ -406,7 +398,7 @@ describe("GestureState card_pressed -> dragging_nodes -> followers, clamping, Al
     assert.equal(modMove.next.kind, "card_pressed")
 
     // Action parts are non-draggable.
-    for (const part of ["delete", "cancel", "untool", "waits", "collapse", "detach"]) {
+    for (const part of ["delete", "cancel", "waits", "collapse"]) {
       const s = stepGesture(
         INITIAL_GESTURE_STATE,
         downEvent({ hit: { name: "image_1", part }, node: n1 }),
@@ -613,18 +605,14 @@ describe("PART_TAP_HANDLERS exhaustive dispatch table & readingOrder", () => {
       name: "hero",
       modified,
       remove: (names) => log.push(["remove", names]),
-      takeToolOff: (name) => log.push(["untool", name]),
       toggleCollapsed: (name) => log.push(["collapse", name]),
-      detachNote: (name) => log.push(["detach", name]),
       showWaited: (name) => log.push(["waits", name]),
       cancelNode: (name) => log.push(["cancel", name]),
       openName: (name) => log.push(["openName", name]),
     })
 
     assert.equal(PART_TAP_HANDLERS.delete(ctx()), true)
-    assert.equal(PART_TAP_HANDLERS.untool(ctx()), true)
     assert.equal(PART_TAP_HANDLERS.collapse(ctx()), true)
-    assert.equal(PART_TAP_HANDLERS.detach(ctx()), true)
     assert.equal(PART_TAP_HANDLERS.waits(ctx()), true)
     assert.equal(PART_TAP_HANDLERS.cancel(ctx()), true)
     assert.equal(PART_TAP_HANDLERS.title(ctx(false)), false)
@@ -635,9 +623,7 @@ describe("PART_TAP_HANDLERS exhaustive dispatch table & readingOrder", () => {
 
     assert.deepEqual(log, [
       ["remove", ["hero"]],
-      ["untool", "hero"],
       ["collapse", "hero"],
-      ["detach", "hero"],
       ["waits", "hero"],
       ["cancel", "hero"],
       ["openName", "hero"],
