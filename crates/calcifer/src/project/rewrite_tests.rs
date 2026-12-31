@@ -1461,8 +1461,8 @@ async fn lands_with(api: &Arc<Api>, project: &Project, take: &str, result: &Valu
     project.folder.lock().unwrap().asset("shot").unwrap().by_id(take).unwrap().number
 }
 
-/// A model says in its run's result what it read, and the take read in full has it, also where that's what was sent. Where it isn't known there is none: for a shot
-/// made in several goes, a model that doesn't say, and a run that isn't on this computer.
+/// A model says in its run's result what it read, and the take read in full has it, also where that's what was sent. A project opened on another computer brings its
+/// runs with it. Where it isn't known there is none: for a shot made in several goes, a model that doesn't say, and a run that isn't here, as after a sync.
 #[test]
 fn a_take_says_what_its_model_read() {
     deep(async {
@@ -1483,9 +1483,18 @@ fn a_take_says_what_its_model_read() {
         drop((api, project));
         let other = super::copied_tests::computer(&root.path().join("another"));
         let there = other.projects.open(&other, &dir).unwrap();
-        assert!(there.folder.lock().unwrap().asset("shot").unwrap().versions.iter().all(|version| version.request.is_some()));
-        assert_eq!(prompt_read(&other, &there, first.unwrap(), true).await, Value::Null, "its run is on the first computer");
+        assert_eq!(prompt_read(&other, &there, first.unwrap(), true).await, json!(SECTIONS), "the project's folder has its runs");
         other.down().await.unwrap();
+        drop((other, there));
+        // A sync brings the takes and not the runs.
+        let records = rusqlite::Connection::open(dir.join("project.db")).unwrap();
+        records.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM outputs; DELETE FROM runs").unwrap();
+        drop(records);
+        let synced = super::copied_tests::computer(&root.path().join("third"));
+        let there = synced.projects.open(&synced, &dir).unwrap();
+        assert!(there.folder.lock().unwrap().asset("shot").unwrap().versions.iter().all(|version| version.request.is_some()));
+        assert_eq!(prompt_read(&synced, &there, first.unwrap(), true).await, Value::Null, "its run isn't here");
+        synced.down().await.unwrap();
     });
 }
 

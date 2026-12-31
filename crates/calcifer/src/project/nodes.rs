@@ -426,8 +426,8 @@ pub(super) async fn nodes_of(api: &Arc<Api>, project: &Arc<super::Project>, name
 }
 
 /// The prompt as `take`'s model read it, without the frame that its text encoder puts around every prompt. Some write it into their own form first, as MiniMax H3
-/// does with its sections, and each says in its run's result what it read, so there's no second copy of its rules here. None is "not known": the run isn't on this
-/// computer, it ended without a result, its model doesn't say, or the shot was made in several goes, each with its own words.
+/// does with its sections, and each says in its run's result what it read, so there's no second copy of its rules here. None is "not known": the run isn't in this
+/// copy of the project, as after a sync, it ended without a result, its model doesn't say, or the shot was made in several goes, each with its own words.
 async fn prompt_read(api: &Arc<Api>, project: &Arc<super::Project>, take: &Take<'_>) -> Result<Option<String>, Error> {
     let Some(id) = take.landed.and_then(|(version, _)| version.run_id.as_ref()) else { return Ok(None) };
     let store = api.projects.store(api, &project.id).await?;

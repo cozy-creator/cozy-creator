@@ -192,7 +192,7 @@ export interface NodeTakeSnapshot {
   omitted_references?: string[]
   /** All that its function was asked with. A take from before that was kept has none. */
   request?: Record<string, JsonValue> | null
-  /** The prompt as its model read it. None where that isn't known, as for a run on another computer. */
+  /** The prompt as its model read it. None where that isn't known, as for a take that came by a sync, without its run. */
   prompt_read?: string | null
   /** What it went on from, where that was asked beside its fields. */
   pickup?: JsonValue
