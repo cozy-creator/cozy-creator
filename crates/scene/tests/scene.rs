@@ -197,8 +197,8 @@ fn it_says_whose_head_is_seen_and_hidden_by_whom() {
     assert!(ada.seen > 0.97 && ada.hidden_by.is_none() && ada.turned.abs() < 1., "{ada:?}");
     assert!(behind.seen == 0. && behind.hidden_by == Some(Hider::Person(0)) && behind.turned.abs() > 179., "{behind:?}");
     assert!((0.2..0.8).contains(&half.seen) && half.hidden_by == Some(Hider::Thing(0)), "{half:?}");
-    // They look right, and stand 1.5 m to the right of the camera and 5 m away: further from us than in profile.
-    close(half.turned, 90. + (1.5_f64 / 5.).atan().to_degrees(), 0.1);
+    // They look right, with the head 1.52 m to the right of the camera and 5 m away: further from us than in profile.
+    close(half.turned, 90. + (1.52_f64 / 5.).atan().to_degrees(), 0.1);
     assert!(boxed.seen == 0. && boxed.hidden_by == Some(Hider::Thing(1)) && boxed.turned < 0., "{boxed:?}");
 }
 
