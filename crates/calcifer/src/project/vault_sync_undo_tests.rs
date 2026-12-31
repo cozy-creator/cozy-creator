@@ -373,6 +373,8 @@ async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
             written.stamp_vocab();
             lock.files.insert(photo.clone(), folder::File { path: format!("files/{hex}.jpg"), ext: ".jpg".into(), row: true, ..Default::default() });
         });
+        let lamp = write_media(&f.a, "png", b"a lamp");
+        edit(&f.a, |lock, _| drop(lock.files.insert(format!("sha256:{lamp}"), folder::File { path: format!("files/{lamp}.png"), ext: ".png".into(), row: true, ..Default::default() })));
         f.replicas().await;
         let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
         let here = |dir: &FsPath| dir.join(folder::FILES).join(format!("{hex}.jpg")).exists();
@@ -389,6 +391,9 @@ async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
             }
         };
         ok("POST", &a, "assets", json!({"name": "actor", "exact": true, "kind": "image", "fields": with})).await;
+        // A take that was made with it says so, and keeps nothing of it.
+        ok("POST", &a, "assets", json!({"name": "clip", "exact": true, "kind": "image"})).await;
+        a.0.folder.update_lock(|lock| lock.asset_mut("clip", "image").list(crate::project::deleted_tests::made_with(&photo))).unwrap();
         synced([&a, &b, &a]).await;
         if on_b != "nothing" {
             ok("POST", &b, "assets", json!({"name": "two", "exact": true, "kind": "image", "fields": with})).await;

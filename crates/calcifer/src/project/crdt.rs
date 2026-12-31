@@ -1004,7 +1004,8 @@ impl Document {
                             purged.extend(object(version, "file_exts").into_iter().flat_map(Map::keys).cloned());
                             purged.extend(object(version, "files").into_iter().flat_map(Map::values).filter_map(Value::as_str).map(str::to_owned));
                         }
-                        _ => used.push_str(&version.to_string()),
+                        // What it was asked with (`request`) needs no file to be there.
+                        _ => version.as_object().into_iter().flatten().filter(|(field, _)| *field != "request").for_each(|(_, value)| used.push_str(&value.to_string())),
                     }
                 }
             }
@@ -2395,6 +2396,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "inferred_params": version.inferred_params,
         "selected_references": version.selected_references,
         "omitted_references": version.omitted_references,
+        "request": version.request,
         "failure": version.failure,
     })
 }
@@ -2582,6 +2584,9 @@ fn known_version(
     }
     if !version.omitted_references.is_empty() {
         map.insert("omitted_references".into(), encoded(&version.omitted_references));
+    }
+    if version.request.is_some() {
+        map.insert("request".into(), encoded(&version.request));
     }
     map.insert("failure".into(), encoded(&version.failure));
     map.insert("discarded".into(), Value::Bool(discarded));

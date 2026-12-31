@@ -166,6 +166,7 @@ impl Take<'_> {
                     f
                 });
                 take.insert("fields".to_owned(), json!(fields));
+                if let Some(request) = &version.request { take.insert("request".to_owned(), json!(request)); }
                 if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
                 if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
             }
@@ -195,6 +196,7 @@ impl Take<'_> {
                 f
             });
             take.insert("fields".to_owned(), json!(fields));
+            if let Some(request) = &version.request { take.insert("request".to_owned(), json!(request)); }
             take.insert("outputs".to_owned(), json!(version.files));
             if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
             if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }

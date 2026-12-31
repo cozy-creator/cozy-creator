@@ -10359,6 +10359,8 @@ impl Walk {
             crate::runs::goes::heard_on_in(&self.host.api().calcifer, Some(&self.project.id), callable, whole);
             submit.spec.payload = Some(crate::runs::bind::json_object(whole));
         }
+        // A chat's request has the whole conversation in it, which its turns hold already.
+        pending.version.request = called.as_ref().filter(|_| pending.version.turn.is_none()).map(|(_, whole)| whole.clone());
         if let Some(mut goes) = called.and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
             if let Some(divided) = divided_already(asset, &goes) { goes.divided(divided); }
             let (payload, files, _) = goes.go(false);

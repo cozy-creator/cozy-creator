@@ -461,6 +461,10 @@ pub(crate) struct Version {
     /// Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted_references: Vec<String>,
+    /// All that its function was asked with: its words as they were sent, each file by its hash, and every setting. Private as its words are.
+    /// None for a chat's answer: that would be the whole conversation again (`turn`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<serde_json::Map<String, serde_json::Value>>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,
