@@ -150,7 +150,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "read_guide",
-            description: "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. Or a model's id, such as minimax-h3: how a prompt for it is written. When one is relevant, read it as your first action, before you reply.",
+            description: "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
             parameters: takes(json!({"name": {"type": "string", "description": "film, or a model's id"}}), &["name"]),
             asks: false,
             does: "read the guide {}",
@@ -772,10 +772,9 @@ fn list_boxes(at: &At<'_>) -> Result<Doing, Error> {
 /// The guide that a rewrite before a render follows too, or how a film is made with the model whose guide stands below it.
 fn read_guide(args: &Args<'_>) -> Result<Doing, Error> {
     let name = args.name("name")?;
-    let of = |model: &str| ::api::guides::for_writing(model).map(|guide| guide.prompting.rules).filter(|rules| !rules.trim().is_empty());
     let guide = match name.trim().eq_ignore_ascii_case("film") {
-        true => of("minimax-h3").map(|rules| format!("{}\n---\n\n{rules}", include_str!("film_guide.md"))),
-        false => of(name),
+        true => ::api::guides::whole("minimax-h3").map(|whole| format!("{}\n---\n\n{whole}", include_str!("film_guide.md"))),
+        false => ::api::guides::whole(name),
     };
     let guide = guide.ok_or_else(|| wrong(format!("There's no guide for {name}. Write to it in plain sentences that say all that's seen.")))?;
     Ok(Doing::read(guide, format!("Read the guide for {name}")))

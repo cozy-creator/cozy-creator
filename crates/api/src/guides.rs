@@ -405,6 +405,27 @@ pub fn for_plain_text(package: &str, guide: String) -> String {
     }
 }
 
+/// Whole prompts for `package`'s model, as it's sent them.
+fn examples(package: &str) -> Option<&'static str> {
+    match package.strip_prefix("_/").unwrap_or(package) {
+        "minimax-h3" => Some(include_str!("../../models/minimax-h3/PROMPT_EXAMPLES.md")),
+        _ => None,
+    }
+}
+
+/// All there is to know of a built-in model for whoever writes its boxes: how its prompts are written, what it can do and be set to, and whole
+/// examples. `asked` is its name, a tool of it, or another name it goes by. None: there's no such model.
+pub fn whole(asked: &str) -> Option<String> {
+    let plain = node::plain(asked.trim()).trim_start_matches("_/");
+    let package = plain.split('/').next().unwrap_or(plain);
+    let builtin = builtins::find(package).or_else(|| builtins::find(&package_query_for_lineage(canonical_lineage_id(package)?)))?;
+    let form = resolve_prompt_guide(builtin.package, Some(&builtin.interface())).map(|guide| format!("## How its prompts are written\n\n{}", for_plain_text(builtin.package, guide)));
+    let settings = crate::calcifer::node::settings(builtin.package).map(|settings| format!("## What it can do, and its settings\n\n{settings}"));
+    let examples = examples(builtin.package).map(|examples| format!("## Whole examples\n\n{examples}"));
+    let parts: Vec<String> = [form, settings, examples].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| format!("# {}\n\n{}", builtin.title(), parts.join("\n\n")))
+}
+
 /// Whether `text` is written in the form that `package`'s model reads, as `for_plain_text` asks for it: its first line that says anything begins
 /// one of its sections. Nothing is left to rewrite then.
 pub fn written_in_form(package: &str, text: &str) -> bool {

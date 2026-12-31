@@ -2353,7 +2353,11 @@ fn a_shot_says_how_it_follows() {
         assert_eq!((chat.field("Face", "prompt"), chat.field("Quay", "description")), (json!("<first-frame:Quay:last>\nHer face."), json!("She waits")));
         assert!(did[1].failed && did[1].output.contains("no other shot called Nobody"), "{did:?}");
         assert_eq!(chat.field("Walk", "prompt"), "<first-frame:Quay:last>\nsummary:\nShe walks on.");
-        assert!(did[3].output.contains("Walk: begins on the last picture of Quay") && did[4].output.contains("subject_definitions") && did[5].failed, "{did:?}");
+        assert!(did[3].output.contains("Walk: begins on the last picture of Quay") && did[5].failed, "{did:?}");
+        // One guide: planning a film, H3's own form, all that H3 can be set to, by its package's own description, and whole examples.
+        for part in ["# A film", "## How its prompts are written", "`retention_analysis`", "`<first-frame:Name>`", "`<pickup:Name>`", "`<Motion:Name>`", "- `duration_s`: 5-", "- `end_s`", "at most 9 pictures, 3 videos", "## Whole examples"] {
+            assert!(did[4].output.contains(part), "{part}: {}", did[4].output);
+        }
         chat.api.down().await.unwrap();
     });
 }

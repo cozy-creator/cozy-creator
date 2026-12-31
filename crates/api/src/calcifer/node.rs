@@ -942,6 +942,77 @@ pub fn words(field: &ToolField) -> String {
     }
 }
 
+/// All that built-in `package` can do and be set to, for whoever writes its boxes: from its own description, so that a new model has it from its
+/// first day. None: no box runs it.
+pub fn settings(package: &str) -> Option<String> {
+    let builtin = crate::builtins::find(package)?;
+    let tools: Vec<Tool> = builtin.tools();
+    let interface = builtin.interface();
+    let cell = |text: &str| text.replace('|', "/").split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut written: Vec<(String, String)> = vec![];
+    let mut wrote = |how: String, does: String| if !written.iter().any(|(held, _)| *held == how) { written.push((how, does)) };
+    for field in tools.iter().flat_map(|tool| &tool.fields) {
+        match field.ty {
+            FieldType::Prompt => wrote("`<Name>`".into(), format!("The box's {} is in it", field.takes.as_ref().map_or_else(|| "picture, video, sound or text".to_owned(), |kinds| or_list(kinds)))),
+            FieldType::Slot => wrote(format!("`<{}:Name>`", field.field.replace('_', "-")), format!("The box's {} is its {}", field.accept.as_deref().unwrap_or("file"), field.label.to_lowercase())),
+            _ => {}
+        }
+    }
+    if tools.iter().any(|tool| tool.pickup.is_some()) {
+        wrote("`<pickup:Name>`".into(), "It goes on from the end of that video, with its motion".into());
+    }
+    for flow in tools.iter().flat_map(|tool| &tool.workflows) {
+        let beside = if flow.workflow.beside.is_empty() { String::new() } else { format!(". Needs `<Other>` beside it: {}", or_list(&flow.workflow.beside)) };
+        wrote(format!("`<{}:Name>`", flow.workflow.keyword), format!("{}{beside}", cell(&flow.workflow.does)));
+    }
+    let mut out = vec!["| In its words | What it does |".to_owned(), "|---|---|".to_owned()];
+    out.extend(written.iter().map(|(how, does)| format!("| {how} | {does} |")));
+    let mut told: Vec<String> = vec![];
+    for tool in tools.iter().filter(|tool| !tool.function.is_empty() || tools.len() == 1) {
+        out.push(format!("\n### {}: {}\n", node_of(tool), tool.label));
+        if !tool.description.is_empty() {
+            out.push(format!("{}\n", cell(&tool.description)));
+        }
+        let callable = interface.callables.iter().find(|callable| callable.name == tool.function);
+        let limits = callable.and_then(|callable| {
+            let prompt = callable.request.fields.iter().find_map(|field| match field.ty.plain() { crate::interface::Type::Prompt(spec) => Some(spec), _ => None });
+            crate::invocation_plan::RefLimits::for_callable(builtin.package, callable, prompt)
+        });
+        if let Some(limits) = limits {
+            let count = |n: Option<usize>, of: &str| n.map(|n| format!("{n} {of}"));
+            let counts: Vec<String> = [count(limits.max_images, "pictures"), count(limits.max_videos, "videos"), count(limits.max_audios, "sounds"), count(limits.max_total, "in all")].into_iter().flatten().collect();
+            if !counts.is_empty() {
+                out.push(format!("- It takes at most {} by `<Name>`{}.", counts.join(", "), limits.min_total.filter(|min| *min > 0).map_or_else(String::new, |min| format!(", and at least {min}"))));
+            }
+        }
+        let mut same: Vec<String> = vec![];
+        for field in &tool.fields {
+            let mut line = format!("- `{}`: {}", field.field, cell(&words(field)));
+            if let Some(description) = &field.description {
+                line.push_str(&format!(". {}", cell(description).trim_end_matches('.')));
+            }
+            for (value, does) in field.descriptions.iter().flatten() {
+                line.push_str(&format!(". {value}: {}", cell(does).trim_end_matches('.')));
+            }
+            if let Some(when) = &field.when {
+                line.push_str(&format!(". Only with `{}`", when.field));
+            }
+            if !field.members.is_empty() {
+                line.push_str(&format!(". Each: {}", field.members.iter().map(|member| format!("`{}` ({})", member.field, cell(&words(member)))).collect::<Vec<_>>().join(", ")));
+            }
+            if told.contains(&line) { same.push(format!("`{}`", field.field)) } else { out.push(line.clone()); told.push(line) }
+        }
+        if !same.is_empty() {
+            out.push(format!("- As above: {}", same.join(", ")));
+        }
+    }
+    (!tools.is_empty()).then(|| out.join("\n"))
+}
+
+fn node_of(tool: &Tool) -> &str {
+    tool.id.trim_start_matches("_/")
+}
+
 /// `a`, `a or b`, `a, b or c`.
 fn or_list(words: &[String]) -> String {
     match words {
