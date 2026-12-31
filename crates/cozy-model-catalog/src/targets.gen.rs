@@ -63,6 +63,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "qwen4/write",
     "relayvsr/quantize",
     "relayvsr/upscale",
+    "sam3/segment",
     "seedvr2/quantize",
     "seedvr2/upscale",
     "seedvr2/upscale_image",
@@ -371,6 +372,12 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         internal: false,
     },
     TargetSpec {
+        target: "sam3/segment",
+        package: "sam3",
+        function: "segment",
+        internal: false,
+    },
+    TargetSpec {
         target: "seedvr2/quantize",
         package: "seedvr2",
         function: "quantize",
@@ -526,6 +533,12 @@ pub mod relayvsr {
     pub const PACKAGE: &str = "relayvsr";
     pub const QUANTIZE: &str = "relayvsr/quantize";
     pub const UPSCALE: &str = "relayvsr/upscale";
+}
+
+/// Canonical endpoint targets for `_/sam3`.
+pub mod sam3 {
+    pub const PACKAGE: &str = "sam3";
+    pub const SEGMENT: &str = "sam3/segment";
 }
 
 /// Canonical endpoint targets for `_/seedvr2`.

@@ -61,6 +61,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/p-h3-image",
     "_/prompt-enhancer",
     "_/relayvsr",
+    "_/sam3",
     "_/seedvr2",
 ];
 
@@ -781,7 +782,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 16);
+        assert_eq!(BUILTINS.len(), 17);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -838,6 +839,8 @@ mod tests {
                         builtin.package
                     );
                 }
+            } else if builtin.package == "_/sam3" {
+                assert!(tools.is_empty(), "it's for other functions and the assistant to find things with, and no box is made by it");
             } else {
                 assert!(!tools.is_empty(), "{} must expose at least one canvas tool", builtin.package);
             }
@@ -1375,7 +1378,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 16);
+        assert_eq!(actual_servable.len(), 17);
 
         for target in [
             "_/birefnet",
@@ -1384,6 +1387,8 @@ mod tests {
             "_/relayvsr",
             "relayvsr/upscale",
             "relay-vsr/upscale",
+            "_/sam3",
+            "sam3/segment",
             "_/seedvr2",
             "seedvr2/upscale",
             "seedvr2/upscale_image",

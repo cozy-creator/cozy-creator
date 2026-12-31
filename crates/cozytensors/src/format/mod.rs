@@ -78,6 +78,9 @@ pub const COZY_ARCH_AUTOENCODER_KL: &str = "cozy.autoencoder_kl.vae/1";
 pub const COZY_ARCH_BIREFNET: &str = "cozy.birefnet/1";
 pub const COZY_ARCH_RELAYVSR_WAN: &str = "cozy.relayvsr.wan/1";
 pub const COZY_ARCH_RELAYVSR_FLASH: &str = "cozy.relayvsr.flash/1";
+pub const COZY_ARCH_SAM3: &str = "cozy.sam3/1";
+/// Its part that follows things from frame to frame.
+pub const COZY_ARCH_SAM3_TRACKER: &str = "cozy.sam3.tracker/1";
 pub const COZY_ARCH_SEEDVR2_DIT: &str = "cozy.seedvr2.dit/1";
 pub const COZY_ARCH_SEEDVR2_VAE: &str = "cozy.seedvr2.vae/1";
 pub const COZY_ARCH_SEEDVR2_CONDITIONING: &str = "cozy.seedvr2.conditioning/1";
