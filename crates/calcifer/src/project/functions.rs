@@ -126,7 +126,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "look_at",
-            description: "Shows you what a box made.",
+            description: "Shows you what a box made: a picture, a clip, or a Timeline's film once it's put together. Without sound.",
             parameters: takes(json!({"name": name, "take": {"type": "integer", "minimum": 1, "description": "Left out: the approved one, else the newest"}}), &["name"]),
             asks: false,
             does: "look at {}",
@@ -204,7 +204,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "render",
-            description: "Makes new takes of boxes.",
+            description: "Makes new takes of boxes. Of a Timeline it makes the shots that have none yet; once all have one, it puts the film together.",
             parameters: takes(
                 json!({
                     "names": {"type": "array", "items": {"type": "string"}, "minItems": 1},
@@ -1340,10 +1340,16 @@ async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let n = args.count("takes").unwrap_or(1);
     let (mut names, mut boxes) = (vec![], BTreeMap::new());
     for named in args.given["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(plainly) {
-        let (name, id, _) = boxed(at.project, named)?;
+        let (name, ..) = boxed(at.project, named)?;
         not_own(at, &name, "render")?;
-        if boxes.insert(id, name.clone()).is_none() {
-            names.push(name);
+        // Of a film its shots are made first, as the page's Render does; with all of them there, it's put together.
+        let read = at.project.folder.node_snapshot()?;
+        let shots = timeline_plan::unmade(&read.written, &read.lock, &name).filter(|shots| !shots.is_empty());
+        for name in shots.unwrap_or_else(|| vec![name]) {
+            let id = boxed(at.project, &name)?.1;
+            if boxes.insert(id, name.clone()).is_none() {
+                names.push(name);
+            }
         }
     }
     let (takes, of, said) = would(at.api, at.project, &names, n).await?;

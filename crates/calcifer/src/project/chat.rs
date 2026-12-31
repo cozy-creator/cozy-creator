@@ -235,9 +235,12 @@ impl Turn {
         self.calls = (calls.into_iter())
             .map(|Call { id, name, arguments }| Called { own: self.functions.contains(&name), id, name, arguments, did: String::new(), failed: false, made: vec![] })
             .collect();
-        if !self.calls.is_empty() {
-            self.thinking = item["thinking"].as_str().unwrap_or_default().to_owned();
-        }
+        self.thinking = item["thinking"].as_str().unwrap_or_default().to_owned();
+    }
+
+    /// Whether its answer still had something to do: a message that goes on from it came in between, and is no end of the work.
+    pub(crate) fn meanwhile(&self) -> bool {
+        self.own().next().is_some() && self.ended.is_empty()
     }
 
     /// Its answer's calls of Cozy's own functions.
@@ -561,6 +564,11 @@ pub(crate) fn line<'a>(held: &'a Asset, last: &'a folder::Version) -> (Vec<(&'a 
     (line, cut)
 }
 
+/// Where in `line`, newest first, the question stands that began the work: not one that came in between.
+pub(crate) fn began(line: &[(&folder::Version, &Turn)]) -> Option<usize> {
+    (0..line.len()).find(|at| line[*at].1.asks() && !line.get(at + 1).is_some_and(|(_, before)| before.meanwhile()))
+}
+
 /// Those of `line`'s turns, newest first, a model gets as they were, and the summary it gets in place of the others: `next`, one made for
 /// the question after them, else the last one made for any of them.
 pub(crate) fn sent<'a, 'b>(line: &'b [(&'a folder::Version, &'a Turn)], next: Option<&'a Summed>) -> (&'b [(&'a folder::Version, &'a Turn)], Option<&'a Summed>) {
@@ -590,6 +598,9 @@ fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::V
         if !turn.calls.is_empty() {
             let calls = turn.calls.iter().map(|call| json!({"id": call.id, "name": call.name, "arguments": call.arguments}));
             answer["calls"] = calls.collect();
+        }
+        // Qwen4 reads all its earlier thoughts again, not only those before a call.
+        if !turn.thinking.is_empty() {
             answer["thinking"] = json!(turn.thinking);
         }
         let asked = (turn.asks() && !alone(version)).then(|| json!({"role": "user", "text": turn.question()}));

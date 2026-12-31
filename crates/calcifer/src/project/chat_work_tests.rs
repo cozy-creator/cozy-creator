@@ -2106,6 +2106,50 @@ fn the_assistant_writes_and_renders_without_asking_back() {
     });
 }
 
+/// A film's shots are made on one yes: rendered by its Timeline's name, all that have no take yet, and one of them again without asking, also after a message
+/// in between. Another box asks. The Timeline says how far each shot is.
+#[test]
+fn one_yes_is_enough_for_a_film() {
+    crate::runs::tests::packages_are_asked();
+    deep(async {
+        let mut chat = Chat::new().await;
+        chat.api.calcifer.maintenance_store().put_machine(&crate::store::MachineRow {
+            name: "rental".into(), kind: api::calcifer::MachineKind::Rental, trust: crate::store::Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
+            key: chat.root.path().join("pod.key"), state: api::calcifer::MachineState::Ready, served: true, reason: None, tier: None,
+        }).unwrap();
+        let said = json!({"take": super::new_key(), "text": "Hello", "on": ["rental"]});
+        assert_eq!(chat.asks(reqwest::Method::POST, "assistant", said).await.0, 202);
+        chat.name = "assistant";
+        let shots: Vec<Value> = ["One", "Two", "Three", "Four", "Five"].map(|name| shot(name, "Rain on a quay.", 5.0)).into();
+        chat.answers_after(None, "A film of the rain", &[("plan_timeline", json!({"name": "Storm", "shots": shots})), ("render", json!({"names": ["Storm"]}))]);
+        chat.till(|chat| chat.asked().is_some()).await;
+        assert_eq!(chat.asked().unwrap().what, "render Five, Four, One, Three and Two");
+
+        // They say yes, and two of the takes land.
+        let id = |chat: &Chat, name: &str| chat.project.folder.written().unwrap().get(name).unwrap().id.clone();
+        let made: Vec<_> = ["One", "Two", "Three", "Four", "Five"].map(|name| api::calcifer::project::Made { box_id: id(&chat, name), name: name.into(), takes: vec![format!("take-{name}")] }).into();
+        chat.project.folder.update_lock(|lock| {
+            let turn = chat_work::turn_of(lock, "assistant", &id_of(1)).unwrap();
+            turn.did.insert("call_1".into(), Did { output: "Done.".into(), said: "Rendered".into(), made, ..Did::default() });
+        }).unwrap();
+        for (name, n, failed) in [("One", 5, false), ("Two", 6, true)] {
+            let failure = failed.then(|| Error::new(api::error::Kind::Unavailable, "gone", "It went dark."));
+            Walk::new(&chat.api, &chat.project).record(None, name, "video", Version { id: id_of(n), number: 1, failure, text: Some("Rain on a quay.".into()), ..Default::default() }, "take", false, |_, _, _| {}).unwrap();
+        }
+        let wants = |chat: &Chat, name: &str| functions::Wants { what: format!("render {name}"), takes: [(name.to_owned(), 1)].into(), of: [(id(chat, name), name.to_owned())].into() };
+        let unasked = |chat: &Chat, answer: u8, name: &str| super::assistant::unasked(&chat.api, &chat.project, "assistant", &id_of(answer), &wants(chat, name)).unwrap();
+        assert!(unasked(&chat, 1, "Two") && !unasked(&chat, 1, "shot_1"));
+        chat.project.folder.update_lock(|lock| lock.asset_mut("assistant", "text").list(super::chat_tests::turn(9, 9, Some(1), "Make it darker"))).unwrap();
+        assert!(unasked(&chat, 9, "Two"), "a message in between is no end of it");
+
+        chat.edits("One", json!({"fields": {"prompt": "Snow on a quay."}})).await;
+        let (film, _) = super::timeline_plan::state(&chat.project.folder, "Storm").unwrap().unwrap();
+        let states: Vec<_> = film["shots"].as_array().unwrap().iter().map(|shot| shot["state"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(states, ["take 1, older than its words", "failed: It went dark.", "not made", "not made", "not made"]);
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// Settings choose the model that answers from the next message on, and only one that holds a conversation.
 #[test]
 fn settings_choose_the_assistants_model() {

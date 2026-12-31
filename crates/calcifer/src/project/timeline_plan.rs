@@ -218,8 +218,7 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
         if let Some(Value::String(said)) = fields.remove("prompt") {
             words.push(format!("{}:\n{said}", held.name));
         }
-        let takes = lock.asset(&held.name).map_or(0, |asset| asset.versions.len());
-        json!({ "shot": held.name, "kind": kind_of(held, &lock, folder), "takes": takes, "fields": fields })
+        json!({ "shot": held.name, "kind": kind_of(held, &lock, folder), "state": stands(held, &lock), "fields": fields })
     }).collect();
     let lasts: Option<u64> = clips.iter().map(|clip| frames_of(clip, fps, &written, &lock, |_| None)).sum();
     Ok(Some((Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into()), ("shots".to_owned(), shots.into())]), words.join("\n\n"))))
@@ -235,6 +234,32 @@ pub(super) fn shots_with(written: &Written, name: &str, text: &str) -> Vec<Strin
         }
     }
     found
+}
+
+/// How far a shot is: not made, failed, or the take that plays, with whether its words have changed since that was made.
+fn stands(held: &Boxed, lock: &Lock) -> String {
+    let Some(asset) = lock.asset(&held.name) else { return "not made".into() };
+    let last = asset.versions.iter().max_by_key(|version| version.number);
+    if let Some(why) = last.and_then(|version| version.failure.as_ref()) {
+        return format!("failed: {}", why.message);
+    }
+    let Some(take) = asset.latest_succeeded() else { return "not made".into() };
+    let now = held.get("prompt").and_then(Value::as_str).unwrap_or_default();
+    let older = asset.text_of(take.number).is_some_and(|was| was.trim() != now.trim());
+    format!("take {}{}", take.number, if older { ", older than its words" } else { "" })
+}
+
+/// The shots of Timeline `name` that have no take yet, in the order they play. None: it's no Timeline.
+pub(super) fn unmade(written: &Written, lock: &Lock, name: &str) -> Option<Vec<String>> {
+    let film = written.get(name).filter(|held| is_timeline(held))?;
+    let mut shots: Vec<String> = vec![];
+    for held in clips_of(film).iter().filter_map(|clip| written.get(shows(clip))) {
+        let brought = held.get("tool").and_then(Value::as_str).is_none_or(|tool| tool.trim().is_empty());
+        if !brought && !shots.contains(&held.name) && lock.asset(&held.name).and_then(|asset| asset.latest_succeeded()).is_none() {
+            shots.push(held.name.clone());
+        }
+    }
+    Some(shots)
 }
 
 fn field_of(tool: &Tool, role: FieldRole) -> Option<&ToolField> {

@@ -762,6 +762,9 @@ pub(crate) fn parse_draft_policy(raw: Option<&str>) -> std::result::Result<Draft
     }
 }
 
+/// The longest edge at which a chat's model sees a clip.
+const CHAT_CLIP_EDGE: u32 = 640;
+
 /// Optional per-request video frame sampling constraints forwarded to video staging.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct VideoSamplingParams {
@@ -1239,7 +1242,8 @@ pub fn build_llm_prompt_turn_plan(
     Vec<StagedMediaRegistration>,
     Vec<StagedVideoRegistration>,
 )> {
-    let mut staging = LlmStaging::new(staged, is_staged, VideoSamplingParams::default());
+    // A chat may look at many clips: at 640 pixels 15 seconds are some 3,000 tokens, at 1344 some 15,000.
+    let mut staging = LlmStaging::new(staged, is_staged, VideoSamplingParams { max_edge: Some(CHAT_CLIP_EDGE), ..Default::default() });
     let (said, mut turns) = parse_conversation_messages(req.messages, &mut staging)?;
     let returned = turns.last().is_some_and(|last| last.role == PlanRole::Tool);
     if !returned || !req.prompt.text.trim().is_empty() || !req.prompt.references.is_empty() {

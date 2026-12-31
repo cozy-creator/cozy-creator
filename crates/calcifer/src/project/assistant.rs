@@ -17,11 +17,11 @@ use serde_json::{Value, json};
 
 use super::{
     Project,
-    chat::{self, Did},
+    chat,
     chat_line::{self, Goes, Message},
     folder::{self, Folder, Lock},
     format::{self, NODE_KIND, TEXT},
-    functions,
+    functions::{self, Wants},
     graph::name_key,
     vlm_routes,
     written::{Boxed, TOOL, Written},
@@ -36,7 +36,7 @@ const UNASKED: usize = 4;
 /// What it's told first, in place of a chat box's `functions::HERE` and `ABLE`. The same from one message to the next, so that what's saved of the
 /// conversation still fits.
 pub(super) const HERE: &str = "You are the assistant of a project in Cozy Creator, a program that makes pictures, videos, sound and words with AI models. The project is a canvas of boxes, each with a name. One that makes something has a tool, a prompt, and takes: what it made so far. In a prompt, <name> stands for what the box of that name shows.";
-pub(super) const ABLE: &str = "Do what the person wants with your functions. They name a box in words of their own: find it, read it, then change it. If you can't tell what they mean, ask one short question. Answer a question without changing anything. Write a prompt in one to four plain sentences that say everything, as the model that draws sees nothing of this talk. Render a box once it says what they want, unless they want to see it first. Answer briefly, in their language.";
+pub(super) const ABLE: &str = "Do what the person wants with your functions. They name a box in words of their own: find it, read it, then change it. If you can't tell what they mean, ask one short question. Answer a question without changing anything. Write a prompt in one to four plain sentences that say everything, as the model that draws sees nothing of this talk. Render a box once it says what they want, unless they want to see it first. Go on until what they asked for is done: look at what you made, and mend what isn't as asked. Say in the end what still isn't. Answer briefly, in their language.";
 
 fn found(written: &Written) -> Option<&Boxed> {
     written.boxes.iter().find(|held| held.id == ID)
@@ -162,17 +162,30 @@ pub(super) fn names(folder: &Folder) -> Result<String, Error> {
     Ok(format!("[The project's boxes: {}{more}]", named.join(", ")))
 }
 
-/// Whether chat `name` may start `more` takes for the message that answer `answer` belongs to without asking: it's the assistant's, a machine is
-/// ready, and with those it has started for it they aren't too many.
-pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &str, more: usize) -> Result<bool, Error> {
+/// Whether chat `name` may do the render that `wants` describes, for the message that answer `answer` belongs to, without asking: it's the assistant's, a
+/// machine is ready, and with those it has started for it they aren't too many, or its person has said yes to takes of all these boxes already.
+pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &str, wants: &Wants) -> Result<bool, Error> {
     if !is(&project.folder, name)? {
         return Ok(false);
     }
     let few = project.folder.reading_lock(|lock| {
         let Some(line) = lock.asset(name).and_then(|held| Some(chat::line(held, held.by_id(answer)?).0)) else { return false };
-        let Some(asked) = line.iter().position(|(_, turn)| turn.asks()) else { return false };
-        let started: usize = line[..=asked].iter().flat_map(|(_, turn)| turn.did.values()).flat_map(|did: &Did| &did.made).map(|made| made.takes.len()).sum();
-        started + more <= UNASKED
+        let Some(began) = chat::began(&line) else { return false };
+        let more: usize = wants.takes.values().map(|n| *n as usize).sum();
+        let (mut started, mut agreed) = (0, BTreeSet::new());
+        // Oldest first: what went past the count, somebody has said yes to. That outlasts a message in between, which is counted anew.
+        for (_, turn) in line[..=began].iter().rev() {
+            if turn.asks() {
+                started = 0;
+            }
+            for did in turn.own().filter_map(|call| turn.did.get(&call.id)) {
+                started += did.made.iter().map(|made| made.takes.len()).sum::<usize>();
+                if started > UNASKED {
+                    agreed.extend(did.made.iter().filter(|made| !made.takes.is_empty()).map(|made| &made.box_id));
+                }
+            }
+        }
+        started + more <= UNASKED || wants.takes.keys().all(|name| wants.of.iter().any(|(id, of)| of == name && agreed.contains(id)))
     })?;
     Ok(few && super::director_loop::ready_machine(api, project, &[])?.name.is_some())
 }

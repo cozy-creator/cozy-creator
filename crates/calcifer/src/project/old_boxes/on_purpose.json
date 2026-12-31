@@ -249,7 +249,7 @@
    },
    "/write/0/spec/payload/tools/functions/11": {
     "name": "render",
-    "description": "Makes new takes of boxes.",
+    "description": "Makes new takes of boxes. Of a Timeline it makes the shots that have none yet; once all have one, it puts the film together.",
     "parameters": {
      "type": "object",
      "properties": {
@@ -286,7 +286,7 @@
     "description": "For long words: the line to start from, the first is 0"
    },
    "/write/0/spec/payload/tools/functions/2/parameters/properties/take": null,
-   "/write/0/spec/payload/tools/functions/3/description": "Shows you what a box made.",
+   "/write/0/spec/payload/tools/functions/3/description": "Shows you what a box made: a picture, a clip, or a Timeline's film once it's put together. Without sound.",
    "/write/0/spec/payload/tools/functions/3/name": "look_at",
    "/write/0/spec/payload/tools/functions/3/parameters/properties/kind": null,
    "/write/0/spec/payload/tools/functions/3/parameters/properties/name": {
