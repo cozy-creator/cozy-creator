@@ -26,6 +26,7 @@ members = [
     "crates/models/gemma-lm",
     "crates/models/ideogram-4-6",
     "crates/models/ltx-2.5",
+    "crates/models/magi-2",
     "crates/models/minimax-h3",
     "crates/models/prompt-enhancer",
     "crates/models/qwen-image-2",

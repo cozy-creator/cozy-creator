@@ -1,0 +1,20 @@
+[package]
+name = "magi-2"
+description = "MAGI-2 by Sand.ai: video with sound from text, computed together by a transformer with small experts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "magi_2"
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+strassen = { path = "../../strassen" }
+
+[lints]
+workspace = true
