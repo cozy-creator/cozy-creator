@@ -1180,7 +1180,7 @@ async fn for_full<'a>(at: &At<'_>, args: &Args<'a>, full: &str) -> Result<(Args<
     let mut fields = given.get("fields").and_then(Value::as_object).cloned().unwrap_or_default();
     let read = at.project.folder.node_snapshot()?;
     let named = args.name("name")?;
-    let held = read.written.get(named).or_else(|| read.written.get(graph::mention(named)?.name));
+    let held = read.written.get(named);
     let own = |field: &str| held.and_then(|held| held.get(field)?.as_str()).map(str::trim).filter(|said| !said.is_empty());
     let model = match given.get("tool").or_else(|| fields.get("tool")).and_then(Value::as_str) {
         Some(asked) => Some(tool(at, asked).await?.id),
@@ -1209,12 +1209,13 @@ async fn for_full<'a>(at: &At<'_>, args: &Args<'a>, full: &str) -> Result<(Args<
 async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
     let full = args.words("expanded").filter(|words| !words.trim().is_empty());
+    let usual;
+    let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { (args, "") };
+    // After `usually`, which finds the box that the name means.
     let with = match full { Some(full) => Some(for_full(at, args, full).await?), None => None };
     let (args, said, keeps) = with.as_ref().map_or((args, "", true), |(args, said, keeps)| (args, said.as_str(), *keeps));
     let full = full.filter(|_| keeps).map(str::to_owned);
     let short = args.words("prompt").or_else(|| args.given.get("fields")?.get("prompt")?.as_str()).map(str::to_owned);
-    let usual;
-    let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { (args, "") };
     let named = args.name("name")?;
     not_own(at, named, "change")?;
     if !graph::is_name(named) {
