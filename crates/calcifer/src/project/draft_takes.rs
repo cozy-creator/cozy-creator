@@ -776,6 +776,8 @@ fn write_away(folder: &Folder, name: &str, mut draft: Draft, asked: &AssetPatch,
     }
     // A timeline that isn't right is refused, as the box refuses it.
     for (field, value) in super::tools::in_the_file(&asked.fields)?.0 {
+        // One that wasn't right stayed as it was written (`as_kept`).
+        if field == "tracks" { draft.fields.remove("timeline"); }
         match value.is_null() {
             true => drop(draft.fields.remove(&field)),
             false => drop(draft.fields.insert(field, value)),

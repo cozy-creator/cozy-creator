@@ -845,6 +845,23 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
     }
 }
 
+/// An Edit's draft with a timeline that isn't right can be put right while it's closed, and opened then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_timeline_in_a_draft_can_be_put_right() {
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| { written.added("cut", "cozy/edit", json!({"tracks": [{"clips": []}]}).as_object().unwrap()).unwrap(); });
+    let a = calcifer(&f, "ca", &f.a).await;
+    let wrong = json!({"tracks": [{"clips": [{"clip": "<a>", "gain": 0.3}]}]});
+    let right = json!({"tracks": [{"clips": [{"clip": "<a>"}]}]});
+    assert_eq!(ask("PUT", &a, "assets/cut/drafts/other", json!({"tool": "cozy/edit", "fields": {"timeline": wrong}})).await.0, 200);
+    let opens = async || ask("PATCH", &a, "assets/cut/drafts/other", json!({"active": true})).await;
+    assert_ne!(opens().await.0, 200);
+    let (status, said) = ask("PATCH", &a, "assets/cut/drafts/other", json!({"fields": {"timeline": right}})).await;
+    assert_eq!((status, &serde_json::from_str::<Value>(&said).unwrap()["fields"]["timeline"]), (200, &right));
+    let (status, said) = opens().await;
+    assert_eq!(status, 200, "{said}");
+}
+
 /// A save made on what a page read before the draft was there is that draft's all the same: what the box said then was another draft's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_draft_newer_than_what_a_save_was_made_on_takes_it_whole() {
