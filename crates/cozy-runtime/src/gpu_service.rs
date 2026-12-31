@@ -1355,7 +1355,8 @@ fn say(engine: &Engine, id: &str, stage: &str) {
 
 /// Extract a concise, human-readable model slug from a binding's `model` or `package` field
 /// (e.g. `"qwen/qwen-4-35b-a3b@0.1.0"` -> `"qwen-4-35b-a3b"`, `"minimax/minimax-h3-image"` ->
-/// `"minimax-h3-image"`). Skips empty values and ephemeral adapter view hashes (`view-<hex>`).
+/// `"minimax-h3-image"`). Skips empty values, ephemeral adapter view hashes (`view-<hex>`), and what a source outside the Hub was made
+/// into (`source-<hex>`).
 fn short_model_name(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1364,7 +1365,7 @@ fn short_model_name(raw: &str) -> Option<&str> {
     let without_ver = trimmed.split('@').next().unwrap_or(trimmed).trim();
     let without_scheme = without_ver.strip_prefix("hf://").unwrap_or(without_ver);
     let short = without_scheme.rsplit('/').next().unwrap_or(without_scheme).trim();
-    if short.is_empty() || (short.starts_with("view-") && short.len() > 16) {
+    if short.is_empty() || (["view-", "source-"].iter().any(|hash| short.starts_with(hash)) && short.len() > 16) {
         return None;
     }
     Some(short)
@@ -9270,6 +9271,10 @@ mod option_b_pool_tests {
                 1
             ),
             "loading ideogram-4-6 (12.4GB) on GPU 0"
+        );
+        assert_eq!(
+            loading_models_stage(&[named_slot("local/source-bc44366e9e9a18e7b9ad1e6a5cbd475d21ab1b59", "_/sam3", 1_700_000_000, false)], 0, 1),
+            "loading sam3 (1.7GB) on GPU 0"
         );
         assert_eq!(
             loading_models_stage(
