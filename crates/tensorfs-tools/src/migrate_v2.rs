@@ -1332,7 +1332,6 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("efficient-large-model/open-h3-regenerate-2k@0.1.0", "minimax-h3"),
     ("fal/auraface@0.1.1", "face-identity"),
     ("fal/flux-2-dev-turbo@0.2.0", "flux-2"),
-    ("facebook/sam-3.1@0.1.0", "sam3"),
     ("google/gemma-4-e2b-it@0.2.0", "ltx-2.5"),
     ("h94/ip-adapter-faceid-plusv2-sdxl@0.1.1", "sdxl"),
     ("h94/ip-adapter-faceid-plusv2-sdxl-lora@0.1.1", "sdxl"),
