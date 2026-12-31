@@ -502,6 +502,7 @@ mod cuda_impl {
         build_multimodal_coords,
     };
     use crate::sampler::{MagCacheConfig, MagCacheController, MagCacheDecision};
+    use crate::step_memory::StepMemory;
 
     const SLAB_PACK_ALIGN: usize = 256;
     static NCCL_GEN_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1345,110 +1346,6 @@ mod cuda_impl {
         resident_vram_mib: f64,
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn estimate_step_vram_bytes(
-        cfg: &Magi2Config,
-        local_seq: usize,
-        global_seq: usize,
-        world_size: usize,
-        owned_h: usize,
-        batch_factor: usize,
-        max_layer_slab: u64,
-        max_routed_slab: u64,
-        f32_chunk: usize,
-        ffn_chunk: usize,
-        scoped_low_vram: bool,
-        effective_vram_cap: u64,
-    ) -> u64 {
-        let c = cfg.hidden_size;
-        let d = cfg.head_dim;
-        let hq = cfg.num_heads_q;
-        let hkv = cfg.num_heads_kv;
-        let q_size = hq * d;
-        let kv_size = hkv * d;
-        let total_qkv = q_size + 2 * kv_size;
-        let width = cfg.residual_width();
-        let n_streams = cfg.mhc.num_stream;
-        let hc_out = 2 * n_streams + n_streams * n_streams;
-        let max_inter = cfg.moe.as_ref().map_or(cfg.intermediate_size, |m| {
-            cfg.intermediate_size
-                .max(m.shared_expert_intermediate_size)
-                .max(m.modality_specific_expert_intermediate_size)
-        });
-
-        let s_max = local_seq.saturating_mul(batch_factor) as u64;
-        let g_max = global_seq.saturating_mul(batch_factor) as u64;
-
-        let streams_bf16 = s_max * (width as u64) * 2;
-        let branch_bufs = 3 * s_max * (c as u64) * 2;
-        let f32_chunks = 2 * (f32_chunk as u64) * (width as u64) * 4;
-        let ffn_chunks = (ffn_chunk as u64) * ((3 * max_inter + c) as u64) * 2;
-        let mhc_small = if cfg.mhc.style != MhcStyle::None {
-            s_max * ((hc_out + 2 * n_streams + 2 * n_streams * n_streams) as u64) * 4
-        } else {
-            0
-        };
-
-        // The executor keeps keys and values repeated to every query head.
-        let repeated_kv = if hq == hkv { 0 } else { 2 * q_size };
-        let attn_base = s_max * (((total_qkv + 2 * q_size + 2 * kv_size + repeated_kv) * 2 + hq * 4) as u64);
-        let ulysses_ws = if world_size > 1 {
-            6 * (local_seq as u64) * (q_size as u64) * 2
-        } else {
-            0
-        };
-        let attn_bytes = attn_base + ulysses_ws;
-
-        let moe_bytes = if let Some(ref moe) = cfg.moe {
-            let mid = moe.moe_hidden_size(c) as u64;
-            let d_head = moe.head_dim(c) as u64;
-            let split_merge = 2 * s_max * mid * 2;
-            let ep_and_head = if owned_h == 0 {
-                0
-            } else if world_size > 1 {
-                2 * g_max * ((owned_h + 1) as u64) * d_head * 2
-            } else if owned_h > 1 {
-                2 * g_max * d_head * 2
-            } else {
-                0
-            };
-            let moe_exec_scratch = g_max
-                * ((2 * moe.top_k * moe.head_dim(c) * 2
-                    + moe.num_experts * 4
-                    + moe.top_k * 20
-                    + moe.head_dim(c) * 4) as u64)
-                + 384 * 1024 * 1024;
-            split_merge + ep_and_head + moe_exec_scratch
-        } else {
-            0
-        };
-
-        let working = if scoped_low_vram {
-            attn_bytes.max(moe_bytes)
-        } else {
-            attn_bytes + moe_bytes
-        };
-        let layer_staging = 2 * max_layer_slab;
-        let routed_staging = 2 * (max_routed_slab.saturating_mul(3) / 2);
-        let quant_act_scratch = s_max * (c as u64) * 2 + 256 * 1024 * 1024_u64;
-        let slack = if effective_vram_cap <= 8 * 1024 * 1024 * 1024 {
-            512 * 1024 * 1024_u64
-        } else {
-            1_536 * 1024 * 1024_u64
-        };
-
-        streams_bf16
-            .saturating_add(branch_bufs)
-            .saturating_add(f32_chunks)
-            .saturating_add(ffn_chunks)
-            .saturating_add(mhc_small)
-            .saturating_add(working)
-            .saturating_add(layer_staging)
-            .saturating_add(routed_staging)
-            .saturating_add(quant_act_scratch)
-            .saturating_add(slack)
-    }
-
     impl RankRuntime {
         #[allow(clippy::too_many_arguments)]
         fn init(
@@ -1479,7 +1376,6 @@ mod cuda_impl {
                 exec.warm_connect_nccl().map_err(map_strassen)?;
             }
 
-            let max_layer_slab = store.max_layer_slab_bytes();
             let max_routed_slab_u64 = store
                 .all_slab_layouts()
                 .iter()
@@ -1500,64 +1396,31 @@ mod cuda_impl {
                 .unwrap_or(0);
 
             let mut sequential_cfg = false;
-            let mut scoped_low_vram = effective_vram_cap <= 10 * 1024 * 1024 * 1024;
-            let mut f32_chunk_tokens = if scoped_low_vram { 1024 } else { 2048 };
-            let mut ffn_chunk_tokens = if scoped_low_vram { 2048 } else { 4096 };
-            let mut batch_factor = if cfg.eval.use_cfg { 2 } else { 1 };
-
-            let mut act_reserve = estimate_step_vram_bytes(
-                &cfg,
+            let mut step = StepMemory {
+                cfg: &cfg,
                 local_seq,
                 global_seq,
                 world_size,
-                owned_h_hint,
-                batch_factor,
-                max_layer_slab,
-                max_routed_slab_u64,
-                f32_chunk_tokens,
-                ffn_chunk_tokens,
-                scoped_low_vram,
-                effective_vram_cap,
-            );
+                owned_heads: owned_h_hint,
+                batch: if cfg.eval.use_cfg { 2 } else { 1 },
+                max_layer_slab: store.max_layer_slab_bytes(),
+                max_routed_slab: max_routed_slab_u64,
+                scoped: effective_vram_cap <= 10 * 1024 * 1024 * 1024,
+                vram_cap: effective_vram_cap,
+                attention: attention_backend,
+            };
+            let mut act_reserve = step.bytes();
             if cfg.eval.use_cfg && act_reserve > (effective_vram_cap * 65) / 100 {
                 sequential_cfg = true;
-                batch_factor = 1;
-                scoped_low_vram = true;
-                f32_chunk_tokens = 1024;
-                ffn_chunk_tokens = 2048;
-                act_reserve = estimate_step_vram_bytes(
-                    &cfg,
-                    local_seq,
-                    global_seq,
-                    world_size,
-                    owned_h_hint,
-                    batch_factor,
-                    max_layer_slab,
-                    max_routed_slab_u64,
-                    f32_chunk_tokens,
-                    ffn_chunk_tokens,
-                    scoped_low_vram,
-                    effective_vram_cap,
-                );
-            } else if !scoped_low_vram && act_reserve > (effective_vram_cap * 75) / 100 {
-                scoped_low_vram = true;
-                f32_chunk_tokens = 1024;
-                ffn_chunk_tokens = 2048;
-                act_reserve = estimate_step_vram_bytes(
-                    &cfg,
-                    local_seq,
-                    global_seq,
-                    world_size,
-                    owned_h_hint,
-                    batch_factor,
-                    max_layer_slab,
-                    max_routed_slab_u64,
-                    f32_chunk_tokens,
-                    ffn_chunk_tokens,
-                    scoped_low_vram,
-                    effective_vram_cap,
-                );
+                step.batch = 1;
+                step.scoped = true;
+                act_reserve = step.bytes();
+            } else if !step.scoped && act_reserve > (effective_vram_cap * 75) / 100 {
+                step.scoped = true;
+                act_reserve = step.bytes();
             }
+            let (scoped_low_vram, f32_chunk_tokens, ffn_chunk_tokens) =
+                (step.scoped, step.f32_chunk(), step.ffn_chunk());
 
             let safe_vram_weights = {
                 let (pre_used, total_hw) = exec.engine().mem_info().unwrap_or((0, effective_vram_cap));
