@@ -20,7 +20,7 @@ impl Shot {
 }
 
 impl Checked {
-    /// One of the Scene's shots as an MP4 without sound. `ffmpeg` is the program as the caller wants it started, without arguments. Frames go to it and the clip
+    /// A shot, by its number in the Scene, as an MP4 without sound. `ffmpeg` is the program as the caller wants it started, without arguments. Frames go to it and the clip
     /// comes back through pipes, so nothing is on any disk.
     ///
     /// In the frames beyond the shot's end, 16 at most, the Scene goes on and the camera stands.

@@ -9,7 +9,7 @@ const BACKGROUND: Rgb = [236, 233, 226];
 const NEAR: f64 = 0.08;
 
 impl Checked {
-    /// A room at second `t`, as the camera sees it.
+    /// A room at second `t`, as the camera sees it. `room` is one of the Scene's, or this panics.
     pub fn draw(&self, room: usize, t: f64, camera: &Camera, width: usize, height: usize) -> RgbImage {
         let mesh = Mesh::of(self, &self.now(room, t), room, camera.pos);
         Drawing::of(&mesh, View::new(camera, width, height)).picture(&mesh)

@@ -12,7 +12,7 @@ const INK: Rgb = [24, 24, 24];
 const PAPER: Rgb = [250, 249, 246];
 
 impl Checked {
-    /// A room at second `t` from above, the front below, with everybody's name and an arrow where they look, and the things' names.
+    /// A room, one of the Scene's, at second `t` from above, the front below, with everybody's name and an arrow where they look, and the things' names.
     pub fn plan(&self, room: usize, t: f64, width: usize, height: usize) -> RgbImage {
         let now = self.now(room, t);
         let people = || self.people.iter().zip(&now.people).filter_map(|(p, body)| Some((p, (*body)?.stance)));

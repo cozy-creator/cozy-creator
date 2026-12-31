@@ -4,6 +4,9 @@ use crate::{Rests, Scene};
 
 /// The longest shot, in seconds: as long as a Scene is planned.
 const LONGEST: f64 = 120.;
+/// No number of a Scene is larger, in metres, seconds, degrees or millimetres, and no size smaller.
+const MOST: f64 = 10_000.;
+const LEAST: f64 = 0.001;
 
 /// A Scene that is whole, so that it can be drawn.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,7 +22,7 @@ impl Deref for Checked {
 
 impl Scene {
     /// What can be drawn, or a plain sentence on the first thing that's wrong: every room, person and camera that is spoken of is there, times are
-    /// in order, and all numbers are numbers.
+    /// in order, and no number is out of all proportion.
     pub fn checked(self) -> Result<Checked, String> {
         let rooms = self.rooms.len();
         if rooms == 0 {
@@ -27,7 +30,7 @@ impl Scene {
         }
         for (i, r) in self.rooms.iter().enumerate() {
             numbers(&format!("Room {i}"), &[r.width, r.depth, r.height])?;
-            if r.width <= 0. || r.depth <= 0. || r.height < 0. {
+            if r.width < LEAST || r.depth < LEAST || r.height < 0. {
                 return Err(format!("Room {i} is {} by {} m and {} m high.", r.width, r.depth, r.height));
             }
         }
@@ -35,7 +38,7 @@ impl Scene {
         for (i, person) in self.people.iter().enumerate() {
             let who = named(&person.name, "Person", i);
             numbers(&who, &[person.height])?;
-            if person.height <= 0. {
+            if person.height < LEAST {
                 return Err(format!("{who} is {} m tall.", person.height));
             }
             in_order(&who, person.steps.iter().map(|step| step.t))?;
@@ -54,7 +57,7 @@ impl Scene {
         for (i, thing) in self.things.iter().enumerate() {
             let who = named(&thing.name, "Thing", i);
             numbers(&who, &thing.size)?;
-            if thing.size.iter().any(|v| *v <= 0.) {
+            if thing.size.iter().any(|v| *v < LEAST) {
                 return Err(format!("{who} has the size {:?}.", thing.size));
             }
             in_order(&who, thing.steps.iter().map(|(t, _)| *t))?;
@@ -87,7 +90,7 @@ impl Scene {
             in_order(&who, shot.camera.iter().map(|(t, _)| *t))?;
             for (_, camera) in &shot.camera {
                 numbers(&who, camera.pos.iter().chain(&camera.aim).chain([&camera.lens]).copied().collect::<Vec<_>>().as_slice())?;
-                if camera.lens <= 0. {
+                if camera.lens < LEAST {
                     return Err(format!("{who} has a lens of {} mm.", camera.lens));
                 }
                 if camera.pos == camera.aim {
@@ -104,7 +107,11 @@ fn named(name: &str, kind: &str, i: usize) -> String {
 }
 
 fn numbers(who: &str, numbers: &[f64]) -> Result<(), String> {
-    if numbers.iter().all(|v| v.is_finite()) { Ok(()) } else { Err(format!("{who} has a number that isn't one.")) }
+    match numbers.iter().find(|v| !(v.abs() <= MOST)) {
+        None => Ok(()),
+        Some(v) if v.is_finite() => Err(format!("{who} has the number {v}, and {MOST} is the most.")),
+        Some(_) => Err(format!("{who} has a number that isn't one.")),
+    }
 }
 
 fn in_order(who: &str, times: impl Iterator<Item = f64> + Clone) -> Result<(), String> {

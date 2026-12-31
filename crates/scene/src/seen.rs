@@ -26,14 +26,15 @@ pub struct Seen {
     /// How far a face is turned from us, up to 180: at 0 it looks into the camera, at 90 to the right of the picture, at -90 to the left. `None`
     /// for things and for who lies: their face looks up.
     pub turned: Option<f64>,
-    /// How much of it is seen, from 0 to 1: the rest is hidden, or outside the picture.
+    /// How much is seen of what the frame takes in of it, from 0 to 1: the rest is hidden. What's outside the frame doesn't count, so a head cut
+    /// in half by the edge can have 1.
     pub seen: f64,
     /// Who or what hides the most of it, but for a head's own body.
     pub hidden_by: Option<What>,
 }
 
 impl Checked {
-    /// The heads and the things that are in a room's picture at second `t`, hidden ones too. What isn't named is outside of it.
+    /// The heads and the things that are in the picture of a room, one of the Scene's, at second `t`, hidden ones too. What isn't named is outside of it.
     pub fn seen(&self, room: usize, t: f64, camera: &Camera, width: usize, height: usize) -> Vec<Seen> {
         let now = self.now(room, t);
         let mesh = Mesh::of(self, &now, room, camera.pos);
@@ -78,11 +79,10 @@ impl Mesh {
 
         let close = view.closer(from, to, POINTS);
         let drawing = Drawing::of(self, close);
-        // Each point of it is counted for its front and for its back, in all of these.
-        let (mut whole, mut inside, mut seen) = (0., 0_u32, 0_u32);
+        // Each point of it is counted for its front and for its back, in both of these.
+        let (mut inside, mut seen) = (0_u32, 0_u32);
         let mut hiders: Vec<(What, u32)> = Vec::new();
-        for flat @ [p, q, r] in parts().flat_map(|corners| drawing.view.flat(corners)) {
-            whole += ((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])).abs() / 2.;
+        for flat in parts().flat_map(|corners| drawing.view.flat(corners)) {
             View::rows(flat, POINTS, POINTS, |first, many, _, _| {
                 for front in (first..first + many).filter_map(|point| drawing.shows(point, self)) {
                     inside += 1;
@@ -103,7 +103,7 @@ impl Mesh {
             at: [0, 1].map(|i| (from[i] + to[i]) / 2. / frame[i]),
             size: [0, 1].map(|i| (high[i] - low[i]) / frame[i]),
             turned: None,
-            seen: (f64::from(seen) / whole).min(1.),
+            seen: f64::from(seen) / f64::from(inside),
             hidden_by: hiders.into_iter().max_by_key(|h| h.1).map(|h| h.0),
         })
     }

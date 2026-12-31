@@ -233,7 +233,13 @@ fn it_says_which_heads_and_things_are_seen_and_what_hides_them() {
     assert!(ring.seen > 0.95 && ring.hidden_by.is_none() && ring.turned.is_none(), "{ring:?}");
     assert!(lost.seen == 0. && lost.hidden_by == Some(What::Person(0)), "{lost:?}");
     assert!(in_hand.seen > 0.5, "{in_hand:?}");
-    assert!(table.size[0] > 1. && (0. ..1.).contains(&table.at[1]) && (0. ..1.).contains(&table.seen), "{table:?}");
+    assert!(table.size[0] > 1. && (0. ..1.).contains(&table.at[1]) && table.seen > 0.9, "{table:?}");
+    // The counter fills more than a third of this picture and reaches behind its camera.
+    let night = proofs().swap_remove(0).scene.checked().unwrap();
+    let radio = night.shots.iter().find(|shot| shot.name == "The_radio").unwrap();
+    let counter = night.things.iter().position(|thing| thing.name == "counter").unwrap();
+    let counter = *night.seen(0, 6.4, &radio.camera(6.4), 1344, 768).iter().find(|s| s.what == What::Thing(counter)).unwrap();
+    assert!(counter.seen > 0.5 && counter.size[0] > 1., "{counter:?}");
     // The same in a small picture.
     let small = scene.seen(0, 0., &camera, 160, 90);
     assert_eq!(small.len(), all.len());
@@ -246,10 +252,12 @@ fn it_says_which_heads_and_things_are_seen_and_what_hides_them() {
 #[test]
 fn a_scene_that_is_not_whole_is_refused_with_a_sentence() {
     type Spoil = fn(&mut Scene);
-    let spoiled: [(&str, Spoil); 16] = [
+    let spoiled: [(&str, Spoil); 18] = [
         ("The Scene has no room.", |s| s.rooms.clear()),
         ("Room 1 is 3 by 0 m and 5 m high.", |s| s.rooms[1].depth = 0.),
         ("Irena is in room 2 at second 69, but there are only 2, counted from 0.", |s| s.people[0].steps.iter_mut().filter_map(|step| step.to.as_mut()).filter(|to| to.room == 1).for_each(|to| to.room = 2)),
+        ("Room 0 is 0.0001 by 4.5 m and 2.7 m high.", |s| s.rooms[0].width = 1e-4),
+        ("table has the number -20000, and 10000 is the most.", |s| s.things[0].steps[0].1 = Rests::At { room: 0, at: [-2e4, 0.], z: 0., turn: 0. }),
         ("Irena is 0 m tall.", |s| s.people[0].height = 0.),
         ("Irena has a number that isn't one.", |s| s.people[0].steps[1].takes = f64::NAN),
         ("Irena has a number that isn't one.", |s| s.people[0].steps[1].by = vec![[f64::INFINITY, 0.]]),
