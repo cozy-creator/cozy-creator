@@ -432,13 +432,10 @@ fn for_the_assistant(guide: &str) -> String {
         None => line.split_once("}`. ").map(|(_, form)| format!("The full prompt is plain text. {form}")),
     });
     let mut kept = vec![form.unwrap_or_default()];
-    // Sheets of a Character that no box has by these names, with the lines below it.
-    let mut views = false;
     for section in guide.split("\n## ").skip(1).filter(|section| !["Parameter Inference Rules", "Example Output"].iter().any(|own| section.starts_with(own))) {
         kept.push(String::new());
         for (n, line) in section.trim_end().lines().enumerate() {
-            views = line.starts_with("- **Strict 1-image-per-character rule") || views && line.starts_with("  ");
-            if views || ["- **Reference judgement:**", "- **Follow instructions as director commands:**"].iter().any(|own| line.starts_with(own)) {
+            if ["- **Strict 1-image-per-character rule", "- **Reference judgement:**", "- **Follow instructions as director commands:**"].iter().any(|own| line.starts_with(own)) {
                 continue;
             }
             kept.push(match line.starts_with("- **Semantic asset tags:**") {
@@ -458,7 +455,7 @@ fn for_the_assistant(guide: &str) -> String {
         ("cite their semantic `<group>` tag (e.g., `<ashlyn>`)", "cite them by name (`<Mara>`)"),
         ("Cite multi-sheet characters by their semantic `<group>` tag (e.g., `<ashlyn>`)", "Cite characters by name (`<Mara>`)"),
         ("Cite multi-sheet characters by their `<group>` tag (e.g., `<ashlyn>`) or specific sheet (`<ashlyn.body>`, `<ashlyn.face>`)", "Cite characters by name (`<Mara>`)"),
-        ("Cite each selected character by its semantic `<group>` or chosen single-view `<id>` tag (e.g., `<ashlyn>` or `<ashlyn.front>`, never pairing two separate reference images for the same person)", "Cite each character by name (`<Mara>`)"),
+        ("Cite each character by one tag (`<ashlyn>`)", "Cite each character by name (`<Mara>`)"),
         ("Bind non-edit reference assets from", "Bind the other pictures from"),
         (" into `prompt`", " into it"),
         (" inside `prompt`", ""),
