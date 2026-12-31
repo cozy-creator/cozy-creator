@@ -725,6 +725,9 @@ pub struct RentalDevelopment {
 /// What a rental request costs an hour at the offer it would buy (`POST /v1/rental-quotes`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RentalQuote {
+    /// Human-readable product label supplied by the Hub, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// The one price an hour, the machine with its disk and traffic: an order sends it back as its cap.
     #[serde(default)]
     pub price_usd_micros_per_hour: i64,
@@ -776,6 +779,8 @@ pub struct Rental {
     pub state: String,
     /// The product asked for.
     pub sku: Option<String>,
+    /// Human-readable product label supplied by the Hub, when present.
+    pub sku_display_name: Option<String>,
     /// The card asked for.
     pub requested_accelerator_model: String,
     pub accelerator_count: i64,

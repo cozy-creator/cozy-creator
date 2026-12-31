@@ -105,6 +105,7 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
       <KV
       rows={[
         ["Type", kindWords(machine)],
+        ["Product", rental?.display_name?.trim() || undefined],
         ["Running for", rental ? span((now - rental.rented_at_ms) / 1000) : status && span((now - status.started_at_ms) / 1000)],
         ["Cozy", status && `${status.version}${status.dev ? " (dev)" : ""}`],
         ["Executor", status?.executor_backend],
