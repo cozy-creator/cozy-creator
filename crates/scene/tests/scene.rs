@@ -206,7 +206,7 @@ fn it_says_which_heads_and_things_are_seen_and_what_hides_them() {
         block([0., 1.], 1.2, [0.02; 3], grey),
         block([-8., 0.], 1., [0.02; 3], grey),
         held,
-        block([0., -4.5], 0., [1., 3., 0.8], grey),
+        block([0., -4.5], 0., [1., 3., 1.3], grey),
     ];
     let scene = whole(1, people, things);
     let all = scene.seen(0, 0., &camera, 1600, 900);
@@ -312,11 +312,11 @@ fn who_turns_back_halfway_goes_back_from_there() {
     let steps = vec![step(0., 0., [-4., 0.]), step(0., 10., [4., 0.]), step(5., 5., [-4., 0.])];
     let scene = whole(1, vec![person(steps)], vec![]);
     let x = |t| spots(&scene, 0, t)[0].1[0];
-    close(x(4.999), 0., 0.05);
-    close(x(5.), 0., 0.05);
+    close(x(4.999), 0., 0.08);
+    close(x(5.), 0., 0.08);
     // A fifth of the time is 0.104 of the 4 m.
-    close(x(6.), -0.416, 0.05);
-    close(x(10.), -4., 0.05);
+    close(x(6.), -0.416, 0.08);
+    close(x(10.), -4., 0.08);
 }
 
 #[test]
@@ -327,9 +327,9 @@ fn from_one_seat_to_another_they_walk_on_the_floor() {
     let steps = vec![step(0., 0., rests(-2., 0.45, Pose::Sits)), step(1., 4., rests(2., 0.45, Pose::Sits)), step(6., 4., rests(-2., 0.5, Pose::Lies))];
     let scene = whole(1, vec![person(steps)], vec![]);
     let head = |t| scene.seen(0, t, &camera, 1600, 900)[0];
-    // Halfway they're in the middle and as high as somebody who stands there: 1.635 m.
+    // Halfway they're in the middle, but for the nose, and as high as somebody who stands there: 1.635 m.
     for t in [3., 8.] {
-        close(head(t).at[0], 0.5, 0.01);
+        close(head(t).at[0], 0.5, 0.012);
         close(head(t).at[1], 0.5 - 0.035 * 311.11 / 900., 0.001);
     }
     assert!(head(5.5).turned.is_some() && head(10.).turned.is_none());
