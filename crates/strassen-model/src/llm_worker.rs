@@ -12,7 +12,7 @@
 //!   `Session<'r>` on the next step boundary, releasing its KV buffers back to `varena` right away
 //!   so surviving or newly arriving chats can immediately grow into the freed capacity.
 //!
-//! Strictly `#![forbid(unsafe_code)]`, zero `cozy-runtime` dependency.
+//! Strictly `#![forbid(unsafe_code)]`, zero `gpu-worker` dependency.
 
 #![forbid(unsafe_code)]
 

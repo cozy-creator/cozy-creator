@@ -1,13 +1,13 @@
 //! End-to-end client/server zero-knowledge vault sync integration tests.
 //!
-//! Spins up a real pinned-TLS Engine `/v1/vaults/*` peer server (`engine::in_process::VaultPeerServer`)
+//! Spins up a real pinned-TLS Engine `/v1/vaults/*` peer server (`cozy_runtime::in_process::VaultPeerServer`)
 //! backed by a real `VaultStore`, connects Calcifer's real `machine_client::Machine`, and drives
 //! `project_vault::sync::SyncKeys` + `vault_sync` against real Cozy `project.db` + `files/` folders.
 use std::{fs, path::Path as FsPath, sync::Arc};
 
 use api::{error::Kind, machine::PeerTier};
 use api::machine::capability::MlDsa65Keypair;
-use engine::in_process::VaultPeerServer;
+use cozy_runtime::in_process::VaultPeerServer;
 use project_vault::{Credential, Keybag, SecretString, sync::SyncKeys};
 use sha2::{Digest as _, Sha256};
 

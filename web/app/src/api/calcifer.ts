@@ -902,7 +902,8 @@ models?: Array<string>, bytes_left: number,
 gpus?: Array<number>, };
 
 /**
- * A clip: an asset, and the part of it. Its place in the list is its place on the track, with no gaps. Points are frames at the Edit's rate.
+ * A clip: an asset, and the part of it. Its place in the list is its place on the track, right behind the one before it, or later where it's
+ * put `at` a frame of its own. Points are frames at the Edit's rate.
  */
 export type Clip = {
 /**
@@ -925,6 +926,10 @@ frames?: number | null,
  * None: as its Edit's `framing`.
  */
 framing?: Framing | null,
+/**
+ * The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
+ */
+at?: number | null,
 /**
  * On a version's clip: the file it cut.
  */
@@ -970,6 +975,10 @@ frames?: number | null,
  * None: as its Edit's `framing`.
  */
 framing?: Framing | null,
+/**
+ * The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
+ */
+at?: number | null,
 /**
  * On a version's clip: the file it cut.
  */
@@ -1192,7 +1201,11 @@ made?: string | null, tool: string | null, fields: { [key in string]: JsonValue 
 /**
  * `PATCH /v1/projects/{id}/assets/{name}/drafts/{draft}`: what it names of this draft, open or not, as `AssetPatch` does of a box.
  */
-export type DraftPatch = { fields?: { [key in string]: JsonValue }, tool?: string | null, typed?: Typed | null,
+export type DraftPatch = { fields?: { [key in string]: JsonValue }, tool?: string | null,
+/**
+ * As `AssetPatch::made_on` and `after`, of the draft.
+ */
+made_on?: { [key in string]: Array<string> }, after?: Unanswered | null, typed?: Typed | null,
 /**
  * True opens it: the box says this one from now, and what it said stays in the draft it was. False: the box has no open draft.
  */
@@ -1202,6 +1215,11 @@ active?: boolean | null, };
  * Its answer.
  */
 export type DraftPatched = { drafts: Drafts,
+/**
+ * What the draft says now, and what it said before: the box's own while it's open. The same if nothing changed; empty once it's gone, as one is that's
+ * left after its take.
+ */
+etag: string, was: string, warnings?: Array<string>,
 /**
  * Each field written, whole, as the draft has it at `heads`.
  */
@@ -1248,7 +1266,7 @@ machine?: string | null, };
  */
 export type Environment = { installation: string, package: string, release: string, hub: string,
 /**
- * The cozy-runtime installed in it: the machine's, or a newer one its package needs.
+ * The gpu-worker installed in it: the machine's, or a newer one its package needs.
  */
 runtime: string,
 /**
@@ -3157,7 +3175,7 @@ export type PackageSource = "builtin" | "wasm";
 export type PeerTier = "compute" | "vault_peer" | "unknown";
 
 /**
- * Pick up from here: a take, by mention, and the frame its new part starts at. Never written to its box; the take it makes records it.
+ * Pick up from here: a take, by mention, and the frame its new part starts at: one render's own, or a draft's, as its `pickup`. The take it makes records it.
  */
 export type Pickup = {
 /**
@@ -3572,6 +3590,10 @@ usd_micros_per_hour: number, disk_gb: number, expected_hours: number, expected_d
  */
 agreed: Agreed,
 /**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null,
+/**
  * What the Hub changed of the ask to quote it.
  */
 warnings?: Array<string>,
@@ -3748,7 +3770,11 @@ export type Rental = {
 /**
  * The product asked for, or the card when another client rented it.
  */
-sku: string, accelerator: string, gpus: number, usd_micros_per_hour: number, spend_usd_micros?: number | null,
+sku: string,
+/**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null, accelerator: string, gpus: number, usd_micros_per_hour: number, spend_usd_micros?: number | null,
 /**
  * `charged`, `unmetered` or `estimate`.
  */
@@ -3791,7 +3817,11 @@ export type RentalPriceEstimate = { hours: number, download_gb: number, gpu_usd_
 /**
  * One product (a GPU card, or the CPU machine) with the widths buyable now.
  */
-export type RentalSku = { name: string, accelerator_model: string, base_worker_profile: string,
+export type RentalSku = { name: string,
+/**
+ * Human-readable product label supplied by the Hub, when present.
+ */
+display_name?: string | null, accelerator_model: string, base_worker_profile: string,
 /**
  * major.minor; empty for the CPU product.
  */
@@ -4843,7 +4873,11 @@ min?: number | null, max?: number | null,
 /**
  * The most of a length that's made in several goes once it's over `max`, which is what one makes (`Tool::any_length`).
  */
-longest?: number | null, step?: number | null,
+longest?: number | null,
+/**
+ * The seconds that each of those goes after the first adds at most.
+ */
+adds?: number | null, step?: number | null,
 /**
  * What a number counts: `s`.
  */

@@ -173,7 +173,7 @@ function faceNow(seen: Seen): Face {
   const unread = !run && !!view.asset?.making?.length
   const sku = machine?.rental?.sku
   // The sentence it began with, once it has a name too.
-  const coming = rented && (machine.placeholder ?? (sku && `${rentingWords(sku, machine.rental?.gpus)} · ${run?.machine}`))
+  const coming = rented && (machine.placeholder ?? (sku && `${rentingWords(sku, machine.rental?.gpus, machine.rental?.display_name)} · ${run?.machine}`))
   const where = run?.machine ? coming || run.machine : unread ? "" : "Choosing a machine"
   const face = (phase: string, state: string, on = where, count?: string): Face => ({ phase, machine: on, state, ...(count ? { count } : {}) })
   // Waiting on its machine's install or download it says so, with nothing of how far that is: each is its machine's, shown once there,

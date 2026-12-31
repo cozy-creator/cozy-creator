@@ -206,7 +206,8 @@ function RentFor({ name, again, onRented }: { name: string; again?: Card; onRent
       quote={quote}
       first={again}
       onAgree={(card, _, quote) => {
-        order.set({ state: "quoted", order: { sku: card.on.slice("new:".length), gpus: card.gpus }, quote, key: `rent-${crypto.randomUUID()}` })
+        const displayName = quote.display_name?.trim() || undefined
+        order.set({ state: "quoted", order: { sku: card.on.slice("new:".length), gpus: card.gpus }, displayName, quote, key: `rent-${crypto.randomUUID()}` })
         void place(client).then((machine) => machine && rented(machine))
       }}
     />

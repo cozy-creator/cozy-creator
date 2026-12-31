@@ -2,7 +2,7 @@
 //! - Remote machines use [`crate::compute_machine::RemoteMachine`] (pinned-TLS HTTP/2 control +
 //!   HTTP/1.1 bulk lanes via `machine_client`).
 //! - In-process local machines use [`crate::compute_machine::InProcessMachine`] directly against
-//!   `engine::in_process::InProcessMachine`.
+//!   `cozy_runtime::in_process::InProcessMachine`.
 use std::{
     path::Path,
     pin::Pin,
@@ -127,7 +127,7 @@ impl Link {
     }
 
     /// An in-process `Link` backed directly by a local engine instance.
-    pub(crate) fn in_process(machine: engine::in_process::InProcessMachine) -> Self {
+    pub(crate) fn in_process(machine: cozy_runtime::in_process::InProcessMachine) -> Self {
         Self::from_machine(Arc::new(InProcessMachine::new(machine)))
     }
 

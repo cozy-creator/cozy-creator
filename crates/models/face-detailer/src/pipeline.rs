@@ -1,6 +1,6 @@
 //! End-to-end model-agnostic `FaceDetailerPipeline` orchestrator (`cozy-creator#4347`).
 //!
-//! Exposes two complementary, architecture-agnostic strategies ready for `cozy-runtime`:
+//! Exposes two complementary, architecture-agnostic strategies ready for `gpu-worker`:
 //! - **Strategy A ([`augment_references_with_face_crops`])**: Pass-1 input reference
 //!   augmentation — detects small faces (`area < max_face_area_fraction`, default `20%`) inside
 //!   wide/full-body reference photos and appends tight, head-and-hair-inclusive face crops so

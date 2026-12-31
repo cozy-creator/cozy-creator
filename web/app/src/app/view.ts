@@ -57,6 +57,7 @@ function write(key: string, value: unknown) {
 const TOOLS_KEY = "cozy.tools-shut"
 const ASSETS_KEY = "cozy.timeline-assets"
 const ASSISTANT_KEY = "cozy.assistant-height"
+const ASSISTANT_WIDTH = "cozy.assistant-width"
 const NSFW_KEY = "cozy.show-nsfw"
 
 /** The global Settings preference starts on; an explicitly saved false remains off. */
@@ -85,6 +86,9 @@ export const saveAssetsView = (id: string | null, view: AssetsView) => void asse
 
 /** How high somebody has pulled the chat: over the canvas, and in Focus, where it's else level with the frame. */
 export const loadAssistantHeight = (where: "canvas" | "focus") => read<number>(`${ASSISTANT_KEY}-${where}`) ?? undefined
+/** How wide somebody has pulled the chat, in every project. */
+export const loadAssistantWidth = () => read<number>(ASSISTANT_WIDTH) ?? undefined
+export const saveAssistantWidth = (width: number | undefined) => write(ASSISTANT_WIDTH, width ?? null)
 export const saveAssistantHeight = (where: "canvas" | "focus", height: number | undefined) => write(`${ASSISTANT_KEY}-${where}`, height ?? null)
 
 export const loadViewport = (id: string | null) => id ? views.get(id)?.viewport ?? null : null

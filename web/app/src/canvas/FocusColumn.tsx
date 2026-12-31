@@ -52,13 +52,12 @@ export function useGoesThere(element: RefObject<HTMLElement | null>, when: unkno
   }, [element, when, wide])
 }
 
-/** The left column of Focus: room for the assistant's chat while it's open, and the references below it. The chat ends level with the frame. In a
- *  low window it gets smaller first, then the references scroll. Beside a film it's as high as the film's room. It isn't in here itself, as it's the same one on the canvas: it lies over
- *  its room (`AssistantCard`). */
+/** The left column of Focus: room for the assistant's chat while it's open, and the references below it. The chat has
+ *  what they leave, and most of the column in any case: more of them scroll. Beside a film it's as high as the film's room. It isn't in here itself,
+ *  as it's the same one on the canvas: it lies over its room (`AssistantCard`). */
 export function FocusColumn({ children }: { children?: ReactNode }) {
   const store = useCanvasStore()
   const beside = useChatBeside()
-  const level = useSignal(store.frameHeight)
   const pulled = useSignal(store.chatPulled) ?? loadAssistantHeight("focus")
   const room = useRef<HTMLDivElement>(null)
   const below = useRef<HTMLDivElement>(null)
@@ -67,9 +66,9 @@ export function FocusColumn({ children }: { children?: ReactNode }) {
     const held = room.current
     if (!beside || !held) return
     const measure = () => {
-      const { top, height } = held.getBoundingClientRect()
+      const { top, height, width } = held.getBoundingClientRect()
       const was = store.chatRoom.get()
-      if (was?.top !== top || was.height !== height) store.chatRoom.set({ top, height })
+      if (was?.top !== top || was.height !== height || was.width !== width) store.chatRoom.set({ top, height, width })
     }
     measure()
     const observer = new ResizeObserver(measure)
@@ -83,7 +82,7 @@ export function FocusColumn({ children }: { children?: ReactNode }) {
   }, [store, beside])
   return (
     <div className="focus-column">
-      {beside && <div ref={room} className="focus-chat-room" data-pulled={pulled ? true : undefined} style={{ flexBasis: pulled ?? (level || 520) }} />}
+      {beside && <div ref={room} className="focus-chat-room" data-pulled={pulled ? true : undefined} style={pulled ? { flexBasis: pulled } : undefined} />}
       {children && <div ref={below} className="focus-column-below">{children}</div>}
     </div>
   )

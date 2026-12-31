@@ -10,17 +10,20 @@ import { useSignal } from "../../ui/signal"
 import { carriedAt, LET_GO, type LetGo } from "../carry"
 import { CornerResize } from "../card/CornerResize"
 import { TakesRail } from "../card/TakesRail"
+import type { CanvasStore } from "../CanvasStore"
 import { useCanvasStore, useElement } from "../context"
 import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
+import { readable } from "../names"
 import { displayAspect, isRatio, valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
 import { AssetsPanel } from "./AssetsPanel"
 import { isJoining } from "./exportFilm"
-import { boxOf, broughtBack, clipAt, clockAt, clipOf, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, heldToTakes, indexAt, isCutNow, isStill, lay, mention, moved, named, plannedOf, type Placed, rulerLabel, split, trimmedIn, trimmedOut, withPlans, xOf } from "./model"
+import { asPlanned, boxOf, broughtBack, clipAt, clipOf, clockAt, closed, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, heldToTakes, indexAt, inSteps, isCutNow, isStill, lay, lengthOf, letGo, mention, named, type Placed, plannedOf, type Pulled, resized, rulerLabel, sameCut, snapped, span, split, trimmedIn, trimmedOut, without, withPlans, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
 import { Preview } from "./Preview"
+import { CloseInPlace } from "../RenderOnNew"
 import { FilmActions } from "./FilmActions"
 import { PlannedWords } from "./ShotSheet"
 import "./timeline.css"
@@ -31,6 +34,14 @@ const SLOT = 132
 /** What the line shows from left to right as it opens, whatever is on it. An empty one shows it in slots of a shot each. */
 const OPEN_S = 30
 const SLOT_S = 10
+/** Narrower than this, a clip's handles stand outside it. */
+const NARROW = 56
+/** Narrower than this, a clip's name wouldn't show a few letters: it's in its tooltip. */
+const NAMELESS = 44
+/** A dragged clip's ends meet another one's within so many pixels. */
+const SNAPS = 8
+/** A pull this near the end of the line rolls it on. */
+const ROLLS = 40
 /** The clips part this far for what's being dragged in. */
 const GAP = 64
 /** Out to 20 minutes, in to a few frames. */
@@ -38,6 +49,14 @@ const LEAST_ZOOM = 1 / 40
 const MOST_ZOOM = 64
 /** A cut changed this long ago, and nothing since, is joined into its next version. */
 const JOIN_MS = 1200
+
+/** So many frames in seconds, as short as they can be said. */
+const tenths = (frames: number, fps: number) => Math.round((frames / fps) * 10) / 10
+/** How long a shot that's pulled will be asked for. */
+const plannedSeconds = (store: CanvasStore, { clip, frames }: Placed, fps: number) => {
+  const takes = lengthOf(store, boxOf(clip))
+  return takes ? inSteps(frames, fps, takes) : tenths(frames, fps)
+}
 
 /** Follows a pointer, wherever it goes, until it lets go. */
 function follow(event: ReactPointerEvent, moving: (event: PointerEvent) => void, ended: () => void) {
@@ -108,11 +127,17 @@ const Clip = memo(function Clip({
       onMenu(index, event.clientX, event.clientY)
     },
   }
+  // Too narrow for a handle at each end and something to hold it by between them: they stand outside.
+  const short = place.w < NARROW ? "short" : ""
+  const handles = (["in", "out"] as const).map((side) => (
+    <i key={side} className={`tl-handle ${side}`} aria-label={`Pull the ${side === "in" ? "start" : "end"} of ${name}`} onPointerDown={(event) => onHandle(event, index, side)} />
+  ))
   if (plannedOf(clip)) {
     return (
-      <div className={`tl-clip planned ${selected ? "on" : ""} ${lifted ? "lifted" : ""}`} style={{ transform: `translateX(${x}px)`, width: place.w }} title={`${name} isn't made yet. The film goes on without it.`} {...common}>
-        <span className="tl-name">{name}</span>
+      <div className={`tl-clip planned ${short} ${selected ? "on" : ""} ${lifted ? "lifted" : ""}`} style={{ transform: `translateX(${x}px)`, width: place.w }} title={`${name} isn't made yet. The film goes on without it.`} {...common}>
+        {place.w >= NAMELESS && <span className="tl-name">{readable(name)}</span>}
         <PlannedWords clip={clip} />
+        {handles}
       </div>
     )
   }
@@ -125,16 +150,15 @@ const Clip = memo(function Clip({
     )
   }
   return (
-    <div className={`tl-clip ${selected ? "on" : ""} ${lifted ? "lifted" : ""}`} style={{ transform: `translateX(${x}px)`, width: place.w }} title={`${name} · ${clockAt(place.frames, fps)}`} {...common}>
+    <div className={`tl-clip ${short} ${selected ? "on" : ""} ${lifted ? "lifted" : ""}`} style={{ transform: `translateX(${x}px)`, width: place.w }} title={`${name} · ${clockAt(place.frames, fps)}`} {...common}>
       <div className="tl-picture">
         <Strip place={place} scale={scale} />
-        <span className="tl-name">{name}</span>
+        {place.w >= NAMELESS && <span className="tl-name">{readable(name)}</span>}
       </div>
       <div className="tl-sound">
         <Sound place={place} scale={scale} />
       </div>
-      <i className="tl-handle in" aria-label={`Trim the start of ${name}`} onPointerDown={(event) => onHandle(event, index, "in")} />
-      <i className="tl-handle out" aria-label={`Trim the end of ${name}`} onPointerDown={(event) => onHandle(event, index, "out")} />
+      {handles}
     </div>
   )
 })
@@ -199,25 +223,35 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   const reading = viewed ?? asset?.timeline
   const written = reading?.tracks[0]?.clips ?? NONE
   const [draft, setDraft] = useState<ClipNow[] | null>(null)
+  const drafted = useRef(draft)
+  drafted.current = draft
   // What the version was cut with that the draft carries on from, until the box says the same.
   const [carried, setCarried] = useState<CutSettings | null>(null)
   const from = viewed ?? (draft ? carried : null)
   const carrying = useRef({ viewed, from })
   carrying.current = { viewed, from }
   const fps = (from ?? asset?.timeline)?.fps ?? 24
+  /** A shot that isn't made yet, at the length it's pulled to. */
+  const [pulledTo, setPulledTo] = useState<Pulled | null>(null)
   // The lengths their boxes ask for, wherever they're changed.
-  const plans = useSyncExternalStore(store.sceneRevision.subscribe, () => withPlans(store, draft ?? written, fps).map((clip) => plannedOf(clip) || clip.missing).join())
+  const plans = useSyncExternalStore(store.sceneRevision.subscribe, () => withPlans(store, draft ?? written, fps, pulledTo).map((clip) => plannedOf(clip) || clip.missing).join())
   // biome-ignore lint/correctness/useExhaustiveDependencies: `plans` says that a planned length changed
-  const clips = useMemo(() => withPlans(store, draft ?? written, fps), [store, draft, written, fps, plans])
+  const clips = useMemo(() => withPlans(store, draft ?? written, fps, pulledTo), [store, draft, written, fps, plans, pulledTo])
   const [leftAt] = useState(view?.ui.leftAt)
   const [selected, setSelected] = useState<number | null>(leftAt?.clip ?? null)
-  const [zoom, setZoom] = useState(1)
+  const [zoom, setZoom] = useState(leftAt?.zoom ?? 1)
   const [room, setRoom] = useState(0)
   const [seen, setSeen] = useState({ from: 0, to: 0 })
   const [caret, setCaret] = useState<number | null>(null)
   const [frozen, setFrozen] = useState<number | null>(null)
-  const [lift, setLift] = useState<{ from: number; to: number; x: number } | null>(null)
-  const [trim, setTrim] = useState<{ index: number; side: "in" | "out" } | null>(null)
+  /** The clip that's dragged, and the frame it would begin at. */
+  const [lift, setLift] = useState<{ from: number; to: number } | null>(null)
+  /** The gap that's picked: the one before this clip. */
+  const [pickedGap, setPickedGap] = useState<number | null>(null)
+  /** The end being pulled, and why it goes no further. */
+  const [trim, setTrim] = useState<{ index: number; side: "in" | "out"; stop?: string } | null>(null)
+  /** A clip was pulled past the end of its video: how long it would have been. */
+  const [longer, setLonger] = useState<{ clip: string; index: number; seconds: number } | null>(null)
   const [preview] = useState(() => new Preview(client, store.projectId))
   const scroller = useRef<HTMLDivElement>(null)
   const track = useRef<HTMLDivElement>(null)
@@ -239,6 +273,10 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   const pressed = useRef<number | null>(null)
   const writing = useRef(false)
   const pendingWrite = useRef<Record<string, unknown> | null>(null)
+  /** The step of Undo that write is part of, where it's more than the cut. */
+  const pendingStep = useRef<string | undefined>(undefined)
+  /** Whether a cut is still on its way to being what's read. */
+  const pending = useCallback(() => Boolean(writing.current || pendingWrite.current || awaited.current), [])
   // The cut the draft was drawn from. None: a version's goes back whole.
   const drawn = useRef<{ timeline?: unknown }>({})
   const drafting = useRef(false)
@@ -262,7 +300,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
         writing.current = false
         return
       }
-      const answer = await store.patchInTurn(targetName, fields, drawn.current)
+      const answer = await store.patchInTurn(targetName, fields, drawn.current, pendingStep.current)
       drawn.current = fields
       answered = answer.etag
       if (answer.warnings?.length) here(answer.warnings.join(" "))
@@ -327,7 +365,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   )
 
   const scale = frozen ?? (Math.max(1, room) / (OPEN_S * fps)) * zoom
-  const shown = useMemo(() => (lift ? moved(clips, lift.from, lift.to) : clips), [clips, lift])
+  const lifted = useMemo(() => lift && letGo(clips, fps, lift.from, lift.to), [clips, fps, lift])
+  const shown = lifted?.clips ?? clips
   const layout = useMemo(() => lay(shown, fps, scale), [shown, fps, scale])
   // The line goes on past the last clip.
   const lineWidth = Math.max(room, layout.width + SLOT + (caret === null ? 0 : GAP))
@@ -375,7 +414,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
 
   /** `next` is the cut from now on, made with `change` too: with all that a version was cut with, if it's one that's on the screen. */
   const commit = useCallback(
-    (next: ClipNow[], change: CutSettings = {}) => {
+    (next: ClipNow[], change: CutSettings = {}, step?: string) => {
       if (!gesture.current) begin()
       gesture.current = false
       awaited.current = null
@@ -386,6 +425,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       const targetName = resolveName()
       const now = targetName ? valuesOf(store.get(targetName)) : {}
       pendingWrite.current = { ...pendingWrite.current, ...(viewed && broughtBack(viewed, now)), ...cutFields(current.current, next, shaped.current), ...change }
+      pendingStep.current = step
       setCarried(from && { ...from, ...change })
       void flushWrite()
       // What's on the screen is what the edit is now, whichever version it carried on from.
@@ -405,6 +445,25 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     const held = track.current?.getBoundingClientRect()
     return held && held.width ? ((clientX - held.left) / held.width) * track.current!.offsetWidth : 0
   }, [])
+
+  // How it is as Focus leaves it, and there again.
+  const picks = useRef(selected)
+  picks.current = selected
+  const zoomed = useRef(zoom)
+  zoomed.current = zoom
+  useEffect(() => {
+    const at = () => ({ clip: picks.current, frame: preview.frame.get(), zoom: zoomed.current, left: scroller.current?.scrollLeft ?? 0 })
+    store.timelineAt = at
+    return () => {
+      if (store.timelineAt === at) store.timelineAt = undefined
+    }
+  }, [preview, store])
+  const scrolled = useRef(!leftAt)
+  useLayoutEffect(() => {
+    if (scrolled.current || !room || !layout.frames || !scroller.current) return
+    scrolled.current = true
+    scroller.current.scrollLeft = leftAt?.left ?? 0
+  }, [layout, room, leftAt])
 
   /** Zoomed to `next` times how it opens, around `anchor` (a client x), else the playhead. */
   const zoomTo = useCallback(
@@ -457,8 +516,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     if (to.x < held.scrollLeft) held.scrollLeft = to.x
     else if (end > held.scrollLeft + held.clientWidth) held.scrollLeft = Math.min(to.x, end - held.clientWidth)
   }, [])
-  // One that's just been put there, or was left for its box, once it's laid out.
-  const bringing = useRef(leftAt?.clip ?? null)
+  // One that's just been put there, once it's laid out.
+  const bringing = useRef<number | null>(null)
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new layout is what it waits for
   useLayoutEffect(() => {
     if (bringing.current === null || !room) return
@@ -481,12 +540,41 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       if (!to) return
       armed.current = null
       pressed.current = null
+      setPickedGap(null)
       setSelected(to.index)
       preview.seek(to.at)
       bring(to.index)
     },
     [bring, preview, selected],
   )
+
+  /** Follows a pointer with `go`, also while it's held at an end of the line, which then rolls on under it. */
+  const rolling = useCallback((event: ReactPointerEvent, go: (clientX: number) => void, ended: () => void) => {
+    let x = event.clientX
+    let roll = 0
+    const rolls = () => {
+      const held = scroller.current
+      if (held) {
+        const seen = held.getBoundingClientRect()
+        const was = held.scrollLeft
+        held.scrollLeft += (x > seen.right - ROLLS ? x - seen.right + ROLLS : x < seen.left + ROLLS ? x - seen.left - ROLLS : 0) / 4
+        if (held.scrollLeft !== was) go(x)
+      }
+      roll = requestAnimationFrame(rolls)
+    }
+    follow(
+      event,
+      (next) => {
+        x = next.clientX
+        roll ||= requestAnimationFrame(rolls)
+        go(x)
+      },
+      () => {
+        cancelAnimationFrame(roll)
+        ended()
+      },
+    )
+  }, [])
 
   const scrub = useCallback(
     (event: ReactPointerEvent) => {
@@ -495,6 +583,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       armed.current = null
       pressed.current = null
       setSelected(null)
+      setPickedGap(null)
       preview.seek(frameAt(place.current, xAt(event.clientX)))
       follow(event, (next) => preview.seek(frameAt(place.current, xAt(next.clientX))), () => {})
     },
@@ -507,49 +596,60 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       box.current?.focus({ preventScroll: true })
       armed.current = null
       setSelected(index)
+      setPickedGap(null)
       pressed.current = index
       const from = xAt(event.clientX)
       const held = place.current.placed[index]
       const down = frameAt(place.current, from)
       let to: number | null = null
       setFrozen(pixels.current)
-      follow(
+      rolling(
         event,
-        (next) => {
-          const x = xAt(next.clientX)
+        (clientX) => {
+          const x = xAt(clientX)
           if (to === null && Math.abs(x - from) < 4) return
-          // Where its middle falls among the others, as they stand without it.
-          const others = lay(current.current.filter((_, n) => n !== index), fps, pixels.current)
-          const among = indexAt(others, x - from + held.x + held.w / 2)
-          to = among >= index ? among + 1 : among
-          setLift({ from: index, to, x: x - from + held.x })
+          const scale = pixels.current
+          to = snapped(current.current, fps, index, Math.round((x - from) / scale) + held.at, preview.frame.get(), SNAPS / scale)
+          setLift({ from: index, to })
         },
         () => {
           setFrozen(null)
           setLift(null)
           if (to === null) return preview.seek(down)
-          if (to !== index && to !== index + 1) {
-            commit(moved(current.current, index, to))
-            setSelected(to > index ? to - 1 : to)
-          } else {
-            setSelected(index)
-          }
+          const next = letGo(current.current, fps, index, to)
+          if (!sameCut(next.clips, current.current)) commit(next.clips)
+          setSelected(next.index)
         },
       )
     },
-    [commit, fps, preview, xAt],
+    [commit, fps, preview, rolling, xAt],
   )
 
-  /** A clip with one end moved by `by` frames, the picture on the frame it's cut on. */
+  /** The clip at `index` as `change`, an end of it pulled, the picture on the frame it's cut on. */
   const pull = useCallback(
-    (clips: ClipNow[], index: number, side: "in" | "out", by: number): ClipNow[] => {
-      const change = side === "in" ? trimmedIn(clips[index], fps, by) : trimmedOut(clips[index], fps, by)
-      const next = clips.map((clip, n) => (n === index ? change : clip))
-      const held = lay(next, fps, 1).placed[index]
-      preview.seek(side === "in" ? held.at : held.at + held.frames - 1)
+    (clips: ClipNow[], index: number, side: "in" | "out", change: ClipNow): ClipNow[] => {
+      const next = resized(clips, fps, index, side, change)
+      const cut = lay(next, fps, 1)
+      const held = cut.placed[index]
+      preview.edit(cut, fps, side === "in" ? held.at : held.at + held.frames - 1)
       return next
     },
     [fps, preview],
+  )
+  const trimmed = useCallback((clip: ClipNow, side: "in" | "out", by: number) => (side === "in" ? trimmedIn(clip, fps, by) : trimmedOut(clip, fps, by)), [fps])
+
+  /** The shot at `index`, not made yet, is to be `seconds` long. Its box says it, and with the clips that make room it's one step of this
+   *  Timeline's Undo. */
+  const stretch = useCallback(
+    (clips: ClipNow[], index: number, side: "in" | "out", field: string, seconds: number) => {
+      const film = resolveName()
+      const shot = boxOf(clips[index])
+      const edit = film && store.stepOn(film, [shot], `Made ${shot} ${seconds} s long`)
+      const next = resized(clips, fps, index, side, asPlanned(clips[index], Math.round(seconds * fps)))
+      if (!sameCut(next, clips)) commit(next, {}, edit)
+      void store.setField(shot, field, seconds, edit)
+    },
+    [commit, fps, resolveName, store],
   )
 
   const onHandle = useCallback(
@@ -557,31 +657,80 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       if (event.button !== 0) return
       box.current?.focus({ preventScroll: true })
       setSelected(index)
+      setLonger(null)
       armed.current = { index, side }
       pressed.current = null
       const from = xAt(event.clientX)
       const before = current.current
+      const was = drafted.current
+      const { clip, at } = place.current.placed[index]
       const frozenScale = pixels.current
+      const planned = plannedOf(clip)
+      const shot = boxOf(clip)
+      const takes = lengthOf(store, shot)
       setFrozen(frozenScale)
       setTrim({ index, side })
+      setPickedGap(null)
+      if (planned) preview.seek(at)
       begin()
       gesture.current = true
+      let x = event.clientX
       let latest: ClipNow[] | null = null
-      follow(
-        event,
-        (next) => {
-          latest = pull(before, index, side, Math.round((xAt(next.clientX) - from) / frozenScale))
+      let seconds: number | undefined
+      /** How far past the end of its video it's pulled, in frames. */
+      let past = 0
+      const go = () => {
+        const by = Math.round((xAt(x) - from) / frozenScale)
+        let stop: string | undefined
+        if (planned) {
+          if (!takes) stop = "Its model chooses its length"
+          else {
+            const wants = planned + (side === "in" ? -by : by)
+            const frames = Math.round(Math.max(takes.min * fps, Math.min(takes.max * fps, wants)))
+            seconds = inSteps(frames, fps, takes)
+            if (wants < frames) stop = `${takes.min} s is the shortest its model makes`
+            if (wants > frames) stop = `${takes.max} s is the longest its model makes`
+            setPulledTo({ shot, frames })
+            setDraft(resized(before, fps, index, side, asPlanned(clip, frames)))
+          }
+        } else {
+          latest = pull(before, index, side, trimmed(clip, side, by))
           setDraft(latest)
+          const held = span(clip, fps)
+          past = side === "out" && !isStill(clip) && clip.holds ? held.out + by - clip.holds : 0
+          if (past > 0) stop = `This clip is ${tenths(clip.holds!, fps)} s long`
+          else if (side === "in" && !isStill(clip) && held.in + by < 0) stop = "This clip begins here"
+        }
+        setTrim({ index, side, stop })
+      }
+      rolling(
+        event,
+        (clientX) => {
+          x = clientX
+          go()
         },
         () => {
           setFrozen(null)
           setTrim(null)
-          if (latest) commit(latest)
+          setPulledTo(null)
+          if (planned && takes && seconds !== undefined && Math.round(seconds * fps) !== planned) {
+            setDraft(pending() ? was : null)
+            gesture.current = false
+            return stretch(before, index, side, takes.field, seconds)
+          }
+          // Pulled back to where it was, or against its end all along, it's no step for Undo.
+          if (latest && !sameCut(latest, before)) commit(latest)
+          // The one before it stays only while it's still being saved: that clears it.
+          else setDraft(pending() ? was : null)
           gesture.current = false
+          if (past > 0 && takes && clip.holds) {
+            const wanted = inSteps(clip.holds + past, fps, takes)
+            if (wanted * fps > clip.holds) setLonger({ clip: clip.clip, index, seconds: wanted })
+          }
         },
       )
     },
-    [begin, commit, pull, xAt],
+    [begin, commit, fps, pending, preview, pull, rolling, store, stretch, trimmed, xAt],
   )
 
   /** Out of the cut. */
@@ -591,9 +740,29 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       if (!before[index]) return
       setSelected(null)
       armed.current = null
-      commit(before.filter((_, n) => n !== index))
+      commit(without(before, fps, index))
     },
-    [commit],
+    [commit, fps],
+  )
+
+  /** Picks the gap before clip `index`, with the playhead at `frame` in it. */
+  const pickGap = (index: number, frame: number) => {
+    armed.current = null
+    pressed.current = null
+    setSelected(null)
+    setPickedGap(index)
+    preview.seek(frame)
+  }
+
+  /** The gap before clip `index` closed: that one and those behind it move up. */
+  const closeGap = useCallback(
+    (index: number) => {
+      setPickedGap(null)
+      // Its button goes with it: the keys stay the timeline's.
+      box.current?.focus({ preventScroll: true })
+      commit(closed(current.current, fps, index))
+    },
+    [commit, fps],
   )
 
   /** The clip under the playhead in two, there: the second piece is selected. */
@@ -627,9 +796,9 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     (index: number) => {
       const targetName = resolveName()
       const clip = current.current[index]
-      if (targetName && clip && store.get(boxOf(clip))) store.openShot(targetName, boxOf(clip), { clip: index, frame: preview.frame.get() })
+      if (targetName && clip && store.get(boxOf(clip))) store.ports.openHere(boxOf(clip))
     },
-    [preview, resolveName, store],
+    [resolveName, store],
   )
 
   /** `clip` behind the selected one, else at the end. */
@@ -729,14 +898,23 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     if (event.key === " ") {
       held()
       preview.toggle()
-    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    } else if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && !event.altKey && !event.metaKey) {
       held()
       const by = event.key === "ArrowLeft" ? -1 : 1
       // The end just pulled, a frame at a time. Otherwise the playhead.
       if (armed.current && clips[armed.current.index]) {
         const { index, side } = armed.current
+        const planned = plannedOf(clips[index])
+        const shot = boxOf(clips[index])
+        const takes = lengthOf(store, shot)
         setTrim({ index, side })
-        commit(pull(clips, index, side, by))
+        if (!planned) {
+          const next = pull(clips, index, side, trimmed(clips[index], side, by))
+          if (!sameCut(next, clips)) commit(next)
+        } else if (takes) {
+          const seconds = inSteps(planned + by * (side === "in" ? -1 : 1) * takes.step * fps, fps, takes)
+          if (Math.round(seconds * fps) !== planned) stretch(clips, index, side, takes.field, seconds)
+        }
       } else {
         preview.seek(preview.frame.get() + by)
         seePlayhead()
@@ -752,7 +930,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       cutHere()
     } else if ((event.key === "Delete" || event.key === "Backspace") && !command) {
       held()
-      if (selected !== null && clips[selected]) remove(selected)
+      if (gapNow) closeGap(gapNow.index)
+      else if (selected !== null && clips[selected]) remove(selected)
     } else if ((event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) && selected !== null && clips[selected]) {
       held()
       const at = track.current?.querySelector(`[data-clip="${selected}"]`)?.getBoundingClientRect()
@@ -782,10 +961,19 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   }
   const [playAt, setPlayAt] = useState<HTMLElement | null>(null)
   const picked = selected === null ? undefined : clips[selected]
-  const pickedSaid = picked && (picked.name ?? named(picked))
+  const pickedSaid = picked && readable(picked.name ?? named(picked))
+  const pickedBox = picked ? boxOf(picked) : null
+  // The assistant is told of it with what's written to it.
+  useEffect(() => {
+    store.clipPicked.set(pickedBox)
+    return () => store.clipPicked.set(null)
+  }, [store, pickedBox])
   const lost = picked?.missing && !plannedOf(picked) ? (picked.missing === GONE ? `${pickedSaid} isn't in the project any more` : `${pickedSaid} is missing (${picked.missing})`) : ""
-  const liftedTo = lift ? (lift.to > lift.from ? lift.to - 1 : lift.to) : null
+  const liftedTo = lifted?.index
   const pulled = trim ? layout.placed[trim.index] : undefined
+  const gapNow = pickedGap !== null && layout.placed[pickedGap]?.gap ? layout.placed[pickedGap] : undefined
+  const pulledSays = pulled && trim && (trim.stop ?? (plannedOf(pulled.clip) ? `${plannedSeconds(store, pulled, fps)} s` : `${rulerLabel(trim.side === "in" ? pulled.in : pulled.out, fps)} · ${tenths(pulled.frames, fps)} s long`))
+  const longerAt = longer && clips[longer.index]?.clip === longer.clip ? layout.placed[longer.index] : undefined
   return (
     <>
       {asset && actions && <FilmActions name={name} asset={asset} clips={clips} film={older && version?.main ? version : undefined} settled={!draft && !Object.keys(sentFieldsOf(view) ?? {}).length} settings={settings} slot={actions} onShow={show} />}
@@ -828,9 +1016,14 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       <div ref={box} className="tl canvas-control" tabIndex={0} aria-label="Timeline" aria-description="Up and Down pick a clip, Enter opens it" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
         <div className="tl-bar" role="toolbar" aria-label="Timeline tools">
           <div className="tl-picked">
-            <span role="status" className={lost ? "tl-lost" : "tl-picked-name"} title={lost || pickedSaid || undefined}>
-              {lost || pickedSaid}
+            <span role="status" className={lost ? "tl-lost" : "tl-picked-name"} title={lost || (picked && (picked.name ?? named(picked))) || undefined}>
+              {lost || (gapNow ? `Gap, ${tenths(gapNow.gap, fps)} s` : pickedSaid)}
             </span>
+            {gapNow && (
+              <button type="button" className="tb" title="What follows moves up (Delete)" onClick={() => closeGap(gapNow.index)}>
+                Close gap
+              </button>
+            )}
             {picked && selected !== null && (
               <>
                 <button type="button" className="tb" title="Opens this clip's box (Enter, or double-click the clip)" disabled={!store.get(boxOf(picked))} onClick={() => open(selected)}>
@@ -874,12 +1067,32 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
                   place={held}
                   scale={scale}
                   fps={fps}
-                  x={held.index === liftedTo ? lift!.x : held.x + (caret !== null && held.index >= caret ? GAP : 0)}
+                  x={held.index === liftedTo ? lift!.to * scale : held.x + (caret !== null && held.index >= caret ? GAP : 0)}
                   selected={selected === held.index}
                   lifted={held.index === liftedTo}
                   onBody={onBody}
                   onHandle={onHandle}
                   onMenu={openMenu}
+                />
+              ))}
+              {!lift && layout.placed.map((held) => held.gap > 0 && (
+                <button
+                  key={`gap ${held.index}`}
+                  type="button"
+                  className="tl-gap"
+                  aria-pressed={pickedGap === held.index}
+                  aria-label={`Gap of ${tenths(held.gap, fps)} s before ${held.clip.name ?? named(held.clip)}`}
+                  title="Nothing plays here. Pick it and press Delete to close it"
+                  style={{ transform: `translateX(${held.x - held.gap * scale}px)`, width: held.gap * scale }}
+                  onPointerDown={(event) => {
+                    if (event.button !== 0) return
+                    event.stopPropagation()
+                    pickGap(held.index, frameAt(layout, xAt(event.clientX)))
+                    box.current?.focus({ preventScroll: true })
+                    event.preventDefault()
+                  }}
+                  // By the keys: a pointer has picked it already.
+                  onClick={(event) => event.detail === 0 && pickGap(held.index, held.at - held.gap)}
                 />
               ))}
               {(clips.length ? [layout.width + (caret !== null ? GAP : 0)] : Array.from({ length: OPEN_S / SLOT_S }, (_, n) => n * SLOT_S * fps * scale)).map((x) => (
@@ -899,9 +1112,29 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
               {caret !== null && <i className="tl-caret" style={{ transform: `translateX(${caret < layout.placed.length ? layout.placed[caret].x : layout.width}px)` }} />}
             </div>
             {pulled && trim && (
-              <span className="tl-bubble" style={{ transform: `translateX(${trim.side === "in" ? pulled.x : pulled.x + pulled.w}px) translateX(-50%)` }}>
-                {rulerLabel(pulled.frames, fps)}
+              <span className={`tl-bubble ${trim.stop ? "no-further" : ""}`} style={{ transform: `translateX(${Math.max(90, pulled.x + (trim.side === "in" ? 0 : pulled.w))}px) translateX(-50%)` }}>
+                {pulledSays}
               </span>
+            )}
+            {longer && longerAt && (
+              <div className="tl-longer canvas-control" style={{ transform: `translateX(${longerAt.x + longerAt.w + 8}px)` }} role="note" onPointerDown={(event) => event.stopPropagation()}>
+                <span>{boxOf(longerAt.clip)} is {tenths(longerAt.clip.holds ?? 0, fps)} s long.</span>
+                <button
+                  type="button"
+                  className="tb"
+                  title="Opens its box on a new take of that length, to be rendered there"
+                  onClick={() => {
+                    const shot = boxOf(longerAt.clip)
+                    const takes = lengthOf(store, shot)
+                    setLonger(null)
+                    open(longerAt.index)
+                    if (takes) void store.newDraftTake(shot).then((draft) => draft && store.setField(shot, takes.field, longer.seconds))
+                  }}
+                >
+                  Make a take of {longer.seconds} s
+                </button>
+                <CloseInPlace onClose={() => setLonger(null)} />
+              </div>
             )}
             {layout.frames > 0 && <Playhead playback={preview} scale={layout.scale} />}
           </div>

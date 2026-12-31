@@ -17,6 +17,33 @@ async function opens(page: Page, scratch: ScratchProjectHandle, clips: string[])
   await expect(page.locator(".tl-clip")).toHaveCount(clips.length, { timeout: 20_000 })
 }
 
+test("UI-13: a shot that isn't made yet shows the picture it begins on, and every other one its words", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("ui-13-begins", info)
+  const scratch = createScratchProject("ui13_begins")
+  try {
+    const begins = `Door:\n  kind: video\n  minimax-h3:\n    prompt: "<first-frame:pier> She turns to the door."\n    duration_s: 10\n`
+    runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "pier", "image", "testsrc2=size=640x360") + begins + shot("Shot_1") + cut("film", ["Door", "Shot_1"]))
+    await page.goto(`${scratch.url}/nodes/film`)
+    const picture = page.locator('.tl-clip[data-name="Door"] .tl-begins img')
+    await expect.poll(() => picture.evaluate((img: HTMLImageElement) => img.naturalWidth), { timeout: 30_000 }).toBeGreaterThan(0)
+    await expect(page.locator('.tl-clip[data-name="Door"]')).toContainText("She turns to the door.")
+    await expect(page.locator('.tl-clip[data-name="Shot_1"] .tl-begins')).toHaveCount(0)
+    await expect(page.locator('.tl-clip[data-name="Shot_1"]')).toContainText(words.Shot_1)
+    await shots.snap(page, "begins")
+    // Zoomed out till its clip is narrow, the picture stays within it.
+    const wide = async (what: string) => (await page.locator(`.tl-clip[data-name="Door"]${what}`).boundingBox())!.width
+    for (let n = 0; n < 8 && (await wide("")) >= 56; n++) await page.getByRole("button", { name: "Zoom out timeline" }).click()
+    await expect.poll(() => wide("")).toBeLessThan(56)
+    expect(await wide(" .tl-begins")).toBeLessThanOrEqual(await wide(""))
+    await shots.snap(page, "begins_narrow")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 for (const [width, height] of [[1440, 900], [1280, 720]]) {
   test.describe(`at ${width} x ${height}`, () => {
     test.use({ viewport: { width, height } })
@@ -36,7 +63,7 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
           return route.fulfill({ json: { id: "ask", path: "", added: 1, queued: [] } })
         })
         await opens(page, scratch, ["Shot_1", "boat", "Shot_2", "Shot_3"])
-        const render = page.getByRole("button", { name: "Render", exact: true })
+        const render = page.getByRole("button", { name: "Render all", exact: true })
         const at = await render.boundingBox()
         await expect(page.locator(".tl-film-actions .render-time")).toHaveText(/^3 shots/)
         await expect(page.locator(".tl-clip.planned").first()).toContainText(words.Shot_1)
@@ -98,18 +125,33 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         await expect(panel.getByRole("note")).toContainText("Shot_1 isn't made yet")
         await shots.snap(page, "lacks_a_shot")
         expect(await saved(/^Export without Shot_1$/)).toBe("640,360,240")
+        // Exported while its size is still being saved, and the ask is on its way for longer than the page waits before it joins a changed cut itself.
+        let pressed = () => {}
+        const isPressed = new Promise<void>((done) => (pressed = done))
+        await page.route("**/v1/projects/*/assets/film", async (route) => {
+          if (route.request().method() === "PATCH") await isPressed
+          return route.fallback()
+        })
+        let asks = 0
+        await page.route("**/v1/projects/*/runs", async (route) => {
+          if (route.request().method() === "POST" && ++asks === 1) await page.waitForTimeout(3_000)
+          return route.fallback()
+        })
         await panel.getByLabel("Resolution").selectOption({ label: "720p" })
-        await expect.poll(() => node(scratch, "film")["cozy/edit"].resolution).toBe("720p")
         const shut = async () => {
+          pressed()
           await panel.getByRole("button", { name: "Close" }).click()
           await expect(panel).toHaveCount(0)
         }
         expect(await saved(/^Export without Shot_1$/, shut), "it goes on with its panel shut").toBe("1280,720,240")
+        expect(node(scratch, "film")["cozy/edit"].resolution).toBe("720p")
         // The page joins a changed timeline by itself as well: not the cut that an export has joined.
         await expect.poll(() => node(scratch, "film").takes[0].number).toBe(2)
         await page.waitForTimeout(2_000)
         const cuts = JSON.parse(runCozy(["get", "film", "--takes", "--json"], scratch.projectDir)).nodes.film.takes
         expect(cuts.map(({ width }: { width: number }) => width), "one cut for each size").toEqual([640, 1280])
+        await page.unroute("**/v1/projects/*/assets/film")
+        await page.unroute("**/v1/projects/*/runs")
 
         // Clip tools are a picked clip's. Taken out and brought back by Undo.
         await expect(page.getByRole("button", { name: "Delete clip" })).toHaveCount(0)

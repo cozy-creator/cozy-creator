@@ -1093,7 +1093,8 @@ pub enum Framing {
     Fit,
 }
 
-/// A clip: an asset, and the part of it. Its place in the list is its place on the track, with no gaps. Points are frames at the Edit's rate.
+/// A clip: an asset, and the part of it. Its place in the list is its place on the track, right behind the one before it, or later where it's
+/// put `at` a frame of its own. Points are frames at the Edit's rate.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Clip {
@@ -1111,6 +1112,9 @@ pub struct Clip {
     /// None: as its Edit's `framing`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framing: Option<Framing>,
+    /// The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
     /// On a version's clip: the file it cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
@@ -1297,7 +1301,7 @@ pub struct MainFile {
     pub metadata: Map<String, Value>,
 }
 
-/// Pick up from here: a take, by mention, and the frame its new part starts at. Never written to its box; the take it makes records it.
+/// Pick up from here: a take, by mention, and the frame its new part starts at: one render's own, or a draft's, as its `pickup`. The take it makes records it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Pickup {
@@ -1668,6 +1672,11 @@ pub struct DraftPatch {
     pub fields: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// As `AssetPatch::made_on` and `after`, of the draft.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub made_on: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Unanswered>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<Typed>,
     /// True opens it: the box says this one from now, and what it said stays in the draft it was. False: the box has no open draft.
@@ -1680,6 +1689,12 @@ pub struct DraftPatch {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DraftPatched {
     pub drafts: Drafts,
+    /// What the draft says now, and what it said before: the box's own while it's open. The same if nothing changed; empty once it's gone, as one is that's
+    /// left after its take.
+    pub etag: String,
+    pub was: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Each field written, whole, as the draft has it at `heads`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, Value>,

@@ -40,7 +40,7 @@ pub(super) const STILL_S: f64 = 3.0;
 
 /// A piece of a cut: the asset it reads, its file (here, its digest, its path in the project,
 /// `files/<sha256>.<ext>`, and its shape as the lock records it), and its frames from `start`
-/// to `end` (exclusive) at the cut's rate. A still is one picture, held from 0 to `end`.
+/// to `end` (exclusive) at the cut's rate. A still is one picture, held from 0 to `end`. It's put `at` a frame of the film (`gaps`).
 pub(crate) struct Piece {
     pub asset: String,
     pub path: PathBuf,
@@ -51,6 +51,7 @@ pub(crate) struct Piece {
     pub start: u64,
     pub end: u64,
     pub framing: Framing,
+    pub at: Option<u64>,
 }
 
 impl Piece {
@@ -81,6 +82,17 @@ fn available(shape: &Shape, fps: f64) -> u64 {
         false => shape.frames,
         true => (shape.frames as f64 * fps / shape.fps).floor() as u64,
     }
+}
+
+/// The black before each piece, in frames: from the end of the one before it to where it's put. Without a place of its own, or with one
+/// that's taken, it follows at once.
+fn gaps(pieces: &[Piece], ranges: &[(u64, u64)]) -> Vec<u64> {
+    let mut end = 0;
+    pieces.iter().zip(ranges).map(|(piece, (from, to))| {
+        let gap = piece.at.unwrap_or_default().saturating_sub(end);
+        end += gap + (to - from);
+        gap
+    }).collect()
 }
 
 /// A cut: its length in frames, and the takes it retimes to the project's rate (`<asset> (<fps> fps)`).
@@ -255,7 +267,8 @@ fn sound_filter((start, end): (u64, u64), fps: f64) -> String {
 
 /// The cut `pieces` make at `fps`, as the lock records their takes; None before each is probed.
 pub(crate) fn measure(pieces: &[Piece], fps: f64) -> Option<Cutted> {
-    let frames = pieces.iter().map(|piece| piece.frames(fps).map(|(start, end)| end - start)).sum::<Option<u64>>()?;
+    let ranges = pieces.iter().map(|piece| piece.frames(fps)).collect::<Option<Vec<_>>>()?;
+    let frames = ranges.iter().map(|(start, end)| end - start).chain(gaps(pieces, &ranges)).sum();
     let mut takes: Vec<String> = vec![];
     for piece in pieces {
         let Some(shape) = piece.shape.filter(|shape| retimed(shape, fps)) else { continue };
@@ -346,6 +359,9 @@ pub(crate) fn unusable(field: &str, value: &Value) -> Option<String> {
     of(value).err().map(str::to_owned)
 }
 
+/// The last frame a clip can be put at: a day, at the highest rate there is.
+const LATEST: u64 = 24 * 3600 * 240;
+
 /// An Edit's frame rate: a number above 0, at most 240.
 fn fps_of(value: &Value) -> Result<f64, &'static str> {
     let fps = value.as_f64().or_else(|| value.as_str()?.trim().parse().ok());
@@ -390,7 +406,7 @@ fn text(value: &Value) -> String {
 pub(crate) fn clips_of(tracks: &Value) -> Vec<Clip> {
     let clip = |item: &Value| {
         let name = mentions_in(item).into_iter().next()?;
-        Some(Clip { clip: format!("<{name}>"), first: item["in"].as_u64().filter(|first| *first > 0), out: item["out"].as_u64(), frames: item["frames"].as_u64(), framing: framing_of(&item["framing"]), sha256: None })
+        Some(Clip { clip: format!("<{name}>"), first: item["in"].as_u64().filter(|first| *first > 0), out: item["out"].as_u64(), frames: item["frames"].as_u64(), framing: framing_of(&item["framing"]), at: item["at"].as_u64(), sha256: None })
     };
     tracks[0]["clips"].as_array().into_iter().flatten().filter_map(clip).collect()
 }
@@ -427,7 +443,7 @@ pub(crate) fn retimed_timeline(held: &Map<String, Value>, fields: &Map<String, V
             let first = at(clip.first);
             let out = at(clip.out).map(|out| out.max(first.unwrap_or(0) + 1));
             let frames = at(clip.frames).map(|frames| frames.max(1));
-            Clip { first, out, frames, ..clip }
+            Clip { first, out, frames, at: at(clip.at), ..clip }
         })
         .collect();
     Some(serde_json::to_value(Timeline { tracks: vec![Track { clips }] }).expect("clips serialize"))
@@ -436,7 +452,7 @@ pub(crate) fn retimed_timeline(held: &Map<String, Value>, fields: &Map<String, V
 /// Validate the wire form before translating it. Serde alone would silently
 /// ignore unknown keys and a first-track projection would lose other clips.
 pub(super) fn checked_timeline(value: &Value, path: &str) -> Result<Timeline, Vec<node::Said>> {
-    const SHAPE: &str = "{tracks: [{clips: [{clip: \"<name>\", in?, out?, frames?, framing?}]}]}";
+    const SHAPE: &str = "{tracks: [{clips: [{clip: \"<name>\", in?, out?, frames?, framing?, at?}]}]}";
     let mut errors = vec![];
     let push_err = |errors: &mut Vec<node::Said>, path: String, code: &str, message: String| {
         errors.push(node::Said {
@@ -514,11 +530,11 @@ pub(super) fn checked_timeline(value: &Value, path: &str) -> Result<Timeline, Ve
                                     &mut errors,
                                     clip_at,
                                     "timeline_clip_invalid",
-                                    format!("each clip must be a mapping `{{clip: \"<name>\"}}` (optional `in`, `out`, `frames` or `framing`), not {}", value_kind(clip)),
+                                    format!("each clip must be a mapping `{{clip: \"<name>\"}}` (optional `in`, `out`, `frames`, `framing` or `at`), not {}", value_kind(clip)),
                                 );
                                 shape_failed = true;
                             } else {
-                                check_keys(&mut errors, clip, &clip_at, &["clip", "in", "out", "frames", "framing"]);
+                                check_keys(&mut errors, clip, &clip_at, &["clip", "in", "out", "frames", "framing", "at"]);
                             }
                         }
                     }
@@ -560,6 +576,9 @@ pub(super) fn checked_timeline(value: &Value, path: &str) -> Result<Timeline, Ve
             }
             if clip.frames.is_some() && (clip.first.is_some() || clip.out.is_some()) {
                 push_err(&mut errors, format!("{at}.frames"), "timeline_clip_invalid", "a still's frames cannot be combined with video in or out points".into());
+            }
+            if clip.at.is_some_and(|at| at > LATEST) {
+                push_err(&mut errors, format!("{at}.at"), "timeline_clip_invalid", format!("a clip can't begin later than frame {LATEST}"));
             }
             if clip.frames == Some(0) {
                 push_err(&mut errors, format!("{at}.frames"), "timeline_clip_invalid", "a still needs at least one frame".into());
@@ -613,7 +632,7 @@ fn clip_in_the_file(clip: &Clip) -> Value {
     let name = &clip.clip;
     let mut held = match (clip.frames, clip.first.unwrap_or_default(), clip.out) {
         (Some(frames), ..) => json!({"image": name, "frames": frames}),
-        (None, 0, None) if clip.framing.is_none() => return json!(name),
+        (None, 0, None) if clip.framing.is_none() && clip.at.is_none() => return json!(name),
         (None, 0, None) => json!({"clip": name}),
         (None, first, None) => json!({"video": name, "in": first}),
         (None, 0, Some(out)) => json!({"video": name, "out": out}),
@@ -621,6 +640,9 @@ fn clip_in_the_file(clip: &Clip) -> Value {
     };
     if let Some(framing) = clip.framing {
         held["framing"] = json!(framing);
+    }
+    if let Some(at) = clip.at {
+        held["at"] = json!(at);
     }
     held
 }
@@ -655,6 +677,17 @@ mod timeline_tests {
         let (fields, warnings) = in_the_file(&Map::from_iter([("timeline".into(), timeline)])).unwrap();
         assert!(warnings.is_empty());
         assert_eq!(fields["tracks"][0]["clips"][0], json!({"video":"<a.3>", "in":4, "out":33}));
+    }
+
+    #[test]
+    fn a_clip_put_somewhere_keeps_its_place_in_the_file_and_at_another_rate() {
+        let timeline = json!({"tracks":[{"clips":[{"clip":"<a>"}, {"clip":"<b>", "at":48}, {"clip":"<still>", "frames":24, "at":120}]}]});
+        let (held, _) = in_the_file(&Map::from_iter([("timeline".into(), timeline.clone()), ("tool".into(), json!(EDIT)), ("fps".into(), json!(24))])).unwrap();
+        assert_eq!(held["tracks"][0]["clips"], json!(["<a>", {"clip":"<b>", "at":48}, {"image":"<still>", "frames":24, "at":120}]));
+        assert_eq!(on_the_wire(&held, "timeline"), timeline);
+        let faster = retimed_timeline(&held, &Map::from_iter([("fps".into(), json!(48))])).unwrap();
+        assert_eq!([&faster["tracks"][0]["clips"][1]["at"], &faster["tracks"][0]["clips"][2]["at"]], [&json!(96), &json!(240)]);
+        assert!(checked_timeline(&json!({"tracks":[{"clips":[{"clip":"<a>", "at":LATEST + 1}]}]}), "timeline").is_err());
     }
 
     #[test]
@@ -764,6 +797,7 @@ pub(crate) fn pieces(fields: &Map<String, Value>, reads: &[ReadNow], folder: &Fo
                 false => clip.out.unwrap_or(u64::MAX),
             },
             framing: clip.framing.unwrap_or(framing),
+            at: clip.at,
         });
     }
     (pieces, skipped)
@@ -801,6 +835,8 @@ fn cut(
         return Err(failed(format!("Cozy hasn't measured the frame rate of {}'s file yet.", unprobed.join(", "))));
     };
     let ranges: Vec<(u64, u64)> = pieces.iter().filter_map(|piece| piece.frames(fps)).collect();
+    let gaps = gaps(pieces, &ranges);
+    let blacks = gaps.iter().filter(|gap| **gap > 0).count();
     let native = |piece: &Piece, probe: &Probe| probe.steady && piece.shape.is_some_and(|shape| !retimed(&shape, fps));
     let io = |e: std::io::Error| failed(format!("Cozy couldn't use its cut cache at {}: {e}.", cache.display()));
     std::fs::create_dir_all(cache).map_err(io)?;
@@ -816,6 +852,15 @@ fn cut(
     if fast {
         let mut list = String::new();
         for (k, ((piece, probe), &(start, end))) in pieces.iter().zip(&probes).zip(&ranges).enumerate() {
+            if gaps[k] > 0 {
+                // Black as an edge piece is encoded, so the join copies it like one.
+                let part = work.path().join(format!("{k}-black.ts"));
+                let mut black = quiet(ffmpeg);
+                black.made(&format!("color=c=black:s={width}x{height}:r={}", probe.rate_text), (gaps[k] + 1) as f64 / fps);
+                black.args(["-frames:v", &gaps[k].to_string(), "-c:v", "libx264", "-preset", "veryfast"]).args(bit_rate(probe.video_bit_rate));
+                run(black.args(["-pix_fmt", &probe.pix_fmt, "-r", &probe.rate_text, "-f", "mpegts"]).arg(&part))?;
+                let _ = writeln!(list, "file '{}'", part.display().to_string().replace('\'', r"'\''"));
+            }
             for (n, (from, to, copy)) in spans(start, end, probe.frames, &probe.keys).into_iter().enumerate() {
                 let count = (to - from).to_string();
                 // An edge piece is the same file for the same take, frames and encoding, whatever cuts it.
@@ -853,7 +898,7 @@ fn cut(
                 }
                 let _ = writeln!(list, "file '{}'", part.display().to_string().replace('\'', r"'\''"));
             }
-            done += end - start;
+            done += gaps[k] + end - start;
             if !told(share(done)) { return Err(failed("The cut was stopped.".into())); }
         }
         let listed = work.path().join("pieces.txt");
@@ -868,6 +913,10 @@ fn cut(
                 whole.args(["-loop", "1", "-framerate", &rate, "-t", &held]);
             }
             whole.input(&piece.path);
+            if gaps[k] > 0 {
+                let _ = write!(filter, "color=c=black:s={width}x{height}:r={rate},trim=end_frame={},setsar=1,format=yuv420p[b{k}];", gaps[k]);
+                let _ = write!(joined, "[b{k}]");
+            }
             let _ = write!(
                 filter,
                 "[{k}:v]{}[v{k}];",
@@ -883,7 +932,7 @@ fn cut(
             );
             let _ = write!(joined, "[v{k}]");
         }
-        let _ = write!(filter, "{joined}concat=n={}:v=1:a=0[v]", pieces.len());
+        let _ = write!(filter, "{joined}concat=n={}:v=1:a=0[v]", pieces.len() + blacks);
         whole.args(["-filter_complex", &filter, "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast"]).args(bit_rate(highest));
         whole.args(["-pix_fmt", "yuv420p", "-r", &rate, "-f", "mp4"]).arg(&video);
         run_counting(&mut whole, &|frame| told(share(frame)))?;
@@ -898,6 +947,10 @@ fn cut(
         let (mut filter, mut joined, mut sounding) = (String::new(), String::new(), quiet(ffmpeg));
         for (k, ((piece, probe), (start, end))) in pieces.iter().zip(&probes).zip(&ranges).enumerate() {
             let lasts = (*end - *start) as f64 / fps;
+            if gaps[k] > 0 {
+                let _ = write!(filter, "{silence},atrim=end={},asetpts=PTS-STARTPTS[s{k}];", gaps[k] as f64 / fps);
+                let _ = write!(joined, "[s{k}]");
+            }
             match probe.sound {
                 Some(_) => {
                     sounding.input(&piece.path);
@@ -910,7 +963,7 @@ fn cut(
             }
             let _ = write!(joined, "[a{k}]");
         }
-        let _ = write!(filter, "{joined}concat=n={}:v=0:a=1[a]", pieces.len());
+        let _ = write!(filter, "{joined}concat=n={}:v=0:a=1[a]", pieces.len() + blacks);
         let sound = work.path().join("sound.m4a");
         sounding.args(["-filter_complex", &filter, "-map", "[a]", "-c:a", "aac"]);
         for (flag, value) in [("-b:a", most(|s| s.bit_rate)), ("-ar", most(|s| s.sample_rate)), ("-ac", most(|s| s.channels))] {
@@ -945,10 +998,11 @@ pub(crate) fn timeline(ffprobe: &Path, folder: &Folder, pieces: &[Piece], canvas
 /// by hand: the project's rate, a video track and an audio track, one item per piece, each clip's
 /// source range frame-exact at that rate and its reference that take's file (`files/<sha256>.<ext>`,
 /// never whichever is approved, so the timeline keeps naming what it cut). A piece without sound is
-/// a gap on the audio track. A take retimed to the project's rate says so in its clips' metadata.
+/// a gap on the audio track, and black before a piece a gap on both. A take retimed to the project's rate says so in its clips' metadata.
 /// OpenTimelineIO has no place for a frame's size or how a clip lies in it: both are in `metadata.cozy`.
 fn otio(name: &str, pieces: &[Piece], probes: &[Probe], ranges: &[(u64, u64)], canvas: &Canvas) -> Value {
     let fps = canvas.fps;
+    let gaps = gaps(pieces, ranges);
     let size = probes.first().map(|first| canvas.edit_size(first.size, first.display_aspect));
     let time = |value: u64| json!({"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": value as f64});
     let range = |start: u64, frames: u64| json!({"OTIO_SCHEMA": "TimeRange.1", "start_time": time(start), "duration": time(frames)});
@@ -965,9 +1019,11 @@ fn otio(name: &str, pieces: &[Piece], probes: &[Probe], ranges: &[(u64, u64)], c
         })
     };
     let track = |kind: &str, sound: bool| {
-        let children = (pieces.iter().zip(probes).zip(ranges)).map(|((piece, probe), &(start, end))| {
+        let black = |frames: u64| item("Gap.1", "", json!({}), range(0, frames));
+        let children = (pieces.iter().zip(probes).zip(ranges).zip(&gaps)).flat_map(|(((piece, probe), &(start, end)), &gap)| {
+            let before = (gap > 0).then(|| black(gap));
             if sound && probe.sound.is_none() {
-                return item("Gap.1", "", json!({}), range(0, end - start));
+                return [before, Some(black(end - start))];
             }
             // A still can be held as long as the cut says.
             let (mut metadata, holds) = match piece.shape.filter(|_| !piece.still) {
@@ -988,8 +1044,8 @@ fn otio(name: &str, pieces: &[Piece], probes: &[Probe], ranges: &[(u64, u64)], c
                 "target_url": piece.file,
             }});
             clip["active_media_reference_key"] = json!("DEFAULT_MEDIA");
-            clip
-        });
+            [before, Some(clip)]
+        }).flatten();
         let mut track = item("Track.1", kind, json!({}), Value::Null);
         track["children"] = children.collect();
         track["kind"] = json!(kind);
@@ -1425,11 +1481,11 @@ pub(crate) fn decode_image_rgba_fast(path: &Path) -> Option<(u32, u32, Vec<u8>)>
     }
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() >= 16 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" && &bytes[12..16] == b"VP8L" {
-        let (rgba, w, h) = engine::strassen_media::decode_webp_lossless_rgba(&bytes).ok()?;
+        let (rgba, w, h) = cozy_runtime::strassen_media::decode_webp_lossless_rgba(&bytes).ok()?;
         return Some((w, h, rgba));
     }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return engine::strassen_media::image::try_decode_png(&bytes, true);
+        return cozy_runtime::strassen_media::image::try_decode_png(&bytes, true);
     }
     None
 }
@@ -1711,7 +1767,7 @@ mod tests {
             made.args(["-f", "lavfi", "-i", &picture]).args(if still { &["-frames:v", "1"][..] } else { &["-c:v", "libx264", "-pix_fmt", "yuv420p"][..] }).arg(&path);
             run(&mut made).unwrap();
             let shape = (!still).then_some(Shape { width, height, fps: 24.0, frames: 24 });
-            Piece { asset: name.into(), path, digest: format!("sha256:{name:x<64}"), file, shape, still, start: 0, end: 12, framing }
+            Piece { asset: name.into(), path, digest: format!("sha256:{name:x<64}"), file, shape, still, start: 0, end: 12, framing, at: None }
         };
         let canvas = |fields: Value| Canvas::of(fields.as_object().unwrap(), &mut vec![]);
         // Each clip's first frame of the film: the grey of its left rim, its top, its middle, and how wide and high the white is there.
@@ -1746,6 +1802,25 @@ mod tests {
             let own: Vec<_> = otio["tracks"]["children"][0]["children"].as_array().unwrap().iter().map(|clip| clip["metadata"]["cozy"]["framing"].clone()).collect();
             assert_eq!(own, if framing == Framing::Fit { [Value::Null, json!("fit"), json!("fit")] } else { [Value::Null, Value::Null, Value::Null] });
         }
+        // Put later, a clip has black and silence before it, joined by copying or encoded whole; put where another one is, it follows that.
+        let mut apart = [piece("wide", 640, 360, Framing::Fill), piece("wide", 640, 360, Framing::Fill), piece("wide", 640, 360, Framing::Fill)];
+        (apart[0].at, apart[1].at, apart[2].at) = (Some(6), Some(30), Some(3));
+        for fast in [true, false] {
+            let (made, path) = cut(ffmpeg, ffprobe, &folder, &apart, &canvas(json!({})), "apart.mp4", &root.path().join("cache"), &|_| true, fast).unwrap();
+            assert_eq!((made.frames, probe(ffprobe, &path, true).unwrap().frames), (54, 54), "fast: {fast}");
+            let lit: Vec<bool> = [2, 9, 20, 32, 44, 52].into_iter().map(|n| {
+                let pick = format!("select=eq(n\\,{n}),scale=1:1,format=gray");
+                Media::new(ffmpeg).args(["-v", "error"]).input(&path).args(["-vf", &pick, "-frames:v", "1", "-f", "rawvideo", "-"]).output().unwrap().stdout[0] > 60
+            }).collect();
+            assert_eq!(lit, [false, true, false, true, true, true], "fast: {fast}");
+        }
+        let otio: Value = serde_json::from_slice(&std::fs::read(root.path().join("apart.otio")).unwrap()).unwrap();
+        for track in otio["tracks"]["children"].as_array().unwrap() {
+            let lasts = |item: &Value| (item["OTIO_SCHEMA"] == "Gap.1", item["source_range"]["duration"]["value"].as_f64().unwrap());
+            let items: Vec<_> = track["children"].as_array().unwrap().iter().map(lasts).collect();
+            assert_eq!(items.iter().map(|(_, frames)| frames).sum::<f64>(), 54.0);
+            assert_eq!([items[0], items[2]], [(true, 6.0), (true, 12.0)]);
+        }
         let mut mixed = clips(Framing::Fill);
         mixed[1].framing = Framing::Fit;
         let (_, seen, _) = film(&mixed, &canvas(json!({"aspect_ratio": "16:9"})));
@@ -1775,6 +1850,7 @@ mod tests {
             start: 0,
             end: 12,
             framing: Framing::Fit,
+            at: None,
         };
         let (size, seen, otio) = film(&[anamorphic], &canvas(json!({"aspect_ratio": "16:9", "framing": "fit"})));
         assert_eq!(size, (640, 360), "anamorphic 480x360 SAR 4:3 displays as 16:9 (640x360)");
@@ -1803,6 +1879,7 @@ mod tests {
             start: 0,
             end: 12,
             framing: Framing::Fit,
+            at: None,
         };
         let (size, seen, _) = film(&[rotated], &canvas(json!({})));
         assert_eq!(size, (360, 640), "90-degree rotated 640x360 clip gets an upright 9:16 canvas");
@@ -1819,6 +1896,7 @@ mod tests {
             start: 0,
             end: 12,
             framing: Framing::Fit,
+            at: None,
         };
         let (size, seen, otio) = film(&[rotated_fit], &canvas(json!({"aspect_ratio": "16:9", "framing": "fit"})));
         assert_eq!(size, (640, 360));

@@ -91,7 +91,7 @@ test("UI-2: Human Board Authoring (ToolPanel drag, prompt, <mention>, collision 
     await shots.snap(page, "mention_wired_in_focus")
 
     // Exit Focus cleanly
-    await focusView.getByRole("button", { name: "Back to canvas" }).click()
+    await focusView.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(focusView).toBeHidden({ timeout: 15_000 })
     await waitForCanvasReady(page)
 
@@ -167,7 +167,7 @@ test("UI-2: Human Board Authoring (ToolPanel drag, prompt, <mention>, collision 
     await page.keyboard.press("Enter")
 
     await expect(focusView.locator(".focus-name-text")).toHaveText(renamedA, { timeout: 15_000 })
-    await focusView.getByRole("button", { name: "Back to canvas" }).click()
+    await focusView.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(focusView).toBeHidden({ timeout: 15_000 })
     await expect
       .poll(() => readInspection(page, (insp) => insp.names().includes("hero_renamed")), {
@@ -192,7 +192,7 @@ test("UI-2: Human Board Authoring (ToolPanel drag, prompt, <mention>, collision 
     await expect(updatedChip).toHaveAttribute("data-mention", renamedA)
     await expect(updatedChip).toContainText(/hero_renamed/i)
     await expect(updatedChip).not.toHaveClass(/\bmissing\b/)
-    await focusView.getByRole("button", { name: "Back to canvas" }).click()
+    await focusView.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(focusView).toBeHidden({ timeout: 15_000 })
     await waitForCanvasReady(page)
     await shots.snap(page, "renamed_via_f2")

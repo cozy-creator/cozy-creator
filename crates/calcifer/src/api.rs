@@ -915,7 +915,7 @@ async fn provision_sidecars(
     let exe = platform::exe::running()
         .or_else(|_| std::env::current_exe())
         .ok();
-    let outcome = engine::provision_local_sidecars(&home, exe.as_deref(), &opts)
+    let outcome = cozy_runtime::provision_local_sidecars(&home, exe.as_deref(), &opts)
         .await
         .map_err(Refusal)?;
     Ok(Json(outcome))

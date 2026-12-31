@@ -17,15 +17,17 @@
 .focus-viewport .focus-card.edits > .tl {
   grid-column: 1 / -1;
 }
-/* The assistant's chat left of the film (cl-1926), the timeline under all three. */
+/* The assistant's chat left of the film (cl-1926), the timeline under all three. Where there's little room the chat gives way first, down to
+   240px, then the film, down to 320px, then the assets. 304px: that chat, the gaps between the three and the window's edges. */
 .focus-viewport.framed .card.focus-card.edits.has-chat {
-  grid-template-columns: var(--chat-w) minmax(0, 1fr) auto;
+  --assets-most: max(240px, calc(100vw - 624px));
+  grid-template-columns: minmax(240px, var(--chat-w)) minmax(min(520px, calc(100vw - 304px - min(var(--assets-w, 48px), var(--assets-most)))), 1fr) auto;
+}
+.focus-card.edits.has-chat > .tl-assets:not(.folded) {
+  max-width: var(--assets-most);
 }
 .focus-card.edits > .focus-column {
   grid-row: 1;
-}
-.focus-card.edits .focus-chat-room:not([data-pulled]) {
-  flex-grow: 1;
 }
 .focus-viewport .focus-card.edits.has-chat > .focus-viewer {
   grid-column: 2;
@@ -318,6 +320,10 @@
   visibility: hidden;
 }
 /* A video clip's poster, until its own frame is decoded: never stretched past its own size (cl-1080). */
+/* Nothing to show yet, not even its poster: it says so on a pale ground. */
+.tl-monitor:has(> .thumb-wait) {
+  background: var(--card2);
+}
 .tl-monitor img.tl-stand-in {
   object-fit: scale-down;
 }
@@ -689,7 +695,7 @@
   opacity: 1;
 }
 .tl-planned-words {
-  margin: 31px 10px 0;
+  margin: 28px 18px 0;
   max-height: 63px;
   overflow: hidden;
   font: 15px / 1.4 var(--sans);
@@ -831,22 +837,21 @@
   transition:
     transform 0.18s ease-out,
     width 0.18s ease-out;
-  animation: tl-in 0.22s cubic-bezier(0.2, 1.5, 0.4, 1);
+  animation: tl-in 0.18s ease-out;
 }
 @keyframes tl-in {
   from {
     opacity: 0;
-    scale: 0.85;
   }
 }
 .tl-clips.pulling .tl-clip {
   transition: none;
 }
+/* It isn't drawn larger: that would move it from under the hand, the further along the line the more. */
 .tl-clip.lifted {
   z-index: 5;
-  scale: 1.04;
   cursor: grabbing;
-  transition: scale 0.12s;
+  transition: none;
   box-shadow: 0 10px 24px var(--shadow);
 }
 /* Its edge and, selected, its ring, drawn over its frames. */
@@ -887,15 +892,13 @@
 }
 .tl-name {
   position: absolute;
-  left: 4px;
+  left: 7px;
   top: 4px;
-  max-width: calc(100% - 8px);
-  padding: 1px 6px;
+  max-width: calc(100% - 14px);
   overflow: hidden;
-  border-radius: 4px;
-  background: var(--scrim);
-  color: var(--ink);
-  font: 600 17px / 1.4 var(--sans);
+  color: #fff;
+  font: 600 14px / 1.4 var(--sans);
+  text-shadow: 0 0 3px #000c, 0 1px 2px #000c;
   text-overflow: ellipsis;
   white-space: nowrap;
   pointer-events: none;
@@ -924,6 +927,7 @@
   object-fit: fill;
 }
 .tl-tile {
+  position: relative;
   flex: none;
   height: 100%;
   overflow: hidden;
@@ -960,47 +964,141 @@
   background: none;
   color: var(--mute);
 }
+.tl-clip.planned .tl-name {
+  color: var(--ink);
+  text-shadow: none;
+}
+/* The picture it begins on, and its words beside that. */
+.tl-clip.planned:has(.tl-begins) {
+  flex-direction: row;
+}
+.tl-clip.planned:has(.tl-begins) .tl-name {
+  color: #fff;
+  text-shadow: 0 0 3px #000c, 0 1px 2px #000c;
+}
+.tl-begins {
+  position: relative;
+  flex: none;
+  height: 100%;
+  /* A narrow clip lets its handles stand out, not its picture. */
+  max-width: 100%;
+  overflow: hidden;
+  background: var(--card2);
+}
+.tl-begins img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.tl-begins + .tl-planned-words {
+  margin: 8px 18px 0 10px;
+  max-height: 84px;
+}
 .tl-clip.planned::after {
   box-shadow: none;
   border: 2px dashed var(--line2);
 }
 /* An end you pull: a 28px target around a thin grip once it's wanted. */
+/* A bar at each end of the clip under the pointer and of the picked one, over its frames: what it's pulled longer and shorter by. */
 .tl-handle {
   position: absolute;
   top: 0;
   bottom: 0;
   z-index: 2;
-  width: 28px;
-  max-width: 50%;
+  width: 14px;
+  background: var(--select);
+  opacity: 0;
   cursor: ew-resize;
   touch-action: none;
+  transition: opacity 0.1s;
 }
 .tl-handle::after {
   content: "";
   position: absolute;
-  top: 30px;
-  bottom: 30px;
-  width: 4px;
+  left: 50%;
+  top: 50%;
+  width: 3px;
+  height: 26px;
   border-radius: 2px;
-  background: var(--select);
-  opacity: 0;
-  transition: opacity 0.1s;
+  background: var(--panel);
+  translate: -50% -50%;
 }
 .tl-handle.in {
   left: 0;
-}
-.tl-handle.in::after {
-  left: 3px;
+  border-radius: 6px 0 0 6px;
 }
 .tl-handle.out {
   right: 0;
+  border-radius: 0 6px 6px 0;
 }
-.tl-handle.out::after {
-  right: 3px;
-}
-.tl-clip:hover .tl-handle::after,
-.tl-clip.on .tl-handle::after {
+.tl-clip:hover .tl-handle,
+.tl-clip.on .tl-handle {
   opacity: 1;
+}
+/* Held by one, the others are out of the way. */
+.tl-clips.pulling .tl-clip:not(.on) .tl-handle {
+  opacity: 0;
+}
+.tl-clip:not(.short):hover .tl-name,
+.tl-clip:not(.short).on .tl-name {
+  left: 18px;
+}
+/* Too narrow for them: they stand outside it, while it's picked or under the pointer. */
+.tl-clip.short {
+  overflow: visible;
+}
+.tl-clip.short:hover {
+  z-index: 4;
+}
+.tl-clip.short:not(:hover, .on) .tl-handle {
+  display: none;
+}
+.tl-clip.short .tl-handle.in {
+  left: -14px;
+}
+.tl-clip.short .tl-handle.out {
+  right: -14px;
+}
+/* Between two clips that stand apart: black in the film. */
+.tl-gap {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--ink) 7%, transparent) 0 6px, transparent 6px 12px);
+  cursor: pointer;
+}
+.tl-gap:hover {
+  background-color: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.tl-gap[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 3px var(--select);
+}
+.tl-longer {
+  position: absolute;
+  left: 0;
+  top: 62px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 14px;
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 6px 18px var(--shadow);
+  font-size: var(--body);
+  white-space: nowrap;
+}
+.tl-longer .in-place-close {
+  position: static;
+}
+.tl-bubble.no-further {
+  background: var(--ood);
 }
 .tl-caret {
   position: absolute;

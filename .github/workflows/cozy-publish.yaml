@@ -312,7 +312,7 @@ jobs:
             if [ -f "$cand" ]; then bin="$cand"; break; fi
           done
           [ -n "$bin" ] || { echo "::error::built cozy binary not found for target $TARGET"; exit 1; }
-          pins_json=$("$bin" __cozy_runtime --print-kernel-pins)
+          pins_json=$("$bin" __gpu_worker --print-kernel-pins)
           jq -er --arg exp "$EXPECTED_INPUT_HASH" '
             if .strict != true then
               error("expected strict=true, got \(.strict)")

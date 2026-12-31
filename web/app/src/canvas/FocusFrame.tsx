@@ -271,7 +271,6 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     observer.observe(held)
     return () => observer.disconnect()
   }, [beside])
-  useLayoutEffect(() => { if (hangs && height && !resizing) store.frameHeight.set(Math.round(height)) }, [store, hangs, height, resizing])
   useLayoutEffect(() => {
     const held = belowEl.current
     if (!hangs || !held) return setBelowHeight(0)

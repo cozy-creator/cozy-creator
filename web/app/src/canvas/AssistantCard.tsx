@@ -1,6 +1,6 @@
-import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useRef, useState } from "react"
+import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { loadAssistantHeight, saveAssistantHeight } from "../app/view"
+import { loadAssistantHeight, saveAssistantHeight, saveAssistantWidth } from "../app/view"
 import { useSignal } from "../ui/signal"
 import { AssistantTalk, useAssistant } from "./AssistantTalk"
 import { useCanvasStore } from "./context"
@@ -58,9 +58,12 @@ export function AssistantButton({ slot }: { slot: HTMLElement | null }) {
 
 const LEAST = 200
 const TOP = 112
+/** As AssistantCard.css holds it. */
+const NARROWEST = 280
+const widest = () => Math.max(NARROWEST, innerWidth - 640)
 
-/** The chat with the project's assistant as a card at the top left, opening downwards. Its lower edge is pulled; a double click on that gives it its
- *  own height back. */
+/** The chat with the project's assistant as a card at the top left, opening downwards. Its lower and its right edge are pulled; a double
+ *  click on one gives it its own height or width back. */
 export function AssistantCard({ project }: { project: string }) {
   const store = useCanvasStore()
   const open = useSignal(store.assistantOpen)
@@ -73,6 +76,14 @@ export function AssistantCard({ project }: { project: string }) {
     setHeights({ ...heights, [where]: height })
     if (room) store.chatPulled.set(height)
   }
+  // Its width is the same everywhere, and what stands beside it follows it.
+  const width = useSignal(store.chatWidth)
+  useLayoutEffect(() => {
+    const page = document.documentElement.style
+    if (width) page.setProperty("--chat-wanted", `${width}px`)
+    else page.removeProperty("--chat-wanted")
+  }, [width])
+  const wide = (wanted: number) => Math.round(Math.max(NARROWEST, Math.min(wanted, widest())))
   const [pulling, setPulling] = useState(false)
   const element = useRef<HTMLElement>(null)
   // It's seen opening and shutting, and has any other height at once.
@@ -82,7 +93,7 @@ export function AssistantCard({ project }: { project: string }) {
     return () => clearTimeout(done)
   }, [open])
   const top = room?.top ?? TOP
-  const size: React.CSSProperties & Record<`--${string}`, string> = room ? { top, "--h": `${room.height}px` } : height ? { "--wanted": `${height}px` } : {}
+  const size: React.CSSProperties & Record<`--${string}`, string> = room ? { top, "--h": `${room.height}px`, "--w": `${room.width}px` } : height ? { "--wanted": `${height}px` } : {}
   const within = (wanted: number) => Math.round(Math.max(LEAST, Math.min(wanted, innerHeight - top - 64)))
   const pull = (event: PointerEvent<HTMLDivElement>) => {
     if (event.currentTarget.hasPointerCapture(event.pointerId)) setHeight(within(event.clientY - top))
@@ -139,6 +150,36 @@ export function AssistantCard({ project }: { project: string }) {
           setHeight(undefined)
         }}
         onKeyDown={step}
+      />
+      <div
+        className="assistant-edge right"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Width of the chat"
+        aria-valuemin={NARROWEST}
+        aria-valuenow={width}
+        tabIndex={0}
+        onPointerDown={(event) => {
+          if (event.button !== 0) return
+          event.preventDefault()
+          event.currentTarget.setPointerCapture(event.pointerId)
+        }}
+        onPointerMove={(event) => {
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) store.chatWidth.set(wide(event.clientX - element.current!.getBoundingClientRect().left))
+        }}
+        onLostPointerCapture={() => saveAssistantWidth(store.chatWidth.get())}
+        onDoubleClick={() => {
+          saveAssistantWidth(undefined)
+          store.chatWidth.set(undefined)
+        }}
+        onKeyDown={(event) => {
+          const by = event.key === "ArrowLeft" ? -24 : event.key === "ArrowRight" ? 24 : 0
+          if (!by) return
+          event.preventDefault()
+          const next = wide((element.current?.offsetWidth ?? NARROWEST) + by)
+          store.chatWidth.set(next)
+          saveAssistantWidth(next)
+        }}
       />
     </aside>
   )

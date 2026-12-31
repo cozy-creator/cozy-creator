@@ -145,6 +145,67 @@ describe("A Timeline's shape", () => {
       ["still and shot aren't made yet.", "old isn't in the project any more.", "far is not on this computer."],
     )
   })
+  it("lets clips stand apart, and writes only where one doesn't follow the one before", async () => {
+    const { clipAt, closed, lay, letGo, resized, sameCut, snapped, split, trimmedIn, trimmedOut, wire, without } = await load("canvas/timeline/model")
+    // 48 frames each: a at 0, b at 48, c at 96.
+    const [a, b, c] = ["a", "b", "c"].map((name) => ({ clip: `<${name}>`, sha256: name, path: name, field: "video", holds: 48 }))
+    const film = [a, b, c]
+    const at = (clips) => lay(clips, 24, 1).placed.map((held) => `${held.clip.sha256}${held.at}`).join(" ")
+    const says = (clips) => wire(clips).tracks[0].clips.map((clip) => clip.at ?? "-").join(" ")
+    const both = (clips) => [at(clips), says(clips)]
+    // Dragged into the open it stays there, and the others where they were.
+    const right = letGo(film, 24, 2, 120)
+    assert.deepEqual([both(right.clips), right.index], [["a0 b48 c120", "- - 120"], 2])
+    const front = letGo(film, 24, 0, 200)
+    assert.deepEqual([both(front.clips), front.index], [["b48 c96 a200", "48 - 200"], 2])
+    // Let go on another one, it takes the nearer side of it, and that one makes room.
+    assert.deepEqual(both(letGo(film, 24, 2, 10).clips), ["c0 a48 b96", "- - -"])
+    assert.deepEqual(both(letGo(film, 24, 0, 60).clips), ["a48 b96 c144", "48 - -"])
+    // Its ends meet the others' and the playhead.
+    assert.deepEqual([snapped(right.clips, 24, 2, 100, 0, 6), snapped(right.clips, 24, 2, 110, 0, 6), snapped(right.clips, 24, 2, 150, 200, 6)], [96, 110, 152])
+    // Taken out, shortened at either end: the room stays. Closed, what follows moves up.
+    assert.deepEqual(both(without(film, 24, 1)), ["a0 c96", "- 96"])
+    assert.deepEqual(both(closed(without(film, 24, 1), 24, 1)), ["a0 c48", "- -"])
+    const shorter = resized(film, 24, 0, "out", trimmedOut(a, 24, -20))
+    assert.deepEqual(both(shorter), ["a0 b48 c96", "- 48 -"])
+    assert.deepEqual(both(resized(film, 24, 1, "in", trimmedIn(b, 24, 10))), ["a0 b58 c96", "- 58 -"])
+    // Longer again it takes the gap first, then the others make room.
+    assert.ok(sameCut(resized(shorter, 24, 0, "out", trimmedOut(shorter[0], 24, 20)), film))
+    const still = { clip: "<s>", sha256: "s", field: "image", frames: 24 }
+    assert.deepEqual(both(resized([still, { ...b, at: 40 }, c], 24, 0, "out", { ...still, frames: 60 })), ["s0 b60 c108", "- - -"])
+    // A longer take pushes what follows; one that's shorter lets it follow where nobody put it.
+    assert.equal(at([{ ...a, holds: 96 }, { ...b, at: 60 }, c]), "a0 b96 c144")
+    assert.equal(at([{ ...a, holds: 24 }, b, c]), "a0 b24 c72")
+    // Nothing is there in a gap, and a clip cut in two stays together.
+    const apart = lay([{ ...a, at: 24 }, { ...b, at: 100 }], 24, 1)
+    assert.deepEqual([10, 30, 80, 120, 500].map((frame) => clipAt(apart, frame)?.clip.sha256), [undefined, "a", undefined, "b", "b"])
+    assert.deepEqual(both(split([{ ...a, at: 24 }, b], 24, 34).clips), ["a24 a34 b72", "24 - -"])
+  })
+  it("shows the frame an end is pulled to by the cut that makes, and never opens the clip beside it", async () => {
+    const { Preview } = await load("canvas/timeline/Preview")
+    const { inSteps, lay } = await load("canvas/timeline/model")
+    const preview = new Preview({}, "p"), opened = []
+    preview.load = async (path) => (opened.push(path), false)
+    const cut = (out) => lay([{ clip: "<a>", path: "a.mp4", sha256: "a", field: "video", holds: 240, out }, { clip: "<b>", path: "b.mp4", sha256: "b", field: "video", holds: 240 }], 24, 1)
+    preview.edit(cut(48), 24)
+    preview.seek(47)
+    for (const out of [60, 90, 30, 200]) preview.edit(cut(out), 24, out - 1)
+    assert.deepEqual([preview.frame.get(), preview.showing.get(), new Set(opened)], [199, 0, new Set(["a.mp4"])])
+    // Over a gap nothing is kept of the clip before it, so it can't stand in for the one after.
+    preview.kept.set({ path: "a.mp4", at: 1 })
+    preview.edit(lay([{ clip: "<a>", path: "a.mp4", sha256: "a", field: "video", holds: 240, out: 48 }, { clip: "<b>", path: "b.mp4", sha256: "b", field: "video", holds: 240, at: 100 }], 24, 1), 24, 70)
+    assert.deepEqual([preview.showing.get(), preview.kept.get()], [null, null])
+    preview.edit(cut(200), 24, 199)
+    // As the page then draws that cut, it's there already.
+    const before = opened.length
+    preview.edit(cut(200), 24)
+    assert.equal(opened.length, before)
+    assert.deepEqual([31, 100, 290, 5000].map((frames) => inSteps(frames, 24, { min: 5, max: 60, step: 1 })), [5, 5, 12, 60])
+  })
+  it("says a name as people read it", async () => {
+    const { readable } = await load("canvas/names")
+    assert.deepEqual(["Losing_control", "shot_the_door", "Shot_2", "Shot", "pier"].map(readable), ["Losing control", "the door", "Shot 2", "Shot", "pier"])
+  })
   it("says a time as people read it", async () => {
     const { clockAt, rulerLabel } = await load("canvas/timeline/model")
     assert.deepEqual([0, 47, 1512].map((frame) => clockAt(frame, 24)), ["0:00", "0:01", "1:03"])
@@ -447,6 +508,14 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.deepEqual(said(cut(["<boat.1>", "take 1"])), ["<boat.1>", "", ""])
     assert.deepEqual(said(cut(["<boat>", "deleted"])), ["<boat>", "boat", ""])
     assert.deepEqual(said(cut(["<boat>", undefined, "no version yet"])), ["<boat>", "", "boat"])
+  })
+
+  it("finds the picture a shot begins on, and only a picture that's there", async () => {
+    const { beginsOn } = await vite.ssrLoadModule("/src/canvas/timeline/ShotSheet.tsx")
+    const video = { ...hero, name: "clip", kind: "video", field: "video", prefixes: [{ number: 1, prefix: "v", main: { ...main, field: "video" } }] }
+    open(hero, video, card("on", "<first-frame:hero> She looks up."), card("pinned", "<first-frame:hero.1> She looks up."), card("beside", "<hero> looks up."), card("gone", "<first-frame:nobody> She looks up."), card("moving", "<first-frame:clip> She looks up."))
+    const picture = { sha256: main.sha256, aspect: 1 }
+    assert.deepEqual(["on", "pinned", "beside", "gone", "moving"].map((name) => beginsOn(store, name)), [picture, picture, undefined, undefined, undefined])
   })
 
   it("tells a shot that waits for its person from one that's being made", async () => {

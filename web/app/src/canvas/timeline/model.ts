@@ -2,6 +2,7 @@
 // can be written, since a clip has no place of its own: where it sits is the sum of what's before it. Time runs left to right at one scale.
 import type { Asset, Clip, ClipNow, Framing, MainFile, TimelineNow, VersionPrefix } from "../../api/calcifer"
 import type { CanvasStore } from "../CanvasStore"
+import { lookupTool } from "../autoRoute"
 import { nameKey } from "../names"
 import { baseOf, frameParts, frameRate, framesIn } from "../ranges"
 import { ratioWords } from "../ratios"
@@ -19,6 +20,8 @@ export const GONE = "no longer in the project"
 /** `planned`: a video that isn't made yet stands there for as long as its box asks for. The film goes on without it. */
 type Planned = ClipNow & { planned?: number }
 export const plannedOf = (clip: ClipNow): number => (clip.missing ? ((clip as Planned).planned ?? 0) : 0)
+/** `clip`, a shot that isn't made yet, `frames` long. */
+export const asPlanned = (clip: ClipNow, frames: number): ClipNow => ({ ...clip, planned: frames }) as Planned
 
 export const mention = (name: string) => `<${name}>`
 export const named = (clip: Clip) => clip.clip.replace(/^<|>$/g, "")
@@ -31,6 +34,8 @@ export interface Placed {
   index: number
   at: number
   frames: number
+  /** The black before it. */
+  gap: number
   /** Its source's frames, counting from 0, `out` exclusive, as OTIO and an EDL count. A still's is 0 to its duration. */
   in: number
   out: number
@@ -105,22 +110,85 @@ export function span(clip: ClipNow, fps: number): { in: number; out: number } {
   return { in: first, out: Math.max(first + 1, Math.min(clip.out ?? whole, holds)) }
 }
 
+/** Each clip behind the one before it, or later where it's put `at` a frame of its own. */
 export function lay(clips: ClipNow[], fps: number, scale: number): Layout {
-  let at = 0
+  let end = 0
   const placed = clips.map((clip, index): Placed => {
     const held = span(clip, fps)
     const frames = held.out - held.in
-    const place = { clip, index, at, frames, ...held, x: at * scale, w: frames * scale }
-    at += frames
+    const at = Math.max(end, clip.at ?? 0)
+    const place = { clip, index, at, frames, gap: at - end, ...held, x: at * scale, w: frames * scale }
+    end = at + frames
     return place
   })
-  return { placed, frames: at, scale, width: at * scale }
+  return { placed, frames: end, scale, width: end * scale }
 }
 
-/** The clip showing frame `frame`, the last for one past the end. */
+/** The clip showing frame `frame`, the last for one past the end. None: it's in a gap. */
 export function clipAt(layout: Layout, frame: number): Placed | undefined {
   const showing = layout.placed.filter((place) => place.frames > 0)
-  return showing.find((place) => frame < place.at + place.frames) ?? showing.at(-1)
+  const place = showing.filter((held) => held.at <= frame).at(-1)
+  return place && (frame < place.at + place.frames || place === showing.at(-1)) ? place : undefined
+}
+
+/** A clip, and the frame it's to begin at. */
+interface Put {
+  clip: ClipNow
+  start: number
+}
+const lasts = (clip: ClipNow, fps: number) => {
+  const held = span(clip, fps)
+  return held.out - held.in
+}
+const standing = (clips: ClipNow[], fps: number): Put[] => lay(clips, fps, 1).placed.map(({ clip, at }) => ({ clip, start: at }))
+
+/** Each where it's to begin, or behind the one before it while that isn't over. Only what stands apart says where. */
+function inRow(puts: Put[], fps: number): ClipNow[] {
+  let end = 0
+  return puts.map(({ clip: { at: _, ...clip }, start }) => {
+    const at = Math.max(start, end)
+    const apart = at > end
+    end = at + lasts(clip, fps)
+    return apart ? { ...clip, at } : clip
+  })
+}
+
+/** `clips` without the one at `index`. The others stay where they are. */
+export const without = (clips: ClipNow[], fps: number, index: number) => inRow(standing(clips, fps).filter((_, n) => n !== index), fps)
+
+/** `clips` with the gap before the one at `index` closed. */
+export function closed(clips: ClipNow[], fps: number, index: number): ClipNow[] {
+  const gap = lay(clips, fps, 1).placed[index]?.gap ?? 0
+  return inRow(standing(clips, fps).map(({ clip, start }, n) => ({ clip, start: n < index ? start : start - gap })), fps)
+}
+
+/** `clips` with the one at `index` as `change`, an end of it pulled. The others stay where they are, unless it needs their room; pulled at
+ *  its start, it's the end that stays, unless there's no gap left before it. */
+export function resized(clips: ClipNow[], fps: number, index: number, side: "in" | "out", change: ClipNow): ClipNow[] {
+  const puts = standing(clips, fps)
+  const { clip, start } = puts[index]
+  puts[index] = { clip: change, start: side === "in" ? start + lasts(clip, fps) - lasts(change, fps) : start }
+  return inRow(puts, fps)
+}
+
+/** `clips` with the one at `index` let go so that it begins at frame `to`, and where it is among them then. On another one it goes before or
+ *  behind it, whichever is nearer, and that one makes room. The others stay where they are. */
+export function letGo(clips: ClipNow[], fps: number, index: number, to: number): { clips: ClipNow[]; index: number } {
+  const puts = standing(clips, fps)
+  const [{ clip }] = puts.splice(index, 1)
+  const before = puts.findIndex((held) => to < held.start + lasts(held.clip, fps) / 2)
+  const among = before < 0 ? puts.length : before
+  puts.splice(among, 0, { clip, start: Math.max(0, Math.min(to, puts[among]?.start ?? to)) })
+  return { clips: inRow(puts, fps), index: among }
+}
+
+/** Frame `to` for the clip at `index`, or where one of its ends meets another clip's, the film's start or the playhead, if that's within `near` frames. */
+export function snapped(clips: ClipNow[], fps: number, index: number, to: number, playhead: number, near: number): number {
+  const placed = lay(clips, fps, 1).placed
+  const long = placed[index].frames
+  const ends = [0, playhead, ...placed.filter((held) => held.index !== index).flatMap(({ at, frames }) => [at, at + frames])]
+  const best = ends.flatMap((end) => [end, end - long]).filter((at) => at >= 0).sort((a, b) => Math.abs(a - to) - Math.abs(b - to))[0]
+  return best !== undefined && Math.abs(best - to) <= near ? best : Math.max(0, to)
 }
 
 export const xOf = (layout: Layout, frame: number): number => frame * layout.scale
@@ -134,13 +202,6 @@ export function frameAt(layout: Layout, x: number): number {
 export function indexAt(layout: Layout, x: number): number {
   const after = layout.placed.find((place) => x < place.x + place.w / 2)
   return after ? after.index : layout.placed.length
-}
-
-export function moved<T>(items: T[], from: number, to: number): T[] {
-  const held = [...items]
-  const [item] = held.splice(from, 1)
-  held.splice(to > from ? to - 1 : to, 0, item)
-  return held
 }
 
 /** The in point moved by `by`, the out point staying. A still has no in point to pull, so its duration gives. */
@@ -164,9 +225,11 @@ export function split(clips: ClipNow[], fps: number, frame: number): { clips: Cl
   if (!place) return null
   const k = frame - place.at
   const { clip } = place
+  // The second follows the first wherever that stands.
+  const behind = { ...clip, at: undefined }
   const pieces: ClipNow[] = isStill(clip)
-    ? [{ ...clip, frames: k }, { ...clip, frames: place.frames - k }]
-    : [{ ...clip, in: place.in, out: place.in + k }, { ...clip, in: place.in + k, out: clip.out == null ? undefined : place.out }]
+    ? [{ ...clip, frames: k }, { ...behind, frames: place.frames - k }]
+    : [{ ...clip, in: place.in, out: place.in + k }, { ...behind, in: place.in + k, out: clip.out == null ? undefined : place.out }]
   return { clips: [...clips.slice(0, place.index), ...pieces, ...clips.slice(place.index + 1)], index: place.index + 1 }
 }
 
@@ -175,13 +238,16 @@ export const wire = (clips: ClipNow[]) => ({
   tracks: [
     {
       clips: clips.map((clip): Clip => {
-        const framing = clip.framing ? { framing: clip.framing } : {}
-        if (isStill(clip)) return { clip: clip.clip, ...(clip.frames == null ? {} : { frames: clip.frames }), ...framing }
-        return { clip: clip.clip, ...(clip.in ? { in: clip.in } : {}), ...(clip.out == null ? {} : { out: clip.out }), ...framing }
+        const more = { ...(clip.framing ? { framing: clip.framing } : {}), ...(clip.at ? { at: clip.at } : {}) }
+        if (isStill(clip)) return { clip: clip.clip, ...(clip.frames == null ? {} : { frames: clip.frames }), ...more }
+        return { clip: clip.clip, ...(clip.in ? { in: clip.in } : {}), ...(clip.out == null ? {} : { out: clip.out }), ...more }
       }),
     },
   ],
 })
+
+/** Whether two rows of clips are written alike. */
+export const sameCut = (one: ClipNow[], other: ClipNow[]) => JSON.stringify(wire(one)) === JSON.stringify(wire(other))
 
 /** SMPTE timecode, non-drop: `HH:MM:SS:FF`, where people read time. A trim is read in frames. */
 export function timecode(frame: number, fps: number): string {
@@ -238,7 +304,7 @@ export function clipOf(store: CanvasStore, name: string, fps: number): ClipNow |
 export const lookOf = (cut: TimelineNow | null | undefined) =>
   JSON.stringify([
     cut?.fps, cut?.aspect_ratio ?? null, cut?.resolution ?? null, cut?.framing ?? "fill",
-    (cut?.tracks[0]?.clips ?? []).flatMap((clip) => (clip.missing ? [] : [[clip.sha256, clip.in || 0, clip.out ?? null, clip.frames ?? null, clip.framing ?? null]])),
+    (cut?.tracks[0]?.clips ?? []).flatMap((clip) => (clip.missing ? [] : [[clip.sha256, clip.in || 0, clip.out ?? null, clip.frames ?? null, clip.framing ?? null, clip.at || 0]])),
   ])
 
 /** Whether a film of `cut` is one of the Timeline as `asset` has it now. */
@@ -299,13 +365,31 @@ export function filmOwed(asset: Asset | undefined): string {
   return files(made) === now ? "" : now
 }
 
-/** `clips` as they're read, each that isn't made yet with the length its box asks for. */
-export const withPlans = (store: CanvasStore, clips: ClipNow[], fps: number): ClipNow[] =>
+/** What says how long a shot is to be made, where its model can be told, in seconds. */
+export function lengthOf(store: CanvasStore, shot: string): { field: string; min: number; max: number; step: number } | undefined {
+  const asset = store.get(shot)?.asset
+  const field = lookupTool(store.tools.get(), asset?.tool, asset?.kind)?.fields.find(({ role }) => role === "duration")
+  return field && { field: field.field, min: field.min ?? 1, max: field.longest ?? field.max ?? Number.POSITIVE_INFINITY, step: field.step || 1 }
+}
+
+/** A length in frames as its model takes it, in seconds. */
+export const inSteps = (frames: number, fps: number, { min, max, step }: { min: number; max: number; step: number }) =>
+  Math.max(min, Math.min(max, Math.round(frames / fps / step) * step))
+
+/** A shot whose end is being pulled: how long it is under the pointer, in frames. */
+export interface Pulled {
+  shot: string
+  frames: number
+}
+
+/** `clips` as they're read, each that isn't made yet with the length its box asks for, or that it's `pulled` to. */
+export const withPlans = (store: CanvasStore, clips: ClipNow[], fps: number, pulled?: Pulled | null): ClipNow[] =>
   clips.map((clip) => {
     if (clip.missing !== UNMADE) return clip
     const box = store.get(boxOf(clip))
     if (!box) return { ...clip, missing: GONE }
     if (box.asset?.kind !== "video") return clip
+    if (pulled?.shot === boxOf(clip)) return { ...clip, planned: pulled.frames } as Planned
     const seconds = Number(valueIn(box, "duration_s") ?? valueIn(box, "duration")) || PLANNED_S
     return { ...clip, planned: Math.max(1, Math.round(seconds * fps)) } as Planned
   })

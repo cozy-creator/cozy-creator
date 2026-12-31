@@ -42,7 +42,7 @@ async function opened(page: Page, name: string) {
     await expect.poll(() => page.evaluate(() => document.activeElement?.matches("input, textarea, [contenteditable]") ?? false)).toBe(false)
   }
   const back = async () => {
-    await focus.getByRole("button", { name: "Back to canvas" }).click()
+    await focus.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(focus).toBeHidden()
     await waitForCanvasReady(page)
   }
@@ -418,7 +418,7 @@ test("a Timeline opens its shots' boxes and leads back, and a shot that isn't ma
     await placed("Pier").dblclick()
     await expect(focus("Pier").locator('[contenteditable][data-field="prompt"]')).toHaveText("A pier in the fog.")
     await shots.snap(page, "shot")
-    await focus("Pier").getByRole("button", { name: "film", exact: true }).click()
+    await focus("Pier").getByRole("button", { name: "Back to film" }).click()
     await expect(placed("Pier")).toHaveClass(/\bon\b/)
 
     // A new shot goes behind the selected one, and Enter opens it on its words.
@@ -428,15 +428,14 @@ test("a Timeline opens its shots' boxes and leads back, and a shot that isn't ma
     await shots.snap(page, "added")
     await film.locator(".tl").press("Enter")
     await expect(focus("Shot").locator('[contenteditable][data-field="prompt"]')).toBeFocused()
-    await expect(focus("Shot").getByRole("button", { name: "film", exact: true })).toBeVisible()
+    await expect(focus("Shot").getByRole("button", { name: "Back to film" })).toBeVisible()
     await expect(focus("Shot").getByRole("button", { name: "Put on a timeline" })).toHaveCount(0)
     await shots.snap(page, "shot-of-film")
     await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toMatch(/<Harbor>[^]*<Shot>[^]*<Pier>/)
 
-    // Opened from the canvas, a box leads to no timeline.
+    // Opened by its address, a box leads to no timeline.
     await page.goto(`${scratch.url}/nodes/Pier`)
-    await expect(focus("Pier").getByRole("button", { name: "Back to canvas" })).toBeVisible()
-    await expect(focus("Pier").getByRole("button", { name: "film", exact: true })).toHaveCount(0)
+    await expect(focus("Pier").getByRole("button", { name: "Back to the canvas" })).toBeVisible()
     health.assertClean("at the end")
   } finally {
     await page.close()
@@ -644,7 +643,7 @@ test("a shot comes into the film and among the assets once it has its take, and 
     await page.keyboard.press("Enter")
     await expect(focus("Quay")).toBeVisible()
     again("Quay", filed(scratch, "Quay", "video", "color=c=maroon:size=640x360:rate=24"))
-    await focus("Quay").getByRole("button", { name: "film", exact: true }).click()
+    await focus("Quay").getByRole("button", { name: "Back to film" }).click()
     await expect.poll(lasts, { timeout: 60_000 }).toBe(15)
     const made = takes().length
 
@@ -658,11 +657,13 @@ test("a shot comes into the film and among the assets once it has its take, and 
     await film.getByRole("button", { name: "New shot" }).click()
     await expect(placed("Shot")).toHaveClass(/planned/)
     await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toContain("<Shot>")
-    await film.getByRole("button", { name: "Back to canvas" }).click()
+    await film.getByRole("button", { name: "Up to the canvas" }).click()
     await expect(film).toHaveCount(0)
     await waitForCanvasReady(page)
     await page.keyboard.press("ControlOrMeta+z")
     await expect.poll(async () => (await names(page)).includes("Shot")).toBe(false)
+    // The page shows it at once and sends it after what's still on its way. Left before that, the browser asks a person first; goto doesn't.
+    await expect.poll(() => (JSON.parse(runCozy(["get", "--json"], scratch.projectDir)).nodes as { name: string }[]).some(({ name }) => name === "Shot")).toBe(false)
     await page.goto(`${scratch.url}/nodes/film`)
     await expect(placed("Shot")).toHaveAttribute("data-missing", "no longer in the project")
     await placed("Shot").click()
@@ -793,10 +794,11 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
     // A new project has the assistant's chat open, at the top of the references' column.
     for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
       await apart(size)
-      const [chat, refs, frame] = (await Promise.all([page.locator(".assistant"), focus.locator(".focus-references"), focus.locator(".focus-frame")].map((one) => one.boundingBox()))) as { x: number; y: number; width: number; height: number }[]
+      const [chat, refs, card] = (await Promise.all([page.locator(".assistant"), focus.locator(".focus-references"), focus.locator(".focus-card")].map((one) => one.boundingBox()))) as { x: number; y: number; width: number; height: number }[]
       expect([refs!.x, refs!.width]).toEqual([chat!.x, chat!.width])
       expect(refs!.y - (chat!.y + chat!.height)).toBeCloseTo(16, 1)
-      expect(Math.abs(chat!.y + chat!.height - (frame!.y + frame!.height)), "it ends level with the picture").toBeLessThan(2)
+      expect(Math.abs(refs!.y + refs!.height - (card!.y + card!.height)), "the two fill the column").toBeLessThan(2)
+      expect(chat!.height, "most of it is the chat's").toBeGreaterThan(card!.height * 0.55)
       await shots.snap(page, `draft_chat_${size.width}`)
     }
     await page.getByRole("button", { name: "Hide the assistant" }).click()
@@ -883,6 +885,8 @@ test("one more of an older take is asked for with its own words, a double click 
     page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/runs")) runs.add(request.headers()["idempotency-key"] ?? request.postData()) })
     await page.goto(`${scratch.url}/nodes/boat`)
     const focus = page.locator('section.focus-viewport[data-focused-asset="boat"]')
+    // Beside the open chat the width would be the limit, where a draft of the model's own shape is as wide as its take and not as high.
+    await page.getByRole("button", { name: "Hide the assistant" }).click()
     const tile = (number: number) => focus.locator(`.take[data-take="${number}"]`)
     const render = focus.getByRole("button", { name: "Render", exact: true })
     const stop = focus.getByRole("button", { name: "Stop", exact: true })

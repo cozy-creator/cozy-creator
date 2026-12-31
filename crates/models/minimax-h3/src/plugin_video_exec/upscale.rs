@@ -576,7 +576,7 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
         _ => VideoColorRange::Limited,
     };
     let mp4_cfg = Mp4StreamWriterConfig::new(&out_mp4_path, kept_w, kept_h)
-        .with_metadata_tag("title", "cozy-runtime minimax-h3/upscale")
+        .with_metadata_tag("title", "gpu-worker minimax-h3/upscale")
         .for_keeping()
         .with_color_range(color_range)
         .with_fps_rational(local.src.fps.0, local.src.fps.1);
