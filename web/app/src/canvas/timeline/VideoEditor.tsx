@@ -39,8 +39,8 @@ const SLOT_S = 10
 const NARROW = 56
 /** Narrower than this, a clip's name wouldn't show a few letters: it's in its tooltip. */
 const NAMELESS = 44
-/** A dragged clip's ends meet another one's within so many pixels. */
-const SNAPS = 8
+/** A dragged clip's ends meet another one's within so many pixels, unless Shift is held. */
+const SNAPS = 10
 /** A pull this near the end of the line rolls it on. */
 const ROLLS = 40
 /** The clips part this far for what's being dragged in. */
@@ -212,7 +212,7 @@ function SplitButton({ preview, clips, fps, onSplit }: { preview: Preview; clips
 
 /**
  * The Edit in Focus, as any video editor has it (Paul, 11-12, cl-957): the cut playing full size in the frame every box has, and under it one
- * track of clips on a time ruler, each as long as it lasts, its frames and its sound, snapped end to end. Drag to reorder, pull an end to trim,
+ * track of clips on a time ruler, each as long as it lasts, its frames and its sound, end to end or apart. Drag to reorder, pull an end to trim,
  * S splits at the playhead, Delete takes a clip out with Undo. It plays in the page with no render; a moment after the cut changes it's joined
  * here, free, into the box's next version. What it writes is `fields.timeline`; a version's `timeline` is what made it, which an edit carries on from.
  * Its tool's other fields (`settings`: its rate and size) are the film's, asked for as it's exported (`actions`: where that button is).
@@ -257,11 +257,11 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   const [caret, setCaret] = useState<number | null>(null)
   const [frozen, setFrozen] = useState<number | null>(null)
   /** The clip that's dragged, and the frame it would begin at. */
-  const [lift, setLift] = useState<{ from: number; to: number } | null>(null)
+  const [lift, setLift] = useState<{ from: number; to: number; hand: number; near: number; line?: number } | null>(null)
   /** The gap that's picked: the one before this clip. */
   const [pickedGap, setPickedGap] = useState<number | null>(null)
   /** The end being pulled, and why it goes no further. */
-  const [trim, setTrim] = useState<{ index: number; side: "in" | "out"; stop?: string } | null>(null)
+  const [trim, setTrim] = useState<{ index: number; side: "in" | "out"; stop?: string; line?: number } | null>(null)
   /** A clip was pulled past the end of its video: how long it would have been. */
   const [longer, setLonger] = useState<{ clip: string; index: number; seconds: number } | null>(null)
   const [preview] = useState(() => new Preview(client, store.projectId))
@@ -377,7 +377,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   )
 
   const scale = frozen ?? (Math.max(1, room) / (OPEN_S * fps)) * zoom
-  const lifted = useMemo(() => lift && letGo(clips, fps, lift.from, lift.to), [clips, fps, lift])
+  const lifted = useMemo(() => lift && letGo(clips, fps, lift.from, lift.to, lift.hand, lift.near), [clips, fps, lift])
   const shown = lifted?.clips ?? clips
   const layout = useMemo(() => lay(shown, fps, scale), [shown, fps, scale])
   // The line goes on past the last clip.
@@ -560,9 +560,10 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     [bring, preview, selected],
   )
 
-  /** Follows a pointer with `go`, also while it's held at an end of the line, which then rolls on under it. */
-  const rolling = useCallback((event: ReactPointerEvent, go: (clientX: number) => void, ended: () => void) => {
+  /** Follows a pointer with `go`, also while it's held at an end of the line, which then rolls on under it. `free`: Shift is held, so nothing snaps. */
+  const rolling = useCallback((event: ReactPointerEvent, go: (clientX: number, free: boolean) => void, ended: () => void) => {
     let x = event.clientX
+    let free = event.shiftKey
     let roll = 0
     const rolls = () => {
       const held = scroller.current
@@ -570,7 +571,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
         const seen = held.getBoundingClientRect()
         const was = held.scrollLeft
         held.scrollLeft += (x > seen.right - ROLLS ? x - seen.right + ROLLS : x < seen.left + ROLLS ? x - seen.left - ROLLS : 0) / 4
-        if (held.scrollLeft !== was) go(x)
+        if (held.scrollLeft !== was) go(x, free)
       }
       roll = requestAnimationFrame(rolls)
     }
@@ -578,8 +579,9 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       event,
       (next) => {
         x = next.clientX
+        free = next.shiftKey
         roll ||= requestAnimationFrame(rolls)
-        go(x)
+        go(x, free)
       },
       () => {
         cancelAnimationFrame(roll)
@@ -614,21 +616,25 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       const held = place.current.placed[index]
       const down = frameAt(place.current, from)
       let to: number | null = null
+      let near = 0
+      let hand = 0
       setFrozen(pixels.current)
       rolling(
         event,
-        (clientX) => {
+        (clientX, free) => {
           const x = xAt(clientX)
           if (to === null && Math.abs(x - from) < 4) return
-          const scale = pixels.current
-          to = snapped(current.current, fps, index, Math.round((x - from) / scale) + held.at, preview.frame.get(), SNAPS / scale)
-          setLift({ from: index, to })
+          near = free ? 0 : SNAPS / pixels.current
+          hand = Math.round(x / pixels.current)
+          const { at, line } = snapped(current.current, fps, index, Math.round((x - from) / pixels.current) + held.at, preview.frame.get(), near)
+          to = at
+          setLift({ from: index, to, hand, near, line: free ? undefined : line })
         },
         () => {
           setFrozen(null)
           setLift(null)
           if (to === null) return preview.seek(down)
-          const next = letGo(current.current, fps, index, to)
+          const next = letGo(current.current, fps, index, to, hand, near)
           if (!sameCut(next.clips, current.current)) commit(next.clips)
           setSelected(next.index)
         },
@@ -639,8 +645,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
 
   /** The clip at `index` as `change`, an end of it pulled, the picture on the frame it's cut on. */
   const pull = useCallback(
-    (clips: ClipNow[], index: number, side: "in" | "out", change: ClipNow): ClipNow[] => {
-      const next = resized(clips, fps, index, side, change)
+    (clips: ClipNow[], index: number, side: "in" | "out", change: ClipNow, inHand = false): ClipNow[] => {
+      const next = resized(clips, fps, index, side, change, inHand)
       const cut = lay(next, fps, 1)
       const held = cut.placed[index]
       preview.edit(cut, fps, side === "in" ? held.at : held.at + held.frames - 1)
@@ -675,7 +681,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       const from = xAt(event.clientX)
       const before = current.current
       const was = drafted.current
-      const { clip, at } = place.current.placed[index]
+      const { clip, at, gap, frames } = place.current.placed[index]
+      const beyond = place.current.placed.at(index + 1)
       const frozenScale = pixels.current
       const planned = plannedOf(clip)
       const shot = boxOf(clip)
@@ -683,42 +690,55 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       setFrozen(frozenScale)
       setTrim({ index, side })
       setPickedGap(null)
+      const playhead = preview.frame.get()
       if (planned) preview.seek(at)
       begin()
       gesture.current = true
       let x = event.clientX
-      let latest: ClipNow[] | null = null
+      let loose = event.shiftKey
+      let latest: ClipNow | null = null
       let seconds: number | undefined
       /** How far past the end of its video it's pulled, in frames. */
       let past = 0
       const go = () => {
-        const by = Math.round((xAt(x) - from) / frozenScale)
+        let by = Math.round((xAt(x) - from) / frozenScale)
         let stop: string | undefined
+        let line: number | undefined
         if (planned) {
           if (!takes) stop = "Its model chooses its length"
           else {
             const wants = planned + (side === "in" ? -by : by)
-            const frames = Math.round(Math.max(takes.min * fps, Math.min(takes.max * fps, wants)))
-            seconds = inSteps(frames, fps, takes)
-            if (wants < frames) stop = `${takes.min} s is the shortest its model makes`
-            if (wants > frames) stop = `${takes.max} s is the longest its model makes`
-            setPulledTo({ shot, frames })
-            setDraft(resized(before, fps, index, side, asPlanned(clip, frames)))
+            const long = Math.round(Math.max(takes.min * fps, Math.min(takes.max * fps, wants)))
+            seconds = inSteps(long, fps, takes)
+            if (wants < long) stop = `${takes.min} s is the shortest its model makes`
+            if (wants > long) stop = `${takes.max} s is the longest its model makes`
+            setPulledTo({ shot, frames: long })
+            setDraft(resized(before, fps, index, side, asPlanned(clip, long), true))
           }
         } else {
-          latest = pull(before, index, side, trimmed(clip, side, by))
-          setDraft(latest)
+          // It meets the clip across a gap, or the playhead.
+          const end = side === "in" ? at : at + frames
+          const across = side === "in" ? at - gap : (beyond?.at ?? end)
+          const off = (frame: number) => Math.abs(frame - end - by)
+          const meets = [playhead, across].filter((frame) => frame !== end && off(frame) <= SNAPS / frozenScale).sort((a, b) => off(a) - off(b))[0]
+          if (!loose && meets !== undefined) by = meets - end
+          latest = trimmed(clip, side, by)
+          const drawn = pull(before, index, side, latest, true)
+          setDraft(drawn)
+          const cut = lay(drawn, fps, 1).placed[index]
+          if (!loose && meets === (side === "in" ? cut.at : cut.at + cut.frames)) line = meets
           const held = span(clip, fps)
           past = side === "out" && !isStill(clip) && clip.holds ? held.out + by - clip.holds : 0
           if (past > 0) stop = `This clip is ${tenths(clip.holds!, fps)} s long`
           else if (side === "in" && !isStill(clip) && held.in + by < 0) stop = "This clip begins here"
         }
-        setTrim({ index, side, stop })
+        setTrim({ index, side, stop, line })
       }
       rolling(
         event,
-        (clientX) => {
+        (clientX, free) => {
           x = clientX
+          loose = free
           go()
         },
         () => {
@@ -731,7 +751,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
             return stretch(before, index, side, takes.field, seconds)
           }
           // Pulled back to where it was, or against its end all along, it's no step for Undo.
-          if (latest && !sameCut(latest, before)) commit(latest)
+          const next = latest && pull(before, index, side, latest)
+          if (next && !sameCut(next, before)) commit(next)
           // The one before it stays only while it's still being saved: that clears it.
           else setDraft(pending() ? was : null)
           gesture.current = false
@@ -1011,6 +1032,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   }, [store, pickedBox])
   const lost = picked?.missing && !plannedOf(picked) ? (picked.missing === GONE ? `${pickedSaid} isn't in the project any more` : `${pickedSaid} is missing (${picked.missing})`) : ""
   const liftedTo = lifted?.index
+  const landing = lifted ? layout.placed[lifted.index] : undefined
   const pulled = trim ? layout.placed[trim.index] : undefined
   const gapNow = pickedGap !== null && layout.placed[pickedGap]?.gap ? layout.placed[pickedGap] : undefined
   const pulledSays = pulled && trim && (trim.stop ?? (plannedOf(pulled.clip) ? `${plannedSeconds(store, pulled, fps)} s` : `${rulerLabel(trim.side === "in" ? pulled.in : pulled.out, fps)} · ${tenths(pulled.frames, fps)} s long`))
@@ -1134,13 +1156,16 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
                   high={pictureIn(clipsHeight)}
                   fps={fps}
                   x={held.index === liftedTo ? lift!.to * scale : held.x + (caret !== null && held.index >= caret ? GAP : 0)}
-                  selected={selected === held.index}
+                  selected={(liftedTo ?? selected) === held.index}
                   lifted={held.index === liftedTo}
                   onBody={onBody}
                   onHandle={onHandle}
                   onMenu={openMenu}
                 />
               ))}
+              {/* Where it comes to lie, while the hand holds it elsewhere. */}
+              {lift && landing && Math.abs(landing.at - lift.to) > 1 && <i className="tl-lands" style={{ transform: `translateX(${landing.x}px)`, width: landing.w }} />}
+              {(lift ?? trim)?.line !== undefined && <i className="tl-snap" style={{ transform: `translateX(${(lift ?? trim)!.line! * scale}px)` }} />}
               {!lift && layout.placed.map((held) => held.gap > 0 && (
                 <button
                   key={`gap ${held.index}`}
