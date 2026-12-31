@@ -1,12 +1,12 @@
 //! `plan_timeline`, by which a chat makes a film (cl-1913): it makes and changes shots, which are Video boxes of their own, and says what the film
 //! on a Timeline shows, one clip after another. All of a call is written in one transaction, by the way that `cozy apply` writes, or nothing is and
 //! every fault is named.
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 use api::{
     calcifer::{
         node::{self, Apply},
-        project::{Clip, Timeline, Track},
+        project::{Clip, Timeline},
         tool::{EDIT, EDIT_FPS, FieldRole, PLATFORM, Tool, ToolField},
     },
     error::{Error, Kind},
@@ -98,7 +98,7 @@ pub(super) fn parameters() -> Value {
             },
             "film": {
                 "type": "array",
-                "description": "All clips of the film in their order. Left out: they stay, and new shots go to the end",
+                "description": "All clips of the film in their order, without those in_other_rows, which stay as they are. Left out: they stay, and new shots go to the end",
                 "items": {
                     "type": "object",
                     "required": ["clip"],
@@ -194,9 +194,15 @@ fn frames_of(clip: &Clip, fps: f64, written: &Written, lock: &Lock, lasts: impl 
     Some(((seconds * fps).round() as u64).saturating_sub(first))
 }
 
-/// How many frames `clips` last together, black before those that are put later. None: nobody can say of one of them.
+/// How many frames `clips` last together, black before those that are put later, to the end of the row that ends last. None: nobody can say of
+/// one of them.
 fn film_frames(clips: &[Clip], frames: impl Fn(&Clip) -> Option<u64>) -> Option<u64> {
-    clips.iter().try_fold(0, |end: u64, clip| Some(clip.at.unwrap_or_default().max(end) + frames(clip)?))
+    let mut ends: BTreeMap<Option<i32>, u64> = BTreeMap::new();
+    for clip in clips {
+        let end = ends.entry(clip.row).or_default();
+        *end = clip.at.unwrap_or_default().max(*end) + frames(clip)?;
+    }
+    Some(ends.into_values().max().unwrap_or_default())
 }
 
 /// The films that show box `name`, each with its clips in order: which is the first shot, only that says.
@@ -211,12 +217,15 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<Map<String, Va
     let Some(held) = written.get(name).filter(|held| is_timeline(held)) else { return Ok(None) };
     let (fps, clips) = (fps_of(held), clips_of(held));
     let at = |frames: u64| (frames as f64 / fps * 100.0).round() / 100.0;
-    let film: Vec<Value> = clips.iter().map(|clip| {
+    let said = |clip: &Clip| {
         let mut said = Map::from_iter([("clip".to_owned(), json!(bare(&clip.clip)))]);
         let points = [("from_s", clip.first), ("to_s", clip.out), ("seconds", clip.frames), ("begins_at_s", clip.at)];
         said.extend(points.into_iter().filter_map(|(key, frames)| Some((key.to_owned(), json!(at(frames?))))));
+        said.extend(clip.row.map(|row| ("rows_above_the_film".to_owned(), json!(row))));
         Value::Object(said)
-    }).collect();
+    };
+    let (film, others): (Vec<&Clip>, Vec<&Clip>) = clips.iter().partition(|clip| clip.row.is_none());
+    let [film, others] = [film, others].map(|clips| clips.into_iter().map(said).collect::<Vec<_>>());
     let mut told = BTreeSet::new();
     let shots: Vec<Value> = clips.iter().filter_map(|clip| written.get(shows(clip))).filter(|held| told.insert(held.name.clone())).map(|held| {
         let fields: Map<String, Value> = held.map().into_iter().filter(|(field, value)| !PLATFORM.contains(&field.as_str()) && !value.is_null()).collect();
@@ -224,7 +233,12 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<Map<String, Va
         json!({ "shot": held.name, "kind": kind_of(held, &lock, folder), "takes": takes, "fields": fields })
     }).collect();
     let lasts = film_frames(&clips, |clip| frames_of(clip, fps, &written, &lock, |_| None));
-    Ok(Some(Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into()), ("shots".to_owned(), shots.into())])))
+    let mut read = Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), film.into())]);
+    if !others.is_empty() {
+        read.insert("in_other_rows".to_owned(), others.into());
+    }
+    read.insert("shots".to_owned(), shots.into());
+    Ok(Some(read))
 }
 
 fn field_of(tool: &Tool, role: FieldRole) -> Option<&ToolField> {
@@ -330,7 +344,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         return Err(vec![wrong("name", format!("{:?} can't be a name: only letters, digits, _ and -.", asked.name))]);
     }
     let (rev, fps) = (node::rev_of(heads), held.map_or(EDIT_FPS as f64, fps_of));
-    let before = held.map(clips_of).unwrap_or_default();
+    // Only the film's own row is planned; what lies in others stays as it is.
+    let (before, others): (Vec<Clip>, Vec<Clip>) = held.map(clips_of).unwrap_or_default().into_iter().partition(|clip| clip.row.is_none());
     let shape = asked.aspect_ratio.clone().map(Value::from).or_else(|| held?.get("aspect_ratio").filter(|shape| !shape.is_null()).cloned());
     let (shots, film, mut notes) = meant(api, read, asked, &timeline);
     let (mut nodes, mut wrongs) = (Map::new(), vec![]);
@@ -386,7 +401,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
         nodes.insert(name, Value::Object(node));
     }
     // The film's shape goes for all its shots.
-    for held in before.iter().filter(|_| asked.aspect_ratio.is_some()).filter_map(|clip| written.get(shows(clip))) {
+    for held in before.iter().chain(&others).filter(|_| asked.aspect_ratio.is_some()).filter_map(|clip| written.get(shows(clip))) {
         let Some(tool) = held.get("tool").and_then(Value::as_str) else { continue };
         let field = toolbox::installed_tool(api, tool).filter(makes_shots).and_then(|tool| Some(field_of(&tool, FieldRole::Shape)?.field.clone()));
         if let Some(field) = field.filter(|_| !nodes.contains_key(&held.name)) {
@@ -398,17 +413,20 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
 
     // A clip of a shot whose length this call says shows all of that, whatever it showed before.
     let whole = |name: &str, frames: u64| Clip { clip: format!("<{name}>"), out: Some(frames), ..Clip::default() };
+    let stays = |clip: &Clip| match of_call(shows(clip)) {
+        Some((_, Some(frames))) => Clip { out: Some(clip.first.unwrap_or_default() + frames), ..clip.clone() },
+        _ => clip.clone(),
+    };
+    let others: Vec<Clip> = others.iter().map(stays).collect();
     let mut after: Vec<Clip> = match &film {
         None => {
-            let stay = before.iter().map(|clip| match of_call(shows(clip)) {
-                Some((_, Some(frames))) => Clip { clip: clip.clip.clone(), out: Some(clip.first.unwrap_or_default() + frames), ..clip.clone() },
-                _ => clip.clone(),
-            });
+            let stay = before.iter().map(stays);
             let new = set.iter().filter(|(name, _)| made.contains(name)).filter_map(|(name, frames)| Some(whole(name, (*frames)?)));
             stay.chain(new).collect()
         }
         Some(film) => {
             let mut was: Vec<Option<&Clip>> = before.iter().map(Some).collect();
+            let mut elsewhere: Vec<Option<&Clip>> = others.iter().map(Some).collect();
             let at = |seconds: f64| (seconds * fps).round() as u64;
             film.iter().enumerate().filter_map(|(n, clip)| {
                 let path = |key: &str| format!("film[{n}].{key}");
@@ -429,6 +447,12 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                 let at_use = was.iter().position(of_take).or_else(|| was.iter().position(uses));
                 let old = at_use.and_then(|at| was[at].take()).cloned();
                 let new = old.is_none();
+                // Named with the film's own, one in another row isn't meant to come into it as well.
+                if new && let Some(at) = elsewhere.iter().position(uses) {
+                    elsewhere[at] = None;
+                    notes.push(format!("{named} lies in another row and stays there: `film` is only the film's own row."));
+                    return None;
+                }
                 let mut laid = old.unwrap_or_else(|| Clip { clip: format!("<{named}>"), ..Clip::default() });
                 if let Some(take) = version {
                     laid.clip = format!("<{named}.{take}>");
@@ -478,7 +502,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
             after[n].at = None;
         }
     }
-    let known = film_frames(&after, |clip| frames_of(clip, fps, written, lock, lasts));
+    let all: Vec<Clip> = after.iter().chain(&others).cloned().collect();
+    let known = film_frames(&all, |clip| frames_of(clip, fps, written, lock, lasts));
     let length = known.map(|frames| frames as f64 / fps);
     if let (Some(asked), Some(length)) = (asked.length_s, length)
         && wrongs.is_empty()
@@ -497,6 +522,10 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
                 each.push(format!("{} {:.1}", shows(clip), frames as f64 / fps));
                 end += gap + frames;
             }
+            let over = length - end as f64 / fps;
+            if over > 0.0 {
+                each.push(format!("a clip in another row goes on for {over:.1} after that"));
+            }
             let each = each.join(", ");
             let by = (length - asked).abs();
             format!("The film would last {length:.1} seconds and not {asked}: {each}. That's {by:.1} too {}, so {} by {by:.1} in all.", if length < asked { "short" } else { "long" }, if length < asked { "make shots longer, or add one," } else { "make shots shorter, or leave one out," })
@@ -505,7 +534,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked) -> Resu
     if !wrongs.is_empty() {
         return Err(wrongs);
     }
-    let mut block = Map::from_iter([("timeline".to_owned(), json!(Timeline { tracks: vec![Track { clips: after }] }))]);
+    let mut block = Map::from_iter([("timeline".to_owned(), json!(Timeline { tracks: tools::tracks_of(all) }))]);
     if let Some(shape) = &asked.aspect_ratio {
         block.insert("aspect_ratio".into(), json!(shape));
     }

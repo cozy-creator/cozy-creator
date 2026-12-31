@@ -4,4 +4,6 @@ A shot is a video box of its own: one take of one camera without a cut, mostly 3
 
 Each shot is made from its own words alone. So whoever or whatever a box shows is written as `<Name>` in every shot, and anybody else gets the same few words in each. `<Quay:last>` is the last picture of the shot Quay.
 
+What a Timeline has `in_other_rows` lies over or under the film, where the person put it. It stays as it is, and `film` leaves it out.
+
 Only what you give changes. If they say how long the film is to be, the clips add up to that.
