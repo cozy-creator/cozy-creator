@@ -79,15 +79,15 @@ pub(crate) fn moe<'b>(
         }
         let (up, down) = (read(&w.up_proj, many * hidden, dim)?, read(&w.down_proj, many * dim, *hidden)?);
         Ok(move |expert: usize, x: &[f32], weight: f32, sum: &mut [f32]| {
-            let row = |m: &[f32], rows: usize, cols: usize, r: usize| (expert * rows + r) * cols;
+            let row = |rows: usize, cols: usize, r: usize| (expert * rows + r) * cols;
             let mid: Vec<f32> = (0..*hidden)
                 .map(|h| {
-                    let of = |m: &[f32]| dot(x, &m[row(m, *hidden, dim, h)..][..dim]);
+                    let of = |m: &[f32]| dot(x, &m[row(*hidden, dim, h)..][..dim]);
                     activation(*act, gate.as_deref().map_or(0.0, of), of(&up))
                 })
                 .collect();
             for (o, sum) in sum.iter_mut().enumerate() {
-                *sum += weight * dot(&mid, &down[row(&down, dim, *hidden, o)..][..*hidden]);
+                *sum += weight * dot(&mid, &down[row(dim, *hidden, o)..][..*hidden]);
             }
         })
     };
