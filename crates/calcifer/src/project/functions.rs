@@ -1144,7 +1144,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
 }
 
 /// Said of a full prompt for a box whose model is chosen as it's rendered.
-pub(super) const NOT_KEPT: &str = "The full prompt isn't kept: it's in one model's own form, and no model is named for this box. To keep it, write it again with that model as tool.";
+pub(super) const NOT_KEPT: &str = "The full prompt isn't kept: it's in one model's own form, and this box's model is chosen as it's rendered.";
 
 /// The short prompt of box `own`, naming every one of `boxes` that `full` names, and what there is to say of that. Only what the short one names is given
 /// to the model, and waited for: a name in the full one alone would be sent to it as it's typed. `<Ines.1>` isn't `<Ines>`.
@@ -1199,7 +1199,9 @@ async fn for_full<'a>(at: &At<'_>, args: &Args<'a>, full: &str) -> Result<(Args<
         notes = said;
     }
     if !keeps {
-        notes.push(NOT_KEPT.into());
+        // Auto that's there already may be its person's choice.
+        let name_one = if own("tool").is_none() { " To keep it, write it again with that model as tool." } else { "" };
+        notes.push(format!("{NOT_KEPT}{name_one}"));
     }
     Ok((Args { of: args.of, given }, notes.iter().map(|note| format!("\n{note}")).collect(), keeps))
 }

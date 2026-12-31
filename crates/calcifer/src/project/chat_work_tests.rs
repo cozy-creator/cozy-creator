@@ -2360,6 +2360,7 @@ fn a_full_prompt_reaches_its_model_with_every_picture_it_names() {
         assert_eq!(chat.field("Table", "prompt"), "<shot_1> at a table. <shot_2.1>");
         for (n, name) in [(1, "sky"), (2, "New")] {
             assert!(did[n].output.contains("The full prompt isn't kept"), "{}", did[n].output);
+            assert_eq!(did[n].output.contains("with that model as tool"), name == "New", "{}", did[n].output);
             assert_eq!((chat.field(name, "tool"), chat.field(name, "enhanced")), (json!("cozy/auto"), Value::Null), "{name}");
         }
         assert!(did[3].output.contains("The short prompt says <shot_2> and the full one <shot_2.1>"), "{}", did[3].output);
