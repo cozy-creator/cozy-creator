@@ -751,8 +751,8 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
       await page.setViewportSize(size)
       await page.waitForTimeout(400)
       const over = await focus.evaluate((held) => {
-        const rects = [".focus-heading", ".focus-references", ".focus-frame", ".focus-below", ".here-side"].flatMap((name) => {
-          const rect = held.querySelector(name)?.getBoundingClientRect()
+        const rects = [".focus-heading", ".focus-references", ".focus-frame", ".focus-below", ".here-side", ".assistant[data-open]"].flatMap((name) => {
+          const rect = (held.querySelector(name) ?? document.querySelector(name))?.getBoundingClientRect()
           return rect?.width && rect.height ? [{ name, rect }] : []
         })
         const wide = [...held.querySelectorAll(".fs-row")].filter((row) => row.lastElementChild!.getBoundingClientRect().right > row.getBoundingClientRect().right + 1).map((row) => `${row.textContent} leaves its row`)
@@ -780,6 +780,16 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
     await expect(focus.locator(".focus-ref-name")).toHaveText(["shore.1", "Dusk"])
     await expect(focus.locator(".focus-ref-row").first().locator(".focus-ref-sign")).toBeVisible()
     await expect(focus.locator(".focus-ref-row").last().locator(".focus-ref-sign")).toHaveCount(0)
+    // A new project has the assistant's chat open, at the top of the references' column.
+    for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
+      await apart(size)
+      const [chat, refs, frame] = (await Promise.all([page.locator(".assistant"), focus.locator(".focus-references"), focus.locator(".focus-frame")].map((one) => one.boundingBox()))) as { x: number; y: number; width: number; height: number }[]
+      expect([refs!.x, refs!.width]).toEqual([chat!.x, chat!.width])
+      expect(refs!.y - (chat!.y + chat!.height)).toBeCloseTo(16, 1)
+      expect(Math.abs(chat!.y + chat!.height - (frame!.y + frame!.height)), "it ends level with the picture").toBeLessThan(2)
+      await shots.snap(page, `draft_chat_${size.width}`)
+    }
+    await page.getByRole("button", { name: "Hide the assistant" }).click()
     for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
       await apart(size)
       await shots.snap(page, `draft_${size.width}`)

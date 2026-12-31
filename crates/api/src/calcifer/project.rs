@@ -20,6 +20,12 @@ pub struct ProjectView {
     /// The takes that cards show in place of the one that stands, as a person looked at them last, by id.
     #[serde(default)]
     pub viewed: Vec<String>,
+    /// The chat with the assistant is shut in this project. A new project says that it's open; none, one from before there was a chat: it's shut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_shut: Option<bool>,
+    /// The assistant's takes that a person stopped and then asked for after all: each with the take they got.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retaken: BTreeMap<String, String>,
 }
 
 /// Supplied view fields replace the corresponding saved fields.
@@ -32,6 +38,10 @@ pub struct ProjectViewPatch {
     pub selection: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewed: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_shut: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retaken: Option<BTreeMap<String, String>>,
 }
 
 /// A canvas position and zoom level.
@@ -465,6 +475,71 @@ pub struct Unseen {
     pub sha256: String,
 }
 
+/// What a person was looking at as they wrote to the assistant, all of it by id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct LookedAt {
+    /// The box in sight. None: the canvas, or one of a kind of its own.
+    #[serde(rename = "box", default, skip_serializing_if = "Option::is_none")]
+    pub box_id: Option<String>,
+    /// A take of it, or a draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<String>,
+    /// From 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<u32>,
+    /// Boxes chosen on the canvas.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<String>,
+}
+
+/// `POST /v1/projects/{id}/assistant`: a message to the project's assistant, answered with all that wait in line (`MessageNow`). It goes on from
+/// the end of the one conversation there is, once what's before it is done.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AssistantSay {
+    /// The id its asker makes for the take that will answer it (`Runs::takes`).
+    pub take: String,
+    pub text: String,
+    /// What of it was pasted, as `Runs::pasted`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<LookedAt>,
+    /// The machines that may answer it, as `Runs::on`. It rents none.
+    #[serde(default)]
+    pub on: Vec<On>,
+}
+
+/// `GET /v1/projects/{id}/assistant`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AssistantNow {
+    /// Its box, once somebody has written to it: the row marked `assistant`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub tool: String,
+    /// What a person calls it: `Qwen4`.
+    pub title: String,
+    /// Why it can't answer now, and what helps. A message sent all the same waits in line until it can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot: Option<Error>,
+}
+
+/// A box that a chat's call made or changed, or rendered.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Made {
+    /// Its id, which a rename leaves.
+    #[serde(rename = "box")]
+    pub box_id: String,
+    /// What it was called then.
+    pub name: String,
+    /// The takes it started, by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<String>,
+}
+
 /// A chat's question: its words as its box said them, and the files it mentions, by hash, in order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -481,6 +556,9 @@ pub struct Question {
     /// What the calls of the answer it goes on from returned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,
+    /// What its person was looking at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<LookedAt>,
 }
 
 /// A function a chat's answer calls, its `arguments` as JSON. Calcifer does Cozy's own; who asked does any other, and says what it returned.
@@ -499,6 +577,11 @@ pub struct Called {
     /// It did nothing: `did` says so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
+    /// It did nothing because what the person wrote fits more than one box: the answer asks them which one they mean.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made: Vec<Made>,
 }
 
 /// `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). The model of every chat box
@@ -626,6 +709,9 @@ pub struct MessageNow {
     /// The turn it goes on from: an answer's id, there or under way, or the take of the message before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// What its person was looking at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<LookedAt>,
     /// It isn't asked until a person says so (`MessageChange::send`): what it waited for was stopped or failed, or the project was locked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
@@ -1509,6 +1595,9 @@ pub struct Asset {
     /// Its chat with Qwen4 about its timeline, once somebody has written there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub director: Option<DirectorNow>,
+    /// The project's conversation with its assistant, which the canvas doesn't show.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assistant: bool,
 }
 
 /// The chat about a video's timeline, as far as its box shows it: somebody has written there, or it waits for a person's word.

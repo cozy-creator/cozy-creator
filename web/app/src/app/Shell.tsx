@@ -556,6 +556,7 @@ export function Shell() {
   const matches = useMatches()
   const outlet = useOutlet()
   const [history, setHistory] = useState<HTMLElement | null>(null)
+  const [assistant, setAssistant] = useState<HTMLElement | null>(null)
   // The first import on an empty canvas makes a project: the same canvas stays mounted, so nothing on it is lost.
   const adopted = useRef(new Map<string, string>())
   const hostKey = (id && adopted.current.get(id)) ?? id ?? "empty"
@@ -727,7 +728,7 @@ export function Shell() {
   useEffect(() => {
     if (!open) return
     const inside = (element: Element) => Boolean(drawer.current?.contains(element))
-    const own = (element: Element) => inside(element) || Boolean(element.closest("header.top, a[href], [role=menu], [role=dialog], dialog, .notes, .new-project"))
+    const own = (element: Element) => inside(element) || Boolean(element.closest("header.top, .assistant, a[href], [role=menu], [role=dialog], dialog, .notes, .new-project"))
     const click = (event: MouseEvent) => {
       if (event.button === 0 && event.target instanceof Element && !own(event.target) && pressBeganOutside(own)) navigate(to())
     }
@@ -748,15 +749,19 @@ export function Shell() {
   const meanwhile = useCoveredTyping(id, readable ? "shown" : unsure ? "covered" : revoked ? "locked" : "gone")
   const reserveHistory = !revoked && (!id || heldCanvas || Boolean(between) || waiting)
   const host = between
-    ? { key: between.key, projectId: between.id, active: false, hidden: false, inert: true, history: null as HTMLElement | null }
+    ? { key: between.key, projectId: between.id, active: false, hidden: false, inert: true, history: null as HTMLElement | null, assistant: null as HTMLElement | null }
     : heldCanvas
-      ? { key: hostKey, projectId: id, active: readable, hidden: !readable, inert: !readable || making?.by === "drop", history: readable ? history : null }
+      ? { key: hostKey, projectId: id, active: readable, hidden: !readable, inert: !readable || making?.by === "drop", history: readable ? history : null, assistant: readable ? assistant : null }
       : null
   return (
     <ProjectReadableProvider value={readable}>
     <div className="shell" data-drawer={handle?.drawer ?? "none"}>
       <header className="top">
-        <Link className="brand" to="/" title="Cozy Creator" aria-label="Cozy Creator home"><img src={logo} alt="" /></Link>
+        {/* In a project the cat and the assistant's symbol are one button (Paul, 12-30): AssistantCard lays it over both. */}
+        <span className="brand" data-assistant={(id && !revoked) || undefined} ref={setAssistant}>
+          <img src={logo} alt="" />
+          {id && !revoked && <Icon name="assistant" />}
+        </span>
         <span className="history-controls">
           <span className="history-slot" ref={setHistory} />
           {reserveHistory && (
@@ -778,7 +783,7 @@ export function Shell() {
       {host && (
         // A first drop waiting on its project holds the canvas still: its box keeps its name field for when the project is made.
         <div hidden={host.hidden} inert={host.inert} style={{ display: host.hidden ? "none" : "contents" }}>
-          <CanvasHost key={host.key} projectId={host.projectId} active={host.active} history={host.history} onAdopt={adopt} />
+          <CanvasHost key={host.key} projectId={host.projectId} active={host.active} history={host.history} assistant={host.assistant} onAdopt={adopt} />
         </div>
       )}
       <AnimatePresence>{making && !id && <NewProject key="new-project" />}</AnimatePresence>

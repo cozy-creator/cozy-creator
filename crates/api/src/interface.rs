@@ -846,7 +846,7 @@ pub struct Call {
     pub release: Option<String>,
     /// Optional pinned release digest (`sha256:<64-hex>`) from `cozy.lock`.
     #[serde(default, deserialize_with = "or_default")]
-    pub digest: Option<String>,
+    pub release_digest: Option<String>,
     /// Written only as false: it never opens a GPU.
     #[serde(default, deserialize_with = "or_default")]
     pub accelerator: Option<bool>,

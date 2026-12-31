@@ -2355,12 +2355,8 @@ mod tests {
                 "models": []
             }]
         });
-        let card_doc = json!({
-            "interface": iface,
-            "digest": format!("sha256:{wasm_sha}"),
-            "wasm": { "sha256": wasm_sha, "length": wasm_bytes.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
-        });
-        let card_bytes = serde_json::to_vec(&card_doc).unwrap();
+        let module = ::api::hub::release::Module { sha256: wasm_sha.clone(), length: wasm_bytes.len() as u64 };
+        let card_bytes = serde_json::to_vec(&::api::hub::release::Release::own(&iface, Some(&module))).unwrap();
         let card_digest = format!("sha256:{}", sha256::hex_digest(&card_bytes));
         objects.carried(&actor_str, &card_digest, &card_bytes).unwrap();
         objects
@@ -2612,12 +2608,8 @@ mod tests {
                 "models": []
             }]
         });
-        let card_doc = json!({
-            "interface": iface,
-            "digest": format!("sha256:{wasm_sha}"),
-            "wasm": { "sha256": wasm_sha, "length": wasm_bytes.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
-        });
-        let card_bytes = serde_json::to_vec(&card_doc).unwrap();
+        let module = ::api::hub::release::Module { sha256: wasm_sha.clone(), length: wasm_bytes.len() as u64 };
+        let card_bytes = serde_json::to_vec(&::api::hub::release::Release::own(&iface, Some(&module))).unwrap();
         let card_digest = format!("sha256:{}", sha256::hex_digest(&card_bytes));
         objects.carried(&actor_str, &card_digest, &card_bytes).unwrap();
         objects
@@ -2761,12 +2753,8 @@ mod tests {
                 "models": []
             }]
         });
-        let card_doc = json!({
-            "interface": iface,
-            "digest": format!("sha256:{wasm_sha}"),
-            "wasm": { "sha256": wasm_sha, "length": wasm_bytes.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
-        });
-        let card_bytes = serde_json::to_vec(&card_doc).unwrap();
+        let module = ::api::hub::release::Module { sha256: wasm_sha.clone(), length: wasm_bytes.len() as u64 };
+        let card_bytes = serde_json::to_vec(&::api::hub::release::Release::own(&iface, Some(&module))).unwrap();
         let card_digest = format!("sha256:{}", sha256::hex_digest(&card_bytes));
 
         let run_in_scope = |scope: &api::machine::LocalPrivateStorage, req_id: &str| {
@@ -3153,12 +3141,8 @@ mod tests {
                 "models": []
             }]
         });
-        let card_doc = json!({
-            "interface": iface,
-            "digest": format!("sha256:{wasm_sha}"),
-            "wasm": { "sha256": wasm_sha, "length": wasm_bytes.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
-        });
-        let card_bytes = serde_json::to_vec(&card_doc).unwrap();
+        let module = ::api::hub::release::Module { sha256: wasm_sha.clone(), length: wasm_bytes.len() as u64 };
+        let card_bytes = serde_json::to_vec(&::api::hub::release::Release::own(&iface, Some(&module))).unwrap();
         let card_digest = format!("sha256:{}", sha256::hex_digest(&card_bytes));
 
         crate::sealed_vault::within_scope(vault_scope.into(), || {

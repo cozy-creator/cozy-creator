@@ -161,6 +161,8 @@ export interface CardViewModel {
   readonly cardClassName: string
   /** In the new frame of Focus (cl-1927): what it's set to stands in a panel below its picture. */
   readonly framed: boolean
+  /** An Edit in Focus: its film, its timeline below it. */
+  readonly edits: boolean
 }
 
 /** The boxes that have the new frame of Focus (cl-1927): every picture but a character's. */
@@ -477,5 +479,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     footerRoom,
     cardClassName,
     framed,
+    edits: here && cut,
   }
 }

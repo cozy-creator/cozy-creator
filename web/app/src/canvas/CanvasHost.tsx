@@ -17,6 +17,8 @@ import type { Project } from "../types"
 import { type Ask, asked, askNew, type Come, giveUp } from "../app/making"
 import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
+import { isAssistant } from "./assistant"
+import { AssistantButton, AssistantCard } from "./AssistantCard"
 import { AssetMenu } from "./AssetMenu"
 import { TakeActionPanel } from "./TakeActionPanel"
 import { CARD_WIDTH, CanvasStore, type ElementNode } from "./CanvasStore"
@@ -24,6 +26,7 @@ import { CanvasStoreProvider, useCanvasStore, useElement } from "./context"
 import { TEXT_TOOL } from "./controls"
 import { focusedAssetPath } from "./focusedRename"
 import { HistoryControls } from "./HistoryControls"
+import { useBoardAside } from "./hooks/useBoardAside"
 import { useCanvasShortcuts } from "./hooks/useCanvasShortcuts"
 import { fitOver, useFocusCameraController } from "./hooks/useFocusCameraController"
 import { useFocusPrefetcher } from "./hooks/useFocusPrefetcher"
@@ -191,11 +194,19 @@ function Addressed({
   pendingRenameTo: { current: string | null }
 }) {
   const store = useCanvasStore()
-  const there = Boolean(useElement(name))
+  const navigate = useNavigate()
+  const to = useTo()
+  const view = useElement(name)
+  const there = Boolean(view)
+  const its = isAssistant(view?.asset)
   const names = useSignal(store.names)
   // biome-ignore lint/correctness/useExhaustiveDependencies: names tells it the project has been read
   useEffect(() => {
-    if (there) {
+    if (its) {
+      // The assistant is no box: its chat opens instead.
+      store.openAssistant(true)
+      navigate(to(), { replace: true })
+    } else if (there) {
       if (pendingRenameTo.current === name) pendingRenameTo.current = null
       enter(name)
     } else if (store.hasRead) {
@@ -204,7 +215,7 @@ function Addressed({
       if (pendingTo && store.focusedName.get() === pendingTo && Boolean(store.get(pendingTo))) return
       leave()
     }
-  }, [there, name, names, store, enter, leave, pendingRenameTo])
+  }, [there, its, name, names, store, enter, leave, pendingRenameTo, navigate, to])
   return null
 }
 
@@ -287,10 +298,12 @@ type CanvasProps = {
   projectId: string | null
   active: boolean
   history: HTMLElement | null
+  /** Where in the header the assistant's button stands. */
+  assistant: HTMLElement | null
   onAdopt: (id: string, code: string) => void
 }
 
-const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: CanvasProps) {
+const Canvas = memo(function Canvas({ projectId, active, history, assistant, onAdopt }: CanvasProps) {
   const { client, queries, stream, outbox, canvases, keepCanvas } = useConnection()
   const flow = useBoard()
   const navigate = useNavigate()
@@ -359,6 +372,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
   useMachines(store, read?.machines ?? [])
   const unread = gone ? { gone } : error && !isProjectRetired(error) && !(read && lost(error)) ? { error } : null
   const readable = unread ? null : projectId
+  useBoardAside(store, flow, camera.homing, persistence.settled && Boolean(readable))
   const comparing = Boolean(active && readable && read && wantsCompare)
   const { data: listed } = useQuery(toolsQuery(client, "", readable))
 
@@ -468,6 +482,9 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
 
   return (
     <CanvasStoreProvider value={store}>
+      {readable && <AssistantButton slot={assistant} />}
+      {/* In Focus too, till its left column holds the talk (cl-1927). */}
+      {readable && <AssistantCard project={readable} />}
       <ToolPanel
         project={readable}
         shut={shut}

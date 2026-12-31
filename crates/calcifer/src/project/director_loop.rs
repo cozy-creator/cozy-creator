@@ -1108,18 +1108,8 @@ pub(super) fn persist_watch_frame(
             .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
         std::io::Write::write_all(&mut temp, png_bytes)
             .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
-        match temp.persist_noclobber(&dest) {
-            Ok(_) => {}
-            Err(err)
-                if err.error.kind() == std::io::ErrorKind::AlreadyExists && dest.is_file() => {}
-            Err(err) => {
-                return Err(Error::new(
-                    Kind::Internal,
-                    "watch_cache",
-                    err.error.to_string(),
-                ));
-            }
-        }
+        crate::private_io::put_once(temp.into_temp_path(), &dest)
+            .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
     }
     Ok((format!("sha256:{hex}"), dest))
 }
@@ -2464,7 +2454,7 @@ pub(super) async fn prepare_resume(
 pub(super) const IS_STARTING: &str = "This computer's machine is starting";
 
 /// Whether this computer's own machine, which sleeps until it's used, isn't up yet and the loop may go there.
-fn comes_up(api: &Arc<Api>, project: &Project, on: &[On]) -> bool {
+pub(super) fn comes_up(api: &Arc<Api>, project: &Project, on: &[On]) -> bool {
     let own = On::Machine("local".to_owned());
     let may = placement::candidates(api, &placement::Work::named(Some(&project.id), on)).is_ok_and(|found| found.machines.contains(&own));
     may && !own_is_up(api) && api::calcifer::local_usable("local").is_ok() && platform::Os::CURRENT.local_inference()

@@ -11,7 +11,7 @@ use crate::{
     plans,
     service::Service,
 };
-use base64::Engine as _;
+use ::api::hub::release::{self, Checked, Release};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -1334,9 +1334,9 @@ impl Publisher {
         let builtin = request.builtin();
         let card = match builtin {
             Some(builtin) => Some(own_card(builtin)),
-            None => request.card.as_deref().and_then(|bytes| serde_json::from_slice::<Card>(bytes).ok()),
+            None => request.card.as_deref().and_then(|bytes| Card::sent(bytes, &request.digest).ok()),
         };
-        if card.as_ref().is_some_and(|card| card.wasm.is_some()) {
+        if card.as_ref().is_some_and(|card| card.module.is_some()) {
             return Ok(None);
         }
         let iface_ref = card
@@ -1624,7 +1624,7 @@ impl Publisher {
         let (release, card) = self.release_card(service, actor, request)?;
         // Read the card first so Hub-published or controller-pushed `.wasm` releases route straight
         // to `install_wasm` without requiring the native Strassen runtime.
-        if card.wasm.is_some() {
+        if card.module.is_some() {
             return self.install_wasm(service, actor, request, &release, card, job);
         }
         let native = crate::native_executor::NativeDiscovery::from_env()
@@ -1647,29 +1647,15 @@ impl Publisher {
     ) -> Result<Installation, Failure> {
         const MAX_WASM_BYTES: usize = 32 * 1024 * 1024;
         const MODULE: &str = "module.wasm";
-        let wasm = card.wasm.as_ref().ok_or((
+        let module = card.module.as_ref().ok_or((
             "wasm_artifact_required",
             format!("{}@{release} carries no .wasm artifact", request.package),
         ))?;
-        let expected_sha = wasm
-            .sha256
-            .trim()
-            .strip_prefix("sha256:")
-            .unwrap_or(wasm.sha256.trim())
-            .to_ascii_lowercase();
-        if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err((
-                "wasm_sha256_invalid",
-                format!("invalid .wasm sha256 digest: {:?}", wasm.sha256),
-            ));
-        }
-        let artifact_tier = wasm.trust_tier().map_err(|detail| {
-            (
-                "custom_kernel_manifest_invalid",
-                format!("{}@{release}: {detail}", request.package),
-            )
-        })?;
-        let uses_custom_gpu_kernels = artifact_tier.requires_isolated_gpu_worker()
+        let expected_sha = module.sha256.clone();
+        // What decides its sandbox is its checked manifest alone.
+        let interface = api::interface::Interface::parse(&card.interface)
+            .map_err(|why| ("custom_kernel_manifest_invalid", format!("{}@{release}: {why}", request.package)))?;
+        let uses_custom_gpu_kernels = interface.trust_tier().requires_isolated_gpu_worker()
             || api::interface::uses_custom_gpu_kernels(&card.interface);
         let weightless = !uses_custom_gpu_kernels && is_weightless_wasm_interface(&card.interface);
         let origin = request.origin();
@@ -1723,7 +1709,8 @@ impl Publisher {
         };
         let alias = self.native_release_alias(request, release, &native);
         if let Some(held) = service.engine.installation(actor, &alias).map_err(io_failure)? {
-            if service.catalog.resolve(&held.generation).is_ok() {
+            let same = service.catalog.directory(&held.generation).ok().and_then(|at| kept_card(&at)).is_some_and(|kept| kept.digest == card.digest);
+            if same && service.catalog.resolve(&held.generation).is_ok() {
                 return Ok(held);
             }
         }
@@ -1733,9 +1720,9 @@ impl Publisher {
             let mut buf = Vec::new();
             sent.take((MAX_WASM_BYTES as u64) + 1).read_to_end(&mut buf).map_err(io_failure)?;
             buf
-        } else if !wasm.url.trim().is_empty() {
+        } else if !card.url.trim().is_empty() {
             fits_this_cozy(&request.package, release, &card.interface)?;
-            let url = wasm.url.clone();
+            let url = card.url.clone();
             let download = self.machine.block(job.ends(&self.machine), async move {
                 let mut buf = Vec::new();
                 let mut sink = |at: u64, chunk: &[u8]| -> Result<(), tensorfs::err::Refusal> {
@@ -1752,7 +1739,7 @@ impl Publisher {
                 tensorfs::fetch::get_pinned_trusting(&url, None, &mut sink).await?;
                 Ok(buf)
             });
-            download.map_err(|e| ("wasm_download_failed", format!("downloading {}: {e}", wasm.url)))?
+            download.map_err(|e| ("wasm_download_failed", format!("downloading {}: {e}", card.url)))?
         } else {
             return Err((
                 "wasm_object_missing",
@@ -1796,7 +1783,7 @@ impl Publisher {
         lock.lock().map_err(io_failure)?;
         let packages = service.engine.packages_root(service.catalog.root(), &request.package).map_err(io_failure)?;
         let gen_dir = packages.join(&identity);
-        if !gen_dir.join("generation.json").is_file() {
+        if !installed_whole(&gen_dir, &identity) {
             if gen_dir.exists() {
                 fs::remove_dir_all(&gen_dir).map_err(io_failure)?;
             }
@@ -1842,6 +1829,7 @@ impl Publisher {
                 manifest: String::new(),
             })
             .map_err(io_failure)?;
+        service.keep_installed(&installed.generation);
         Ok(installed)
     }
 
@@ -1925,6 +1913,7 @@ impl Publisher {
                 manifest: String::new(),
             })
             .map_err(io_failure)?;
+        service.keep_installed(&installed.generation);
         let unsettled = service
             .engine
             .read_journal(|j| j.unsettled_generations())
@@ -2004,11 +1993,7 @@ impl Publisher {
         // Its controller's, which holds it (cl-1127): no Hub read, the Hub up or down.
         if let Some(sent) = &request.card {
             let invalid = |why: String| ("release_card_invalid", format!("Invalid package metadata for {} {release}: {why}", request.package));
-            let card: Card = serde_json::from_slice(sent).map_err(|e| invalid(e.to_string()))?;
-            if !pinned(&card) {
-                return Err(invalid(format!("its digest is {}, not the {} this run was pinned to", card.digest, request.digest)));
-            }
-            return Ok(card);
+            return Card::sent(sent, &request.digest).map_err(invalid);
         }
         match kept.filter(pinned) {
             Some(card) => Ok(card),
@@ -2026,7 +2011,7 @@ impl Publisher {
     /// reading, the interface its installation holds.
     pub(crate) fn reading(&self, service: &Service, actor: &str, request: &Request) -> Result<Installation, Failure> {
         let (release, card) = self.release_card(service, actor, request)?;
-        let native = card.wasm.is_none().then(|| {
+        let native = card.module.is_none().then(|| {
             crate::native_executor::NativeDiscovery::from_env()
                 .select_for_manifest_entrypoint(&request.package, &card.interface, &request.entrypoint).ok()
         }).flatten();
@@ -3577,7 +3562,7 @@ pub(crate) fn publish_native_generation(
     native: &crate::native_executor::NativeExecutor,
 ) -> Result<(), Failure> {
     let dir = generations.join(identity);
-    if dir.join("generation.json").is_file() {
+    if installed_whole(&dir, identity) {
         return Ok(());
     }
     if dir.exists() {
@@ -3585,7 +3570,10 @@ pub(crate) fn publish_native_generation(
     }
     fs::create_dir_all(&dir).map_err(io_failure)?;
     hold_generation(&dir)?;
-    let effective_interface = execution_interface(package, interface, Some(native))?;
+    // Both files from one: what's installed is what the release beside it says.
+    let module = native.wasm_module().map(|(_, sha256)| release::Module { sha256: sha256.to_owned(), length: 0 });
+    let card = Card::of(Release::own(interface, module.as_ref()), "").map_err(|why| ("package_prepare_interface_invalid", why))?;
+    let effective_interface = execution_interface(package, &card.interface, Some(native))?;
     let application = api::interface::application(&effective_interface).ok_or((
         "package_prepare_interface_invalid",
         "The package metadata is missing its application name.".to_string(),
@@ -3604,7 +3592,9 @@ pub(crate) fn publish_native_generation(
         "environment": identity,
         "source_digest": source_digest,
     });
-    publish_generation(&dir, &record)
+    publish_generation(&dir, &record)?;
+    keep_card(&dir, &card);
+    Ok(())
 }
 
 /// A slot's caller adapters applied to its resolved base: each adapter downloaded, then one
@@ -3785,17 +3775,28 @@ fn absent(refusal: ::api::hub::Error, code: &'static str, read: &str, named: imp
     (failed, format!("reading {read}: {why}"))
 }
 
-/// What installing a release reads of it, from its install plan (`cozy.package/1`):
-/// its manifest, release digest, and optional `.wasm` artifact descriptor.
-#[derive(serde::Deserialize, serde::Serialize)]
+/// What installing a release reads of it, once it's checked (`::api::hub::release`).
 struct Card {
     interface: Value,
-    /// The release digest of the files these were checked against (`::api::hub::types::release_digest`).
-    #[serde(default)]
+    /// Empty: a built-in's.
     digest: String,
-    /// Optional `.wasm` package artifact descriptor (`{sha256, length, wit_version, url, signature}`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    wasm: Option<::api::hub::types::WasmArtifact>,
+    module: Option<release::Module>,
+    /// Where its Hub has the module.
+    url: String,
+    /// None: a built-in's, which is this Cozy's.
+    release: Option<Release>,
+}
+
+impl Card {
+    /// `release`, held to `pinned` (empty: to nothing). Every package that a machine takes, keeps or loads comes through here.
+    fn of(release: Release, pinned: &str) -> Result<Self, String> {
+        let Checked { digest, interface, module } = release.check(pinned)?;
+        Ok(Self { interface, digest, module, url: String::new(), release: Some(release) })
+    }
+
+    fn sent(bytes: &[u8], pinned: &str) -> Result<Self, String> {
+        Self::of(serde_json::from_slice(bytes).map_err(|e| e.to_string())?, pinned)
+    }
 }
 
 /// The card of a built-in as this Cozy has it, its release left out: a newer one whose functions didn't change goes on with what was
@@ -3803,67 +3804,98 @@ struct Card {
 fn own_card(builtin: &api::builtins::BuiltinPackage) -> Card {
     let mut interface = builtin.interface_value();
     interface.as_object_mut().expect("a manifest is an object").remove("release");
-    Card { interface, digest: String::new(), wasm: None }
+    Card { interface, digest: String::new(), module: None, url: String::new(), release: None }
 }
 
 const CARD: &str = "release.json";
 /// A package's interface, for its workers.
 pub(crate) const INTERFACE: &str = "interface.json";
+/// All that an installation is, the file that makes it one last.
+pub(crate) const INSTALLED: [&str; 4] = ["module.wasm", CARD, INTERFACE, "generation.json"];
 
-/// Extract the lowercase 64-hex `.wasm` SHA-256 declared inside an install card JSON document, if any.
-pub(crate) fn card_wasm_sha256(card_bytes: &[u8]) -> Option<String> {
-    let card: Card = serde_json::from_slice(card_bytes).ok()?;
-    let wasm = card.wasm?;
-    let hex = wasm
-        .sha256
-        .trim()
-        .strip_prefix("sha256:")
-        .unwrap_or(wasm.sha256.trim())
-        .to_ascii_lowercase();
-    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+/// The module's SHA-256 (hex) that the install card `bytes` names, if it's of a `.wasm` package.
+pub(crate) fn card_wasm_sha256(bytes: &[u8]) -> Option<String> {
+    Some(Card::sent(bytes, "").ok()?.module?.sha256)
 }
 
-/// The objects of the install card `digest` its controller wrote here (cl-1127), it and each wheel
-/// or `.wasm` artifact it names, which a run takes custody of: one not written is refused, as a
+/// The interface that the install card `bytes` names.
+pub(crate) fn card_interface(bytes: &[u8]) -> Option<Value> {
+    Some(Card::sent(bytes, "").ok()?.interface)
+}
+
+/// The objects of the install card `digest` its controller wrote here (cl-1127), it and the module it names, which a run takes custody of: one not written is refused, as a
 /// local source's is.
 pub(crate) fn card_objects(objects: &crate::objects::Objects, actor: &str, digest: &str) -> Result<Vec<ObjectRef>, Refused> {
     let unwritten = |what: &str| Refused { code: "release_card_incomplete", message: format!("{what} of the release's install card was not written to this machine"), locked: None };
     let card_bytes = objects.read(actor, digest)?.ok_or_else(|| unwritten("the card"))?;
     let length = card_bytes.len() as u64;
-    let card: Card = serde_json::from_slice(&card_bytes)
+    let card = Card::sent(&card_bytes, "")
         .map_err(|e| Refused { code: "release_card_invalid", message: format!("the release's install card: {e}"), locked: None })?;
     let mut held = vec![ObjectRef { sha256: digest.trim_start_matches("sha256:").to_owned(), length }];
-    if let Some(wasm) = &card.wasm {
-        let sha = wasm
-            .sha256
-            .trim()
-            .strip_prefix("sha256:")
-            .unwrap_or(wasm.sha256.trim())
-            .to_ascii_lowercase();
-        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Refused {
-                code: "wasm_sha256_invalid",
-                message: format!("the release's install card carries an invalid wasm sha256: {:?}", wasm.sha256),
-                locked: None,
-            });
-        }
-        match objects.stat(actor, &format!("sha256:{sha}"))? {
-            Some(stat) => held.push(ObjectRef { sha256: sha, length: stat.length }),
-            None if wasm.url.trim().is_empty() => return Err(unwritten("module.wasm")),
-            None => {}
-        }
+    if let Some(module) = card.module {
+        let stat = objects.stat(actor, &format!("sha256:{}", module.sha256))?.ok_or_else(|| unwritten("module.wasm"))?;
+        held.push(ObjectRef { sha256: module.sha256, length: stat.length });
     }
     Ok(held)
 }
 
-/// The card kept beside the environment at `generation`.
+/// The card kept beside the environment at `generation`, if it's still what its digest says.
 fn kept_card(generation: &Path) -> Option<Card> {
-    serde_json::from_slice(&fs::read(generation.join(CARD)).ok()?).ok()
+    Card::sent(&fs::read(generation.join(CARD)).ok()?, "").ok()
 }
 
-/// `release`'s install plan, read at its Hub, its files held to `pinned`, a release digest
-/// (empty: none; `xs-196`, `xs-247`): the digest of the files its Hub lists must match `pinned`,
-/// and any `.wasm` module it hands over must be one of those files.
+/// Writes the installation `identity` as a project kept it (`Service::keep_installed`), unless it's there.
+pub(crate) fn put_back(catalog: &crate::catalog::Catalog, identity: &str, files: &[(String, Vec<u8>)]) -> io::Result<()> {
+    let locks = catalog.root().join(".locks");
+    fs::create_dir_all(&locks)?;
+    let lock = File::create(locks.join(format!("{identity}.lock")))?;
+    lock.lock()?;
+    if catalog.resolve(identity).is_ok() {
+        return Ok(());
+    }
+    let at = catalog.root().join(identity);
+    if at.exists() {
+        fs::remove_dir_all(&at)?;
+    }
+    fs::create_dir_all(&at)?;
+    hold_generation(&at).map_err(|(_, why)| io::Error::other(why))?;
+    for name in INSTALLED {
+        if let Some((_, bytes)) = files.iter().find(|(kept, _)| kept == name) {
+            fs::write(at.join(name), bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// The digest of the checked release in `generation`.
+pub(crate) fn release_digest(generation: &Path) -> Option<String> {
+    Some(kept_card(generation)?.digest)
+}
+
+/// Whether what `record` in `generation` runs is what the checked release beside it says: its module, and its interface, also as its workers
+/// read it. Nothing else is loaded (`Catalog::resolve`), and an installation from before is written anew. A built-in's code is this Cozy's
+/// own, so its interface isn't worked out again each time it's looked up.
+pub(crate) fn as_released(generation: &Path, record: &crate::catalog::Generation) -> bool {
+    let Some(card) = kept_card(generation) else { return false };
+    let native = record.native_executor.as_ref();
+    let module = native.and_then(|native| native.wasm_module()).map(|(_, sha256)| sha256.to_owned());
+    let interface = record.builtin()
+        || record.interface == card.interface
+        || execution_interface(&record.package, &card.interface, native).is_ok_and(|interface| interface == record.interface);
+    let for_workers = match fs::read(generation.join(INTERFACE)) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).is_ok_and(|written| written == record.interface),
+        // `HeldGeneration::interface_file` writes it from the record.
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    };
+    module == card.module.map(|module| module.sha256) && interface && for_workers
+}
+
+/// The installation `identity` in `generation` is whole and as released, so it stays as it is.
+fn installed_whole(generation: &Path, identity: &str) -> bool {
+    crate::catalog::Generation::read(generation, identity).is_ok_and(|record| as_released(generation, &record))
+}
+
+/// `release`'s install plan, read at its Hub and held to `pinned`, a release digest (empty: none; `xs-196`, `xs-247`).
 fn hub_card(catalog: &Catalog, package: &str, release: &str, pinned: &str) -> Result<Card, Failure> {
     let (org, name) = package.split_once('/').unwrap_or_default();
     let read = format!("the install plan of {package}@{release} at {}", catalog.origin());
@@ -3873,82 +3905,21 @@ fn hub_card(catalog: &Catalog, package: &str, release: &str, pinned: &str) -> Re
     if plan.release != release {
         return Err(("catalog_read_failed", format!("The Hub returned metadata for a different release than requested ({package}@{release}).")));
     }
-    let interface = if let Some(manifest) = plan.manifest.clone().filter(Value::is_object) {
-        manifest
-    } else {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&plan.package_interface.canonical_bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or((
-                "package_prepare_plan_invalid",
-                "The release metadata (interface) could not be decoded as valid UTF-8.".to_string(),
-            ))?;
-        serde_json::from_str::<Value>(&bytes).ok().filter(Value::is_object).ok_or((
-            "package_prepare_interface_missing",
-            "The release metadata is missing its package manifest.".to_string(),
-        ))?
-    };
-    let wasm = plan.resolved_wasm(&interface);
-    let card = Card {
-        interface,
-        digest: String::new(),
-        wasm,
-    };
-    let files = plan.resolved_release_files();
-    let digest = release_files(
-        &card,
-        &files,
-        plan.release_digest.as_deref().unwrap_or_default(),
-        &format!("{package}@{release} at {}", catalog.origin()),
-        pinned,
-    )?;
-    Ok(Card { digest, ..card })
-}
-
-/// The release digest of `files`, the release's as its Hub lists them, checked (`xs-196`, `xs-247`):
-/// `pinned` when the run pinned one, and any `.wasm` module listed among `files`.
-fn release_files(
-    card: &Card,
-    files: &[::api::hub::types::PackageReleaseFile],
-    declared_digest: &str,
-    named: &str,
-    pinned: &str,
-) -> Result<String, Failure> {
-    let changed = |why: String| ("release_changed", format!("{named} isn't the release this run was pinned to: {why}. A published release never changes, so these are other files"));
-    if files.is_empty() {
-        let digest = declared_digest.to_owned();
-        if !pinned.is_empty() && digest != pinned {
-            return Err(changed(format!("its Hub lists none of its files to hold to {pinned}")));
-        }
-        return Ok(digest);
-    }
-    let digest = ::api::hub::types::release_digest(files);
-    if !declared_digest.is_empty() && declared_digest != digest {
-        return Err(changed(format!(
-            "its files' digest is {digest}, not the Hub's declared {declared_digest}"
-        )));
-    }
-    if !pinned.is_empty() && digest != pinned {
-        return Err(changed(format!("its files' digest is {digest}, not {pinned}")));
-    }
-    if let Some(wasm) = &card.wasm {
-        let expected = format!(
-            "sha256:{}",
-            wasm.sha256.trim().strip_prefix("sha256:").unwrap_or(wasm.sha256.trim()).to_ascii_lowercase()
-        );
-        if !files.iter().any(|file| file.digest == expected) {
-            return Err(changed("the .wasm module it handed over isn't listed among the release's files".into()));
-        }
-    }
-    Ok(digest)
+    let (taken, url) = plan.taken();
+    let card = Card::of(taken, pinned).map_err(|why| {
+        ("release_changed", format!("{package}@{release} at {} isn't the release this run was pinned to: {why}. A published release never changes, so nothing of it is used", catalog.origin()))
+    })?;
+    release::of(&card.interface, package, release)
+        .map_err(|why| ("release_changed", format!("{package}@{release} at {} isn't what the Hub gave: {why}", catalog.origin())))?;
+    Ok(Card { url, ..card })
 }
 
 /// `card` kept beside the environment at `generation` for the release's later environments.
-/// A cache, written by rename and never synced: one lost is read from the Hub again.
+/// A cache, written by rename and never synced: one lost is installed again.
 fn keep_card(generation: &Path, card: &Card) {
     let staged = generation.join(format!(".{CARD}.{}", crate::uuid::simple()));
-    let kept = serde_json::to_vec(card).map_err(io::Error::other)
+    let release = card.release.clone().unwrap_or_else(|| Release::own(&card.interface, None));
+    let kept = serde_json::to_vec(&release).map_err(io::Error::other)
         .and_then(|bytes| fs::write(&staged, bytes))
         .and_then(|()| fs::rename(&staged, generation.join(CARD)));
     if let Err(error) = kept {
@@ -4469,17 +4440,8 @@ mod tests {
                 "models": []
             }]
         });
-        let card_doc = json!({
-            "interface": iface,
-            "digest": format!("sha256:{wasm_sha}"),
-            "wasm": {
-                "sha256": wasm_sha,
-                "length": wasm_bytes.len(),
-                "wit_version": "cozy:package@0.3.0",
-                "url": "",
-            }
-        });
-        let card_bytes = serde_json::to_vec(&card_doc).unwrap();
+        let module = release::Module { sha256: wasm_sha.clone(), length: wasm_bytes.len() as u64 };
+        let card_bytes = serde_json::to_vec(&Release::own(&iface, Some(&module))).unwrap();
         let card_sha = sha256::hex_digest(&card_bytes);
         let card_digest = format!("sha256:{card_sha}");
 
@@ -5194,7 +5156,7 @@ mod tests {
         };
 
         // No Hub: an old number, none, and the card another Cozy sent all mean the one here.
-        let sent = json!({"interface": {"format": "cozy.package/1", "functions": []}, "digest": "sha256:of-its-controller"});
+        let sent = serde_json::to_value(Release::own(&json!({"format": "cozy.package/1", "functions": []}), None)).unwrap();
         for asked in [request("0.13.2", None), request("", None), request("9.9.9", Some(sent))] {
             let (release, card) = publisher.release_card(&service, "actor", &asked).unwrap();
             assert_eq!(release, api::release());
@@ -5511,93 +5473,58 @@ mod tests {
         }
     }
 
+    /// What a Hub or a controller hands over is held to the digest that the run names, and what's installed to its own.
     #[test]
-    fn download_plan_files_extracts_wasm_and_verifies_release_digest() {
-        let wasm_hex = "a".repeat(64);
-        let manifest_hex = "b".repeat(64);
-        let expected_files = vec![
-            ::api::hub::types::PackageReleaseFile {
-                path: "manifest.json".into(),
-                digest: format!("sha256:{manifest_hex}"),
-                length: 128,
-            },
-            ::api::hub::types::PackageReleaseFile {
-                path: "module.wasm".into(),
-                digest: format!("sha256:{wasm_hex}"),
-                length: 4096,
-            },
-        ];
-        let expected_digest = ::api::hub::types::release_digest(&expected_files);
-
-        // Exact tensorhub#1726 DownloadPlan wire shape: `files[]` only (no `downloads`, `wasm`, or `release_files`).
-        let plan: ::api::hub::types::PackageInstallPlan = serde_json::from_value(json!({
-            "release": "0.2.0",
-            "release_digest": expected_digest,
-            "manifest": {
-                "format": "cozy.package/1",
-                "package": "acme/demo-wasm",
-                "release": "0.2.0",
-                "module": {
-                    "sha256": wasm_hex,
-                    "length": 4096,
-                    "world": "cozy:package@0.3.0"
-                },
-                "functions": []
-            },
-            "files": [
-                {
-                    "path": "manifest.json",
-                    "digest": format!("sha256:{manifest_hex}"),
-                    "length": 128,
-                    "media_type": "application/vnd.cozy.package.manifest.v1+json",
-                    "url": "https://cdn.example/manifest.json"
-                },
-                {
-                    "path": "module.wasm",
-                    "digest": format!("sha256:{wasm_hex}"),
-                    "length": 4096,
-                    "media_type": "application/wasm",
-                    "url": "https://cdn.example/module.wasm"
-                }
-            ]
-        }))
-        .expect("tensorhub#1726 DownloadPlan must deserialize");
-
-        let interface = plan.manifest.clone().expect("manifest present");
-        let wasm = plan
-            .resolved_wasm(&interface)
-            .expect("module.wasm must be extracted from plan.files[]");
-        assert_eq!(wasm.sha256, wasm_hex);
-        assert_eq!(wasm.length, 4096);
-        assert_eq!(wasm.url, "https://cdn.example/module.wasm");
-        assert_eq!(wasm.wit_version, "cozy:package@0.3.0");
-
-        let card = Card {
-            interface,
-            digest: String::new(),
-            wasm: Some(wasm),
+    fn a_package_is_what_its_digest_says_wherever_it_comes_from() {
+        let manifest = |export: &str| json!({"format": "cozy.package/1", "package": "acme/demo", "release": "0.2.0", "functions": [{"name": "run", "export": export}]});
+        let module = release::Module { sha256: "a".repeat(64), length: 4096 };
+        let (genuine, other) = (Release::own(&manifest("run"), Some(&module)), Release::own(&manifest("else"), Some(&module)));
+        let digest = genuine.check("").unwrap().digest;
+        // TensorHub's `DownloadPlan`.
+        let answer = |release: &Release| -> ::api::hub::types::PackageInstallPlan {
+            let files: Vec<Value> = release.files.iter().map(|file| {
+                json!({"path": file.path, "digest": file.digest, "length": file.length, "media_type": "", "url": format!("https://cdn.example/{}", file.path)})
+            }).collect();
+            serde_json::from_value(json!({"release": "0.2.0", "release_digest": digest, "manifest": serde_json::from_str::<Value>(&release.manifest).unwrap(), "files": files})).unwrap()
         };
-        let files = plan.resolved_release_files();
-        assert_eq!(files.len(), 2);
+        let (taken, url) = answer(&genuine).taken();
+        assert_eq!((Card::of(taken, &digest).unwrap().module, url.as_str()), (Some(module), "https://cdn.example/module.wasm"));
+        let mixed = Release { files: genuine.files.clone(), manifest: other.manifest.clone() };
+        let none = Release { files: vec![], manifest: genuine.manifest.clone() };
+        for release in [&other, &mixed, &none] {
+            assert!(Card::of(answer(release).taken().0, &digest).is_err());
+            assert!(Card::sent(&serde_json::to_vec(release).unwrap(), &digest).is_err());
+        }
 
-        let verified = release_files(
-            &card,
-            &files,
-            plan.release_digest.as_deref().unwrap_or_default(),
-            "acme/demo-wasm@0.2.0",
-            &expected_digest,
-        )
-        .expect("release_files must accept matching DownloadPlan.files[]");
-        assert_eq!(verified, expected_digest);
+        // As it's kept beside what's installed: one that was changed, or kept before there was a list, isn't loaded.
+        let dir = tempfile::tempdir().unwrap();
+        for (kept, fits) in [(serde_json::to_vec(&genuine).unwrap(), true), (serde_json::to_vec(&mixed).unwrap(), false), (json!({"interface": manifest("run"), "digest": digest}).to_string().into_bytes(), false)] {
+            fs::write(dir.path().join(CARD), kept).unwrap();
+            assert_eq!(kept_card(dir.path()).is_some(), fits);
+        }
 
-        let tampered = release_files(
-            &card,
-            &files,
-            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-            "acme/demo-wasm@0.2.0",
-            "",
-        );
-        assert!(tampered.is_err(), "mismatched declared release_digest must be rejected");
+        // What's installed runs only as the release beside it says, and is written anew otherwise.
+        let native = |sha256: &str| crate::native_executor::NativeExecutor::InProcessWasm { wasm_module: "module.wasm".into(), wasm_sha256: sha256.repeat(64) };
+        let (root, identity) = (dir.path().join("generations"), "0".repeat(32));
+        let at = root.join(&identity);
+        let installs = || publish_native_generation(&root, &identity, "acme/demo", "0.2.0", &manifest("run"), "", &native("a")).unwrap();
+        let catalog = crate::catalog::Catalog::new(&root).unwrap();
+        let changes: [(&str, &dyn Fn(String) -> String); 5] = [
+            ("generation.json", &|text| text.replace(&"a".repeat(64), &"b".repeat(64))),
+            ("generation.json", &|text| text.replace("\"run\"", "\"else\"")),
+            (INTERFACE, &|text| text.replace("\"run\"", "\"else\"")),
+            (CARD, &|_| serde_json::to_string(&other).unwrap()),
+            (CARD, &|_| "{}".into()),
+        ];
+        for (file, change) in changes {
+            installs();
+            fs::write(at.join("module.wasm"), b"\0asm").unwrap();
+            assert!(catalog.resolve(&identity).is_ok());
+            fs::write(at.join(file), change(fs::read_to_string(at.join(file)).unwrap())).unwrap();
+            assert!(catalog.resolve(&identity).is_err(), "{file}");
+            installs();
+            assert!(installed_whole(&at, &identity) && !at.join("module.wasm").exists(), "{file} isn't written anew");
+        }
     }
 
     /// What a computer holds serves its owner's run: whoever may read it, and with nobody asked. Another's run is the Hub's to answer.
@@ -5780,6 +5707,7 @@ mod tests {
             api::config::EncryptObjects::Ephemeral,
             false,
             crate::sealed_vault::no_swap,
+            false,
         )
         .unwrap();
         let publisher = Publisher::new(Machine::new(local_store, None).unwrap());

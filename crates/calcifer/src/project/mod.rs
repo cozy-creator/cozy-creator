@@ -8,15 +8,19 @@
 mod actions;
 mod apply;
 mod assets;
+mod assistant;
 mod canvas;
 mod copies;
 mod chat;
 mod chat_asked;
 mod chat_fit;
 mod check_files;
+pub(crate) use assistant::answers_with;
 pub(crate) use check_files::put_right;
 mod chat_line;
+mod meant;
 mod chat_work;
+mod claims;
 pub(crate) mod code;
 mod db;
 mod deleted;
@@ -132,6 +136,7 @@ mod update_tests;
 #[cfg(all(test, unix))]
 mod power_loss_tests;
 mod nodes;
+mod timeline_plan;
 mod owed;
 mod remote;
 mod render_plan;
@@ -233,9 +238,12 @@ pub(crate) struct Projects {
     submits:Mutex<HashMap<PathBuf,usize>>,
 }
 
-pub(super) struct RequestActivity {api:Arc<Api>,root:PathBuf,submit:bool}
+pub(super) struct RequestActivity {api:Arc<Api>,root:PathBuf,submit:bool,
+    /// Open till the answer: a project that closes with its last user would open again for each step of one request (cl-1915).
+    project:Option<Arc<Project>>}
 impl Drop for RequestActivity {
     fn drop(&mut self) {
+        drop(self.project.take());
         let projects=&self.api.projects;
         let mut requests=if self.submit { projects.submits.lock() } else { projects.requests.lock() }.expect("project requests");
         let Some(count)=requests.get_mut(&self.root) else { return };
@@ -254,13 +262,13 @@ impl Projects {
     fn track_request(&self,api:&Arc<Api>,root:&FsPath)->RequestActivity {
         let root=vault::logical(root);
         *self.requests.lock().expect("project requests").entry(root.clone()).or_default()+=1;
-        RequestActivity {api:api.clone(),root,submit:false}
+        RequestActivity {api:api.clone(),root,submit:false,project:None}
     }
     /// A run submission being answered: it may wait for its run's machine, so it's no request a vault's lock waits for (cl-1082).
     fn track_submit(&self,api:&Arc<Api>,root:&FsPath)->RequestActivity {
         let root=vault::logical(root);
         *self.submits.lock().expect("project requests").entry(root.clone()).or_default()+=1;
-        RequestActivity {api:api.clone(),root,submit:true}
+        RequestActivity {api:api.clone(),root,submit:true,project:None}
     }
 }
 
@@ -436,6 +444,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/view", get(view::read).patch(view::patch))
         .route("/v1/projects/{id}/thumbs/{sha256}", get(thumbs::thumb))
         .route("/v1/projects/{id}/runs", post(runs).get(crate::api::project_list))
+        .route("/v1/projects/{id}/assistant", get(assistant::now).post(assistant::say))
         .route("/v1/projects/{id}/functions", get(functions::list))
         .route("/v1/projects/{id}/functions/{name}", post(functions::call))
         .route("/v1/projects/{id}/render-actions", post(actions::submit))
@@ -2758,7 +2767,7 @@ fn new_database_with(dir: &FsPath, mut written: written::Written, identified: im
     let creation=keyed::claimed();
     let io = |e: std::io::Error| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display()));
     let made = db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[], creation.as_ref())
-        .and_then(|mut conn| identified(&mut conn, &part).and_then(|()| db::whole(conn, &part)))
+        .and_then(|mut conn| identified(&mut conn, &part).and_then(|()| view::of_new(&conn, &part)).and_then(|()| db::whole(conn, &part)))
         .and_then(|()| std::fs::rename(&part, dir.join(db::DB)).map_err(io));
     // One that couldn't be finished goes, so the folder can be tried again. One that was there before isn't this one's to remove.
     made.inspect_err(|error| if error.code != "project_db_exists" {
@@ -3486,7 +3495,7 @@ fn questions(project: &Project, walk: &folder::WalkFile) -> HashMap<String, (api
         let (Some(next), Some(doc)) = (&take.chat, project.read_for(ask)) else { continue };
         let Some(i) = doc.find(&take.asset) else { continue };
         let words = doc.authoring_fields(i).get(&next.field).and_then(Value::as_str).unwrap_or_default().to_owned();
-        asked.insert(take.key.clone(), (chat::question(&doc, &lock, words, next.pasted.clone(), next.returned.clone()), next.after.clone()));
+        asked.insert(take.key.clone(), (chat::question(&doc, &lock, words, next), next.after.clone()));
     }
     asked
 }
@@ -3645,6 +3654,7 @@ fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
         drafts: None,
         enhancing: None,
         director: None,
+        assistant: false,
     };
     (row, broken)
 }
@@ -4237,6 +4247,8 @@ struct Terms<'a> {
     whole: bool,
     /// A chat's, going on from an answer by what its calls did (`chat_work`), and whether a person let it.
     goes_on: Option<bool>,
+    /// What a message's person was looking at.
+    at: Option<&'a api::calcifer::project::LookedAt>,
     /// Written with its ask, in its transaction, or neither is.
     with: Option<&'a (dyn Fn(&Ask) -> Result<(), Error> + Send + Sync)>,
     /// Keeps what a keyed request that asked it answers, in that transaction: None, this render's own answer.
@@ -4629,7 +4641,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
                 let after = pickup.as_ref().map(|pickup| chat::answer(&lock, &name, &pickup.take)).transpose().map_err(Refusal)?;
                 chat::returns(&name, after, &asked.returned).map_err(Refusal)?;
                 let said = asked.question.as_deref().is_some_and(|question| !question.trim().is_empty());
-                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), pasted: asked.pasted.clone(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
+                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), pasted: asked.pasted.clone(), returned: asked.returned.clone(), at: how.at.cloned(), again: how.goes_on == Some(true), refused: None })
             }
             None => None,
         };
@@ -5086,7 +5098,7 @@ async fn cancel(
     let project = api.projects.get(&api, &id)?;
     let told = {
         let lock = project.folder.lock().map_err(Refusal)?;
-        stop_at_machines(&api, &project, &lock, &wanted(&lock, &asked.names, &asked.takes))
+        stop_at_machines(&api, &project, &lock, &wanted(&project.folder, &lock, &asked.names, &asked.takes).map_err(Refusal)?)
     };
     // One transaction: what the walk owes dropped, and its answer with its key (cl-885). Its runs are asked to end inside it, before it
     // commits: a resend of one that never committed asks them again, which ends nothing twice.
@@ -5101,13 +5113,16 @@ async fn cancel(
     Ok(Json(done.map_err(Refusal)?))
 }
 
-/// Whether a job of a box is `names`' or one of `takes`: a box's work, or one take of it by its id (cl-945). With `all` everything is.
-fn wanted(lock: &folder::Lock, names: &[String], takes: &[String]) -> impl Fn(&str, &str) -> bool + use<> {
+/// Whether a job of a box is `names`' or one of `takes`: a box's work, or one take of it by its id (cl-945), and with the assistant's what it
+/// began. With `all` everything is.
+fn wanted(folder: &Folder, lock: &folder::Lock, names: &[String], takes: &[String]) -> Result<impl Fn(&str, &str) -> bool + use<>, Error> {
     let all = matches!(names, [only] if name_key(only) == name_key(ALL));
     let keys: BTreeSet<String> = names.iter().map(|name| name_key(name)).collect();
     // What a chat has asked of itself since, too (`chat_work`).
     let takes = chat_work::with_next(lock, takes);
-    move |name, take| all || keys.contains(&name_key(name)) || takes.iter().any(|id| id == take)
+    let named = move |name: &str, take: &str| all || keys.contains(&name_key(name)) || takes.iter().any(|id| id == take);
+    let started = chat_work::started(folder, lock, &named)?;
+    Ok(move |name: &str, take: &str| named(name, take) || started.iter().any(|id| id == take))
 }
 
 /// `names`' queued work dropped, its rows saying `why`, and their runs canceled, or with `all` everything's.
@@ -5115,7 +5130,7 @@ fn cancelled(api: &Arc<Api>, project: &Arc<Project>, names: &[String], takes: &[
     let folder = &project.folder;
     let lock = folder.lock().map_err(Refusal)?;
     let all = matches!(names, [only] if name_key(only) == name_key(ALL));
-    let wanted = wanted(&lock, names, takes);
+    let wanted = wanted(folder, &lock, names, takes).map_err(Refusal)?;
     let takes = chat_work::with_next(&lock, takes);
     project.join(&lock);
     let (dropped, canceled) = stop_jobs(api, project, &wanted, why).map_err(Refusal)?;
@@ -6573,7 +6588,11 @@ impl Walk {
                 Err(Error::new(Kind::Conflict, "release_changed", said).remedy("Use another release of this tool, and let its publisher know."))
             }
             (Some(recorded), _) => Ok(recorded),
-            (None, "") => Ok(String::new()),
+            (None, "") if api::builtins::is_builtin(&renderer.package) => Ok(String::new()),
+            (None, "") => {
+                let said = format!("Cozy doesn't know which files {}@{} has, so it can't check them.", renderer.package, renderer.release);
+                Err(Error::new(Kind::Conflict, "release_unpinned", said).remedy("Install the tool again."))
+            }
             (None, card) => {
                 self.folder().update_lock(|lock| drop(lock.releases.insert(key, card.to_owned())))?;
                 Ok(card.to_owned())
@@ -6591,12 +6610,17 @@ impl Walk {
     ) -> Result<v1::Source, Error> {
         let host_api = self.host.api();
         if let Some(installed) = host_api.packages.resolve_installed(&renderer.package) {
+            // One's own changes as it's worked on; one from a Hub is held to what this project used first.
+            let digest = match host_api.packages.own_version(&renderer.package) {
+                Some(_) => installed.digest.clone(),
+                None => self.pinned(hub, renderer)?,
+            };
             let (card_digest, wasm_inputs) = installed.stage_card()?;
             staged.extend(wasm_inputs);
             return Ok(v1::Source::Release(v1::Release {
                 package: renderer.package.clone(),
                 release: installed.version,
-                digest: format!("sha256:{}", installed.sha256),
+                digest,
                 card: card_digest,
             }));
         }
@@ -6791,6 +6815,8 @@ impl Walk {
         }
         loop {
             self.in_place()?;
+            // A lock that has the project waits for this walk to end. A landing that it refuses stays owed, and would be tried again at once, for ever.
+            drop(vault::read_gate(&self.project.root).await?);
             self.deletions()?;
             self.joined(&mut first).await?;
             self.arrivals(&mut first)?;
@@ -8442,7 +8468,7 @@ impl Walk {
         let (Some(next), Some(doc)) = (&take.chat, self.project.read_for(ask)) else { return Ok(()) };
         let Some(i) = doc.find(&take.asset) else { return Ok(()) };
         let fields = doc.authoring_fields(i);
-        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), field: chat::other(&next.field), pasted: next.pasted.clone(), returned: next.returned.clone(), again: next.again, ..Default::default() };
+        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), field: chat::other(&next.field), pasted: next.pasted.clone(), returned: next.returned.clone(), at: next.at.clone(), again: next.again, ..Default::default() };
         if vault::hidden(&self.project.root) && chat_line::is_kept(&self.project, name, &turn)? {
             return Ok(());
         }
@@ -9054,11 +9080,16 @@ impl Walk {
                     let returned = asked.map_or(&[][..], |asked| &asked.returned);
                     let (mut turn, view) = chat::turn(self.folder(), &now, &name, prompt, &input, after, returned)?;
                     turn.again = asked.is_some_and(|asked| asked.again);
+                    turn.at = asked.and_then(|asked| asked.at.clone());
                     turn.pasted = pasted.to_vec();
-                    turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks());
+                    turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks(), doc.assets[i].id == assistant::ID);
                     if turn.asks() {
-                        let told = functions::told(self.folder(), &turn.functions)?;
-                        chat::tells(&now, &name, prompt, &mut input, &mut turn, told);
+                        let is_assistant = doc.assets[i].id == assistant::ID && !turn.functions.is_empty();
+                        let told = if is_assistant { String::new() } else { functions::told(self.folder(), &turn.functions)? };
+                        let boxes = if is_assistant { assistant::boxes(self.folder(), &name, turn.after.as_ref())? } else { String::new() };
+                        let looks = turn.at.as_ref().map(|at| assistant::looking(self.folder(), at)).transpose()?.unwrap_or_default();
+                        let looks = [boxes, looks].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+                        chat::tells(&now, &name, prompt, &mut input, &mut turn, told, looks);
                     }
                     // A range cut for this question is a file of the project's from here, as later turns send it again.
                     for file in turn.files().filter(|file| !now.files.contains_key(*file)) {
@@ -10766,6 +10797,10 @@ impl Walk {
         }
         // A box of words keeps what its tool answered as its version's file, as a picture is kept (xs-204).
         let words = pending.words.as_deref().zip(run.result.as_ref()).and_then(|(field, result)| api::calcifer::tool::text_in(result, field));
+        let words = match &version.turn {
+            Some(turn) if !calls && !stopped && !turn.functions.is_empty() => words.map(|words| folder.reading_lock(|lock| claims::right(lock, &name, turn, words))).transpose()?,
+            _ => words,
+        };
         // An answer that only calls functions says nothing, and is one all the same.
         if let Some(words) = words.or_else(|| calls.then(String::new)) {
             saved.insert(format::TEXT.to_owned(), folder.keep_words(&words)?);

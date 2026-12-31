@@ -1148,7 +1148,7 @@ impl Machine {
     }
 
     /// Locks a specific remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`),
-    /// flushing its `journal.czvb1`, dropping its SQLite handle, and zeroizing its key in RAM. This caller's runs `cancel` end there.
+    /// flushing its `journal.sealed`, dropping its SQLite handle, and zeroizing its key in RAM. This caller's runs `cancel` end there.
     pub(crate) async fn lock_vault_scope(&self, scope: &str, cancel: &[String]) -> Result<VaultScopeResponse, Error> {
         let asked = api::machine::VaultLockRequest { cancel: cancel.to_vec() };
         let resp = self

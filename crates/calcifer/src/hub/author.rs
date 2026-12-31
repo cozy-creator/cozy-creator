@@ -107,8 +107,7 @@ pub(super) async fn publish(
         ));
     }
 
-    let mut manifest_bytes = read_member("manifest.json")?;
-    let mut manifest_doc: Value = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+    let mut manifest_doc: Value = serde_json::from_slice(&read_member("manifest.json")?).map_err(|e| {
         Error::new(
             Kind::Validation,
             "package_manifest_invalid",
@@ -163,7 +162,12 @@ pub(super) async fn publish(
         if let Some(obj) = manifest_doc.as_object_mut() {
             obj.insert("package".into(), Value::String(format!("{org}/{name}")));
         }
-        manifest_bytes = canonical_json(&manifest_doc).into_bytes();
+    }
+    // As everybody who takes it writes it again from the Hub's answer (`hub::release`).
+    let manifest_bytes = canonical_json(&manifest_doc).into_bytes();
+    if serde_json::from_slice::<Value>(&manifest_bytes).ok().map(|again| canonical_json(&again).into_bytes()).as_ref() != Some(&manifest_bytes) {
+        let said = "manifest.json has a number that changes each time it's written, so nobody could check the package.";
+        return Err(Error::new(Kind::Validation, "package_manifest_invalid", said).remedy("Write its numbers with fewer digits."));
     }
     let release = manifest.release.clone();
 

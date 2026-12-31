@@ -69,7 +69,7 @@ impl DirectorModel for Qwen4 {
 
 fn calls(name: &str, args: Value) -> (Option<(Method, String, Value)>, DirectorModelReply) {
     let id = args.to_string();
-    let call = Called { id: format!("{name}-{id}"), name: name.into(), arguments: id, own: true, did: String::new(), failed: false };
+    let call = Called { id: format!("{name}-{id}"), name: name.into(), arguments: id, own: true, did: String::new(), failed: false, asks: false, made: vec![] };
     (None, DirectorModelReply { calls: vec![call], ..Default::default() })
 }
 

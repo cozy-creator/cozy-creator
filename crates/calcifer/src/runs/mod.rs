@@ -5047,7 +5047,6 @@ pub(crate) mod tests {
                         "acme/audio-tts" | "sdxl/image" | "flux-3-klein/image" | "flux.3-klein/speak" | "ideogram-4/speak" => serde_json::json!({
                             "release": { "release": release, "digest": "sha256:ee", "created_at": "2026-12-24T00:00:00Z" },
                             "summary": "Wasm Audio TTS",
-                            "wasm": { "sha256": "0000000000000000000000000000000000000000000000000000000000000001", "size": 128 },
                             "manifest": {
                                 "format": "cozy.package/1",
                                 "package": pkg,
@@ -5081,7 +5080,7 @@ pub(crate) mod tests {
                             );
                         }
                     };
-                    (StatusCode::OK, Json(card))
+                    (StatusCode::OK, Json(crate::hub::held::answered(card)))
                 }),
             )
             .route(

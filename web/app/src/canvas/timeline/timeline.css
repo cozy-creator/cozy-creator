@@ -17,6 +17,25 @@
 .focus-viewport .focus-card.edits > .tl {
   grid-column: 1 / -1;
 }
+/* The assistant's chat left of the film (cl-1926), the timeline under all three. */
+.focus-viewport.framed .card.focus-card.edits.has-chat {
+  grid-template-columns: var(--chat-w) minmax(0, 1fr) auto;
+}
+.focus-card.edits > .focus-column {
+  grid-row: 1;
+}
+.focus-card.edits .focus-chat-room:not([data-pulled]) {
+  flex-grow: 1;
+}
+.focus-viewport .focus-card.edits.has-chat > .focus-viewer {
+  grid-column: 2;
+}
+.focus-card.edits.has-chat > .tl-assets {
+  grid-column: 3;
+}
+.focus-card.edits.has-chat > .image-controls {
+  grid-column: 1 / -1;
+}
 .tl-assets {
   position: relative;
   grid-column: 2;

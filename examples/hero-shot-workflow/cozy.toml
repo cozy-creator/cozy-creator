@@ -1,0 +1,33 @@
+# What the package says of itself: `cozy package build` makes its manifest.json of this. A package can only call what it lists here.
+[package]
+name = "acme/hero-shot"
+version = "0.1.0"
+summary = "A hero shot from a concept: drafts, a judge, and an upscale of the best"
+
+[[functions]]
+name = "run"
+accelerator = false
+[functions.request]
+fields = [
+    { name = "concept", type = "str", wire = "required" },
+    { name = "candidates", type = "int", default = 3, wire = "optional" },
+    { name = "aspect_ratio", type = "str", default = "16:9", wire = "optional" },
+    { name = "resolution", type = "str", default = "2160p", wire = "optional" },
+]
+[functions.result]
+fields = [
+    { name = "hero_shot", type = { asset = "image" } },
+]
+
+# The language model that `ctx.llm()` asks if none is named.
+[[calls]]
+package = "_/qwen3.5"
+function = "ask"
+
+[[calls]]
+package = "_/flux.3-klein"
+function = "image"
+
+[[calls]]
+package = "_/seedvr2"
+function = "upscale_image"

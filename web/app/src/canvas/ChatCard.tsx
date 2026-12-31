@@ -1,231 +1,17 @@
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { useConnection } from "../app/Connection"
-import type { Called, ErrorBody, MessageNow, Question, Returned, RunEvent, SummaryNow, SumNow, ToolField } from "../api/calcifer"
-import { holdThinking } from "../api/events"
-import { plain } from "../panels/common"
-import { follow } from "../panels/follow"
-import { settled } from "../panels/runs/words"
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react"
+import type { MessageNow, ToolField } from "../api/calcifer"
 import { CopyButton } from "../ui/Copyable"
-import { formatRenderFailure } from "../ui/errorCopy"
 import { Icon } from "../ui/Icon"
-import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
-import { type Pasted, pastedOf } from "./pasted"
-import { usePastedRanges } from "./usePastedRanges"
 import { answered, beside, branch, type ChatUi, endOf, heardOf, lineOf, moving, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
-import { Asks, Changed, Did } from "./ChatWork"
 import { useCanvasStore } from "./context"
-import { Thumb, useWords, useWriting } from "./Media"
 import { MentionText } from "./MentionText"
-import { RunFace } from "./RunFace"
-import { streamedWords } from "./streamed"
-import { type NodeRecord, suppressedTakesOf } from "./state"
-import { chipWords, withMentions } from "./text"
+import { type Pasted, pastedOf } from "./pasted"
+import type { NodeRecord } from "./state"
+import { Answer, Asked, Calls, Returns, Summary, useAtEnd, useTalk, Waits } from "./Talk"
 import { ToolLine } from "./ToolLine"
-import "./ChatCard.css"
-
-const CUT: Record<string, string> = {
-  stopped: "You stopped this answer here.",
-  length: "This answer reached its length limit. You can raise the limit in Settings, or ask it to go on.",
-  capacity: "This answer stops here because the conversation is as long as the model can read. Ask it to go on, and it sums up the older messages first.",
-  memory: "The GPU ran out of memory here. Ask it to go on, or first close what else uses the GPU.",
-}
-
-/** What turn `id`'s run thinks before it answers, as it comes, and what it last warned of, such as why it's slow. Heard to the run's
- *  end: its answer comes on another stream, which can be ahead. */
-function useThinking(id: string | undefined, run: number | undefined): { thinking?: string; warning?: string } {
-  const { client } = useConnection()
-  const store = useCanvasStore()
-  const project = store.projectId
-  const [, heard] = useState(0)
-  const [warned, setWarned] = useState<{ id: string; warning: string }>()
-  useEffect(() => {
-    if (!id || run === undefined || !project) return
-    const stop = new AbortController()
-    let after = 0
-    let ended = false
-    let attempt = -1
-    let text = ""
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const keep = () => {
-      timer = undefined
-      store.keepThought(id, text)
-    }
-    const show = () => {
-      keep()
-      heard((n) => n + 1)
-    }
-    void follow(
-      stop.signal,
-      () => {
-        // Opened again, it tells what was thought so far first.
-        attempt = -1
-        return client.runEvents({ project, run }, after, stop.signal)
-      },
-      (data) => {
-        let event: RunEvent
-        try { event = JSON.parse(data) as RunEvent } catch { return }
-        if ("sequence_number" in event) after = Math.max(after, event.sequence_number)
-        if (event.type === "run.completed" || event.type === "run.failed" || event.type === "run.canceled") ended = true
-        if (event.type === "run.log" && event.level === "warning") setWarned({ id, warning: plain(event.text) })
-        if (event.type !== "reasoning_text.delta") return
-        if (event.attempt !== attempt) {
-          attempt = event.attempt
-          text = ""
-        }
-        text += event.delta
-        timer ??= setTimeout(show, 50)
-      },
-      () => ended,
-      () => {},
-      holdThinking,
-    )
-    return () => {
-      stop.abort()
-      clearTimeout(timer)
-      if (timer !== undefined) keep()
-    }
-  }, [client, store, project, id, run])
-  return { thinking: id && store.thoughtOf(id), warning: warned?.id === id ? warned?.warning : undefined }
-}
-
-/** `words` laid out as JSON when they are, else as they are. */
-function laidOut(words: string): string {
-  try { return JSON.stringify(JSON.parse(words), null, 2) } catch { return words }
-}
-
-/** What the functions `calls` names returned, as the model was told. */
-function Returns({ calls, returned }: { calls: readonly Called[] | undefined; returned: readonly Returned[] }) {
-  return returned.map((one) => (
-    <div key={one.call} className="chat-call" data-returned>
-      <p><code>{calls?.find((call) => call.id === one.call)?.name ?? "A function"}</code> returned</p>
-      <pre>{laidOut(one.output)}</pre>
-    </div>
-  ))
-}
-
-/** The functions an answer calls that its app does. With `onReturn`, what each returned can be written. */
-function Calls({ calls, onReturn }: { calls: readonly Called[]; onReturn?: (returned: Returned[]) => void }) {
-  const [typed, setTyped] = useState<Record<string, string>>({})
-  const ready = calls.every((call) => typed[call.id]?.trim())
-  return (
-    <form className="chat-calls" onSubmit={(event) => {
-      event.preventDefault()
-      if (ready) onReturn?.(calls.map((call) => ({ call: call.id, output: typed[call.id]! })))
-    }}>
-      {calls.map((call) => (
-        <div key={call.id} className="chat-call">
-          <p>Called <code>{call.name}</code></p>
-          <pre>{laidOut(call.arguments)}</pre>
-          {onReturn && (
-            <textarea
-              className="field area"
-              rows={2}
-              aria-label={`What ${call.name} returned`}
-              placeholder={`What ${call.name} returned`}
-              value={typed[call.id] ?? ""}
-              onChange={(event) => setTyped({ ...typed, [call.id]: event.target.value })}
-            />
-          )}
-        </div>
-      ))}
-      {onReturn && (
-        <p className="chat-return">
-          <span>Cozy doesn't run your functions. Write what {calls.length > 1 ? "each" : "it"} returned to go on.</span>
-          <button type="submit" className="run" disabled={!ready}>Send</button>
-        </p>
-      )}
-    </form>
-  )
-}
-
-/** What was asked: its words, each mention a chip, and the files it mentions as they were sent. */
-function Asked({ name, asked }: { name: string; asked: Pick<Question, "text" | "files" | "cut"> }) {
-  const toolFields = useCanvasStore().toolFieldsOf(name)
-  return (
-    <div className="chat-asked">
-      {asked.files?.length ? (
-        <div className="chat-files">
-          {asked.files.map((sha256, at) => <Thumb key={`${sha256}:${at}`} sha256={sha256} cardWidth={160} exact />)}
-        </div>
-      ) : null}
-      <p>
-        {withMentions(asked.text).map((part, at) => (part.mention ? <span key={at} className="chip">{chipWords(part.text.slice(1, -1), toolFields)}</span> : part.text))}
-        {asked.cut && "…"}
-      </p>
-    </div>
-  )
-}
-
-/** A line that opens to `text`: what was thought, open while it's `live`, or what older messages were summed up to. */
-function Aside({ line, text, live, summary, children }: { line: string; text: string; live?: boolean; summary?: boolean; children?: ReactNode }) {
-  const [open, setOpen] = useState<boolean>()
-  const shown = open ?? Boolean(live)
-  return (
-    <div className="chat-thoughts" data-live={live || undefined} data-summary={summary || undefined}>
-      <button type="button" aria-expanded={shown} onClick={() => setOpen(!shown)}>
-        <Icon name="forward" />
-        {line}
-      </button>
-      {shown && <div className="chat-thought"><Markdown text={text.trim()} />{children}</div>}
-    </div>
-  )
-}
-
-/** Where the model stops reading older messages, what it reads instead, and the files in them it doesn't see any more. */
-function Summary({ text, unseen = [], shortOfRam }: SummaryNow & { shortOfRam?: boolean }) {
-  const files = unseen.length === 1 ? `one ${unseen[0]!.kind}` : unseen.every((file) => file.kind === unseen[0]!.kind) ? `${unseen.length} ${unseen[0]?.kind}s` : `${unseen.length} files`
-  const line = `From here the model reads a summary of the older messages${unseen.length ? `, and no longer sees ${files}` : ""}${shortOfRam ? ", as there was too little free RAM for a longer conversation" : ""}`
-  return (
-    <Aside line={line} text={text} summary>
-      {unseen.length > 0 && (
-        <ul className="chat-unseen" aria-label="What the model no longer sees">
-          {unseen.map((file) => <li key={file.sha256}><Thumb sha256={file.sha256} cardWidth={72} exact />{file.name}</li>)}
-        </ul>
-      )}
-    </Aside>
-  )
-}
-
-const wordsIn = new Intl.Segmenter(undefined, { granularity: "word" })
-
-/** Older messages being summed up, with how much of that is written. */
-function SummingUp({ view, sum, shortOfRam, children }: { view: NodeRecord; sum: SumNow; shortOfRam?: boolean; children?: ReactNode }) {
-  const written = useWords(view, sum.run ?? undefined)
-  const count = useMemo(() => [...wordsIn.segment(written ?? "")].filter((part) => part.isWordLike).length, [written])
-  return (
-    <p className="chat-note" data-summing>
-      Summing up the older messages{shortOfRam ? ", as there's too little free RAM for a longer conversation" : " to fit the model"}…{count > 0 && ` ${count} ${count === 1 ? "word" : "words"} so far.`}
-      {children}
-    </p>
-  )
-}
-
-/** A message in line, and what can be done with it. */
-function Waits({ name, message, first, onSend, onChange, onBack }: { name: string; message: MessageNow; first: boolean; onSend(): void; onChange(): void; onBack(): void }) {
-  return (
-    <li data-message={message.take} data-held={message.held || undefined}>
-      <Asked name={name} asked={message} />
-      <p className="chat-note">
-        {message.failure ? `Not sent: ${message.failure.message}` : message.held ? "Not sent" : first ? "Sent once this answer is done" : "Waiting"}
-        {message.held && <button type="button" className="tb canvas-control" onClick={onSend}>Send</button>}
-        <button type="button" className="iconb" aria-label="Change message" title="Change message" onClick={onChange}><Icon name="edit" /></button>
-        <button type="button" className="iconb" aria-label="Take message back" title="Take message back" onClick={onBack}><Icon name="close" /></button>
-      </p>
-    </li>
-  )
-}
-
-function Failed({ name, failure }: { name: string; failure: ErrorBody }) {
-  const said = formatRenderFailure(name, failure)
-  return (
-    <div className="chat-failed" role="alert">
-      <p>{failure.message}</p>
-      {said.remedy && <p className="muted">{said.remedy}</p>}
-    </div>
-  )
-}
+import { usePastedRanges } from "./usePastedRanges"
 
 /** A chat in Focus (cl-1462): the conversation, and under it what's said next. */
 export function ChatCard({ name, view, field, status }: { name: string; view: NodeRecord; field: ToolField; status: ReactNode }) {
@@ -233,11 +19,6 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   const entering = useSignal(store.focusEntering)
   const [settings, setSettings] = useState(false)
   const element = useRef<HTMLDivElement>(null)
-  const list = useRef<HTMLDivElement>(null)
-  const atEnd = useRef(true)
-  const top = useRef(0)
-  // The turn to bring into view, its answer changed for another.
-  const look = useRef<string | undefined>(undefined)
   // Counts what's done here: a long question being read whole to edit is let go once something else is.
   const doing = useRef(0)
   useEffect(() => () => void doing.current++, [name])
@@ -248,29 +29,8 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   const end = endOf(turns, chat)
   const { turns: said, cut } = useMemo(() => branch(turns, end), [turns, end])
   const line = useMemo(() => lineOf(view, turns, said), [view, turns, said])
-  const last = said.at(-1)
-  const live = last?.live ? last : undefined
-  const stopping = Boolean(live && suppressedTakesOf(view).has(live.id))
-  // Between two of its answers, Calcifer does what the last one calls for, or waits for a word on what it asks (cl-1486).
-  const work = view.asset?.work?.find((one) => said.some((turn) => turn.id === one.answer))
-  // Older messages summed up ahead of the next question, which needn't wait for that unless it wouldn't fit.
-  const sum = view.asset?.sums?.find((one) => one.answer && one.answer !== live?.summing?.answer && said.some((turn) => turn.id === one.answer))
-  const [ending, setEnding] = useState<string>()
-  const endWork = (answer: string) => {
-    setEnding(answer)
-    void store.stopWork(answer).finally(() => setEnding(undefined))
-  }
-
-  const writing = useWriting(view, live?.run)
-  // Its last word is out: what's left is to keep it, and that takes as long as a disk does.
-  const written = Boolean(writing && (settled(writing) || writing.text?.some((item) => item.ended)))
-  const now = streamedWords(writing)
-  // Stopped, its run says nothing more; what it said stays until its version lands with it.
-  const spoken = useRef<{ id?: string; words?: string }>({})
-  if (spoken.current.id !== live?.id) spoken.current = { id: live?.id }
-  if (now !== undefined) spoken.current.words = now
-  const words = spoken.current.words
-  const { thinking, warning } = useThinking(live?.id, live?.run)
+  const talk = useTalk(name, view, said)
+  const { last, live, work, sum, saying, stopping, words, thinking } = talk
 
   // What has landed is its version's from here.
   useEffect(() => {
@@ -289,24 +49,17 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     return typeof value === "string" ? value : ""
   }
   const typed = inComposer()
-  // What a person let it do waits for the files being saved: Stop takes it back.
-  const saying = view.ui.saying
   const busy = Boolean(live || (work ? !work.asks || saying === work.answer || !typed.trim() : saying))
   // What's said now goes on once all that is done: an answer, what it calls for, a yes on its way, and what's in line already.
   const inLine = moving(line)
   const behind = inLine.at(-1)?.take ?? live?.id ?? (work && !work.asks ? work.answer : undefined) ?? saying
   const ready = Boolean(typed.trim()) && !(editing?.turn && busy)
-  const stops = busy && !(live && written)
+  const stops = busy && !(live && talk.written)
 
   const focusComposer = () => element.current?.querySelector<HTMLElement>(".chat-composer [contenteditable]")?.focus({ preventScroll: true })
   // Hidden while it enters, it can't take the caret: once shown, it does.
   useEffect(() => { if (!entering) focusComposer() }, [entering, name])
-  useLayoutEffect(() => {
-    const held = list.current
-    if (look.current !== undefined) held?.querySelector(`[data-turn="${look.current}"]`)?.scrollIntoView({ block: "nearest" })
-    else if (held && atEnd.current) held.scrollTop = held.scrollHeight
-    look.current = undefined
-  }, [said, words, thinking, status, work, sum, line])
+  const { list, atEnd, look, onScroll } = useAtEnd([said, words, thinking, status, work, sum, line])
 
   // What was pasted is told by where it came from (cl-1745), never by comparing words: whatever a paste or a drop brings, but for what was cut,
   // copied or dragged in here, which is what it was.
@@ -363,13 +116,11 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     composeInstead(whole.text, { message: message.take }, pastedOf(whole))
   }
   /** Lets it go on from `answer`, where its work stopped. */
-  const goOn = (answer: string) => (
-    <button type="button" className="tb canvas-control" disabled={busy} onClick={() => {
-      doing.current++
-      atEnd.current = true
-      void store.sayToChat(name, { say: "go_on", answer, on: [] })
-    }}>{saying === answer ? "Waiting…" : "Go on"}</button>
-  )
+  const goOn = (answer: string) => {
+    doing.current++
+    atEnd.current = true
+    void store.sayToChat(name, { say: "go_on", answer, on: [] })
+  }
   const leaveEdit = () => {
     doing.current++
     if (editing) compose(editing.typed, editing.pasted ?? [])
@@ -402,13 +153,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
         role="log"
         aria-label="Conversation"
         tabIndex={0}
-        onScroll={(event) => {
-          const held = event.currentTarget
-          const left = held.scrollHeight - held.scrollTop - held.clientHeight
-          if (held.scrollTop < top.current && left > 1) atEnd.current = false
-          else if (left < 32) atEnd.current = true
-          top.current = held.scrollTop
-        }}
+        onScroll={onScroll}
       >
         {!said.length && <p className="chat-empty">Ask anything. Type &lt; to mention a picture or video from the canvas.</p>}
         {!said.length && turns.length > 0 && <button type="button" className="tb canvas-control" onClick={() => show({})}><Icon name="back" />Back to the last conversation</button>}
@@ -421,12 +166,8 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             look.current = other.id
             show({ end: newestFrom(turns, other.id) })
           }
-          const answer = turn === live ? words : turn.answer
-          const thought = turn === live ? thinking : store.thoughtOf(turn.id)
-          const own = turn.calls?.filter((call) => call.own) ?? []
           const before = turns.find((other) => other.id === turn.after)
           const theirs = turn.calls?.filter((call) => !call.own) ?? []
-          const working = work?.answer === turn.id ? work : undefined
           let question = index
           while (question > 0 && wentOn(said[question]!)) question--
           const goesOn = index + 1 < said.length && wentOn(said[index + 1]!)
@@ -435,33 +176,14 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
               {turn.summary && <Summary {...turn.summary} shortOfRam={before?.shortOfRam} />}
               {turn.asked?.returned?.length ? <Returns calls={before?.calls} returned={turn.asked.returned} /> : null}
               {turn.asked && (turn.asked.text.trim() || turn.asked.files?.length) ? <Asked name={name} asked={turn.asked} /> : null}
-              <div className="chat-answer">
-                {thought && <Aside line={turn === live && !answer ? "Thinking…" : "Thoughts"} text={thought} live={turn === live && !answer} />}
-                {answer && <Markdown text={answer} />}
-                {own.length > 0 && <Did calls={own} working={Boolean(working && !working.asks)} />}
-                {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} saying={saying === working.answer} changed={view.ui.asksAgain === working.asks.call} />}
+              <Answer talk={talk} said={said} index={index} before={before} busy={busy} onGoOn={goOn}>
                 {theirs.length > 0 && <Calls calls={theirs} onReturn={turn === last && answered(turn) && !work ? (returned) => {
                   doing.current++
                   atEnd.current = true
                   if (editing) leaveEdit()
                   store.ask(name, "", turn, undefined, returned)
                 } : undefined} />}
-                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <SummingUp view={view} sum={turn.summing} shortOfRam={before?.shortOfRam} /> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
-                {turn === live && warning && <p className="chat-note" role="status">{warning}</p>}
-                {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
-                {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
-                {turn.failure && <Failed name={name} failure={turn.failure} />}
-                {turn.cut && <p className="chat-note">{CUT[turn.cut]}{turn.cut === "stopped" && !turn.ended && turn === last && !work && wentOn(turn) && goOn(turn.after!)}</p>}
-                {sum?.answer === turn.id && (
-                  <SummingUp view={view} sum={sum} shortOfRam={turn.shortOfRam}>
-                    <button type="button" className="tb canvas-control" title="Stop summing up" disabled={ending === turn.id} onClick={() => endWork(turn.id)}><Icon name="stop" />Stop</button>
-                  </SummingUp>
-                )}
-                {turn === last && turn.unsummed && <p className="chat-note">Cozy couldn't sum up the older messages: {turn.unsummed}. It tries again when the conversation is longer.</p>}
-                {turn === last && turn.slow && !sum && <p className="chat-note">This conversation is long for this GPU, so answers can be slow.</p>}
-                {!goesOn && !working && turn !== live && <Changed question={said[question]!.id} />}
-                {turn.ended && !goesOn && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
-              </div>
+              </Answer>
               {turn !== live && (among.length > 1 || (turn === last ? !work : !goesOn)) && (
                 <div className="chat-actions">
                   {among.length > 1 && (
@@ -537,9 +259,9 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           />
           {(!stops || ready) && <button type="button" className="run chat-send" aria-label="Send" title={behind ? "Send once this is done (Enter)" : "Send (Enter)"} disabled={!ready} onClick={send}><Icon name="play" />Send</button>}
           {stops && (
-            <button type="button" className="run chat-send" aria-label="Stop" title="Stop" disabled={live ? stopping : ending === (work?.answer ?? saying)} onClick={() => {
+            <button type="button" className="run chat-send" aria-label="Stop" title="Stop" disabled={live ? stopping : talk.ending === (work?.answer ?? saying)} onClick={() => {
                 if (live) return store.stopAsking(name, live)
-                endWork(work?.answer ?? saying!)
+                talk.endWork(work?.answer ?? saying!)
               }}><Icon name="stop" />Stop</button>
           )}
         </div>

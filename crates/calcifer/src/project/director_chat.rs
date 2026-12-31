@@ -1435,6 +1435,7 @@ async fn execute_director_loop(
                                 does: "edit the video timeline of".to_owned(),
                                 name: live_name,
                                 kind: "video".to_owned(),
+                                ..Takes::default()
                             };
                             Ok(Asked::No.not_done(&takes, &[]))
                         } else {
@@ -1475,6 +1476,7 @@ async fn execute_director_loop(
                                                     does: "edit the video timeline of".to_owned(),
                                                     name: live_name.clone(),
                                                     kind: "video".to_owned(),
+                                                    ..Takes::default()
                                                 });
                                             }
                                             (live_name, takes)
@@ -1600,6 +1602,7 @@ async fn execute_director_loop(
                                                                     .to_owned(),
                                                                 name: name_now.clone(),
                                                                 kind: "video".to_owned(),
+                                                                ..Takes::default()
                                                             });
                                                         }
                                                         if let Some(ref lt) = live_takes

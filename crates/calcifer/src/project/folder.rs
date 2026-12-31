@@ -2252,7 +2252,7 @@ fn acting(id: usize) -> Option<Rc<Acting>> {
 
 /// One of a project's parts, as an act reads and writes it.
 macro_rules! part {
-    ($read:ident, $write:ident, $field:ident, $ty:ty) => {
+    ($read:ident, $write:ident, $field:ident, $ty:ty, $beside:literal) => {
         #[allow(dead_code)]
         fn $read<R>(&self, f: impl FnOnce(&$ty) -> R) -> Result<R, Error> {
             if let Some(act) = acting(self.id()) {
@@ -2264,11 +2264,11 @@ macro_rules! part {
         }
 
         fn $write<R>(&self, f: impl FnOnce(&mut $ty) -> Result<R, Error>) -> Result<R, Error> {
-            self.act(|| {
+            self.acted(|| {
                 let act = acting(self.id()).expect("in its act");
                 let mut held = act.$field.borrow_mut();
                 f(held.get_or_insert_with(|| (*act.base.$field).clone()))
-            })
+            }, true, $beside)
         }
     };
 }
@@ -2651,6 +2651,11 @@ impl Folder {
     /// What's held of `project.db`, read now if it wasn't or another connection wrote it, `files/` filled in again if it moved. It
     /// waits on no writer and no disk: a commit holds this only to swap in what it wrote (cl-837, cl-1906).
     fn held(&self) -> Result<UsedGuard<'_, Option<Held>>, Error> {
+        self.held_from(None)
+    }
+
+    /// `held`, read from its `document` if it was from rows that another build wrote.
+    fn held_from(&self, document: Option<&Arc<super::crdt::Document>>) -> Result<UsedGuard<'_, Option<Held>>, Error> {
         if !self.db().is_file() { return Err(Self::not_a_project(&self.dir)); }
         let mut held = self.shared.held.lock();
         let mut reading = self.shared.reading.lock();
@@ -2662,8 +2667,8 @@ impl Folder {
                 none.insert(conn)
             }
         };
-        if held.as_ref().is_none_or(|held| !held.committing && db::data_version(conn) != held.seen) {
-            let (seen, mut stored) = db::read(conn, &self.db())?;
+        if held.as_ref().is_none_or(|held| !held.committing && (document.is_some() && held.stored.borrowed || db::data_version(conn) != held.seen)) {
+            let (seen, mut stored) = db::read(conn, &self.db(), document)?;
             // At the heads it was at, its document is the one already decoded: only its log was folded in, or a row beside it written.
             if stored.crdt.is_none() {
                 stored.crdt = held.as_ref().and_then(|held| held.stored.crdt.clone()).filter(|doc| same_heads(&doc.heads(), &stored.heads));
@@ -2725,34 +2730,40 @@ impl Folder {
     /// `change` as one transaction: every write it makes to this project, its history entry and its request's key commit together, or
     /// nothing does. Inside another act of this project, it is part of that one.
     pub(crate) fn act<R>(&self, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
-        self.acted(change, true)
+        self.acted(change, true, false)
     }
 
-    /// `act`, waiting for the disk only if `synced`.
-    fn acted<R>(&self, change: impl FnOnce() -> Result<R, Error>, synced: bool) -> Result<R, Error> {
+    /// `act` that changes only what's beside the document, as the walk: it never reads that, which takes seconds in a large project.
+    pub(super) fn act_beside<R>(&self, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+        self.acted(change, true, true)
+    }
+
+    /// `act`, or `act_beside`, waiting for the disk only if `synced`.
+    fn acted<R>(&self, change: impl FnOnce() -> Result<R, Error>, synced: bool, beside: bool) -> Result<R, Error> {
         let id = self.id();
         if acting(id).is_some() {
             return change();
         }
         // Only this is compiled anew for each `change`: there are hundreds, and all else an act does is the same for each.
         let (mut change, mut answer) = (Some(change), None);
-        self.act_outer(id, &mut || Ok(answer = Some(change.take().expect("called once")()?)), synced)?;
+        self.act_outer(id, &mut || Ok(answer = Some(change.take().expect("called once")()?)), synced, beside)?;
         Ok(answer.expect("an act that didn't fail has its answer"))
     }
 
-    fn act_outer(&self, id: usize, change: &mut dyn FnMut() -> Result<(), Error>, synced: bool) -> Result<(), Error> {
-        crate::store::blocking(|| self.act_in_turn(id, change, synced))
+    fn act_outer(&self, id: usize, change: &mut dyn FnMut() -> Result<(), Error>, synced: bool, beside: bool) -> Result<(), Error> {
+        crate::store::blocking(|| self.act_in_turn(id, change, synced, beside))
     }
 
-    fn act_in_turn(&self, id: usize, change: &mut dyn FnMut() -> Result<(), Error>, synced: bool) -> Result<(), Error> {
-        let asked = Instant::now();
-        let mut turn = self.writer_turn()?;
-        let (began, wait_ms) = (Instant::now(), ms(asked));
-        let (base, files, seen) = {
+    fn act_in_turn(&self, id: usize, change: &mut dyn FnMut() -> Result<(), Error>, synced: bool, beside: bool) -> Result<(), Error> {
+        let (asked, mut turn, (base, files, seen)) = loop {
+            // What it writes begins from what this build reads in the document, read before its turn: nobody waits for that behind it.
+            if !beside && self.held()?.as_ref().expect("held").stored.borrowed { self.loaded()?; }
+            let (asked, turn) = (Instant::now(), self.writer_turn()?);
             let held = self.held()?;
-            let held = held.as_ref().expect("held");
-            (held.stored.clone(), held.files.clone(), held.seen)
+            let now = held.as_ref().expect("held");
+            if beside || !now.stored.borrowed { break (asked, turn, (now.stored.clone(), now.files.clone(), now.seen)); }
         };
+        let (began, wait_ms) = (Instant::now(), ms(asked));
         let act = Rc::new(Acting {
             id,
             base,
@@ -2805,6 +2816,9 @@ impl Folder {
         if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.director_turns.is_empty() && extra.director_turns_gone.is_empty() && extra.director_turn_ids_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
             return Ok(());
         }
+        if act.base.borrowed && db::documented(&act.base, &mut after, &extra) {
+            return Err(Error::internal("project_beside", "Cozy made a mistake of its own, so this change isn't saved."));
+        }
         // A document decoded in it, or by its history since, at the heads it began from: the commit needn't decode it again.
         if act.base.crdt.is_none() {
             act.base.crdt = act.document.take().or_else(|| self.decoded(&act.base.heads));
@@ -2826,7 +2840,11 @@ impl Folder {
             after.seq = seq.unwrap_or(act.base.seq);
             let shown = seq.is_none() && changed[2] && after.lock.files != act.base.lock.files;
             held.shown += u64::from(shown);
-            held.stored = after;
+            match act.base.borrowed && !held.stored.borrowed && same_heads(&held.stored.heads, &after.heads) {
+                // Read from the document since this act beside it began: that stays, with what this one changed.
+                true => (held.stored.walk, held.stored.measured, held.stored.seq) = (after.walk, after.measured, after.seq),
+                false => held.stored = after,
+            }
             held.files = files;
             self.onward(held.stored.seq);
             // What it began from was all there was, and nothing read again since: this commit is the only change. Else the next read
@@ -2863,11 +2881,11 @@ impl Folder {
         saved.map_err(|why| disk_failed(&why))
     }
 
-    part!(reading_written, writing_written, written, Written);
-    part!(reading_canvas, writing_canvas, canvas, BTreeMap<String, CardRow>);
-    part!(reading_bare_lock, writing_bare_lock, lock, Lock);
-    part!(reading_walk, writing_walk, walk, WalkFile);
-    part!(reading_measured, writing_measured, measured, BTreeMap<String, Measured>);
+    part!(reading_written, writing_written, written, Written, false);
+    part!(reading_canvas, writing_canvas, canvas, BTreeMap<String, CardRow>, false);
+    part!(reading_bare_lock, writing_bare_lock, lock, Lock, false);
+    part!(reading_walk, writing_walk, walk, WalkFile, true);
+    part!(reading_measured, writing_measured, measured, BTreeMap<String, Measured>, true);
 
     /// What a write of this act says in its history, kept for the act's end.
     pub(super) fn made(&self, made: impl FnOnce() -> Made) {
@@ -3118,22 +3136,25 @@ impl Folder {
     }
 
     /// Its document as what's held stands, decoded now if nothing has since it was read: its rows serve every read, so only a write, a
-    /// merge or history waits on this, and no reader waits on it.
+    /// merge or history waits on this. A reader waits for none of the decoding, only while a project read from another build's rows is made of it.
     fn loaded(&self) -> Result<Arc<super::crdt::Document>, Error> {
         for _ in 0..3 {
-            let heads = {
+            let (heads, doc) = {
                 let held = self.held()?;
-                let held = held.as_ref().expect("held");
-                if let Some(doc) = &held.stored.crdt {
+                let stored = &held.as_ref().expect("held").stored;
+                if let Some(doc) = stored.crdt.as_ref().filter(|_| !stored.borrowed) {
                     return Ok(doc.clone());
                 }
-                held.stored.heads.clone()
+                (stored.heads.clone(), stored.crdt.clone())
             };
-            let doc = Arc::new(db::document(&db::connect(&self.db(), true)?, &self.db())?);
+            let doc = match doc {
+                Some(doc) => doc,
+                None => Arc::new(db::document_in(&self.db())?),
+            };
             if !same_heads(&doc.heads(), &heads) {
                 continue;
             }
-            let mut held = self.held()?;
+            let mut held = self.held_from(Some(&doc))?;
             let held = held.as_mut().expect("held");
             if same_heads(&held.stored.heads, &heads) {
                 if held.stored.crdt.is_none() {
@@ -3150,7 +3171,7 @@ impl Folder {
         if let Some(doc) = act.base.crdt.clone().or_else(|| act.document.borrow().clone()).or_else(|| self.decoded(&act.base.heads)) {
             return Ok(doc);
         }
-        let doc = Arc::new(db::document(&db::connect(&self.db(), true)?, &self.db())?);
+        let doc = Arc::new(db::document_in(&self.db())?);
         if !same_heads(&doc.heads(), &act.base.heads) {
             return Err(Error::new(Kind::Conflict, "project_changed", "The project changed while this edit was being made. Reload it and try again."));
         }
@@ -3565,7 +3586,7 @@ impl Folder {
 
     /// Its person has seen that some of the walk couldn't be read: `seen` of it goes, and no file.
     pub(crate) fn dismiss_unread(&self, seen: &[Value]) -> Result<(), Error> {
-        self.act(|| {
+        self.act_beside(|| {
             let mut idle = false;
             self.update_walk(|walk| {
                 walk.unread.retain(|piece| !seen.contains(piece));
@@ -3581,12 +3602,12 @@ impl Folder {
     /// `act`, waiting for no disk: seen at once, it outlives this process, and the next write that waits takes it along. For what the
     /// walk does again if the power goes first.
     pub(super) fn soon<R>(&self, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
-        self.acted(change, false)
+        self.acted(change, false, false)
     }
 
     /// `update_walk` around the recording of a run in this same `project.db`, whose own sync keeps this commit too, before the run.
     pub(crate) fn note_walk(&self, change: impl FnOnce(&mut WalkFile)) -> Result<(), Error> {
-        self.soon(|| self.update_walk(change))
+        self.acted(|| self.update_walk(change), false, true)
     }
 
     /// Who may go on with this project's walk: this project, under this Calcifer. None where no Calcifer runs, which judges nothing.
@@ -3921,7 +3942,7 @@ impl Folder {
                             }
                         }),
                     }
-                }, false),
+                }, false, false),
             };
             (at, old.into_inner(), listed.err())
         };
@@ -4934,7 +4955,7 @@ mod audit_tests {
             rusqlite::params!["sha256:../../.ssh/id_rsa", r#"{"ext":".txt"}"#],
         )
         .unwrap();
-        assert!(db::read(&conn, &db_path).unwrap().1.lock.files.is_empty());
+        assert!(db::read(&conn, &db_path, None).unwrap().1.lock.files.is_empty());
 
         // Replace with a valid sha256 but crafted traversal ext.
         conn.execute("DELETE FROM lock_files", []).unwrap();
@@ -4944,7 +4965,7 @@ mod audit_tests {
             rusqlite::params![valid_sha, r#"{"ext":"/../../secret"}"#],
         )
         .unwrap();
-        assert_eq!(db::read(&conn, &db_path).unwrap().1.lock.files[&valid_sha].ext, "");
+        assert_eq!(db::read(&conn, &db_path, None).unwrap().1.lock.files[&valid_sha].ext, "");
     }
 
     #[cfg(unix)]

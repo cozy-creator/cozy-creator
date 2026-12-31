@@ -3106,6 +3106,9 @@ pub struct Settings {
     /// Global prompt enhancement mode (`"qwen4"`, `"official"`, or `"off"`).
     #[serde(default)]
     pub prompt_enhancer: String,
+    /// The model that answers in every project's one conversation (`"qwen4"`).
+    #[serde(default)]
+    pub assistant: String,
     /// Full list of effective configuration keys known to this build (`cozy config`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<ConfigEntry>,

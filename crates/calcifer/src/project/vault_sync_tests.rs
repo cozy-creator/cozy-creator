@@ -521,6 +521,24 @@ fn scan_local_media_accepts_valid_cas_and_skips_symlinks_and_corrupt_zero_byte_f
     assert_eq!(found.get(&valid_sha).map(String::as_str), Some("png"));
 }
 
+/// A file that can't be looked at isn't left out in silence: the backup would lack it and be called done.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_looked_at_stops_the_scan() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = tempfile::tempdir().unwrap();
+    assert!(super::scan_local_media(temp.path()).unwrap().is_empty(), "a project may have no files yet");
+    let files = temp.path().join(folder::FILES);
+    fs::create_dir(&files).unwrap();
+    let sha = write_media(temp.path(), "png", b"bytes");
+    // Its files can be listed, and none of them looked at.
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o600)).unwrap();
+    let scanned = super::scan_local_media(temp.path());
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(scanned.unwrap_err().code, "vault_sync_io");
+    assert!(super::scan_local_media(temp.path()).unwrap().contains_key(&sha));
+}
+
 #[path = "vault_sync_regressions.rs"]
 mod regressions;
 pub(super) use regressions::{Step, checkpoint};

@@ -5,13 +5,14 @@
 //! - Each scope lives in an isolated `0o700` directory under `<engine_root>/vault-scopes/<sha256(scope)>`:
 //!   - `keybag.json` (`0o600`): `WorkerKeybag` v2 (`{ version: 2, scope_id, key_check_mac }`) —
 //!     ZERO key bytes and ZERO wrapped slots ever touch worker disk.
-//!   - `journal.czvb1` (`0o600`): `CZVB1`-encrypted serialized in-memory SQLite journal. Zero
-//!     plaintext `.sqlite3`, `-wal`, or `-shm` files ever touch disk.
+//!   - `journal.sealed` (`0o600`): the serialized in-memory SQLite journal, `CZVB1`-encrypted behind 16
+//!     random bytes: each writing of the journal is sealed under a name of its own. Zero plaintext
+//!     `.sqlite3`, `-wal`, or `-shm` files ever touch disk.
 //!   - `sealed/` (`0o700`): `CZVB1`-encrypted objects with HMAC-SHA256 filenames (`hmac_blob_name`).
 //!   - `results/` (`0o700`): `CZVB1`-encrypted run result files with HMAC-SHA256 filenames.
 //!   - `partials/` (`0o700`): `CZVB1`-encrypted ranged upload segments with random directory names.
 //!
-//! Locking a scope flushes `journal.czvb1`, drops the in-memory SQLite `Connection`, clears
+//! Locking a scope flushes `journal.sealed`, drops the in-memory SQLite `Connection`, clears
 //! `authorized_actors`, and drops `UnlockedScope` (zeroizing `K_scope` in RAM). On engine restart,
 //! every scope with an existing `keybag.json` starts locked until unlocked via
 //! `POST /v1/vault-scopes/{scope}/unlock` by an authorized client supplying `K_scope_worker_W`.
@@ -52,17 +53,21 @@ const JOURNAL_AAD_DOMAIN: &[u8] = b"cozy-engine-journal/1\0";
 const OBJECT_AAD_DOMAIN: &[u8] = b"cozy-engine-obj/1\0";
 const RESULT_AAD_DOMAIN: &[u8] = b"cozy-engine-res/1\0";
 const PARTIAL_AAD_DOMAIN: &[u8] = b"cozy-engine-part/1\0";
+const PACKAGE_AAD_DOMAIN: &[u8] = b"cozy-engine-pkg/1\0";
 
 const SUB_JOURNAL: &str = "journal";
 const SUB_OBJECTS: &str = "objects";
 const SUB_RESULTS: &str = "results";
 const SUB_PARTIALS: &str = "partials";
+const SUB_PACKAGES: &str = "packages";
 
 const KEYBAG_FILE: &str = "keybag.json";
-const JOURNAL_FILE: &str = "journal.czvb1";
+const JOURNAL_FILE: &str = "journal.sealed";
 /// Coalescing window for routine non-terminal sealed journal writes (progress/logs/products)
-/// before the background flusher seals and fsyncs `journal.czvb1`.
+/// before the background flusher seals and fsyncs `journal.sealed`.
 const JOURNAL_COALESCE_INTERVAL: Duration = Duration::from_secs(2);
+/// What stands in front of a journal file, and is part of the name it's sealed under.
+const JOURNAL_NAME_BYTES: usize = 16;
 
 /// Global registry of the active standalone engine's sealed vault manager so `supervise::leave`
 /// flushes and zeroizes RAM keys without wiping persistent ciphertext on normal restart.
@@ -358,6 +363,11 @@ fn derive_subkey(master: &[u8; 32], scope_id: &str, subscope: &str) -> io::Resul
     Ok(BlobKey::from_bytes(*out))
 }
 
+/// The name a writing of the journal is sealed under.
+fn journal_name(own: &[u8; JOURNAL_NAME_BYTES]) -> String {
+    format!("{SUB_JOURNAL}:{}", tensorfs::sha256::hex(own))
+}
+
 fn vault_io_error(err: project_vault::Error) -> io::Error {
     match err {
         project_vault::Error::Io(io_err) => io_err,
@@ -439,9 +449,13 @@ pub(crate) struct UnlockedScope {
     pub partials_dir: PathBuf,
     key: BlobKey,
     closing: AtomicBool,
-    /// Serializes disk writes of `journal.czvb1` without holding `journal` across encryption/fsync.
+    /// Serializes disk writes of `journal.sealed` without holding `journal` across encryption/fsync.
     flush_lock: Mutex<()>,
+    /// Held while something is written to `packages/`, or cleared from it.
+    packages_lock: Mutex<()>,
     journal: Mutex<JournalState>,
+    /// `journal`'s id, which no other has.
+    workspace: String,
     /// `journal`'s own.
     pub(crate) records: Arc<crate::run_table::Records>,
     flush_wake: Option<Arc<FlushWake>>,
@@ -461,10 +475,13 @@ impl UnlockedScope {
             create_private_dir(sub)?;
         }
         let journal_path = dir.join(JOURNAL_FILE);
-        let existed = journal_path.is_file();
+        // One that can't be read is an error: only where there's none is a new one written.
+        let existed = journal_path.try_exists()?;
         let mut journal = if existed {
             let jkey = derive_subkey(key.as_bytes(), &scope_id, SUB_JOURNAL)?;
-            let file = File::open(&journal_path)?;
+            let mut file = File::open(&journal_path)?;
+            let mut own = [0u8; JOURNAL_NAME_BYTES];
+            file.read_exact(&mut own)?;
             let mut plaintext = Zeroizing::new(Vec::new());
             open_stream(
                 &jkey,
@@ -472,7 +489,7 @@ impl UnlockedScope {
                     domain: JOURNAL_AAD_DOMAIN,
                     scope: &scope_id,
                     generation: 1,
-                    blob_id: SUB_JOURNAL,
+                    blob_id: &journal_name(&own),
                 },
                 file,
                 &mut *plaintext,
@@ -493,7 +510,9 @@ impl UnlockedScope {
             key,
             closing: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
+            packages_lock: Mutex::new(()),
             records: journal.records(),
+            workspace: journal.workspace_id().to_owned(),
             journal: Mutex::new(JournalState {
                 journal,
                 dirty: !existed,
@@ -573,9 +592,14 @@ impl UnlockedScope {
         self.sealed_dir.join(name)
     }
 
+    /// The name result `(run_id, index)` is sealed under. A run's id counts within its journal alone, so the journal's own is in it.
+    fn result_name(&self, run_id: &str, index: usize) -> String {
+        format!("{}:{run_id}:{index}", self.workspace)
+    }
+
     /// HMAC-SHA256 filename on disk for result artifact `(run_id, index)`.
     pub(crate) fn result_filename(&self, run_id: &str, index: usize) -> String {
-        hmac_blob_name(self.key.as_bytes(), &format!("res:{run_id}:{index}"))
+        hmac_blob_name(self.key.as_bytes(), &format!("res:{}", self.result_name(run_id, index)))
     }
 
     pub(crate) fn result_path(&self, rel_path: &str) -> PathBuf {
@@ -594,7 +618,7 @@ impl UnlockedScope {
         let _ = fs::remove_file(self.object_path(sha256));
     }
 
-    /// Atomically seals `serialized` SQLite bytes to `<scope_dir>/journal.czvb1` (`0o600`) with
+    /// Atomically seals `serialized` SQLite bytes to `<scope_dir>/journal.sealed` (`0o600`) with
     /// `sync_all()` + atomic rename. Caller must hold `self.flush_lock`.
     fn write_serialized_journal(&self, serialized: Zeroizing<Vec<u8>>) -> io::Result<()> {
         let jkey = self.subkey(SUB_JOURNAL)?;
@@ -603,13 +627,16 @@ impl UnlockedScope {
             .join(format!(".journal.tmp-{}", &crate::uuid::simple()[..16]));
         let write_res = (|| -> io::Result<()> {
             let mut file = create_private_file(&tmp)?;
+            let mut own = [0u8; JOURNAL_NAME_BYTES];
+            getrandom::fill(&mut own).map_err(io::Error::other)?;
+            file.write_all(&own)?;
             seal_stream(
                 &jkey,
                 BlobAadContext {
                     domain: JOURNAL_AAD_DOMAIN,
                     scope: &self.scope_id,
                     generation: 1,
-                    blob_id: SUB_JOURNAL,
+                    blob_id: &journal_name(&own),
                 },
                 Cursor::new(&*serialized),
                 &mut file,
@@ -630,7 +657,7 @@ impl UnlockedScope {
         Ok(())
     }
 
-    /// Ensures every journal mutation up to `target_gen` is sealed and fsynced to `journal.czvb1`.
+    /// Ensures every journal mutation up to `target_gen` is sealed and fsynced to `journal.sealed`.
     /// Snapshots SQLite briefly under `self.journal`, then performs AEAD encryption, `sync_all`,
     /// and atomic rename under `self.flush_lock` without blocking concurrent readers/writers.
     pub(crate) fn flush_at_least(&self, target_gen: u64) -> io::Result<()> {
@@ -660,7 +687,7 @@ impl UnlockedScope {
         Ok(())
     }
 
-    /// Flushes `journal.czvb1` if any coalesced writes are pending; no-op when clean or closing.
+    /// Flushes `journal.sealed` if any coalesced writes are pending; no-op when clean or closing.
     pub(crate) fn flush_if_dirty(&self) -> io::Result<()> {
         let _flush = self.flush_lock.lock().unwrap();
         let (serialized, snapshot_gen) = {
@@ -915,7 +942,7 @@ impl UnlockedScope {
             .results_dir
             .join(format!(".pending-{}", &crate::uuid::simple()[..16]));
         let file = create_private_file(&tmp)?;
-        let blob_id = format!("{run_id}:{index}");
+        let blob_id = self.result_name(run_id, index);
         let mut enc = ChunkedEncryptingWriter::new(
             &key,
             BlobAadContext {
@@ -968,6 +995,72 @@ impl UnlockedScope {
         Ok((digest, plaintext_len, format!("results/{filename}")))
     }
 
+    /// Where the installation `identity` is kept, and its name there.
+    fn package_path(&self, identity: &str) -> (PathBuf, String) {
+        let name = hmac_blob_name(self.key.as_bytes(), &format!("pkg:{identity}"));
+        (self.dir.join(SUB_PACKAGES).join(&name), name)
+    }
+
+    fn package_context<'a>(&'a self, name: &'a str) -> BlobAadContext<'a> {
+        BlobAadContext { domain: PACKAGE_AAD_DOMAIN, scope: &self.scope_id, generation: 1, blob_id: name }
+    }
+
+    /// Keeps the installation `identity`, its `files` by name, for the next start of a machine whose installations lie in memory.
+    pub(crate) fn keep_package(&self, identity: &str, files: &[(String, Vec<u8>)]) -> io::Result<()> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let (path, name) = self.package_path(identity);
+        let _writing = self.packages_lock.lock().unwrap();
+        // One that doesn't open is written again.
+        if self.kept_package(identity).is_ok_and(|kept| kept.is_some()) {
+            return Ok(());
+        }
+        let folder = self.dir.join(SUB_PACKAGES);
+        create_private_dir(&folder)?;
+        let files: Vec<(&str, String)> = files.iter().map(|(name, bytes)| (name.as_str(), STANDARD.encode(bytes))).collect();
+        let plain = Zeroizing::new(serde_json::to_vec(&(identity, files))?);
+        let part = folder.join(format!(".pending-{}", &crate::uuid::simple()[..16]));
+        let written = (|| {
+            let mut file = create_private_file(&part)?;
+            seal_stream(&self.subkey(SUB_PACKAGES)?, self.package_context(&name), Cursor::new(&*plain), &mut file).map_err(vault_io_error)?;
+            file.sync_all()?;
+            fs::rename(&part, &path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&part);
+        }
+        written.and_then(|()| Ok(platform::durable::sync_dir(&folder)?))
+    }
+
+    /// The files of the installation `identity` as `keep_package` was given them. None: it isn't kept.
+    pub(crate) fn kept_package(&self, identity: &str) -> io::Result<Option<Vec<(String, Vec<u8>)>>> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let (path, name) = self.package_path(identity);
+        let file = match File::open(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            file => file?,
+        };
+        let mut plain = Zeroizing::new(Vec::new());
+        open_stream(&self.subkey(SUB_PACKAGES)?, self.package_context(&name), file, &mut *plain).map_err(vault_io_error)?;
+        let (_, files): (String, Vec<(String, String)>) = serde_json::from_slice(&plain)?;
+        files.into_iter().map(|(name, bytes)| Ok((name, STANDARD.decode(bytes).map_err(io::Error::other)?))).collect::<io::Result<_>>().map(Some)
+    }
+
+    /// Deletes what's kept of installations that `named` doesn't name, and what a write that broke off left. `named` is asked after the look
+    /// at what's here, so one that's installed meanwhile stays.
+    pub(crate) fn keep_only_packages(&self, named: impl FnOnce() -> io::Result<std::collections::HashSet<String>>) -> io::Result<std::collections::HashSet<String>> {
+        let _writing = self.packages_lock.lock().unwrap();
+        let there: Vec<PathBuf> = match fs::read_dir(self.dir.join(SUB_PACKAGES)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => vec![],
+            entries => entries?.map(|entry| Ok(entry?.path())).collect::<io::Result<_>>()?,
+        };
+        let named = named()?;
+        let kept: std::collections::HashSet<PathBuf> = named.iter().map(|identity| self.package_path(identity).0).collect();
+        for path in there.iter().filter(|path| !kept.contains(*path)) {
+            let _ = fs::remove_file(path);
+        }
+        Ok(named)
+    }
+
     /// Opens an encrypted result artifact file as an O(1)-seekable `Part::Encrypted`.
     pub(crate) fn open_result_part(
         &self,
@@ -977,7 +1070,7 @@ impl UnlockedScope {
         expected_len: u64,
     ) -> io::Result<Part> {
         let key = self.subkey(SUB_RESULTS)?;
-        let blob_id = format!("{run_id}:{index}");
+        let blob_id = self.result_name(run_id, index);
         let reader = DecryptingFileReader::open(
             file,
             &key,
@@ -2008,7 +2101,7 @@ impl SealedVaultManager {
                     let dir = self.vault_root.join(scope_dir_hash(scope_id));
                     create_private_dir(&dir).map_err(UnlockError::Io)?;
                     let bag_path = dir.join(KEYBAG_FILE);
-                    let keybag = if bag_path.is_file() {
+                    let keybag = if bag_path.try_exists().map_err(UnlockError::Io)? {
                         WorkerKeybag::load(&bag_path)
                             .map_err(|e| UnlockError::Io(vault_io_error(e)))?
                     } else {
@@ -2102,7 +2195,7 @@ impl SealedVaultManager {
         self.lock_if_unused(scope_id)
     }
 
-    /// Locks `scope_id` if nobody uses it any more: marks the scope closing so holders fail closed, flushes `journal.czvb1`,
+    /// Locks `scope_id` if nobody uses it any more: marks the scope closing so holders fail closed, flushes `journal.sealed`,
     /// drops the in-memory SQLite `Connection` and zeroizes `K_scope`. Answers whether it's locked.
     pub(crate) fn lock_if_unused(&self, scope_id: &str) -> Result<bool, LockError> {
         let entry = self.entry(scope_id)?;
@@ -2137,7 +2230,7 @@ impl SealedVaultManager {
         Ok(true)
     }
 
-    /// Gracefully flushes all unlocked scopes to `journal.czvb1` and drops/zeroizes every RAM
+    /// Gracefully flushes all unlocked scopes to `journal.sealed` and drops/zeroizes every RAM
     /// key and SQLite connection while PRESERVING encrypted ciphertext + `keybag.json` on disk
     /// for restart recovery.
     pub(crate) fn flush_and_lock_all(&self) {
@@ -2202,8 +2295,13 @@ impl SealedVaultManager {
     }
 
     /// True rental teardown: immediately drops and zeroizes every key in RAM, THEN deletes
-    /// `<engine_root>/vault-scopes/` and `<engine_root>/scratch-ephemeral/` from disk.
+    /// `<engine_root>/vault-scopes/` and `<engine_root>/scratch-ephemeral/` from disk. On a machine that keeps projects they're only closed:
+    /// whatever ends it, what they have here is theirs.
     pub(crate) fn wipe_all(&self) {
+        if self.keeps() {
+            self.flush_and_lock_all();
+            return self.clear_memory();
+        }
         self.flush_wake.shutdown();
         let entries: Vec<Arc<ScopeEntry>> = {
             let mut scopes = self
@@ -2276,7 +2374,7 @@ pub(crate) fn flush_and_lock_active() {
 
 /// Removes only stale temporary upload/journal fragments (`.tmp-*`, `.journal.tmp-*`, `.pending-*`,
 /// `.partial-*`) inside a persisted scope directory without touching `keybag.json`,
-/// `journal.czvb1`, `sealed/` objects, or `results/` artifacts.
+/// `journal.sealed`, `sealed/` objects, or `results/` artifacts.
 fn cleanup_stale_tmp_fragments(scope_dir: &Path) {
     if let Ok(entries) = fs::read_dir(scope_dir) {
         for entry in entries.flatten() {
@@ -2418,7 +2516,7 @@ mod tests {
                 })
                 .unwrap();
             scope.flush_at_least(due).unwrap();
-        } // Drop flushes journal.czvb1 and zeroizes RAM keys while preserving ciphertext on disk!
+        } // Drop flushes journal.sealed and zeroizes RAM keys while preserving ciphertext on disk!
 
         // Full disk audit: zero plaintext prompt/input/output bytes, zero raw sha256 filenames,
         // zero plaintext SQLite/WAL/SHM files, zero key bytes!
@@ -2473,8 +2571,110 @@ mod tests {
                 Ok((run, saved))
             })
             .unwrap();
-        assert!(has_run, "persisted run record must survive restart in journal.czvb1");
-        assert!(is_saved, "saved output mark must survive restart in journal.czvb1");
+        assert!(has_run, "persisted run record must survive restart in journal.sealed");
+        assert!(is_saved, "saved output mark must survive restart in journal.sealed");
+    }
+
+    /// Each writing of the journal is sealed under a name of its own and opens only whole. What's refused stays as it is.
+    #[test]
+    fn each_writing_of_the_journal_opens_only_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let (scope_id, key) = ("scratch:0123456789abcdef", [0x55u8; 32]);
+        let open = || SealedVaultManager::open(dir.path(), false, no_swap).unwrap();
+        let manager = open();
+        manager.unlock_scope(scope_id, key, "actor").unwrap();
+        let scope = manager.unlocked_scope(scope_id).unwrap();
+        let path = scope.dir.join(JOURNAL_FILE);
+        let written = |change: &dyn Fn(&mut Journal) -> io::Result<()>| {
+            let ((), due) = scope.with_journal_unflushed(|journal| change(journal)).unwrap();
+            scope.flush_at_least(due).unwrap();
+            fs::read(&path).unwrap()
+        };
+        let spec = "x".repeat(3 * BLOB_CHUNK_BYTES);
+        let first = written(&|journal| {
+            let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:run-1", invocation: Default::default(), objects: &[], spec: spec.as_bytes() };
+            journal.accept_runs("actor", vec![accepting]).map(drop)
+        });
+        let second = written(&|journal| journal.mark_outputs_saved("actor", &[("ab".repeat(32), "run-1".into(), "image".into())], 1).map(drop));
+        let (same, _) = scope.with_journal_unflushed(|journal| Ok(Zeroizing::new(journal.serialize_db()?.to_vec()))).unwrap();
+        scope.write_serialized_journal(same).unwrap();
+        let again = fs::read(&path).unwrap();
+        assert!(again.len() == second.len() && again[..JOURNAL_NAME_BYTES] != second[..JOURNAL_NAME_BYTES]);
+        drop(scope);
+        drop(manager);
+
+        let front = first.windows(BLOB_MAGIC.len()).position(|at| at == BLOB_MAGIC).unwrap();
+        let frame = front + project_vault::blob::HEADER_BYTES as usize + project_vault::blob::FULL_FRAME_BYTES as usize;
+        assert!(first.len() == second.len() && first[..frame] != second[..frame] && first.len() > 2 * frame);
+        let opens = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            let opened = open().unlock_scope(scope_id, key, "actor").map(drop);
+            assert!(opened.is_ok() || fs::read(&path).unwrap() == bytes);
+            opened
+        };
+        let not_whole = [
+            [&first[..frame], &second[frame..]].concat(),
+            [&second[..frame], &first[frame..]].concat(),
+            [&second[..frame], &again[frame..]].concat(),
+            first[..frame].to_vec(),
+            first[..first.len() - 9].to_vec(),
+            first[..7].to_vec(),
+            vec![],
+        ];
+        for (n, bytes) in not_whole.iter().enumerate() {
+            assert!(matches!(opens(bytes), Err(UnlockError::Io(_))), "{n}");
+        }
+        for whole in [&first, &second, &again] { opens(whole).unwrap(); }
+    }
+
+    /// Runs are counted anew in each journal, and no result takes the place of one of another journal.
+    #[test]
+    fn results_of_two_journals_lie_side_by_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let (scope_id, key) = ("scratch:0123456789abcdef", [0x55u8; 32]);
+        let made = |bytes: &[u8]| {
+            let manager = SealedVaultManager::open(dir.path(), false, no_swap).unwrap();
+            manager.unlock_scope(scope_id, key, "actor").unwrap();
+            let scope = manager.unlocked_scope(scope_id).unwrap();
+            let (_, _, at) = scope.seal_result_stream("1", 0, Cursor::new(bytes), true).unwrap();
+            let file = || File::open(scope.result_path(&at)).unwrap();
+            let mut read = vec![];
+            scope.open_result_part(file(), "1", 0, bytes.len() as u64).unwrap().read_to_end(&mut read).unwrap();
+            assert_eq!(read, bytes);
+            (scope.result_path(&at), scope.dir.join(JOURNAL_FILE))
+        };
+        let (first, journal) = made(b"the first film");
+        assert_eq!(made(b"the first film").0, first, "the same journal, the same place");
+        let kept = fs::read(&first).unwrap();
+        fs::remove_file(journal).unwrap();
+        let (second, _) = made(b"another's film");
+        assert!(second != first && fs::read(&first).unwrap() == kept);
+    }
+
+    /// A key file or a journal that can't be read is no reason for a new one in its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_scope_whose_files_cannot_be_read_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("engine");
+        let (secret, worker_spki) = ([0x51u8; 32], [0x34u8; 32]);
+        let scope_id = scratch_scope_id(&secret, &worker_spki).unwrap();
+        let key = scratch_vault_key(&secret, &scope_id, &worker_spki).unwrap();
+        let unlock = || {
+            let manager = SealedVaultManager::open(&root, false, no_swap).unwrap();
+            manager.unlock_scope(&scope_id, *key.as_bytes(), "actor").map(drop)
+        };
+        assert!(unlock().is_ok());
+        let scope = root.join("vault-scopes").join(scope_dir_hash(&scope_id));
+        for name in [KEYBAG_FILE, JOURNAL_FILE] {
+            let (file, kept) = (scope.join(name), dir.path().join(name));
+            fs::rename(&file, &kept).unwrap();
+            std::os::unix::fs::symlink(&file, &file).unwrap();
+            assert!(unlock().is_err(), "{name}");
+            assert!(fs::symlink_metadata(&file).unwrap().is_symlink(), "{name} was replaced");
+            fs::rename(&kept, &file).unwrap();
+            assert!(unlock().is_ok(), "{name}");
+        }
     }
 
     #[test]
@@ -2549,6 +2749,33 @@ mod tests {
             mgr.unlocked_scope(&scope_2).unwrap().open_object(&p2_obj).unwrap(),
             p2_canary
         );
+    }
+
+    /// However a machine that keeps projects ends, a result nobody has fetched is there afterwards. One that doesn't leaves nothing.
+    #[test]
+    fn a_machine_that_keeps_projects_deletes_none_as_it_ends() {
+        type End = fn(&SealedVaultManager);
+        let ends: [(&str, End); 3] = [("released", SealedVaultManager::wipe_all), ("restarted", SealedVaultManager::flush_and_lock_all), ("dropped", |_| {})];
+        for keeps in [true, false] {
+            for (how, end) in ends {
+                let dir = tempfile::tempdir().unwrap();
+                let open = || {
+                    let vault = SealedVaultManager::open(dir.path(), false, no_swap).unwrap();
+                    if keeps { vault.keep(); }
+                    vault
+                };
+                let opens = |vault: &Arc<SealedVaultManager>| {
+                    vault.unlock_scope("project:kept", [7; 32], "actor").unwrap();
+                    vault.unlocked_scope("project:kept").unwrap()
+                };
+                let vault = open();
+                let (.., path) = opens(&vault).seal_result_stream("a-run", 0, &b"a picture"[..], true).unwrap();
+                end(&vault);
+                drop(vault);
+                let there = dir.path().join("vault-scopes").exists() && opens(&open()).result_path(&path).is_file();
+                assert_eq!(there, keeps || how != "released", "{how}, keeps projects: {keeps}");
+            }
+        }
     }
 
     #[test]

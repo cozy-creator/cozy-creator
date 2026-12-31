@@ -297,7 +297,8 @@ export function RunFace({ view, name, number, whole = false, above = false }: { 
   const began = run ? (run.started_at_ms ?? run.accepted_at_ms ?? run.created_at_ms) : undefined
   const elapsed = active && began != null ? Math.max(0, (now - began) / 1000) : undefined
   const time = active && since !== undefined && left != null && left > 0 ? ` · ${short(since)} of ${short(since + left)}` : elapsed !== undefined ? ` · ${short(elapsed)}` : ""
-  const cancel = !["canceling", "canceled", "failed", "result"].includes(face.phase)
+  // A chat is stopped at its field.
+  const cancel = !store.chatOf(name) && !["canceling", "canceled", "failed", "result"].includes(face.phase)
   const indeterminate = active && (left == null || left <= 0)
   return (
     <div className={`prog run-face ${above ? "above" : "lines"} ${face.phase} ${indeterminate ? "indeterminate" : ""}`} role="status" aria-label={`${name}'s render`} data-phase={face.phase} data-run={number}>

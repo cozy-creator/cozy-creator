@@ -1,14 +1,15 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useState } from "react"
 import type { Appearance, Settings as SettingsDocument } from "../api/calcifer"
-import { appearanceQuery, machinesQuery } from "../api/queries"
+import { appearanceQuery, machinesQuery, toolsQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { here } from "../ui/inPlace"
 import { ShowNsfw, useShowNsfw } from "../ui/Tags"
 import { THEMES, type Theme, optionOf, themeOf } from "../ui/theme"
+import { chatField } from "../canvas/chat"
 import { BudgetField } from "../canvas/NoRoom"
 import { DrawerFrame } from "./Drawer"
-import { Failure, Section, useAsk } from "./common"
+import { Failure, Section, useAsk, useAssistantSetting } from "./common"
 import { diskBytes } from "./format"
 import "./Settings.css"
 
@@ -38,6 +39,25 @@ export function AppearanceChoice({ value, onChange, label }: { value: Appearance
             )
           })}
         </div>
+      ))}
+    </div>
+  )
+}
+
+/** Which model the assistant is, in every project: any that holds a conversation. */
+function AssistantModel({ settings, onChange }: { settings?: SettingsDocument; onChange: (model: string) => void }) {
+  const { client } = useConnection()
+  const { data } = useQuery(toolsQuery(client, "", null))
+  const models = new Map((data?.tools ?? []).filter(chatField).map((tool) => [tool.id.split("/")[0]!, tool.package_title || tool.label]))
+  const now = useAssistantSetting()
+  if (!models.size) return null
+  return (
+    <div className="row choices assistant-model" role="radiogroup" aria-label="Assistant">
+      <span className="choices-label">Assistant</span>
+      {[...models].map(([model, title]) => (
+        <button key={model} type="button" role="radio" aria-checked={model === now} disabled={!settings} className={`tab ${model === now ? "on" : ""}`} onClick={() => model !== now && onChange(model)}>
+          {title}
+        </button>
       ))}
     </div>
   )
@@ -109,12 +129,14 @@ export function Settings() {
       here("Couldn't save how the page looks", error)
     })
   }
-  const rewriteWith = (mode: string) => {
+  const choose = (field: "prompt_enhancer" | "assistant", choice: string) => {
     const before = settings
-    queries.setQueryData(["settings"], { ...settings, prompt_enhancer: mode })
+    queries.setQueryData(["settings"], { ...settings, [field]: choice })
     void ask.run(async () => {
       try {
-        queries.setQueryData(["settings"], await client.changeSetting("calcifer.prompt_enhancer", mode))
+        queries.setQueryData(["settings"], await client.changeSetting(`calcifer.${field}`, choice))
+        // Whether that one can work here is asked once Calcifer has it.
+        if (field === "assistant") void queries.invalidateQueries({ queryKey: ["assistant"] })
       } catch (failure) {
         queries.setQueryData(["settings"], before)
         throw failure
@@ -131,13 +153,14 @@ export function Settings() {
         <ShowNsfw shown={showNsfw} onChange={setShowNsfw} />
         {!client.transport.channel && (
           <>
+            <AssistantModel settings={settings} onChange={(model) => choose("assistant", model)} />
             <div className="row choices" role="radiogroup" aria-label="Rewrite prompts with">
               <span className="choices-label over">Rewrite prompts with</span>
               {([["qwen4", "Qwen4"], ["official", "The model's own"], ["off", "Don't rewrite"]] as const).map(([mode, label]) => {
                 const active = (settings?.prompt_enhancer || "qwen4") === mode
                 return (
                   <button key={mode} type="button" role="radio" aria-checked={active} disabled={!settings} className={`tab ${active ? "on" : ""}`}
-                    onClick={() => settings && !active && rewriteWith(mode)}>
+                    onClick={() => settings && !active && choose("prompt_enhancer", mode)}>
                     {label}
                   </button>
                 )

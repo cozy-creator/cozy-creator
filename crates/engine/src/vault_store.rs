@@ -279,11 +279,8 @@ impl VaultStore {
         if has_keybag.unwrap_or(0) <= 0 {
             return Ok(None);
         }
-        match fs::read(self.vault_dir(vault_id).join("keybag.json")) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(io_err(err)),
-        }
+        // There is one: a file that is missing says nothing else.
+        fs::read(self.vault_dir(vault_id).join("keybag.json")).map(Some).map_err(io_err)
     }
 
     /// Idempotently appends an encrypted CRDT log envelope, deduplicating on `envelope_id` and
@@ -1365,6 +1362,29 @@ mod tests {
             .append_log(&vault_id, &test_envelope(0x30, 2, &[3u8; 24]))
             .unwrap();
         assert_eq!(next.seq, 3);
+    }
+
+    /// The database says that a vault has a keybag: that its file is missing is an error, and not "none".
+    #[test]
+    fn a_keybag_that_is_missing_is_not_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vaults");
+        let store = VaultStore::open(&root, DEFAULT_QUOTA_BYTES).unwrap();
+        let (id, kept) = (hex_id(0x4a), keybag_json(1, "kept"));
+        fs::create_dir(root.join(&id)).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO vaults (vault_id,generation,keybag_bytes) VALUES (?1,1,?2)",
+                params![&id, kept.len() as i64],
+            )
+            .unwrap();
+        assert_eq!(store.get_keybag(&id).unwrap_err().code, "vault_store_io");
+        fs::write(root.join(&id).join("keybag.json"), &kept).unwrap();
+        assert_eq!(store.get_keybag(&id).unwrap(), kept);
+        assert_eq!(store.get_keybag(&hex_id(0x4b)).unwrap_err().code, "vault_keybag_not_found");
     }
 
     #[test]

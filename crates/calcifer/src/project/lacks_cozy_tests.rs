@@ -1,5 +1,5 @@
 //! cl-978: what a run of a package that says it needs a newer cozy says of that when it fails.
-use ::api::machine as v1;
+use ::api::{hub::release::Release, machine as v1};
 use serde_json::json;
 
 use super::{copied_tests::asked_as, migrate_tests::build_test_api};
@@ -27,8 +27,13 @@ async fn a_failure_names_the_needed_cozy_only_where_it_can_be_why() {
     while let Some(dir) = at.pop() {
         for path in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()) {
             if path.is_dir() { at.push(path); continue; }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            if text.contains("acme/lantern") && text.contains(">=0.1.0") { std::fs::write(&path, text.replace(">=0.1.0", ">=99.0.0")).unwrap(); }
+            // As its release would be had it said so when it was installed.
+            if !path.ends_with("acme/lantern/release.json") { continue; }
+            let kept: Release = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let checked = kept.check("").unwrap();
+            let mut manifest = checked.interface;
+            manifest["cozy"] = json!(">=99.0.0");
+            std::fs::write(&path, serde_json::to_vec(&Release::own(&manifest, checked.module.as_ref())).unwrap()).unwrap();
         }
     }
     let api = { api.machines.close(); api.calcifer.close(); drop(api); build_test_api(temp.path()) };

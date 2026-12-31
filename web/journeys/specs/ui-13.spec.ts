@@ -156,7 +156,7 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         await expect.poll(() => [clipsOf(scratch).join(), node(scratch, "film")["cozy/edit"].resolution ?? null], { message: "one Undo takes all of it back" }).toEqual(["boat,Shot_1", "720p"])
 
         // It's that very cut: a clip whose box shows another take by now keeps the one it was cut with.
-        runCozy(["apply", "-f", "-"], scratch.projectDir, `boat:\n  kind: video\n  rev: ${node(scratch, "boat").rev}\n  approved: 2\n  takes:\n    - number: 1\n    - file: ${path.join(scratch.supportDir, "net.mp4")}\n`)
+        runCozy(["apply", "-f", "-"], scratch.projectDir, `boat:\n  kind: video\n  rev: "${node(scratch, "boat").rev}"\n  approved: 2\n  takes:\n    - number: 1\n    - file: ${path.join(scratch.supportDir, "net.mp4")}\n`)
         await expect.poll(() => node(scratch, "boat").approved).toBe(2)
         await page.locator('.tl-cuts .take[data-take="1"]').click()
         await page.getByRole("button", { name: "Make it the film" }).click()

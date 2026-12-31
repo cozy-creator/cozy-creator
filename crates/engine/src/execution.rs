@@ -216,7 +216,7 @@ impl std::fmt::Display for RunName {
 pub(crate) struct Engine {
     pub root: PathBuf,
     /// True on remote/rental machines (`!lifecycle.is_local()`): encrypted-at-rest per-scope
-    /// `journal.czvb1` + HMAC'd `CZVB1` objects/results, no disk triage/memos.
+    /// `journal.sealed` + HMAC'd `CZVB1` objects/results, no disk triage/memos.
     zero_trace: bool,
     /// Shared SQLite / sealed-vault journal backend shared with `threads`.
     backend: Arc<crate::run_table::JournalBackend>,
@@ -1823,7 +1823,7 @@ impl Engine {
         }
         Ok(found)
     }
-    /// Durable journal mutation, on disk when it returns: `journal.czvb1` of the active encrypted scope when sealed vaults are
+    /// Durable journal mutation, on disk when it returns: `journal.sealed` of the active encrypted scope when sealed vaults are
     /// active, else the machine's own journal. That wait for the disk is made with the journal free, and so is every wait for a
     /// project's folder: `f` may run more than once (`private_journal::unit`).
     pub(crate) fn with_journal<T>(&self, f: impl FnMut(&mut Journal) -> io::Result<T>) -> io::Result<T> {

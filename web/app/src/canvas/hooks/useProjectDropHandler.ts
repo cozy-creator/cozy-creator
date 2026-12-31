@@ -133,6 +133,14 @@ export function useProjectDropHandler({
   const dragStop = useCallback(
     (event: Pointing, nodes: ElementNode[]) => {
       if (!nodes.some((node) => store.isDragging(node.data.name))) return
+      const { clientX: x, clientY: y } = "clientX" in event ? event : event.changedTouches[0]!
+      const talk = document.elementFromPoint(x, y)?.closest(".assistant-talk")
+      // Let go on the chat, boxes are named there and go back where they were: they'd lie under it.
+      if (talk) {
+        store.dragDropped(nodes)
+        for (const node of nodes) talk.dispatchEvent(new CustomEvent(LET_GO, { detail: { load: { name: node.data.name }, x, y } }) satisfies LetGo)
+        return
+      }
       if (!altHeld(event)) return store.dragStopped(nodes)
       // Let go with Alt or Option held, copies land there and what was carried goes back where it was, as in Figma.
       const copies = nodes.flatMap((node) => (node.type === "element" ? (copyOf(store, node.data.name, true) ?? []) : []))

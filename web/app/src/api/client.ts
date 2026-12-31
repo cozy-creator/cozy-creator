@@ -1,3 +1,4 @@
+import type { AssistantNow } from "../canvas/assistant"
 import type {
   Asks,
   Account,
@@ -757,6 +758,15 @@ export class Client {
   /** Puts a message in line in chat `name` (cl-1743). */
   lineUp(id: string, name: string, said: MessageSay, write: WriteInTurn): Promise<MessageNow[]> {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/messages`, said, undefined, write)
+  }
+
+  assistant(id: string, signal?: AbortSignal): Promise<AssistantNow> {
+    return this.json(`${project(id)}/assistant`, { signal })
+  }
+
+  /** Says something to the project's assistant, which answers it once it's done with what was said before. */
+  tellAssistant(id: string, said: object, write: WriteInTurn): Promise<MessageNow[]> {
+    return this.write("POST", `${project(id)}/assistant`, said, undefined, write)
   }
 
   /** All of a message in line. */
