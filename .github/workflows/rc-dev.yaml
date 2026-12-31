@@ -548,20 +548,30 @@ jobs:
           SUMS_BUNDLE: ${{ steps.attest_sums.outputs.bundle-path }}
         run: |
           set -euo pipefail
+          . src/scripts/ci/again.sh
           tag="$TAG"
           [ -n "$SUMS_BUNDLE" ] && [ -f "$SUMS_BUNDLE" ] || { echo "::error::missing SHA256SUMS attestation bundle"; exit 1; }
-          src/scripts/ci/kernel-release.sh check "$tag" pins/kernel-pins.toml
+          again src/scripts/ci/kernel-release.sh check "$tag" pins/kernel-pins.toml
           cd up
-          held=$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name')
-          # Upload unique RC binary and its per-file Sigstore bundle WITHOUT --clobber (xs-248).
+          held=$(again gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name')
+          # What GitHub says of the asset named $1: its id, or $2. Nothing if there's none.
+          asset() { local said; said=$(gh api "repos/$REPO/releases/tags/$tag" --jq ".assets[] | select(.name == \"$1\") | ${2:-.id}") && echo "$said"; }
+          rename_asset() { gh api -X PATCH "repos/$REPO/releases/assets/$1" -f name="$2" > /dev/null || [ "$(asset "$2")" = "$1" ]; }
+          drop() { local id; id=$(asset "$1") && { [ -z "$id" ] || gh api -X DELETE "repos/$REPO/releases/assets/$id"; }; }
+          # Puts file $1 there. One that's there whole stays: this very file, as an attempt before this one put it, or none of ours to replace (xs-248).
+          put() {
+            local there
+            there=$(asset "$1" 'select(.state == "uploaded") | .digest') || return
+            [ -n "$there" ] || { gh release upload "$tag" -R "$REPO" --clobber -- "$1"; return; }
+            [ "$there" = "sha256:$(sha256sum "$1" | cut -d' ' -f1)" ] || { echo "::error::another '$1' is on $tag already; an RC build is never replaced"; exit 1; }
+          }
           if [ -n "$COZY_ASSET" ]; then
             [ -n "$COZY_BUNDLE" ] && [ -f "$COZY_BUNDLE" ] || { echo "::error::missing $COZY_ASSET attestation bundle"; exit 1; }
             jq -c . "$COZY_BUNDLE" > "$COZY_ASSET.sigstore.jsonl"
-            if grep -qxF "$COZY_ASSET" <<< "$held"; then
-              echo "::error::RC asset '$COZY_ASSET' already exists on $tag; refusing to overwrite immutable RC build"
-              exit 1
-            fi
-            gh release upload "$tag" -R "$REPO" -- "$COZY_ASSET" "$COZY_ASSET.sigstore.jsonl"
+            again put "$COZY_ASSET"
+            # Each attempt attests the build anew, and either bundle fits it: one that's there stays.
+            there=$(again asset "$COZY_ASSET.sigstore.jsonl" 'select(.state == "uploaded") | .id')
+            [ -n "$there" ] || again gh release upload "$tag" -R "$REPO" --clobber -- "$COZY_ASSET.sigstore.jsonl"
           fi
 
           # Prepend the new SHA256SUMS bundle to prior bundles (newest first, up to KEEP_BUNDLES)
@@ -576,23 +586,19 @@ jobs:
             fi
           } | awk -v keep="$KEEP_BUNDLES" 'NF && ++c <= keep' > SHA256SUMS.sigstore.jsonl
 
-          asset() { gh api "repos/$REPO/releases/tags/$tag" --jq ".assets[] | select(.name == \"$1\") | .id"; }
-          rename_asset() { gh api -X PATCH "repos/$REPO/releases/assets/$1" -f name="$2" > /dev/null; }
           atomic_swap() {
-            local file="$1"
-            local gone last
-            gone=$(asset "$file.new"); [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
-            cp "$file" "$file.new" && gh release upload "$tag" -R "$REPO" "$file.new"
-            gone=$(asset "$file.old"); [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
-            last=$(asset "$file"); [ -z "$last" ] || rename_asset "$last" "$file.old"
-            rename_asset "$(asset "$file.new")" "$file" || { [ -z "$last" ] || rename_asset "$last" "$file"; exit 1; }
+            local file="$1" last new
+            cp "$file" "$file.new" && again gh release upload "$tag" -R "$REPO" --clobber "$file.new" || return
+            last=$(again asset "$file") || return
+            # None has the name after a swap that broke off: the last one, $file.old, stays until the new one has it.
+            [ -z "$last" ] || { again drop "$file.old" && again rename_asset "$last" "$file.old"; } || return
+            # A new one that won't take the name puts the last back: a reader is never left with only $file.old.
+            new=$(again asset "$file.new") && again rename_asset "$new" "$file" || { [ -z "$last" ] || again rename_asset "$last" "$file"; return 1; }
           }
 
           # Swap attestation bundles FIRST (holds both old+new), then SHA256SUMS SECOND.
           atomic_swap SHA256SUMS.sigstore.jsonl
 
-          gone=$(asset SHA256SUMS.new); [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
-          cp SHA256SUMS SHA256SUMS.new && gh release upload "$tag" -R "$REPO" SHA256SUMS.new
           base="https://github.com/$REPO/releases/download/$tag"
           (n=0 sums=0 old=0 neither=0
            while [ ! -e swapped ] && [ $n -lt 300 ]; do
@@ -604,12 +610,9 @@ jobs:
            echo "$sums $old $neither" > watched) &
           watcher=$!
           sleep 2
-          gone=$(asset SHA256SUMS.old); [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
-          last=$(asset SHA256SUMS); [ -z "$last" ] || rename_asset "$last" SHA256SUMS.old
-          # A new one that won't take the name puts the last back: a reader is never left with only SHA256SUMS.old.
-          rename_asset "$(asset SHA256SUMS.new)" SHA256SUMS || { [ -z "$last" ] || rename_asset "$last" SHA256SUMS; touch swapped; exit 1; }
+          atomic_swap SHA256SUMS || { touch swapped; exit 1; }
           # The tag names the commit of the newest build that can be had: it moves last.
-          gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true >/dev/null
+          again gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true >/dev/null
           sleep 2
           touch swapped && wait "$watcher"
           read -r sums old neither < watched
@@ -630,7 +633,7 @@ jobs:
               hash12=$(grep -oE '[0-9a-f]{12}' <<< "$name" | tail -1)
               if [ -z "$kernels" ] || grep -qxF "$hash12" <<< "$kernels"; then continue; fi ;;
             esac
-            case $listed in *" $name "*) ;; *) gh release delete-asset "$tag" "$name" -R "$REPO" -y ;; esac
+            case $listed in *" $name "*) ;; *) again drop "$name" ;; esac
           done
-          gh release edit "$tag" -R "$REPO" --notes "$BRANCH at $SHA (built: $BUILD) and the newest earlier builds (up to $KEEP of each), for dev homes (cl-922)."
+          again gh release edit "$tag" -R "$REPO" --notes "$BRANCH at $SHA (built: $BUILD) and the newest earlier builds (up to $KEEP of each), for dev homes (cl-922)."
           echo "$tag: $BRANCH at $SHA, built $BUILD" >> "$GITHUB_STEP_SUMMARY"
