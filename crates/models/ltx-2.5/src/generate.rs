@@ -37,6 +37,7 @@ async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<V
     let (full, seed) = (plan.clip, plan.seed);
     let half = Clip { rows: full.rows / 2, columns: full.columns / 2, ..full };
 
+    req.set_output_meta("prompt", serde_json::json!(input.prompt.text.trim()));
     let text = read(req, &input.prompt.text).await?;
     let guide = match &plan.guide {
         Some(guide) => Some(followed(req, half, guide).await?),
