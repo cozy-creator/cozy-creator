@@ -63,11 +63,14 @@ __host__ cudaError_t sort_pairs(void* workspace, size_t& bytes, const uint16_t* 
 
 // ---- products ----
 
-template <int M, int Stages>
+// A tile: 64 rows by 256 columns, over 64 columns of the inputs at a time. A block of 256 threads makes one after the other and is alone on
+// its part of the card, as its sums take most of the registers there.
+constexpr int kM = 64, kThreads = 256;
 using Product = typename cutlass::gemm::threadblock::DefaultMma<
     int8_t, cutlass::layout::RowMajor, 16, int8_t, cutlass::layout::ColumnMajor, 16, int32_t, cutlass::layout::RowMajor,
-    cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80, GemmShape<M, 256, 64>, GemmShape<32, 64, 64>, GemmShape<16, 8, 32>, Stages,
+    cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80, GemmShape<kM, 256, 64>, GemmShape<32, 64, 64>, GemmShape<16, 8, 32>, 4,
     cutlass::arch::OpMultiplyAddSaturate>::ThreadblockMma;
+static_assert(Product::WarpCount::kCount * 32 == kThreads);
 
 // A product that stops after each tile of K, so that the sums can be taken away between groups with different scales.
 template <typename Mma>
@@ -112,23 +115,20 @@ struct Rows {
     int experts, k;
 };
 
-// Hands out tiles of `M` rows by 256 columns of all experts' results.
-template <int M, int Threads>
-struct Tiles : cutlass::gemm::kernel::GemmGroupedProblemVisitor<GemmShape<M, 256, 64>, cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly,
-                                                                Threads, Threads> {
-    using Base = cutlass::gemm::kernel::GemmGroupedProblemVisitor<GemmShape<M, 256, 64>, cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly,
-                                                                  Threads, Threads>;
-    CUTLASS_DEVICE Tiles(const Rows& r, typename Base::SharedStorage& none) : Base(typename Base::Params(r.problem, r.experts), none, blockIdx.x) {}
+// Hands out the tiles of all experts' results.
+using Visitor = cutlass::gemm::kernel::GemmGroupedProblemVisitor<GemmShape<kM, 256, 64>, cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly,
+                                                                 kThreads, kThreads>;
+struct Tiles : Visitor {
+    CUTLASS_DEVICE Tiles(const Rows& r, SharedStorage& none) : Visitor(Params(r.problem, r.experts), none, blockIdx.x) {}
     CUTLASS_DEVICE MatrixCoord offset() const {
         const int across = this->problem_size().n() / 256, at = this->threadblock_idx();
-        return {at / across * M, at % across * 256};
+        return {at / across * kM, at % across * 256};
     }
 };
 
 // Where the sums of a thread lie in its tile: for `m` (0, 1) and `half` a row, for `n` (0 to 7) two neighbouring columns.
-template <int M>
 struct Place {
-    static constexpr int kWarpsM = M / 32;
+    static constexpr int kWarpsM = kM / 32;
     int row0, col0;
     CUTLASS_DEVICE Place(int warp, int lane) : row0(warp % kWarpsM * 32 + lane / 4), col0(warp / kWarpsM * 64 + lane % 4 * 2) {}
     CUTLASS_DEVICE int row(int m, int half) const { return row0 + m * 16 + half * 8; }
@@ -160,10 +160,8 @@ __device__ __forceinline__ void rotate16(float (&v)[16]) {
 // ---- gate and up, to the middle ----
 
 struct GateUp {
-    static constexpr int kM = 128, kHalf = kGroup / 2;
-    using Mma = Product<kM, 3>;
-    static constexpr int kThreads = Mma::WarpCount::kCount * 32;
-    static_assert(kThreads == 4 * kM);
+    static constexpr int kHalf = kGroup / 2;
+    using Mma = Product;
 
     struct Params {
         Rows rows;                   // the weights are [experts, 2 * hidden, k], gate and up in turns
@@ -182,15 +180,15 @@ struct GateUp {
     };
 };
 
-__global__ void gate_up_kernel(GateUp::Params p) {
+__global__ void __launch_bounds__(kThreads, 1) gate_up_kernel(GateUp::Params p) {
     using Mma = GateUp::Mma;
-    constexpr int kM = GateUp::kM, kHalf = GateUp::kHalf;
+    constexpr int kHalf = GateUp::kHalf;
     extern __shared__ __align__(16) char smem[];
     auto& shared = *reinterpret_cast<GateUp::Shared*>(smem);
-    typename Tiles<kM, GateUp::kThreads>::Base::SharedStorage none;
-    Tiles<kM, GateUp::kThreads> tiles(p.rows, none);
+    Tiles::SharedStorage none;
+    Tiles tiles(p.rows, none);
     const int thread = threadIdx.x, lane = thread % 32, warp = cutlass::canonical_warp_idx_sync();
-    const Place<kM> place(warp, lane);
+    const Place place(warp, lane);
 
     for (; tiles.next_tile(); tiles.advance(gridDim.x)) {
         const int e = tiles.problem_index(), k = p.rows.k;
@@ -295,9 +293,8 @@ __global__ void gate_up_kernel(GateUp::Params p) {
 // ---- down ----
 
 struct Down {
-    static constexpr int kM = 64, kTilesAGroup = kGroup / 64;
-    using Mma = InSteps<Product<kM, 3>>;
-    static constexpr int kThreads = Mma::WarpCount::kCount * 32;
+    static constexpr int kTilesAGroup = kGroup / 64;
+    using Mma = InSteps<Product>;
 
     struct Params {
         Rows rows;                   // the weights are [experts, dim, hidden]
@@ -314,15 +311,14 @@ struct Down {
     };
 };
 
-__global__ void down_kernel(Down::Params p) {
+__global__ void __launch_bounds__(kThreads, 1) down_kernel(Down::Params p) {
     using Mma = Down::Mma;
-    constexpr int kM = Down::kM;
     extern __shared__ __align__(16) char smem[];
     auto& shared = *reinterpret_cast<Down::Shared*>(smem);
-    typename Tiles<kM, Down::kThreads>::Base::SharedStorage none;
-    Tiles<kM, Down::kThreads> tiles(p.rows, none);
+    Tiles::SharedStorage none;
+    Tiles tiles(p.rows, none);
     const int thread = threadIdx.x, lane = thread % 32, warp = cutlass::canonical_warp_idx_sync();
-    const Place<kM> place(warp, lane);
+    const Place place(warp, lane);
 
     for (; tiles.next_tile(); tiles.advance(gridDim.x)) {
         const int e = tiles.problem_index(), k = p.rows.k, groups = k / kGroup;
@@ -379,7 +375,7 @@ __global__ void down_kernel(Down::Params p) {
             }
         }
         __syncthreads();
-        for (int i = thread; i < kM * 64; i += Down::kThreads) {
+        for (int i = thread; i < kM * 64; i += kThreads) {
             const int row = i / 64;
             if (row >= rows) break;
             float* const to = p.out + int64_t(p.row_pick[row0 + row]) * p.dim + at.column();
@@ -432,15 +428,15 @@ struct Launch {
         if (set != cudaSuccess) return set;
         if (!attrs.is_configured(device) || kOccupancy[device] <= 0) return cudaErrorInvalidConfiguration;
         // At most a part of a tile more for each expert than the rows fill.
-        const int64_t tiles = (int64_t(rows) / What::kM + p.rows.experts) * (columns / 256);
+        const int64_t tiles = (int64_t(rows) / kM + p.rows.experts) * (columns / 256);
         const int blocks = int(std::min<int64_t>(tiles, int64_t(sms) * kOccupancy[device]));
-        kernel<<<blocks, What::kThreads, kSmem, stream>>>(p);
+        kernel<<<blocks, kThreads, kSmem, stream>>>(p);
         return cudaGetLastError();
     }
 };
-strassen::kernels::KernelAttrRegistrar gate_up_attrs{reinterpret_cast<const void*>(&gate_up_kernel), Launch<GateUp>::kSmem, GateUp::kThreads,
+strassen::kernels::KernelAttrRegistrar gate_up_attrs{reinterpret_cast<const void*>(&gate_up_kernel), Launch<GateUp>::kSmem, kThreads,
                                                      &Launch<GateUp>::kOccupancy};
-strassen::kernels::KernelAttrRegistrar down_attrs{reinterpret_cast<const void*>(&down_kernel), Launch<Down>::kSmem, Down::kThreads,
+strassen::kernels::KernelAttrRegistrar down_attrs{reinterpret_cast<const void*>(&down_kernel), Launch<Down>::kSmem, kThreads,
                                                   &Launch<Down>::kOccupancy};
 
 inline bool aligned16(std::initializer_list<const void*> all) {
