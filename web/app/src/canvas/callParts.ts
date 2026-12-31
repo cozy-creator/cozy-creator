@@ -127,6 +127,14 @@ export function sectionsOf(prompt: string): CallSection[] {
   ]
 }
 
+/** What a take was really asked with: its prompt as it was sent, in `field`, and each setting that went out. */
+export function askedIn(request: Readonly<Record<string, unknown>> | null | undefined, field: string): { prompt?: string; settings: Record<string, unknown> } {
+  const { [field]: said, ...rest } = request ?? {}
+  const prompt = plain(said) ? said.text : said
+  const settings = Object.fromEntries(Object.entries(rest).filter(([, value]) => ["string", "number", "boolean"].includes(typeof value)))
+  return { ...(typeof prompt === "string" && prompt.trim() ? { prompt } : {}), settings }
+}
+
 /** Which video it goes on from, and where in it. */
 export function goesOnRow(on: { called: string; film?: { out_frame: number; fps: number } } | null): CallRow[] {
   if (!on) return []

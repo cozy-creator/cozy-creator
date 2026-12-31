@@ -9,7 +9,7 @@ import { useCanvasStore } from "./context"
 import { fieldsOf, mainText } from "./controls"
 import { CopyPromptButton } from "./CopyPromptButton"
 import { FullCall } from "./FullCall"
-import { type CallRow, goesOnRow, rowsOf, sectionsOf } from "./callParts"
+import { askedIn, type CallRow, goesOnRow, rowsOf, sectionsOf } from "./callParts"
 import { isLength } from "./inferredParams"
 import { collectFocusReferences, givesSound } from "./referenceColumn"
 import { SaidWords } from "./SaidWords"
@@ -52,9 +52,11 @@ export function TakeWords({ name, view, number, line }: { name: string; view: No
   const values = (made?.fields ?? {}) as Record<string, unknown>
   const tool = made && lookupTool(tools, made.routed?.tool ?? made.tool, view.asset.kind)
   const fields = tool ? fieldsOf({ ...view.asset, tool: tool.id }, tools) : []
-  const said = values[mainText(fields)?.field ?? "prompt"]
+  const main = mainText(fields)?.field ?? "prompt"
+  const said = values[main]
+  const asked = askedIn(made?.request, main)
   const words = typeof said === "string" ? said.trim() : ""
-  const prompt = details?.enhancedPrompt?.text ?? words
+  const prompt = asked.prompt ?? details?.enhancedPrompt?.text ?? words
   const model = details?.model
   const called = model?.toolLabel ?? (tool ? toolName(tool) : "")
   // Asked by the command line, it's beside what the box says.
@@ -63,11 +65,11 @@ export function TakeWords({ name, view, number, line }: { name: string; view: No
   const refs = made ? collectFocusReferences(store, name, view, tools, { origin: made.origin, tool: tool?.id ?? made.tool, fields: made.fields ?? null, omittedReferences: made.omitted_references ?? null }, "off") : []
   const rows: CallRow[] = made
     ? [
-        { name: "model", label: "Model", shown: model?.routedViaAuto ? `${called}, chosen by Auto` : called },
+        { name: "model", label: "Model", shown: details?.routed ? `${called}, chosen by Auto` : called },
         ...[...(model?.checkpoint ? [model.checkpoint] : []), ...(model?.extraModels ?? [])].map((one, i) => ({ name: `model.${i}`, label: "Checkpoint", shown: one.label })),
         ...(details?.loras ?? []).map((lora, i) => ({ name: `lora.${i}`, label: "LoRA", shown: lora.strength === undefined ? lora.label : `${lora.label}, ${lora.strength}` })),
         ...goesOnRow(pickup ? store.goesOnFrom(name, pickup) : null),
-        ...rowsOf(fields, { ...values, pickup }, { chosen: (made.inferred_params ?? {}) as Record<string, unknown>, hears: givesSound(refs) }),
+        ...rowsOf(fields, { ...values, pickup }, { chosen: made.request ? asked.settings : ((made.inferred_params ?? {}) as Record<string, unknown>), hears: givesSound(refs) }),
         ...(seed != null ? [{ name: "seed", label: "Seed", shown: String(seed) }] : []),
       ]
     : []

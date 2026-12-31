@@ -190,6 +190,8 @@ export interface NodeTakeSnapshot {
   inferred_params?: Record<string, JsonValue> | null
   selected_references?: string[]
   omitted_references?: string[]
+  /** All that its function was asked with. A take from before that was kept has none. */
+  request?: Record<string, JsonValue> | null
   /** What it went on from, where that was asked beside its fields. */
   pickup?: JsonValue
   error?: ErrorBody | null
