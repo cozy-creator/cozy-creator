@@ -26,7 +26,7 @@ pub use crate::kernels::abi::{
     FnStrassenFusedResidualRmsNormAdalnFp8, FnStrassenFusedTanhGateResidualBf16,
     FnStrassenInt8TmaGemm, FnStrassenLayerScaleResidualBf16F32, FnStrassenLokrExpandChunk,
     FnStrassenLoraBakeFp8Rowwise, FnStrassenLoraBakeInt8Convrot, FnStrassenLoraBakeNvfp4,
-    FnStrassenMoeGroupedGemmSwigluBf16, FnStrassenNa3d,
+    FnStrassenNa3d,
     FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
     FnStrassenStreamTail, FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Unpack,
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
@@ -5956,13 +5956,14 @@ impl StrassenKernelOps {
         out: CuDevicePtr,
         n: i32,
         k: i32,
+        row_step: i32,
         sms: i32,
         stream: StreamHandle,
     ) -> Result<()> {
         let func = self.sidecar.quant().w4a8_unpack.ok_or_else(|| Error::Kernel("loaded sidecar does not export w4a8_unpack".into()))?;
         // SAFETY: Caller supplies device pointers matching `(n, k)` on `stream`.
         check_cu("w4a8_unpack", unsafe {
-            func(codes as *const u8, group_scales as *const u8, codebook as *const f32, out as *mut i8, n, k, sms, stream.raw())
+            func(codes as *const u8, group_scales as *const u8, codebook as *const f32, out as *mut i8, n, k, row_step, sms, stream.raw())
         })
     }
 
