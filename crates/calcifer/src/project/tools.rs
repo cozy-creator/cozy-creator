@@ -858,6 +858,7 @@ fn cut(
                 let mut black = quiet(ffmpeg);
                 black.made(&format!("color=c=black:s={width}x{height}:r={}", probe.rate_text), (gaps[k] + 1) as f64 / fps);
                 black.args(["-frames:v", &gaps[k].to_string(), "-c:v", "libx264", "-preset", "veryfast"]).args(bit_rate(probe.video_bit_rate));
+                black.args(strassen_media::mux::key_frame_args(probe.rate));
                 run(black.args(["-pix_fmt", &probe.pix_fmt, "-r", &probe.rate_text, "-f", "mpegts"]).arg(&part))?;
                 let _ = writeln!(list, "file '{}'", part.display().to_string().replace('\'', r"'\''"));
             }
@@ -888,7 +889,7 @@ fn cut(
                     let mut encoding = quiet(ffmpeg);
                     encoding.args(["-noaccurate_seek", "-ss", &at]).input(&piece.path);
                     encoding.args(["-map", "0:v:0", "-vf", &trim, "-frames:v", &count, "-c:v", "libx264", "-preset", "veryfast"]);
-                    encoding.args(bit_rate(probe.video_bit_rate));
+                    encoding.args(bit_rate(probe.video_bit_rate)).args(strassen_media::mux::key_frame_args(probe.rate));
                     encoding.args(["-pix_fmt", &probe.pix_fmt, "-r", &probe.rate_text, "-f", "mpegts"]).arg(&staged);
                     run(&mut encoding)?;
                     std::fs::rename(&staged, &part).map_err(io)?;
@@ -933,7 +934,7 @@ fn cut(
             let _ = write!(joined, "[v{k}]");
         }
         let _ = write!(filter, "{joined}concat=n={}:v=1:a=0[v]", pieces.len() + blacks);
-        whole.args(["-filter_complex", &filter, "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast"]).args(bit_rate(highest));
+        whole.args(["-filter_complex", &filter, "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast"]).args(bit_rate(highest)).args(strassen_media::mux::key_frame_args(fps));
         whole.args(["-pix_fmt", "yuv420p", "-r", &rate, "-f", "mp4"]).arg(&video);
         run_counting(&mut whole, &|frame| told(share(frame)))?;
     }

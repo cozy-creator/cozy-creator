@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     AssemblyPlan, AudioLane, AudioPiece, AudioPieceSource, Rate, VideoPieceSource,
 };
-use crate::mux::{ffmpeg_file_arg, reject_if_symlink, run_ffmpeg_checked};
+use crate::mux::{ffmpeg_file_arg, key_frame_args, reject_if_symlink, run_ffmpeg_checked};
 use crate::resize::{CropRegion, RoundingMode, crop_rgb_u8, resize_bilinear_rgb8};
 use crate::{
     MediaError, Mp4Probe, Mp4Reader, Rational, Result, encode_png_rgb, ffmpeg_input_args,
@@ -1152,6 +1152,7 @@ fn encode_multi_track(
         ]
         .map(OsString::from),
     );
+    args.extend(key_frame_args(fps.as_f64()).map(OsString::from));
     for (flag, tag) in [
         ("-colorspace", &canvas.color_space),
         ("-color_primaries", &canvas.color_primaries),
