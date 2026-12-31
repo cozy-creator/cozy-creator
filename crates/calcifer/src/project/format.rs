@@ -838,6 +838,11 @@ impl Doc {
         doc.inline();
         doc.decide();
         doc.resolve();
+        // The assistant is asked about boxes that aren't made yet, too: it waits for none of them.
+        if let Some(i) = doc.assets.iter().position(|asset| asset.id == super::assistant::ID) {
+            let there: Vec<usize> = doc.upstream[i].iter().copied().filter(|&j| doc.assets[j].pin.is_some() || lock.asset(&doc.assets[j].name).is_some_and(folder::Asset::has_succeeded)).collect();
+            doc.upstream[i] = there;
+        }
         Ok(doc)
     }
 
