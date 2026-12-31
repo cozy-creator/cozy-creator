@@ -197,6 +197,22 @@ fn int(n: usize) -> Result<i32, Error> {
     i32::try_from(n).map_err(|_| Error::Config(format!("{n} is too many for a 32-bit count")))
 }
 
+/// Check branch only: waits after each launch and adds up the time by name.
+pub static LAPS: std::sync::Mutex<Vec<(&'static str, f64)>> = std::sync::Mutex::new(Vec::new());
+fn lap(cuda: &CudaEngineInner, stream: StreamHandle, since: &mut std::time::Instant, name: &'static str) {
+    if std::env::var_os("MOE_STAGES").is_none() {
+        return;
+    }
+    cuda.driver_arc().synchronize_stream(stream).unwrap();
+    let ms = since.elapsed().as_secs_f64() * 1e3;
+    let mut laps = LAPS.lock().unwrap();
+    match laps.iter_mut().find(|l| l.0 == name) {
+        Some(l) => l.1 += ms,
+        None => laps.push((name, ms)),
+    }
+    *since = std::time::Instant::now();
+}
+
 /// Routes the rows and multiplies them, part after part.
 #[allow(clippy::too_many_arguments)]
 fn multiply(
@@ -215,13 +231,17 @@ fn multiply(
     let (experts, top_k, dim, hidden) = (int(s.experts)?, int(s.top_k)?, int(s.dim)?, int(s.hidden)?);
     // Codes of `cast_dtype`.
     let (f32, bf16) = (0, 1);
+    let mut since = std::time::Instant::now();
+    lap(cuda, stream, &mut since, "unpacking");
     for first in (0..s.tokens).step_by(rooms.tokens) {
         let count = rooms.tokens.min(s.tokens - first);
         let (tokens, rows, offset) = (int(count)?, int(count * s.top_k)?, (first * s.dim * 2) as u64);
         let x = x + offset;
 
         ops.cast_dtype(x, at(rooms.x), (count * s.dim) as i64, bf16, f32, stream)?;
+        lap(cuda, stream, &mut since, "input to F32");
         cuda.cublas().linear_f32(at(rooms.x), w.router, at(rooms.logits), count, s.experts, s.dim, cuda.cublas_workspace(), stream)?;
+        lap(cuda, stream, &mut since, "router product");
         if let Some(bias) = w.router_bias {
             add_bias_f32_any(cuda, at(rooms.logits), bias, count, s.experts, stream)?;
         }
@@ -244,12 +264,16 @@ fn multiply(
             scale_val: router.scale.to_f32(),
         };
         ops.ggml_topk_moe(&picks, stream)?;
+        lap(cuda, stream, &mut since, "picking");
         let sorted = MoeRows { expert: at(rooms.row_expert), pick: at(rooms.row_pick), token: at(rooms.row_token) };
         ops.moe_sort_picks(at(rooms.picks), experts, top_k, rows, experts, &sorted, (at(rooms.sort), rooms.sort_bytes as usize), stream)?;
+        lap(cuda, stream, &mut since, "sorting");
 
         ops.int8_rotate_quantize(x, at(rooms.x_int8), at(rooms.x_scales), tokens, dim, None, stream)?;
+        lap(cuda, stream, &mut since, "input to INT8");
         // Whole rows, so their numbers go two at a time.
         ops.gather_rows_bf16(at(rooms.x_int8), sorted.token, at(rooms.rows_int8), i64::from(rows), dim / 2, stream)?;
+        lap(cuda, stream, &mut since, "gathering rows");
         let workspace = (at(rooms.groups), s.experts * WORKSPACE_AN_EXPERT);
         let (middle, middle_scales) = (at(rooms.middle), at(rooms.middle_scales));
         let gate_up = MoeGateUpInt8 {
@@ -268,10 +292,14 @@ fn multiply(
             workspace,
         };
         ops.moe_gate_up_int8(&gate_up, sms, stream)?;
+        lap(cuda, stream, &mut since, "gate and up, to the middle in INT8");
         let down = MoeDownInt8 { sorted, middle, middle_scales, down: w.down, scales: w.down_scales, out: at(rooms.out), rows, experts, dim, hidden, workspace };
         ops.moe_down_int8(&down, sms, stream)?;
+        lap(cuda, stream, &mut since, "down");
         ops.moe_weighted_sum_f32(at(rooms.out), at(rooms.pick_weights), at(rooms.x), tokens, top_k, dim, false, stream)?;
+        lap(cuda, stream, &mut since, "summing");
         ops.cast_dtype(at(rooms.x), out + offset, (count * s.dim) as i64, f32, bf16, stream)?;
+        lap(cuda, stream, &mut since, "result to BF16");
     }
     Ok(())
 }

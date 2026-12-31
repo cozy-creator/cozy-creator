@@ -130,7 +130,7 @@ mod experts;
 #[cfg(feature = "cuda")]
 mod follow;
 #[cfg(feature = "cuda")]
-mod moe_int8;
+pub mod moe_int8;
 mod residency;
 #[cfg(feature = "cuda")]
 use follow::{DirectInputs, Trace};
