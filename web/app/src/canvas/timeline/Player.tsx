@@ -4,6 +4,7 @@ import { type CSSProperties, type ReactNode, useEffect } from "react"
 import { Icon, type IconName } from "../../ui/Icon"
 import { isTextInput } from "../../ui/press"
 import { useSignal } from "../../ui/signal"
+import { useCanvasStore } from "../context"
 import { useFullScreen } from "../FullScreen"
 import { playerMuted, playerVolume, setPlayerVolume, togglePlayerMute } from "./audio"
 import { marks, rulerLabel, timecode } from "./model"
@@ -37,6 +38,8 @@ export function Transport({
   const volume = useSignal(playerVolume)
   const muted = useSignal(playerMuted)
   const screen = useFullScreen(true)
+  const store = useCanvasStore()
+  useEffect(() => (playing ? store.holdStill() : undefined), [store, playing])
   const last = Math.max(0, frames - 1)
   const effectiveMuted = muted || volume === 0
   const shownVolume = effectiveMuted ? 0 : volume

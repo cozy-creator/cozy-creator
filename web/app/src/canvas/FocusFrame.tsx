@@ -3,7 +3,7 @@ import { createPortal } from "react-dom"
 import { isControl, isTextInput } from "../ui/press"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
-import { useChatBeside, useGoesThere } from "./FocusColumn"
+import { useChatBeside, useGoesThere, useHasRoom } from "./FocusColumn"
 import { clampSizeToRoom, type FocusResizeStage } from "./focusResizeMath"
 import { canFull, enterFull, fullElement, fullNow, FullScreenContext, justLeft, leaveFull } from "./FullScreen"
 
@@ -66,15 +66,18 @@ const MOST = 8
  *  full screen (cl-1080), letterboxed on black at its own aspect, what's `under` it over its bottom.
  *  `underIn`: where that is instead while it isn't full screen, a Timeline's bar.
  *  `below`: a panel under the frame and as wide as it (cl-1927). The frame then hangs from the top, has the height the panel leaves, and what's
- *  zoomed in it is seen through it alone. */
-export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms = true, wheelZoom = "always", full: plays = !zooms, cropping = false, under: given, underIn, below, children }: { aspect: number; active?: boolean; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; wheelZoom?: "always" | "modifier"; full?: boolean; cropping?: boolean; under?: ReactNode; underIn?: HTMLElement | null; below?: ReactNode; children: ReactNode }) {
+ *  zoomed in it is seen through it alone.
+ *  `side`: what stands beside it but the chat and the takes, a Timeline's assets, as it opens and folds. */
+export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms = true, wheelZoom = "always", full: plays = !zooms, cropping = false, under: given, underIn, below, side, children }: { aspect: number; active?: boolean; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; wheelZoom?: "always" | "modifier"; full?: boolean; cropping?: boolean; under?: ReactNode; underIn?: HTMLElement | null; below?: ReactNode; side?: unknown; children: ReactNode }) {
   const zoomable = fitted && zooms && !cropping
   const store = useCanvasStore()
   const element = useRef<HTMLDivElement>(null)
   const stack = useRef<HTMLDivElement>(null)
-  // The assistant's chat takes its place beside it at once, and this gives way.
-  const beside = useChatBeside()
-  useGoesThere(stack, beside)
+  // What opens beside it takes its place at once, and this gives way; what's folded leaves its room to this.
+  const chat = useChatBeside()
+  const takes = useHasRoom(!useSignal(store.takesShut))
+  const sides = `${chat} ${takes} ${side}`
+  useGoesThere(stack, sides)
   const [room, setRoom] = useState({ width: 0, height: 0 })
   const [camera, setCamera] = useState<Camera>({ scale: 1, x: 0, y: 0 })
   const [resizing, setResizing] = useState(false)
@@ -270,7 +273,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     const observer = new ResizeObserver(measure)
     observer.observe(held)
     return () => observer.disconnect()
-  }, [beside])
+  }, [sides])
   useLayoutEffect(() => {
     const held = belowEl.current
     if (!hangs || !held) return setBelowHeight(0)

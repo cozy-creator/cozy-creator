@@ -198,8 +198,17 @@
   height: 12px;
 }
 /* The takes: each as wide as the column, its number on it. */
-.framed .focus-card > .takes-toggle {
-  display: none;
+.focus-viewport.framed .card.focus-card > .takes-toggle {
+  grid-row: 1;
+  align-self: start;
+  justify-self: end;
+  width: 34px;
+  height: 38px;
+  margin: 0;
+  padding: 0;
+}
+.focus-viewport.framed .card.focus-card:has(> .takes-toggle:not([data-room])) {
+  --takes-rail-w: 34px;
 }
 .focus-viewport.framed .focus-card > .here-side {
   width: calc(100% + 8px);
@@ -211,8 +220,12 @@
   gap: 12px;
   padding: 0;
 }
+/* Beside what folds the takes away, and there however far they're scrolled. */
 .framed .here-side .take-new-btn {
-  width: 100%;
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  width: calc(100% - 42px);
   height: 38px;
   min-height: 0;
   border: 2px dashed var(--line2);

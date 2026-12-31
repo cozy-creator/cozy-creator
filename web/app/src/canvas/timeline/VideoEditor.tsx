@@ -1,6 +1,6 @@
-import { type DragEvent, type KeyboardEvent, type MouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { useConnection } from "../../app/Connection"
-import { loadAssetsOpen, saveAssetsOpen } from "../../app/view"
+import { loadAssetsOpen, loadClipsHeight, saveAssetsOpen, saveClipsHeight } from "../../app/view"
 import type { ClipNow, Framing } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { here } from "../../ui/inPlace"
@@ -12,6 +12,7 @@ import { CornerResize } from "../card/CornerResize"
 import { TakesRail } from "../card/TakesRail"
 import type { CanvasStore } from "../CanvasStore"
 import { useCanvasStore, useElement } from "../context"
+import { useGoesThere, useHasRoom } from "../FocusColumn"
 import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
 import { readable } from "../names"
@@ -20,7 +21,7 @@ import { sentFieldsOf } from "../state"
 import { AssetsPanel } from "./AssetsPanel"
 import { isJoining } from "./exportFilm"
 import { asPlanned, boxOf, broughtBack, clipAt, clipOf, clockAt, closed, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, heldToTakes, indexAt, inSteps, isCutNow, isStill, lay, lengthOf, letGo, mention, named, type Placed, plannedOf, type Pulled, resized, rulerLabel, sameCut, snapped, span, split, trimmedIn, trimmedOut, without, withPlans, xOf } from "./model"
-import { Monitor, Strip } from "./Monitor"
+import { Monitor, pictureIn, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
 import { Preview } from "./Preview"
 import { CloseInPlace } from "../RenderOnNew"
@@ -49,6 +50,15 @@ const LEAST_ZOOM = 1 / 40
 const MOST_ZOOM = 64
 /** A cut changed this long ago, and nothing since, is joined into its next version. */
 const JOIN_MS = 1200
+/** How high the clips are, and how far the border over them can be pulled. The film above keeps `FILM_LEAST`. */
+const CLIPS = 100
+const CLIPS_LEAST = 56
+const CLIPS_MOST = 320
+const FILM_LEAST = 180
+const onResize = (listener: () => void) => {
+  window.addEventListener("resize", listener)
+  return () => window.removeEventListener("resize", listener)
+}
 
 /** So many frames in seconds, as short as they can be said. */
 const tenths = (frames: number, fps: number) => Math.round((frames / fps) * 10) / 10
@@ -94,6 +104,7 @@ function Sound({ place, scale }: { place: Placed; scale: number }) {
 const Clip = memo(function Clip({
   place,
   scale,
+  high,
   x,
   fps,
   selected,
@@ -104,6 +115,7 @@ const Clip = memo(function Clip({
 }: {
   place: Placed
   scale: number
+  high: number
   x: number
   fps: number
   selected: boolean
@@ -152,7 +164,7 @@ const Clip = memo(function Clip({
   return (
     <div className={`tl-clip ${short} ${selected ? "on" : ""} ${lifted ? "lifted" : ""}`} style={{ transform: `translateX(${x}px)`, width: place.w }} title={`${name} · ${clockAt(place.frames, fps)}`} {...common}>
       <div className="tl-picture">
-        <Strip place={place} scale={scale} />
+        <Strip place={place} scale={scale} height={high} />
         {place.w >= NAMELESS && <span className="tl-name">{readable(name)}</span>}
       </div>
       <div className="tl-sound">
@@ -836,6 +848,35 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     saveAssetsOpen(!assetsOpen)
     setAssetsOpen(!assetsOpen)
   }
+  const assetsRoom = useHasRoom(assetsOpen)
+  const [kept, setClipsHeight] = useState(() => loadClipsHeight())
+  // In a low window what somebody has pulled takes no more than this of it.
+  const most = useSyncExternalStore(onResize, () => Math.max(CLIPS_LEAST, Math.round(innerHeight * 0.4)))
+  const clipsHeight = kept === undefined ? CLIPS : Math.min(kept, most)
+  const [back, setBack] = useState(0)
+  useGoesThere(box, back, true)
+  /** Follows a pull, by how much higher the clips get: as far as the film above has room. */
+  const clipsPulled = () => {
+    const [from, film] = [clipsHeight, box.current?.parentElement?.querySelector(".focus-viewer")?.clientHeight ?? 0]
+    const highest = Math.max(from, Math.min(CLIPS_MOST, most, from + film - FILM_LEAST))
+    return (by: number) => {
+      const next = Math.round(Math.max(CLIPS_LEAST, Math.min(highest, from + by)))
+      setClipsHeight(next)
+      saveClipsHeight(next)
+    }
+  }
+  const pullClips = (event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0) return
+    event.stopPropagation()
+    const [handle, y, to] = [event.currentTarget, event.clientY, clipsPulled()]
+    handle.setPointerCapture(event.pointerId)
+    handle.onpointermove = (moved) => to(y - moved.clientY)
+    handle.onpointerup = handle.onpointercancel = () => {
+      handle.onpointermove = handle.onpointerup = handle.onpointercancel = null
+    }
+  }
+  const pulls = Boolean(lift || trim)
+  useEffect(() => (pulls ? store.holdStill() : undefined), [store, pulls])
   const assets = useRef<HTMLElement>(null)
 
   const setFraming = (way: Framing | null) => (from ? commit(clips, { framing: way }) : void store.setField(name, "framing", way))
@@ -977,8 +1018,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
   return (
     <>
       {asset && actions && <FilmActions name={name} asset={asset} clips={clips} film={older && version?.main ? version : undefined} settled={!draft && !Object.keys(sentFieldsOf(view) ?? {}).length} settings={settings} slot={actions} onShow={show} />}
-      <AssetsPanel name={name} clips={clips} cuts={view && asset && (asset.prefixes ?? []).filter((held) => held.main).length > 1 ? <TakesRail view={view} name={name} width={160} /> : undefined} open={assetsOpen} toggle={toggleAssets} panel={assets} onKeyDown={keyInAssets} onAdd={addHeld} onNewShot={() => addShot(selected, SLOT_S)} />
-      <FocusFrame aspect={aspect} zooms={false} under={<Transport playback={preview} frames={layout.frames} fps={fps} said={clockAt} />} underIn={playAt}>
+      <AssetsPanel name={name} clips={clips} cuts={view && asset && (asset.prefixes ?? []).filter((held) => held.main).length > 1 ? <TakesRail view={view} name={name} width={160} /> : undefined} open={assetsOpen} room={assetsRoom} toggle={toggleAssets} panel={assets} onKeyDown={keyInAssets} onAdd={addHeld} onNewShot={() => addShot(selected, SLOT_S)} />
+      <FocusFrame aspect={aspect} zooms={false} side={`${assetsRoom} ${back}`} under={<Transport playback={preview} frames={layout.frames} fps={fps} said={clockAt} />} underIn={playAt}>
         <div className="tl-player" style={{ aspectRatio: aspect }} tabIndex={-1} onKeyDown={key}>
           <Monitor preview={preview} layout={layout} empty={!clips.length} framing={framing} aspect={aspect} />
           {view && (
@@ -1013,7 +1054,31 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
           )}
         </div>
       </FocusFrame>
-      <div ref={box} className="tl canvas-control" tabIndex={0} aria-label="Timeline" aria-description="Up and Down pick a clip, Enter opens it" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
+      <div
+        className="tl-pull canvas-control"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Height of the clips"
+        aria-valuenow={clipsHeight}
+        aria-valuemin={CLIPS_LEAST}
+        aria-valuemax={CLIPS_MOST}
+        tabIndex={0}
+        title="Pull it to make the film larger or smaller. A double-click puts it back."
+        onPointerDown={pullClips}
+        onDoubleClick={(event) => {
+          event.stopPropagation()
+          setClipsHeight(undefined)
+          saveClipsHeight(undefined)
+          setBack(back + 1)
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return
+          event.preventDefault()
+          event.stopPropagation()
+          clipsPulled()(event.key === "ArrowUp" ? 8 : -8)
+        }}
+      />
+      <div ref={box} className="tl canvas-control" style={{ "--tl-clips": `${clipsHeight}px` } as CSSProperties} tabIndex={0} aria-label="Timeline" aria-description="Up and Down pick a clip, Enter opens it" onKeyDown={key} onDoubleClick={(event) => event.target === event.currentTarget && pressed.current !== null && open(pressed.current)} onKeyUp={() => setTrim(null)} onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()} onDrop={dropFiles}>
         <div className="tl-bar" role="toolbar" aria-label="Timeline tools">
           <div className="tl-picked">
             <span role="status" className={lost ? "tl-lost" : "tl-picked-name"} title={lost || (picked && (picked.name ?? named(picked))) || undefined}>
@@ -1066,6 +1131,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
                   key={`${named(held.clip)}#${shown.slice(0, held.index).filter((other) => other.clip === held.clip.clip).length}`}
                   place={held}
                   scale={scale}
+                  high={pictureIn(clipsHeight)}
                   fps={fps}
                   x={held.index === liftedTo ? lift!.to * scale : held.x + (caret !== null && held.index >= caret ? GAP : 0)}
                   selected={selected === held.index}

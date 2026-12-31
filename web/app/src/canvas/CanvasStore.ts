@@ -147,7 +147,7 @@ import {
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf, pickedUpscale } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
-import { loadAssistantShut, loadAssistantWidth, loadRetaken, plainProject, saveAssistantShut, saveRetaken, saveViewed } from "../app/view"
+import { loadAssistantShut, loadAssistantWidth, loadRetaken, loadTakesShut, plainProject, saveAssistantShut, saveRetaken, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
 import {
   EMPTY_SET,
@@ -511,6 +511,15 @@ export class CanvasStore {
   readonly chatWidth = signal<number | undefined>(loadAssistantWidth())
   /** How high somebody pulls the chat there, as they do. */
   readonly chatPulled = signal<number | undefined>(undefined)
+  /** Whether the takes beside a box in Focus are folded away. */
+  readonly takesShut = signal(loadTakesShut())
+  /** In Focus: how many things hold the picture still, a film that plays, a clip that's dragged. */
+  readonly still = signal(0)
+  /** Until what it returns is called. */
+  holdStill(): () => void {
+    this.still.set(this.still.get() + 1)
+    return () => this.still.set(this.still.get() - 1)
+  }
 
   readonly outbox: OutboxPort
   readonly history: PageHistory<Snap[]>
@@ -5731,9 +5740,15 @@ export class CanvasStore {
           return this.client.patchAsset(this.projectId!, served, asked, write)
         },
         edit,
-        done: (answer) => {
+        done: (answer, at) => {
           this.typedAnswered(id, answer, asked!.fields, true)
           this.went(id, saying.fields)
+          if (sentFieldsOf(this.getById(id))) {
+            // They're shown until a row that has this save too.
+            const has = this.since(id, at)
+            this.changeWords(id, ({ seq, acked }) => ({ seq: Math.max(seq, has), acked: Math.max(acked ?? -1, has) }))
+            this.readAfter([id])
+          }
           done(answer)
         },
         refused: (error) => {
