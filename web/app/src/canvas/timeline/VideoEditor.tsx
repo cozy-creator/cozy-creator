@@ -15,7 +15,7 @@ import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
 import { displayAspect, isRatio, valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
-import { AssetsPanel, heldOf } from "./AssetsPanel"
+import { AssetsPanel } from "./AssetsPanel"
 import { isJoining } from "./exportFilm"
 import { boxOf, broughtBack, clipAt, clockAt, clipOf, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, heldToTakes, indexAt, isCutNow, isStill, lay, mention, moved, named, plannedOf, type Placed, rulerLabel, split, trimmedIn, trimmedOut, withPlans, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
@@ -28,11 +28,13 @@ import "./timeline.css"
 const NONE: ClipNow[] = []
 /** The place for the next clip, past the last one: an invitation, in no film. */
 const SLOT = 132
-/** An empty Timeline shows this long, in slots of a shot each. */
-const EMPTY_S = 15
-const SLOT_S = 5
+/** What the line shows from left to right as it opens, whatever is on it. An empty one shows it in slots of a shot each. */
+const OPEN_S = 30
+const SLOT_S = 10
 /** The clips part this far for what's being dragged in. */
 const GAP = 64
+/** Out to 20 minutes, in to a few frames. */
+const LEAST_ZOOM = 1 / 40
 const MOST_ZOOM = 64
 /** A cut changed this long ago, and nothing since, is joined into its next version. */
 const JOIN_MS = 1200
@@ -324,12 +326,12 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     [resolveName, store],
   )
 
-  const total = useMemo(() => lay(clips, fps, 1).frames, [clips, fps])
-  const fit = total > 0 ? Math.max(1, room - SLOT) / total : Math.max(1, room) / (EMPTY_S * fps)
-  const scale = frozen ?? fit * zoom
+  const scale = frozen ?? (Math.max(1, room) / (OPEN_S * fps)) * zoom
   const shown = useMemo(() => (lift ? moved(clips, lift.from, lift.to) : clips), [clips, lift])
   const layout = useMemo(() => lay(shown, fps, scale), [shown, fps, scale])
-  // A new scale (a zoom, a fit, a cut longer or shorter) moves every clip with the ruler at once; only a reorder slides them.
+  // The line goes on past the last clip.
+  const lineWidth = Math.max(room, layout.width + SLOT + (caret === null ? 0 : GAP))
+  // A new scale (a zoom) moves every clip with the ruler at once; only a reorder slides them.
   const drawnAt = useRef(scale)
   const rescaled = drawnAt.current !== scale
   drawnAt.current = scale
@@ -404,11 +406,11 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     return held && held.width ? ((clientX - held.left) / held.width) * track.current!.offsetWidth : 0
   }, [])
 
-  /** Zoomed to `next` times the fit, around `anchor` (a client x), else the playhead. */
+  /** Zoomed to `next` times how it opens, around `anchor` (a client x), else the playhead. */
   const zoomTo = useCallback(
     (next: number, anchor?: number) => {
       const held = scroller.current
-      const to = Math.max(1, Math.min(MOST_ZOOM, next))
+      const to = Math.max(LEAST_ZOOM, Math.min(MOST_ZOOM, next))
       if (!held) return setZoom(to)
       // Around the pointer, else the playhead where it's in view, else the middle of what is.
       let at = anchor === undefined ? xOf(place.current, preview.frame.get()) : xAt(anchor)
@@ -432,7 +434,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       if (!event.ctrlKey && !event.metaKey) return
       event.preventDefault()
       setZoom((was) => {
-        const next = Math.max(1, Math.min(MOST_ZOOM, was * Math.exp(-event.deltaY * 0.01)))
+        const next = Math.max(LEAST_ZOOM, Math.min(MOST_ZOOM, was * Math.exp(-event.deltaY * 0.01)))
         const at = xAt(event.clientX)
         const onScreen = at - held.scrollLeft
         requestAnimationFrame(() => {
@@ -445,6 +447,32 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     return () => held.removeEventListener("wheel", wheel)
   }, [xAt])
 
+  /** The line scrolled to clip `index`, the last one with the place for the next behind it. */
+  const bring = useCallback((index: number) => {
+    const held = scroller.current
+    const { placed } = place.current
+    const to = placed[index]
+    if (!held || !to) return
+    const end = to.x + to.w + (index === placed.length - 1 ? SLOT : 0)
+    if (to.x < held.scrollLeft) held.scrollLeft = to.x
+    else if (end > held.scrollLeft + held.clientWidth) held.scrollLeft = Math.min(to.x, end - held.clientWidth)
+  }, [])
+  // One that's just been put there, or was left for its box, once it's laid out.
+  const bringing = useRef(leftAt?.clip ?? null)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new layout is what it waits for
+  useLayoutEffect(() => {
+    if (bringing.current === null || !room) return
+    bring(bringing.current)
+    bringing.current = null
+  }, [layout, room, bring])
+  /** The line pages along with the playhead. */
+  const seePlayhead = useCallback(() => {
+    const held = scroller.current
+    const x = xOf(place.current, preview.frame.get())
+    if (held && (x < held.scrollLeft || x > held.scrollLeft + held.clientWidth)) held.scrollLeft = x
+  }, [preview])
+  useEffect(() => preview.frame.subscribe(() => { if (preview.playing.get()) seePlayhead() }), [preview, seePlayhead])
+
   /** The clip before or behind the picked one, else the one under the playhead, with the playhead on its first frame. */
   const step = useCallback(
     (by: 1 | -1) => {
@@ -455,10 +483,9 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
       pressed.current = null
       setSelected(to.index)
       preview.seek(to.at)
-      const held = scroller.current
-      if (held && (to.x < held.scrollLeft || to.x + to.w > held.scrollLeft + held.clientWidth)) held.scrollLeft = to.x
+      bring(to.index)
     },
-    [preview, selected],
+    [bring, preview, selected],
   )
 
   const scrub = useCallback(
@@ -610,6 +637,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     (clip: ClipNow, after: number | null) => {
       const now = current.current
       const at = after === null || !now[after] ? now.length : after + 1
+      bringing.current = at
       commit([...now.slice(0, at), clip, ...now.slice(at)])
       setSelected(at)
     },
@@ -640,9 +668,6 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     setAssetsOpen(!assetsOpen)
   }
   const assets = useRef<HTMLElement>(null)
-  const files = useRef<HTMLInputElement>(null)
-  const [slotMenu, setSlotMenu] = useState<{ x: number; y: number } | null>(null)
-  const closeSlotMenu = useCallback(() => setSlotMenu(null), [])
 
   const setFraming = (way: Framing | null) => (from ? commit(clips, { framing: way }) : void store.setField(name, "framing", way))
   const [menu, setMenu] = useState<{ index: number; of: string; x: number; y: number } | null>(null)
@@ -714,6 +739,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
         commit(pull(clips, index, side, by))
       } else {
         preview.seek(preview.frame.get() + by)
+        seePlayhead()
       }
     } else if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !command) {
       held()
@@ -752,6 +778,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     if (!at) return
     setSelected(at.index)
     preview.seek(at.at)
+    bring(at.index)
   }
   const [playAt, setPlayAt] = useState<HTMLElement | null>(null)
   const picked = selected === null ? undefined : clips[selected]
@@ -763,57 +790,6 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     <>
       {asset && actions && <FilmActions name={name} asset={asset} clips={clips} film={older && version?.main ? version : undefined} settled={!draft && !Object.keys(sentFieldsOf(view) ?? {}).length} settings={settings} slot={actions} onShow={show} />}
       <AssetsPanel name={name} clips={clips} cuts={view && asset && (asset.prefixes ?? []).filter((held) => held.main).length > 1 ? <TakesRail view={view} name={name} width={160} /> : undefined} open={assetsOpen} toggle={toggleAssets} panel={assets} onKeyDown={keyInAssets} onAdd={addHeld} onNewShot={() => addShot(selected, SLOT_S)} />
-      {slotMenu && (
-        <Menu x={slotMenu.x} y={slotMenu.y} label="Add a clip" close={closeSlotMenu}>
-          {heldOf(store, name, store.tools.get()).length > 0 && (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setSlotMenu(null)
-                setSelected(null)
-                setAssetsOpen(true)
-                // With nothing listed under what's searched for, the search is where to go.
-                requestAnimationFrame(() => (assets.current?.querySelector<HTMLElement>(".tl-one") ?? assets.current?.querySelector("input[type=search]") as HTMLElement | null)?.focus())
-              }}
-            >
-              Choose an asset
-            </button>
-          )}
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              setSlotMenu(null)
-              files.current?.click()
-            }}
-          >
-            Files from this computer
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              setSlotMenu(null)
-              addShot(null, SLOT_S)
-            }}
-          >
-            Make a new shot, {SLOT_S} s
-          </button>
-        </Menu>
-      )}
-      <input
-        ref={files}
-        type="file"
-        accept="video/*,image/*"
-        multiple
-        hidden
-        aria-label="Files for the timeline"
-        onChange={(event) => {
-          putFiles(event.target.files ?? [], current.current.length)
-          event.target.value = ""
-        }}
-      />
       <FocusFrame aspect={aspect} zooms={false} under={<Transport playback={preview} frames={layout.frames} fps={fps} said={clockAt} />} underIn={playAt}>
         <div className="tl-player" style={{ aspectRatio: aspect }} tabIndex={-1} onKeyDown={key}>
           <Monitor preview={preview} layout={layout} empty={!clips.length} framing={framing} aspect={aspect} />
@@ -878,7 +854,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
           </div>
           <div ref={setPlayAt} className="tl-play" />
           <div className="tl-zooms">
-            <button type="button" className="tb tl-zoom-step" aria-label="Zoom out timeline" title="Zoom out (−)" disabled={zoom <= 1} onClick={() => zoomTo(zoom / 1.5)}>
+            <button type="button" className="tb tl-zoom-step" aria-label="Zoom out timeline" title="Zoom out (−)" disabled={zoom <= LEAST_ZOOM} onClick={() => zoomTo(zoom / 1.5)}>
               <Icon name="minus" />
             </button>
             <button type="button" className="tb tl-zoom-step" aria-label="Zoom in timeline" title="Zoom in (+)" disabled={zoom >= MOST_ZOOM} onClick={() => zoomTo(zoom * 1.5)}>
@@ -887,9 +863,9 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
           </div>
         </div>
         <div ref={scroller} className="tl-scroll">
-          <div ref={track} className="tl-track" style={{ width: Math.max(room, layout.width + SLOT + (caret === null ? 0 : GAP)) }}>
+          <div ref={track} className="tl-track" style={{ width: lineWidth }}>
             <div className="tl-rail" onPointerDown={scrub}>
-              <Ruler frames={layout.frames || EMPTY_S * fps} scale={layout.scale} width={layout.width || room} fps={fps} from={seen.from} to={seen.to} />
+              <Ruler frames={Math.ceil(lineWidth / scale)} scale={scale} width={lineWidth} fps={fps} from={seen.from} to={seen.to} />
             </div>
             <div className={`tl-clips ${trim || rescaled ? "pulling" : ""}`} onPointerDown={scrub}>
               {layout.placed.map((held) => (
@@ -906,18 +882,16 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
                   onMenu={openMenu}
                 />
               ))}
-              {(clips.length ? [layout.width + (caret !== null ? GAP : 0)] : Array.from({ length: EMPTY_S / SLOT_S }, (_, n) => n * SLOT_S * fps * scale)).map((x) => (
+              {(clips.length ? [layout.width + (caret !== null ? GAP : 0)] : Array.from({ length: OPEN_S / SLOT_S }, (_, n) => n * SLOT_S * fps * scale)).map((x) => (
                 <button
                   key={x}
                   type="button"
                   className="tl-slot"
-                  aria-label="Add a clip"
+                  aria-label="Add a shot"
+                  title="New shot"
                   style={{ transform: `translateX(${x + 3}px)`, width: (clips.length ? SLOT : SLOT_S * fps * scale) - 6 }}
                   onPointerDown={(event) => event.stopPropagation()}
-                  onClick={(event) => {
-                    const at = event.currentTarget.getBoundingClientRect()
-                    setSlotMenu({ x: at.left + 12, y: at.top + 12 })
-                  }}
+                  onClick={() => addShot(null, SLOT_S)}
                 >
                   <Icon name="plus" />
                 </button>
